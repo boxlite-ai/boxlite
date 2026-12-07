@@ -4,8 +4,7 @@ The native engine runs a box on BoxLite's own VMM (`boxlite-vmm`) instead of
 libkrun. It is a release-candidate feature for the VMM milestones: disabled by
 default, Linux x86_64 only, supported only by the local runtime, and it may
 change without the compatibility guarantees of BoxLite's stable CLI and Rust
-API. The CLI selects it with `boxlite create --engine native`, a flag listed only
-when `BOXLITE_EXPERIMENTAL` contains `native-vmm`.
+API. It has no CLI flag yet.
 
 The experimental integration attaches virtio-blk, reporting balloon, vsock,
 aggregate virtio-fs, Linux gvproxy networking and virtio-console. It boots the
@@ -37,13 +36,6 @@ custom_kernel::configure(
 native_vmm::configure(&mut options);
 
 let box_ = runtime.create(options, None).await?;
-```
-
-The CLI reads the same opt-in from the environment:
-
-```bash
-BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel \
-  boxlite create --engine native --kernel /absolute/path/to/vmlinux alpine:latest
 ```
 
 The engine choice is persisted with the box and rechecked on every start, so a

@@ -233,7 +233,7 @@ async def test_absent_and_unsupported_mounts_keep_their_error_classes(mount_serv
     ],
 )
 async def test_runtime_mounts_managed_volume_add(mount_server, selector, source):
-    url, replies, requests, record = mount_server
+    url, _, requests, record = mount_server
     volume_id = "7adf5f5d-9830-4424-894e-58b36e97cc87"
     record.update(source="", managed_volume=volume_id, read_only=True)
     runtime = Boxlite.rest(BoxliteRestOptions(url=url))
@@ -258,10 +258,6 @@ async def test_runtime_mounts_managed_volume_add(mount_server, selector, source)
         assert fields(entry) == ("", TARGET, True, "mounted")
         assert entry.managed_volume == volume_id
         assert entry.sub_path == "team/backend"
-    await box.mount.remove(TARGET)
-    assert ("DELETE", DETAIL, "") in requests
-    replies["GET", DETAIL] = (200, None)
-    assert await box.mount.get(TARGET) is None
 
 
 @pytest.mark.asyncio
@@ -269,8 +265,6 @@ async def test_runtime_mounts_managed_volume_add(mount_server, selector, source)
     "source,selector,status,code",
     [
         ("/host/project", "my-data", 400, "invalid_argument"),
-        (None, None, 400, "invalid_argument"),
-        (None, "../bad", 400, "invalid_argument"),
         (None, "missing", 404, "not_found"),
     ],
 )

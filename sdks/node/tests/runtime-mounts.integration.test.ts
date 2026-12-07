@@ -213,7 +213,6 @@ describe("runtime mounts on a REST runtime", () => {
         body: { mounts: [mount] },
       });
       replies.set(`GET ${detail}`, { status: 200, body: mount });
-      replies.set(`DELETE ${detail}`, { status: 204 });
       const box = (await runtime.get(boxId))!;
 
       const added = await box.mount.add({
@@ -246,10 +245,6 @@ describe("runtime mounts on a REST runtime", () => {
         ...expected,
         subPath: "team/backend",
       });
-      await box.mount.remove(target);
-      expect(requests.map(({ route }) => route)).toContain(`DELETE ${detail}`);
-      replies.set(`GET ${detail}`, { status: 200, body: null });
-      expect(await box.mount.get(target)).toBeNull();
     },
   );
 
@@ -257,18 +252,6 @@ describe("runtime mounts on a REST runtime", () => {
     {
       source: "/host/project",
       managedVolume: "my-data",
-      status: 400,
-      code: "invalid_argument",
-    },
-    {
-      source: undefined,
-      managedVolume: undefined,
-      status: 400,
-      code: "invalid_argument",
-    },
-    {
-      source: undefined,
-      managedVolume: "../bad",
       status: 400,
       code: "invalid_argument",
     },

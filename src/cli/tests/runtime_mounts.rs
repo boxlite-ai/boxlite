@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder, custom_kernel, native_vmm};
+use boxlite::runtime::options::VolumeSpec;
 use boxlite::{BoxOptions, BoxliteOptions, BoxliteRuntime, NetworkSpec, RootfsSpec};
 use boxlite_test_utils::home::PerTestBoxHome;
 use common::serve::ServeChild;
@@ -89,13 +90,14 @@ fn local_runtime(home: &PerTestBoxHome) -> BoxliteRuntime {
 }
 
 /// A stopped native box that stays after its command exits.
-async fn native_box(home: &PerTestBoxHome) -> String {
+async fn native_box(home: &PerTestBoxHome, volumes: Vec<VolumeSpec>) -> String {
     let mut options = BoxOptions {
         rootfs: RootfsSpec::Image("alpine:latest".into()),
         network: NetworkSpec::Disabled,
         detach: true,
         auto_delete: Some(0),
         cmd: Some(vec!["sleep".into(), "300".into()]),
+        volumes,
         ..Default::default()
     };
     native_vmm::configure(&mut options);
@@ -129,7 +131,7 @@ async fn local_volume(home: &PerTestBoxHome, name: &str) -> String {
 #[ignore = "requires native runtime, KVM and VMM_KERNEL"]
 async fn runtime_mounts_round_trip_across_cli_processes() {
     let home = PerTestBoxHome::new();
-    let id = native_box(&home).await;
+    let id = native_box(&home, vec![]).await;
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().canonicalize().unwrap().join("source");
     std::fs::create_dir(&source).unwrap();
@@ -233,7 +235,7 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
 async fn rest_mounts_deliver_a_local_volume_by_name() {
     let home = PerTestBoxHome::new();
     let volume = local_volume(&home, "data").await;
-    let id = native_box(&home).await;
+    let id = native_box(&home, vec![]).await;
     let home_path = home.path.clone();
     let serve = ServeChild::start_with_home(home, &[], None, Some(FEATURES));
     let url = serve.url();
@@ -347,7 +349,7 @@ async fn rest_mounts_deliver_a_local_volume_by_name() {
 async fn cli_mounts_deliver_a_local_volume_by_name() {
     let home = PerTestBoxHome::new();
     let volume = local_volume(&home, "data").await;
-    let id = native_box(&home).await;
+    let id = native_box(&home, vec![]).await;
     output(&home.path, None, &["start", &id]).await;
     // A live add needs the container's init; `exec` returns once it runs.
     output(&home.path, None, &["exec", &id, "--", "true"]).await;
@@ -428,30 +430,8 @@ async fn cli_mounts_deliver_a_local_volume_by_name() {
 async fn cli_mounts_remove_a_creation_time_volume() {
     let home = PerTestBoxHome::new();
     let volume = local_volume(&home, "data").await;
-    let kernel = std::env::var("VMM_KERNEL").expect("VMM_KERNEL");
-    let created = output(
-        &home.path,
-        None,
-        &[
-            "create",
-            "--engine",
-            "native",
-            "--kernel",
-            &kernel,
-            "--kernel-format",
-            "elf",
-            "--network",
-            "disabled",
-            "--volume",
-            "data:/data",
-            "alpine:latest",
-            "sleep",
-            "300",
-        ],
-    )
-    .await;
-    let id = String::from_utf8(created).unwrap();
-    let id = id.trim();
+    let id = native_box(&home, vec![VolumeSpec::managed_volume("data", "/data")]).await;
+    let id = id.as_str();
     output(&home.path, None, &["start", id]).await;
     let listed: Value = serde_json::from_slice(
         &output(&home.path, None, &["mount", "ls", id, "--format", "json"]).await,
@@ -503,40 +483,6 @@ async fn cli_mounts_remove_a_creation_time_volume() {
             .await
             .status
             .success()
-    );
-    output(&home.path, None, &["rm", "--force", id]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires native runtime, KVM and VMM_KERNEL"]
-async fn cli_create_selects_the_native_engine() {
-    let home = PerTestBoxHome::new();
-    let kernel = std::env::var("VMM_KERNEL").expect("VMM_KERNEL");
-    let created = output(
-        &home.path,
-        None,
-        &[
-            "create",
-            "--engine",
-            "native",
-            "--kernel",
-            &kernel,
-            "--kernel-format",
-            "elf",
-            "--network",
-            "disabled",
-            "alpine:latest",
-            "sleep",
-            "300",
-        ],
-    )
-    .await;
-    let id = String::from_utf8(created).unwrap();
-    let id = id.trim();
-    output(&home.path, None, &["start", id]).await;
-    assert_eq!(
-        output(&home.path, None, &["mount", "ls", id, "--format", "json"]).await,
-        b"[]\n"
     );
     output(&home.path, None, &["rm", "--force", id]).await;
 }

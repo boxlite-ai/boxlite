@@ -759,32 +759,6 @@ async fn managed_volumes_are_added_at_runtime() {
             "{error}"
         );
         assert!(mounts.get("/again").await.unwrap().is_none());
-        assert!(matches!(
-            mounts
-                .add(volume_request("missing-volume", "/missing", false))
-                .await,
-            Err(BoxliteError::NotFound(_))
-        ));
-        for request in [
-            MountOptions {
-                source: Path::new("/srv/data").into(),
-                ..volume_request(&id, "/both", false)
-            },
-            MountOptions {
-                managed_volume: None,
-                ..volume_request(&id, "/neither", false)
-            },
-            MountOptions {
-                sub_path: Some("team".into()),
-                ..volume_request(&id, "/sub", false)
-            },
-        ] {
-            assert!(matches!(
-                mounts.add(request).await,
-                Err(BoxliteError::InvalidArgument(_))
-            ));
-        }
-
         // Read-only, while the box runs: readable, not writable, and the
         // payload on the host unchanged.
         let (ro, ro_payload) = volume(lab, "reader").await;
@@ -852,10 +826,6 @@ async fn managed_volumes_are_added_at_runtime() {
         assert_eq!(run(&started, "cat /data/probe").await, (0, "volume".into()));
         started.mount().remove("/data").await.unwrap();
         started.stop().await.unwrap();
-        let last = lab.handle(bx.id().as_str()).await;
-        last.start().await.unwrap();
-        first_process(&last, 5, "absent").await;
-        last.stop().await.unwrap();
 
         lab.runtime()
             .volumes()

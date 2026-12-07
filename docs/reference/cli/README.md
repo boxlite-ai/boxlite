@@ -642,7 +642,6 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
-| `--engine native` | — | Select the native VMM; requires `BOXLITE_EXPERIMENTAL=native-vmm` |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
@@ -651,12 +650,6 @@ Also uses [`CapabilityFlags`](#capabilityflags) + [`ResourceFlags`](#resourcefla
 
 > Note: `create` accepts `--env` and `--workdir` directly rather than via `ProcessFlags` (no `-i`/`-t`/`-u` here, since no command is being executed).
 
-The default engine is libkrun. `--engine native` appears in help and completions
-only when `native-vmm` is enabled; using it without that flag is refused.
-Native Boxes currently also need `--kernel PATH` and the `custom-kernel`
-experimental flag. Like other creation overrides, `--engine` cannot accompany
-`--checkpoint`.
-
 **Examples:**
 
 ```bash
@@ -664,7 +657,6 @@ boxlite create --name mybox alpine:latest
 boxlite create -p 8080:80 -v /data:/app/data --name web nginx:alpine
 boxlite create --cap-drop ALL --cap-add NET_BIND_SERVICE --name web nginx:alpine
 boxlite create --rootfs /path/to/rootfs --name local-rootfs
-BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel boxlite create --engine native --kernel /path/to/vmlinux alpine
 ```
 
 ---

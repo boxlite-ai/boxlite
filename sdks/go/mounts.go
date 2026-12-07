@@ -63,10 +63,10 @@ func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error
 	if options.ManagedVolume != "" {
 		source = options.ManagedVolume
 	}
-	if err := validateMountInput(source); err != nil {
+	if err := validateMountPath(source); err != nil {
 		return MountInfo{}, err
 	}
-	if err := validateMountInput(options.Target); err != nil {
+	if err := validateMountPath(options.Target); err != nil {
 		return MountInfo{}, err
 	}
 	return callMounts[MountInfo](ctx, m.box, func(box *C.CBoxHandle, data unsafe.Pointer, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
@@ -84,7 +84,7 @@ func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error
 // Remove lazily detaches a runtime mount, so existing references stay usable.
 // On a stopped box it discards the saved mount instead. The box is never started.
 func (m *Mount) Remove(ctx context.Context, target string) error {
-	if err := validateMountInput(target); err != nil {
+	if err := validateMountPath(target); err != nil {
 		return err
 	}
 	// The C side reports a completed removal as the JSON text null.
@@ -106,7 +106,7 @@ func (m *Mount) List(ctx context.Context) ([]MountInfo, error) {
 
 // Get reports the mount at target, or nil when the target has no mount.
 func (m *Mount) Get(ctx context.Context, target string) (*MountInfo, error) {
-	if err := validateMountInput(target); err != nil {
+	if err := validateMountPath(target); err != nil {
 		return nil, err
 	}
 	return callMounts[*MountInfo](ctx, m.box, func(box *C.CBoxHandle, data unsafe.Pointer, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
@@ -116,11 +116,11 @@ func (m *Mount) Get(ctx context.Context, target string) (*MountInfo, error) {
 	})
 }
 
-// validateMountInput refuses an input that would not cross the C boundary
+// validateMountPath refuses a path that would not cross the C boundary
 // unchanged: C.CString stops at a NUL byte, and Rust rejects invalid UTF-8.
-func validateMountInput(input string) error {
-	if !utf8.ValidString(input) || strings.IndexByte(input, 0) >= 0 {
-		return &Error{Code: ErrInvalidArgument, Message: "mount input must be valid UTF-8 without NUL"}
+func validateMountPath(path string) error {
+	if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 {
+		return &Error{Code: ErrInvalidArgument, Message: "mount path must be valid UTF-8 without NUL"}
 	}
 	return nil
 }
