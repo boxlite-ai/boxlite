@@ -23,7 +23,6 @@ pub(crate) mod snapshot_mgr;
 mod ssh;
 mod state;
 mod watcher;
-pub(crate) use watcher::{BoxWatcher, RecoveredWatchers};
 
 pub use attach::AttachOptions;
 pub use copy::CopyOptions;
@@ -45,12 +44,14 @@ pub use resize::ResizeOptions;
 pub use snapshot::SnapshotHandle;
 pub use ssh::{
     SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus, SshUsageBatch, SshUsageEvent,
+    SshUsageStream,
 };
 pub use state::{BoxResources, BoxState, BoxStatus, HealthState, HealthStatus};
 
 pub(crate) use box_impl::SharedBoxImpl;
 pub(crate) use init::BoxBuilder;
 pub(crate) use local_snapshot::LocalSnapshotBackend;
+pub(crate) use watcher::BoxWatchers;
 
 use std::path::Path;
 use std::sync::Arc;

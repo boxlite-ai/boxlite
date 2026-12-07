@@ -279,7 +279,7 @@ impl BoxBuilder {
             let total_create_duration_ms = total_start.elapsed().as_millis();
             let handler = ctx
                 .guard
-                .take_handler()
+                .handler()
                 .ok_or_else(|| BoxliteError::Internal("handler was not set".into()))?;
 
             let mut metrics = box_metrics_from_pipeline(&pipeline_metrics);

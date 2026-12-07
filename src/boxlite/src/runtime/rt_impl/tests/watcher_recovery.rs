@@ -122,9 +122,8 @@ async fn recovered_exit_retries_failed_write_and_revalidates_the_run() {
         db.execute_batch("CREATE TABLE rejected_exit (n INTEGER);
             CREATE TRIGGER reject_stop BEFORE UPDATE ON box_state WHEN NEW.status = 'stopped'
             BEGIN INSERT INTO rejected_exit VALUES (1); SELECT RAISE(FAIL, 'temporary failure'); END;").unwrap();
-        let task = runtime.sync_state.read().unwrap().recovered_watchers[&id]
-            .1
-            .clone();
+        let watchers = runtime.watchers.clone();
+        assert!(watchers.is_watching(&id));
         drop(child);
         wait_until(|| {
             db.query_row("SELECT EXISTS(SELECT 1 FROM rejected_exit)", [], |r| {
@@ -139,7 +138,7 @@ async fn recovered_exit_retries_failed_write_and_revalidates_the_run() {
             runtime.box_manager.save_box(&id, &state).unwrap();
         }
         db.execute_batch("DROP TRIGGER reject_stop").unwrap();
-        wait_until(|| task.is_finished()).await;
+        wait_until(|| !watchers.is_watching(&id)).await;
         let info = runtime
             .list_info()
             .await
@@ -163,9 +162,8 @@ async fn recovered_exit_last_sdk_owner_releases_home_while_lifecycle_is_locked()
     let (runtime, options, _home, id, child) = recover_detached();
     let lock = runtime.box_locker(&id).unwrap().unwrap();
     let _guard = LockGuard::new(lock.as_ref());
-    let watcher = runtime.sync_state.read().unwrap().recovered_watchers[&id]
-        .1
-        .clone();
+    let watchers = runtime.watchers.clone();
+    assert!(watchers.is_watching(&id));
     let owner = crate::runtime::BoxliteRuntime::from_local(LocalRuntime(runtime));
     let last_owner = owner.clone();
     drop(owner);
@@ -175,16 +173,23 @@ async fn recovered_exit_last_sdk_owner_releases_home_while_lifecycle_is_locked()
     drop(last_owner);
     RuntimeImpl::new_for_test(options)
         .expect("last SDK owner releases home with lifecycle lock held");
-    wait_until(|| watcher.is_finished()).await;
+    wait_until(|| !watchers.is_watching(&id)).await;
 }
 
 #[tokio::test]
 async fn recovered_exit_survives_failed_stop_write() {
     let (runtime, _, _home, id, child) = recover_detached();
+    for _ in 0..10 {
+        drop(runtime.get(id.as_str()).await.unwrap().unwrap());
+    }
+    assert_eq!(
+        runtime.watchers.live_tasks(),
+        1,
+        "handouts reuse the recovery watcher"
+    );
     let handle = runtime.get(id.as_str()).await.unwrap().unwrap();
-    let watcher = runtime.sync_state.read().unwrap().recovered_watchers[&id]
-        .1
-        .clone();
+    let watchers = runtime.watchers.clone();
+    assert!(watchers.is_watching(&id));
     let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
     db.execute_batch(
         "CREATE TABLE rejected (n INTEGER);
@@ -204,7 +209,7 @@ async fn recovered_exit_survives_failed_stop_write() {
         .expect_err("explicit stop write should fail");
     assert!(error.to_string().contains("stop write rejected"), "{error}");
     db.execute_batch("DROP TRIGGER reject_stop").unwrap();
-    wait_until(|| watcher.is_finished()).await;
+    wait_until(|| !watchers.is_watching(&id)).await;
     let row = runtime.list_info().await.unwrap().pop().unwrap();
     assert_eq!((row.status, row.exit_code), (BoxStatus::Stopped, Some(7)));
     drop(handle);
@@ -215,9 +220,8 @@ async fn recovered_exit_survives_cancelled_stop() {
     let (runtime, _, _home, id, child) = recover_detached();
     let handle = runtime.get(id.as_str()).await.unwrap().unwrap();
     let lock = runtime.box_locker(&id).unwrap().unwrap();
-    let watcher = runtime.sync_state.read().unwrap().recovered_watchers[&id]
-        .1
-        .clone();
+    let watchers = runtime.watchers.clone();
+    assert!(watchers.is_watching(&id));
     {
         let mut stopping = Box::pin(handle.stop());
         assert!(futures::poll!(stopping.as_mut()).is_pending());
@@ -229,7 +233,7 @@ async fn recovered_exit_survives_cancelled_stop() {
     assert!(crate::util::is_process_alive(child.id().unwrap()));
     drop(handle);
     drop(child);
-    wait_until(|| watcher.is_finished()).await;
+    wait_until(|| !watchers.is_watching(&id)).await;
     let row = runtime.list_info().await.unwrap().pop().unwrap();
     assert_eq!((row.status, row.exit_code), (BoxStatus::Stopped, Some(7)));
 }
@@ -252,7 +256,7 @@ async fn recovered_exit_does_not_wait_for_a_reused_pid() {
         .box_manager
         .add_box(&config, &running_state(pid))
         .unwrap();
-    let watcher = runtime.recover_boxes().unwrap().pop().unwrap();
+    let (bx, record) = runtime.recover_boxes().unwrap().pop().unwrap();
     let exit = layout.container_exit_file(config.container.id.as_str());
     std::fs::create_dir_all(exit.parent().unwrap()).unwrap();
     boxlite_shared::layout::ExitRecord { exit_code: 7 }
@@ -276,12 +280,20 @@ async fn recovered_exit_does_not_wait_for_a_reused_pid() {
     .await
     .unwrap();
     drop(shim);
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        watcher.watch_reused_pid(replacement.id().unwrap()),
-    )
-    .await
-    .expect("watcher waited for a process with a different start time");
+    // Redirect OS lookups while keeping the original database run and verified start time.
+    runtime
+        .watchers
+        .arm(
+            &bx,
+            &bx.state.read(),
+            None,
+            Some(crate::util::PidRecord {
+                pid: replacement.id().unwrap(),
+                ..record
+            }),
+        )
+        .unwrap();
+    wait_until(|| !runtime.watchers.is_watching(&config.id)).await;
     let row = runtime.list_info().await.unwrap().pop().unwrap();
     assert_eq!((row.status, row.exit_code), (BoxStatus::Stopped, Some(7)));
     assert!(replacement.try_wait().unwrap().is_none());

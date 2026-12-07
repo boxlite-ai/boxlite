@@ -78,6 +78,8 @@ service Ssh {
   rpc Control(SshControlRequest) returns (SshControlResponse);
   // Drain bounded local authentication observations; never starts a Box.
   rpc TakeUsage(SshUsageRequest) returns (SshUsageResponse);
+  // Stream pending and newly accepted authentications from the same bounded queue.
+  rpc WatchUsage(SshUsageRequest) returns (stream SshUsageResponse);
 }
 
 message SshUsageRequest {}

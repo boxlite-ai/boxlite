@@ -65,6 +65,7 @@ pub use litebox::{
 };
 pub use litebox::{
     SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus, SshUsageBatch, SshUsageEvent,
+    SshUsageStream,
 };
 pub use metrics::{BoxMetrics, RuntimeMetrics};
 pub use runtime::advanced_options::{

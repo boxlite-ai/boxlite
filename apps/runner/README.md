@@ -45,7 +45,7 @@ Cloud stages deliver process settings through
 
 ## SSH authentication evidence
 
-Runner builds set the Go build tag `boxlite_runner` to read accepted SSH sessions through a private native bridge. The collector polls running Cloud boxes and drains the Guest's bounded memory queue using the Runtime's existing session. Empty or stopped boxes stay stopped. Each observation contains only a stable event ID and timestamp.
+Runner builds use the Go build tag `boxlite_runner` to subscribe to accepted SSH authentications through a private native bridge. Each observation carries a stable event ID and timestamp. Collection uses an existing guest session and never boots a box.
 
 ## Regenerating the runner client
 
@@ -1333,10 +1333,15 @@ Upgrade all Runners and matching native libraries before enabling fractional cre
 SSH usage collection is disabled by default. Set `BOXLITE_SSH_USAGE_ENABLED=true` to enable
 collection and reporting at Runner startup. The setting applies only to usage telemetry.
 
-When enabled, Runner drains accepted SSH authentication evidence only from running Cloud Boxes, using an independent native handle per read.
-Its background collector polls every five seconds, reads at most 64 Boxes per round with four workers,
-and applies a one-second deadline to each read. Larger inventories rotate between rounds.
-No read starts a VM. Older Guests are skipped with a diagnostic; the local SDK never uploads analytics automatically.
+BoxSync supplies its initial local inventory and subsequent successful snapshots. Runner opens one gRPC subscription per running Cloud box, using its public name for reporting. Repeated snapshots reuse the stream while the native ID, PID and start time match.
+
+The guest first sends buffered authentications and then wakes the stream when new evidence arrives. For example, with 64 idle boxes, 64 subscriptions wait without timed SSH reads. Guest memory holds up to 128 pending events; overflow, contention, a disconnected drain or guest exit can lose evidence.
+
+Subscriptions reconnect with bounded exponential backoff. A guest that lacks the streaming RPC is skipped for that run. The local SDK never uploads analytics automatically.
+
+Runner cancels streams on inventory removal, run replacement and shutdown.
+If a native ID reappears while its reader is closing, the replacement waits for that reader to return.
+Runner accepts a final batch from the retiring reader when the latest snapshot identifies the same run.
 
 The shared reporter uses the existing API URL and Runner token. It enqueues locally without waiting,
 then sends batches over its own HTTP transport. Full queues drop observations; shutdown cancels collection

@@ -174,6 +174,45 @@ extern "C" fn record_unsupported_usage(
 }
 
 #[test]
+fn ssh_usage_free_cancels_a_native_read_waiting_for_its_first_batch() {
+    use futures::StreamExt;
+
+    let box_ = SshBox::on_rest_server(&[BOX_RUNNING]);
+    let (entered, started) = mpsc::channel();
+    let (alive, dropped) = mpsc::channel::<()>();
+    let stream = futures::stream::once(async move {
+        let _alive = alive;
+        entered.send(()).unwrap();
+        std::future::pending().await
+    });
+    let reader = Box::into_raw(Box::new(crate::ssh::RunnerSshUsageReader::new(
+        stream.boxed(),
+    )));
+    let mut error = FFIError::default();
+    // No batch can complete. The channel closes only when the native stream is dropped.
+    extern "C" fn unused(_: *mut c_char, _: *mut FFIError, _: *mut c_void) {}
+    let code = unsafe {
+        boxlite_internal_runner_ssh_watch_next(
+            box_.box_handle,
+            reader,
+            Some(unused),
+            ptr::null_mut(),
+            &mut error,
+        )
+    };
+    assert_eq!(code, BoxliteErrorCode::Ok);
+    started
+        .recv_timeout(Duration::from_secs(2))
+        .expect("native stream was never polled");
+    unsafe { boxlite_internal_runner_ssh_watch_free(reader) };
+    assert_eq!(
+        dropped.recv_timeout(Duration::from_secs(2)),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "free must drop the pending native stream while the runtime is still alive"
+    );
+}
+
+#[test]
 fn ssh_usage_on_rest_reports_unsupported_via_drain() {
     let box_ = SshBox::on_rest_server(&[BOX_RUNNING]);
     let delivery = box_.deliver(|user_data, error| unsafe {

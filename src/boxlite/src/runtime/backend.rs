@@ -230,6 +230,12 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
     /// Read the guest's SSH state without starting the box.
     async fn ssh_status(&self) -> BoxliteResult<SshStatus>;
 
+    async fn ssh_watch_usage(&self) -> BoxliteResult<crate::SshUsageStream> {
+        Err(BoxliteError::Unsupported(
+            "SSH usage requires a local runtime".into(),
+        ))
+    }
+
     async fn ssh_take_usage(&self) -> BoxliteResult<crate::SshUsageBatch> {
         Err(BoxliteError::Unsupported(
             "SSH usage requires a local runtime".into(),

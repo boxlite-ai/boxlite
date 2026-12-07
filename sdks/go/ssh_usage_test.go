@@ -23,6 +23,21 @@ func TestSSHUsageRESTIsUnsupportedWithoutHTTPRequest(t *testing.T) {
 	}
 }
 
+func TestSSHUsageWatchReleasesPendingReadOnCancel(t *testing.T) {
+	box := newSSHServer(t).box(t)
+	box.runtime.stopDrain()
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx := &usageWaitContext{Context: parent, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- box.SSH().RunnerWatchUsage(ctx, func(*SSHUsageBatch) { t.Error("unexpected batch") }) }()
+	waitForSSH(t, ctx.waiting, "subscription submission")
+	cancel()
+	if err := waitForSSH(t, done, "subscription cancellation"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
 func TestSSHUsageWaitsForHandleOwnership(t *testing.T) {
 	box := newSSHServer(t).box(t)
 	box.mu.Lock()
