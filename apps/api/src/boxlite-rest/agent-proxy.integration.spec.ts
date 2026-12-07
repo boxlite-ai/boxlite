@@ -1,7 +1,9 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { gzipSync, gunzipSync } from 'node:zlib'
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -27,8 +29,17 @@ jest.mock('http-proxy-middleware', () =>
   process.getBuiltinModule('node:module').createRequire(__filename)('http-proxy-middleware'),
 )
 
+function deferred<T>() {
+  let resolve: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve: (value: T) => resolve(value) }
+}
+
 describe('hosted Agent proxy', () => {
   let app: INestApplication
+  let runnerToken: string
   let runner: Server
   let base: string
   let reply: (req: IncomingMessage, res: ServerResponse, body: string) => void
@@ -56,7 +67,8 @@ describe('hosted Agent proxy', () => {
       calls++
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
-      reply(req, res, Buffer.concat(chunks).toString())
+      const body = Buffer.concat(chunks)
+      reply(req, res, (req.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body).toString())
     })
     runner.listen(0, '127.0.0.1')
     await once(runner, 'listening')
@@ -66,7 +78,7 @@ describe('hosted Agent proxy', () => {
       controllers: [BoxliteProxyController],
       providers: [
         { provide: BoxService, useValue: { findOneByIdOrName: lookup, updateLastActivityAt: activity } },
-        { provide: RunnerService, useValue: { findOne: async () => ({ apiUrl, apiKey: 'runner-token' }) } },
+        { provide: RunnerService, useValue: { findOne: async () => ({ apiUrl, apiKey: runnerToken }) } },
         { provide: BoxAutoResumeService, useValue: { ensureReady: resume } },
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         { provide: OrganizationUserService, useValue: { findOne: async () => ({ role: 'member' }) } },
@@ -102,6 +114,7 @@ describe('hosted Agent proxy', () => {
   })
   beforeEach(async () => {
     await setFlag(true)
+    runnerToken = randomUUID()
     calls = 0
     activity.mockClear()
     resume.mockClear()
@@ -132,7 +145,7 @@ describe('hosted Agent proxy', () => {
       method,
       headers: {
         'Content-Type': 'application/json',
-        Authorization: 'Bearer caller-token',
+        Authorization: `Bearer ${randomUUID()}`,
         'Idempotency-Key': 'adapter-key',
         'Last-Event-ID': 'cursor',
         'X-Request-Id': 'trace',
@@ -145,7 +158,7 @@ describe('hosted Agent proxy', () => {
       url: '/v1/boxes/real-box/agents' + suffix,
       body: body ?? '',
       headers: {
-        authorization: 'Bearer runner-token',
+        authorization: `Bearer ${runnerToken}`,
         'idempotency-key': 'adapter-key',
         'last-event-id': 'cursor',
         'x-request-id': 'trace',
@@ -157,6 +170,49 @@ describe('hosted Agent proxy', () => {
     await setFlag(false)
     expect((await fetch(base + suffix, { method })).status).toBe(404)
     expect(calls).toBe(1)
+  })
+
+  it.each([false, true])('preserves JSON integers at runner precision (compressed: %s)', async (compressed) => {
+    const body = '{"text":"","options":{"mode":"reject","data":{"n":9007199254740993,"child":null}}}'
+    const res = await fetch(base + '/session/turns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(compressed && { 'Content-Encoding': 'gzip' }) },
+      body: compressed ? gzipSync(body) : body,
+    })
+    expect(res.status).toBe(200)
+    const forwarded = await res.json()
+    expect(forwarded.body).toBe(body)
+  })
+
+  it.each([
+    ['utf-8', Buffer.from('\uFEFF{"text":"hello"}', 'utf8')],
+    ['utf-16le', Buffer.from('{"text":"hello"}', 'utf16le')],
+  ] as const)('sends validated %s JSON as runner-readable UTF-8', async (charset, body) => {
+    const res = await fetch(base + '/session/turns', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=' + charset },
+      body,
+    })
+    expect(res.status).toBe(200)
+    const forwarded = await res.json()
+    expect(forwarded.body).toBe('{"text":"hello"}')
+    expect(forwarded.headers['content-type']).toBe('application/json; charset=utf-8')
+  })
+
+  it('leaves duplicate Agent fields available to runner validation', async () => {
+    const body = '{"text":"first","text":"second"}'
+    reply = (_req, res, payload) => {
+      const duplicate = (payload.match(/"text"/g) ?? []).length > 1
+      res.writeHead(duplicate ? 400 : 201)
+      res.end(payload)
+    }
+    const res = await fetch(base + '/session/turns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    })
+    expect(res.status).toBe(400)
+    expect(await res.text()).toBe(body)
   })
 
   it('audits six mutations on response completion', () => {
@@ -203,8 +259,8 @@ describe('hosted Agent proxy', () => {
   })
   it('awaits auto-resume before sending the request', async () => {
     lookup.mockResolvedValue({ ...running, state: 'stopped', desiredState: 'stopped', autoResume: true })
-    const entered = Promise.withResolvers<void>()
-    const ready = Promise.withResolvers<void>()
+    const entered = deferred<void>()
+    const ready = deferred<void>()
     resume.mockImplementationOnce(() => {
       entered.resolve()
       return ready.promise
@@ -249,7 +305,7 @@ describe('hosted Agent proxy', () => {
   })
   it('closes the runner and stops activity when the client cancels before headers', async () => {
     lookup.mockResolvedValue({ ...running, autoStop: 0.1 })
-    const received = Promise.withResolvers<ServerResponse>()
+    const received = deferred<ServerResponse>()
     reply = (_req, res) => received.resolve(res)
     const abort = new AbortController()
     const response = fetch(base + '/a/events', { signal: abort.signal })
@@ -267,7 +323,7 @@ describe('hosted Agent proxy', () => {
     }
   })
   it('signals a broken stream when the runner disconnects after headers', async () => {
-    const received = Promise.withResolvers<ServerResponse>()
+    const received = deferred<ServerResponse>()
     reply = (_req, res) => {
       received.resolve(res)
       res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -291,7 +347,7 @@ describe('hosted Agent proxy', () => {
     expect(calls).toBe(1)
   })
   it('delivers runner headers before the first event, then forwards bytes and closes upstream', async () => {
-    const received = Promise.withResolvers<ServerResponse>()
+    const received = deferred<ServerResponse>()
     reply = (_req, res) => {
       received.resolve(res)
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-runner': 'ready' })

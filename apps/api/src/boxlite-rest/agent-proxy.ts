@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
-import { applyDecorators, Get, Post } from '@nestjs/common'
+import { applyDecorators, Get, Post, type RawBodyRequest } from '@nestjs/common'
 import { RequireFlagsEnabled } from '@openfeature/nestjs-sdk'
 import type { NextFunction, Request, Response } from 'express'
 import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
@@ -39,7 +39,7 @@ interface AgentRunner {
 const runner = Symbol('agent runner')
 
 export function createAgentProxy() {
-  const proxy = createProxyMiddleware<Request & { [runner]: AgentRunner }, Response>({
+  const proxy = createProxyMiddleware<RawBodyRequest<Request> & { [runner]: AgentRunner }, Response>({
     router(req, _res, options) {
       options.headers = { authorization: `Bearer ${req[runner].apiKey}` }
       return req[runner].target
@@ -51,9 +51,15 @@ export function createAgentProxy() {
     on: {
       proxyReq(upstream, req, res) {
         if (res.destroyed) return upstream.destroy()
-        // The body parser consumed JSON. fixRequestBody writes it with a Content-Length.
-        if (req.body !== undefined && req.is(['application/json', 'application/*+json']))
+        if (req.rawBody) {
+          // The JSON parser retained the validated source text as UTF-8.
+          upstream.removeHeader('content-encoding')
           upstream.removeHeader('transfer-encoding')
+          upstream.setHeader('content-type', 'application/json; charset=utf-8')
+          upstream.setHeader('content-length', req.rawBody.length)
+          upstream.write(req.rawBody)
+          return
+        }
         fixRequestBody(upstream, req)
       },
       proxyRes(upstream, _req, res) {
@@ -73,11 +79,9 @@ export function createAgentProxy() {
         const requestId = res.getHeader('X-Request-Id') ?? req.get('X-Request-Id')
         const message =
           req.method === 'POST' ? 'Runner unavailable; operation outcome is unknown' : 'Runner unavailable'
-        res
-          .status(503)
-          .json({
-            error: { type: 'UpstreamUnavailableError', code: 'upstream_unavailable', message, request_id: requestId },
-          })
+        res.status(503).json({
+          error: { type: 'UpstreamUnavailableError', code: 'upstream_unavailable', message, request_id: requestId },
+        })
       },
     },
   })

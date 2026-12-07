@@ -717,6 +717,14 @@ organization membership.
 
 </details>
 
+The nine [hosted Agent operations](../../../reference/agents.md#hosted-api)
+use the same Box lookup and runner credentials. Each requires `write:boxes`
+and the `agent_api` feature flag.
+
+The events route streams directly from the runner. Agent mutations accept one
+optional `Idempotency-Key` of 1–256 visible ASCII characters. The runner validates
+the key and forwards it to the adapter, which handles deduplication and retention.
+
 ### Hosted write request replay
 
 `GET /api/v1/config` advertises `capabilities.idempotency_key_lifetime: "PT24H"`
@@ -726,10 +734,11 @@ The shared OpenAPI header does not promise support in `boxlite serve` or the
 reference server. Unserved snapshot, clone, export and import operations are
 absent from discovery.
 
-Finite JSON and empty-response hosted writes use the global replay interceptor.
-New writes receive protection without a per-operation opt-in. Supported writes
+The global replay interceptor covers finite JSON and empty-response hosted writes
+outside the Agent API, including new writes in that group. Supported writes
 include Box lifecycle, execution control, volumes, checkpoints, image aliases,
 registry credentials, domains, network updates, tunnel revocation and SSH.
+
 Omitting `Idempotency-Key` preserves ordinary behavior and adds no replay-store
 dependency. Clients and SDKs do not add a key or retry automatically.
 

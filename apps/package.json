@@ -171,6 +171,7 @@
     "gt-react": "^10.0.8",
     "gtx-cli": "^2.6.24",
     "http-proxy-middleware": "^4.2.0",
+    "iconv-lite": "^0.7.0",
     "ioredis": "^5.5.0",
     "isomorphic-ws": "^5.0.0",
     "jose": "~5.10.0",
