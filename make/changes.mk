@@ -1,10 +1,8 @@
-# Detect changed components from branch commits, index and working tree changes.
-# Prefer origin's main/master merge-base, falling back to local main/master only
-# when no remote base is available. Local default branches may contain unpushed
-# commits that must remain in the topic selection. On main/master, use HEAD~1.
-# Returns component tags: rust cli ffi python node c go apps ci openapi dev
-define detect_changes
-$(shell \
+# Base commit for change detection: origin's main/master merge-base, falling
+# back to local main/master only when no remote base is available. Local default
+# branches may contain unpushed commits that must remain in the topic selection.
+# On main/master, use HEAD~1.
+CHANGE_BASE := $(shell \
   BRANCH=$$(git rev-parse --abbrev-ref HEAD 2>/dev/null); \
   if [ "$$BRANCH" = "main" ] || [ "$$BRANCH" = "master" ]; then \
     BASE=HEAD~1; \
@@ -15,7 +13,19 @@ $(shell \
     done; \
     if [ -z "$$BASE" ]; then BASE=HEAD~1; fi; \
   fi; \
-  CHANGED=$$(git diff --name-only $$BASE HEAD 2>/dev/null; git diff --name-only 2>/dev/null; git diff --cached --name-only 2>/dev/null); \
+  echo "$$BASE")
+
+# Paths that differ from the change base in branch commits, the index or the
+# working tree.
+define changed_paths
+git diff --name-only $(CHANGE_BASE) HEAD 2>/dev/null; git diff --name-only 2>/dev/null; git diff --cached --name-only 2>/dev/null
+endef
+
+# Detect changed components from branch commits, index and working tree changes.
+# Returns component tags: rust cli ffi python node c go apps ci openapi dev
+define detect_changes
+$(shell \
+  CHANGED="$$($(changed_paths))"; \
   if [ -z "$$CHANGED" ]; then exit 0; fi; \
   echo "$$CHANGED" | grep -q '^src/boxlite/' && printf 'rust '; \
   echo "$$CHANGED" | grep -q '^src/shared/' && printf 'rust '; \
@@ -40,6 +50,18 @@ $(shell \
 endef
 
 CHANGED_COMPONENTS := $(sort $(detect_changes))
+
+# Apps paths changed on this branch that still exist.
+CHANGED_APPS_PATHS := $(sort $(shell \
+  $(changed_paths) | grep -E '^apps/' | while IFS= read -r path; do \
+    [ -f "$$path" ] && echo "$$path"; \
+  done))
+
+# Apps TypeScript files among them, relative to apps/.
+CHANGED_APPS_FILES := $(patsubst apps/%,%,$(filter %.ts %.tsx,$(CHANGED_APPS_PATHS)))
+
+# Those under api/ and dashboard/, the apps projects whose format target runs prettier.
+CHANGED_PRETTIER_FILES := $(filter api/% dashboard/%,$(CHANGED_APPS_FILES))
 
 # Map test components to format/lint surfaces.
 # cli doesn't need a separate formatter — cargo fmt --all and clippy --workspace cover it.

@@ -193,8 +193,10 @@ test\:changed\:c:
 test\:changed\:go:
 	@$(MAKE) test:unit:go
 
+# apps/infra and apps/e2e changes run the infrastructure suite alone, as the
+# test workflow does; any other apps/ change runs the workspace matrix.
 test\:changed\:apps:
-	@$(MAKE) test:apps
+	@$(if $(filter-out apps/e2e/% apps/infra/%,$(CHANGED_APPS_PATHS)),$(MAKE) test:apps,$(MAKE) test:apps:infra)
 
 # The Box API contract and the reference server that implements it.
 test\:changed\:openapi:
