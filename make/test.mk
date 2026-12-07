@@ -841,7 +841,7 @@ test\:apps\:secret-server\:integration: _require-secret-test-database
 test\:apps: _ensure-apps-deps dev\:go
 	@echo "🧪 Running apps workspace test matrix..."
 	@$(MAKE) test:apps:infra
-	@cd apps && GOFLAGS=-tags=boxlite_dev yarn nx run-many --target=test --all --parallel=$$(getconf _NPROCESSORS_ONLN) $(if $(FILTER),-- --testNamePattern '$(FILTER)',)
+	@cd apps && GOFLAGS=-tags=boxlite_dev yarn nx run-many --target=test --all --parallel="$${NX_PARALLEL:-$$(getconf _NPROCESSORS_ONLN)}" $(if $(FILTER),-- --testNamePattern '$(FILTER)',)
 
 test\:rest\:inventory: _ensure-apps-deps
 	@cd apps && yarn node ../scripts/test/rest/inventory.mjs
