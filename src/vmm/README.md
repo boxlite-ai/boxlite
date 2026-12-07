@@ -1317,6 +1317,17 @@ writeback. A mapping sees later host rewrites only after a direct write in the
 same range invalidates its pages; a direct read flushes dirty mapped pages and
 keeps the mapping's cached pages. Linux boot tests check coordinated host
 rewrites through an open guest descriptor and read both mappings.
+Mapped writeback uses the requested file offset even when the guest originally
+opened the file with `O_APPEND`. Ordinary writes select atomic append from the
+current request's `O_APPEND` flag, including after guest `F_SETFL` changes.
+Each submitted descriptor prefix appends in one host operation; a short write
+returns its completed byte count. The original host handle stays open through
+permission changes, rename and unlink; writes do not reopen the file.
+If host policy denies clearing `O_APPEND` when opening a handle, ordinary
+append writes remain available, but nonempty positional and mapped writes
+fail with `EPERM` before consuming data. This limitation lasts until close,
+even if the host policy changes. An append-open target of `COPY_FILE_RANGE`
+returns `EBADF`.
 Operations retain host credentials and process umask. CREATE/MKDIR/MKNOD/SYMLINK
 accept each uid/gid only when it is zero or matches the host; other identities
 get EPERM. `FUSE_ALLOW_IDMAP` lets the guest agent's idmapped mounts present

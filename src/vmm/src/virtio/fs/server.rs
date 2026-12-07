@@ -54,8 +54,8 @@ const DIRENT_PADDING: [u8; 8] = [0; 8];
 struct ZCReader<'a>(Reader<'a>);
 
 impl ZeroCopyReader for ZCReader<'_> {
-    fn read_to(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
-        self.0.read_to_at(f, count, off)
+    fn read_to(&mut self, f: &File, count: usize, off: u64, append: bool) -> io::Result<usize> {
+        self.0.read_to_at(f, count, off, append)
     }
 }
 

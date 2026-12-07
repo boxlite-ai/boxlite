@@ -192,6 +192,8 @@ struct HandleData {
     file: File,
     directory: bool,
     writable: bool,
+    append_open: bool,
+    forced_append: bool,
     position: Mutex<()>,
 }
 
@@ -672,6 +674,32 @@ impl PassthroughFs {
         directory: bool,
         writable: bool,
     ) -> io::Result<u64> {
+        // Each handle owns an independently opened description. Normalize it once
+        // before publication so cached writes can use their file offsets.
+        // SAFETY: file owns this descriptor throughout both fcntl calls.
+        let open_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if open_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let append_open = open_flags & libc::O_APPEND != 0;
+        let mut forced_append = false;
+        if append_open {
+            // SAFETY: preserve every status flag except O_APPEND on this private FD.
+            if unsafe {
+                libc::fcntl(
+                    file.as_raw_fd(),
+                    libc::F_SETFL,
+                    open_flags & !libc::O_APPEND,
+                )
+            } < 0
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EPERM) {
+                    return Err(error);
+                }
+                forced_append = true;
+            }
+        }
         let mut state = self.state();
         let handle = next(&mut state.next_handle)?;
         let record = state
@@ -689,6 +717,8 @@ impl PassthroughFs {
                 file,
                 directory,
                 writable,
+                append_open,
+                forced_append,
                 position: Mutex::new(()),
             }),
         );
@@ -1211,7 +1241,7 @@ impl FileSystem for PassthroughFs {
         _lock_owner: Option<u64>,
         delayed_write: bool,
         kill_priv: bool,
-        _flags: u32,
+        flags: u32,
     ) -> io::Result<usize> {
         checked_range(offset, size)?;
         // Writeback arrives without the faulting process's credentials, so it
@@ -1222,7 +1252,11 @@ impl FileSystem for PassthroughFs {
             None
         };
         let data = self.handle(inode, handle, Some(false))?;
-        reader.read_to(&data.file, size as usize, offset)
+        let append = flags & libc::O_APPEND as u32 != 0 && !delayed_write;
+        if data.forced_append && !append && size != 0 {
+            return Err(errno(libc::EPERM));
+        }
+        reader.read_to(&data.file, size as usize, offset, append)
     }
 
     fn readdir<F>(
@@ -1569,6 +1603,9 @@ impl FileSystem for PassthroughFs {
         let length = usize::try_from(len).map_err(|_| errno(libc::EINVAL))?;
         let source = self.handle(inode_in, handle_in, Some(false))?;
         let target = self.handle(inode_out, handle_out, Some(false))?;
+        if target.append_open {
+            return Err(errno(libc::EBADF));
+        }
         let mut input = offset_in as i64;
         let mut output = offset_out as i64;
         // SAFETY: both descriptors and initialized offset pointers remain alive.

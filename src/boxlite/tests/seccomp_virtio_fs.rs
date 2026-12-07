@@ -187,6 +187,65 @@ fn test_vmm_filter_rejects_unsupported_access_arguments() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_vmm_filter_allows_only_append_pwritev2() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
+    let filters = deserialize_binary(&bytes[..]).expect("deserialize embedded filter");
+    let vmm_filter = get_filter(&filters, SeccompRole::Vmm).expect("vmm filter present");
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("append");
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(b"before").unwrap();
+    let parts: [&[u8]; 2] = [b"-", b"after"];
+    let iovecs = parts.map(|part| libc::iovec {
+        iov_base: part.as_ptr().cast_mut().cast(),
+        iov_len: part.len(),
+    });
+    survives_the_filter(vmm_filter, "pwritev2(RWF_APPEND)", || {
+        // SAFETY: both immutable buffers and the owned descriptor outlive the call.
+        let written = unsafe {
+            libc::syscall(
+                libc::SYS_pwritev2,
+                file.as_raw_fd(),
+                iovecs.as_ptr(),
+                iovecs.len(),
+                0 as libc::c_long,
+                0 as libc::c_long,
+                libc::RWF_APPEND,
+            )
+        };
+        if written != 6 {
+            unsafe { libc::_exit(3) };
+        }
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"before-after");
+    for flags in [0, libc::RWF_DSYNC, libc::RWF_APPEND | libc::RWF_DSYNC] {
+        let status = filter_status(vmm_filter, || {
+            // SAFETY: arguments are valid; the installed filter rejects the flags.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pwritev2,
+                    file.as_raw_fd(),
+                    iovecs.as_ptr(),
+                    iovecs.len(),
+                    0 as libc::c_long,
+                    0 as libc::c_long,
+                    flags,
+                );
+            }
+        });
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+            "pwritev2 flags={flags} must trap: status {status}"
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"before-after");
+}
+
 #[test]
 fn test_linux_vmm_profiles_allow_virtio_fs_syscalls() {
     use std::path::Path;
@@ -212,6 +271,25 @@ fn test_linux_vmm_profiles_allow_virtio_fs_syscalls() {
         if profile_name.starts_with("x86_64") {
             required.extend(PASSTHROUGH_SYSCALLS.iter().map(|(name, _)| *name));
             required.push("faccessat2");
+            required.push("pwritev2");
+            let append_rules: Vec<_> = profile["vmm"]["filter"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|rule| rule["syscall"] == "pwritev2")
+                .collect();
+            assert_eq!(
+                append_rules.len(),
+                1,
+                "{profile_name}: one append-only rule"
+            );
+            assert_eq!(
+                append_rules[0]["args"],
+                serde_json::json!([
+                    {"index": 5, "type": "dword", "op": "eq", "val": 16}
+                ]),
+                "{profile_name}: pwritev2 requires exactly RWF_APPEND"
+            );
             for rule in profile["vmm"]["filter"]
                 .as_array()
                 .unwrap()

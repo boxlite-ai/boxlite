@@ -153,11 +153,41 @@ impl Read for Input {
     }
 }
 impl ZeroCopyReader for Input {
-    fn read_to(&mut self, file: &File, count: usize, offset: u64) -> io::Result<usize> {
+    fn read_to(
+        &mut self,
+        file: &File,
+        count: usize,
+        offset: u64,
+        append: bool,
+    ) -> io::Result<usize> {
         let start = self.0.position() as usize;
         let bytes = self.0.get_ref();
         let count = count.min(bytes.len().saturating_sub(start));
-        let written = file.write_at(&bytes[start..start + count], offset)?;
+        let written = if append {
+            use std::os::fd::AsRawFd;
+            let iovec = libc::iovec {
+                iov_base: bytes[start..start + count].as_ptr().cast_mut().cast(),
+                iov_len: count,
+            };
+            // SAFETY: the cursor bytes and descriptor remain alive during append.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pwritev2,
+                    file.as_raw_fd(),
+                    &iovec,
+                    1,
+                    0 as libc::c_long,
+                    0 as libc::c_long,
+                    libc::RWF_APPEND,
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            result as usize
+        } else {
+            file.write_at(&bytes[start..start + count], offset)?
+        };
         self.0.set_position((start + written) as u64);
         Ok(written)
     }

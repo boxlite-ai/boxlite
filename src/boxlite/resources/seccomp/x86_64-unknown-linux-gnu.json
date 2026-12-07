@@ -677,6 +677,18 @@
         "comment": "libkrun: positioned write for block device I/O. Required at steady-state."
       },
       {
+        "syscall": "pwritev2",
+        "comment": "Native virtio-fs atomically appends the current WRITE request through its held descriptor.",
+        "args": [
+          {
+            "index": 5,
+            "type": "dword",
+            "op": "eq",
+            "val": 16
+          }
+        ]
+      },
+      {
         "syscall": "preadv",
         "comment": "libkrun: vectorized positioned read for block device I/O. Required at steady-state."
       },

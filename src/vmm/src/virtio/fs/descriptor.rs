@@ -5,10 +5,10 @@
 // Adapted for BoxLite from boxlite-ai/libkrun commit
 // e12b9b3780ffa8df9f3e1797b217d13453479167,
 // src/devices/src/virtio/descriptor_utils.rs.
-// BoxLite modifications: checked guest-memory views and bounded positioned I/O.
+// BoxLite modifications: checked guest-memory views and bounded positioned/append I/O.
 
-//! Descriptor adapters with bounded, positioned file transfers. virtio-queue's
-//! Reader/Writer do not expose their volatile slices for positioned file I/O.
+//! Descriptor adapters with bounded, positioned and atomic append file transfers.
+//! virtio-queue's Reader/Writer do not expose volatile slices for file I/O.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -207,6 +207,61 @@ impl<'a> Buffers<'a> {
         }
         Ok(total)
     }
+
+    fn append(&mut self, file: &File, count: usize) -> io::Result<usize> {
+        let count = count.min(self.available);
+        if count == 0 {
+            return Ok(0);
+        }
+        let transferred = {
+            let limit = self.slices.len().min(libc::UIO_MAXIOV as usize);
+            let mut guards = Vec::with_capacity(limit);
+            let mut iovecs = Vec::with_capacity(limit);
+            let mut remaining = count;
+            for slice in self.slices.iter().take(limit) {
+                if remaining == 0 {
+                    break;
+                }
+                let length = slice.len().min(remaining);
+                let guard = slice.ptr_guard();
+                iovecs.push(libc::iovec {
+                    iov_base: guard.as_ptr().cast_mut().cast(),
+                    iov_len: length,
+                });
+                guards.push(guard);
+                remaining -= length;
+            }
+            loop {
+                // SAFETY: guards pin every validated guest range until the syscall
+                // returns. Raw pwritev2 takes split offset words even on x86_64.
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_pwritev2,
+                        file.as_raw_fd(),
+                        iovecs.as_ptr(),
+                        iovecs.len(),
+                        0 as libc::c_long,
+                        0 as libc::c_long,
+                        libc::RWF_APPEND,
+                    )
+                };
+                if result >= 0 {
+                    break result as usize;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        };
+        if transferred == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        // A short append completes this request prefix; retrying the suffix
+        // would let another writer split one guest append into separate records.
+        self.advance(transferred)?;
+        Ok(transferred)
+    }
 }
 
 pub struct Reader<'a>(Buffers<'a>);
@@ -232,8 +287,18 @@ impl<'a> Reader<'a> {
     pub fn split_at(&mut self, offset: usize) -> io::Result<Self> {
         self.0.split_at(offset).map(Self)
     }
-    pub fn read_to_at(&mut self, file: &File, count: usize, offset: u64) -> io::Result<usize> {
-        self.0.transfer(file, count, offset, false)
+    pub fn read_to_at(
+        &mut self,
+        file: &File,
+        count: usize,
+        offset: u64,
+        append: bool,
+    ) -> io::Result<usize> {
+        if append {
+            self.0.append(file, count)
+        } else {
+            self.0.transfer(file, count, offset, false)
+        }
     }
 }
 

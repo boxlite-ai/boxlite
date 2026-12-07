@@ -94,11 +94,35 @@ impl Read for Input {
     }
 }
 impl ZeroCopyReader for Input {
-    fn read_to(&mut self, file: &File, count: usize, off: u64) -> io::Result<usize> {
+    fn read_to(&mut self, file: &File, count: usize, off: u64, append: bool) -> io::Result<usize> {
         let start = self.0.position() as usize;
         let bytes = self.0.get_ref();
         let length = count.min(bytes.len().saturating_sub(start));
-        let written = file.write_at(&bytes[start..start + length], off)?;
+        let written = if append {
+            use std::os::fd::AsRawFd;
+            let iovec = libc::iovec {
+                iov_base: bytes[start..start + length].as_ptr().cast_mut().cast(),
+                iov_len: length,
+            };
+            // SAFETY: the cursor bytes and descriptor remain alive during append.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pwritev2,
+                    file.as_raw_fd(),
+                    &iovec,
+                    1,
+                    0 as libc::c_long,
+                    0 as libc::c_long,
+                    libc::RWF_APPEND,
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            result as usize
+        } else {
+            file.write_at(&bytes[start..start + length], off)?
+        };
         self.0.set_position((start + written) as u64);
         Ok(written)
     }
@@ -161,6 +185,130 @@ fn create(fs: &AggregateFs, parent: u64, name: &CStr) -> (u64, u64) {
         )
         .unwrap();
     (entry.inode, handle.unwrap())
+}
+
+#[test]
+fn append_handle_rejects_positioned_writes_when_setfl_is_denied() {
+    let (done, completion) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let dir = Directory::new();
+        let path = dir.0.join("file");
+        fs::write(&path, b"before").unwrap();
+        let fs = dir.backend();
+        let (rw, _, _) = roots(&fs);
+        let inode = lookup(&fs, rw, c"file");
+        // Only this disposable thread denies fcntl(F_SETFL); all other calls
+        // retain their real host behavior. No TSYNC or process-wide filter.
+        let mut instructions = [
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 3,
+                k: libc::SYS_fcntl as u32,
+            },
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 24,
+            },
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: libc::F_SETFL as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            },
+        ];
+        let program = libc::sock_fprog {
+            len: instructions.len() as u16,
+            filter: instructions.as_mut_ptr(),
+        };
+        // SAFETY: the filter reads syscall number and argument 1 from seccomp_data;
+        // its program remains alive through installation and affects this thread.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    0,
+                    &program
+                ),
+                0
+            );
+        }
+        let handle = open(&fs, inode, libc::O_RDWR | libc::O_APPEND);
+        let mut input = Input(Cursor::new(b"!".to_vec()));
+        assert_eq!(
+            fs.write(
+                ctx(),
+                inode,
+                handle,
+                &mut input,
+                1,
+                0,
+                None,
+                false,
+                false,
+                libc::O_APPEND as u32
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"before!");
+        for (delayed, flags) in [(false, 0), (true, libc::O_APPEND as u32)] {
+            let mut input = Input(Cursor::new(b"bad".to_vec()));
+            error(
+                fs.write(
+                    ctx(),
+                    inode,
+                    handle,
+                    &mut input,
+                    3,
+                    0,
+                    None,
+                    delayed,
+                    false,
+                    flags,
+                ),
+                libc::EPERM,
+            );
+            assert_eq!(
+                input.0.position(),
+                0,
+                "rejection must not consume the reader"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"before!");
+            assert_eq!(fs::metadata(&path).unwrap().len(), 7);
+        }
+        fs.release(ctx(), inode, 0, handle, false, false, None)
+            .unwrap();
+        drop(fs);
+        drop(dir);
+        done.send(()).unwrap();
+    });
+    completion
+        .recv_timeout(Duration::from_secs(5))
+        .expect("filtered thread must finish");
+    worker.join().unwrap();
 }
 
 #[test]
@@ -1440,14 +1588,20 @@ fn parity_privilege_clearing_write_drops_fsetid_through_io_and_restores_on_error
         }
     }
     impl ZeroCopyReader for RacingInput<'_> {
-        fn read_to(&mut self, file: &File, count: usize, offset: u64) -> io::Result<usize> {
+        fn read_to(
+            &mut self,
+            file: &File,
+            count: usize,
+            offset: u64,
+            append: bool,
+        ) -> io::Result<usize> {
             *self.entered = true;
             assert_eq!(parity_thread_caps() & CAP_FSETID, 0);
             // Reintroduce setuid inside the write interval: pre-write chmod alone
             // cannot clear this bit. The real write must run without CAP_FSETID.
             fs::set_permissions(self.path, fs::Permissions::from_mode(0o4755))?;
             self.input
-                .read_to(self.readonly.unwrap_or(file), count, offset)
+                .read_to(self.readonly.unwrap_or(file), count, offset, append)
         }
     }
     let dir = Directory::new();
