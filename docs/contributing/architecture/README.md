@@ -264,7 +264,9 @@ described in [Security](../../concepts/security.md).
 
 On Linux, `bwrap` user-namespace capability probing (`src/boxlite/src/jailer/bwrap.rs`) uses a
 double-checked lock to singleflight concurrent cold starts, caching only successful probes so
-failed probes remain retryable.
+failed probes remain retryable. Each probe subprocess runs with a 5-second timeout; on timeout,
+the child is killed and reaped and the lock is released with a retryable error so waiting callers
+can re-probe.
 
 **Source:** `src/boxlite/src/jailer/`
 

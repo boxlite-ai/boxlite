@@ -31,10 +31,12 @@
 use crate::runtime::advanced_options::SecurityOptions;
 use crate::runtime::layout::FilesystemLayout;
 use crate::util::{HostDiagnostic, find_binary};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 /// Cached path to the bwrap binary (system or bundled).
 ///
@@ -94,6 +96,12 @@ pub fn is_available() -> bool {
 
 static USERNS_VERIFIED: AtomicBool = AtomicBool::new(false);
 static USERNS_PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+const USERNS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const USERNS_PROBE_INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const USERNS_PROBE_MAX_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const USERNS_PROBE_STDERR_LIMIT: usize = 64 * 1024;
+const USERNS_PROBE_STDERR_GRACE: Duration = Duration::from_millis(50);
 
 /// Probe whether bwrap can create user namespaces, caching only success.
 ///
@@ -156,15 +164,111 @@ fn probe_user_namespace() -> Result<(), HostDiagnostic> {
         }
     };
 
-    // Probe the selected bwrap binary
-    let output = Command::new(bwrap_path)
-        .args(["--unshare-user", "--ro-bind", "/", "/", "--", "true"])
-        .output();
+    // Probe the selected bwrap binary with a bounded wait so a hung child
+    // cannot hold USERNS_PROBE_LOCK indefinitely.
+    let mut cmd = Command::new(bwrap_path);
+    cmd.args(["--unshare-user", "--ro-bind", "/", "/", "--", "true"]);
+    probe_bwrap_command(cmd, bwrap_path, clone_errno, USERNS_PROBE_TIMEOUT)
+}
 
-    match output {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => {
-            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+enum ProbeOutput {
+    Exited { status: ExitStatus, stderr: String },
+    TimedOut,
+}
+
+fn spawn_stderr_reader(mut stderr: ChildStderr) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if let Err(err) = std::thread::Builder::new()
+        .name("bwrap-probe-stderr".to_string())
+        .spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remaining = USERNS_PROBE_STDERR_LIMIT.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured.extend_from_slice(&buf[..n.min(remaining)]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(captured);
+        })
+    {
+        tracing::warn!(error = %err, "Failed to spawn bwrap probe stderr reader");
+    }
+    rx
+}
+
+fn kill_and_reap(child: &mut Child) {
+    if let Err(err) = child.kill()
+        && err.kind() != std::io::ErrorKind::InvalidInput
+    {
+        tracing::warn!(error = %err, "Failed to kill timed-out bwrap probe child");
+    }
+    if let Err(err) = child.wait() {
+        tracing::warn!(error = %err, "Failed to reap timed-out bwrap probe child");
+    }
+}
+
+fn run_probe_command(mut cmd: Command, timeout: Duration) -> std::io::Result<ProbeOutput> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_rx = child.stderr.take().map(spawn_stderr_reader);
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_interval = USERNS_PROBE_INITIAL_POLL_INTERVAL;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = if status.success() {
+                    String::new()
+                } else {
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(USERNS_PROBE_STDERR_GRACE);
+                    stderr_rx
+                        .and_then(|rx| rx.recv_timeout(wait).ok())
+                        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+                        .unwrap_or_default()
+                };
+                return Ok(ProbeOutput::Exited { status, stderr });
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_and_reap(&mut child);
+                    return Ok(ProbeOutput::TimedOut);
+                }
+                let remaining = deadline - now;
+                std::thread::sleep(remaining.min(poll_interval));
+                poll_interval = (poll_interval * 2).min(USERNS_PROBE_MAX_POLL_INTERVAL);
+            }
+            Err(err) => {
+                kill_and_reap(&mut child);
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn probe_bwrap_command(
+    cmd: Command,
+    bwrap_path: &Path,
+    clone_errno: Option<i32>,
+    timeout: Duration,
+) -> Result<(), HostDiagnostic> {
+    match run_probe_command(cmd, timeout) {
+        Ok(ProbeOutput::Exited { status, .. }) if status.success() => Ok(()),
+        Ok(ProbeOutput::Exited { stderr, .. }) => {
             let bwrap_source = if is_system_bwrap(bwrap_path) {
                 "system"
             } else {
@@ -175,6 +279,22 @@ fn probe_user_namespace() -> Result<(), HostDiagnostic> {
                 bwrap_source,
                 bwrap_path,
                 &stderr,
+            ))
+        }
+        Ok(ProbeOutput::TimedOut) => {
+            let bwrap_source = if is_system_bwrap(bwrap_path) {
+                "system"
+            } else {
+                "bundled"
+            };
+            Err(HostDiagnostic::new(
+                "The sandbox could not be initialized on this host.",
+                format!(
+                    "bwrap --unshare-user probe timed out after {}ms ({} bwrap at {}); child killed",
+                    timeout.as_millis(),
+                    bwrap_source,
+                    bwrap_path.display(),
+                ),
             ))
         }
         Err(e) => Err(HostDiagnostic::new(
@@ -843,6 +963,118 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(verified.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn user_namespace_probe_timeout_kills_reaps_and_unblocks_follower() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("child.pid");
+        let verified = Arc::new(AtomicBool::new(false));
+        let probe_lock = Arc::new(Mutex::new(()));
+
+        let (leader_tx, leader_rx) = mpsc::channel();
+        let leader_verified = Arc::clone(&verified);
+        let leader_lock = Arc::clone(&probe_lock);
+        let leader_pid_file = pid_file.clone();
+        let leader = std::thread::spawn(move || {
+            let result = verify_user_namespace(&leader_verified, &leader_lock, || {
+                let mut cmd = Command::new("sh");
+                cmd.args([
+                    "-c",
+                    r#"printf '%s\n' "$$" > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 15"#,
+                    "_",
+                    leader_pid_file.to_str().expect("utf-8 pid path"),
+                ]);
+                probe_bwrap_command(cmd, Path::new("bwrap"), None, Duration::from_millis(150))
+            });
+            let _ = leader_tx.send(result);
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        let child_pid: u32 = loop {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file) {
+                break contents.trim().parse().expect("valid child pid");
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "hanging probe child never started"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let (follower_tx, follower_rx) = mpsc::channel();
+        let follower_verified = Arc::clone(&verified);
+        let follower_lock = Arc::clone(&probe_lock);
+        let follower = std::thread::spawn(move || {
+            let result = verify_user_namespace(&follower_verified, &follower_lock, || {
+                probe_bwrap_command(
+                    Command::new("true"),
+                    Path::new("bwrap"),
+                    None,
+                    Duration::from_secs(5),
+                )
+            });
+            let _ = follower_tx.send(result);
+        });
+
+        let leader_result = leader_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked leader did not time out and release probe lock within 2s");
+        let diag = leader_result.expect_err("hung leader probe must return a retryable error");
+        assert!(
+            diag.operator().contains("bwrap") && diag.operator().contains("timed out"),
+            "unexpected timeout diagnostic: {}",
+            diag.operator()
+        );
+        crate::util::assert_client_safe(&diag.client, "test-box");
+
+        let follower_result = follower_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("follower did not acquire probe lock after leader timeout");
+        follower_result.expect("follower retry probe must succeed");
+
+        leader.join().expect("leader thread panicked");
+        follower.join().expect("follower thread panicked");
+
+        assert!(verified.load(Ordering::Acquire));
+        verify_user_namespace(&verified, &probe_lock, || {
+            panic!("successful follower probe must be cached")
+        })
+        .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{child_pid}")).exists(),
+            "timed-out child process {child_pid} was not killed and reaped"
+        );
+    }
+
+    #[test]
+    fn user_namespace_probe_drains_large_stderr_without_deadlock() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"head -c 131072 /dev/zero | tr '\0' 'x' >&2; exit 1"#,
+        ]);
+
+        let diag = probe_bwrap_command(cmd, Path::new("bwrap"), None, Duration::from_secs(5))
+            .expect_err("failing probe must return diagnostic");
+        assert!(
+            !diag.operator().contains("timed out"),
+            "stderr output caused false timeout: {}",
+            diag.operator()
+        );
+        assert!(
+            diag.operator().contains("bwrap stderr: xxx"),
+            "expected captured stderr in diagnostic: {}",
+            diag.operator()
+        );
+        assert!(
+            diag.operator().len() <= USERNS_PROBE_STDERR_LIMIT + 4096,
+            "diagnostic stderr was not capped: {} bytes",
+            diag.operator().len()
+        );
+        crate::util::assert_client_safe(&diag.client, "test-box");
     }
 
     #[test]
