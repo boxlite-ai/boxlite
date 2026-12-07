@@ -24,7 +24,7 @@ impl ExecutionService for ExitRecoveryGuest {
         &self,
         _: Request<ExecRequest>,
     ) -> Result<Response<Self::ExecStreamStream>, Status> {
-        Err(Status::unimplemented("exec_stream"))
+        panic!("recovering an execution must not start a command");
     }
 
     async fn list_executions(

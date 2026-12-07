@@ -125,13 +125,12 @@ impl ExecutionInterface {
         let (response, stream) = match self.try_exec_stream(&request, &shutdown_token).await? {
             Some((started, stream)) => (started, Some(stream)),
             None => {
-                let response = tokio::select! {
-                    biased;
-                    _ = shutdown_token.cancelled() => {
-                        return Err(BoxliteError::Stopped("Exec cancelled during shutdown".into()));
-                    }
-                    response = self.client.exec(request) => response?,
-                };
+                if shutdown_token.is_cancelled() {
+                    return Err(BoxliteError::Stopped(
+                        "Exec cancelled during shutdown".into(),
+                    ));
+                }
+                let response = self.client.exec(request).await?;
                 (response.into_inner(), None)
             }
         };
@@ -207,28 +206,22 @@ impl ExecutionInterface {
         request: &ExecRequest,
         shutdown_token: &CancellationToken,
     ) -> BoxliteResult<Option<(ExecResponse, Streaming<ExecStreamResponse>)>> {
-        let stream = tokio::select! {
-            biased;
-            _ = shutdown_token.cancelled() => {
-                return Err(BoxliteError::Stopped("Exec cancelled during shutdown".into()));
-            }
-            response = self.client.exec_stream(request.clone()) => response,
-        };
-        let mut stream = match stream {
+        // Check cancellation before dispatching; an in-flight start RPC must
+        // finish its handshake so a live detached Box is not left with an
+        // unregistered process.
+        if shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Exec cancelled during shutdown".into(),
+            ));
+        }
+        let mut stream = match self.client.exec_stream(request.clone()).await {
             Ok(response) => response.into_inner(),
             Err(status) if status.code() == Code::Unimplemented => return Ok(None),
             Err(status) => return Err(status.into()),
         };
         // An old peer can report Unimplemented in headers or trailers. Never
         // retry after Started, or after any other error: exec is not idempotent.
-        let frame = tokio::select! {
-            biased;
-            _ = shutdown_token.cancelled() => {
-                return Err(BoxliteError::Stopped("Exec cancelled during shutdown".into()));
-            }
-            frame = stream.message() => frame,
-        };
-        match frame {
+        match stream.message().await {
             Ok(Some(ExecStreamResponse {
                 event: Some(ExecStreamEvent::Started(started)),
             })) => Ok(Some((started, stream))),
@@ -522,11 +515,14 @@ impl ExecProtocol {
                         }
                         break (None, false);
                     }
-                    Some(ExecStreamEvent::Started(_)) | None => {
+                    Some(ExecStreamEvent::Started(_)) => {
                         break (
                             Some("ExecStream received an unexpected frame".into()),
                             false,
                         );
+                    }
+                    None => {
+                        tracing::debug!(%execution_id, "ignoring unknown ExecStream event");
                     }
                 },
                 Ok(None) => {

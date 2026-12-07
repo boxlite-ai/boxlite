@@ -514,19 +514,24 @@ stdout/stderr output, and exit status share a single gRPC stream:
 
 If the guest returns `Code::Unimplemented` in response headers or before the
 `started` frame, the host falls back to `Exec` + `Attach` + `Wait` for legacy
-guests; once `started` has arrived, `Exec` is never replayed. If the stream
-ends at EOF or fails with a transport error (other than `Code::Unimplemented`)
-before an exit status has been received, the host recovers the exit status via
-`Wait` by `execution_id`. Existing sessions (`Attach` / `Wait`) and dropping
-both output receivers on `ExecStream` still release the single guest output
-reader lease while keeping `Wait` active.
+guests; if the stream ends at EOF or fails with any other error before
+`started`, `exec()` fails directly without replaying `Exec` or calling `Wait`.
+Once `started` arrives with an `execution_id`, `Exec` is never replayed and
+unknown `oneof` frames are ignored for forward compatibility; if the stream then
+ends at EOF or fails with a non-`Code::Unimplemented` transport error before an
+exit status is received, the host recovers the exit status via `Wait` by
+`execution_id`. Existing sessions (`Attach` / `Wait`) and dropping both output
+receivers on `ExecStream` release the single guest output reader lease while
+keeping `Wait` active.
 
 The host opens the `SendInput` stream only when stdin first receives data or its
 sender closes. Closing stdin without writing still sends an explicit EOF frame.
 Read-only attaches never open `SendInput`. The host drives stdin alongside
-`ExecStream` (or `Wait` on fallback/existing sessions) in one task, and neither
-`ProcessExited` nor `Wait` stops stdin forwarding: descendants may still be
-using stdin after the leader process exits.
+`ExecStream` (or `Wait` on fallback/existing sessions) in one task: an
+already-open `SendInput` stream keeps forwarding to descendants holding stdin
+after the leader process exits (neither `ProcessExited` nor `Wait` stops it),
+whereas once output also closes and the guest moves the session to `Retained`, a
+lazily opened `SendInput` stream is rejected.
 
 Before starting a container command, the guest checks the init process's exit
 slot in memory. The reaper fills that slot before the exit action writes the

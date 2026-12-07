@@ -1002,23 +1002,51 @@ async fn exec_stream_empty_execution_id_errors() {
 }
 
 #[tokio::test]
-async fn exec_stream_unexpected_started_or_empty_frame_ends_without_recovery() {
-    for frame in [
-        Ok(ExecStreamResponse {
-            event: Some(ExecStreamEvent::Started(ExecResponse::default())),
+async fn exec_stream_unexpected_started_ends_without_recovery_and_unknown_event_is_ignored() {
+    // Subcase 1: duplicate Started after handshake ends without Wait recovery.
+    let mut fixture = RpcFixture::with_exec_stream(true).await;
+    let (mut exec, frames) = fixture.begin_stream().await;
+    send_frame(&frames, ExecStreamEvent::Started(ExecResponse::default()));
+    assert_eq!(
+        within_deadline(exec.stderr_rx.recv()).await.as_deref(),
+        Some("ExecStream received an unexpected frame")
+    );
+    assert!(within_deadline(exec.result_rx.recv()).await.is_none());
+    assert!(fixture.waits.try_recv().is_err());
+
+    // Subcase 2: unknown event (None) is ignored and subsequent Output/Exit succeed.
+    let mut fixture = RpcFixture::with_exec_stream(true).await;
+    let (mut exec, frames) = fixture.begin_stream().await;
+    frames.send(Ok(ExecStreamResponse { event: None })).unwrap();
+    send_frame(
+        &frames,
+        ExecStreamEvent::Output(ExecOutput {
+            event: Some(exec_output::Event::Stdout(boxlite_shared::Stdout {
+                data: b"after-unknown".to_vec(),
+                ..Default::default()
+            })),
         }),
-        Ok(ExecStreamResponse { event: None }),
-    ] {
-        let mut fixture = RpcFixture::with_exec_stream(true).await;
-        let (mut exec, frames) = fixture.begin_stream().await;
-        frames.send(frame).unwrap();
-        assert_eq!(
-            within_deadline(exec.stderr_rx.recv()).await.as_deref(),
-            Some("ExecStream received an unexpected frame")
-        );
-        assert!(within_deadline(exec.result_rx.recv()).await.is_none());
-        assert!(fixture.waits.try_recv().is_err());
-    }
+    );
+    send_frame(
+        &frames,
+        ExecStreamEvent::Exit(WaitResponse {
+            exit_code: 7,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        within_deadline(exec.stdout_rx.recv()).await.as_deref(),
+        Some("after-unknown")
+    );
+    assert!(within_deadline(exec.stdout_rx.recv()).await.is_none());
+    assert_eq!(
+        within_deadline(exec.result_rx.recv())
+            .await
+            .unwrap()
+            .exit_code,
+        7
+    );
+    assert!(fixture.waits.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -1049,27 +1077,55 @@ async fn exec_stream_eof_without_exit_recovers_via_wait() {
 }
 
 #[tokio::test]
-async fn exec_stream_cancels_before_started_and_during_run_sends_sentinel() {
-    // Subcase 1: shutdown cancelled before Started frame arrives.
+async fn exec_stream_shutdown_cancellation_behavior() {
+    // Subcase 1: pre-cancelled shutdown_token fails before dispatching any RPC.
+    let mut fixture = RpcFixture::with_exec_stream(true).await;
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let err = match within_deadline(
+        fixture
+            .interface
+            .exec(BoxCommand::new("pre-cancelled"), shutdown),
+    )
+    .await
+    {
+        Ok(_) => panic!("expected shutdown cancellation error before dispatch"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, BoxliteError::Stopped(_)));
+    assert!(fixture.streams.try_recv().is_err());
+    assert!(fixture.execs.try_recv().is_err());
+
+    // Subcase 2: shutdown cancelled while exec_stream handshake is in flight
+    // completes Started, returns real execution_id, and sends -1 sentinel.
     let mut fixture = RpcFixture::with_exec_stream(true).await;
     let mut interface = fixture.interface.clone();
     let shutdown = CancellationToken::new();
     let exec_shutdown = shutdown.clone();
     let exec_task = tokio::spawn(async move {
         interface
-            .exec(BoxCommand::new("cancel-before-started"), exec_shutdown)
+            .exec(BoxCommand::new("cancel-in-flight"), exec_shutdown)
             .await
     });
-    let (_, _frames) = within_deadline(fixture.streams.recv()).await.unwrap();
+    let (_, frames) = within_deadline(fixture.streams.recv()).await.unwrap();
     shutdown.cancel();
-    let err = match within_deadline(exec_task).await.unwrap() {
-        Ok(_) => panic!("expected shutdown cancellation error before started"),
-        Err(err) => err,
-    };
-    assert!(matches!(err, BoxliteError::Stopped(_)));
+    send_frame(
+        &frames,
+        ExecStreamEvent::Started(ExecResponse {
+            execution_id: "in-flight-id".into(),
+            ..Default::default()
+        }),
+    );
+    let mut exec = within_deadline(exec_task).await.unwrap().unwrap();
+    assert_eq!(exec.execution_id, "in-flight-id");
+    let result = within_deadline(exec.result_rx.recv()).await.unwrap();
+    assert_eq!(result.exit_code, -1);
+    assert!(result.error_message.is_none());
+    assert!(within_deadline(exec.result_rx.recv()).await.is_none());
     assert!(fixture.execs.try_recv().is_err());
+    assert!(fixture.waits.try_recv().is_err());
 
-    // Subcase 2: shutdown cancelled while stream is running sends -1 sentinel.
+    // Subcase 3: shutdown cancelled while stream is running sends -1 sentinel.
     let mut fixture = RpcFixture::with_exec_stream(true).await;
     let mut interface = fixture.interface.clone();
     let shutdown = CancellationToken::new();
@@ -1093,6 +1149,28 @@ async fn exec_stream_cancels_before_started_and_during_run_sends_sentinel() {
     assert_eq!(result.exit_code, -1);
     assert!(result.error_message.is_none());
     assert!(within_deadline(exec.result_rx.recv()).await.is_none());
+
+    // Subcase 4: shutdown cancelled before Unimplemented fallback skips legacy exec.
+    let mut fixture = RpcFixture::with_exec_stream(true).await;
+    let mut interface = fixture.interface.clone();
+    let shutdown = CancellationToken::new();
+    let exec_shutdown = shutdown.clone();
+    let exec_task = tokio::spawn(async move {
+        interface
+            .exec(BoxCommand::new("cancel-before-fallback"), exec_shutdown)
+            .await
+    });
+    let (_, frames) = within_deadline(fixture.streams.recv()).await.unwrap();
+    shutdown.cancel();
+    frames
+        .send(Err(Status::unimplemented("legacy guest")))
+        .unwrap();
+    let err = match within_deadline(exec_task).await.unwrap() {
+        Ok(_) => panic!("expected shutdown cancellation error before fallback"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, BoxliteError::Stopped(_)));
+    assert!(fixture.execs.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -1182,5 +1260,108 @@ async fn exec_stream_transport_error_after_started_recovers_via_wait_without_rep
         11
     );
     assert!(fixture.execs.try_recv().is_err());
+    assert!(fixture.waits.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn exec_stream_started_exec_error_maps_without_fallback_or_wait() {
+    let mut fixture = RpcFixture::with_exec_stream(true).await;
+    let mut interface = fixture.interface.clone();
+    let exec_task = tokio::spawn(async move {
+        interface
+            .exec(BoxCommand::new("bad-user"), CancellationToken::new())
+            .await
+    });
+    let (_, frames) = within_deadline(fixture.streams.recv()).await.unwrap();
+    send_frame(
+        &frames,
+        ExecStreamEvent::Started(ExecResponse {
+            execution_id: String::new(),
+            error: Some(boxlite_shared::ExecError {
+                reason: "invalid_argument".into(),
+                detail: "User 'nobody-here' not found".into(),
+            }),
+            ..Default::default()
+        }),
+    );
+    let err = match within_deadline(exec_task).await.unwrap() {
+        Ok(_) => panic!("expected invalid_argument error from Started"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        BoxliteError::InvalidArgument(ref msg) if msg == "User 'nobody-here' not found"
+    ));
+    assert!(fixture.execs.try_recv().is_err());
+    assert!(fixture.waits.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn exec_stream_empty_output_finished_and_post_process_exited_eof_or_shutdown() {
+    // Subcase 1: empty diagnostic OutputFinished closes stdout/stderr cleanly,
+    // and EOF after ProcessExited does not duplicate result or trigger Wait.
+    let mut fixture = RpcFixture::with_exec_stream(true).await;
+    let (mut exec, frames) = fixture.begin_stream().await;
+    send_frame(
+        &frames,
+        ExecStreamEvent::OutputFinished(boxlite_shared::ExecStreamOutputFinished {
+            diagnostic: String::new(),
+        }),
+    );
+    assert!(within_deadline(exec.stdout_rx.recv()).await.is_none());
+    assert!(within_deadline(exec.stderr_rx.recv()).await.is_none());
+    send_frame(
+        &frames,
+        ExecStreamEvent::ProcessExited(WaitResponse {
+            exit_code: 5,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        within_deadline(exec.result_rx.recv())
+            .await
+            .unwrap()
+            .exit_code,
+        5
+    );
+    drop(frames);
+    assert!(within_deadline(exec.result_rx.recv()).await.is_none());
+    assert!(fixture.waits.try_recv().is_err());
+
+    // Subcase 2: shutdown after ProcessExited does not send a duplicate -1 sentinel.
+    let mut fixture = RpcFixture::with_exec_stream(true).await;
+    let mut interface = fixture.interface.clone();
+    let shutdown = CancellationToken::new();
+    let exec_shutdown = shutdown.clone();
+    let exec_task = tokio::spawn(async move {
+        interface
+            .exec(BoxCommand::new("exited-then-shutdown"), exec_shutdown)
+            .await
+    });
+    let (_, frames) = within_deadline(fixture.streams.recv()).await.unwrap();
+    send_frame(
+        &frames,
+        ExecStreamEvent::Started(ExecResponse {
+            execution_id: "exited-id".into(),
+            ..Default::default()
+        }),
+    );
+    let mut exec = within_deadline(exec_task).await.unwrap().unwrap();
+    send_frame(
+        &frames,
+        ExecStreamEvent::ProcessExited(WaitResponse {
+            exit_code: 0,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        within_deadline(exec.result_rx.recv())
+            .await
+            .unwrap()
+            .exit_code,
+        0
+    );
+    shutdown.cancel();
+    assert!(within_deadline(exec.result_rx.recv()).await.is_none());
     assert!(fixture.waits.try_recv().is_err());
 }
