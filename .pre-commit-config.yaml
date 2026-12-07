@@ -34,7 +34,9 @@ repos:
 
       - id: full-test-matrix
         name: Smart test matrix (changed components only)
-        entry: make test
+        # Git exports GIT_DIR and companions to a hook. Fixtures that spawn git
+        # in a temporary repository must not inherit them.
+        entry: bash scripts/test/without-git-env.sh make test
         language: system
         pass_filenames: false
         verbose: true

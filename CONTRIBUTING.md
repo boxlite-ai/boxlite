@@ -295,6 +295,7 @@ Follow the [Rust style guide](./docs/contributing/development/rust-style.md), wh
 - `make test`, `make lint` and `make lint:fix` compare topic commits against `origin/main` (or `origin/master`), falling back to local `main`/`master` when no remote merge-base is available. Runs on `main`/`master` compare against `HEAD~1`; staged and tracked working-tree changes are always included.
 - Changes to flake files, `Makefile`, `make/`, `scripts/`, `tests/scripts/` or the hook configuration select `make test:dev-tools` in pre-push; run it directly with `nix develop -c make test:dev-tools`.
 - Changes confined to `apps/infra/` or `apps/e2e/` run `make test:apps:infra` in pre-push instead of the apps matrix, as the test workflow does; other `apps/` changes run `make test:apps`
+- The `full-test-matrix` pre-push hook runs `make test` through `scripts/test/without-git-env.sh`, so test fixtures that spawn git in a temporary repository do not write into this one
 - Keep functions focused (single responsibility)
 - Add tests for new functionality
 - Update documentation in the same pull request, in the place [Documentation](#documentation) assigns
