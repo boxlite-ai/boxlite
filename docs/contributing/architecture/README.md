@@ -343,7 +343,10 @@ Runs inside the Box, receives commands from host via gRPC.
 
 - `container/`: Builds launch plans and connects process I/O and exit status to guest services.
 - `container/runner/`: Runs inside the single-threaded zygote. Each init or exec takes one successful `clone3` on supported kernels, without an intermediate process. The runner tracks init handles, namespaces, and lifecycle state in memory and manages cgroup v2 placement, resource limits, and teardown. Exec joins init's existing mount namespace without rebuilding its mounts. The guest reaper collects exit status.
-- `storage/`: Filesystem mounts and overlayfs management
+- `storage/`: Filesystem mounts and overlayfs management. Writable container
+  rootfs COW ext4 disks mount with `commit=60,data=writeback` and fall
+  back to default options on `EINVAL`; user block device volumes keep default
+  ext4 durability options.
 - `network.rs`: Brings up loopback and the virtual NIC and applies the configured
   IPv4 address, netmask, and default route using Linux socket ioctls. It leaves
   the device MTU unchanged and needs neither `rtnetlink` nor the `ip` command.
@@ -593,8 +596,13 @@ Host                              Guest (Box)
   │                                 │
 ```
 
-`Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. It can
-also start init for a fresh boot with no user main command or published ports.
+`Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. On the
+guest, `serve_after_bind` initiates the host ready notification synchronously
+via `futures::poll!` and spawns it only if `Pending`, before boot hardening and
+layout preparation. On the host, `GuestInitTask` uses `tokio::try_join!` to
+start the lazy gRPC channel handshake concurrently with assembling the bootstrap
+configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
+init for a fresh boot with no user main command or published ports.
 Attach-before-start leaves init staged for a later `Container.Start`. The host
 falls back to the separate `Guest.Init` and `Container.Init` RPCs only when
 `Guest.Bootstrap` returns `Unimplemented`; it uses `Ping` on that path only if
