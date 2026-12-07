@@ -64,8 +64,12 @@ GHCR publication and GHCR verification without a target stage read the artifact 
 For `verify --ghcr --stage <name>`, declare that stage in the mstage config. Its cloud and name
 select the deployment images to verify in GHCR.
 For publication, use `MSTAGE_ENV_CONFIG` to select the release source's declaration and build context.
-`import-release` imports and verifies the artifacts required by its current declaration;
-an older release lacking a required artifact fails this import. Add `--check-manifest` to check the pins in `BOXLITE_RELEASE_DIGESTS` for the same stage and artifact selection before any registry access.
+`import-release` selects the required images from the target stage and artifact declaration.
+Pass the bare flag `--check-manifest` to validate `BOXLITE_RELEASE_DIGESTS` before any cloud or registry command.
+Supplying a value such as `--check-manifest=true` is a usage error and exits with code `1`.
+
+Both manifest checking and import return `66` when the release manifest omits a required image.
+A malformed digest returns `1`.
 
 Publication audits dependencies and reuses existing images without overwriting them.
 Workflow concurrency serializes the full publication interval for one release;

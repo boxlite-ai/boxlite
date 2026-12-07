@@ -84,6 +84,13 @@ export class ImageAddressError extends Error {
   }
 }
 
+export class MissingImageDigestError extends ImageAddressError {
+  constructor(artifact: string) {
+    super(`Release manifest is missing a digest for ${artifact}`)
+    this.name = 'MissingImageDigestError'
+  }
+}
+
 export const assertTag = (tag: string): string => {
   if (!IMAGE_TAG.test(tag)) {
     throw new ImageAddressError(
@@ -181,7 +188,7 @@ export const releaseImageDigests = (manifest: string, tag: string, requiredArtif
     digestTag(digest)
   }
   for (const artifact of requiredArtifacts) {
-    if (!Object.hasOwn(images, artifact)) throw new ImageAddressError(`Release manifest is missing a digest for ${artifact}`)
+    if (!Object.hasOwn(images, artifact)) throw new MissingImageDigestError(artifact)
   }
   return images
 }
@@ -203,7 +210,7 @@ export const addressesFor = ({
       const address = addressFor({ config, registry, artifact, tag })
       if (!digests) return [artifact, address]
       const digest = digests[artifact]
-      if (digest === undefined) throw new ImageAddressError(`Release manifest is missing a digest for ${artifact}`)
+      if (digest === undefined) throw new MissingImageDigestError(artifact)
       digestTag(digest)
       return [artifact, address.slice(0, address.lastIndexOf(':')) + '@' + digest]
     }),

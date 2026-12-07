@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { writeFile } from 'node:fs/promises'
+import { parseArgs } from 'node:util'
 
 /*
  * `npm run mbuild publish -- --tag <sha> --stage dev`
@@ -19,7 +20,7 @@ import { writeFile } from 'node:fs/promises'
 
 import { loadConfig as loadStageConfig, type StageConfig } from 'mstage/config'
 import { deploymentArtifacts, loadArtifactConfig, loadBuildConfig, onlyArtifact, registryFor, stageIn, type BuildConfig } from '../src/config.ts'
-import { assertTag, ghcrRegistryFor, releaseImageDigests, releaseTagFor, resolveRegistry } from '../src/address.ts'
+import { assertTag, ghcrRegistryFor, MissingImageDigestError, releaseImageDigests, releaseTagFor, resolveRegistry } from '../src/address.ts'
 import { assertPromotable, coordinatesOf, type Coordinates } from '../src/coordinates.ts'
 import {
   AuditFailedError,
@@ -101,8 +102,7 @@ const required = (argv: string[], name: string): string => {
  * stage hold this commit" is a question about all of them. Named, it narrows
  * to that one, which is what lets a workflow give each artifact its own job.
  */
-const narrowed = (config: BuildConfig, argv: string[], deployStage?: string): BuildConfig => {
-  const artifact = option(argv, 'artifact')
+const narrowed = (config: BuildConfig, artifact: string | undefined, deployStage?: string): BuildConfig => {
   if (artifact !== undefined) return onlyArtifact(config, artifact)
   return deployStage ? deploymentArtifacts(config, deployStage) : config
 }
@@ -176,46 +176,65 @@ const log = (line: string): void => void process.stderr.write(`${line}\n`)
 const coordinates = (config: BuildConfig, stage: string): Promise<Coordinates> =>
   coordinatesOf({ stage, kind: registryFor(config, stage).kind, project: stageOf(stage).project, accountId })
 
+const importRelease = async (argv: string[]): Promise<number> => {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      ghcr: { type: 'string' },
+      tag: { type: 'string' },
+      version: { type: 'string' },
+      stage: { type: 'string' },
+      artifact: { type: 'string' },
+      'check-manifest': { type: 'boolean' },
+    },
+  })
+  const { ghcr, stage, tag: sha, version, artifact } = values
+  if (!ghcr) throw new Error('import-release requires --ghcr <owner/repository>')
+  if (!version || !sha) throw new Error('--ghcr requires --version and a full commit SHA')
+  if (!stage) throw new Error('--stage is required')
+  const registry = ghcrRegistryFor(ghcr)
+  const tag = releaseTagFor({ version, sha })
+  const config = loadBuildConfig()
+  stageIn(config, stage)
+  const selected = narrowed(config, artifact, stage)
+  const pins = process.env.BOXLITE_RELEASE_DIGESTS
+  const digests = pins ? releaseImageDigests(pins, tag, Object.keys(selected.artifacts)) : undefined
+  if (values['check-manifest']) {
+    if (!digests) throw new Error('--check-manifest requires BOXLITE_RELEASE_DIGESTS')
+    return 0
+  }
+
+  const target = resolveRegistry({ config, stage, region: regionOf(stage), ...(await coordinates(config, stage)) })
+  for (const outcome of await promote({ config: selected, tag, digests, from: { stage: 'ghcr', registry }, to: { stage, registry: target }, run, log })) {
+    console.log(`${outcome.artifact}=${outcome.address}`)
+  }
+  return 0
+}
+
 const main = async (): Promise<number> => {
   const [command, ...argv] = process.argv.slice(2)
+  if (command === 'import-release') return importRelease(argv)
   const ghcr = option(argv, 'ghcr')
+  const selectedArtifact = option(argv, 'artifact')
   const verifyForStage = command === 'verify' && argv.some((arg) => arg === '--stage' || arg.startsWith('--stage='))
-  const config = ghcr !== undefined && command !== 'import-release' && !verifyForStage
-    ? loadArtifactConfig() : loadBuildConfig()
+  const config = ghcr !== undefined && !verifyForStage ? loadArtifactConfig() : loadBuildConfig()
 
   if (ghcr !== undefined) {
-    if (!['publish', 'verify', 'import-release'].includes(command ?? '')) throw new Error('--ghcr requires publish, verify or import-release')
+    if (command !== 'publish' && command !== 'verify') throw new Error('--ghcr requires publish, verify or import-release')
     if (!option(argv, 'version') || !/^[0-9a-f]{40}$/.test(required(argv, 'tag'))) throw new Error('--ghcr requires --version and a full commit SHA')
     const registry = ghcrRegistryFor(ghcr)
     const tag = tagOf(argv)
-    if (command === 'import-release') {
-      const stage = required(argv, 'stage')
-      stageIn(config, stage)
-      const selected = narrowed(config, argv, stage)
-      const pins = process.env.BOXLITE_RELEASE_DIGESTS
-      const digests = pins ? releaseImageDigests(pins, tag, Object.keys(selected.artifacts)) : undefined
-      if (argv.includes('--check-manifest')) {
-        if (!digests) throw new Error('--check-manifest requires BOXLITE_RELEASE_DIGESTS')
-        return 0
-      }
-      const target = resolveRegistry({ config, stage, region: regionOf(stage), ...(await coordinates(config, stage)) })
-      for (const outcome of await promote({ config: selected, tag, digests, from: { stage: 'ghcr', registry }, to: { stage, registry: target }, run, log })) {
-        console.log(`${outcome.artifact}=${outcome.address}`)
-      }
-    } else {
-      const stage = verifyForStage ? required(argv, 'stage') : undefined
-      if (stage !== undefined) stageIn(config, stage)
-      const options = { config: narrowed(config, argv, stage), stage: 'ghcr', registry, tag, run, log }
-      const outcomes = command === 'publish'
-        ? await publish({ ...options, replace: argv.includes('--replace') })
-        : await verifyPublished(options)
-      for (const outcome of outcomes) console.log(`${outcome.artifact}=${outcome.address}`)
-      const output = option(argv, 'output')
-      if (output && command === 'publish') await writeFile(output, JSON.stringify(outcomes) + '\n')
-    }
+    const stage = verifyForStage ? required(argv, 'stage') : undefined
+    if (stage !== undefined) stageIn(config, stage)
+    const options = { config: narrowed(config, selectedArtifact, stage), stage: 'ghcr', registry, tag, run, log }
+    const outcomes = command === 'publish'
+      ? await publish({ ...options, replace: argv.includes('--replace') })
+      : await verifyPublished(options)
+    for (const outcome of outcomes) console.log(`${outcome.artifact}=${outcome.address}`)
+    const output = option(argv, 'output')
+    if (output && command === 'publish') await writeFile(output, JSON.stringify(outcomes) + '\n')
     return 0
   }
-  if (command === 'import-release') throw new Error('import-release requires --ghcr <owner/repository>')
 
   if (command === 'inspect') {
     const stage = required(argv, 'stage')
@@ -236,7 +255,7 @@ const main = async (): Promise<number> => {
     })
     // The registry is a property of the stage, so it is resolved from the whole
     // config; only what gets built is narrowed.
-    for (const outcome of await publish({ config: narrowed(config, argv), stage, registry, tag, run, log })) {
+    for (const outcome of await publish({ config: narrowed(config, selectedArtifact), stage, registry, tag, run, log })) {
       console.log(`${outcome.artifact}=${outcome.address}`)
     }
     return 0
@@ -257,7 +276,7 @@ const main = async (): Promise<number> => {
       region: regionOf(stage),
       ...(await coordinates(config, stage)),
     })
-    for (const { artifact, address } of await verifyPublished({ config: narrowed(config, argv, stage), stage, registry, tag, run })) {
+    for (const { artifact, address } of await verifyPublished({ config: narrowed(config, selectedArtifact, stage), stage, registry, tag, run })) {
       console.log(`${artifact}=${address}`)
     }
     return 0
@@ -276,7 +295,7 @@ const main = async (): Promise<number> => {
     // reusing the source's would push the promoted image at the wrong one while
     // reporting the right name.
     const outcomes = await promote({
-      config: narrowed(config, argv, toStage),
+      config: narrowed(config, selectedArtifact, toStage),
       tag,
       from: {
         stage: fromStage,
@@ -311,7 +330,7 @@ const main = async (): Promise<number> => {
 const exitCodeFor = (error: unknown): number => {
   if (error instanceof AuditFailedError) return AUDIT_FAILED_EXIT
   if (error instanceof ScanRefusedError) return SCAN_REFUSED_EXIT
-  if (error instanceof NotPublishedError) return NOT_PUBLISHED_EXIT
+  if (error instanceof NotPublishedError || error instanceof MissingImageDigestError) return NOT_PUBLISHED_EXIT
   return 1
 }
 
