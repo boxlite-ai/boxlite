@@ -141,11 +141,19 @@ impl ExecutionState {
         self
     }
 
-    pub(crate) fn live_metadata(&self) -> Option<boxlite_shared::ExecutionInfo> {
-        if self.exit.has_exited() {
-            return None;
+    pub(super) fn metadata(&self) -> Option<&Arc<boxlite_shared::ExecutionInfo>> {
+        self.metadata.as_ref()
+    }
+
+    pub(crate) fn inventory_metadata(&self) -> Option<boxlite_shared::ExecutionInfo> {
+        let mut metadata = self.metadata.as_deref()?.clone();
+        metadata.status = if self.exit.has_exited() {
+            "completed"
+        } else {
+            "running"
         }
-        self.metadata.as_deref().cloned()
+        .into();
+        Some(metadata)
     }
 
     /// Whether a reader is currently streaming this execution's output.
@@ -517,13 +525,11 @@ impl ExecutionState {
         }
     }
 
-    /// Drop every resource owned by an explicitly ephemeral execution.
+    /// Drop process handles, output drains, and forwarding tasks at retirement.
     ///
-    /// Ordinary SDK executions never call this method, so their repeatable wait
-    /// contract remains unchanged. Taking the handle closes any retained stdin,
-    /// stdout/stderr, and PTY controller descriptors even when another state
-    /// clone still exists. Forwarders are aborted because stdin may already have
-    /// moved out of the handle into one of those tasks.
+    /// Retained metadata is independent of these resources. Taking the handle
+    /// closes its descriptors even while another state clone still exists;
+    /// forwarding tasks may own descriptors already taken from the handle.
     pub(super) async fn release_resources(&self) -> bool {
         let (output, input_tasks, output_task, timeout_task) = {
             let mut inner = self.inner.lock().await;
@@ -1119,3 +1125,7 @@ mod idle_reader_regression {
         state.release_resources().await;
     }
 }
+
+#[cfg(test)]
+#[path = "tests/inventory_state.rs"]
+mod inventory_tests;

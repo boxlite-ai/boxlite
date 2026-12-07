@@ -2177,6 +2177,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn execution_inventory_decodes_status_and_rejects_invalid_values() {
+        for (status, expected) in [
+            (None, Some("running")),
+            (Some(serde_json::json!("running")), Some("running")),
+            (Some(serde_json::json!("completed")), Some("completed")),
+            (Some(serde_json::json!("")), None),
+            (Some(serde_json::json!("invalid")), None),
+            (Some(serde_json::Value::Null), None),
+            (Some(serde_json::json!(7)), None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut item = serde_json::json!({
+                "execution_id": "retained-id", "argv": ["pytest", "-q"],
+                "started_at": 123, "tty": true, "is_main_session": false
+            });
+            if let Some(status) = status {
+                item["status"] = status;
+            }
+            let body = serde_json::json!({"executions": [item]}).to_string();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_request_head(&mut stream).await;
+                assert!(
+                    String::from_utf8_lossy(&request)
+                        .starts_with("GET /v1/boxes/box-1/executions ")
+                );
+                write_status_response(&mut stream, &body).await;
+            });
+            let result = rest_box_for(port, "box-1").list_executions().await;
+            server.await.unwrap();
+            match expected {
+                Some(expected) => {
+                    let inventory = result.unwrap();
+                    assert_eq!(inventory[0].status, expected);
+                    assert_eq!(inventory[0].execution_id, "retained-id");
+                    assert_eq!(inventory[0].argv, ["pytest", "-q"]);
+                    assert_eq!(inventory[0].started_at, 123);
+                    assert!(inventory[0].tty);
+                }
+                None => assert!(result.is_err()),
+            }
+        }
+    }
+
     /// Existence is decided by the by-id endpoint, not by the inventory.
     #[tokio::test]
     async fn recovered_get_execution_uses_the_by_id_endpoint() {

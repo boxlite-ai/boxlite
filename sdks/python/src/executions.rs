@@ -1,4 +1,4 @@
-//! Python bindings for the live execution namespace, mirroring the Rust
+//! Python bindings for the execution namespace, mirroring the Rust
 //! `ExecutionsHandle`.
 //!
 //! Listing and recovery never start the box; attaching output keeps the
@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use crate::exec::{PyExecution, PyExecutionInfo};
 use crate::util::map_err;
 
-/// Live execution sessions of one box, reached as `box.executions()`.
+/// Execution inventory and recovery for one box, reached as `box.executions()`.
 #[pyclass(name = "Executions")]
 pub(crate) struct PyExecutions {
     handle: Arc<LiteBox>,
@@ -26,7 +26,7 @@ impl PyExecutions {
 
 #[pymethods]
 impl PyExecutions {
-    /// List live guest executions without starting a stopped box.
+    /// List running and retained completed executions without starting a stopped box.
     fn list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let handle = Arc::clone(&self.handle);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -53,7 +53,7 @@ impl PyExecutions {
         })
     }
 
-    /// Attach to a listed live session without starting the box.
+    /// Attach available output to a listed session without starting the box.
     #[pyo3(signature = (execution_id, stdin=true))]
     fn attach<'py>(
         &self,

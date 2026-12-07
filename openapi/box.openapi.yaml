@@ -1075,15 +1075,21 @@ paths:
       - $ref: "#/components/parameters/boxId"
     get:
       operationId: listExecutions
-      summary: List live executions
+      summary: List retained executions
       description: |
-        Returns the guest registry's live-session snapshot, not a parsed
-        process listing. The main command session is included with
-        `is_main_session: true`; each returned guest execution ID is usable with the
-        existing attach and control endpoints. Sessions are excluded once the
-        guest reaper records their exit, which can lag process exit briefly, and
-        before registry cleanup. Existing wait status/output retention is bounded
-        and is not durable history.
+        Returns the guest registry's published executions with immutable spawn
+        metadata and `status: running | completed`, oldest first. The main
+        command session is included with `is_main_session: true`. Completed
+        includes nonzero and signal exits; use get/wait for the terminal result.
+        Unpublished execution reservations are excluded.
+
+        Completed output is normally retained for five minutes after output
+        settles, followed by fifty-five minutes of terminal metadata. Capacity
+        pressure can shorten these windows and active readers can extend them.
+        Polling does not renew retention, and guest shutdown clears records.
+        List membership does not guarantee attachable output; attach keeps its
+        existing output-unavailable behavior after output retirement. This
+        bounded inventory is not durable execution history.
 
         Listing never starts or resumes a box. Configured and stopped boxes
         answer `{"executions": []}`; paused boxes return an invalid-state
@@ -1091,7 +1097,7 @@ paths:
       tags: [Execution]
       responses:
         "200":
-          description: Live executions, oldest first
+          description: Running and retained completed executions, oldest first
           content:
             application/json:
               schema:
@@ -4537,11 +4543,19 @@ components:
         object as `ExecutionInfo`; the wire schema keeps a distinct name
         because `ExecutionInfo` here is the status shape returned by
         `GET /executions/{exec_id}`.
-      required: [execution_id, argv, started_at, tty, is_main_session]
+        Includes published running sessions and retained completed metadata;
+        completion does not guarantee that output remains available to attach.
+      required: [execution_id, argv, started_at, tty, is_main_session, status]
       properties:
         execution_id:
           type: string
           description: Identifier accepted by attach and kill
+        status:
+          type: string
+          enum: [running, completed]
+          description: |
+            Running until the guest records exit; completed for every terminal
+            outcome, including nonzero and signal exits. Get/wait returns the result.
         argv:
           type: array
           items:

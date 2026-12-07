@@ -236,14 +236,19 @@ async fn execution_control(
             .map(ExecutionControl::Registered);
     }
     drop(registry);
-    // Recovered sessions leave the guest's live inventory the moment they
-    // exit, and a control handle has nothing left to ask then. Watch the exit
-    // now so `GET /executions/{id}` keeps answering with the real code after —
-    // the runner's `watchRecovered` in serve form.
+    // Inventory distinguishes retained completion from a session still running.
+    // Guest calls hold no registry lock and never claim an output reader.
+    let completed = litebox
+        .executions()
+        .list()
+        .await
+        .map_err(|error| error_from_boxlite(&error))?
+        .into_iter()
+        .any(|info| info.execution_id == exec_id && info.status == "completed");
     match litebox.executions().get(exec_id).await {
         Ok(execution) => {
             state
-                .watch_recovered(&canonical, exec_id, execution.clone())
+                .watch_recovered(&canonical, exec_id, execution.clone(), completed)
                 .await;
             Ok(ExecutionControl::Recovered(execution))
         }
@@ -342,6 +347,9 @@ pub(in crate::commands::serve) async fn get_execution(
         Ok(control) => control,
         Err(response) => return response,
     };
+    if let Some(terminal) = state.recovered_terminal(&canonical, &exec_id).await {
+        return terminal_body(exec_id, &terminal);
+    }
     let (status, exit_code) = match &control {
         ExecutionControl::Registered(active) if active.is_done() => {
             ("completed", Some(active.exit_code()))

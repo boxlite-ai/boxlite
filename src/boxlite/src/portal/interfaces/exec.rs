@@ -49,22 +49,38 @@ impl ExecutionInterface {
     }
 
     pub async fn list_executions(&mut self) -> BoxliteResult<Vec<crate::ExecutionInfo>> {
+        // This aggregate has no fixed size bound: live and retained metadata
+        // can exceed tonic's per-message default. Keep other RPC limits intact.
         let response = self
             .client
+            .clone()
+            .max_decoding_message_size(usize::MAX)
             .list_executions(boxlite_shared::ListExecutionsRequest {})
             .await?
             .into_inner();
-        Ok(response
+        response
             .executions
             .into_iter()
-            .map(|info| crate::ExecutionInfo {
-                execution_id: info.execution_id,
-                argv: info.argv,
-                started_at: info.started_at,
-                tty: info.tty,
-                is_main_session: info.is_main_session,
+            .map(|info| {
+                let status = match info.status.as_str() {
+                    "" => "running".to_owned(),
+                    "running" | "completed" => info.status,
+                    _ => {
+                        return Err(BoxliteError::Internal(
+                            "invalid execution inventory status".into(),
+                        ));
+                    }
+                };
+                Ok(crate::ExecutionInfo {
+                    execution_id: info.execution_id,
+                    argv: info.argv,
+                    started_at: info.started_at,
+                    tty: info.tty,
+                    is_main_session: info.is_main_session,
+                    status,
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Controls and wait do not acquire the session's output reader lease.

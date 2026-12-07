@@ -1,9 +1,120 @@
-//! Execution discovery and recovery over a real `boxlite serve` and guest.
+//! Execution discovery and recovery over REST, using loopback fixtures or a real guest.
 
 mod common;
 
 use common::serve::ServeChild;
 use std::process::{Command, Stdio};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_inventory_only_prints_running_executions_in_every_format() {
+    use axum::{Json, Router, routing::get};
+    use boxlite::ExecutionInfo;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    let executions: Vec<_> = [
+        ("live-id", "live-command", "running"),
+        ("completed-id", "finished-command", "completed"),
+    ]
+    .into_iter()
+    .map(|(id, command, status)| ExecutionInfo {
+        execution_id: id.to_string(),
+        argv: vec![command.to_string()],
+        started_at: 1,
+        tty: false,
+        is_main_session: false,
+        status: status.to_string(),
+    })
+    .collect();
+    // Use the production inventory DTO's serializer at the HTTP boundary.
+    let inventory = json!({"executions": executions});
+    let app = Router::new()
+        .route(
+            "/v1/boxes/inventory-box",
+            get(|| async {
+                Json(json!({
+                    "box_id": "inventory-box", "status": "running",
+                    "created_at": "2026-11-05T00:00:00Z",
+                    "updated_at": "2026-11-05T00:00:00Z",
+                    "image": "alpine:latest", "cpus": 1, "memory_mib": 128
+                }))
+            }),
+        )
+        .route(
+            "/v1/boxes/inventory-box/executions",
+            get(move || {
+                let inventory = inventory.clone();
+                async move { Json(inventory) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let raw: Value = http
+        .get(format!("{url}/v1/boxes/inventory-box/executions"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(raw["executions"].as_array().unwrap().len(), 2);
+    assert_eq!(raw["executions"][0]["status"], "running");
+    assert_eq!(raw["executions"][1]["status"], "completed");
+    assert_eq!(raw["executions"][1]["execution_id"], "completed-id");
+    assert_eq!(raw["executions"][1]["argv"], json!(["finished-command"]));
+
+    let home = tempfile::tempdir().unwrap();
+    for (format, args) in [
+        ("table", &["--format", "table"][..]),
+        ("json", &["--format", "json"][..]),
+        ("yaml", &["--format", "yaml"][..]),
+        ("quiet", &["--quiet"][..]),
+    ] {
+        let result = assert_cmd::Command::new(env!("CARGO_BIN_EXE_boxlite"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .arg("--home")
+            .arg(home.path())
+            .args(["--url", &url, "top", "inventory-box"])
+            .args(args)
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .success();
+        let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        assert!(output.contains("live-id"), "{format}: {output}");
+        assert!(!output.contains("completed-id"), "{format}: {output}");
+        assert!(!output.contains("finished-command"), "{format}: {output}");
+        if format == "quiet" {
+            assert_eq!(output, "live-id\n");
+        } else {
+            assert!(output.contains("live-command"), "{format}: {output}");
+        }
+        let structured: Option<Value> = match format {
+            "json" => Some(serde_json::from_str(output).unwrap()),
+            "yaml" => Some(serde_yaml::from_str(output).unwrap()),
+            _ => None,
+        };
+        if let Some(rows) = structured {
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{format}: {output}");
+            assert_eq!(
+                rows[0]["execution_id"],
+                raw["executions"][0]["execution_id"]
+            );
+            assert_eq!(rows[0]["argv"], raw["executions"][0]["argv"]);
+        }
+    }
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
 
 #[test]
 fn execution_inventory_and_recovery_across_cli_processes() {

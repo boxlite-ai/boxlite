@@ -928,14 +928,27 @@ For streaming execution, register callbacks on the returned `CExecutionHandle*`
 with `boxlite_execution_on_stdout`, `boxlite_execution_on_stderr`, and
 `boxlite_execution_on_exit` (see `sdks/c/include/boxlite.h`).
 
-#### Live execution inventory and recovery
+#### Execution inventory and recovery
 
 `boxlite_box_executions_list(box, callback, user_data, out_error)` queues a
 read-only guest query. The callback owns its `CExecutionInfoList`; release it
 with `boxlite_free_execution_info_list`. Each entry contains `execution_id`,
-`argv`/`argc`, Unix-millisecond `started_at`, `tty`,
-and `is_main_session`. Created/stopped boxes return an empty list without starting;
-a paused box returns an invalid-state error.
+`argv`/`argc`, Unix-millisecond `started_at`, `tty`, `is_main_session`, and an
+owned `char *status` (`"running"` or `"completed"`). Completed includes successful,
+failed, and signaled executions; use get/wait for terminal results. The list owns
+each status string; do not free it separately. Created/stopped boxes return an
+empty list without starting; a paused box returns an invalid-state error.
+
+Completed output normally remains for five minutes after output settles, followed
+by fifty-five minutes of terminal metadata. The output cache is bounded to
+64 entries / 8 MiB, and terminal metadata to 1,024 entries / 5 MiB. Pressure can
+evict earlier; active readers can extend retention. These are normal windows,
+not guaranteed minimums. Polling does not renew them, and guest shutdown clears
+the inventory. A listed ID does not guarantee available output; absence does not
+prove that a command never ran.
+
+The appended status pointer changes `CExecutionInfo` array element layout.
+Rebuild callers against matching headers and native libraries, including Go consumers.
 
 Use a returned ID with `boxlite_box_executions_get` for control-only access,
 or `boxlite_box_executions_attach` for stdin/output. Both return an owned

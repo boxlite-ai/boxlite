@@ -14,7 +14,7 @@ use nix::sys::signal::Signal;
 /// command exits — drain the same execs and should wait the same amount.
 pub(crate) const SHUTDOWN_TIMEOUT_MS: u64 = 1000;
 const RETAIN_GRACE: Duration = Duration::from_secs(5 * 60);
-const TOMBSTONE_TTL: Duration = Duration::from_secs(15 * 60);
+const TOMBSTONE_TTL: Duration = Duration::from_secs(55 * 60);
 const MAX_RETAINED_ENTRIES: usize = 64;
 const MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOMBSTONE_ENTRIES: usize = 1024;
@@ -75,6 +75,7 @@ enum ExecutionEntry {
     },
     Tombstone {
         snapshot: TerminalSnapshot,
+        metadata: Option<Arc<boxlite_shared::ExecutionInfo>>,
         expires_at: Instant,
         metadata_bytes: usize,
         last_access: u64,
@@ -137,6 +138,8 @@ fn truncate_diagnostic(message: &str) -> String {
 
 fn tombstone_entry(
     snapshot: TerminalSnapshot,
+    metadata: Option<Arc<boxlite_shared::ExecutionInfo>>,
+    execution_id_capacity: usize,
     expires_at: Instant,
     last_access: u64,
 ) -> ExecutionEntry {
@@ -147,14 +150,26 @@ fn tombstone_entry(
         .reader_failure
         .as_deref()
         .map(truncate_diagnostic);
-    let metadata_bytes = snapshot.exit.error_message.len()
+    // Charge owned buffers and fixed records, excluding allocator/map overhead.
+    // State and tombstone share one immutable metadata allocation per entry.
+    let metadata_bytes = std::mem::size_of::<(String, ExecutionEntry)>()
+        + execution_id_capacity
+        + snapshot.exit.error_message.capacity()
         + snapshot
             .output
             .reader_failure
             .as_ref()
-            .map_or(0, String::len);
+            .map_or(0, String::capacity)
+        + metadata.as_deref().map_or(0, |metadata| {
+            std::mem::size_of::<boxlite_shared::ExecutionInfo>()
+                + metadata.execution_id.capacity()
+                + metadata.status.capacity()
+                + metadata.argv.capacity() * std::mem::size_of::<String>()
+                + metadata.argv.iter().map(String::capacity).sum::<usize>()
+        });
     ExecutionEntry::Tombstone {
         snapshot,
+        metadata,
         expires_at,
         metadata_bytes,
         last_access,
@@ -200,16 +215,23 @@ impl ExecutionRegistry {
         }
     }
 
-    /// A readonly live snapshot. No per-session lock or await is taken while
-    /// holding the registry lock, including the exit-to-retention race window.
+    /// Published running and completed sessions, without taking per-session
+    /// locks, claiming output readers, or renewing retention deadlines or LRU.
     pub(crate) async fn list_executions(&self) -> Vec<boxlite_shared::ExecutionInfo> {
         let inner = self.inner.lock().await;
         let mut executions: Vec<_> = inner
             .entries
             .values()
             .filter_map(|entry| match entry {
-                ExecutionEntry::Live(state) => state.live_metadata(),
-                _ => None,
+                ExecutionEntry::Live(state) | ExecutionEntry::Retained { state, .. } => {
+                    state.inventory_metadata()
+                }
+                ExecutionEntry::Tombstone { metadata, .. } => {
+                    let mut metadata = metadata.as_deref()?.clone();
+                    metadata.status = "completed".into();
+                    Some(metadata)
+                }
+                ExecutionEntry::Reserved { .. } => None,
             })
             .collect();
         executions
@@ -334,9 +356,16 @@ impl ExecutionRegistry {
     pub async fn store_tombstone(&self, execution_id: String, snapshot: TerminalSnapshot) {
         let mut inner = self.inner.lock().await;
         let access = next_access(&mut inner);
+        let id_capacity = execution_id.capacity();
         inner.entries.insert(
             execution_id,
-            tombstone_entry(snapshot, Instant::now() + TOMBSTONE_TTL, access),
+            tombstone_entry(
+                snapshot,
+                None,
+                id_capacity,
+                Instant::now() + TOMBSTONE_TTL,
+                access,
+            ),
         );
         enforce_tombstone_limits(&mut inner);
     }
@@ -374,15 +403,23 @@ impl ExecutionRegistry {
             if inner.is_shutting_down {
                 return false;
             }
-            let Some(ExecutionEntry::Live(state)) = inner.entries.get(execution_id) else {
+            let Some((id, ExecutionEntry::Live(state))) = inner.entries.get_key_value(execution_id)
+            else {
                 return false;
             };
+            let id_capacity = id.capacity();
             let state = state.clone();
             if snapshot.output.reader_failure.is_some() {
                 let access = next_access(&mut inner);
                 inner.entries.insert(
                     execution_id.to_string(),
-                    tombstone_entry(snapshot, Instant::now() + TOMBSTONE_TTL, access),
+                    tombstone_entry(
+                        snapshot,
+                        state.metadata().cloned(),
+                        id_capacity,
+                        Instant::now() + TOMBSTONE_TTL,
+                        access,
+                    ),
                 );
                 enforce_tombstone_limits(&mut inner);
                 vec![state]
@@ -441,9 +478,16 @@ impl ExecutionRegistry {
                     let (id, state, snapshot, bytes, _) = retained.remove(oldest_idle);
                     total_bytes -= bytes;
                     let access = next_access(&mut inner);
+                    let id_capacity = inner.entries.get_key_value(&id).unwrap().0.capacity();
                     inner.entries.insert(
                         id,
-                        tombstone_entry(snapshot, Instant::now() + TOMBSTONE_TTL, access),
+                        tombstone_entry(
+                            snapshot,
+                            state.metadata().cloned(),
+                            id_capacity,
+                            Instant::now() + TOMBSTONE_TTL,
+                            access,
+                        ),
                     );
                     evicted.push(state);
                 }
@@ -484,11 +528,18 @@ impl ExecutionRegistry {
                     _ => None,
                 })
                 .collect();
-            for (id, _, snapshot) in &expired {
+            for (id, state, snapshot) in &expired {
                 let access = next_access(&mut inner);
+                let id_capacity = inner.entries.get_key_value(id).unwrap().0.capacity();
                 inner.entries.insert(
                     id.clone(),
-                    tombstone_entry(snapshot.clone(), now + TOMBSTONE_TTL, access),
+                    tombstone_entry(
+                        snapshot.clone(),
+                        state.metadata().cloned(),
+                        id_capacity,
+                        now + TOMBSTONE_TTL,
+                        access,
+                    ),
                 );
             }
             inner.entries.retain(|_, entry| {
@@ -731,7 +782,7 @@ mod release_tests {
     }
 
     #[tokio::test]
-    async fn inventory_is_live_only_and_keeps_spawn_metadata() {
+    async fn inventory_keeps_published_spawn_metadata() {
         let registry = ExecutionRegistry::new();
         let _reservation = registry.reserve("not-spawned".into()).await.unwrap();
         let mut exits = Vec::new();
@@ -754,6 +805,7 @@ mod release_tests {
                     started_at: 1000 + index as u64,
                     tty,
                     is_main_session,
+                    ..Default::default()
                 },
             );
             assert!(registry.register(id.into(), state).await);
@@ -780,10 +832,10 @@ mod release_tests {
         // not yet transitioned it to retention when the reaper reports exit.
         exits[1].send(Some(ExitStatus::Code(137))).unwrap();
         let after_exit = registry.list_executions().await;
-        assert_eq!(after_exit.len(), 2);
-        assert!(!after_exit
+        assert_eq!(after_exit.len(), 3);
+        assert!(after_exit
             .iter()
-            .any(|info| info.execution_id == "sleep-one"));
+            .any(|info| info.execution_id == "sleep-one" && info.argv == ["sleep", "3600"]));
 
         let snapshot = TerminalSnapshot {
             exit: ExecutionExit {
@@ -805,7 +857,7 @@ mod release_tests {
         };
         assert!(registry.retain("sleep-one", snapshot.clone(), 0).await);
         registry.store_tombstone("finished".into(), snapshot).await;
-        assert_eq!(registry.list_executions().await.len(), 2);
+        assert_eq!(registry.list_executions().await.len(), 3);
         assert!(matches!(
             registry.lookup("sleep-one").await,
             Some(ExecutionLookup::Retained { .. })
@@ -1544,3 +1596,7 @@ mod release_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/inventory.rs"]
+mod inventory_tests;

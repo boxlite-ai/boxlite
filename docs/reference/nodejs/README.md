@@ -348,7 +348,7 @@ Handle to a running or stopped box.
 | `info()` | `() => Promise<JsBoxInfo>` | Get box metadata |
 | `exec()` | `(cmd, args?, env?, tty?) => Promise<JsExecution>` | Execute command |
 | `execSync()` | `(cmd, args?, env?, user?, timeoutSecs?, workingDir?, maxOutputBytes?) => Promise<SyncExecResult>` | Execute non-interactive command synchronously with bounded output (native binding returns `JsSyncExecResult`, exported as `SyncExecResult`) |
-| `executions()` | `() => JsExecutionsHandle` | Live session inventory and recovery; never starts a box |
+| `executions()` | `() => JsExecutionsHandle` | Execution inventory and recovery; never starts a box |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `metrics()` | `() => Promise<JsBoxMetrics>` | Get resource metrics |
 | `export()` | `(dest: string, options?: JsExportOptions \| null) => Promise<string>` | Export a `.boxlite` archive and return its path |
@@ -550,18 +550,18 @@ console.log(`Exit code: ${result.exitCode}`);
 
 ### `JsExecutionsHandle`
 
-Live execution namespace of one box, returned by `box.executions()`. Creating it
+Execution namespace of one box, returned by `box.executions()`. Creating it
 never starts the box.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `list()` | `() => Promise<ExecutionInfo[]>` | List live sessions, including the main command; never starts a box |
+| `list()` | `() => Promise<ExecutionInfo[]>` | List running and retained completed sessions, including the main command; never starts a box |
 | `get(id)` | `(executionId: string) => Promise<JsExecution>` | Recover control without taking the output reader |
-| `attach(id, stdin?)` | `(executionId: string, stdin?: boolean) => Promise<JsExecution>` | Recover streams for a listed live session |
+| `attach(id, stdin?)` | `(executionId: string, stdin?: boolean) => Promise<JsExecution>` | Recover available streams for a listed session |
 
 ```typescript
 for (const execution of await box.executions().list()) {
-  console.log(execution.executionId, execution.isMainSession);
+  console.log(execution.executionId, execution.status, execution.isMainSession);
 }
 ```
 
@@ -666,7 +666,7 @@ interface SimpleBoxOptions {
 | `getInfo()` | `() => Promise<JsBoxInfo>` | Get box info (async) |
 | `exec()` | `(cmd, ...args) => Promise<ExecResult>` | Execute and wait (variadic) |
 | `exec()` | `(cmd, args[], env?, options?) => Promise<ExecResult>` | Execute with `ExecOptions` (set `sync: true` for bounded synchronous fast path) |
-| `executions()` | `() => Executions` | Live session namespace; an uncreated box lists nothing |
+| `executions()` | `() => Executions` | Execution namespace; an uncreated box lists nothing |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `[Symbol.asyncDispose]()` | `() => Promise<void>` | Async disposal |
 
@@ -1144,14 +1144,25 @@ interface ExecutionInfo {
   startedAt: number; // Unix epoch milliseconds
   tty: boolean;
   isMainSession: boolean;
+  status: string; // "running" or "completed"
 }
 ```
 
-The list excludes completed sessions. A created or stopped box returns `[]`
-without starting; a paused box returns an invalid-state error. Use
-`executions().get(executionId)` for independent control, or
-`executions().attach(executionId)` for streams; an existing output reader is a
-conflict.
+The list includes running and retained completed sessions. Completed includes
+successful, failed, and signaled exits; use `executions().get(id)` and `wait()`
+for results. A created or stopped box returns `[]` without starting; a paused
+box returns an invalid-state error.
+
+Completed output normally remains for five minutes after output settles, followed
+by fifty-five minutes of terminal metadata. The output cache is bounded to
+64 entries / 8 MiB, and terminal metadata to 1,024 entries / 5 MiB. Pressure can
+evict earlier; active readers can extend retention. These are normal windows,
+not guaranteed minimums. Polling does not renew them, and guest shutdown clears
+the inventory. Absence does not prove that a command never ran.
+
+Use `executions().get(executionId)` for independent control, or
+`executions().attach(executionId)` for available streams; an existing output
+reader is a conflict. A listed ID may expire and does not guarantee output.
 See the [recovery guide](../../guides/ai-agent-integration.md#recovering-control-after-losing-the-handle)
 for retention semantics.
 

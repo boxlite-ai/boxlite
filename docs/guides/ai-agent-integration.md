@@ -242,9 +242,9 @@ reports `status: running`, the agent can submit its next command to that ID.
 An `Execution` object is a handle, not the process. If the client that started
 a long-running exec crashes, or the connection to a REST server drops, the
 process keeps running inside the box — and the handle that named it is gone.
-`box.executions().list()` closes that gap: it reports the box's live sessions,
-and every id it returns is directly usable with `executions().attach()` and
-`kill()`.
+`box.executions().list()` closes that gap: it reports running and retained
+completed sessions with `status`. Use a discovered ID with `get()` and `wait()`
+to retrieve its terminal result; output attachment depends on output retention.
 
 ```python
 # A new process: no Execution objects survive from the one that started them.
@@ -252,10 +252,11 @@ runtime = boxlite.Boxlite.default()
 box = await runtime.get(box_id)
 
 for session in await box.executions().list():
-    print(session.execution_id, session.argv, session.is_main_session)
+    print(session.execution_id, session.argv, session.status, session.is_main_session)
 
 target = next(
-    s for s in await box.executions().list() if s.argv[:1] == ["pytest"]
+    s for s in await box.executions().list()
+    if s.status == "running" and s.argv[:1] == ["pytest"]
 )
 execution = await box.executions().attach(target.execution_id)
 await execution.kill()
@@ -271,13 +272,15 @@ for start, recovery, attach, and later control requests.
 
 What the list contains, and what it does not:
 
-- **Live sessions only.** A finished execution disappears immediately; the
-  list keeps no completed-session history. Existing handles can still use
-  `wait()`. Guest replay/status normally has a five-minute grace period,
-  followed by a terminal-metadata tombstone for another fifteen minutes.
-  The replay cache is bounded to 64 entries / 8 MiB; tombstones to
-  1,024 entries / 5 MiB, so pressure can evict either earlier. Active readers
-  finish before their replay is retired. None of this survives guest shutdown.
+- **Running and retained completed sessions.** `status` is `running` or
+  `completed`; a recorded exit is completed even before output finishes draining.
+  Completion includes failed and signalled exits; use `get(id).wait()` for the result.
+  After terminal output settles, the guest normally retains output for five minutes,
+  then terminal metadata for another fifty-five minutes. Capacity can evict records
+  earlier; active readers can delay output retirement. The output cache is bounded
+  to 64 entries / 8 MiB and tombstones to 1,024 entries / 5 MiB of charged metadata.
+  Listing does not renew retention, and guest shutdown clears records. Absence
+  does not prove the command never executed; this cache is not durable history.
 - **The main command is included**, with `is_main_session=True`. Its id is the
   container id, the same convention the wire layer uses.
 - **Metadata, not a process listing.** `argv`, `started_at` and `tty`
@@ -290,7 +293,7 @@ What the list contains, and what it does not:
 `executions().get(id)` recovers wait and control without taking the output
 reader. On a REST-backed box it asks the server by ID rather than requiring the
 ID to still appear in the inventory, so a retained terminal session can still be
-recovered. The local runtime verifies the ID against the live guest inventory.
+recovered. The local runtime verifies the ID against the retained guest inventory.
 `executions().attach(id)` also claims the output reader and returns a conflict
 if another reader still owns it. Attach includes output still present in the guest's
 bounded buffer, not durable history. A failed status request is an observation

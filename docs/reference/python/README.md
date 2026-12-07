@@ -374,7 +374,7 @@ Handle to a running or stopped box.
 | `exec()` | `(cmd, args, env, tty) -> Execution` | Execute command (async) |
 | `exec_sync()` | `(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` | Execute non-interactive command synchronously with bounded output (async) |
 | `attach()` | `(execution_id=None, stdin=True) -> Execution` | Follow a running session (async) |
-| `executions()` | `() -> Executions` | Live session inventory and recovery; never boots a box |
+| `executions()` | `() -> Executions` | Execution inventory and recovery; never boots a box |
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `metrics()` | `() -> BoxMetrics` | Get resource usage metrics (async) |
@@ -391,15 +391,13 @@ invalidated by `stop()` raises `StoppedError` if the box was retained. If
 The REST client raises `UnsupportedError` for `include_memory=True` without
 sending an HTTP request.
 
-`executions().list()` returns the box's live sessions, so an execution whose
-handle was lost — a crashed client, a dropped connection — can be named again
-and driven through `executions().attach()` for streams or `executions().get()`
-for a control handle. Call `kill()`, `signal()`, `resize_tty()`, or `wait()` on
-that handle.
-Listing reads the guest's own registry, never boots or resumes a box, and lists
-only unfinished sessions: a finished execution's exit status is read through
-`wait()`. A created or stopped box returns an empty list; a paused box returns
-an invalid-state error. See [`ExecutionInfo`](#boxliteexecutioninfo) for the fields.
+`executions().list()` returns running and retained completed sessions, so an
+execution whose handle was lost can be discovered by its guest ID.
+Use `executions().get()` for a control handle and `wait()` for its result;
+use `executions().attach()` when retained output is available.
+Listing reads the guest's own registry and never boots or resumes a box.
+A created or stopped box returns an empty list; a paused box returns an
+invalid-state error. See [`ExecutionInfo`](#boxliteexecutioninfo) for the fields.
 
 `attach()` with no argument follows the box's main command — the container
 init, which is what `run IMAGE COMMAND` starts. Pass `execution_id` to
@@ -610,16 +608,16 @@ print(f"Exit code: {result.exit_code}")
 
 ### `boxlite.Executions`
 
-Live execution namespace of one box, returned by `box.executions()`. Creating it
+Execution namespace of one box, returned by `box.executions()`. Creating it
 never starts the box. Native `Box` and `SimpleBox` operations are async.
 `SyncBox.executions()` and `SyncSimpleBox.executions()` expose the same three
 operations synchronously through `SyncExecutions`.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `list()` | `() -> list[ExecutionInfo]` | List live sessions, including the main command (async) |
+| `list()` | `() -> list[ExecutionInfo]` | List running and retained completed sessions, including the main command (async) |
 | `get()` | `(execution_id: str) -> Execution` | Recover control without taking the output reader (async) |
-| `attach()` | `(execution_id: str, stdin=True) -> Execution` | Attach output to a listed live session (async) |
+| `attach()` | `(execution_id: str, stdin=True) -> Execution` | Attach available output to a listed session (async) |
 
 `attach()` here needs an explicit ID; the pre-existing `Box.attach()` keeps its
 optional `execution_id`, which defaults to the main command session.
@@ -628,8 +626,8 @@ optional `execution_id`, which defaults to the main command session.
 
 ### `boxlite.ExecutionInfo`
 
-Metadata for one live session, captured when it was spawned — not derived from
-a process listing, so `execution_id` is always addressable.
+Metadata for one running or retained completed session. Spawn metadata comes
+from the guest registry; `status` reflects the recorded process state.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -638,22 +636,28 @@ a process listing, so `execution_id` is always addressable.
 | `started_at` | `int` | Spawn time, Unix epoch milliseconds |
 | `tty` | `bool` | Whether the session owns a PTY |
 | `is_main_session` | `bool` | `True` for the box's main command (the container init) |
+| `status` | `str` | `"running"` or `"completed"`; completed includes successful, failed, and signaled exits |
 
 The main session's `execution_id` is the container id, the same convention the
 wire layer uses.
 
-Use a listed ID while the session is still live; it may finish between listing
-and recovery. On a REST-backed box, `executions().get(id)` asks the server by ID,
-so a retained terminal session can still be recovered after it leaves the live
-list; the local runtime resolves live sessions only. A control handle has no
-streams: `stdin()`, `stdout()`, and `stderr()` raise `RuntimeError` when
-unavailable, including on `SyncExecution`. Use `executions().attach()` to claim
-streams instead.
+Completed output normally remains for five minutes after output settles, followed
+by fifty-five minutes of terminal metadata. The output cache is bounded to
+64 entries / 8 MiB, and terminal metadata to 1,024 entries / 5 MiB. Pressure can
+evict earlier; active readers can extend retention. These are normal windows,
+not guaranteed minimums. Polling does not renew them, and guest shutdown clears
+the inventory. Absence does not prove that a command never ran.
+
+Use `executions().get(id)` and `wait()` for a retained terminal result on native
+and REST-backed boxes. A listed ID may expire before recovery and does not
+guarantee available output. A control handle has no streams: `stdin()`,
+`stdout()`, and `stderr()` raise `RuntimeError` when unavailable, including on
+`SyncExecution`. Use `executions().attach()` to claim available streams instead.
 
 ```python
 for session in await box.executions().list():
     marker = " (main)" if session.is_main_session else ""
-    print(f"{session.execution_id}{marker}: {' '.join(session.argv)}")
+    print(f"{session.execution_id}{marker} {session.status}: {' '.join(session.argv)}")
 ```
 
 ---

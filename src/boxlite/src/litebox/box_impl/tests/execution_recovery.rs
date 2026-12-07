@@ -31,19 +31,26 @@ impl ExecutionService for ExitRecoveryGuest {
         &self,
         _: Request<ListExecutionsRequest>,
     ) -> Result<Response<ListExecutionsResponse>, Status> {
-        Ok(Response::new(ListExecutionsResponse {
-            executions: vec![
-                GuestExecutionInfo {
-                    execution_id: self.main_id.clone(),
-                    is_main_session: true,
-                    ..Default::default()
-                },
-                GuestExecutionInfo {
-                    execution_id: "auxiliary".into(),
-                    ..Default::default()
-                },
-            ],
-        }))
+        let mut executions = vec![
+            GuestExecutionInfo {
+                execution_id: self.main_id.clone(),
+                is_main_session: true,
+                ..Default::default()
+            },
+            GuestExecutionInfo {
+                execution_id: "auxiliary".into(),
+                status: "completed".into(),
+                ..Default::default()
+            },
+        ];
+        // Valid retained arguments can exceed the default 4 MiB RPC limit.
+        executions.extend((0..60).map(|index| GuestExecutionInfo {
+            execution_id: format!("retained-{index}"),
+            argv: vec!["x".repeat(80 * 1024)],
+            status: "completed".into(),
+            ..Default::default()
+        }));
+        Ok(Response::new(ListExecutionsResponse { executions }))
     }
 
     type AttachStream =
@@ -116,6 +123,31 @@ async fn recovered_main_wait_uses_exit_file_without_changing_auxiliary_status() 
     boxlite_shared::layout::ExitRecord { exit_code: 129 }
         .write(&exit_file)
         .expect("write guest exit record");
+
+    let inventory = box_impl.list_executions().await.unwrap();
+    assert_eq!(inventory.len(), 62);
+    assert!(
+        inventory
+            .iter()
+            .filter(|info| info.execution_id.starts_with("retained-"))
+            .all(|info| info.status == "completed" && info.argv[0].len() == 80 * 1024)
+    );
+    assert_eq!(
+        inventory
+            .iter()
+            .find(|info| info.is_main_session)
+            .unwrap()
+            .status,
+        "running"
+    );
+    assert_eq!(
+        inventory
+            .iter()
+            .find(|info| info.execution_id == "auxiliary")
+            .unwrap()
+            .status,
+        "completed"
+    );
 
     for (id, expected) in [(box_impl.container_id(), 129), ("auxiliary", -libc::SIGHUP)] {
         let mut execution = box_impl.get_execution(id).await.expect("recover execution");

@@ -555,6 +555,7 @@ async fn spawn_execution(
         started_at: started_at_ms,
         tty: req.tty.is_some(),
         is_main_session: false,
+        status: "running".into(),
     });
     if let Some(reservation) = reservation {
         if !server.registry.publish(reservation, state.clone()).await {

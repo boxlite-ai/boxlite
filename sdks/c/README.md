@@ -688,16 +688,29 @@ and `error_message` (NULL when absent), and release `result` with
 `result` is `NULL` and `error` is borrowed; check `error` before reading
 `result`.
 
-#### Live Execution Discovery and Recovery
+#### Execution Discovery and Recovery
 
-`boxlite_box_executions_list(box, cb, user_data, &error)` queues a live guest query.
+`boxlite_box_executions_list(box, cb, user_data, &error)` queues a guest inventory query.
 Drain the runtime as for other async operations. On success the callback owns
 the `CExecutionInfoList*` and must free it with
 `boxlite_free_execution_info_list`. Each record has `execution_id` (canonical
-guest ID), `argv`/`argc`, `started_at` (Unix milliseconds), `tty`, and
-`is_main_session`. The main process is included; completed executions disappear.
-Listing never boots a box; a stopped/unstarted box returns an empty list, and
-a paused box returns an invalid-state error.
+guest ID), `argv`/`argc`, `started_at` (Unix milliseconds), `tty`,
+`is_main_session`, and an owned `status` string (`"running"` or `"completed"`).
+The main process is included. Completed includes successful, failed, and signaled
+executions; use get/wait for results. The list owns every status string; do not
+free it separately. Listing never boots a box; a stopped/unstarted box returns
+an empty list, and a paused box returns an invalid-state error.
+
+Completed output normally remains for five minutes after output settles, followed
+by fifty-five minutes of terminal metadata. The output cache is bounded to
+64 entries / 8 MiB, and terminal metadata to 1,024 entries / 5 MiB. Pressure can
+evict earlier; active readers can extend retention. These are normal windows,
+not guaranteed minimums. Polling does not renew them, and guest shutdown clears
+the inventory. A listed ID does not guarantee available output; absence does not
+prove that a command never ran.
+
+`CExecutionInfo.status` changes the array element layout. Rebuild callers and
+ship matching headers and native libraries together, including Go consumers.
 
 `boxlite_execution_id(execution)` returns an owned ID string; release it with
 `boxlite_free_string`. `boxlite_box_executions_get(box, id, &execution, &error)`

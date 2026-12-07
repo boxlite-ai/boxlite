@@ -259,7 +259,9 @@ async fn sync_exec_prevents_auto_stop_and_cancellation_restarts_the_idle_window(
 
 async fn recorded_exit(state: &AppState, box_id: &str, exec_id: &str, code: i32) {
     let (execution, _out, _err, _input, result) = Execution::stub(exec_id);
-    state.watch_recovered(box_id, exec_id, execution).await;
+    state
+        .watch_recovered(box_id, exec_id, execution, false)
+        .await;
     result
         .send(boxlite::ExecResult {
             exit_code: code,
@@ -301,9 +303,11 @@ async fn recovered_status_uses_the_canonical_box_after_exit() {
 async fn repeated_pending_recovery_drops_the_duplicate_waiter() {
     let state = lifecycle_state();
     let (first, _out1, _err1, _input1, result1) = Execution::stub("exec-1");
-    state.watch_recovered("box-1", "exec-1", first).await;
+    state.watch_recovered("box-1", "exec-1", first, false).await;
     let (second, _out2, _err2, _input2, result2) = Execution::stub("exec-1");
-    state.watch_recovered("box-1", "exec-1", second).await;
+    state
+        .watch_recovered("box-1", "exec-1", second, false)
+        .await;
     let duplicate_released = tokio::time::timeout(Duration::from_secs(1), result2.closed()).await;
     result1
         .send(boxlite::ExecResult {
@@ -326,7 +330,7 @@ async fn recovered_wait_failure_is_not_an_execution_exit() {
     let state = Arc::new(state);
     let (execution, _out, _err, _input, result) = Execution::stub("exec-1");
     state
-        .watch_recovered(STUB_BOX_ID, "exec-1", execution)
+        .watch_recovered(STUB_BOX_ID, "exec-1", execution, false)
         .await;
     drop(result);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -405,4 +409,377 @@ async fn recovered_terminal_uses_the_existing_retention_grace() {
         state.recovered_terminal("box-1", "exec-1").await.is_none(),
         "recovered status outlived the server's execution retention grace"
     );
+}
+
+#[tokio::test]
+async fn completed_recovery_records_result_before_returning() {
+    let state = lifecycle_state();
+    let (execution, _out, _err, _input, result) = Execution::stub("completed");
+    result
+        .send(boxlite::ExecResult {
+            exit_code: 42,
+            error_message: None,
+        })
+        .unwrap();
+    state
+        .watch_recovered("box-1", "completed", execution, true)
+        .await;
+    let terminal = state
+        .recovered_terminal("box-1", "completed")
+        .await
+        .unwrap();
+    assert_eq!(terminal.exit_code, Some(42));
+    assert_eq!(terminal.error, None);
+}
+
+#[tokio::test]
+async fn completed_recovery_settles_an_existing_pending_observer() {
+    let state = lifecycle_state();
+    let (pending, _out1, _err1, _input1, _result1) = Execution::stub("completed");
+    state
+        .watch_recovered("box-1", "completed", pending, false)
+        .await;
+    let (completed, _out2, _err2, _input2, result) = Execution::stub("completed");
+    result
+        .send(boxlite::ExecResult {
+            exit_code: 7,
+            error_message: None,
+        })
+        .unwrap();
+    state
+        .watch_recovered("box-1", "completed", completed, true)
+        .await;
+    assert_eq!(
+        state
+            .recovered_terminal("box-1", "completed")
+            .await
+            .unwrap()
+            .exit_code,
+        Some(7),
+    );
+}
+
+#[tokio::test]
+async fn fresh_status_recovery_distinguishes_running_completed_and_evicted() {
+    for status in ["running", "completed", "evicted"] {
+        let app = axum::Router::new()
+            .route(
+                "/v1/boxes/{id}",
+                axum::routing::get(|| async {
+                    Json(serde_json::json!({
+                        "box_id": STUB_BOX_ID, "name": STUB_BOX_NAME, "status": "running",
+                        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                        "pid": null, "image": "alpine:latest", "cpus": 1, "memory_mib": 512,
+                        "auto_stop": 0, "auto_delete": 0, "auto_resume": true,
+                    }))
+                }),
+            )
+            .route(
+                "/v1/boxes/{id}/executions",
+                axum::routing::get(move || async move {
+                    Json(serde_json::json!({"executions": [{
+                        "execution_id": "exec-1", "argv": ["sh", "-c", "exit 7"],
+                        "started_at": 1, "tty": false, "is_main_session": false,
+                        "status": if status == "running" { "running" } else { "completed" },
+                    }]}))
+                }),
+            )
+            .route(
+                "/v1/boxes/{id}/executions/{exec_id}",
+                axum::routing::get(move || async move {
+                    if status == "evicted" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({
+                                "error": {"message": "execution not found", "type": "NotFoundError", "code": "not_found"}
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Json(serde_json::json!({
+                        "execution_id": "exec-1", "status": status,
+                        "exit_code": if status == "completed" { Some(7) } else { None },
+                    }))
+                    .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut state = lifecycle_state();
+        state.runtime = BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(format!(
+            "http://{address}"
+        )))
+        .unwrap();
+        let state = Arc::new(state);
+        for _ in 0..2 {
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                get_execution(
+                    axum::extract::State(Arc::clone(&state)),
+                    axum::extract::Path((STUB_BOX_NAME.to_string(), "exec-1".to_string())),
+                ),
+            )
+            .await
+            .expect("running recovery must not wait for process exit");
+            if status == "evicted" {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = sync_response_json(response).await;
+                assert_eq!(body["status"], status);
+                if status == "completed" {
+                    assert_eq!(body["exit_code"], 7);
+                }
+            }
+        }
+        server.abort();
+    }
+}
+
+const OTHER_BOX_ID: &str = "01HJK4TNRPQSXYZ8WM6NCVT9R6";
+
+struct CompletedRecoveryFixture {
+    url: String,
+    state: Arc<AppState>,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+    servers: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl Drop for CompletedRecoveryFixture {
+    fn drop(&mut self) {
+        for server in &self.servers {
+            server.abort();
+        }
+    }
+}
+
+async fn completed_recovery_fixture(fail_wait: bool) -> CompletedRecoveryFixture {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_requests = Arc::clone(&requests);
+    let status_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = axum::Router::new()
+        .route(
+            "/v1/boxes/{id}",
+            axum::routing::get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                let (box_id, name) = match id.as_str() {
+                    STUB_BOX_ID | STUB_BOX_NAME => (STUB_BOX_ID, STUB_BOX_NAME),
+                    OTHER_BOX_ID => (OTHER_BOX_ID, "other-box"),
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                Json(serde_json::json!({
+                    "box_id": box_id, "name": name, "status": "running",
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                    "pid": null, "image": "alpine:latest", "cpus": 1, "memory_mib": 512,
+                    "auto_stop": 0, "auto_delete": 0, "auto_resume": true,
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/v1/boxes/{id}/executions",
+            axum::routing::get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                let executions = if id == STUB_BOX_ID {
+                    serde_json::json!([{
+                        "execution_id": "exec-1", "argv": ["sh", "-c", "exit 7"],
+                        "started_at": 1, "tty": false, "is_main_session": false,
+                        "status": "completed",
+                    }])
+                } else {
+                    serde_json::json!([])
+                };
+                Json(serde_json::json!({"executions": executions}))
+            }),
+        )
+        .route(
+            "/v1/boxes/{id}/executions/{exec_id}",
+            axum::routing::get(
+                move |axum::extract::Path((id, exec_id)): axum::extract::Path<(String, String)>| {
+                    let call = status_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        if id != STUB_BOX_ID || exec_id != "exec-1" || (fail_wait && call > 0) {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({
+                                    "error": {"message": "execution not found", "type": "NotFoundError", "code": "not_found"}
+                                })),
+                            )
+                                .into_response();
+                        }
+                        // Inventory has observed completion, but retention can end
+                        // after the control handle opens and before its wait settles.
+                        Json(serde_json::json!({
+                            "execution_id": "exec-1",
+                            "status": if fail_wait { "running" } else { "completed" },
+                            "exit_code": if fail_wait { None } else { Some(7) },
+                        }))
+                        .into_response()
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/boxes/{id}/executions/{exec_id}/attach",
+            axum::routing::get(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({
+                        "error": {"message": "execution output retired", "type": "NotFoundError", "code": "not_found"}
+                    })),
+                )
+            }),
+        )
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                recorded_requests
+                    .lock()
+                    .unwrap()
+                    .push(request.uri().path().to_string());
+                async move { next.run(request).await }
+            },
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut state = lifecycle_state();
+    state.runtime = BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(format!(
+        "http://{address}"
+    )))
+    .unwrap();
+    let state = Arc::new(state);
+    let (url, server) = serve_router(Arc::clone(&state)).await;
+    CompletedRecoveryFixture {
+        url,
+        state,
+        requests,
+        servers: [upstream, server],
+    }
+}
+
+#[tokio::test]
+async fn fresh_completed_recovery_wait_failure_remains_an_error() {
+    let fixture = completed_recovery_fixture(true).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let response = client
+            .get(format!(
+                "{}/v1/boxes/{STUB_BOX_NAME}/executions/exec-1",
+                fixture.url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no longer observable"),
+            "wait failure must retain the SDK error: {body}"
+        );
+        assert!(body.get("status").is_none(), "invented status: {body}");
+        assert!(body.get("exit_code").is_none(), "invented exit: {body}");
+    }
+    assert!(fixture.state.executions.read().await.is_empty());
+    let requests = fixture.requests.lock().unwrap();
+    let status_path = format!("/v1/boxes/{STUB_BOX_ID}/executions/exec-1");
+    assert_eq!(
+        requests.iter().filter(|path| **path == status_path).count(),
+        2,
+        "recovery must open a handle, fail its subsequent wait, then retain the error"
+    );
+    assert!(requests.iter().all(|path| !path.ends_with("/attach")));
+}
+
+#[tokio::test]
+async fn completed_recovery_retired_output_rejects_attach_and_preserves_status() {
+    let fixture = completed_recovery_fixture(false).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let status_url = format!("{}/v1/boxes/{STUB_BOX_ID}/executions/exec-1", fixture.url);
+    for after_attach in [false, true] {
+        if after_attach {
+            let ws_url = status_url.replacen("http://", "ws://", 1);
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio_tungstenite::connect_async(format!("{ws_url}/attach")),
+            )
+            .await
+            .expect("retired-output attach did not settle")
+            .expect_err("retired output must reject the handshake");
+            match error {
+                tokio_tungstenite::tungstenite::Error::Http(response) => {
+                    assert_eq!(response.status().as_u16(), 410);
+                }
+                other => panic!("expected a session-reaped HTTP rejection, got {other:?}"),
+            }
+        }
+        let response = client.get(&status_url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["exit_code"], 7);
+        assert!(fixture.state.executions.read().await.is_empty());
+        assert_eq!(
+            fixture
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.ends_with("/attach"))
+                .count(),
+            usize::from(after_attach),
+            "status recovery must not claim output"
+        );
+    }
+}
+
+#[tokio::test]
+async fn completed_recovery_cache_is_scoped_to_its_box_for_get_and_attach() {
+    let fixture = completed_recovery_fixture(false).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let owner_url = format!("{}/v1/boxes/{STUB_BOX_ID}/executions/exec-1", fixture.url);
+    let response = client.get(&owner_url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["exit_code"], 7);
+
+    let other_url = format!("{}/v1/boxes/{OTHER_BOX_ID}/executions/exec-1", fixture.url);
+    let response = client.get(&other_url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert!(body.get("exit_code").is_none(), "leaked owner exit: {body}");
+    let ws_url = other_url.replacen("http://", "ws://", 1);
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio_tungstenite::connect_async(format!("{ws_url}/attach")),
+    )
+    .await
+    .expect("wrong-box attach did not settle")
+    .expect_err("another existing box must not attach the owner's cached execution");
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status().as_u16(), 404);
+        }
+        other => panic!("expected a box-scoped HTTP rejection, got {other:?}"),
+    }
+
+    let response = client.get(&owner_url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["exit_code"], 7);
+    let requests = fixture.requests.lock().unwrap();
+    assert!(requests.contains(&format!("/v1/boxes/{OTHER_BOX_ID}")));
+    assert!(requests.iter().all(|path| !path.ends_with("/attach")));
 }

@@ -278,7 +278,7 @@ process inside a VM. The endpoints below split create / status / kill
 | Method   | Path                    | Controller              | Purpose                                                         |
 | -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
 | `POST`   | `exec`                  | `BoxliteExec`           | Async execution (`201 {execution_id}`) or synchronous (`sync: true` → `200 SyncExecResponse`) |
-| `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
+| `GET`    | `executions`            | `BoxliteListExecutions` | Running and retained completed guest inventory; never boots a stopped box |
 | `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
 | `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
 | `POST`   | `executions/:id/signal` | `BoxliteExecSignal`     | Send a cooperative signal (whitelist)                           |
@@ -286,17 +286,26 @@ process inside a VM. The endpoints below split create / status / kill
 | `DELETE` | `executions/:id`        | `BoxliteExecKill`       | Atomic kill + evict                                             |
 
 Inventory returns the guest's real `execution_id`, `argv`, `started_at` (Unix
-milliseconds), `tty`, and `is_main_session`. Status, signal, resize, kill, and
-attach can recover an execution absent from the runner's local manager using
-that ID. Recovery keeps the API's box identifier as the ownership boundary;
-it does not substitute the runtime's internal box UUID.
+milliseconds), `tty`, `is_main_session`, and `status` (`running` or `completed`).
+Completed includes nonzero and signal exits; get/wait provides the result.
+Status, signal, resize, kill, and attach can recover an execution absent from
+the runner's local manager using that ID. Recovery keeps the API's box
+identifier as the ownership boundary; it does not substitute the runtime's
+internal box UUID.
+
+Completed output normally remains available for five minutes after output
+settles, followed by fifty-five minutes of terminal metadata. Capacity pressure
+can shorten retention, active readers can extend it, and guest shutdown clears
+records. Polling never renews retention. List membership does not guarantee
+attachable output; this inventory is bounded recovery state, not durable history.
 
 Control recovery does not acquire guest output. The first attach claims the
 single SDK output reader and reconnects reuse the same bounded broadcaster;
-an existing reader is never stolen. A completed execution's status remains
-available during retention. Main uses the container ID across box restarts,
-so a closed cached main is replaced only when the live guest inventory reports
-that ID again, without reusing the old output backlog.
+an existing reader is never stolen. Fresh completed recovery obtains the retained
+result before answering status. A cached terminal result remains authoritative
+for a completed inventory entry. Main uses the container ID across box restarts,
+so a closed cached main is replaced only when inventory reports that ID running,
+without reusing the old output backlog.
 
 #### Call graph
 
@@ -1238,7 +1247,7 @@ the Swagger UI (development only).
 | `POST`   | `/artifacts/inspect`                         | Remote digest + size                                                                |
 | `GET`    | `/artifacts/logs`                            | Stream build log (`follow=true` polls until image exists)                           |
 | `POST`   | `/v1/boxes/:boxId/exec`                      | Create async execution (`201`) or run synchronous execution with `sync: true` (`200`) |
-| `GET`    | `/v1/boxes/:boxId/executions`                | Live guest inventory (including main), without booting                              |
+| `GET`    | `/v1/boxes/:boxId/executions`                | Running and retained completed guest inventory (including main), without booting |
 | `GET`    | `/v1/boxes/:boxId/executions/:execId`        | Execution status                                                                    |
 | `DELETE` | `/v1/boxes/:boxId/executions/:execId`        | Kill + evict                                                                        |
 | `GET`    | `/v1/boxes/:boxId/executions/:execId/attach` | WebSocket stdio + control                                                           |

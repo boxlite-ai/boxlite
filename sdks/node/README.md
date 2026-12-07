@@ -440,16 +440,25 @@ await runtime.images.registries.remove(login.id); // refused while a box pulls t
 
 See [the Node.js reference](../../docs/reference/nodejs/README.md#registryhandle).
 
-### Live Execution Inventory
+### Execution Inventory
 
 `await box.executions().list()` is available on native `JsBox` and `SimpleBox`.
-It returns `ExecutionInfo[]` from the guest's live inventory, including the
+It returns `ExecutionInfo[]` from the guest's inventory, including the
 main process: `executionId` (canonical guest ID), `argv`, `startedAt`
-(Unix milliseconds), `tty`, and `isMainSession`. Completed processes disappear; this
-is not execution history. Listing does not attach or consume output, and never
-boots a stopped box. A stopped/unstarted native box returns an empty list; a
-paused box returns an invalid-state error. An uncreated `SimpleBox` also
-returns an empty list without creating its box.
+(Unix milliseconds), `tty`, `isMainSession`, and `status` (`"running"` or
+`"completed"`). Completed includes successful, failed, and signaled executions;
+use `get(id)` and `wait()` for the terminal result. Listing does not attach or
+consume output, and never boots a stopped box. A stopped/unstarted native box
+returns an empty list; a paused box returns an invalid-state error. An uncreated
+`SimpleBox` also returns an empty list without creating its box.
+
+Completed output normally remains for five minutes after output settles, followed
+by fifty-five minutes of terminal metadata. The output cache is bounded to
+64 entries / 8 MiB, and terminal metadata to 1,024 entries / 5 MiB. Pressure can
+evict earlier; active readers can extend retention. These are normal windows,
+not guaranteed minimums. Polling does not renew them, and guest shutdown clears
+the inventory. A listed ID does not guarantee available output; absence does not
+prove that a command never ran.
 
 Use `await box.executions().get(executionId)` for control-only access while
 another client owns output, or `await box.executions().attach(executionId, false)`
@@ -459,7 +468,7 @@ to recover streams without stdin. Both are available on native `JsBox` and
 
 ```typescript
 for (const execution of await box.executions().list()) {
-  console.log(execution.executionId, execution.argv, execution.isMainSession);
+  console.log(execution.executionId, execution.status, execution.argv);
 }
 ```
 

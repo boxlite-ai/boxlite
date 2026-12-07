@@ -249,10 +249,9 @@ impl From<mpsc::UnboundedReceiver<BoxliteResult<ExecResult>>> for WaitReceiver {
     }
 }
 
-/// Immutable metadata for a currently live guest session.
+/// Spawn metadata and current status for a retained guest execution.
 ///
-/// Discovery is not history: completed sessions disappear even when their
-/// wait status or output remains in the guest's bounded retention cache.
+/// Completed sessions remain discoverable within the guest's bounded cache.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ExecutionInfo {
     pub execution_id: String,
@@ -261,6 +260,30 @@ pub struct ExecutionInfo {
     pub started_at: u64,
     pub tty: bool,
     pub is_main_session: bool,
+    /// `running` or `completed`; completion does not imply a successful exit.
+    #[serde(
+        default = "running_execution_status",
+        deserialize_with = "deserialize_execution_status"
+    )]
+    pub status: String,
+}
+
+fn running_execution_status() -> String {
+    "running".to_owned()
+}
+
+fn deserialize_execution_status<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let status = <String as serde::Deserialize>::deserialize(deserializer)?;
+    match status.as_str() {
+        "running" | "completed" => Ok(status),
+        _ => Err(serde::de::Error::unknown_variant(
+            &status,
+            &["running", "completed"],
+        )),
+    }
 }
 
 /// Unique identifier for an execution.
