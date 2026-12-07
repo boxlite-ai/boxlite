@@ -1,8 +1,8 @@
-import { Controller, ForbiddenException, Get, Post, Req, Res } from '@nestjs/common'
+import { Controller, ForbiddenException, Get, Post, Req, Res, UseGuards } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
-import { SkipThrottle } from '@nestjs/throttler'
 import { isUUID } from 'class-validator'
 import type { Request, Response } from 'express'
+import { AnonymousRateLimitGuard } from '../common/guards/anonymous-rate-limit.guard'
 import { TypedConfigService } from '../config/typed-config.service'
 import { cloudAppRequest, sendCloudAppResponse } from './cloud-app-http'
 import { CloudAppService } from './cloud-app.service'
@@ -10,7 +10,7 @@ import { verifyState } from './engine/enduser/state'
 
 @Controller('apps/auth')
 @ApiExcludeController()
-@SkipThrottle()
+@UseGuards(AnonymousRateLimitGuard)
 export class CloudAppAuthController {
   constructor(
     private readonly apps: CloudAppService,

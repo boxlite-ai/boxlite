@@ -1,6 +1,7 @@
 import { INestApplication } from '@nestjs/common'
 import { MODULE_METADATA } from '@nestjs/common/constants'
 import { Test } from '@nestjs/testing'
+import { seconds, ThrottlerModule } from '@nestjs/throttler'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { TypedConfigService } from '../config/typed-config.service'
 import { useApiBodyParsers } from '../mcp/mcp-body'
@@ -24,8 +25,10 @@ describe('hosted App browser OAuth routes', () => {
   let app: INestApplication
   let base: string
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    internal.mockClear()
     const module = await Test.createTestingModule({
+      imports: [ThrottlerModule.forRoot([{ name: 'anonymous', ttl: seconds(60), limit: 2 }])],
       controllers: Reflect.getMetadata(MODULE_METADATA.CONTROLLERS, CloudAppModule),
       providers: [
         { provide: CloudAppService, useValue: { internal } },
@@ -43,9 +46,17 @@ describe('hosted App browser OAuth routes', () => {
     await app.listen(0, '127.0.0.1')
     base = await app.getUrl()
   })
-  afterAll(() => app?.close())
-  beforeEach(() => {
-    internal.mockClear()
+  afterEach(() => app?.close())
+
+  it('shares the anonymous request budget across start and both callbacks', async () => {
+    expect((await fetch(base + '/api/apps/auth/start?organization=' + organization)).status).toBe(204)
+    expect((await fetch(base + '/api/apps/auth/callback/google?state=' + stateFor('google'))).status).toBe(204)
+    const response = await fetch(base + '/api/apps/auth/callback/apple', {
+      method: 'POST',
+      body: new URLSearchParams({ state: stateFor('apple'), code: 'apple-code' }),
+    })
+    expect(response.status).toBe(429)
+    expect(internal).toHaveBeenCalledTimes(2)
   })
 
   it('uses the requested organization for start and the signed organization for the GET callback', async () => {

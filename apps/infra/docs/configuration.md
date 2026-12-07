@@ -218,6 +218,12 @@ in the GCP stage store. OAuth clients are a provider-keyed JSON object in the re
 Register `https://<stage-api-host>/api/apps/auth/callback/<provider>` on each managed
 OAuth client before deployment. App owners can copy the same URL from the Dashboard's
 sign-in settings when configuring their own client.
+
+The OAuth start and callback routes share the API's anonymous rate limit when
+`RATE_LIMIT_ANONYMOUS_*` is configured. On GCP, Cloud Armor also applies a threshold
+of 120 requests per minute per client IP across those routes and returns HTTP `429`
+for excess requests.
+
 Every API and worker revision receives the same pinned secret versions.
 The session secret and RSA identity key references are required by the API and secret groups;
 preview and apply reject either missing key before creating a revision. Neon credentials remain
