@@ -17,7 +17,6 @@ type Choice = {
   saving: boolean
   error: string | null
   save: (allowed: boolean) => void
-  retryOptIn: (() => void) | undefined
   refresh: () => void
 }
 const Preferences = createContext<Choice | null>(null)
@@ -52,7 +51,7 @@ function AccountPreference({
   const queryClient = useQueryClient()
   const [optedInAt, setOptedInAt] = useState<string>()
   const [saving, setSaving] = useState(false)
-  const [failedChoice, setFailedChoice] = useState<boolean>()
+  const [saveError, setSaveError] = useState<string | null>(null)
   const pendingChoice = useRef<boolean | undefined>(undefined)
   const accountQueryKey = ['product-analytics', sub] as const
   const queryKey = [...accountQueryKey, organizationId] as const
@@ -85,7 +84,7 @@ function AccountPreference({
     if (pendingChoice.current !== undefined) return
     pendingChoice.current = next
     setSaving(true)
-    setFailedChoice(undefined)
+    setSaveError(null)
     if (next) {
       const selectedAt = new Date().toISOString()
       setOptedInAt((current) => current ?? selectedAt)
@@ -110,7 +109,7 @@ function AccountPreference({
         }))
       }
     } catch {
-      setFailedChoice(next)
+      setSaveError('Could not confirm your preference. Check your connection and try again.')
     } finally {
       setSaving(false)
       pendingChoice.current = undefined
@@ -122,13 +121,7 @@ function AccountPreference({
         allowed: optedInAt ? true : allowed,
         saving,
         save,
-        error:
-          failedChoice !== undefined
-            ? 'Could not confirm your preference. Check your connection and try again.'
-            : query.isError
-              ? 'Could not load your preference.'
-              : null,
-        retryOptIn: failedChoice === true ? () => save(true) : undefined,
+        error: saveError || (query.isError ? 'Could not load your preference.' : null),
         refresh: () => {
           setOptedInAt(undefined)
           void query.refetch()
@@ -162,11 +155,6 @@ export function WelcomeAnalyticsConsent() {
           <p role="alert" className="mt-2 text-meta text-destructive">
             {choice.error}
           </p>
-        )}
-        {choice.retryOptIn && (
-          <Button type="button" variant="outline" size="sm" className="mt-2" onClick={choice.retryOptIn}>
-            Retry save
-          </Button>
         )}
       </div>
     </div>
@@ -218,8 +206,8 @@ export function ProductAnalyticsSettings() {
           <p role="alert" className="text-meta text-destructive">
             {choice.error}
           </p>
-          <Button variant="outline" size="sm" onClick={choice.retryOptIn ?? choice.refresh}>
-            {choice.retryOptIn ? 'Retry save' : 'Refresh'}
+          <Button variant="outline" size="sm" onClick={choice.refresh}>
+            Refresh
           </Button>
         </div>
       )}

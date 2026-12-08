@@ -340,11 +340,13 @@ it('sends a pending signup source only after the Settings grant is saved', async
   http.put.mockRejectedValueOnce(new Error('offline'))
   await click('Product analytics', 'switch')
   expect(claims()).toHaveLength(0)
-  await click('Retry save')
+  await click('Refresh')
+  expect(claims()).toHaveLength(0)
+  await click('Product analytics', 'switch')
   expect(claims()).toHaveLength(1)
   expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
   expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: true, version: 1 })
-  expect(http.get).toHaveBeenCalledTimes(1)
+  expect(http.get).toHaveBeenCalledTimes(2)
 })
 
 it('sends one onboarding event per tagged Quickstart interaction', async () => {
