@@ -125,6 +125,9 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
     if spec.nested_virtualization {
         requests.push("nested virtualization");
     }
+    if spec.checkpoint_restore.is_some() {
+        requests.push("checkpoint restore");
+    }
     requests
 }
 
@@ -355,19 +358,11 @@ impl Vmm for Native {
             kernel = %vm_config.kernel.display(),
             "native VM configured"
         );
-        let box_dir = config
-            .exit_file
-            .parent()
-            .ok_or_else(|| BoxliteError::Engine("the exit file has no box directory".into()))?;
-        let vmm_socket_path = crate::net::socket_path::BoxSockets::new(
-            config.box_id.clone(),
-            box_dir.join(crate::runtime::layout::dirs::SOCKETS_DIR),
-        )
-        .vmm_sock();
+        let paths = crate::vmm::checkpoint::resolve_vmm_paths(&config)?;
         Ok(VmmInstance::new(Box::new(NativeVmmInstance {
             config: vm_config,
             console: config.console_output,
-            vmm_socket_path,
+            vmm_socket_path: paths.vmm_socket_path,
         })))
     }
 }
