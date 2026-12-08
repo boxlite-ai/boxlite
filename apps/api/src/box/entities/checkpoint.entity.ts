@@ -70,6 +70,7 @@ export class Checkpoint {
   })
   memorySizeBytes: number | null
   @Column() arcPath: string
+  @Column({ type: 'varchar', nullable: true }) deletionGeneration: string | null
   @Column({ type: 'uuid', nullable: true }) exportJobId: string | null
   @Column({ type: 'uuid', nullable: true }) activeJobId: string | null
   @Column('jsonb') environment: CheckpointEnvironment

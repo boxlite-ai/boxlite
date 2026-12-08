@@ -64,8 +64,24 @@ func (s *SchemeArchiveStore) storeFor(arcPath string) (ArchiveStore, error) {
 	return s.S3, nil
 }
 
-// Check reports why arcPath cannot be served, if its backend is missing, so a
-// job can refuse before it does any work.
+// GenerationDownloader returns the data generation associated with a completed transfer.
+type GenerationDownloader interface {
+	DownloadWithGeneration(context.Context, string, string) (int64, error)
+}
+
+// GCS supplies an immutable generation. A store without generation reads stays local-only.
+func (s *SchemeArchiveStore) DownloadWithGeneration(ctx context.Context, uri, path string) (int64, error) {
+	store, err := s.storeFor(uri)
+	if err != nil {
+		return 0, err
+	}
+	if g, ok := store.(GenerationDownloader); ok {
+		return g.DownloadWithGeneration(ctx, uri, path)
+	}
+	return 0, store.Download(ctx, uri, path)
+}
+
+// Check reports why a job cannot serve arcPath before it starts work.
 func (s *SchemeArchiveStore) Check(arcPath string) error {
 	_, err := s.storeFor(arcPath)
 	return err

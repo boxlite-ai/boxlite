@@ -1076,13 +1076,36 @@ the large archive while retaining a small record that prevents a late export
 job from capturing the changed source again. These rules apply to checkpoint
 jobs; the migration job sequence keeps its existing export/upload contract.
 
-Checkpoint downloads stay under the fixed
-`<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private
-`.download-<import-job-id>-*` directory per import attempt, including
-duplicate deliveries of the same job. Transfer failures, unexpected lengths,
-SHA-256 mismatches and link destinations are rejected and staging is removed.
-Runner owns these cloud metadata checks and the pinned-image/platform-identity
-policy; native runtime has no checkpoint-specific archive preparer.
+On one runner, overlapping checkpoint imports share a single download of the
+same capture, object URI, checkpoint kind, byte length and SHA-256. The runner
+verifies the file before linking it into each import's private
+`.download-<import-job-id>-*` directory under
+`<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/`. Each target prepares
+its own manifest alongside that read-only link.
+
+Two Boxes restoring the same checkpoint share these steps:
+
+```text
+                 Time ────────────────────────────────────────────────────→
+Box A            request ─────────────── import A ── release A
+Box B               request ──────────── import B ───────────── release B
+Shared archive   download once → verify → retain for active imports → remove
+```
+
+Canceling one waiter lets the other continue. After the last release, a later
+restore downloads the archive again.
+
+The native runtime retains the validated disk member in the same immutable cache as OCI image disks. Two Boxes restored from one capture use separate writable qcow2 children backed by the same read-only file. The source object URI and capture identity fix the version, so a later import with different disk bytes cannot replace its parent.
+
+To enable disk-pressure eviction, set `IMMUTABLE_CACHE_GCS_PREFIX` to a Runner-owned `gs://bucket/prefix` for image objects. Set `IMMUTABLE_CACHE_HIGH_PERCENT` and `IMMUTABLE_CACHE_LOW_PERCENT` to whole percentages with `0 < low < high <= 100`. Leaving the prefix unset keeps the local cache and its access order enabled.
+
+The Go Runner records successful uses by scope and disk digest. After upload, it checks for intervening use before asking the runtime to release the local replica.
+
+The Runner checks filesystem usage every minute. Its GCS identity needs image object create/read access and checkpoint object read/metadata-update access. Failed uploads or holds keep the local bytes available.
+
+The API pins the first observed generation in the existing checkpoint row before releasing the original reference. A retry after an API restart targets the same generation, including when the object name has been reused.
+
+When a generation carries `boxlite-cold=1`, the API keeps the object and hold and sets `boxlite-original=0` using both generation and metageneration preconditions. Cold generations remain billable until a future cross-Runner reclamation policy releases them.
 
 `IMPORT_CHECKPOINT` downloads and verifies SHA-256, imports a candidate under an
 operation-specific native name, publishes its public-to-native identity mapping,

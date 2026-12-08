@@ -372,6 +372,107 @@ mod tests {
         assert!(local_path.to_string_lossy().contains("blobs"));
     }
 
+    #[tokio::test]
+    async fn immutable_cache_reopens_materialized_oci_image_for_two_private_disks() {
+        use crate::db::Database;
+        use crate::disk::{BackingFormat, Qcow2Helper};
+        use crate::images::{ImageDiskManager, ImageManager};
+        use crate::immutable_cache::ImmutableCache;
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        test_fixtures::create_test_oci_bundle(&bundle);
+        let db_path = dir.path().join("state.db");
+        let db = Database::open(&db_path).unwrap();
+        let manager =
+            ImageManager::new(dir.path().join("images"), db.clone(), vec![], None).unwrap();
+        let image = manager
+            .load_from_local(bundle.clone(), "example.org/demo:v1".into())
+            .await
+            .unwrap();
+        let builds = dir.path().join("builds");
+        std::fs::create_dir_all(&builds).unwrap();
+        let legacy = builds.join(format!(
+            "{}-r0.ext4",
+            image.compute_image_digest().replace(':', "-")
+        ));
+        std::fs::write(legacy, b"truncated old build").unwrap();
+        let disks = ImageDiskManager::new(builds.clone(), dir.path().into(), 0);
+        let root = dir.path().join("immutable");
+        let cache = ImmutableCache::new(root.clone(), db);
+        let first = disks.acquire(&cache, &image).await.unwrap();
+        let path = first.path("disk").unwrap().to_owned();
+        let parent = std::fs::File::open(&path).unwrap();
+        let mut magic = [0u8; 2];
+        parent.read_exact_at(&mut magic, 1080).unwrap();
+        assert_eq!(magic, [0x53, 0xef]);
+        let checksum = crate::litebox::archive::sha256_file(&path).unwrap();
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), &checksum[7..]);
+        let size = parent.metadata().unwrap().len();
+        let a = Qcow2Helper::create_cow_child_disk(
+            &path,
+            BackingFormat::Raw,
+            &dir.path().join("a.qcow2"),
+            size,
+        )
+        .unwrap();
+        drop(first);
+        drop(cache);
+        std::fs::remove_dir_all(builds).unwrap();
+        std::fs::remove_dir_all(bundle).unwrap();
+        let reopened = ImmutableCache::new(root, Database::open(&db_path).unwrap());
+        let second = disks.acquire(&reopened, &image).await.unwrap();
+        assert_eq!(second.path("disk").unwrap(), path);
+        let b = Qcow2Helper::create_cow_child_disk(
+            second.path("disk").unwrap(),
+            BackingFormat::Raw,
+            &dir.path().join("b.qcow2"),
+            size,
+        )
+        .unwrap();
+        for disk in [&a, &b] {
+            let backing = crate::disk::read_backing_file_path(disk.path())
+                .unwrap()
+                .unwrap();
+            assert_eq!(Path::new(&backing), path.canonicalize().unwrap());
+        }
+        assert_ne!(
+            std::fs::metadata(a.path()).unwrap().ino(),
+            std::fs::metadata(b.path()).unwrap().ino()
+        );
+
+        drop(second);
+        drop(parent);
+        let cold = dir.path().join("generation-19.ext4");
+        std::fs::copy(&path, &cold).unwrap();
+        let member = reopened.inventory().unwrap().pop().unwrap();
+        let receipt = crate::RecoveryRef {
+            scope: member.scope.clone(),
+            digest: member.digest.clone(),
+            uri: "gs://test/cache/oci".into(),
+            generation: 19,
+            archive_sha: None,
+        };
+        assert!(matches!(
+            reopened.evict_local(&member, &receipt).unwrap(),
+            crate::EvictResult::Evicted { .. }
+        ));
+        assert!(!path.exists());
+        reopened.register_local(&member, &receipt, &cold).unwrap();
+        let (one, two) = tokio::join!(
+            disks.acquire(&reopened, &image),
+            disks.acquire(&reopened, &image)
+        );
+        let one = one.unwrap();
+        let two = two.unwrap();
+        assert_eq!(one.path("disk").unwrap(), two.path("disk").unwrap());
+        assert_eq!(
+            crate::litebox::archive::sha256_file(one.path("disk").unwrap()).unwrap(),
+            checksum
+        );
+    }
+
     /// Helper to create a minimal OCI bundle for testing
     mod test_fixtures {
         use super::*;

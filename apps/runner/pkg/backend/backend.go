@@ -12,7 +12,6 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/models"
-	"github.com/boxlite-ai/runner/pkg/storage"
 )
 
 // BoxBackend abstracts box lifecycle operations.
@@ -44,6 +43,6 @@ type CheckpointExporter interface {
 }
 
 type CheckpointRestorer interface {
-	RestoreCheckpoint(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error)
+	RestoreCheckpoint(context.Context, checkpoint.RestoreRequest, string, *checkpoint.Downloads) (checkpoint.RestoreResult, error)
 	RetireCheckpointTarget(context.Context, string) error
 }

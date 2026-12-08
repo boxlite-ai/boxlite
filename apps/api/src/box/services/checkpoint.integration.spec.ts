@@ -4,6 +4,8 @@ import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/17
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { Storage } from '@google-cloud/storage'
+import { CheckpointArchiveStore } from '../stores/checkpoint-archive.store'
 import { randomUUID } from 'node:crypto'
 import { ConfigService } from '@nestjs/config'
 import { DataSource, Repository } from 'typeorm'
@@ -68,7 +70,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   const resourceLimits = { resolve: jest.fn() }
   const imageAdmission = { assert: jest.fn() }
   const runnerSelection = { getRandomAvailableRunner: jest.fn() }
-  const archiveStore = { remove: jest.fn() }
+  const archiveStore = { generation: jest.fn(), remove: jest.fn() }
   let settings: { archivePrefix?: string; maxPerOrganization: number; enabled?: boolean; memoryEnabled?: boolean }
   const cache = { invalidate: jest.fn() }
   const jobNotifications: { visible: boolean; boxUnlocked: boolean }[] = []
@@ -193,6 +195,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     resourceLimits.resolve.mockReset().mockResolvedValue({ maxCpuPerBox: 16, maxMemoryPerBox: 128, maxDiskPerBox: 100 })
     imageAdmission.assert.mockReset().mockResolvedValue(undefined)
     runnerSelection.getRandomAvailableRunner.mockReset().mockImplementation(async () => runner)
+    archiveStore.generation.mockReset().mockResolvedValue('41')
     archiveStore.remove.mockReset().mockResolvedValue(undefined)
   })
 
@@ -541,7 +544,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   it('prefers the exact checkpoint ID over a legacy colliding name when deleting', async () => {
     const { checkpoint, shadow } = await legacyCheckpointNameCollision()
     await service.remove(organizationId, checkpoint.id)
-    expect(archiveStore.remove).toHaveBeenCalledWith(expect.objectContaining({ id: checkpoint.id }))
+    expect(archiveStore.remove).toHaveBeenCalledWith(expect.objectContaining({ id: checkpoint.id }), '41')
     expect(await checkpoints.findOneBy({ id: checkpoint.id })).toBeNull()
     expect(await checkpoints.findOneBy({ id: shadow.id })).not.toBeNull()
   })
@@ -865,6 +868,37 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     })
     expect(await boxes.count()).toBe(1)
     expect(await jobs.countBy({ type: JobType.IMPORT_CHECKPOINT })).toBe(0)
+  })
+
+  it('protects a replacement generation across a failed deletion and an API restart', async () => {
+    const checkpoint = await readyCheckpoint()
+    let liveGeneration = '41'
+    const mutations: string[] = []
+    const bucket = jest.spyOn(Storage.prototype, 'bucket').mockReturnValue({
+      file: (_name: string, options?: { generation?: string }) => ({
+        getMetadata: async () => {
+          if (options?.generation && options.generation !== liveGeneration) throw { code: 404 }
+          return [{ generation: liveGeneration, metageneration: '1' }]
+        },
+        delete: async ({ ifGenerationMatch }: { ifGenerationMatch: string }) => {
+          mutations.push(ifGenerationMatch ?? liveGeneration)
+          if (mutations.length === 1) throw { code: 503 }
+        },
+      }),
+    } as never)
+    const config = { get: () => settings } as unknown as ConfigService
+    const openService = () => new CheckpointService(
+      dataSource, config, {} as never, cache as never, new CheckpointArchiveStore(config),
+    )
+    try {
+      await expect(openService().remove(organizationId, checkpoint.id)).rejects.toMatchObject({ status: 503 })
+      liveGeneration = '42'
+      await openService().remove(organizationId, checkpoint.id)
+      expect(mutations).toEqual(['41'])
+      expect(await checkpoints.countBy({ id: checkpoint.id })).toBe(0)
+    } finally {
+      bucket.mockRestore()
+    }
   })
 
   it('retains deleting metadata after object failure and retries before releasing the quota', async () => {

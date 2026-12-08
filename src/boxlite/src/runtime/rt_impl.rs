@@ -144,6 +144,7 @@ pub struct RuntimeImpl {
     pub(crate) layout: FilesystemLayout,
     /// Pure image disk cache manager (image layers → ext4, no guest binary)
     pub(crate) image_disk_mgr: ImageDiskManager,
+    pub(crate) immutable_cache: crate::immutable_cache::ImmutableCache,
     /// Versioned guest rootfs manager (image disk + guest binary → ext4)
     pub(crate) guest_rootfs_mgr: GuestRootfsManager,
     /// Guest rootfs lazy initialization (Arc<OnceCell>)
@@ -347,6 +348,10 @@ impl RuntimeImpl {
             crate::disk::BaseDiskManager::new(layout.bases_dir(), base_disk_store.clone());
         let snapshot_store = crate::db::SnapshotStore::new(db.clone());
         let snapshot_mgr = crate::litebox::snapshot_mgr::SnapshotManager::new(snapshot_store);
+        let immutable_cache = crate::immutable_cache::ImmutableCache::new(
+            layout.home_dir().join("immutable"),
+            db.clone(),
+        );
         let box_store = BoxStore::new(db);
         let box_manager = BoxManager::new(box_store);
         let local_volume_store =
@@ -399,6 +404,7 @@ impl RuntimeImpl {
             image_manager,
             layout,
             image_disk_mgr,
+            immutable_cache,
             guest_rootfs_mgr,
             guest_rootfs: Arc::new(OnceCell::new()),
             runtime_metrics: RuntimeMetricsStorage::new(),
@@ -1452,7 +1458,7 @@ impl RuntimeImpl {
     /// Caller provides `staging_dir` (already created with disks in place) and
     /// `options` for the box configuration. The staging directory is renamed to
     /// the canonical `boxes_dir/<box_id>` path. The box is persisted with the
-    /// given `initial_status` (typically `Stopped` for clone/import operations).
+    /// stopped state for clone and import operations.
     ///
     /// `resolved_image` is what the staged disk was built from, when the caller
     /// knows. It has to be passed in: the new box's first start reuses that
@@ -1464,9 +1470,9 @@ impl RuntimeImpl {
         staging_dir: std::path::PathBuf,
         name: Option<String>,
         options: BoxOptions,
-        initial_status: BoxStatus,
         resolved_image: Option<crate::images::ResolvedImage>,
         clone_dependency: Option<CloneDependency>,
+        immutable_parent: Option<crate::immutable_cache::BoxParent>,
     ) -> BoxliteResult<LiteBox> {
         use crate::litebox::config::ContainerRuntimeConfig;
 
@@ -1498,8 +1504,9 @@ impl RuntimeImpl {
         };
 
         let mut state = BoxState::new();
-        state.set_status(initial_status);
+        state.set_status(BoxStatus::Stopped);
         state.resolved_image = resolved_image;
+        state.new_immutable_parent = immutable_parent;
 
         if let Err(e) = self
             .persist_box_with_locks(

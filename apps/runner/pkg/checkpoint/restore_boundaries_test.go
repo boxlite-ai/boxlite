@@ -113,7 +113,7 @@ func TestCheckpointRestoreReportsNativeBoundaryFailures(t *testing.T) {
 				id := native.current.ID
 				backend.importID = &id
 			case "missing-store":
-				r.Store = nil
+				r.Downloads = nil
 			case "receipt-write":
 				lease, err := r.Operations.Lock(t.Context(), request.Target)
 				if err != nil {

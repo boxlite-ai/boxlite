@@ -118,10 +118,72 @@ pub unsafe extern "C" fn boxlite_runtime_import(
             runtime,
             archive_path,
             name_or_null,
+            None,
             cb,
             user_data,
             out_error,
         )
+    }
+}
+
+struct RunnerCheckpointSource {
+    scope: String,
+    version: String,
+    cold: Option<(i64, String)>,
+}
+
+/// Imports bytes verified by the Runner under a control-plane capture identity.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_import_checkpoint(
+    runtime: *mut CBoxliteRuntime,
+    path: *const c_char,
+    name: *const c_char,
+    scope: *const c_char,
+    version: *const c_char,
+    archive_sha: *const c_char,
+    generation: i64,
+    cb: CRuntimeImportCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        let source = parse_required_string(scope, "scope").and_then(|s| {
+            let v = parse_required_string(version, "version")?;
+            if s.is_empty() || v.is_empty() {
+                return Err(BoxliteError::InvalidArgument(
+                    "Empty checkpoint source identity".into(),
+                ));
+            }
+            let cold = if generation > 0 {
+                let sha = parse_required_string(archive_sha, "archive SHA-256")?;
+                if !s.starts_with("gs://")
+                    || sha.len() != 64
+                    || !sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(BoxliteError::InvalidArgument(
+                        "Invalid GCS checkpoint receipt".into(),
+                    ));
+                }
+                Some((generation, sha))
+            } else {
+                None
+            };
+            Ok(RunnerCheckpointSource {
+                scope: s,
+                version: v,
+                cold,
+            })
+        });
+        match source {
+            Ok(source) => import_box(runtime, path, name, Some(source), cb, user_data, out_error),
+            Err(error) => {
+                let code = error_to_code(&error);
+                write_error(out_error, error);
+                code
+            }
+        }
     }
 }
 
@@ -182,6 +244,7 @@ unsafe fn import_box(
     runtime: *mut RuntimeHandle,
     archive_path: *const c_char,
     name_or_null: *const c_char,
+    source: Option<RunnerCheckpointSource>,
     cb: CRuntimeImportCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -224,7 +287,14 @@ unsafe fn import_box(
             let _runtime_drop_guard = TokioRuntimeDropGuard::new(task_tokio_rt);
             // Local runtimes intentionally trust caller-managed archives. A
             // REST server applies its own untrusted-upload policy server-side.
-            let archive = BoxArchive::new(archive_path);
+            let archive = match source {
+                Some(RunnerCheckpointSource {
+                    scope,
+                    version,
+                    cold,
+                }) => BoxArchive::from_runner_checkpoint(archive_path, scope, version, cold),
+                None => BoxArchive::new(archive_path),
+            };
             let result = runtime.import_box(archive, name).await.map(|handle| {
                 let box_id = handle.id().clone();
                 OwnedFfiPtr::new(Box::new(BoxHandle {

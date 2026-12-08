@@ -16,7 +16,6 @@ use crate::runtime::options::{
     ArchiveImportPolicy, BoxArchive, BoxOptions, RootfsSpec, normalize_legacy_ports,
 };
 use crate::runtime::rt_impl::RuntimeImpl;
-use crate::runtime::types::BoxStatus;
 
 /// Import a box from a `.boxlite` archive.
 ///
@@ -52,14 +51,27 @@ pub(crate) async fn import_box(
     let staging_dir = temp_dir.path().join("staging");
     let temp_path = temp_dir.path().to_path_buf();
     let staging_clone = staging_dir.clone();
-    tokio::task::spawn_blocking(move || install_disks(&temp_path, &staging_clone))
-        .await
-        .map_err(|e| BoxliteError::Internal(format!("Import install task panicked: {}", e)))??;
+    let parent = archive.immutable_source;
+    let cache = runtime.immutable_cache.clone();
+    let version = parent.clone();
+    let cold = archive.cold_checkpoint;
+    let _lease = tokio::task::spawn_blocking(move || {
+        let lease = install_disks(&temp_path, &staging_clone, &cache, version.as_ref())?;
+        if let (Some(key), Some((generation, sha))) = (version.as_ref(), cold) {
+            cache.record_checkpoint_source(key, generation, &sha)?;
+        }
+        Ok::<_, BoxliteError>(lease)
+    })
+    .await
+    .map_err(|e| BoxliteError::Internal(format!("Import install task panicked: {}", e)))??;
 
+    // Imported archives carry the original Box options but no resolved OCI manifest record.
+    let binding = parent.map(|version| crate::immutable_cache::BoxParent {
+        version,
+        image: None,
+    });
     let litebox = runtime
-        // An archive carries the box's options but not what its image resolved
-        // to, so an imported box has no record until one is rebuilt.
-        .provision_box(staging_dir, name, options, BoxStatus::Stopped, None, None)
+        .provision_box(staging_dir, name, options, None, None, binding)
         .await?;
 
     tracing::info!(
@@ -196,7 +208,12 @@ fn read_disk_only_manifest(path: &Path) -> BoxliteResult<ArchiveManifest> {
 }
 
 /// Validate disk security and move disks into box_home/disks/.
-fn install_disks(temp_dir: &Path, box_home: &Path) -> BoxliteResult<()> {
+fn install_disks(
+    temp_dir: &Path,
+    box_home: &Path,
+    cache: &crate::immutable_cache::ImmutableCache,
+    version: Option<&crate::immutable_cache::ArtifactVersion>,
+) -> BoxliteResult<Option<crate::immutable_cache::ReadLease>> {
     // Security: the disk about to become a box's own must be a file this
     // extraction produced, and must not reach any further on its own. A
     // crafted archive would otherwise point it at /etc/shadow or another
@@ -214,12 +231,29 @@ fn install_disks(temp_dir: &Path, box_home: &Path) -> BoxliteResult<()> {
         ))
     })?;
 
-    move_file(
-        &extracted_container,
-        &disks_dir.join(disk_filenames::CONTAINER_DISK),
-    )?;
-
-    Ok(())
+    let private = disks_dir.join(disk_filenames::CONTAINER_DISK);
+    if let Some(version) = version {
+        let size = crate::disk::Qcow2Helper::qcow2_virtual_size(&extracted_container)?;
+        let lease = cache.publish(
+            version,
+            &[crate::immutable_cache::StagedMember {
+                role: "disk",
+                format: "qcow2",
+                path: &extracted_container,
+            }],
+        )?;
+        crate::disk::Qcow2Helper::create_cow_child_disk(
+            lease.path("disk")?,
+            crate::disk::BackingFormat::Qcow2,
+            &private,
+            size,
+        )?
+        .leak();
+        Ok(Some(lease))
+    } else {
+        move_file(&extracted_container, &private)?;
+        Ok(None)
+    }
 }
 
 /// Reject an imported disk that resolves outside the extraction directory.

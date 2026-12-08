@@ -48,6 +48,20 @@ pub struct BoxConfig {
 }
 
 impl BoxConfig {
+    /// Whether this box's init is a command the *user* chose.
+    ///
+    /// Both `cmd` and `entrypoint` land in init's argv — `final_cmd()` is
+    /// entrypoint ++ cmd — so either one makes init the user's workload, and
+    /// restarting the box re-runs it. Keying only on `cmd` would miss
+    /// `run --entrypoint /bin/send-payment`, whose init is *entirely* the
+    /// user's command and whose `cmd` is None.
+    ///
+    /// A box with neither boots the image's own default, which is the cloud's
+    /// agent daemon and the SDK's boot-and-exec model: restarting it is intended.
+    pub(crate) fn has_user_main_command(&self) -> bool {
+        self.options.cmd.is_some() || self.options.entrypoint.is_some()
+    }
+
     /// Socket-path authority for this box, derived from identity
     /// (`box_home` + `id`) — never persisted. Legacy DB rows may still
     /// carry old `transport` / `ready_socket_path` fields; they are

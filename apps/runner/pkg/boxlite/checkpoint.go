@@ -9,7 +9,6 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
-	"github.com/boxlite-ai/runner/pkg/storage"
 )
 
 func (c *Client) checkpointOperations() checkpoint.Operations {
@@ -28,11 +27,10 @@ func (c *Client) lockCheckpointTarget(ctx context.Context, target string) (*chec
 	return lease, nil
 }
 
-func (c *Client) RestoreCheckpoint(ctx context.Context, request checkpoint.RestoreRequest, attemptID string, artifacts checkpoint.Artifacts, store storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+func (c *Client) RestoreCheckpoint(ctx context.Context, request checkpoint.RestoreRequest, attemptID string, downloads *checkpoint.Downloads) (checkpoint.RestoreResult, error) {
 	restorer := checkpoint.Restorer{
 		Operations: c.checkpointOperations(),
-		Artifacts:  artifacts,
-		Store:      store,
+		Downloads:  downloads,
 		Backend:    nativeCheckpointRecovery{client: c, target: request.Target},
 	}
 	return restorer.Restore(ctx, request, attemptID)
@@ -83,10 +81,13 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 	if err != nil {
 		return "", err
 	}
-	bx, err := n.client.runtime.Import(ctx, path, name)
+	capture := archive.Artifact
+	version := capture.SourceBoxID + "/" + capture.CheckpointID + "/" + capture.ExportJobID + "/" + capture.NormalizedKind()
+	bx, err := n.client.runtime.ImportCheckpoint(ctx, path, name, capture.ArcPath, version, capture.SHA256, archive.GCSGeneration)
 	if err != nil {
 		return "", err
 	}
 	defer bx.Close()
+	n.client.recordCacheParent(bx.ID())
 	return bx.ID(), nil
 }

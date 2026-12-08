@@ -69,6 +69,17 @@ pub struct ImageDiskManager {
 type BuildFlights = HashMap<PathBuf, Weak<AsyncMutex<()>>>;
 static BUILD_FLIGHTS: LazyLock<Mutex<BuildFlights>> = LazyLock::new(Mutex::default);
 
+fn build_flight(path: PathBuf) -> Arc<AsyncMutex<()>> {
+    let mut flights = BUILD_FLIGHTS.lock();
+    flights.retain(|_, flight| flight.strong_count() != 0);
+    let entry = flights.entry(path).or_default();
+    entry.upgrade().unwrap_or_else(|| {
+        let flight = Arc::new(AsyncMutex::new(()));
+        *entry = Arc::downgrade(&flight);
+        flight
+    })
+}
+
 impl ImageDiskManager {
     pub fn new(cache_dir: PathBuf, temp_dir: PathBuf, reserve_bytes: u64) -> Self {
         Self {
@@ -76,6 +87,80 @@ impl ImageDiskManager {
             temp_dir,
             reserve_bytes,
         }
+    }
+
+    pub(crate) fn cache_version(
+        &self,
+        image: &ImageObject,
+    ) -> crate::immutable_cache::ArtifactVersion {
+        let scope = image
+            .reference()
+            .parse::<oci_client::Reference>()
+            .map(|r| format!("image:{}/{}", r.registry(), r.repository()))
+            .unwrap_or_else(|_| format!("image:{}", image.reference()));
+        crate::immutable_cache::ArtifactVersion {
+            scope,
+            version: format!("{}-r{}", image.compute_image_digest(), self.reserve_bytes),
+        }
+    }
+
+    /// Resolve the authorized image to its exact, read-only ext4 bytes.
+    pub(crate) async fn acquire(
+        &self,
+        cache: &crate::immutable_cache::ImmutableCache,
+        image: &ImageObject,
+    ) -> BoxliteResult<crate::immutable_cache::ReadLease> {
+        use crate::immutable_cache::StagedMember;
+        let key = self.cache_version(image);
+        let cache = cache.clone();
+        let lookup = cache.clone();
+        let version = key.clone();
+        if let Some(lease) = tokio::task::spawn_blocking(move || lookup.acquire(&version))
+            .await
+            .map_err(|e| BoxliteError::Internal(e.to_string()))??
+        {
+            return Ok(lease);
+        }
+        // Serialize through publication: a waiter reopens verified bytes without hashing a second build.
+        let gate = build_flight(self.disk_path(&key.version))
+            .lock_owned()
+            .await;
+        let manager = self.clone();
+        let image = image.clone();
+        tokio::spawn(async move {
+            let _gate = gate;
+            let lookup = cache.clone();
+            let version = key.clone();
+            if let Some(lease) = tokio::task::spawn_blocking(move || lookup.acquire(&version))
+                .await
+                .map_err(|e| BoxliteError::Internal(e.to_string()))??
+            {
+                return Ok(lease);
+            }
+            // A disk without a recorded manifest has no attested identity. Build from OCI layers.
+            let stage = tempfile::tempdir_in(&manager.temp_dir)?;
+            let builder = Self::new(
+                stage.path().into(),
+                manager.temp_dir.clone(),
+                manager.reserve_bytes,
+            );
+            let disk = builder.build_and_install(&image, &key.version).await?;
+            tokio::task::spawn_blocking(move || {
+                let _stage = stage;
+                cache.publish(
+                    &key,
+                    &[StagedMember {
+                        role: "disk",
+                        format: "ext4",
+                        path: disk.path(),
+                    }],
+                )
+            })
+            .await
+            .map_err(|e| BoxliteError::Internal(e.to_string()))?
+        })
+        .await
+        .map_err(|e| BoxliteError::Internal(e.to_string()))?
     }
 
     /// Get or create an ext4 disk image for the given OCI image.
@@ -104,16 +189,7 @@ impl ImageDiskManager {
             return Ok(disk);
         }
 
-        let flight = {
-            let mut flights = BUILD_FLIGHTS.lock();
-            flights.retain(|_, flight| flight.strong_count() != 0);
-            let entry = flights.entry(self.disk_path(digest)).or_default();
-            entry.upgrade().unwrap_or_else(|| {
-                let flight = Arc::new(AsyncMutex::new(()));
-                *entry = Arc::downgrade(&flight);
-                flight
-            })
-        };
+        let flight = build_flight(self.disk_path(digest));
         let guard = flight.lock_owned().await;
         // A preceding caller may have installed the disk while we waited.
         if let Some(disk) = self.find(digest) {

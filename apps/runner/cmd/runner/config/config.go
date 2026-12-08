@@ -15,6 +15,9 @@ import (
 )
 
 type Config struct {
+	ImmutableCacheGCSPrefix            string        `envconfig:"IMMUTABLE_CACHE_GCS_PREFIX"`
+	ImmutableCacheHigh                 uint8         `envconfig:"IMMUTABLE_CACHE_HIGH_PERCENT"`
+	ImmutableCacheLow                  uint8         `envconfig:"IMMUTABLE_CACHE_LOW_PERCENT"`
 	BoxliteApiUrl                      string        `envconfig:"BOXLITE_API_URL"`
 	ApiToken                           string        `envconfig:"BOXLITE_RUNNER_TOKEN"`
 	ApiPort                            int           `envconfig:"API_PORT"`

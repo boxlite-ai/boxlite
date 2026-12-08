@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -62,13 +61,14 @@ func uploaded(t *testing.T) (Artifacts, Artifact, *downloadStore) {
 
 func TestCheckpointDownloadUsesPrivateIndependentImportAttempts(t *testing.T) {
 	artifacts, record, store := uploaded(t)
+	downloads := NewDownloads(artifacts.Root, store)
 	jobID := uuid.NewString()
-	first, err := artifacts.Download(context.Background(), record, jobID, store)
+	first, err := downloads.Acquire(context.Background(), record, jobID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	second, err := artifacts.Download(context.Background(), record, jobID, store)
+	second, err := downloads.Acquire(context.Background(), record, jobID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,38 +101,46 @@ func TestCheckpointDownloadRemovesFailedPartialOrLinkedStaging(t *testing.T) {
 			artifacts, record, store := uploaded(t)
 			store.damage = damage
 			store.linkTarget = filepath.Join(artifacts.Root, record.CheckpointID, record.ExportJobID, "archive.boxlite")
-			if _, err := artifacts.Download(context.Background(), record, uuid.NewString(), store); err == nil {
+			downloads := NewDownloads(artifacts.Root, store)
+			if _, err := downloads.Acquire(t.Context(), record, uuid.NewString()); err == nil {
 				t.Fatal("invalid transfer succeeded")
 			}
-			entries, err := os.ReadDir(filepath.Join(artifacts.Root, record.CheckpointID))
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, entry := range entries {
-				if strings.HasPrefix(entry.Name(), ".download-") {
-					t.Fatalf("failed download left %s", entry.Name())
-				}
-			}
+			requireNoDownloads(t, artifacts.Root, record.CheckpointID)
 			if _, err := artifacts.Export(context.Background(), record.Reference, noCapture(t)); err != nil {
 				t.Fatalf("failed download damaged retained capture: %v", err)
 			}
+
+			store.damage = ""
+			retry, err := downloads.Acquire(t.Context(), record, uuid.NewString())
+			if err != nil {
+				t.Fatal(err)
+			}
+			size, digest, err := checksum(retry.Path)
+			if err != nil || size != record.SizeBytes || digest != record.SHA256 || store.calls.Load() != 2 {
+				t.Fatalf("retry returned size=%d digest=%q error=%v after %d downloads", size, digest, err, store.calls.Load())
+			}
+			if err := retry.Close(); err != nil {
+				t.Fatal(err)
+			}
+			requireNoDownloads(t, artifacts.Root, record.CheckpointID)
 		})
 	}
 }
 
 func TestCheckpointDownloadRejectsMalformedMetadataOrCancellationBeforeTransfer(t *testing.T) {
 	artifacts, record, store := uploaded(t)
+	downloads := NewDownloads(artifacts.Root, store)
 	invalid := record
 	invalid.SHA256 = "invalid"
-	if _, err := artifacts.Download(context.Background(), invalid, uuid.NewString(), store); err == nil {
+	if _, err := downloads.Acquire(context.Background(), invalid, uuid.NewString()); err == nil {
 		t.Fatal("invalid checksum metadata accepted")
 	}
-	if _, err := artifacts.Download(context.Background(), record, "../outside", store); err == nil {
+	if _, err := downloads.Acquire(context.Background(), record, "../outside"); err == nil {
 		t.Fatal("invalid import identity accepted")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := artifacts.Download(ctx, record, uuid.NewString(), store); !errors.Is(err, context.Canceled) {
+	if _, err := downloads.Acquire(ctx, record, uuid.NewString()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled download: %v", err)
 	}
 	if store.calls.Load() != 0 {
@@ -173,7 +181,7 @@ func TestCheckpointDownloadRejectsUnconfiguredOrUnsafeDestinations(t *testing.T)
 					t.Fatal(err)
 				}
 			}
-			if _, err := destination.Download(t.Context(), record, uuid.NewString(), selected); err == nil {
+			if _, err := NewDownloads(destination.Root, selected).Acquire(t.Context(), record, uuid.NewString()); err == nil {
 				t.Fatal("unsafe download was admitted")
 			}
 			if store.calls.Load() != 0 {

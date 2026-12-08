@@ -78,7 +78,12 @@ func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string
 		return "", err
 	}
 
-	archivePath, err := bx.ExportWithOptions(ctx, destDir, options)
+	var archivePath string
+	err = c.withCacheParent(ctx, bx.ID(), boxlite.CacheBound, func() error {
+		var exportErr error
+		archivePath, exportErr = bx.ExportWithOptions(ctx, destDir, options)
+		return exportErr
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to export box %s: %w", boxId, err)
 	}

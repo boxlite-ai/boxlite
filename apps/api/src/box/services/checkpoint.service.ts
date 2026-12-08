@@ -245,7 +245,8 @@ export class CheckpointService {
     if (!checkpoint) return
     // No database lock spans object I/O. The durable deleting state refuses
     // new uses; a failed delete keeps the record for an idempotent retry.
-    await this.archives.remove(checkpoint)
+    const generation = checkpoint.deletionGeneration ?? (await this.claimDeletionGeneration(checkpoint))
+    await this.archives.remove(checkpoint, generation)
     await this.dataSource.transaction(async (manager) => {
       const current = await manager.findOne(Checkpoint, {
         where: { id: checkpoint.id, organizationId },
@@ -256,6 +257,19 @@ export class CheckpointService {
       await manager.delete(CheckpointOperation, { checkpointId: checkpoint.id, state: In(['completed', 'cancelled']) })
       await manager.delete(Checkpoint, { id: checkpoint.id, organizationId })
     })
+  }
+
+  private async claimDeletionGeneration(checkpoint: Checkpoint): Promise<string> {
+    const observed = await this.archives.generation(checkpoint)
+    const rows = this.dataSource.getRepository(Checkpoint)
+    const where = { id: checkpoint.id, organizationId: checkpoint.organizationId, state: 'deleting' as const }
+    const claim = await rows.update({ ...where, deletionGeneration: IsNull() }, { deletionGeneration: observed })
+    if (claim.affected === 1) return observed
+    // A competing delete pinned the generation or completed and removed the row.
+    const winner = await rows.findOneBy(where)
+    if (!winner) return '0'
+    if (!winner.deletionGeneration) throw new ConflictException('Checkpoint deletion ownership changed')
+    return winner.deletionGeneration
   }
 }
 

@@ -28,6 +28,9 @@ mod db;
 mod disk;
 mod fs;
 mod images;
+mod immutable_cache;
+#[doc(hidden)]
+pub use immutable_cache::cold::{CacheAccess, CacheCandidate, EvictResult, RecoveryRef};
 mod portal;
 #[cfg(feature = "rest")]
 mod rest;
