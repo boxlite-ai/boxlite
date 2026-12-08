@@ -175,28 +175,8 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     return null
   }
 
-<<<<<<< HEAD
   private isRunnerAuthCacheEnabled(): boolean {
     return this.configService.get('runnerAuthCache.enabled') !== false
-=======
-  /**
-   * Runner-only credential check used by runner-facing callbacks. It skips the
-   * internal service keys and the user API-key path entirely, so a runner token
-   * cannot fall through the user-key path and ordinary user traffic never
-   * records `runner_auth` cache metrics. `validate` cannot take a runnerOnly
-   * flag: passport calls it as validate(token, verifiedCallback), which a
-   * second parameter would mistake for the flag.
-   */
-  @WithInstrumentation('auth.api_key_validate')
-  async validateRunner(token: string): Promise<AuthContextType | null> {
-    const cachedRunner = this.runnerAuthCache.get(generateApiKeyHash(token))
-    if (cachedRunner) {
-      recordApiModuleCacheAccess('runner_auth', 'hit')
-      return cachedRunner
-    }
-    recordApiModuleCacheAccess('runner_auth', 'miss')
-    return this.findRunner(token)
->>>>>>> 9a25e6c55 (fix(api): tighten runner token admission, pool sizing defaults, and warmup bounds)
   }
 
   private async findRunner(token: string): Promise<AuthContextType | null> {

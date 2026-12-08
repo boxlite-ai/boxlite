@@ -245,7 +245,8 @@ describe('ApiKeyStrategy', () => {
 
     await expect(strategy.validateRunner('billing-secret')).resolves.toBeNull()
 
-    expect(mocks.configService.get).not.toHaveBeenCalled()
+    // The only configuration the runner-only path may consult is its own cache switch.
+    expect(mocks.configService.get.mock.calls.map(([key]) => key)).toEqual(['runnerAuthCache.enabled'])
     expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
   })
 
@@ -277,6 +278,15 @@ describe('ApiKeyStrategy', () => {
       ['runner_auth', 'miss'],
       ['runner_auth', 'hit'],
     ])
+  })
+
+  it('reports no runner identity when the runner lookup fails', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.runnerService.findByApiKey.mockRejectedValue(new Error('runner store down'))
+
+    await expect(strategy.validateRunner('runner-token')).resolves.toBeNull()
+
+    expect(jest.mocked(recordApiModuleCacheAccess).mock.calls).toEqual([['runner_auth', 'miss']])
   })
 
   it('treats missing internal API-key config as optional for ordinary API-key lookup', async () => {

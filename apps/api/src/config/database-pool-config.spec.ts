@@ -74,6 +74,7 @@ describe('database pool sizing', () => {
   it.each([
     ['DB_POOL_MAX', 'abc'],
     ['DB_POOL_MAX', '-1'],
+    ['DB_POOL_MAX', '0'],
     ['DB_POOL_MIN', '2.5'],
     ['DB_POOL_MIN', 'thirty'],
     ['DB_POOL_IDLE_TIMEOUT_MS', 'Infinity'],
