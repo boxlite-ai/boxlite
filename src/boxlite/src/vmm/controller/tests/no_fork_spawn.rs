@@ -359,6 +359,35 @@ fn detach_setsid_and_attached_setpgid_watchdog_and_fd_cleanup() {
     }
 }
 
+fn ensure_clone3_fast_path_or_skip(test_name: &str) -> bool {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        eprintln!("skipping {test_name}: clone3 fast path unsupported on this architecture");
+        return false;
+    }
+    // Side-effect-free kernel/seccomp probe: clone3(NULL, 0) fails with EINVAL when
+    // allowed by kernel + seccomp, and with ENOSYS/EPERM when unavailable or blocked.
+    const SYS_CLONE3: libc::c_long = 435;
+    let ret = unsafe { libc::syscall(SYS_CLONE3, std::ptr::null::<u8>(), 0usize) };
+    let errno = if ret < 0 {
+        std::io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    if matches!(errno, Some(libc::ENOSYS | libc::EPERM)) {
+        let require_clone3 = std::env::var_os("BOXLITE_REQUIRE_CLONE3")
+            .is_some_and(|v| !v.is_empty() && v != "0")
+            || std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0");
+        assert!(
+            !require_clone3,
+            "{test_name} requires clone3 fast path (CI/BOXLITE_REQUIRE_CLONE3 set), \
+             but clone3 probe returned errno {errno:?}"
+        );
+        eprintln!("skipping {test_name}: clone3 unavailable (errno {errno:?})");
+        return false;
+    }
+    true
+}
+
 #[test]
 fn low_fd_collision_safe_remapping() {
     const SUBPROC_ENV: &str = "BOXLITE_TEST_LOW_FD_SUBPROC";
@@ -445,6 +474,10 @@ fn low_fd_collision_safe_remapping() {
         unsafe { libc::_exit(code) };
     }
 
+    if !ensure_clone3_fast_path_or_skip("low_fd_collision_safe_remapping") {
+        return;
+    }
+
     let env = TestEnv::new("no-fork-low-fd");
     let out = env.layout.logs_dir().join("remap.txt");
     let stderr_path = env.layout.stderr_file_path();
@@ -516,6 +549,10 @@ fn sigpipe_reset_to_default_in_child() {
 
 #[test]
 fn relative_program_path_and_current_dir() {
+    if !ensure_clone3_fast_path_or_skip("relative_program_path_and_current_dir") {
+        return;
+    }
+
     let env = TestEnv::new("no-fork-cwd");
     let target_dir = tempfile::tempdir().unwrap();
     let out = env.layout.logs_dir().join("pwd.txt");
