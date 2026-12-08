@@ -343,11 +343,12 @@ func TestExecStartStatus(t *testing.T) {
 		{"runner fault", wrap(errors.New("seccomp failed")), http.StatusInternalServerError, "internal"},
 	}
 	for _, tc := range cases {
-		if got := execStartStatus(tc.err); got != tc.wantStatus {
-			t.Errorf("%s: execStartStatus() = %d, want %d", tc.name, got, tc.wantStatus)
+		gotStatus, gotReason := execStartOutcome(tc.err)
+		if gotStatus != tc.wantStatus {
+			t.Errorf("%s: execStartOutcome() status = %d, want %d", tc.name, gotStatus, tc.wantStatus)
 		}
-		if got := execStartReason(tc.err); got != tc.wantReason {
-			t.Errorf("%s: execStartReason() = %q, want %q", tc.name, got, tc.wantReason)
+		if gotReason != tc.wantReason {
+			t.Errorf("%s: execStartOutcome() reason = %q, want %q", tc.name, gotReason, tc.wantReason)
 		}
 	}
 }

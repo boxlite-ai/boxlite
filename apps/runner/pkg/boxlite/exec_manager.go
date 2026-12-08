@@ -454,6 +454,9 @@ func (m *ExecManager) start(ctx context.Context, source executionStarter, boxID 
 	exec.execution = handle
 	exec.stdinW = stdin
 	waitCtx := trace.ContextWithSpan(context.Background(), parentSpan)
+	m.mu.Lock()
+	m.execs[id] = exec
+	m.mu.Unlock()
 	slog.InfoContext(ctx, "boxlite exec accepted",
 		"boxId", boxID, "execId", id, "tty", opts.TTY, "timeoutMs", opts.Timeout.Milliseconds())
 
@@ -482,10 +485,6 @@ func (m *ExecManager) start(ctx context.Context, source executionStarter, boxID 
 		waitSpan.End()
 		exec.logFinished(false)
 	}()
-
-	m.mu.Lock()
-	m.execs[id] = exec
-	m.mu.Unlock()
 
 	return id, nil
 }

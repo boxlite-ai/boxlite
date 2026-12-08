@@ -575,6 +575,7 @@ appears only for a 5xx.
 
 | `stage` | `status` | `reason` |
 | --- | --- | --- |
+| `runner` | 500 | `internal` |
 | `decode` | 400 | `invalid_request` |
 | `box_lookup` | 404 | `box_not_found` |
 | `start` | 409 | `stopped`, `invalid_state` |

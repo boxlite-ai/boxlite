@@ -37,6 +37,7 @@ var runSyncCmd = func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.Exe
 var startAsyncExec = func(ctx *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error) {
 	r, err := lookupRunner()
 	if err != nil {
+		logExecStartRefused(ctx.Request.Context(), boxID, "runner", http.StatusInternalServerError, "internal", err)
 		return "", http.StatusInternalServerError, err
 	}
 	bx, err := r.Boxlite.GetBox(ctx.Request.Context(), boxID)
@@ -46,8 +47,8 @@ var startAsyncExec = func(ctx *gin.Context, boxID string, opts boxlite.StartOpti
 	}
 	execID, err := execManager.Start(ctx.Request.Context(), bx, boxID, opts)
 	if err != nil {
-		status := execStartStatus(err)
-		logExecStartRefused(ctx.Request.Context(), boxID, "start", status, execStartReason(err), err)
+		status, reason := execStartOutcome(err)
+		logExecStartRefused(ctx.Request.Context(), boxID, "start", status, reason, err)
 		return "", status, fmt.Errorf("exec failed: %s", err)
 	}
 	return execID, http.StatusCreated, nil
@@ -86,7 +87,8 @@ func BoxliteListExecutions(ctx *gin.Context) {
 	}
 	entries, err := bx.Executions().List(ctx.Request.Context())
 	if err != nil {
-		ctx.JSON(execStartStatus(err), gin.H{"error": err.Error()})
+		status, _ := execStartOutcome(err)
+		ctx.JSON(status, gin.H{"error": err.Error()})
 		return
 	}
 	ctx.JSON(http.StatusOK, gin.H{"executions": entries})
@@ -283,9 +285,10 @@ func startOptionsFrom(req ExecRequest) boxlite.StartOptions {
 	return startOpts
 }
 
-// execStartStatus classifies a failed exec start into the HTTP status the
-// caller should see. A stopped / wrong-state box is a 409: the box exists
-// but isn't accepting execs right now, and answering 500 leaks
+// execStartOutcome classifies a failed exec start into the HTTP status the
+// caller should see and the fixed reason word for the refusal log. A stopped /
+// wrong-state box is a 409: the box exists but isn't accepting execs right now,
+// and answering 500 leaks
 //
 //	internal error: HTTP 500 Internal Server Error:
 //	{"error":"exec failed: failed to start execution: boxlite: stopped:
@@ -294,28 +297,16 @@ func startOptionsFrom(req ExecRequest) boxlite.StartOptions {
 // and fires the SDK's 'all 5xx is bug' guard. An unknown user or group is
 // the caller's mistake (400), not a runner fault — answering 500 there would
 // hide the #2116 misclassification. Everything else is a runner fault (500).
-func execStartStatus(err error) int {
-	if sdkboxlite.IsStopped(err) || sdkboxlite.IsInvalidState(err) {
-		return http.StatusConflict
-	}
-	if sdkboxlite.IsInvalidArgument(err) {
-		return http.StatusBadRequest
-	}
-	return http.StatusInternalServerError
-}
-
-// execStartReason names why the SDK refused a start. It uses the same
-// predicates as execStartStatus, so each reason maps to one status.
-func execStartReason(err error) string {
+func execStartOutcome(err error) (int, string) {
 	switch {
 	case sdkboxlite.IsStopped(err):
-		return "stopped"
+		return http.StatusConflict, "stopped"
 	case sdkboxlite.IsInvalidState(err):
-		return "invalid_state"
+		return http.StatusConflict, "invalid_state"
 	case sdkboxlite.IsInvalidArgument(err):
-		return "invalid_argument"
+		return http.StatusBadRequest, "invalid_argument"
 	default:
-		return "internal"
+		return http.StatusInternalServerError, "internal"
 	}
 }
 
