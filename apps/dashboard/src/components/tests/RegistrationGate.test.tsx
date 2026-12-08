@@ -107,7 +107,7 @@ describe('RegistrationGate', () => {
         resolve = done
       }),
     )
-    await render('/dashboard/boxes?template=python&reffer-code=7KMNP4XZQ2#details')
+    await render('/dashboard/boxes?template=python&referral-code=7KMNP4XZQ2#details')
 
     expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ headers: { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' } }),
@@ -122,7 +122,7 @@ describe('RegistrationGate', () => {
 
   it('keeps the referral for the Turnstile submission and clears it after confirmation', async () => {
     api.register.mockResolvedValue(userResponse.data)
-    await render('/dashboard?reffer-code=7KMNP4XZQ2')
+    await render('/dashboard?referral-code=7KMNP4XZQ2')
     expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ headers: { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' } }),
     )
@@ -134,7 +134,7 @@ describe('RegistrationGate', () => {
     expect(api.register).toHaveBeenCalledExactlyOnceWith('token-1', '7KMNP4XZQ2')
     expect(api.userApi.getAuthenticatedUser.mock.calls[1][0]).not.toHaveProperty('headers')
     expect(businessMount).toHaveBeenCalledTimes(1)
-    expect(document.body.textContent).not.toContain('reffer-code')
+    expect(document.body.textContent).not.toContain('referral-code')
   })
 
   it('retries a temporary Commerce error with the same referral', async () => {
@@ -142,7 +142,7 @@ describe('RegistrationGate', () => {
     api.userApi.getAuthenticatedUser
       .mockRejectedValueOnce(new RegistrationError('Retry the lookup', 'referral_unavailable'))
       .mockResolvedValueOnce(userResponse)
-    await render('/dashboard?reffer-code=7KMNP4XZQ2')
+    await render('/dashboard?referral-code=7KMNP4XZQ2')
     expect(document.querySelector('[role="alert"]')?.textContent).toBe('Retry the lookup')
     expect(businessMount).not.toHaveBeenCalled()
     await click('Try again')
@@ -160,14 +160,14 @@ describe('RegistrationGate', () => {
       api.userApi.getAuthenticatedUser.mockRejectedValue(
         new RegistrationError('Code not found', 'invalid_referral_code'),
       )
-      await render(`/dashboard?reffer-code=${code}`)
+      await render(`/dashboard?referral-code=${code}`)
 
       expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledTimes(code === 'bad-code' ? 0 : 1)
       expect(businessMount).not.toHaveBeenCalled()
       expect(document.body.textContent).toContain('Referral link is invalid')
       await click('Continue without referral')
       expect(businessMount).toHaveBeenCalledTimes(1)
-      expect(document.body.textContent).not.toContain('reffer-code')
+      expect(document.body.textContent).not.toContain('referral-code')
     },
   )
 

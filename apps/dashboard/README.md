@@ -1659,7 +1659,7 @@ Billing is configured. The Console reads the organization's code from Billing
 and builds the link on the current Console origin with `referral-code`.
 The copy button copies the full URL, including any part hidden by truncation.
 
-The Console carries `reffer-code` through the sign-in return path and checks the
+The Console carries `referral-code` through the sign-in return path and checks the
 account before loading organizations. The first account check and any required
 Turnstile registration send `X-BoxLite-Referral-Code`. Commerce resolves the code
 and the API records the inviter on the new user's default organization.

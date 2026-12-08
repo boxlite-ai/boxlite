@@ -17,6 +17,7 @@ import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { handleApiError } from '@/lib/error-handling'
+import { REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import {
   DiscordLogoIcon,
@@ -96,7 +97,7 @@ function buildReferralLink(code: string, channel: ReferralChannel): string {
   url.searchParams.set('utm_medium', 'referral')
   url.searchParams.set('utm_campaign', 'ambassador-program')
   url.searchParams.set('utm_content', code.toLowerCase())
-  url.searchParams.set('referral-code', code)
+  url.searchParams.set(REFERRAL_CODE_PARAM, code)
   return url.href
 }
 

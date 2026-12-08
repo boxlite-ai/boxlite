@@ -84,9 +84,9 @@ describe('account entry regression', () => {
 
 describe('account entry refinement', () => {
   it('carries the referral code from a share link in the sign-in return path', async () => {
-    await mount(true, '/?ref=ABCD2345EF&reffer-code=%207kmnp4xzq2%20')
+    await mount(true, '/?ref=ABCD2345EF&referral-code=%207kmnp4xzq2%20')
     expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({
-      state: { returnTo: '/dashboard?reffer-code=7KMNP4XZQ2' },
+      state: { returnTo: '/dashboard?referral-code=7KMNP4XZQ2' },
     })
   })
   it('keeps a tracking-only ref out of the registration return path', async () => {
@@ -94,8 +94,8 @@ describe('account entry refinement', () => {
     expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: '/dashboard' } })
   })
   it('preserves the invalid-link state through sign-in when the code is repeated', async () => {
-    await mount(false, '/?reffer-code=7KMNP4XZQ2&reffer-code=ABCD2345EF')
-    expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: '/dashboard?reffer-code=' } })
+    await mount(false, '/?referral-code=7KMNP4XZQ2&referral-code=ABCD2345EF')
+    expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: '/dashboard?referral-code=' } })
   })
   it('allows normal sign-in without forcing account selection', async () => {
     markJustLoggedOut()
