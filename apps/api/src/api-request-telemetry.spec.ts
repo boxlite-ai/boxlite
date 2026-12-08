@@ -41,7 +41,7 @@ import {
   withResponseInstrumentation,
 } from './common/decorators/otel.decorator'
 import { otelSdk } from './tracing'
-import { captureNodeRequestTiming } from './common/utils/request-timing.util'
+import { captureNodeRequestTiming, captureRequestTiming } from './common/utils/request-timing.util'
 
 class RequestController {
   @WithInstrumentation('box.create_http')
@@ -115,6 +115,7 @@ describe('API request telemetry', () => {
     const express = require('express')
     const app = express()
     const controller = new RequestController()
+    app.use(captureRequestTiming)
     app.use(withRequestInstrumentation)
     app.use((req: any, _res: any, next: () => void) => {
       const authentication = startTimedOperation('auth.api_key_validate')
