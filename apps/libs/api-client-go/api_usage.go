@@ -25,6 +25,19 @@ import (
 type UsageAPI interface {
 
 	/*
+	GetOrganizationBoxUsage Get organization usage and list-price cost per Box
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId Organization ID
+	@return UsageAPIGetOrganizationBoxUsageRequest
+	*/
+	GetOrganizationBoxUsage(ctx context.Context, organizationId string) UsageAPIGetOrganizationBoxUsageRequest
+
+	// GetOrganizationBoxUsageExecute executes the request
+	//  @return OrganizationUsageDto
+	GetOrganizationBoxUsageExecute(r UsageAPIGetOrganizationBoxUsageRequest) (*OrganizationUsageDto, *http.Response, error)
+
+	/*
 	GetOrganizationUsageConcurrency Get organization concurrency timeline
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -40,6 +53,141 @@ type UsageAPI interface {
 
 // UsageAPIService UsageAPI service
 type UsageAPIService service
+
+type UsageAPIGetOrganizationBoxUsageRequest struct {
+	ctx context.Context
+	ApiService UsageAPI
+	organizationId string
+	from *time.Time
+	to *time.Time
+	granularity *string
+}
+
+// Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+func (r UsageAPIGetOrganizationBoxUsageRequest) From(from time.Time) UsageAPIGetOrganizationBoxUsageRequest {
+	r.from = &from
+	return r
+}
+
+// Exclusive end of the range. Defaults to, and is clamped to, the current time.
+func (r UsageAPIGetOrganizationBoxUsageRequest) To(to time.Time) UsageAPIGetOrganizationBoxUsageRequest {
+	r.to = &to
+	return r
+}
+
+// Width of each bucket, counted from &#x60;from&#x60;.
+func (r UsageAPIGetOrganizationBoxUsageRequest) Granularity(granularity string) UsageAPIGetOrganizationBoxUsageRequest {
+	r.granularity = &granularity
+	return r
+}
+
+func (r UsageAPIGetOrganizationBoxUsageRequest) Execute() (*OrganizationUsageDto, *http.Response, error) {
+	return r.ApiService.GetOrganizationBoxUsageExecute(r)
+}
+
+/*
+GetOrganizationBoxUsage Get organization usage and list-price cost per Box
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId Organization ID
+ @return UsageAPIGetOrganizationBoxUsageRequest
+*/
+func (a *UsageAPIService) GetOrganizationBoxUsage(ctx context.Context, organizationId string) UsageAPIGetOrganizationBoxUsageRequest {
+	return UsageAPIGetOrganizationBoxUsageRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return OrganizationUsageDto
+func (a *UsageAPIService) GetOrganizationBoxUsageExecute(r UsageAPIGetOrganizationBoxUsageRequest) (*OrganizationUsageDto, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodGet
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *OrganizationUsageDto
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "UsageAPIService.GetOrganizationBoxUsage")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/organizations/{organizationId}/usage/boxes"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
+	if r.from != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "from", r.from, "form", "")
+	}
+	if r.to != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "to", r.to, "form", "")
+	}
+	if r.granularity != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "granularity", r.granularity, "form", "")
+	} else {
+		var defaultValue string = "day"
+		parameterAddToHeaderOrQuery(localVarQueryParams, "granularity", defaultValue, "form", "")
+		r.granularity = &defaultValue
+	}
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
 
 type UsageAPIGetOrganizationUsageConcurrencyRequest struct {
 	ctx context.Context

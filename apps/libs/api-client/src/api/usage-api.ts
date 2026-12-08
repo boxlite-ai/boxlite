@@ -22,12 +22,73 @@ import { DUMMY_BASE_URL, assertParamExists, setBearerAuthToObject, setSearchPara
 // @ts-ignore
 import { BASE_PATH, type RequestArgs, BaseAPI, operationServerMap } from '../base';
 // @ts-ignore
+import type { OrganizationUsageDto } from '../models';
+// @ts-ignore
 import type { UsageConcurrencySeriesDto } from '../models';
 /**
  * UsageApi - axios parameter creator
  */
 export const UsageApiAxiosParamCreator = function (configuration?: Configuration) {
     return {
+        /**
+         * 
+         * @summary Get organization usage and list-price cost per Box
+         * @param {string} organizationId Organization ID
+         * @param {Date} [from] Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+         * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
+         * @param {GetOrganizationBoxUsageGranularityEnum} [granularity] Width of each bucket, counted from &#x60;from&#x60;.
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        getOrganizationBoxUsage: async (organizationId: string, from?: Date, to?: Date, granularity?: GetOrganizationBoxUsageGranularityEnum, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+            // verify required parameter 'organizationId' is not null or undefined
+            assertParamExists('getOrganizationBoxUsage', 'organizationId', organizationId)
+            const localVarPath = `/organizations/{organizationId}/usage/boxes`
+                .replace('{organizationId}', encodeURIComponent(String(organizationId)));
+            // use dummy base URL string because the URL constructor only accepts absolute URLs.
+            const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
+            let baseOptions;
+            if (configuration) {
+                baseOptions = configuration.baseOptions;
+            }
+
+            const localVarRequestOptions = { method: 'GET', ...baseOptions, ...options};
+            const localVarHeaderParameter = {} as any;
+            const localVarQueryParameter = {} as any;
+
+            // authentication bearer required
+            // http bearer authentication required
+            await setBearerAuthToObject(localVarHeaderParameter, configuration)
+
+            // authentication oauth2 required
+
+            if (from !== undefined) {
+                localVarQueryParameter['from'] = (from as any instanceof Date) ?
+                    (from as any).toISOString() :
+                    from;
+            }
+
+            if (to !== undefined) {
+                localVarQueryParameter['to'] = (to as any instanceof Date) ?
+                    (to as any).toISOString() :
+                    to;
+            }
+
+            if (granularity !== undefined) {
+                localVarQueryParameter['granularity'] = granularity;
+            }
+
+            localVarHeaderParameter['Accept'] = 'application/json';
+
+            setSearchParams(localVarUrlObj, localVarQueryParameter);
+            let headersFromBaseOptions = baseOptions && baseOptions.headers ? baseOptions.headers : {};
+            localVarRequestOptions.headers = {...localVarHeaderParameter, ...headersFromBaseOptions, ...options.headers};
+
+            return {
+                url: toPathString(localVarUrlObj),
+                options: localVarRequestOptions,
+            };
+        },
         /**
          * 
          * @summary Get organization concurrency timeline
@@ -98,6 +159,22 @@ export const UsageApiFp = function(configuration?: Configuration) {
     return {
         /**
          * 
+         * @summary Get organization usage and list-price cost per Box
+         * @param {string} organizationId Organization ID
+         * @param {Date} [from] Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+         * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
+         * @param {GetOrganizationBoxUsageGranularityEnum} [granularity] Width of each bucket, counted from &#x60;from&#x60;.
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        async getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, granularity?: GetOrganizationBoxUsageGranularityEnum, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<OrganizationUsageDto>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationBoxUsage(organizationId, from, to, granularity, options);
+            const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
+            const localVarOperationServerBasePath = operationServerMap['UsageApi.getOrganizationBoxUsage']?.[localVarOperationServerIndex]?.url;
+            return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
+        },
+        /**
+         * 
          * @summary Get organization concurrency timeline
          * @param {string} organizationId Organization ID
          * @param {Date} [from] Inclusive start of the requested timeline. Defaults to 30 days before &#x60;to&#x60;.
@@ -123,6 +200,19 @@ export const UsageApiFactory = function (configuration?: Configuration, basePath
     return {
         /**
          * 
+         * @summary Get organization usage and list-price cost per Box
+         * @param {string} organizationId Organization ID
+         * @param {Date} [from] Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+         * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
+         * @param {GetOrganizationBoxUsageGranularityEnum} [granularity] Width of each bucket, counted from &#x60;from&#x60;.
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, granularity?: GetOrganizationBoxUsageGranularityEnum, options?: RawAxiosRequestConfig): AxiosPromise<OrganizationUsageDto> {
+            return localVarFp.getOrganizationBoxUsage(organizationId, from, to, granularity, options).then((request) => request(axios, basePath));
+        },
+        /**
+         * 
          * @summary Get organization concurrency timeline
          * @param {string} organizationId Organization ID
          * @param {Date} [from] Inclusive start of the requested timeline. Defaults to 30 days before &#x60;to&#x60;.
@@ -143,6 +233,20 @@ export const UsageApiFactory = function (configuration?: Configuration, basePath
 export class UsageApi extends BaseAPI {
     /**
      * 
+     * @summary Get organization usage and list-price cost per Box
+     * @param {string} organizationId Organization ID
+     * @param {Date} [from] Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+     * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
+     * @param {GetOrganizationBoxUsageGranularityEnum} [granularity] Width of each bucket, counted from &#x60;from&#x60;.
+     * @param {*} [options] Override http request option.
+     * @throws {RequiredError}
+     */
+    public getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, granularity?: GetOrganizationBoxUsageGranularityEnum, options?: RawAxiosRequestConfig) {
+        return UsageApiFp(this.configuration).getOrganizationBoxUsage(organizationId, from, to, granularity, options).then((request) => request(this.axios, this.basePath));
+    }
+
+    /**
+     * 
      * @summary Get organization concurrency timeline
      * @param {string} organizationId Organization ID
      * @param {Date} [from] Inclusive start of the requested timeline. Defaults to 30 days before &#x60;to&#x60;.
@@ -156,6 +260,12 @@ export class UsageApi extends BaseAPI {
     }
 }
 
+export const GetOrganizationBoxUsageGranularityEnum = {
+    HOUR: 'hour',
+    DAY: 'day',
+    UNKNOWN_DEFAULT_OPEN_API: '11184809',
+} as const;
+export type GetOrganizationBoxUsageGranularityEnum = typeof GetOrganizationBoxUsageGranularityEnum[keyof typeof GetOrganizationBoxUsageGranularityEnum];
 export const GetOrganizationUsageConcurrencyGranularityEnum = {
     HOUR: 'hour',
     DAY: 'day',

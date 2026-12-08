@@ -97,7 +97,7 @@ describe('Box API usage schema', () => {
     }
     const read = (periods: unknown[]) => {
       const query = jest.fn().mockResolvedValueOnce(periods).mockResolvedValueOnce([{}])
-      return new BoxUsageService({ query } as never).getUsage('aB3cD4eF5gH6', 'org-1')
+      return new BoxUsageService({ query } as never, undefined as never).getUsage('aB3cD4eF5gH6', 'org-1')
     }
     const usage = await read([period])
     expect(usage.periods).toHaveLength(1)
