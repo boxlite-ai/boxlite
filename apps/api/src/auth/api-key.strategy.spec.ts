@@ -10,9 +10,13 @@ jest.mock('../box/services/runner.service', () => ({
 jest.mock('../region/services/region.service', () => ({
   RegionService: class RegionService {},
 }))
+jest.mock('../common/utils/cache-metrics.util', () => ({
+  recordApiModuleCacheAccess: jest.fn(),
+}))
 
 import { ApiKeyStrategy } from './api-key.strategy'
 import { CombinedAuthGuard } from './combined-auth.guard'
+import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 import { generateApiKeyHash } from '../common/utils/api-key'
 
 const jwtToken = 'eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJib3hsaXRlIn0.signature'
@@ -56,6 +60,10 @@ function createStrategy() {
 }
 
 describe('ApiKeyStrategy', () => {
+  beforeEach(() => {
+    jest.mocked(recordApiModuleCacheAccess).mockClear()
+  })
+
   it('translates historical cached grants without separating the revocation cache', async () => {
     const { strategy, mocks } = createStrategy()
     const key = `api-key:validation:${generateApiKeyHash('cached-key')}`
@@ -225,6 +233,36 @@ describe('ApiKeyStrategy', () => {
     expect(context).toMatchObject({ role: 'runner', runnerId: 'runner-1' })
     expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
     expect(mocks.runnerService.findByApiKey).toHaveBeenCalledTimes(1)
+    expect(jest.mocked(recordApiModuleCacheAccess)).toHaveBeenCalledWith('runner_auth', 'miss')
+    expect(jest.mocked(recordApiModuleCacheAccess)).not.toHaveBeenCalledWith('runner_auth', 'hit')
+  })
+
+  it('does not hand internal service keys out of the runner-only path', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.configService.get.mockImplementation((key: string) =>
+      key === 'billing.apiKey' ? 'billing-secret' : undefined,
+    )
+
+    await expect(strategy.validateRunner('billing-secret')).resolves.toBeNull()
+
+    expect(mocks.configService.get).not.toHaveBeenCalled()
+    expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+  })
+
+  it('never records runner_auth cache metrics for ordinary user keys', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'owner',
+      name: 'user-key',
+      permissions: ['write:boxes'],
+      expiresAt: undefined,
+    })
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+
+    await strategy.validate('user-key')
+
+    expect(jest.mocked(recordApiModuleCacheAccess)).not.toHaveBeenCalled()
   })
 
   it('serves repeat runner tokens from the in-memory runner cache', async () => {
@@ -235,6 +273,10 @@ describe('ApiKeyStrategy', () => {
     await strategy.validateRunner('runner-token')
 
     expect(mocks.runnerService.findByApiKey).toHaveBeenCalledTimes(1)
+    expect(jest.mocked(recordApiModuleCacheAccess).mock.calls).toEqual([
+      ['runner_auth', 'miss'],
+      ['runner_auth', 'hit'],
+    ])
   })
 
   it('treats missing internal API-key config as optional for ordinary API-key lookup', async () => {

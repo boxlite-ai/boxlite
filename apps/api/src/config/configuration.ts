@@ -42,6 +42,41 @@ function databaseAcquisitionTimeout(): number {
   return timeout
 }
 
+/**
+ * Like `requiredCount` but for knobs that may legitimately stay unset, and
+ * whose unset state must stay distinguishable from a configured value. Zero is
+ * a valid setting for the floor (no retained idle connections) and for the
+ * idle timeout (evict as soon as a client goes idle).
+ */
+function optionalCount(value: string | undefined, name: string, minimum: number): number | undefined {
+  const raw = value?.trim()
+  if (!raw) {
+    return undefined
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${name} must be a whole number, got "${value}"`)
+  }
+  const parsed = Number(raw)
+  if (!Number.isSafeInteger(parsed) || parsed < minimum) {
+    throw new Error(`${name} must be a whole number of at least ${minimum}, got "${value}"`)
+  }
+  return parsed
+}
+
+function databasePool(): { max: number; min: number; idleTimeoutMillis: number } {
+  const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
+  const min = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 20
+  // pg's own default ceiling is 10; an unset DB_POOL_MAX still has to hold the
+  // configured floor, so derive the ceiling from the floor instead of leaving
+  // min greater than max to pg.
+  const effectiveMax = max ?? Math.max(10, min)
+  return {
+    max: effectiveMax,
+    min: Math.min(min, effectiveMax),
+    idleTimeoutMillis: optionalCount(process.env.DB_POOL_IDLE_TIMEOUT_MS, 'DB_POOL_IDLE_TIMEOUT_MS', 0) ?? 30_000,
+  }
+}
+
 function organizationInvitationTtlSeconds(): number {
   const name = 'ORGANIZATION_INVITATION_TTL_SECONDS'
   const seconds = requiredCount(process.env[name], 604800, name)
@@ -641,11 +676,7 @@ const configuration = {
       rejectUnauthorized: process.env.DB_TLS_REJECT_UNAUTHORIZED !== 'false',
     },
     pool: {
-      max: process.env.DB_POOL_MAX && parseInt(process.env.DB_POOL_MAX, 10),
-      min: process.env.DB_POOL_MIN ? parseInt(process.env.DB_POOL_MIN, 10) : 20,
-      idleTimeoutMillis: process.env.DB_POOL_IDLE_TIMEOUT_MS
-        ? parseInt(process.env.DB_POOL_IDLE_TIMEOUT_MS, 10)
-        : 30_000,
+      ...databasePool(),
       connectionTimeoutMillis: databaseAcquisitionTimeout(),
     },
   },

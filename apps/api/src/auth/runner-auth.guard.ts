@@ -21,9 +21,10 @@ export class RunnerAuthGuard implements CanActivate {
     if (!request.user) {
       const authorization = request.headers.authorization
       const match = typeof authorization === 'string' ? /^bearer\s+/i.exec(authorization) : null
-      if (!match) throw new UnauthorizedException('Invalid credentials')
+      const token = match ? authorization.slice(match[0].length) : ''
+      if (!token || /\s/.test(token)) throw new UnauthorizedException('Invalid credentials')
       const strategy = this.moduleRef.get(ApiKeyStrategy, { strict: false })
-      request.user = await strategy.validateRunner(authorization.slice(match[0].length))
+      request.user = await strategy.validateRunner(token)
       if (!request.user) throw new UnauthorizedException('Invalid credentials')
     }
     // Throws if not runner context

@@ -59,12 +59,28 @@ const httpsOptions: HttpsOptions = {
   key: process.env.CERT_KEY_PATH ? readFileSync(process.env.CERT_KEY_PATH) : undefined,
 }
 
+const POOL_WARMUP_TIMEOUT_MS = 30_000
+
 async function warmDatabasePool(app: INestApplication): Promise<void> {
-  const minimum = Math.max(0, app.get(TypedConfigService).get('database.pool.min') ?? 0)
+  const config = app.get(TypedConfigService)
+  // With the datasource left uninitialized there is nothing to warm, and every
+  // probe would just reject.
+  if (config.get('skipConnections')) return
+  const minimum = Math.max(0, config.get('database.pool.min') ?? 0)
   if (minimum === 0) return
   const dataSource = app.get(DataSource)
-  const results = await Promise.allSettled(Array.from({ length: minimum }, () => dataSource.query('SELECT 1')))
-  const failed = results.filter((result) => result.status === 'rejected').length
+  const warmup = Promise.allSettled(Array.from({ length: minimum }, () => dataSource.query('SELECT 1')))
+  let expire: NodeJS.Timeout
+  const deadline = new Promise<'timeout'>((resolve) => {
+    expire = setTimeout(() => resolve('timeout'), POOL_WARMUP_TIMEOUT_MS)
+  })
+  const outcome = await Promise.race([warmup, deadline])
+  clearTimeout(expire)
+  if (outcome === 'timeout') {
+    Logger.warn(`PG pool warmup exceeded ${POOL_WARMUP_TIMEOUT_MS}ms; continuing startup`, 'Bootstrap')
+    return
+  }
+  const failed = outcome.filter((result) => result.status === 'rejected').length
   if (failed > 0) Logger.warn(`PG pool warmup: ${failed}/${minimum} connections failed`, 'Bootstrap')
 }
 

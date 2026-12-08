@@ -664,10 +664,14 @@ and synchronous SDK behavior are unchanged; a timeout is not a running Box.
 ## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
 
 The PostgreSQL pool defaults to `DB_POOL_MIN=20` retained connections with a 30-second idle
-timeout (`DB_POOL_IDLE_TIMEOUT_MS`). After `app.init()` and before `listen()`, bootstrap issues
+timeout (`DB_POOL_IDLE_TIMEOUT_MS`). An unset `DB_POOL_MAX` resolves to `max(10, DB_POOL_MIN)`
+so the ceiling always holds the configured floor, and `DB_POOL_MIN` is clamped to a lower
+explicit `DB_POOL_MAX`. All three knobs must be whole numbers: a malformed value fails boot
+instead of silently becoming `NaN`. After `app.init()` and before `listen()`, bootstrap issues
 `SELECT 1` through every configured minimum connection in parallel, so the first requests do
-not pay fresh physical-connection setup. Warmup waits for all attempts, logs failures, and
-never blocks startup.
+not pay fresh physical-connection setup. Warmup is skipped entirely when `skipConnections` is
+enabled, bounded to 30 seconds, logs failures, and never blocks startup. The guard rejects an
+empty or whitespace-only runner bearer token before any credential lookup.
 
 `JobController` routes authenticate through `RunnerAuthGuard` alone. The guard resolves the
 bearer token itself via `ApiKeyStrategy.validateRunner(token)`, which skips the

@@ -62,4 +62,29 @@ describe('TtlLruCache', () => {
   ])('refuses a non-positive %s', (_label, capacity, ttl) => {
     expect(() => new TtlLruCache<string, number>(capacity, ttl)).toThrow(/must be positive/)
   })
+
+  it('rejects non-positive capacity or ttl at construction', () => {
+    expect(() => new TtlLruCache<string, number>(0, 60_000)).toThrow('Cache capacity must be positive')
+    expect(() => new TtlLruCache<string, number>(2, 0)).toThrow('Cache TTL must be positive')
+  })
+
+  it('deletes a single key and stops serving it', () => {
+    const cache = new TtlLruCache<string, number>(2, 60_000)
+    cache.set('a', 1)
+    cache.delete('a')
+
+    expect(cache.get('a')).toBeUndefined()
+    expect(cache.get('b')).toBeUndefined()
+  })
+
+  it('drops only the entries matching deleteWhere', () => {
+    const cache = new TtlLruCache<string, number>(4, 60_000)
+    cache.set('keep', 1)
+    cache.set('drop', 2)
+
+    cache.deleteWhere((_key, value) => value === 2)
+
+    expect(cache.get('drop')).toBeUndefined()
+    expect(cache.get('keep')).toBe(1)
+  })
 })

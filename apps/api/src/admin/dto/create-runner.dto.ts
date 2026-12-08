@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { IsNumber, IsOptional, IsString } from 'class-validator'
+import { IsNotEmpty, IsNumber, IsOptional, IsString } from 'class-validator'
 import { ApiProperty, ApiSchema } from '@nestjs/swagger'
 import { CreateRunnerDto } from '../../box/dto/create-runner.dto'
 
 @ApiSchema({ name: 'AdminCreateRunner' })
 export class AdminCreateRunnerDto extends CreateRunnerDto {
   @IsString()
+  @IsNotEmpty()
   @ApiProperty()
   apiKey: string
 
