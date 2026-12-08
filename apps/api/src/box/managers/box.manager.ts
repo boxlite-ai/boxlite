@@ -389,7 +389,6 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           if (live.checkpointState?.activeJobId) return
 
           box = live.box
-          checkpointState = live.checkpointState
           continue
         }
 
