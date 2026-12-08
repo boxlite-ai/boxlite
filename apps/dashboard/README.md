@@ -748,6 +748,10 @@ without a dedicated group appear under **Other permissions**. Manual changes
 select **Custom access**, and technical scope identifiers are available in
 expandable details.
 
+In **Secrets**, checking **Create and delete secrets** also selects list access
+(`read:secrets`) if you can grant it. You can then clear either checkbox to
+issue a read-only or write-only key.
+
 A permissions refresh keeps the draft grants. If the available set changes,
 reselect **All available permissions** to update the selection.
 
