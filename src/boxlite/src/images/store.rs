@@ -5271,6 +5271,47 @@ pub(super) mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+        const CHILD_ENV: &str = "BOXLITE_TEST_CREDENTIAL_ISOLATION_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Isolate proxy settings without changing another test's environment.
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "images::store::tests::registry_clients_isolate_credentials_across_hosts_stores_and_repositories",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .kill_on_drop(true);
+            for name in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+            ] {
+                command.env_remove(name);
+            }
+            command
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost");
+            let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+                .await
+                .expect("isolated credential isolation test must finish")
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated credential isolation test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
         let make_image = |layer_payload: &[u8]| {
             let layer_bytes = layer_payload.to_vec();
             let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(&layer_bytes)));
