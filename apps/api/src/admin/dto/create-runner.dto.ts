@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { IsNotEmpty, IsNumber, IsOptional, IsString } from 'class-validator'
+import { IsNotEmpty, IsNumber, IsOptional, IsString, Matches } from 'class-validator'
 import { ApiProperty, ApiSchema } from '@nestjs/swagger'
 import { CreateRunnerDto } from '../../box/dto/create-runner.dto'
 
@@ -12,6 +12,10 @@ import { CreateRunnerDto } from '../../box/dto/create-runner.dto'
 export class AdminCreateRunnerDto extends CreateRunnerDto {
   @IsString()
   @IsNotEmpty()
+  // `RunnerAuthGuard` drops any bearer token containing whitespace before it
+  // ever reaches a lookup, so a whitespace-containing key could be created but
+  // never authenticate; keep creation aligned with that admission rule.
+  @Matches(/^\S+$/, { message: 'apiKey must not contain whitespace' })
   @ApiProperty()
   apiKey: string
 

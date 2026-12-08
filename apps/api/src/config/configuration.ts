@@ -46,7 +46,8 @@ function databaseAcquisitionTimeout(): number {
  * Like `requiredCount` but for knobs that may legitimately stay unset, and
  * whose unset state must stay distinguishable from a configured value. Zero is
  * a valid setting for the floor (no retained idle connections) and for the
- * idle timeout (evict as soon as a client goes idle).
+ * idle timeout (pg-pool arms its idle-eviction timer only for a positive
+ * timeout, so zero leaves idle clients connected).
  */
 function optionalCount(value: string | undefined, name: string, minimum: number): number | undefined {
   const raw = value?.trim()
@@ -70,10 +71,18 @@ function databasePool(): { max: number; min: number; idleTimeoutMillis: number }
   // configured floor, so derive the ceiling from the floor instead of leaving
   // min greater than max to pg.
   const effectiveMax = max ?? Math.max(10, min)
+  const idleTimeoutMillis = optionalCount(process.env.DB_POOL_IDLE_TIMEOUT_MS, 'DB_POOL_IDLE_TIMEOUT_MS', 0) ?? 30_000
+  // The idle timeout parks clients on a setTimeout, and Node clamps delays
+  // past the 32-bit timer limit down to 1ms — a huge configured timeout would
+  // evict immediately instead of never, so fail the boot like the acquisition
+  // timeout above does.
+  if (idleTimeoutMillis > 2_147_483_647) {
+    throw new Error('DB_POOL_IDLE_TIMEOUT_MS exceeds the Node.js timer limit')
+  }
   return {
     max: effectiveMax,
     min: Math.min(min, effectiveMax),
-    idleTimeoutMillis: optionalCount(process.env.DB_POOL_IDLE_TIMEOUT_MS, 'DB_POOL_IDLE_TIMEOUT_MS', 0) ?? 30_000,
+    idleTimeoutMillis,
   }
 }
 

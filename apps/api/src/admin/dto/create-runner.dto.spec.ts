@@ -26,6 +26,11 @@ describe('AdminCreateRunnerDto', () => {
     expect(errors.find((error) => error.property === 'apiKey')?.constraints).toHaveProperty('isNotEmpty')
   })
 
+  it.each([['   '], ['runner key']])('rejects whitespace-containing api key %j', async (apiKey) => {
+    const errors = await validate(instance({ apiKey }))
+    expect(errors.find((error) => error.property === 'apiKey')?.constraints).toHaveProperty('matches')
+  })
+
   it('passes an empty api key through isNotEmpty with the message surfaced to admins', async () => {
     const errors = await validate(instance({ apiKey: '' }))
     expect(errors.find((error) => error.property === 'apiKey')?.constraints?.isNotEmpty).toBe(

@@ -240,6 +240,10 @@ it is an ECS service with one task. The worker starts after the API, shares its 
 cache and secret configuration, and runs with `RUN_MIGRATIONS=false`; the API role applies
 schema migrations. Deployment work, schedules and cleanup belong to the worker role.
 CPU and memory use the same provider defaults as the API; there is no separate worker sizing.
+The worker polls lazily, so both providers force `DB_POOL_MIN=0` for it after the inherited
+stage environment: the API's retained 20-connection floor is sized for the API's request
+front segment, and a second retained floor in the worker would double steady-state pool usage
+against the same database and exhaust small Cloud SQL tiers.
 
 Publish the API/proxy images with mbuild, inspect the dev mdeploy preview, then apply the
 reviewed commit using the shared deployment workflow. The API image includes the CLI,

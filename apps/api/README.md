@@ -667,19 +667,22 @@ The PostgreSQL pool defaults to `DB_POOL_MIN=20` retained connections with a 30-
 timeout (`DB_POOL_IDLE_TIMEOUT_MS`). An unset `DB_POOL_MAX` resolves to `max(10, DB_POOL_MIN)`
 so the ceiling always holds the configured floor, and `DB_POOL_MIN` is clamped to a lower
 explicit `DB_POOL_MAX`. All three knobs must be whole numbers: a malformed value fails boot
-instead of silently becoming `NaN`. After `app.init()` and before `listen()`, bootstrap issues
+instead of silently becoming `NaN`, and an idle timeout beyond the Node.js 32-bit timer limit
+fails boot the same way. After `app.init()` and before `listen()`, bootstrap issues
 `SELECT 1` through every configured minimum connection in parallel, so the first requests do
 not pay fresh physical-connection setup. Warmup is skipped entirely when `skipConnections` is
-enabled, bounded to 30 seconds, logs failures, and never blocks startup. The guard rejects an
-empty or whitespace-only runner bearer token before any credential lookup.
+enabled or the floor is `0`, logs failures, and bounds the startup wait to 30 seconds before
+proceeding to `listen()`. The guard rejects an empty or whitespace-containing runner bearer
+token before any credential lookup.
 
 `JobController` routes authenticate through `RunnerAuthGuard` alone. The guard resolves the
 bearer token itself via `ApiKeyStrategy.validateRunner(token)`, which skips the
 user API-key lookup path entirely and reads a 60-second, 10,000-entry in-process LRU of runner
 contexts keyed by the SHA-256 token hash (`api_module_cache_access{cache="runner_auth"}` counts
 hits and misses). A cold miss queries only Runner credentials; revocation or rotation can take
-up to 60 seconds to reach every API instance, and each method-level `JobAccessGuard` still
-scopes every status update and read to its own runner. `validate` stays single-parameter
+up to 60 seconds to reach every API instance. Reads go through a method-level `JobAccessGuard`,
+while status updates are scoped to the calling runner inside `JobService.updateRunnerJobStatus`
+—the runner id is part of the UPDATE's WHERE clause. `validate` stays single-parameter
 because passport invokes it as `validate(token, verifiedCallback)`; a second flag parameter
 would receive that callback.
 

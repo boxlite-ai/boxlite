@@ -120,7 +120,7 @@ describe('API bootstrap listener', () => {
     jest.mocked(factory.create).mockResolvedValue(app as never)
     require('./main')
     await new Promise<void>((resolve) => setImmediate(resolve))
-    return { listen, httpServer, router, service: full, readFileSync }
+    return { listen, httpServer, router, service: full, readFileSync, setGlobalPrefix: app.setGlobalPrefix }
   }
 
   it.each([
@@ -131,7 +131,7 @@ describe('API bootstrap listener', () => {
     resetProcess(specs ? { BOXLITE_OPENAPI_DIR: specs } : {})
     if (host !== undefined) process.env.BOXLITE_LISTEN_HOST = host
     else delete process.env.BOXLITE_LISTEN_HOST
-    const { listen, httpServer, router, service, readFileSync } = await runBootstrap({
+    const { listen, httpServer, router, service, readFileSync, setGlobalPrefix } = await runBootstrap({
       get: (key: string) => {
         if (key === 'port') return 3300
         if (key === 'database.pool.min') return 2
@@ -139,6 +139,9 @@ describe('API bootstrap listener', () => {
       },
     })
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
+    expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
+      exclude: ['internal/v1/credentials/introspect'],
+    })
     expect(service.query).toHaveBeenCalledTimes(2)
     expect(service.query).toHaveBeenCalledWith('SELECT 1')
     expect(service.query.mock.invocationCallOrder[1]).toBeLessThan(listen.mock.invocationCallOrder[0])

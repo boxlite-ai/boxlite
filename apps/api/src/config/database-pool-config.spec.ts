@@ -78,6 +78,7 @@ describe('database pool sizing', () => {
     ['DB_POOL_MIN', '2.5'],
     ['DB_POOL_MIN', 'thirty'],
     ['DB_POOL_IDLE_TIMEOUT_MS', 'Infinity'],
+    ['DB_POOL_IDLE_TIMEOUT_MS', '2147483648'],
   ])('rejects malformed %s=%s at boot', (name, value) => {
     expect(() => pool({ [name]: value })).toThrow(name)
   })

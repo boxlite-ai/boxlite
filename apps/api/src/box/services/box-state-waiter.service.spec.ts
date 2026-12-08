@@ -44,14 +44,14 @@ describe('BoxStateWaiterService', () => {
   it('reuses the create snapshot while preserving the post-subscription fresh read', async () => {
     const { waiter, subscriber, boxService } = makeWaiter()
     const initial = { id: 'box-1', state: BoxState.CREATING }
-    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial).catch((error: unknown) => error)
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)
     await new Promise((resolve) => setImmediate(resolve))
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
 
     subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
-    await pending
+    await expect(pending).resolves.toEqual({ id: 'box-1', state: BoxState.STARTED })
   })
 
   it('serves a create snapshot that already sits at the target through the fresh read', async () => {
