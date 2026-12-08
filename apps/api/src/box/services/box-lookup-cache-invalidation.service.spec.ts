@@ -194,7 +194,7 @@ describe('BoxLookupCacheInvalidationService', () => {
     const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined)
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
     try {
-      const { service, del, exec } = makeService()
+      const { service, exec } = makeService()
       exec.mockResolvedValue(Array.from({ length: 8 }, () => [null, 1] as [null, number]))
 
       service.invalidate({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
