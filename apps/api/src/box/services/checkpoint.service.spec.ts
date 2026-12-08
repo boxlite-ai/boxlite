@@ -1,3 +1,8 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
 import { CheckpointService } from './checkpoint.service'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'

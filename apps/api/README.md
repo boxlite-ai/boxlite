@@ -235,6 +235,30 @@ schema and drops it afterward; it skips without `DB_HOST`. Authentication guards
 and enrichment dependencies are replaced in this harness, so it does not establish
 credential-policy enforcement or deployed infrastructure behavior.
 
+## Box lookup cache and exec admission snapshots
+
+Box lookups by ID, name and auth token are served through TypeORM query-result
+cache entries (10 second lookup TTL, 60 second org-ID TTL). Committed Box writes
+invalidate these entries through `BoxLookupCacheInvalidationService`, whose
+invalidation is awaited outside the database transaction so cache calls never
+extend transaction scope.
+
+Committed Box writes also write through a STARTED exec-admission snapshot to
+Redis under `box:exec-snapshot:v1:<boxId>`. The snapshot is an intentionally
+partial projection (id, organizationId, name, runnerId, state, desiredState,
+pending, autoResume, autoStop, updatedAt) guarded by `updatedAt`: an older
+runner callback cannot overwrite newer state, and an equal timestamp keeps the
+non-ready projection. If the Redis pipeline fails, the snapshot key is deleted
+so admission falls back to the database (fail-closed).
+
+`POST` exec admits STARTED Boxes from one Redis GET through
+`BoxService.findStartedExecAdmissionById` and falls back to the full
+`findOneByIdOrName` lookup on a miss or an invalid snapshot. Callers that need
+the complete entity keep using `findOneByIdOrName`.
+
+Run `make test:apps:api TEST_FILES='box-lookup-cache|checkpoint\.service|box\.service'`
+to exercise the write-through, the read guard and the admission lookup.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH
