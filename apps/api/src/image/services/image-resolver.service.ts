@@ -46,6 +46,12 @@ type CatalogCacheEntry = {
   resolved: ResolvedImage
   /** Absent on the immutable digest path; the tag path always stamps one. */
   epoch?: string
+  /**
+   * The local generation the tag answer was minted under; absent on the digest
+   * path. A failed epoch INCR leaves the shared token standing while this
+   * instance has moved on, so the epoch alone cannot retire an entry.
+   */
+  generation?: number
 }
 
 /**
@@ -182,19 +188,27 @@ export class ImageResolverService {
     const epochToken = epoch ?? `local:${this.catalogGeneration}`
     const cached = this.catalogCache.get(key)
     if (cached) {
-      if (cached.epoch === epochToken) return { ...cached.resolved }
+      // The generation rides beside the epoch: a failed epoch INCR leaves the
+      // shared token standing while this instance has already invalidated, and
+      // an entry minted before that must not answer again.
+      if (cached.epoch === epochToken && cached.generation === this.catalogGeneration) return { ...cached.resolved }
       this.catalogCache.delete(key)
     }
 
+    // The generation is captured before the lane key is built: callers that
+    // arrive after an invalidation must open their own query rather than join
+    // the one in flight from before it, whose stale answer they would then
+    // receive and persist. The fill guard below only protects the cache.
     const generation = this.catalogGeneration
-    const resolved = await this.singleflight.run(`catalog:${epochToken}:${key}`, async () => {
+    const resolved = await this.singleflight.run(`catalog:${epochToken}:${generation}:${key}`, async () => {
       const resolved = await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
       assertPinnedOnCatalogHit(resolved)
       // Only a tag that actually resolved is cached, and it is stamped with
-      // the epoch it answered under: a miss means "not pulled yet" and stays
-      // uncached, and a stamp from a superseded epoch is dropped on read.
+      // the epoch and the local generation it answered under: a miss means
+      // "not pulled yet" and stays uncached, and a stamp from a superseded
+      // epoch or generation is dropped on read.
       if (resolved.imageId && this.catalogGeneration === generation)
-        this.catalogCache.set(key, { resolved: { ...resolved }, epoch: epochToken })
+        this.catalogCache.set(key, { resolved: { ...resolved }, epoch: epochToken, generation })
       return resolved
     })
     return { ...resolved }

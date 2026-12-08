@@ -417,6 +417,81 @@ describe('ImageResolverService', () => {
       expect(createQueryBuilder).toHaveBeenCalledTimes(2)
     })
 
+    /**
+     * The INCR that carries invalidation to the other replicas is
+     * fire-and-forget: when it fails, the shared epoch token stands while this
+     * instance's generation has already moved. An entry minted before the
+     * invalidation must then not answer — by epoch alone it would still look
+     * current.
+     */
+    it('re-resolves a tag whose entry predates an invalidation whose epoch bump failed', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      const OLD = `sha256:${'b'.repeat(64)}`
+      const NEW = `sha256:${'c'.repeat(64)}`
+      jest
+        .mocked(builder.getRawOne)
+        .mockReset()
+        .mockResolvedValueOnce({ digest: OLD, imageId: 'img-old' })
+        .mockResolvedValueOnce({ digest: NEW, imageId: 'img-new' })
+      const redis = makeRedis()
+      redis.get.mockResolvedValue('0')
+      redis.incr.mockRejectedValue(new Error('Redis unavailable'))
+      const service = new ImageResolverService(repository, noLogins, redis)
+
+      expect((await service.resolve(organization, 'quay.io/acme/app:v1')).imageId).toBe('img-old')
+
+      service.invalidateOrganization('org-1')
+
+      // The epoch token is unchanged, so only the entry's generation retires
+      // it: the resolver asks the catalog again and answers with fresh row.
+      // One builder was grabbed by the setup, one query served each resolve.
+      expect((await service.resolve(organization, 'quay.io/acme/app:v1')).imageId).toBe('img-new')
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+
+      // The replacement entry is stamped with the new generation and serves.
+      expect((await service.resolve(organization, 'quay.io/acme/app:v1')).imageId).toBe('img-new')
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
+    /**
+     * The same failure on the join: a caller arriving after an invalidation
+     * whose epoch bump failed must open its own query, not join the lane in
+     * flight from before it and persist the pre-invalidation answer.
+     */
+    it('opens a fresh tag query after an invalidation whose epoch bump failed', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      const stale = deferred<{ digest: string; imageId: string }>()
+      const fresh = deferred<{ digest: string; imageId: string }>()
+      jest
+        .mocked(builder.getRawOne)
+        .mockReset()
+        .mockImplementationOnce(() => stale.promise)
+        .mockImplementationOnce(() => fresh.promise)
+      const redis = makeRedis()
+      redis.get.mockResolvedValue('0')
+      redis.incr.mockRejectedValue(new Error('Redis unavailable'))
+      const service = new ImageResolverService(repository, noLogins, redis)
+
+      const first = service.resolve(organization, 'quay.io/acme/app:v1')
+      // The first caller must be inside its lane (epoch read + query) before
+      // the invalidation lands.
+      await new Promise((resolve) => setImmediate(resolve))
+      service.invalidateOrganization('org-1')
+      const second = service.resolve(organization, 'quay.io/acme/app:v1')
+      await new Promise((resolve) => setImmediate(resolve))
+
+      // One builder grab in the setup, one query per resolve: the post-change
+      // caller opened its own query instead of joining the first lane.
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+
+      stale.resolve({ digest: `sha256:${'b'.repeat(64)}`, imageId: 'img-stale' })
+      fresh.resolve({ digest: `sha256:${'c'.repeat(64)}`, imageId: 'img-fresh' })
+      expect((await first).imageId).toBe('img-stale')
+      expect((await second).imageId).toBe('img-fresh')
+    })
+
     it('reads no shared epoch on the digest path', async () => {
       const { repository } = makeRepository({ imageId: 'img-1' })
       const redis = makeRedis()
