@@ -57,7 +57,9 @@ export async function handleUpgrade(
   // Like an HTTP request, a WebSocket to a sleeping app wakes it; the client reconnects once it runs.
   if (env.active_box_id && (await ctx.resources.boxStatus(env.active_box_id).catch(() => 'unknown')) === 'stopped') {
     if (billingAdmission.isBlocked(app.org_id)) return rejectBalance()
-    if (!ctx.resources.wakeFailure(env.active_box_id)) void (await ctx.resources.wake(env.active_box_id))
+    if (!ctx.resources.wakeFailure(env.active_box_id) && (await ctx.resources.wake(env.active_box_id))) {
+      return rejectBalance()
+    }
     return reject(503, 'Service Unavailable')
   }
   const target = new URL(env.box_url + url.pathname + url.search)

@@ -319,6 +319,29 @@ describe('BoxTerminal', () => {
     expect(mocks.api.killTerminalExec).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps a reconnected terminal connected when the timed-out attempt is refused late', async () => {
+    vi.useFakeTimers()
+    let refuse!: (error: Error) => void
+    mocks.api.startTerminalExec.mockReturnValueOnce(
+      new Promise<string>((_resolve, reject) => {
+        refuse = reject
+      }),
+    )
+    render()
+    await settle()
+    act(() => vi.advanceTimersByTime(30_000))
+    expect(container.textContent).toContain('Connection timed out')
+
+    reconnect()
+    await settle()
+    open()
+    refuse(BoxliteError.fromString('Server balance reason', { statusCode: 403, code: 'insufficient_balance' }))
+    await settle()
+
+    expect(container.textContent).toContain('Connected')
+    expect(container.textContent).not.toContain('Server balance reason')
+  })
+
   it('releases the shell when attach-ticket acquisition fails', async () => {
     mocks.api.terminalAttachUrl.mockRejectedValue(new Error('ticket refused'))
     render()

@@ -7,6 +7,7 @@
 import type { Agent } from 'node:http'
 import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { billingAdmission } from '../box/services/billing-admission'
+import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
 import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
@@ -719,7 +720,10 @@ export class BoxliteProxyController {
       request = await context.with(setup.ctx, () =>
         this.prepareRunnerProxy(authContext, boxId, targetPathForRunnerBox, req, res, parentContext, policy, opts),
       )
-      if (policy.guestWork) billingAdmission.assertAllowed(authContext.organizationId)
+      // Readiness may have started the Box, so this refusal is not retryable.
+      if (policy.guestWork && billingAdmission.isBlocked(authContext.organizationId)) {
+        throw new InsufficientBalanceError()
+      }
     } catch (error) {
       setupError = error
       throw error

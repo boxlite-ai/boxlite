@@ -186,6 +186,8 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
         socket.onclose = () => ended(opened ? 'lost' : 'failed')
         socket.onerror = () => ended('failed')
       } catch (error) {
+        // A replaced attempt must not overwrite the status of the one after it.
+        if (disposed) return
         if (isInsufficientBalance(error)) {
           finish('insufficient-balance')
           showBalance(error)
