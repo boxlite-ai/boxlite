@@ -360,19 +360,6 @@ export function withRequestInstrumentation(
   const parent = propagation.extract(ROOT_CONTEXT, request.headers)
   const timing = requestTiming(request)
   const preRouteDurationMs = Math.max(0, performance.now() - timing.monotonicStart)
-  const preRouteSpan = getTracer().startSpan(
-    'http.request_pre_route',
-    {
-      kind: SpanKind.INTERNAL,
-      startTime: timing.requestedAt,
-      attributes: {
-        'http.request.method': method,
-        'http.request.pre_route.duration_ms': preRouteDurationMs,
-      },
-    },
-    parent,
-  )
-  preRouteSpan.end()
   const span = getTracer().startSpan(
     method,
     {

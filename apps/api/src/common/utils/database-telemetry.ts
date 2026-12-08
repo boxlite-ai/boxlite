@@ -10,6 +10,8 @@ import { DataSource, EntityManager } from 'typeorm'
 import { QueryResultCache } from 'typeorm/cache/QueryResultCache'
 import { QueryResultCacheOptions } from 'typeorm/cache/QueryResultCacheOptions'
 import { startTimedOperation } from '../decorators/otel.decorator'
+import { instrumentPgClientTiming } from './pg-client-timing'
+import { instrumentPgPoolTiming } from './pg-pool-timing'
 
 type PostgresPool = {
   totalCount: number
@@ -33,8 +35,24 @@ export class DatabaseTelemetry implements OnModuleInit {
 
   onModuleInit(): void {
     this.instrumentPool()
+    this.instrumentPgQueries()
     this.instrumentQueryCache()
     this.instrumentTransactions()
+  }
+
+  private instrumentPgQueries(): void {
+    if (this.dataSource.options.type !== 'postgres') return
+    const client = (this.dataSource.driver as unknown as {
+      postgres?: { Client?: Parameters<typeof instrumentPgClientTiming>[0] }
+    }).postgres?.Client
+    if (client) instrumentPgClientTiming(client)
+    const pool = (this.dataSource.driver as unknown as { master?: PostgresPool }).master
+    if (client && pool) {
+      instrumentPgPoolTiming(
+        pool.constructor as Parameters<typeof instrumentPgPoolTiming>[0],
+        client as unknown as Parameters<typeof instrumentPgPoolTiming>[1],
+      )
+    }
   }
 
   private instrumentTransactions(): void {

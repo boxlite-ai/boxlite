@@ -29,6 +29,7 @@ import { BatchLogRecordProcessor } from '@opentelemetry/sdk-logs'
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http'
 import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from '@opentelemetry/core'
 import { GcpTraceContextExtractor } from './common/utils/gcp-trace-context'
+import { attachPgQuerySpan } from './common/utils/pg-client-timing'
 
 // Enable OpenTelemetry diagnostics
 diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.WARN)
@@ -74,7 +75,7 @@ const otelSdk = new NodeSDK({
         span.setAttributes({ 'db.operation.category': redisOperationCategory(cmdName, cmdArgs) })
       },
     }),
-    new PgInstrumentation({ requireParentSpan: true }),
+    new PgInstrumentation({ requireParentSpan: true, requestHook: (span) => attachPgQuerySpan(span) }),
     new KafkaJsInstrumentation(),
     new RuntimeNodeInstrumentation(),
   ],
