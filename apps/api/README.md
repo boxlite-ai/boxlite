@@ -2149,11 +2149,13 @@ that value. State-notification conversion uses the event's `updatedAt` as well.
 These paths must not add an activity or preparation query back into response DTO
 conversion.
 
-Cold lookups for the same Box, runner, or image share an in-flight read. Proxy
-lifecycle admission and the post-subscription readiness gap check bypass cached
-Box reads. Runner snapshots have a three-second local TTL; API-version reads keep
-the existing one-hour shared TTL and invalidate both local and shared entries when
-the version changes.
+Cold lookups for the same Box, runner, or image share an in-flight read, and a
+read that started before an invalidation cannot repopulate the local cache after
+it. Proxy lifecycle admission and the post-subscription readiness gap check bypass
+cached Box reads. Runner snapshots have a three-second
+local TTL; API-version reads have no process-local layer — the one-hour window
+lives only in the shared cache — and invalidation clears the local snapshot plus
+the shared entries when the version changes.
 
 Digest catalog lookups have a ten-second local TTL. Tag resolutions and
 catalog misses are never cached, so a tag that rebinds upstream is picked

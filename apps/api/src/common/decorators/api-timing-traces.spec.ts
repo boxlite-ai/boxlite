@@ -308,7 +308,6 @@ describe('API timing trace relationships', () => {
       },
       lookupSingleflight: new Singleflight(),
       runnerLookupCache: new TtlLruCache<string, { apiUrl: string; apiKey: string }>(10_000, 3_000),
-      runnerApiVersionCache: new TtlLruCache<string, string>(10_000, 3_600_000),
     })
     const controller = new BoxliteProxyController(
       boxService as any,

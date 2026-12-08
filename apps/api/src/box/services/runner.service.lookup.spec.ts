@@ -60,28 +60,52 @@ describe('RunnerService lookup caching', () => {
     }
   })
 
-  it('serves repeated apiVersion reads from the local hour-long cache', async () => {
+  it('serves repeated apiVersion reads from the repository, not a process-local layer', async () => {
     const { service, runnerRepository } = makeService()
 
     await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
     await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
 
-    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(1)
+    // The hour-long window lives in the shared query-result cache, not in this
+    // process, so an invalidation from any replica is visible immediately.
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
   })
 
-  it('drops the local apiVersion cache only when the update carries a version', async () => {
-    const { service, runnerRepository } = makeService()
+  it('still clears the shared apiVersion key only when the update carries a version', async () => {
+    const { service, queryCache } = makeService()
 
-    await service.getRunnerApiVersion('runner-1')
     await (service as any).updateRunner('runner-1', { state: 'ready' })
-    await service.getRunnerApiVersion('runner-1')
-    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(1)
+    expect(queryCache.remove).toHaveBeenCalledWith(['runner:lookup:by-id:runner-1'])
 
     await (service as any).updateRunner('runner-1', { apiVersion: '3' })
-    await service.getRunnerApiVersion('runner-1')
+    expect(queryCache.remove).toHaveBeenCalledWith(['runner:lookup:by-id:runner-1', 'runner:apiVersion:runner-1'])
+  })
 
-    // The version update dropped the local entry, so the read went back to the repository.
-    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+  it('does not let an invalidated in-flight lookup repopulate the stale snapshot', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    const releases: Array<(value: typeof runner) => void> = []
+    runnerRepository.findOne.mockImplementation(() => new Promise<typeof runner>((resolve) => releases.push(resolve)))
+
+    const staleRead = service.findOne('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+
+    // A writer invalidates while the first lookup is still in flight; a caller
+    // arriving after it must open its own query, not join the stale lane.
+    service.invalidateRunnerCache('runner-1')
+    const freshRead = service.findOne('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+
+    // The fresh lane completes first; the stale lane lands last and must not
+    // overwrite the local entry with its pre-invalidation row.
+    releases[1]({ ...runner, state: 'busy' })
+    releases[0](runner)
+    await Promise.all([staleRead, freshRead])
+
+    const after = await service.findOne('runner-1')
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    expect(after?.state).toBe('busy')
   })
 
   it('keeps the update alive and logs when the shared cache removal fails', async () => {

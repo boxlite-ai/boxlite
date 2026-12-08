@@ -71,7 +71,9 @@ export class RunnerService {
   // Local reads avoid Redis round trips while retaining a short bound for
   // runner health and scheduling fields written by other API instances.
   private readonly runnerLookupCache = new TtlLruCache<string, Runner>(10_000, 3_000)
-  private readonly runnerApiVersionCache = new TtlLruCache<string, string>(10_000, 60 * 60 * 1000)
+  // A global epoch bounds memory and prevents any invalidated in-flight read
+  // from repopulating a local cache. Unrelated loads may merely lose one fill.
+  private runnerLookupGeneration = 0
 
   constructor(
     @InjectRepository(Runner)
@@ -219,19 +221,22 @@ export class RunnerService {
     const local = this.runnerLookupCache.get(id)
     if (local) return copyEntity(local)
 
-    const runner = await this.lookupSingleflight.run(runnerLookupCacheKeyById(id), () =>
-      this.runnerRepository.findOne({
+    // The generation is captured before the lane key is built: callers that
+    // arrive after an invalidation must open their own query rather than join
+    // the one in flight from before it, whose stale answer they would then
+    // receive and persist. The fill guard below only protects the cache.
+    const generation = this.runnerLookupGeneration
+    const runner = await this.lookupSingleflight.run(`runner:lookup:${generation}:${id}`, async () => {
+      const runner = await this.runnerRepository.findOne({
         where: { id },
         cache: {
           id: runnerLookupCacheKeyById(id),
           milliseconds: RUNNER_LOOKUP_CACHE_TTL_MS,
         },
-      }),
-    )
-    if (runner) {
-      this.runnerLookupCache.set(id, runner)
-      this.runnerApiVersionCache.set(id, runner.apiVersion)
-    }
+      })
+      if (runner && this.runnerLookupGeneration === generation) this.runnerLookupCache.set(id, runner)
+      return runner
+    })
     return runner ? copyEntity(runner) : null
   }
 
@@ -915,10 +920,13 @@ export class RunnerService {
   }
 
   async getRunnerApiVersion(runnerId: string): Promise<string> {
-    const cached = this.runnerApiVersionCache.get(runnerId)
-    if (cached !== undefined) return cached
-
-    return this.lookupSingleflight.run(`runner:apiVersion:${runnerId}`, async () => {
+    // No process-local layer: apiVersion is rare but load-bearing, and
+    // invalidateRunnerCache(id, true) clears the shared key on every replica.
+    // The one-hour window lives in the shared query-result cache; the
+    // generation in the lane keeps post-invalidation callers off a query
+    // that started before it.
+    const generation = this.runnerLookupGeneration
+    return this.lookupSingleflight.run(`runner:apiVersion:${generation}:${runnerId}`, async () => {
       const result = await this.runnerRepository.findOneOrFail({
         select: ['apiVersion'],
         where: { id: runnerId },
@@ -927,7 +935,6 @@ export class RunnerService {
           milliseconds: 60 * 60 * 1000,
         },
       })
-      this.runnerApiVersionCache.set(runnerId, result.apiVersion)
       return result.apiVersion
     })
   }
@@ -950,9 +957,12 @@ export class RunnerService {
     return (result.affected ?? 0) > 0
   }
 
-  private invalidateRunnerCache(runnerId: string, includeApiVersion = false): void {
+  // Public so controllers that write runners outside the entity subscriber
+  // (the disk-expansion controller) can clear this instance's snapshot and the
+  // shared query cache without a RunnerService write path of their own.
+  invalidateRunnerCache(runnerId: string, includeApiVersion = false): void {
+    this.runnerLookupGeneration += 1
     this.runnerLookupCache.delete(runnerId)
-    if (includeApiVersion) this.runnerApiVersionCache.delete(runnerId)
     const cache = this.dataSource.queryResultCache
     if (!cache) return
 
