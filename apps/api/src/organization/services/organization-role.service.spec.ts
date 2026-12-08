@@ -18,15 +18,31 @@ const MEMBERS = [
 // The service only reads and writes the role repository and Redis; the rest of the
 // constructor is unused stubs.
 function makeService(found: OrganizationRole | null) {
+  const manager = { query: jest.fn() }
   const organizationRoleRepository = {
     findOne: jest.fn().mockResolvedValue(found),
     save: jest.fn().mockImplementation((saved: OrganizationRole) => Promise.resolve(saved)),
-    remove: jest.fn().mockResolvedValue(undefined),
+    existsBy: jest.fn().mockResolvedValue(true),
+    manager: { transaction: jest.fn(async (operation) => operation(manager)) },
   }
   const redis = { eval: jest.fn().mockResolvedValue(1) }
   const service = new OrganizationRoleService(organizationRoleRepository as never)
   ;(service as any).redis = redis
-  return { service, organizationRoleRepository, redis }
+  return { service, organizationRoleRepository, redis, manager }
+}
+
+// One delete attempt runs three statements: the assignment delete returns the
+// memberships that lost the role, the invitation delete returns nothing, and the
+// conditional role delete returns the role row or nothing when an assignment landed
+// in between. Each comes back from the driver as [rows, rowCount]. `attempts` gives
+// those outcomes for each attempt in order.
+function deleteStatements(manager: { query: jest.Mock }, attempts: Array<[memberships: unknown[], gone: unknown[]]>) {
+  const results = attempts.flatMap(([memberships, gone]) => [
+    [memberships, memberships.length],
+    [[], 0],
+    [gone, gone.length],
+  ])
+  manager.query.mockImplementation(async () => results.shift())
 }
 
 // eval(script, 2, generationKey, cacheKey): keep the two key arguments.
@@ -48,12 +64,60 @@ describe('OrganizationRoleService access cache invalidation', () => {
     ])
   })
 
-  it('invalidates every member holding the role after it is deleted', async () => {
-    const { service, redis } = makeService(role(MEMBERS))
+  it('invalidates every member that lost the role after it is deleted, in one attempt', async () => {
+    const { service, redis, manager, organizationRoleRepository } = makeService(role(MEMBERS))
+    deleteStatements(manager, [[MEMBERS, [{ id: 'role-1' }]]])
 
     await service.delete('org-1', 'role-1')
 
     expect(membershipInvalidations(redis)).toHaveLength(2)
+    expect(organizationRoleRepository.manager.transaction).toHaveBeenCalledTimes(1)
+    expect(organizationRoleRepository.existsBy).not.toHaveBeenCalled()
+    expect(manager.query.mock.calls[0][0]).toMatch(
+      /^DELETE FROM organization_role_assignment WHERE "roleId" = \$1 RETURNING/,
+    )
+  })
+
+  it('retries when an assignment lands during the delete and invalidates that membership too', async () => {
+    const { service, redis, manager, organizationRoleRepository } = makeService(role(MEMBERS))
+    const late = { organizationId: 'org-1', userId: 'late-user' }
+    deleteStatements(manager, [
+      [MEMBERS, []],
+      [[...MEMBERS, late], [{ id: 'role-1' }]],
+    ])
+
+    await service.delete('org-1', 'role-1')
+
+    expect(organizationRoleRepository.manager.transaction).toHaveBeenCalledTimes(2)
+    expect(membershipInvalidations(redis).map(([, cacheKey]) => cacheKey)).toEqual([
+      'organization-user:org-1:user-1',
+      'organization-user:org-1:user-2',
+      'organization-user:org-1:late-user',
+    ])
+  })
+
+  it('stops without invalidating when a concurrent delete already removed the role', async () => {
+    const { service, redis, manager, organizationRoleRepository } = makeService(role(MEMBERS))
+    deleteStatements(manager, [[MEMBERS, []]])
+    organizationRoleRepository.existsBy.mockResolvedValue(false)
+
+    await service.delete('org-1', 'role-1')
+
+    expect(organizationRoleRepository.manager.transaction).toHaveBeenCalledTimes(1)
+    expect(redis.eval).not.toHaveBeenCalled()
+  })
+
+  it('gives up with a conflict when assignments keep landing', async () => {
+    const { service, redis, manager, organizationRoleRepository } = makeService(role(MEMBERS))
+    deleteStatements(manager, [
+      [MEMBERS, []],
+      [MEMBERS, []],
+      [MEMBERS, []],
+    ])
+
+    await expect(service.delete('org-1', 'role-1')).rejects.toThrow('The role is being assigned')
+    expect(organizationRoleRepository.manager.transaction).toHaveBeenCalledTimes(3)
+    expect(redis.eval).not.toHaveBeenCalled()
   })
 
   it('touches no cache when the role has no assigned members', async () => {

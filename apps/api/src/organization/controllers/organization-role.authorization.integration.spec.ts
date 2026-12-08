@@ -296,6 +296,48 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
         `organization-user:${orgA.id}:member-a`,
       )
     })
+
+    // Runs the concurrent write after the service's assignment delete and before its
+    // conditional role delete, inside the first delete transaction.
+    function interleaveInDelete(write: () => Promise<unknown>) {
+      const real = roles.manager.transaction.bind(roles.manager)
+      return jest.spyOn(roles.manager, 'transaction').mockImplementationOnce((async (
+        operation: (manager: any) => Promise<unknown>,
+      ) =>
+        real((manager: any) => {
+          const query = manager.query.bind(manager)
+          let afterFirstStatement = true
+          manager.query = async (...args: Parameters<typeof query>) => {
+            const result = await query(...args)
+            if (afterFirstStatement) {
+              afterFirstStatement = false
+              await write()
+            }
+            return result
+          }
+          return operation(manager)
+        })) as never)
+    }
+
+    it('retries when an assignment lands during the delete and invalidates that membership too', async () => {
+      await assign('member-a')
+      const invalidate = jest.spyOn(redis, 'eval')
+      const spy = interleaveInDelete(() => assign('owner-a'))
+
+      expect((await call('delete', roleA.id)).status).toBe(200)
+
+      spy.mockRestore()
+      expect(await roles.findOneBy({ id: roleA.id })).toBeNull()
+      expect(await assigned()).toEqual([])
+      for (const userId of ['member-a', 'owner-a']) {
+        expect(invalidate).toHaveBeenCalledWith(
+          expect.stringContaining('INCR'),
+          2,
+          expect.stringContaining(':generation:'),
+          `organization-user:${orgA.id}:${userId}`,
+        )
+      }
+    })
   })
 
   describe.each(['update', 'delete'] as const)('%s identifiers', (operation) => {

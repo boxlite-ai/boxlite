@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { InjectRepository } from '@nestjs/typeorm'
@@ -12,7 +12,11 @@ import { In, Repository } from 'typeorm'
 import { CreateOrganizationRoleDto } from '../dto/create-organization-role.dto'
 import { UpdateOrganizationRoleDto } from '../dto/update-organization-role.dto'
 import { OrganizationRole } from '../entities/organization-role.entity'
-import { invalidateMembershipAccessCaches } from './organization-access-cache.service'
+import { invalidateMembershipAccessCaches, OrganizationMembershipReference } from './organization-access-cache.service'
+
+// Thrown inside the delete transaction so the assignment rows it already removed are
+// rolled back and the whole delete is retried.
+class AssignmentLanded extends Error {}
 
 @Injectable()
 export class OrganizationRoleService {
@@ -104,7 +108,6 @@ export class OrganizationRoleService {
         { id: roleId, organizationId },
         { id: roleId, isGlobal: true },
       ],
-      relations: { users: true },
     })
 
     if (!role) {
@@ -115,10 +118,49 @@ export class OrganizationRoleService {
       throw new ForbiddenException('Global roles cannot be deleted')
     }
 
-    // `remove()` deletes the junction rows from the database state by itself; the
-    // loaded `users` only names the memberships to invalidate.
-    const { users, ...scalars } = role
-    await this.organizationRoleRepository.remove(scalars as OrganizationRole)
-    await invalidateMembershipAccessCaches(this.redis, users ?? [])
+    await invalidateMembershipAccessCaches(this.redis, await this.deleteAssignmentsThenRole(role.id))
+  }
+
+  /**
+   * Removes the role's assignments and then the role itself in one transaction and
+   * returns the memberships that lost the role, so their caches drop with it. The
+   * role delete is conditional on no assignment remaining: one that lands between
+   * the two statements leaves it at zero rows, which rolls the transaction back so
+   * the retry removes that assignment too, instead of cascading a membership nobody
+   * invalidates. No lock is taken on the
+   * role row, so a concurrent updateAccess, whose insert takes the role's
+   * foreign-key share, cannot deadlock with this; an insert that arrives after the
+   * conditional delete fails its foreign key instead.
+   */
+  private async deleteAssignmentsThenRole(roleId: string): Promise<OrganizationMembershipReference[]> {
+    for (let attempt = 0; ; attempt++) {
+      const revoked = await this.organizationRoleRepository.manager
+        .transaction(async (manager) => {
+          // A DELETE ... RETURNING comes back from the driver as [rows, rowCount].
+          const [memberships] = (await manager.query(
+            `DELETE FROM organization_role_assignment WHERE "roleId" = $1 RETURNING "organizationId", "userId"`,
+            [roleId],
+          )) as [OrganizationMembershipReference[], number]
+          await manager.query(`DELETE FROM organization_role_assignment_invitation WHERE "roleId" = $1`, [roleId])
+          const [gone] = (await manager.query(
+            `DELETE FROM organization_role
+           WHERE id = $1
+             AND NOT EXISTS (SELECT 1 FROM organization_role_assignment WHERE "roleId" = $1)
+             AND NOT EXISTS (SELECT 1 FROM organization_role_assignment_invitation WHERE "roleId" = $1)
+           RETURNING id`,
+            [roleId],
+          )) as [Array<{ id: string }>, number]
+          if (gone.length === 0) throw new AssignmentLanded()
+          return memberships
+        })
+        .catch((error: unknown) => {
+          if (error instanceof AssignmentLanded) return null
+          throw error
+        })
+      if (revoked) return revoked
+      // A concurrent delete already removed the role and invalidated its memberships.
+      if (!(await this.organizationRoleRepository.existsBy({ id: roleId }))) return []
+      if (attempt >= 2) throw new ConflictException('The role is being assigned; retry the delete')
+    }
   }
 }

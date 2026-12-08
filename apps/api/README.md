@@ -136,7 +136,12 @@ single in-flight load within the process. Suspension, unsuspension, email-verifi
 unsuspension, deletion, rename, default-region, network-egress, experimental-config and
 nested-virtualization writes invalidate the organization entry after commit; membership
 add, update, removal, account-link moves and custom-role changes invalidate the affected
-membership entries. A failed invalidation falls back to the TTL.
+membership entries. A failed invalidation falls back to the TTL. Deleting a custom role
+removes its assignments and the role in one transaction and invalidates the memberships
+the assignment delete returned; the role delete is conditional on no assignment remaining,
+so an assignment that lands meanwhile rolls the transaction back and the delete is retried
+rather than cascading a membership nobody invalidates. No role row lock is taken, so a
+concurrent assignment cannot deadlock with it.
 
 ## Request metadata caches
 
