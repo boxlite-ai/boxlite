@@ -601,6 +601,7 @@ service Container {
 
 service Execution {
   rpc Exec(ExecRequest) returns (ExecResponse);
+  rpc ExecStream(ExecRequest) returns (stream ExecStreamResponse);
   rpc Attach(AttachRequest) returns (stream ExecOutput);
   rpc SendInput(stream ExecStdin) returns (SendInputAck);
   rpc Wait(WaitRequest) returns (WaitResponse);
@@ -611,11 +612,40 @@ service Execution {
 
 ### Execution streams and init exit status
 
+New command executions use the server-streaming `ExecStream` RPC so start,
+stdout/stderr output, and exit status share a single gRPC stream:
+
+1. `started` (`ExecResponse`) is always the first frame; if `started.error` is
+   set, the stream ends immediately without an `exit` frame.
+2. `output` (`ExecOutput`) carries stdout/stderr chunks; `output_finished`
+   (`ExecStreamOutputFinished`) closes both output channels independently of
+   process exit and may carry a non-empty `diagnostic` if output attachment or
+   streaming failed.
+3. `process_exited` (`WaitResponse`) is emitted as soon as the leader process
+   exits while output pipes remain open (for example, held by descendants),
+   delivering the exit status without waiting for pipe EOF.
+4. `exit` (`WaitResponse`) is the final frame once output has finished.
+
+If the guest returns `Code::Unimplemented` in response headers or before the
+`started` frame, the host falls back to `Exec` + `Attach` + `Wait` for legacy
+guests; if the stream ends at EOF or fails with any other error before
+`started`, `exec()` fails directly without replaying `Exec` or calling `Wait`.
+Once `started` arrives with an `execution_id`, `Exec` is never replayed and
+unknown `oneof` frames are ignored for forward compatibility; if the stream then
+ends at EOF or fails with a non-`Code::Unimplemented` transport error before an
+exit status is received, the host recovers the exit status via `Wait` by
+`execution_id`. Existing sessions (`Attach` / `Wait`) and dropping both output
+receivers on `ExecStream` release the single guest output reader lease while
+keeping `Wait` active.
+
 The host opens the `SendInput` stream only when stdin first receives data or its
 sender closes. Closing stdin without writing still sends an explicit EOF frame.
-Read-only attaches never open `SendInput`. The host drives stdin alongside `Wait`
-in one task, but a `Wait` result does not stop stdin forwarding: descendants may
-still be using stdin after the original process exits.
+Read-only attaches never open `SendInput`. The host drives stdin alongside
+`ExecStream` (or `Wait` on fallback/existing sessions) in one task: an
+already-open `SendInput` stream keeps forwarding to descendants holding stdin
+after the leader process exits (neither `ProcessExited` nor `Wait` stops it),
+whereas once output also closes and the guest moves the session to `Retained`, a
+lazily opened `SendInput` stream is rejected.
 
 Before starting a container command, the guest checks the init process's exit
 slot in memory. The reaper fills that slot before the exit action writes the
@@ -638,8 +668,8 @@ Host                              Guest (Box)
   │──── Container.Init ────────────▶│ (OCI container setup)
   │◀─── ContainerInitResponse ──────│
   │                                 │
-  │──── Execution.Exec ────────────▶│ (run commands)
-  │◀─── streaming stdout/stderr ────│
+  │──── Execution.ExecStream ──────▶│ (run commands)
+  │◀─── started / output / exit ────│
   │                                 │
 ```
 
