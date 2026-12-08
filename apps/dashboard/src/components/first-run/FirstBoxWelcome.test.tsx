@@ -137,14 +137,13 @@ it('continues through Welcome with the analytics checkbox unchecked', async () =
   expect(host.textContent).toContain('What are you building?')
   expect(host.querySelector('#welcome-product-analytics')).toBeNull()
 })
-it('locks the Welcome analytics opt-in without making Continue wait for it', async () => {
+it('keeps a failed Welcome analytics save silent without blocking Continue', async () => {
   await mount(true)
   await input('welcome-organization', 'New team')
   const analytics = host.querySelector<HTMLInputElement>('#welcome-product-analytics')!
   const terms = host.querySelector<HTMLInputElement>('#welcome-terms')!
   const submit = host.querySelector<HTMLButtonElement>('button[type="submit"]')!
-  const grant = Promise.withResolvers<{ data: { allowed: boolean } }>()
-  api.getConsent.mockResolvedValue({ data: { allowed: true, enabledFrom: new Date().toISOString() } })
+  const grant = Promise.withResolvers<never>()
   api.saveConsent.mockReturnValueOnce(grant.promise)
   await act(async () => analytics.click())
   expect(analytics.disabled).toBe(true)
@@ -159,11 +158,12 @@ it('locks the Welcome analytics opt-in without making Continue wait for it', asy
     expect.any(Object),
   )
   await click('Back')
-  await act(async () => grant.resolve({ data: { allowed: true } }))
+  await act(async () => grant.reject(new Error('offline')))
   await settle()
   const restoredAnalytics = host.querySelector<HTMLInputElement>('#welcome-product-analytics')!
   expect(restoredAnalytics.checked).toBe(true)
   expect(restoredAnalytics.disabled).toBe(true)
+  expect(host.querySelector('[data-analytics-preferences] [role="alert"]')).toBeNull()
   await act(async () => restoredAnalytics.click())
   expect(restoredAnalytics.checked).toBe(true)
   expect(api.saveConsent).toHaveBeenCalledExactlyOnceWith('/analytics/consent', { allowed: true, version: 1 })

@@ -15,7 +15,8 @@ type ConsolePreference = AnalyticsPreference & { enabledFrom: string | null }
 type Choice = {
   allowed: boolean | null | undefined
   saving: boolean
-  error: string | null
+  loadError: string | null
+  saveError: string | null
   save: (allowed: boolean) => void
   refresh: () => void
 }
@@ -121,7 +122,8 @@ function AccountPreference({
         allowed: optedInAt ? true : allowed,
         saving,
         save,
-        error: saveError || (query.isError ? 'Could not load your preference.' : null),
+        loadError: query.isError ? 'Could not load your preference.' : null,
+        saveError,
         refresh: () => {
           setOptedInAt(undefined)
           void query.refetch()
@@ -151,9 +153,9 @@ export function WelcomeAnalyticsConsent() {
         <label htmlFor="welcome-product-analytics" className="cursor-pointer text-body leading-6">
           Share Console/Feature usage with PostHog to help improve BoxLite.
         </label>
-        {choice.error && (
+        {choice.loadError && (
           <p role="alert" className="mt-2 text-meta text-destructive">
-            {choice.error}
+            {choice.loadError}
           </p>
         )}
       </div>
@@ -163,6 +165,7 @@ export function WelcomeAnalyticsConsent() {
 
 export function ProductAnalyticsSettings() {
   const choice = useContext(Preferences)
+  const error = choice?.saveError ?? choice?.loadError
   return (
     <section data-analytics-preferences aria-labelledby="privacy-preferences" className="border border-border p-5">
       <h2 id="privacy-preferences" className="text-em font-semibold">
@@ -185,7 +188,7 @@ export function ProductAnalyticsSettings() {
               : choice.saving
                 ? 'Saving…'
                 : choice.allowed === undefined
-                  ? choice.error
+                  ? error
                     ? 'Unavailable'
                     : 'Loading…'
                   : choice.allowed
@@ -201,10 +204,10 @@ export function ProductAnalyticsSettings() {
           />
         </div>
       </div>
-      {choice?.error && (
+      {choice && error && (
         <div className="mt-2 flex items-center gap-2">
           <p role="alert" className="text-meta text-destructive">
-            {choice.error}
+            {error}
           </p>
           <Button variant="outline" size="sm" onClick={choice.refresh}>
             Refresh
