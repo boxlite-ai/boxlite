@@ -148,12 +148,18 @@ describe('RunnerService lookup caching', () => {
 })
 
 describe('RunnerService scheduling status and the local lookup cache', () => {
-  // The repository serves a fresh snapshot per read whose scheduling state is
+  // The transactional findOne serves a fresh snapshot whose scheduling state is
   // the test's stand-in for database truth, so a stale local cache entry can
-  // only be detected by re-reading the repository.
+  // only be detected by reading through the transaction instead of the cache.
   function makeCachingService() {
-    const dbState = { unschedulable: false }
-    const makeRunner = () => ({ id: 'runner-1', apiVersion: '2', state: 'ready', unschedulable: dbState.unschedulable })
+    const dbState = { unschedulable: false, draining: false }
+    const makeRunner = () => ({
+      id: 'runner-1',
+      apiVersion: '2',
+      state: 'ready',
+      unschedulable: dbState.unschedulable,
+      draining: dbState.draining,
+    })
     const runnerRepository = {
       findOne: jest.fn(async () => makeRunner()),
       findOneOrFail: jest.fn(async () => makeRunner()),
@@ -161,7 +167,11 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     }
     const queryCache = { remove: jest.fn().mockResolvedValue(undefined) }
-    const entityManager = { delete: jest.fn().mockResolvedValue(undefined) }
+    const entityManager = {
+      delete: jest.fn().mockResolvedValue(undefined),
+      findOne: jest.fn(async () => makeRunner()),
+      save: jest.fn(async (_entity: unknown, runner: unknown) => runner),
+    }
     const dataSource = {
       queryResultCache: queryCache,
       transaction: jest.fn(async (work: (em: typeof entityManager) => Promise<unknown>) => work(entityManager)),
@@ -177,20 +187,54 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
       dataSource as any,
       {} as any,
     )
-    return { service, dbState, runnerRepository, queryCache }
+    return { service, dbState, runnerRepository, queryCache, entityManager, dataSource }
   }
 
-  it('re-reads the repository after updateSchedulingStatus instead of serving the stale local snapshot', async () => {
+  it('writes the fresh transactional row instead of saving a stale local snapshot', async () => {
+    const { service, dbState, entityManager, runnerRepository } = makeCachingService()
+    // The three-second L1 holds a pre-reassignment snapshot; only the database
+    // knows the runner is draining again.
+    ;(service as any).runnerLookupCache.set('runner-1', {
+      id: 'runner-1',
+      apiVersion: '2',
+      state: 'ready',
+      unschedulable: false,
+      draining: false,
+    })
+    dbState.draining = true
+
+    const updated = await service.updateSchedulingStatus('runner-1', true)
+
+    expect(entityManager.findOne).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ where: { id: 'runner-1' }, lock: { mode: 'pessimistic_write' } }),
+    )
+    // The whole entity is saved, so the stale L1 fields would have been written
+    // back over the newer draining flag if the snapshot had come from the cache.
+    expect(entityManager.save).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      unschedulable: true,
+      draining: true,
+    }))
+    expect(updated.unschedulable).toBe(true)
+    expect(runnerRepository.findOne).not.toHaveBeenCalled()
+    expect(runnerRepository.save).not.toHaveBeenCalled()
+  })
+
+  it('invalidates the local snapshot after the transactional update', async () => {
     const { service, dbState, runnerRepository } = makeCachingService()
-
-    await service.findOne('runner-1')
-    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
-
+    ;(service as any).runnerLookupCache.set('runner-1', {
+      id: 'runner-1',
+      apiVersion: '2',
+      state: 'ready',
+      unschedulable: false,
+      draining: false,
+    })
     dbState.unschedulable = true
+
     await service.updateSchedulingStatus('runner-1', true)
 
     const after = await service.findOne('runner-1')
-    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
     expect(after?.unschedulable).toBe(true)
   })
 
@@ -202,5 +246,25 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     await service.updateSchedulingStatus('runner-1', true)
 
     await expect(service.remove('runner-1')).resolves.toBeUndefined()
+  })
+
+  // The delete precondition must read the database, not the three-second L1:
+  // another replica's unschedulable write within that window is invisible to
+  // the cache, and deleting on the stale answer would break the safety rule.
+  it('reads the delete precondition uncached so a stale entry cannot bypass the 428 guard', async () => {
+    const { service, dbState, runnerRepository } = makeCachingService()
+    ;(service as any).runnerLookupCache.set('runner-1', {
+      id: 'runner-1',
+      apiVersion: '2',
+      state: 'ready',
+      unschedulable: true,
+      draining: false,
+    })
+    dbState.unschedulable = false
+
+    await expect(service.remove('runner-1')).rejects.toMatchObject({
+      status: 428,
+    })
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
   })
 })

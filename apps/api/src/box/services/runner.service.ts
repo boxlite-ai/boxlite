@@ -367,10 +367,9 @@ export class RunnerService {
    * @throws {HttpException} If the runner has boxes associated with it.
    */
   async remove(id: string): Promise<void> {
-    const runner = await this.findOne(id)
-    if (!runner) {
-      throw new NotFoundException('Runner not found')
-    }
+    // The unschedulable precondition reads the database, not the L1: a stale
+    // cached snapshot must not be able to pass or bypass the delete guard.
+    const runner = await this.findOneUncachedOrFail(id)
 
     if (!runner.unschedulable) {
       throw new HttpException(
@@ -854,9 +853,23 @@ export class RunnerService {
   }
 
   async updateSchedulingStatus(id: string, unschedulable: boolean): Promise<Runner> {
-    const runner = await this.findOneOrFail(id)
-    runner.unschedulable = unschedulable
-    await this.runnerRepository.save(runner)
+    // FOR UPDATE against the L1 snapshot and concurrent replicas: the save
+    // below writes the whole entity, so reading through the three-second cache
+    // could write stale draining/state/health fields back over newer values —
+    // and a deleted row would pass save's existence check and be re-inserted.
+    const runner = await this.dataSource.transaction(async (entityManager) => {
+      const current = await entityManager.findOne(Runner, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+        loadEagerRelations: false,
+      })
+      if (!current) {
+        throw new NotFoundException(`Runner with ID ${id} not found`)
+      }
+      current.unschedulable = unschedulable
+      return entityManager.save(Runner, current)
+    })
+
     this.invalidateRunnerCache(id)
     return runner
   }
