@@ -135,9 +135,9 @@ No separate console login, cookie client or production mock backend is required.
 
 ## New-account email policy
 
-First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. Without
-public `turnstile` settings, the console loads business providers directly and the
-API keeps automatic local registration.
+First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. The
+console loads business providers directly for ordinary sign-ins when no public
+`turnstile` settings are present. The API then handles automatic local registration.
 
 With verification enabled, the console checks `GET /users/me` after OIDC sign-in,
 before loading organizations or connecting notifications. A `registration_required`
@@ -1651,6 +1651,27 @@ Email verification waits for organization selection and does not replay the toke
 when React effects rerun. GitHub CI authorization callbacks save the authenticated
 user’s organization session before returning to Connects, including attempts started
 before the session selection rollout. Storage failure keeps a retry action on the callback.
+
+### Referral links
+
+Organization owners can copy their link from **Organization → General** when
+Billing is configured. The Console reads the organization's code from Billing
+and builds the link on the current Console origin with `referral-code`.
+The copy button copies the full URL, including any part hidden by truncation.
+
+The Console carries `reffer-code` through the sign-in return path and checks the
+account before loading organizations. The first account check and any required
+Turnstile registration send `X-BoxLite-Referral-Code`. Commerce resolves the code
+and the API records the inviter on the new user's default organization.
+The Console clears the parameter once the account is confirmed. A temporary
+lookup failure keeps the link available to retry. A rejected code offers a
+choice to continue without the referral.
+
+Referral links include `utm_medium=referral`, `utm_campaign=ambassador-program`,
+and the lowercase code as `utm_content`. Selecting X, YouTube, Discord, LinkedIn,
+Threads, Telegram, or Reddit puts the channel in `utm_source`. The default
+BoxLite choice omits `utm_source`. The channel buttons collapse into a dropdown
+when the link column is narrow.
 
 ### Local organization review
 
