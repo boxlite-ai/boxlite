@@ -9,7 +9,7 @@ import type { ServiceState } from './supervisor'
 import { BoxProvisioner, type Logger } from './resources/boxes'
 import { DatabaseProvisioner } from './resources/database'
 import { deleteVolumes } from './resources/volumes'
-import { BoxWaker } from './resources/wake'
+import { BoxWaker, type WakeRefusal } from './resources/wake'
 
 /** Platform resources of an env: its Neon branch, its Box, its URLs and runtime env. */
 export class Resources {
@@ -122,7 +122,7 @@ export class Resources {
     return this.waker.recentlyWoken(boxId)
   }
 
-  async wake(boxId: string): Promise<void> {
+  async wake(boxId: string): Promise<WakeRefusal | undefined> {
     return await this.waker.wake(boxId)
   }
 

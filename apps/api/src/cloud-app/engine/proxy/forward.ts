@@ -137,7 +137,7 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
   if (status === 'stopped') {
     if (ctx.resources.wakeFailure(env.active_box_id)) return notRunningPage(ctx, app, env, 'wake_failed', req.headers)
     if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
-    void (await ctx.resources.wake(env.active_box_id))
+    if (await ctx.resources.wake(env.active_box_id)) return insufficientBalanceResponse()
     return startingPage(app, env, req.headers)
   }
 
@@ -202,7 +202,10 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
     if (starting) {
       if (/BOX_STOPPED/.test(text)) {
         if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
-        void (await ctx.resources.wake(env.active_box_id))
+        if (await ctx.resources.wake(env.active_box_id)) {
+          await res.body?.cancel().catch(() => undefined)
+          return insufficientBalanceResponse()
+        }
       }
       await res.body?.cancel().catch(() => undefined)
       return startingPage(app, env, req.headers)

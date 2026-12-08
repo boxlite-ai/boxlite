@@ -1,5 +1,6 @@
 import type { Ctx } from '../ctx'
 import type { EnvRow, LogLine } from '../db'
+import { balanceError } from '../billing'
 import { UpstreamError } from '../errors'
 import { Resources } from '../resources'
 
@@ -93,6 +94,20 @@ describe('Box sleep, wake and observation', () => {
     await h.resources.wake('box')
     expect(h.startBox).toHaveBeenCalledTimes(2)
     expect(h.appendLogs).toHaveBeenCalledTimes(1)
+  })
+
+  test('reports a balance refusal to every waiting request without recording a wake failure', async () => {
+    const h = runtime()
+    h.startBox.mockRejectedValueOnce(balanceError())
+    expect(await Promise.all([h.resources.wake('box'), h.resources.wake('box')])).toEqual([
+      'insufficient_balance',
+      'insufficient_balance',
+    ])
+    expect(h.startBox).toHaveBeenCalledTimes(1)
+    expect(h.resources.wakeFailure('box')).toBeNull()
+    expect(h.appendLogs).not.toHaveBeenCalled()
+    expect(await h.resources.wake('box')).toBeUndefined()
+    expect(h.startBox).toHaveBeenCalledTimes(2)
   })
 
   test('serves the last known services when the platform loses the Box or health times out', async () => {

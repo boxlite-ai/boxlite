@@ -8,7 +8,10 @@ when a negative organization balance blocks an operation. Box API responses
 carry `code` and `message` at the top level; Apps API responses nest them under
 `error` with a `next` step. Read the code from the body. Handshake refusals
 that a client may not be able to read, such as WebSocket and CONNECT, also
-carry the code in the `X-BoxLite-Error-Code` header.
+carry the code in the `X-BoxLite-Error-Code` header. Clients show the body's
+`message` when they can read it and fall back to the default text above.
+A request to a stopped App that would wake its Box receives the same 403 when
+the balance refuses that start.
 For Box, Volume or Checkpoint creation, Box start or recovery by a tenant,
 command execution and Box file transfers, Cloud checks the authenticated request
 organization before looking up the resource. A member of two organizations can

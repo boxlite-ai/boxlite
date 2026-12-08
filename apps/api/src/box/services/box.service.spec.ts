@@ -26,6 +26,8 @@ import { OrganizationService } from '../../organization/services/organization.se
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { Organization } from '../../organization/entities/organization.entity'
 import { SecretServerClient } from './secret-server-client'
+import { billingAdmission } from './billing-admission'
+import { InsufficientBalanceError } from '../errors/insufficient-balance.error'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { Volume } from '../entities/volume.entity'
@@ -738,6 +740,30 @@ describe('BoxService inbound defaults', () => {
         )
         expect(f.events.emitAsync).not.toHaveBeenCalled()
       } finally {
+        await f.close()
+      }
+    })
+
+    it.each([
+      ['with', true],
+      ['without', false],
+    ])('refuses %s a secret transfer when the balance turns negative during runner selection', async (_, enabled) => {
+      const f = await fixture(201, enabled)
+      const runnerService = (f.service as any).runnerService
+      const runner = await runnerService.getRandomAvailableRunner()
+      runnerService.getRandomAvailableRunner.mockImplementation(async () => {
+        billingAdmission.replace([activeOrg.id])
+        return runner
+      })
+      try {
+        await expect(
+          f.service.create({ name: 'late-block', secrets }, activeOrg, Context.user(), { createdBy: 'user' }),
+        ).rejects.toBeInstanceOf(InsufficientBalanceError)
+        expect(f.transfer()).toBeUndefined()
+        expect(f.persist).not.toHaveBeenCalled()
+        expect(f.events.emitAsync).not.toHaveBeenCalled()
+      } finally {
+        billingAdmission.replace([])
         await f.close()
       }
     })
