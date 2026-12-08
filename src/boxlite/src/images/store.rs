@@ -355,7 +355,22 @@ impl ImageStoreInner {
         });
     }
 
+    fn has_verified_for_layer(&self, layer_digest: &str) -> bool {
+        self.verified.values().any(|entry| {
+            entry
+                .manifest
+                .layers
+                .iter()
+                .any(|layer| layer.digest == layer_digest)
+        })
+    }
+
     fn has_verified_for_any_layer(&self, layer_digests: &HashSet<&str>) -> bool {
+        if layer_digests.len() == 1
+            && let Some(&layer_digest) = layer_digests.iter().next()
+        {
+            return self.has_verified_for_layer(layer_digest);
+        }
         self.verified.values().any(|entry| {
             entry
                 .manifest
@@ -366,6 +381,12 @@ impl ImageStoreInner {
     }
 
     fn invalidate_verified_for_layers(&mut self, layer_digests: &HashSet<&str>) {
+        if layer_digests.len() == 1
+            && let Some(&layer_digest) = layer_digests.iter().next()
+        {
+            self.invalidate_verified_for_layer(layer_digest);
+            return;
+        }
         self.generation = self.generation.wrapping_add(1);
         self.layer_eviction_gen = self.layer_eviction_gen.wrapping_add(1);
         self.verified.retain(|_, entry| {
@@ -1635,6 +1656,7 @@ impl ImageStore {
             (Arc::clone(&inner.storage), inner.layer_eviction_gen)
         };
         let mut layers_to_download = Vec::new();
+        let mut single_missing: Option<&str> = None;
         let mut missing_layers = HashSet::new();
         for layer in layers {
             if storage.has_layer(&layer.digest) {
@@ -1666,7 +1688,17 @@ impl ImageStore {
                     .await
                     .invalidate_verified_for_layer(&layer.digest);
             } else {
-                missing_layers.insert(layer.digest.as_str());
+                let digest = layer.digest.as_str();
+                if !missing_layers.is_empty() {
+                    missing_layers.insert(digest);
+                } else if let Some(first) = single_missing {
+                    if first != digest {
+                        missing_layers.insert(first);
+                        missing_layers.insert(digest);
+                    }
+                } else {
+                    single_missing = Some(digest);
+                }
             }
             layers_to_download.push(layer);
         }
@@ -1681,6 +1713,17 @@ impl ImageStore {
                     .write()
                     .await
                     .invalidate_verified_for_layers(&missing_layers);
+            }
+        } else if let Some(digest) = single_missing {
+            let has_verified = {
+                let inner = self.inner.read().await;
+                inner.has_verified_for_layer(digest)
+            };
+            if has_verified {
+                self.inner
+                    .write()
+                    .await
+                    .invalidate_verified_for_layer(digest);
             }
         }
 
@@ -7735,6 +7778,193 @@ pub(super) mod tests {
         assert!(!inner.verified.contains_key(affected_a_ref));
         assert!(!inner.verified.contains_key(affected_b_ref));
         assert!(inner.verified.contains_key(unaffected_ref));
+    }
+
+    #[tokio::test]
+    async fn download_layers_singleton_missing_digest_matches_multi_layer_behavior() {
+        use sha2::{Digest, Sha256};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        let affected_bytes = b"singleton-affected-layer-payload".to_vec();
+        let affected_digest = format!("sha256:{}", hex::encode(Sha256::digest(&affected_bytes)));
+        let unaffected_bytes = b"singleton-unaffected-layer-payload".to_vec();
+        let unaffected_digest =
+            format!("sha256:{}", hex::encode(Sha256::digest(&unaffected_bytes)));
+        let miss_bytes = b"singleton-unreferenced-missing-layer".to_vec();
+        let miss_digest = format!("sha256:{}", hex::encode(Sha256::digest(&miss_bytes)));
+
+        let affected_ref = "127.0.0.1:1/acme/singleton-affected:v1";
+        let unaffected_ref = "127.0.0.1:1/acme/singleton-unaffected:v1";
+        seed_cached_build_with_layer(
+            &store,
+            affected_ref,
+            &format!("sha256:{}", "d".repeat(64)),
+            &affected_bytes,
+        )
+        .await;
+        seed_cached_build_with_layer(
+            &store,
+            unaffected_ref,
+            &format!("sha256:{}", "e".repeat(64)),
+            &unaffected_bytes,
+        )
+        .await;
+
+        store.pull(affected_ref).await.unwrap();
+        store.pull(unaffected_ref).await.unwrap();
+
+        let host = spawn_blob_server(vec![
+            (miss_digest.clone(), miss_bytes.clone()),
+            (affected_digest.clone(), affected_bytes.clone()),
+        ])
+        .await;
+        let client = oci_client::Client::new(ClientConfig {
+            protocol: ClientProtocol::Http,
+            ..Default::default()
+        });
+        let reference: Reference = format!("{host}/acme/singleton:latest").parse().unwrap();
+
+        // 1. Unreferenced singleton missing layer (and duplicate same digest):
+        //    must not bump generation/layer_eviction_gen or evict any entry.
+        let (gen_before_miss, evict_gen_before_miss) = {
+            let inner = store.inner.read().await;
+            (inner.generation, inner.layer_eviction_gen)
+        };
+        let miss_layers = vec![
+            LayerInfo {
+                digest: miss_digest.clone(),
+                size: miss_bytes.len() as i64,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            },
+            LayerInfo {
+                digest: miss_digest,
+                size: miss_bytes.len() as i64,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            },
+        ];
+        let returned_miss_gen = store
+            .download_layers(&client, &reference, &miss_layers)
+            .await
+            .unwrap();
+        {
+            let inner = store.inner.read().await;
+            assert_eq!(returned_miss_gen, evict_gen_before_miss);
+            assert_eq!(inner.generation, gen_before_miss);
+            assert_eq!(inner.layer_eviction_gen, evict_gen_before_miss);
+            assert!(inner.verified.contains_key(affected_ref));
+            assert!(inner.verified.contains_key(unaffected_ref));
+        }
+
+        // 2. Referenced singleton missing layer:
+        //    must evict only affected entry, preserve unaffected entry, and bump both gens by +1.
+        let storage = store.storage().await;
+        std::fs::remove_file(storage.layer_tarball_path(&affected_digest)).unwrap();
+        assert!(storage.has_layer(&unaffected_digest));
+
+        let (gen_before_hit, evict_gen_before_hit) = {
+            let inner = store.inner.read().await;
+            (inner.generation, inner.layer_eviction_gen)
+        };
+        let hit_layers = vec![LayerInfo {
+            digest: affected_digest,
+            size: affected_bytes.len() as i64,
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+        }];
+        let returned_hit_gen = store
+            .download_layers(&client, &reference, &hit_layers)
+            .await
+            .unwrap();
+        let inner = store.inner.read().await;
+        assert_eq!(returned_hit_gen, evict_gen_before_hit + 1);
+        assert_eq!(inner.generation, gen_before_hit + 1);
+        assert_eq!(inner.layer_eviction_gen, evict_gen_before_hit + 1);
+        assert!(!inner.verified.contains_key(affected_ref));
+        assert!(inner.verified.contains_key(unaffected_ref));
+    }
+
+    #[tokio::test]
+    async fn has_and_invalidate_verified_for_layers_singleton_matches_multi_layer_behavior() {
+        use sha2::{Digest, Sha256};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        let layer_a = b"layer-a-direct-helper-test".to_vec();
+        let digest_a = format!("sha256:{}", hex::encode(Sha256::digest(&layer_a)));
+        let layer_b = b"layer-b-direct-helper-test".to_vec();
+        let digest_b = format!("sha256:{}", hex::encode(Sha256::digest(&layer_b)));
+        let layer_c = b"layer-c-direct-helper-test".to_vec();
+        let missing_digest = format!("sha256:{}", "f".repeat(64));
+
+        let ref_a = "127.0.0.1:1/acme/helper-a:v1";
+        let ref_b = "127.0.0.1:1/acme/helper-b:v1";
+        let ref_c = "127.0.0.1:1/acme/helper-c:v1";
+        seed_cached_build_with_layer(
+            &store,
+            ref_a,
+            &format!("sha256:{}", "1".repeat(64)),
+            &layer_a,
+        )
+        .await;
+        seed_cached_build_with_layer(
+            &store,
+            ref_b,
+            &format!("sha256:{}", "2".repeat(64)),
+            &layer_b,
+        )
+        .await;
+        seed_cached_build_with_layer(
+            &store,
+            ref_c,
+            &format!("sha256:{}", "3".repeat(64)),
+            &layer_c,
+        )
+        .await;
+
+        store.pull(ref_a).await.unwrap();
+        store.pull(ref_b).await.unwrap();
+        store.pull(ref_c).await.unwrap();
+
+        let mut inner = store.inner.write().await;
+        let single_miss: HashSet<&str> = HashSet::from([missing_digest.as_str()]);
+        let multi_miss: HashSet<&str> = HashSet::from([missing_digest.as_str(), "sha256:0000"]);
+        assert!(!inner.has_verified_for_any_layer(&single_miss));
+        assert!(!inner.has_verified_for_any_layer(&multi_miss));
+
+        let single_hit: HashSet<&str> = HashSet::from([digest_a.as_str()]);
+        let multi_hit: HashSet<&str> = HashSet::from([digest_b.as_str(), missing_digest.as_str()]);
+        assert!(inner.has_verified_for_any_layer(&single_hit));
+        assert!(inner.has_verified_for_any_layer(&multi_hit));
+
+        let (gen0, evict0) = (inner.generation, inner.layer_eviction_gen);
+        inner.invalidate_verified_for_layers(&single_hit);
+        assert_eq!(inner.generation, gen0 + 1);
+        assert_eq!(inner.layer_eviction_gen, evict0 + 1);
+        assert!(!inner.verified.contains_key(ref_a));
+        assert!(inner.verified.contains_key(ref_b));
+        assert!(inner.verified.contains_key(ref_c));
+
+        inner.invalidate_verified_for_layers(&multi_hit);
+        assert_eq!(inner.generation, gen0 + 2);
+        assert_eq!(inner.layer_eviction_gen, evict0 + 2);
+        assert!(!inner.verified.contains_key(ref_b));
+        assert!(inner.verified.contains_key(ref_c));
     }
 
     #[tokio::test]
