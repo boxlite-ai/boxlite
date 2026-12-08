@@ -364,6 +364,7 @@ Handle to a running or stopped box.
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `exec()` | `(cmd, args, env, tty) -> Execution` | Execute command (async) |
+| `exec_sync()` | `(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` | Execute non-interactive command synchronously with bounded output (async) |
 | `attach()` | `(execution_id=None, stdin=True) -> Execution` | Follow a running session (async) |
 | `executions()` | `() -> Executions` | Live session inventory and recovery; never boots a box |
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
@@ -704,12 +705,25 @@ Result of a completed execution.
 |-------|------|-------------|
 | `exit_code` | `int` | Process exit code (0 = success) |
 
-**Note:** For higher-level APIs (`SimpleBox.exec()`), the result also includes `stdout` and `stderr` strings.
+**Note:** For higher-level APIs (`SimpleBox.exec()` and `SyncSimpleBox.exec()`), the result also includes `stdout`, `stderr`, `error_message`, `stdout_truncated`, and `stderr_truncated`.
 
 `SimpleBox.exec()` and `SyncSimpleBox.exec()` close stdin before collecting output.
 Commands that read stdin therefore receive EOF. To send input, use the
 lower-level `Box.exec()` or `SyncBox.exec()` and write through
 `Execution.stdin()` before closing it.
+
+### `boxlite.SyncExecResult`
+
+Result of a low-level synchronous, non-interactive command execution (`Box.exec_sync()`, `SyncBox.exec_sync()`).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `exit_code` | `int` | Process exit code (`0` = success) |
+| `stdout` | `str` | Captured standard output |
+| `stderr` | `str` | Captured standard error |
+| `stdout_truncated` | `bool` | `True` if `stdout` exceeded `max_output_bytes` (`1024..=10485760`, default `1048576`) or guest output buffering dropped data; UTF-8 replacement or multi-byte boundary adjustment may make the returned text slightly longer in bytes than `max_output_bytes` |
+| `stderr_truncated` | `bool` | `True` if `stderr` exceeded `max_output_bytes` (`1024..=10485760`, default `1048576`) or guest output buffering dropped data; UTF-8 replacement or multi-byte boundary adjustment may make the returned text slightly longer in bytes than `max_output_bytes` |
+| `error_message` | `str \| None` | Diagnostic message if execution failed or was terminated |
 
 ---
 
@@ -758,7 +772,7 @@ SimpleBox(
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `start()` | `() -> Self` | Explicitly start the box (async) |
-| `exec()` | `(cmd, *args, env=None, user=None, timeout=None, cwd=None) -> ExecResult` | Execute command and wait (async) |
+| `exec()` | `(cmd, *args, env=None, user=None, timeout=None, cwd=None, sync=False, max_output_bytes=None) -> ExecResult` | Execute command and wait (async); set `sync=True` for bounded synchronous fast path |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `shutdown()` | `() -> None` | Shutdown and release resources |
 
@@ -1108,7 +1122,12 @@ from boxlite import SyncSimpleBox
 with SyncSimpleBox(image="python:slim") as box:
     result = box.exec("python", "-c", "print('Hello!')")
     print(result.stdout)
+
+    sync_res = box.exec("echo", "Hello!", timeout=10.0, sync=True, max_output_bytes=4096)
+    print(sync_res.exit_code, sync_res.stdout)
 ```
+
+`SyncSimpleBox.exec(..., sync=True, max_output_bytes=...) -> ExecResult` and `SyncBox.exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` provide bounded synchronous execution (`timeout_secs`/`timeout` in `0.1..=300.0`, default `30.0`; `max_output_bytes` in `1024..=10485760`, default `1048576`).
 
 #### `SyncCodeBox`
 

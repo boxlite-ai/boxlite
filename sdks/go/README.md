@@ -126,6 +126,40 @@ func main() {
 }
 ```
 
+### Synchronous Execution
+
+Set `cmd.Sync = true` on a `*boxlite.Cmd` returned by `box.Command(name, arg...)`
+and call `cmd.Exec(ctx)` (or `cmd.Run(ctx)` / `cmd.Output(ctx)` /
+`cmd.CombinedOutput(ctx)`) to opt in to the synchronous non-interactive fast
+path (`POST /exec` with `sync: true`). `cmd.Exec(ctx)` returns `*ExecResult`
+with bounded `Stdout`/`Stderr` (preserving interior NUL bytes), `ExitCode`,
+`StdoutTruncated`, `StderrTruncated`, and `ErrorMessage`. Zero values for
+`Timeout` and `MaxOutputBytes` select the runtime defaults (30s timeout, 1 MiB
+per-stream capture limit); setting `MaxOutputBytes` when `Sync` is `false`
+returns `ErrInvalidArgument`. `cmd.Run(ctx)` writes any captured output to configured writers and returns
+an error wrapping `ErrOutputTruncated` (check with
+`errors.Is(err, boxlite.ErrOutputTruncated)`) when a requested output stream
+(`Stdout`/`Stderr` non-nil) is truncated (either because it exceeded
+`MaxOutputBytes` or guest output buffering dropped data); `cmd.Output(ctx)` and
+`cmd.CombinedOutput(ctx)` return the captured bytes alongside that error.
+When `Sync` is `true`, canceling `ctx` only stops waiting locally and does not
+terminate a command already submitted to the runtime or guest; set `Cmd.Timeout`
+to bound command execution duration.
+`Box.Exec` and default `Box.Command` remain streaming.
+
+```go
+cmd := box.Command("sh", "-c", "echo hello")
+cmd.Timeout = 10 * time.Second
+cmd.Sync = true
+cmd.MaxOutputBytes = 64 * 1024
+
+res, err := cmd.Exec(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(res.ExitCode, res.Stdout, res.StdoutTruncated)
+```
+
 ### Live Execution Discovery and Recovery
 
 `box.Executions().List(ctx)` returns `[]ExecutionInfo` from the live guest,

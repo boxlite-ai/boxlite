@@ -337,6 +337,7 @@ Handle to a running or stopped box.
 |--------|-----------|-------------|
 | `info()` | `() => Promise<JsBoxInfo>` | Get box metadata |
 | `exec()` | `(cmd, args?, env?, tty?) => Promise<JsExecution>` | Execute command |
+| `execSync()` | `(cmd, args?, env?, user?, timeoutSecs?, workingDir?, maxOutputBytes?) => Promise<SyncExecResult>` | Execute non-interactive command synchronously with bounded output (native binding returns `JsSyncExecResult`, exported as `SyncExecResult`) |
 | `executions()` | `() => JsExecutionsHandle` | Live session inventory and recovery; never starts a box |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `metrics()` | `() => Promise<JsBoxMetrics>` | Get resource metrics |
@@ -654,7 +655,7 @@ interface SimpleBoxOptions {
 | `getId()` | `() => Promise<string>` | Get box ID (async) |
 | `getInfo()` | `() => Promise<JsBoxInfo>` | Get box info (async) |
 | `exec()` | `(cmd, ...args) => Promise<ExecResult>` | Execute and wait (variadic) |
-| `exec()` | `(cmd, args[], env?, options?) => Promise<ExecResult>` | Execute with options (array form) |
+| `exec()` | `(cmd, args[], env?, options?) => Promise<ExecResult>` | Execute with `ExecOptions` (set `sync: true` for bounded synchronous fast path) |
 | `executions()` | `() => Executions` | Live session namespace; an uncreated box lists nothing |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `[Symbol.asyncDispose]()` | `() => Promise<void>` | Async disposal |
@@ -682,7 +683,7 @@ try {
 }
 ```
 
-The `options` parameter accepts `{ cwd?: string; user?: string; timeoutSecs?: number }`.
+The `options` parameter (`ExecOptions`) accepts `{ cwd?: string; user?: string; timeoutSecs?: number; sync?: boolean; maxOutputBytes?: number }`. Setting `maxOutputBytes` without `sync: true` throws an error. For low-level bounded synchronous execution on a native box handle, use `JsBox.execSync()`.
 
 ---
 
@@ -1153,6 +1154,38 @@ interface ExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  errorMessage?: string;
+}
+```
+
+### `ExecOptions` (wrapper)
+
+Options for `SimpleBox.exec()`.
+
+```typescript
+interface ExecOptions {
+  cwd?: string;
+  user?: string;
+  timeoutSecs?: number;    // 0.1..=300.0 (default 30.0 when sync is true)
+  sync?: boolean;          // default: false (streaming)
+  maxOutputBytes?: number; // 1024..=10485760 (default 1048576; requires sync: true)
+}
+```
+
+### `SyncExecResult`
+
+Result from `JsBox.execSync()`.
+
+```typescript
+interface SyncExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  errorMessage?: string;
 }
 ```
 
