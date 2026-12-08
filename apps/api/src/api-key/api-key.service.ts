@@ -193,10 +193,13 @@ export class ApiKeyService {
 
     // The auth strategy awaits this on every request, so the write runs
     // detached: a stalled api_key row write must not stall every overlapping
-    // request for the key. A failure is only logged — the throttle stays unset
-    // and the next request retries it.
-    void this.lastUsedSingleflight
-      .run(cooldownKey, async () => {
+    // request for the key. The catch lives inside the shared loader —
+    // overlapping callers all hold the same pending promise, and an outer
+    // .catch would chain one reaction, and one warn, per caller onto a single
+    // failure. A failure is only logged; the throttle stays unset and the next
+    // request retries it.
+    void this.lastUsedSingleflight.run(cooldownKey, async () => {
+      try {
         if (this.lastUsedThrottle.get(cooldownKey)) return
 
         const acquired = await this.redisLockProvider.lock(cooldownKey, 10)
@@ -214,8 +217,10 @@ export class ApiKeyService {
         // lastUsedAt is approximate telemetry. Cache only a successful update or
         // an existing remote cooldown; failures remain retryable on the next request.
         this.lastUsedThrottle.set(cooldownKey, true)
-      })
-      .catch((error: unknown) => this.logger.warn('Error updating API key last used timestamp:', error))
+      } catch (error) {
+        this.logger.warn('Error updating API key last used timestamp:', error)
+      }
+    })
   }
 
   private async deleteWithEntityManager(entityManager: EntityManager, apiKey: ApiKey): Promise<void> {

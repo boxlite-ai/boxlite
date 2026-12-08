@@ -100,6 +100,31 @@ describe('ApiKeyService last-used pre-throttle', () => {
     expect(repository.update).toHaveBeenCalledTimes(1)
   })
 
+  // Overlapping callers all hold the same pending promise: one failure is one
+  // log line, and the detached reaction lives in the loader so the callers'
+  // promise resolves instead of rejecting once per attached .catch.
+  it('logs exactly one warn for one failure even with several concurrent callers', async () => {
+    const { service, repository, locks, warn } = setup()
+    locks.lock.mockRejectedValueOnce(new Error('Redis unavailable')).mockResolvedValueOnce(true)
+
+    const first = service.updateLastUsedAt('org', 'user', 'key', new Date(1))
+    const second = service.updateLastUsedAt('org', 'user', 'key', new Date(2))
+    const third = service.updateLastUsedAt('org', 'user', 'key', new Date(3))
+    await Promise.all([first, second, third])
+    await flush()
+
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn).toHaveBeenCalledWith(expect.any(String), expect.any(Error))
+    expect(repository.update).not.toHaveBeenCalled()
+
+    // The throttle stayed unset, so the next request retries the write.
+    await service.updateLastUsedAt('org', 'user', 'key', new Date(4))
+    await flush()
+
+    expect(locks.lock).toHaveBeenCalledTimes(2)
+    expect(repository.update).toHaveBeenCalledTimes(1)
+  })
+
   it('uses an existing remote cooldown without issuing a PG update', async () => {
     const { service, repository, locks } = setup()
     locks.lock.mockResolvedValue(false)
