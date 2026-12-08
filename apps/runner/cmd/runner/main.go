@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/common-go/pkg/featureusage"
 	"github.com/boxlite-ai/common-go/pkg/log"
 	"github.com/boxlite-ai/common-go/pkg/telemetry"
@@ -113,15 +114,16 @@ func run() int {
 
 	logger.Info("BoxLite runtime initialized")
 
-	stopSSHUsage := startSSHUsage(ctx, cfg, boxliteClient, logger)
+	observeSSHInventory, stopSSHUsage := startSSHUsage(ctx, cfg, boxliteClient, logger)
 	defer stopSSHUsage()
 
 	boxService := services.NewBoxService(logger, boxliteClient)
 
 	boxSyncService := services.NewBoxSyncService(services.BoxSyncServiceConfig{
-		Logger:   logger,
-		Boxlite:  boxliteClient,
-		Interval: 10 * time.Second,
+		ObserveInventory: observeSSHInventory,
+		Logger:           logger,
+		Boxlite:          boxliteClient,
+		Interval:         10 * time.Second,
 	})
 	boxSyncService.StartSyncProcess(ctx)
 
@@ -334,33 +336,31 @@ func run() int {
 }
 
 // Stop both workers before the Runner closes the native BoxLite client.
-func startSSHUsage(ctx context.Context, cfg *config.Config, source sshusage.Source, logger *slog.Logger) func() {
+func startSSHUsage(ctx context.Context, cfg *config.Config, source sshusage.Source, logger *slog.Logger) (func([]boxlite.BoxInfo), func()) {
 	if !cfg.SSHUsageEnabled {
 		logger.Info("SSH usage collection disabled")
-		return func() {}
+		return nil, func() {}
 	}
 	if cfg.BoxliteApiUrl == "" || cfg.ApiToken == "" {
-		return func() {}
+		return nil, func() {}
 	}
 	reporter, err := featureusage.NewReporter(cfg.BoxliteApiUrl, cfg.ApiToken, logger)
 	if err != nil {
 		logger.Warn("Cloud feature usage reporting disabled")
-		return func() {}
+		return nil, func() {}
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	var running sync.WaitGroup
-	running.Add(2)
+	collector := sshusage.New(ctx, source, reporter.Record, logger)
+	running.Add(1)
 	go func() {
 		defer running.Done()
 		reporter.Run(ctx)
 	}()
-	go func() {
-		defer running.Done()
-		sshusage.New(source, reporter.Record, logger).Run(ctx)
-	}()
-	return func() {
+	return collector.Reconcile, func() {
 		cancel()
+		collector.Close()
 		running.Wait()
 	}
 }

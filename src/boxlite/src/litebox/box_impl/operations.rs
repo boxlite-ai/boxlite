@@ -4,15 +4,31 @@ use super::*;
 use crate::lock::LockGuard;
 use crate::runtime::rt_impl::RuntimeImpl;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BoxRun {
     pub pid: u32,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-pub(crate) enum BoxEvent {
-    Exited { health_checked: bool },
-    Health { healthy: bool, retries: u32 },
+impl BoxRun {
+    pub(crate) fn from_state(state: &BoxState) -> Option<Self> {
+        Some(Self {
+            pid: state.pid?,
+            started_at: state.started_at,
+        })
+    }
+}
+
+pub(crate) enum BoxEvent<'a> {
+    Exited {
+        health_checked: bool,
+        // Acquired before reserving the exited child.
+        admission: LockGuard<'a>,
+    },
+    Health {
+        healthy: bool,
+        retries: u32,
+    },
 }
 
 pub(super) enum StopReason {
@@ -30,32 +46,12 @@ impl BoxImpl {
     where
         F: Future<Output = BoxliteResult<R>>,
     {
-        let locker = self.operation_locker()?;
-        let _guard = LockGuard::new_async(locker.as_ref()).await;
-        self.refresh_state()?;
-        operation.await
-    }
-
-    fn operation_locker(&self) -> BoxliteResult<Arc<dyn crate::lock::Locker>> {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
-        self.runtime.lock_manager.retrieve(lock_id)
-    }
-
-    async fn with_observation_admission<F, R>(
-        &self,
-        guard: LockGuard<'_>,
-        operation: F,
-    ) -> BoxliteResult<R>
-    where
-        F: Future<Output = BoxliteResult<R>>,
-    {
-        let current = self.runtime.box_manager.update_box(self.id())?;
-        if current.lock_id != Some(guard.id()) {
-            return Err(BoxliteError::Stopped("Box lifecycle lock changed".into()));
-        }
-        self.refresh_to(current)?;
+        let locker = self.runtime.lock_manager.retrieve(lock_id)?;
+        let _guard = LockGuard::new_async(locker.as_ref()).await;
+        self.refresh_state()?;
         operation.await
     }
 
@@ -63,10 +59,7 @@ impl BoxImpl {
     /// holds the box's lifecycle lock, so nothing can move the lifecycle on
     /// between this read and the operation that follows it.
     pub(super) fn refresh_state(&self) -> BoxliteResult<crate::runtime::types::BoxState> {
-        self.refresh_to(self.runtime.box_manager.update_box(self.id())?)
-    }
-
-    fn refresh_to(&self, current: BoxState) -> BoxliteResult<BoxState> {
+        let current = self.runtime.box_manager.update_box(self.id())?;
         {
             let mut state = self.state.write();
             if self.live.initialized()
@@ -109,60 +102,61 @@ impl BoxImpl {
     pub(crate) async fn apply_observation(
         &self,
         run: BoxRun,
-        event: BoxEvent,
+        event: BoxEvent<'_>,
     ) -> BoxliteResult<Option<super::super::HealthStatus>> {
-        let locker = self.operation_locker()?;
-        let guard = LockGuard::new_async(locker.as_ref()).await;
-        self.apply_admitted_observation(run, event, guard).await
-    }
-
-    pub(crate) async fn apply_admitted_observation(
-        &self,
-        run: BoxRun,
-        event: BoxEvent,
-        guard: LockGuard<'_>,
-    ) -> BoxliteResult<Option<super::super::HealthStatus>> {
-        let (health, commit) = self
-            .with_observation_admission(guard, async {
-                let current = self.state.read().clone();
+        match event {
+            BoxEvent::Exited {
+                health_checked,
+                admission,
+            } => {
+                let locker = admission.locker();
+                let current = self.refresh_state()?;
                 if self.runtime.shutdown_token.is_cancelled()
+                    || current.lock_id != Some(locker.id())
                     || current.started_at != run.started_at
                     || (current.status.is_active() && current.pid != Some(run.pid))
                 {
-                    return Ok((None, StopCommit::Settled));
+                    return Ok(None);
                 }
-                match event {
-                    BoxEvent::Exited { health_checked } => {
-                        let commit = self.finish_stop(StopReason::Exited { health_checked })?;
-                        Ok((None, commit))
+                let commit = self.finish_stop(StopReason::Exited { health_checked })?;
+                if current.status.is_active() {
+                    self.runtime.watchers.reap_committed_exit(self.id(), run);
+                }
+                // Cleanup waits for disk admission before retaking this lifecycle lock.
+                drop(admission);
+                if matches!(commit, StopCommit::Remove)
+                    && let Err(error) = self.complete_exit_cleanup(locker).await
+                    && !matches!(error, BoxliteError::NotFound(_) | BoxliteError::Stopped(_))
+                {
+                    tracing::warn!(box_id = %self.id(), %error, "Failed to clean up exited box");
+                }
+                Ok(None)
+            }
+            BoxEvent::Health { healthy, retries } => {
+                self.with_operation(async {
+                    let mut state = self.state.write();
+                    if self.runtime.shutdown_token.is_cancelled()
+                        || state.status != BoxStatus::Running
+                        || BoxRun::from_state(&state) != Some(run)
+                    {
+                        return Ok(None);
                     }
-                    BoxEvent::Health { healthy, retries } => {
-                        if self.shutdown_token.is_cancelled()
-                            || current.status != BoxStatus::Running
+                    if healthy {
+                        if state.health_status.state == crate::HealthState::Healthy
+                            && state.health_status.failures == 0
                         {
-                            return Ok((None, StopCommit::Settled));
+                            return Ok(Some(state.health_status));
                         }
-                        let mut state = self.state.write();
-                        if healthy {
-                            if state.health_status.state == crate::HealthState::Healthy
-                                && state.health_status.failures == 0
-                            {
-                                return Ok((Some(state.health_status), StopCommit::Settled));
-                            }
-                            state.mark_health_check_success();
-                        } else {
-                            tracing::warn!(box_id = %self.id(), "Health check probe failed");
-                            state.mark_health_check_failure(retries);
-                        }
-                        self.runtime.box_manager.save_box(self.id(), &state)?;
-                        Ok((Some(state.health_status), StopCommit::Settled))
+                        state.mark_health_check_success();
+                    } else {
+                        tracing::warn!(box_id = %self.id(), "Health check probe failed");
+                        state.mark_health_check_failure(retries);
                     }
-                }
-            })
-            .await?;
-        if matches!(commit, StopCommit::Remove) {
-            self.complete_exit_cleanup().await?;
+                    self.runtime.box_manager.save_box(self.id(), &state)?;
+                    Ok(Some(state.health_status))
+                })
+                .await
+            }
         }
-        Ok(health)
     }
 }

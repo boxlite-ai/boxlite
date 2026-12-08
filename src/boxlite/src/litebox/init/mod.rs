@@ -134,10 +134,6 @@ impl BuiltBox {
         })
     }
 
-    pub(crate) fn guest_session(&self) -> &crate::portal::GuestSession {
-        &self.guest_session
-    }
-
     pub(crate) fn set_last_error(&mut self, err: &BoxliteError) {
         self.guard.set_last_error(err);
     }
@@ -145,7 +141,7 @@ impl BuiltBox {
     pub(crate) fn disarm_into_live_state(mut self) -> LiveState {
         let handler = self
             .guard
-            .take_handler()
+            .handler()
             .expect("BuiltBox holds handler until disarm");
         self.guard.disarm();
         LiveState::new(

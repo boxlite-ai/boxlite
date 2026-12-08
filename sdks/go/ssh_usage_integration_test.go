@@ -22,6 +22,10 @@ func TestSSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot(t *testing.
 	if err != nil || batch == nil || len(batch.Events) != 0 || batch.DroppedTotal != 0 {
 		t.Fatalf("batch=%v err=%v", batch, err)
 	}
+	err = box.SSH().RunnerWatchUsage(t.Context(), func(*SSHUsageBatch) { t.Error("stopped guest sent a batch") })
+	if !IsStopped(err) {
+		t.Fatalf("watch on configured box: %v", err)
+	}
 	info, err := box.Info(context.Background())
 	if err != nil {
 		t.Fatal(err)

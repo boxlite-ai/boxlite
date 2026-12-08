@@ -28,7 +28,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 /// Unique identifier for a lock.
 ///
 /// Lock IDs are assigned by the [`LockManager`] and persisted alongside
-/// entity configuration. The same ID always refers to the same underlying lock.
+/// entity configuration. A freed ID can identify a new allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct LockId(pub u32);
 
@@ -160,7 +160,7 @@ pub trait LockManager: Send + Sync {
 
 /// A reader/writer lock with exclusive writes and shared reads.
 ///
-/// All locks with the same ID refer to the same underlying lock, even across
+/// Handles for the same live allocation refer to the same underlying lock, even across
 /// different processes for multiprocess-safe implementations. Readers may
 /// coexist, while a writer excludes both readers and other writers.
 ///
@@ -244,8 +244,9 @@ pub struct LockGuard<'a> {
 }
 
 impl<'a> LockGuard<'a> {
-    pub(crate) fn id(&self) -> LockId {
-        self.lock.id()
+    /// The locker can be acquired again after this guard releases admission.
+    pub(crate) fn locker(&self) -> &'a dyn Locker {
+        self.lock
     }
 
     /// Create a new guard, acquiring the lock.

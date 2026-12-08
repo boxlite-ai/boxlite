@@ -343,6 +343,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    mod watcher_health;
+
     fn limits_for(cpus: Option<f64>, memory_mib: Option<u32>, cap: Option<u64>) -> (i64, u64, i64) {
         let mut options = BoxOptions {
             cpus,
@@ -419,7 +421,7 @@ mod tests {
         records_boot_mounts: bool,
         bootstrap_status: tonic::Code,
         bootstrap_calls: Arc<std::sync::Mutex<usize>>,
-        ping_calls: Arc<std::sync::Mutex<usize>>,
+        ping_calls: Arc<std::sync::atomic::AtomicUsize>,
         guest_init_calls: Arc<std::sync::Mutex<usize>>,
         container_init_calls: Arc<std::sync::Mutex<usize>>,
         container_mounts: Arc<std::sync::Mutex<Vec<boxlite_shared::BindMount>>>,
@@ -475,7 +477,8 @@ mod tests {
             &self,
             _: tonic::Request<boxlite_shared::PingRequest>,
         ) -> Result<tonic::Response<boxlite_shared::PingResponse>, tonic::Status> {
-            *self.ping_calls.lock().unwrap() += 1;
+            self.ping_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(tonic::Response::new(boxlite_shared::PingResponse {
                 version: self.version.to_string(),
                 safe_managed_volume_sub_path: self.safe_managed_volume_sub_path,
@@ -598,7 +601,11 @@ mod tests {
         }
     }
 
-    fn guest_that(
+    fn guest_that(version: &'static str, safe_managed_volume_sub_path: bool) -> VersionedGuest {
+        guest_with_bootstrap(version, safe_managed_volume_sub_path, tonic::Code::Ok)
+    }
+
+    fn guest_with_bootstrap(
         version: &'static str,
         safe_managed_volume_sub_path: bool,
         bootstrap_status: tonic::Code,
@@ -654,13 +661,13 @@ mod tests {
             "0.15.0"
         };
         let (result, guest) = run_with_served_guest(
-            guest_that(version, safe_managed_volume_sub_path, bootstrap_status),
+            guest_with_bootstrap(version, safe_managed_volume_sub_path, bootstrap_status),
             bootstrap_for_version_gate(),
             auto_start,
         )
         .await;
         let calls = [
-            *guest.ping_calls.lock().unwrap(),
+            guest.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
             *guest.guest_init_calls.lock().unwrap(),
             *guest.container_init_calls.lock().unwrap(),
         ];
@@ -715,34 +722,34 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_missing_mounts_require_the_mount_options_guest_version_before_any_init() {
-        let old = guest_that("0.14.0", true, tonic::Code::Unimplemented);
+        let old = guest_with_bootstrap("0.14.0", true, tonic::Code::Unimplemented);
         let (result, served) =
             run_with_served_guest(old, bootstrap_for_create_missing_mount(), false).await;
         assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
         assert_eq!(
             (
-                *served.ping_calls.lock().unwrap(),
+                served.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
                 *served.guest_init_calls.lock().unwrap(),
                 *served.container_init_calls.lock().unwrap()
             ),
             (1, 0, 0)
         );
 
-        let current_legacy = guest_that("0.15.0", true, tonic::Code::Unimplemented);
+        let current_legacy = guest_with_bootstrap("0.15.0", true, tonic::Code::Unimplemented);
         let (result, served) =
             run_with_served_guest(current_legacy, bootstrap_for_create_missing_mount(), false)
                 .await;
         result.unwrap();
         assert_eq!(
             (
-                *served.ping_calls.lock().unwrap(),
+                served.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
                 *served.guest_init_calls.lock().unwrap(),
                 *served.container_init_calls.lock().unwrap()
             ),
             (1, 1, 1)
         );
 
-        let current_bootstrap = guest_that("0.15.0", true, tonic::Code::Ok);
+        let current_bootstrap = guest_with_bootstrap("0.15.0", true, tonic::Code::Ok);
         let (result, served) = run_with_served_guest(
             current_bootstrap,
             bootstrap_for_create_missing_mount(),
@@ -753,7 +760,7 @@ mod tests {
         assert_eq!(
             (
                 *served.bootstrap_calls.lock().unwrap(),
-                *served.ping_calls.lock().unwrap(),
+                served.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
                 *served.guest_init_calls.lock().unwrap(),
                 *served.container_init_calls.lock().unwrap()
             ),
@@ -781,7 +788,7 @@ mod tests {
 
         // A directory created with the box is delivered as the plain bind it is.
         let silent = || {
-            let mut guest = guest_that("0.15.0", false, tonic::Code::Ok);
+            let mut guest = guest_that("0.15.0", false);
             guest.records_boot_mounts = false;
             guest
         };

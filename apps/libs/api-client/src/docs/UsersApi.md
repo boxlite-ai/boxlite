@@ -66,6 +66,7 @@ void (empty response body)
 # **getAuthenticatedUser**
 > User getAuthenticatedUser()
 
+Pass X-BoxLite-Referral-Code in options.headers for a referred sign-up.
 
 ### Example
 
@@ -103,6 +104,8 @@ This endpoint does not have any parameters.
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** | User details |  -  |
+|**422** | invalid_referral_code. Use a different referral code or continue without one. |  -  |
+|**503** | referral_unavailable. Retry with the same referral code later. |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 

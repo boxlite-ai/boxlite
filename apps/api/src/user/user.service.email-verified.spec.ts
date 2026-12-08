@@ -28,7 +28,13 @@ describe('UserService email verification event', () => {
         return []
       }),
     }
-    const service = new UserService(userRepository as never, eventEmitter as never, dataSource as never)
+    const commerce = {}
+    const service = new UserService(
+      userRepository as never,
+      eventEmitter as never,
+      dataSource as never,
+      commerce as never,
+    )
     return {
       service,
       userRepository,

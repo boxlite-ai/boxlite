@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, Weak};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tonic::{Request, Response, Status};
 
 struct GuestGate {
@@ -277,7 +278,7 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
             .unwrap();
     });
     let live = LiveState::new(
-        Box::new(Handler),
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(Handler))),
         GuestSession::new(BoxTransport::tcp(address.port())),
         None,
         None,
