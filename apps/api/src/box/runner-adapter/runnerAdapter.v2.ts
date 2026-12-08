@@ -46,8 +46,10 @@ const DIRECT_CREATE_FALLBACK_CODES = new Set([
   'ENETUNREACH',
   'EPROTO',
   'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
   'DEPTH_ZERO_SELF_SIGNED_CERT',
   'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
   'ERR_TLS_CERT_ALTNAME_INVALID',
 ])
@@ -237,17 +239,23 @@ export class RunnerAdapterV2 implements RunnerAdapter {
 
   /**
    * Posts a fresh CREATE_BOX to the runner. A rejection the runner answered — a
-   * status other than 202, 404, and 503 — fails the job through normal completion
-   * handling, which frees the box's incomplete-job slot at once; the error thrown to
-   * the caller carries no internal identifiers because the box error reason is
-   * tenant-visible. A fallback failure — the connection never established, a failed
-   * TLS handshake or certificate verification, or the runner answering 404 or 503 —
-   * provably left no intake behind: the job returns to PENDING for the long-poll
-   * chain. A timeout, reset, or gateway 502/504 after the request left this process
-   * is ambiguous — the runner may already be executing, and the polled path does not
-   * deduplicate by job ID — so the job stays IN_PROGRESS for the stale-job sweep or
-   * runner recovery and this method resolves without failing the Box, which then
-   * advances to CREATING and converges through the callback or the sweep.
+   * status other than 202, 404, and 503 — marks the job FAILED through the same
+   * transactional transition guard as normal completion handling, which frees
+   * the box's incomplete-job slot at once; the Box error transition is left
+   * entirely to the sync loop's catch, and the error thrown to the caller
+   * carries no internal identifiers because the box error reason is
+   * tenant-visible. If persisting the FAILED row itself fails, the job stays
+   * IN_PROGRESS and this method resolves, leaving convergence to the callback
+   * or the stale-job sweep instead of writing a Box ERROR with no job to
+   * converge it. A fallback failure — the connection never established, a
+   * failed TLS handshake or certificate verification, or the runner answering
+   * 404 or 503 — provably left no intake behind: the job returns to PENDING for
+   * the long-poll chain. A timeout, reset, or gateway 502/504 after the request
+   * left this process is ambiguous — the runner may already be executing, and
+   * the polled path does not deduplicate by job ID — so the job stays
+   * IN_PROGRESS for the stale-job sweep or runner recovery and this method
+   * resolves without failing the Box, which then advances to CREATING and
+   * converges through the callback or the sweep.
    */
   private async dispatchDirectCreate(job: Job): Promise<void> {
     const outcome = await this.postDirectCreate(job)
@@ -308,19 +316,35 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       return
     }
     if (outcome.kind === 'rejected') {
-      await this.jobService
-        .updateJobStatus(job.id, JobStatus.FAILED, outcome.message)
-        .catch((error) => this.logger.warn(`Could not fail the unaccepted job ${job.id}: ${error}`))
+      const failed = await this.jobService.failJobWithoutCompletion(job.id, outcome.message).catch((error) => {
+        this.logger.warn(`Could not mark the rejected job ${job.id} FAILED: ${error}`)
+        return undefined
+      })
+      if (!failed) {
+        // Persisting the failure failed, so the job stays IN_PROGRESS: the
+        // callback or the stale-job sweep must own its convergence, and
+        // writing a Box ERROR now would recreate the delete block against a
+        // live incomplete job.
+        this.logger.warn(
+          { event: 'box.direct_create_rejected', jobId: job.id, runnerId: this.runner.id },
+          `Could not persist the rejected job ${job.id} failure; leaving it to the callback or sweep`,
+        )
+        return
+      }
       throw new Error('Direct CREATE_BOX dispatch rejected by the runner', { cause: outcome.cause })
     }
     // Ambiguous outcome: the runner may already be executing the job, so it
     // must stay IN_PROGRESS and neither the job nor the Box is failed here.
+    // Only safe scalars are logged: the raw AxiosError would carry the runner
+    // Authorization header and the serialized job payload with its secrets.
+    const axiosCause = axios.isAxiosError(outcome.cause) ? outcome.cause : undefined
     this.logger.warn(
       {
         event: 'box.direct_create_unknown',
         jobId: job.id,
         runnerId: this.runner.id,
-        err: outcome.cause,
+        code: axiosCause?.code,
+        errorName: axiosCause ? axiosCause.name : outcome.cause instanceof Error ? outcome.cause.name : typeof outcome.cause,
       },
       `Direct CREATE_BOX dispatch outcome unknown; job ${job.id} stays IN_PROGRESS for the sweep or callback`,
     )
@@ -334,6 +358,9 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         {
           headers: { Authorization: `Bearer ${this.runner.apiKey}` },
           timeout: 10_000,
+          // The request carries the runner credential and the job payload;
+          // never let a misconfigured apiUrl redirect them elsewhere.
+          maxRedirects: 0,
         },
       )
       if (response.status === 202) return { kind: 'accepted' }

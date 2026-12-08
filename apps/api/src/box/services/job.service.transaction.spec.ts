@@ -48,12 +48,69 @@ function makeService(transactionalJob: Job) {
   return { entityManager, jobRepository, jobStateHandlerService, service }
 }
 
+describe('JobService rejected direct job failure', () => {
+  it('marks FAILED with timestamps and a stripped secret, without completion handling', async () => {
+    const job = makeJob(JobStatus.IN_PROGRESS)
+    job.type = JobType.CREATE_BOX
+    job.payload = '{"image":"alpine","secretCredential":{"token":"private"}}'
+    // makeJob builds a plain object; the entity method is what the strip reads.
+    ;(job as any).getPayload = () => JSON.parse(job.payload)
+    const { entityManager, jobStateHandlerService, service } = makeService(job)
+
+    const result = await service.failJobWithoutCompletion('job-1', 'Runner returned HTTP 500')
+
+    expect(result.status).toBe(JobStatus.FAILED)
+    expect(result.errorMessage).toBe('Runner returned HTTP 500')
+    expect(result.completedAt).toBeInstanceOf(Date)
+    expect(JSON.parse(result.payload as string).secretCredential).toBeUndefined()
+    expect(entityManager.save).toHaveBeenCalledTimes(1)
+    // The sync loop's catch owns the Box error transition; firing completion
+    // handling here would write it a second time and double-release the lock.
+    expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+  })
+
+  it('conflicts when the job already reached a terminal state', async () => {
+    // FAILED→FAILED is the same-status pass-through; a terminal status rejects
+    // the transition outright.
+    const { service } = makeService(makeJob(JobStatus.COMPLETED))
+
+    await expect(service.failJobWithoutCompletion('job-1', 'Runner returned HTTP 500')).rejects.toThrow(
+      ConflictException,
+    )
+  })
+})
+
+describe('JobService recovery listing', () => {
+  it('lists IN_PROGRESS jobs only once they are old enough for startup replay', async () => {
+    const findAndCount = jest.fn().mockResolvedValue([[], 0])
+    const service = new JobService({ findAndCount } as any, {} as any, {} as any, {} as any)
+    const before = Date.now()
+
+    await service.findJobsForRunner('runner-1', JobStatus.IN_PROGRESS)
+
+    const where = findAndCount.mock.calls[0][0].where
+    const listingAge = (where.updatedAt as { value: Date }).value.getTime()
+    // A dispatch resolves within its 10-second HTTP timeout, so anything newer
+    // could still have its POST in flight and must not be replayed.
+    expect(listingAge).toBeLessThanOrEqual(before - 100_000)
+    expect(listingAge).toBeGreaterThan(before - 400_000)
+  })
+
+  it('lists other statuses without an age floor', async () => {
+    const findAndCount = jest.fn().mockResolvedValue([[], 0])
+    const service = new JobService({ findAndCount } as any, {} as any, {} as any, {} as any)
+
+    await service.findJobsForRunner('runner-1', JobStatus.PENDING)
+
+    expect(findAndCount.mock.calls[0][0].where.updatedAt).toBeUndefined()
+  })
+})
+
 describe('JobService direct CREATE_BOX creation', () => {
   it('inserts IN_PROGRESS once with start timestamps and does not notify Redis', async () => {
     const insert = jest.fn(async (job: Job) => job)
     const redis = { lpush: jest.fn() }
     const service = new JobService({ insert } as any, {} as any, redis as any, {} as any)
-
     const job = await (service.createJob as any)(
       null,
       JobType.CREATE_BOX,

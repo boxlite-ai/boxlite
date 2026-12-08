@@ -27,6 +27,17 @@ const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 const DEFAULT_STALE_TIMEOUT_MINUTES = 10
 
+/**
+ * The startup `GET /jobs?status=IN_PROGRESS` listing is the recovery replay's
+ * data source, and the replay must never see a direct dispatch whose POST may
+ * still be in flight: listing it would let `Recover` claim the job before the
+ * intake answers, and the secret-bearing recovery path would then fail a
+ * healthy create. A dispatch always resolves within its 10-second HTTP
+ * timeout, so rows younger than this window cannot have come from a previous
+ * runner process — the listing skips them.
+ */
+const RECOVERY_LISTING_MIN_AGE_MS = 120_000
+
 @Injectable()
 export class JobService {
   private readonly logger = new Logger(JobService.name)
@@ -343,6 +354,52 @@ export class JobService {
   }
 
   /**
+   * Marks a job FAILED under the same transactional transition guard as
+   * updateJobStatus, but does not fire the completion handlers. The direct
+   * dispatch rejection surfaces through the sync loop's catch, which already
+   * writes the Box error state and releases its lock, so exactly one writer
+   * owns that transition; firing handleJobCompletion here would race it on the
+   * Box row and the state-change lock. The FAILED row still clears the box's
+   * incomplete-job slot on its own, because that slot is keyed on the job's
+   * completedAt.
+   */
+  async failJobWithoutCompletion(jobId: string, errorMessage: string): Promise<Job> {
+    const failedJob = await this.jobRepository.manager.transaction(async (manager) => {
+      const job = await manager.findOne(Job, {
+        where: { id: jobId },
+        lock: { mode: 'pessimistic_write' },
+      })
+      if (!job) {
+        throw new NotFoundException(`Job with ID ${jobId} not found`)
+      }
+
+      if (!this.isValidStatusTransition(job.status, JobStatus.FAILED)) {
+        throw new ConflictException(`Invalid job status transition from ${job.status} to FAILED for job ${jobId}`)
+      }
+
+      job.status = JobStatus.FAILED
+      if (errorMessage) {
+        job.errorMessage = errorMessage
+      }
+      if (!job.completedAt) {
+        job.completedAt = new Date()
+        if (job.type === JobType.CREATE_BOX) {
+          const payload = job.getPayload()
+          if (payload?.secretCredential) {
+            delete payload.secretCredential
+            job.payload = JSON.stringify(payload)
+          }
+        }
+      }
+
+      return manager.save(Job, job)
+    })
+    this.logger.debug(`Marked job ${jobId} FAILED without completion handling`)
+
+    return failedJob
+  }
+
+  /**
    * Runner-scoped status update in one statement: the runner identity is part of
    * the WHERE clause, so a runner can only touch its own jobs and the read that
    * JobAccessGuard used to make is folded into the write.
@@ -441,8 +498,18 @@ export class JobService {
     limit = 100,
     afterId?: string,
   ): Promise<PaginatedList<JobDto>> {
+    // IN_PROGRESS is only listed for the startup recovery replay (the poll
+    // claims through PENDING). A freshly inserted direct dispatch must stay
+    // invisible until its POST resolves, or the replay would race the intake;
+    // see RECOVERY_LISTING_MIN_AGE_MS.
+    const recoveryListing = status === JobStatus.IN_PROGRESS
     const [jobs, total] = await this.jobRepository.findAndCount({
-      where: { runnerId, ...(status && { status }), ...(afterId && { id: MoreThan(afterId) }) },
+      where: {
+        runnerId,
+        ...(status && { status }),
+        ...(afterId && { id: MoreThan(afterId) }),
+        ...(recoveryListing && { updatedAt: LessThan(new Date(Date.now() - RECOVERY_LISTING_MIN_AGE_MS)) }),
+      },
       order: afterId ? { id: 'ASC' } : { createdAt: 'DESC' },
       skip: afterId ? 0 : (page - 1) * limit,
       take: limit,
