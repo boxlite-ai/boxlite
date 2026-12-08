@@ -49,11 +49,14 @@ function AccountPreference({
 }) {
   const api = useApi()
   const queryClient = useQueryClient()
+  const [optedInAt, setOptedInAt] = useState<string>()
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const writing = useRef(false)
+  const accountQueryKey = ['product-analytics', sub] as const
+  const queryKey = [...accountQueryKey, organizationId] as const
   const query = useQuery({
-    queryKey: ['product-analytics', sub, organizationId],
+    queryKey,
     queryFn: async ({ signal }): Promise<ConsolePreference> => {
       const http = api.axiosInstance
       return (await http.get('/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent', { signal }))
@@ -63,7 +66,8 @@ function AccountPreference({
     refetchOnMount: 'always',
   })
   const allowed = query.data?.allowed
-  useConsoleAnalytics(organizationId, query.isError ? null : query.data?.enabledFrom)
+  // Keep the local Console opt-in separate from the saved preference for signup attribution.
+  useConsoleAnalytics(organizationId, optedInAt ?? (query.isError ? null : query.data?.enabledFrom))
 
   useEffect(() => {
     const source = takeSignupSource(sub, query.isError ? undefined : allowed)
@@ -75,22 +79,28 @@ function AccountPreference({
     writing.current = true
     setSaving(true)
     setSaveError(null)
+    if (next) setOptedInAt(new Date().toISOString())
     try {
       const { data: decision } = await api.axiosInstance.put<AnalyticsPreference>('/analytics/consent', {
         allowed: next,
         version: analyticsNoticeVersion,
       })
-      const accountQueries = { queryKey: ['product-analytics', sub] }
       // Discard consent reads that started before the decision was saved.
-      await queryClient.cancelQueries(accountQueries)
+      if (!decision.allowed) setOptedInAt(undefined)
       if (decision.allowed === false) {
+        const accountQueries = { queryKey: accountQueryKey }
+        await queryClient.cancelQueries(accountQueries)
         clearSignupSource()
         queryClient.setQueriesData<ConsolePreference>(accountQueries, { ...decision, enabledFrom: null })
       } else {
-        // A personal grant still needs the organization's creator grant.
-        await queryClient.invalidateQueries(accountQueries)
+        await queryClient.cancelQueries({ queryKey, exact: true })
+        queryClient.setQueryData<ConsolePreference>(queryKey, (cached) => ({
+          ...decision,
+          enabledFrom: cached?.enabledFrom ?? null,
+        }))
       }
     } catch {
+      if (next) setOptedInAt(undefined)
       setSaveError('Could not confirm your preference. Check your connection and try again.')
     } finally {
       setSaving(false)
@@ -100,11 +110,14 @@ function AccountPreference({
   return (
     <Preferences.Provider
       value={{
-        allowed,
+        allowed: optedInAt ? true : allowed,
         saving,
         save,
         error: saveError || (query.isError ? 'Could not load your preference.' : null),
-        refresh: () => void query.refetch(),
+        refresh: () => {
+          setOptedInAt(undefined)
+          void query.refetch()
+        },
       }}
     >
       {children}

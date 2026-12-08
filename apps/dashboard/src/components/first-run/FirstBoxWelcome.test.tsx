@@ -152,12 +152,20 @@ it('locks the Welcome analytics opt-in without making Continue wait for it', asy
   expect(submit.disabled).toBe(true)
   await act(async () => terms.click())
   expect(submit.disabled).toBe(false)
+  await click('Continue')
+  expect(api.post).toHaveBeenCalledWith(
+    '/analytics/organizations/org-1/console-events',
+    expect.objectContaining({ event: 'console_onboarding_step', action: 'org_name_submit_click' }),
+    expect.any(Object),
+  )
+  await click('Back')
   await act(async () => grant.resolve({ data: { allowed: true } }))
   await settle()
-  expect(analytics.checked).toBe(true)
-  expect(analytics.disabled).toBe(true)
-  await act(async () => analytics.click())
-  expect(analytics.checked).toBe(true)
+  const restoredAnalytics = host.querySelector<HTMLInputElement>('#welcome-product-analytics')!
+  expect(restoredAnalytics.checked).toBe(true)
+  expect(restoredAnalytics.disabled).toBe(true)
+  await act(async () => restoredAnalytics.click())
+  expect(restoredAnalytics.checked).toBe(true)
   expect(api.saveConsent).toHaveBeenCalledExactlyOnceWith('/analytics/consent', { allowed: true, version: 1 })
   await click('Continue')
   expect(host.textContent).toContain('What are you building?')

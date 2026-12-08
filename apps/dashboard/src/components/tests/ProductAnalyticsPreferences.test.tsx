@@ -97,6 +97,7 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   await click('Private project name')
   await click('Product analytics', 'switch')
   expect(http.put).toHaveBeenCalledWith('/analytics/consent', { allowed: true, version: 1 })
+  expect(http.get).toHaveBeenCalledTimes(1)
   expect(http.post).not.toHaveBeenCalled()
   await click('terminal content')
   expect(http.post).not.toHaveBeenCalled()
@@ -121,6 +122,25 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(4)
+})
+it('tracks navigation during a pending opt-in without replaying the open page and stops on failure', async () => {
+  await mount()
+  const grant = Promise.withResolvers<never>()
+  http.put.mockReturnValueOnce(grant.promise)
+
+  await click('Product analytics', 'switch')
+  expect(http.post).not.toHaveBeenCalled()
+  await click('Open private box', 'link')
+  const events = http.post.mock.calls.map(([, event]) => [event.event, event.page])
+  expect(events).toEqual([
+    ['console_control_click', '/dashboard/boxes'],
+    ['$pageview', '/dashboard/boxes/:boxId'],
+  ])
+
+  await act(async () => grant.reject(new Error('network unavailable')))
+  await click('Private project name')
+  expect(http.post).toHaveBeenCalledTimes(2)
+  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
 })
 it('keeps analytics off if a user continues without granting consent', async () => {
   await mount()
