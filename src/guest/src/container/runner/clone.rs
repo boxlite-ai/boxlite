@@ -150,7 +150,7 @@ impl CloneSupport {
         self.spawn_with(
             flags,
             cgroup,
-            next.is_none(),
+            true,
             || PidNsGuard::enter(original, next),
             child,
         )

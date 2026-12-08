@@ -106,10 +106,8 @@ impl SshWorkload {
         matches!(self, Self::Shell | Self::Exec { .. })
     }
 
-    fn run(self) -> BoxliteResult<()> {
+    fn run_direct(self) -> BoxliteResult<()> {
         match self {
-            Self::Shell => session::run_internal(session::SessionAction::Shell),
-            Self::Exec { command } => session::run_internal(session::SessionAction::Exec(command)),
             Self::Sftp => sftp::run_internal(),
             Self::DirectStreamlocal { socket_path } => streamlocal::run_internal(socket_path),
             Self::ReverseStreamlocal {
@@ -119,6 +117,9 @@ impl SshWorkload {
                 socket_path,
                 ingress,
             }),
+            Self::Shell | Self::Exec { .. } => {
+                unreachable!("session workloads run through session::run_internal")
+            }
         }
     }
 
@@ -155,12 +156,15 @@ impl BoxliteWorkloadExecutor {
     }
 
     /// Called exclusively in the isolated tenant child, after credentials and
-    /// descriptor isolation. Direct Rust workloads acknowledge readiness at
-    /// their logical exec boundary; shells use the runner's CLOEXEC notifier.
+    /// descriptor isolation. Invokes `on_ready(true)` for direct Rust workloads
+    /// (which never `execve`, so the runner should acknowledge and close the
+    /// notifier immediately) and `on_ready(false)` immediately before `execve`
+    /// for shell/exec sessions (which keep the `O_CLOEXEC` notifier open so a
+    /// failed `execve` can still report an error).
     pub(crate) fn exec(
         &self,
         env: &HashMap<String, String>,
-        ready: impl FnOnce(),
+        on_ready: impl FnOnce(bool),
     ) -> BoxliteResult<()> {
         for (key, value) in env {
             if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
@@ -177,7 +181,15 @@ impl BoxliteWorkloadExecutor {
         }
         let workload = self.workload.clone();
         if !workload.is_direct_rust() {
-            return workload.run();
+            return match workload {
+                SshWorkload::Shell => {
+                    session::run_internal(session::SessionAction::Shell, || on_ready(false))
+                }
+                SshWorkload::Exec { command } => {
+                    session::run_internal(session::SessionAction::Exec(command), || on_ready(false))
+                }
+                _ => unreachable!(),
+            };
         }
 
         install_direct_workload_panic_hook();
@@ -185,9 +197,9 @@ impl BoxliteWorkloadExecutor {
         if matches!(workload, SshWorkload::Sftp) {
             session::enter_home(&profile)?;
         }
-        ready();
+        on_ready(true);
         // Defense in depth for a workload that never calls execve.
-        if let Err(error) = close_inherited_fds().and_then(|()| workload.run()) {
+        if let Err(error) = close_inherited_fds().and_then(|()| workload.run_direct()) {
             eprintln!("[ssh-workload] {error}");
             use std::io::Write as _;
             let _ = std::io::stderr().flush();
@@ -287,6 +299,7 @@ mod tests {
 
     const SUBPROCESS_CASE: &str = "BOXLITE_SSH_WORKLOAD_SUBPROCESS";
     const SUBPROCESS_COMMAND: &str = "BOXLITE_SSH_WORKLOAD_COMMAND";
+    const SUBPROCESS_READY_FILE: &str = "BOXLITE_SSH_WORKLOAD_READY_FILE";
     const SUBPROCESS_TEST: &str =
         "service::ssh::workload::tests::internal_workload_subprocess_driver";
 
@@ -554,9 +567,14 @@ mod tests {
             ],
             _ => panic!("unknown subprocess case: {case}"),
         };
+        let ready_file = std::env::var_os(SUBPROCESS_READY_FILE);
         let workload = SshWorkload::from_container_args(&args).unwrap().unwrap();
         BoxliteWorkloadExecutor::new(workload)
-            .exec(&std::env::vars().collect(), || {})
+            .exec(&std::env::vars().collect(), |close_now| {
+                if let Some(path) = &ready_file {
+                    fs::write(path, if close_now { "close" } else { "keep" }).unwrap();
+                }
+            })
             .unwrap();
         unreachable!("successful workload execution must not return");
     }
@@ -701,5 +719,93 @@ mod tests {
         assert_eq!(output.status.code(), Some(101));
         assert!(String::from_utf8_lossy(&output.stderr)
             .contains("[ssh-workload] internal workload panicked"));
+    }
+
+    #[test]
+    fn workloads_invoke_ready_callback_with_expected_close_mode() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Exec session calls on_ready(false) before execve.
+        let exec_marker = dir.path().join("exec-ready");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                SUBPROCESS_TEST,
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SUBPROCESS_CASE, "exec")
+            .env(SUBPROCESS_COMMAND, "true")
+            .env(SUBPROCESS_READY_FILE, &exec_marker)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&exec_marker).unwrap(), "keep");
+
+        // Shell session calls on_ready(false) before execve.
+        let shell_marker = dir.path().join("shell-ready");
+        let mut shell = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                SUBPROCESS_TEST,
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SUBPROCESS_CASE, "shell")
+            .env(SUBPROCESS_READY_FILE, &shell_marker)
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        shell.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+        let output = shell.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&shell_marker).unwrap(), "keep");
+
+        // Direct Rust SFTP workload calls on_ready(true).
+        let sftp_marker = dir.path().join("sftp-ready");
+        let mut sftp = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                SUBPROCESS_TEST,
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SUBPROCESS_CASE, "sftp")
+            .env(SUBPROCESS_READY_FILE, &sftp_marker)
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let sftp_mode = loop {
+            if let Ok(content) = fs::read_to_string(&sftp_marker) {
+                if !content.is_empty() {
+                    break content;
+                }
+            }
+            assert!(
+                sftp.try_wait().unwrap().is_none(),
+                "sftp exited before invoking on_ready"
+            );
+            assert!(Instant::now() < deadline, "sftp never invoked on_ready");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(sftp_mode, "close");
+        let _ = sftp.kill();
+        let _ = sftp.wait();
     }
 }

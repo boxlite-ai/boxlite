@@ -34,7 +34,7 @@ impl Cgroup {
             fs::write(root.join("cgroup.subtree_control"), enabled)?;
         }
         let path = root.join(format!("boxlite:{id}"));
-        fs::create_dir(&path)?;
+        create_dir_reclaiming_stale(&path)?;
         let fd = match File::open(&path) {
             Ok(fd) => fd,
             Err(e) => {
@@ -82,6 +82,10 @@ impl Cgroup {
         Ok(())
     }
 
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Open the subtree in the caller's mount namespace for a bind mount.
     /// The placement fd belongs to the zygote's mount namespace.
     pub(super) fn open_for_mount(&self) -> io::Result<File> {
@@ -90,6 +94,20 @@ impl Cgroup {
 
     pub(super) fn place(&self, pid: Pid) -> io::Result<()> {
         fs::write(self.path.join("cgroup.procs"), pid.to_string())
+    }
+
+    /// Attempt to remove the cgroup directory within a short window, returning
+    /// its path if it remains busy so the caller can retry later.
+    pub(super) fn cleanup_or_defer(mut self) -> Option<PathBuf> {
+        let path = std::mem::take(&mut self.path);
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        if cleanup_with_retries(&path) {
+            None
+        } else {
+            Some(path)
+        }
     }
 
     pub(super) fn kill(&self) -> io::Result<()> {
@@ -139,6 +157,21 @@ fn kill_members(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn create_dir_reclaiming_stale(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            match remove_tree(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            fs::create_dir(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn remove_tree(path: &Path) -> io::Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -149,21 +182,122 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-impl Drop for Cgroup {
-    fn drop(&mut self) {
-        for _ in 0..50 {
-            match remove_tree(&self.path) {
-                Ok(()) => return,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
-                    std::thread::sleep(std::time::Duration::from_millis(2))
-                }
-                Err(e) => {
-                    eprintln!("[zygote] remove {}: {e}", self.path.display());
-                    return;
-                }
+pub(super) fn try_remove_tree(path: &Path) -> bool {
+    match remove_tree(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+pub(super) fn defer_stale_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.iter().any(|existing| existing == &path) {
+        paths.push(path);
+    }
+}
+
+pub(super) fn clear_stale_path(paths: &mut Vec<PathBuf>, path: &Path) {
+    paths.retain(|existing| existing != path);
+}
+
+pub(super) fn drain_stale_paths(paths: &mut Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    paths.retain(|path| !try_remove_tree(path));
+}
+
+fn cleanup_with_retries(path: &Path) -> bool {
+    for _ in 0..50 {
+        match remove_tree(path) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            Err(e) => {
+                eprintln!("[zygote] remove {}: {e}", path.display());
+                return true;
             }
         }
-        eprintln!("[zygote] cgroup still busy: {}", self.path.display());
+    }
+    false
+}
+
+impl Drop for Cgroup {
+    fn drop(&mut self) {
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        if !cleanup_with_retries(&self.path) {
+            eprintln!("[zygote] cgroup still busy: {}", self.path.display());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_dir_reclaims_stale_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("boxlite:reuse");
+        fs::create_dir(&target).unwrap();
+
+        create_dir_reclaiming_stale(&target).unwrap();
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn create_dir_does_not_remove_non_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("boxlite:active");
+        fs::create_dir(&target).unwrap();
+        let sentinel = target.join("busy");
+        fs::write(&sentinel, b"1").unwrap();
+
+        let err = create_dir_reclaiming_stale(&target).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(sentinel.exists());
+    }
+
+    #[test]
+    fn drain_stale_paths_retains_busy_and_removes_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("boxlite:stale");
+        fs::create_dir(&stale).unwrap();
+        let sentinel = stale.join("busy");
+        fs::write(&sentinel, b"1").unwrap();
+
+        let mut queue = vec![stale.clone()];
+        drain_stale_paths(&mut queue);
+        assert_eq!(queue, vec![stale.clone()]);
+        assert!(stale.exists());
+
+        fs::remove_file(&sentinel).unwrap();
+        drain_stale_paths(&mut queue);
+        assert!(queue.is_empty());
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn defer_stale_path_deduplicates_and_clear_protects_recreated_subtree() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("boxlite:reused");
+        let nested_child = active.join("nested");
+        fs::create_dir_all(&nested_child).unwrap();
+
+        let mut queue = Vec::new();
+        defer_stale_path(&mut queue, active.clone());
+        defer_stale_path(&mut queue, active.clone());
+        assert_eq!(queue.len(), 1);
+
+        clear_stale_path(&mut queue, &active);
+        assert!(queue.is_empty());
+
+        drain_stale_paths(&mut queue);
+        assert!(active.is_dir());
+        assert!(nested_child.is_dir());
     }
 }

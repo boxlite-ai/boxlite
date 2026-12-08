@@ -6,8 +6,9 @@ use super::process::{self, Command, Stdio};
 use super::{RunError, RunnerRegistry, Spawned};
 use crate::service::ssh::BoxliteWorkloadExecutor;
 use nix::sched::{setns, CloneFlags};
+use nix::sys::signal::Signal;
 use nix::unistd::{chdir, chroot, fchdir};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 impl RunnerRegistry {
@@ -33,8 +34,8 @@ impl RunnerRegistry {
         }
         let stdio = Stdio::new(fds, request.pty_config)?;
         let spec = request.process;
-        let (exec_notify_pipe, notify) = process::pipe()?;
-        let (pid, _) = self
+        let (exec_notify_pipe, mut notify) = process::pipe()?;
+        let (pid, pidfd) = self
             .clone_support
             .spawn(
                 &self.root_pidns_fd,
@@ -66,7 +67,14 @@ impl RunnerRegistry {
                     }
                     if let Some(executor) = executor {
                         let mut notify = Some(notify);
-                        let result = executor.exec(&spec.env, || drop(notify.take()));
+                        let result = executor.exec(&spec.env, |close_now| {
+                            if let Some(ref mut n) = notify {
+                                let _ = n.write_all(&[process::EXEC_ACK]);
+                            }
+                            if close_now {
+                                notify.take();
+                            }
+                        });
                         if let Some(notify) = notify {
                             process::child_exit(
                                 RunError::Failed(result.err().map_or_else(
@@ -78,16 +86,34 @@ impl RunnerRegistry {
                         }
                         unsafe { nix::libc::_exit(i32::from(result.is_err())) };
                     }
-                    let error = match Command::prepare(&spec) {
-                        Ok(command) => command.exec(),
-                        Err(e) => e,
+                    let command = match Command::prepare(&spec) {
+                        Ok(command) => command,
+                        Err(error) => process::child_exit(error, notify),
                     };
-                    process::child_exit(error, notify);
+                    if notify.write_all(&[process::EXEC_ACK]).is_err() {
+                        unsafe { nix::libc::_exit(1) };
+                    }
+                    process::child_exit(command.exec(), notify);
                 },
             )
             .map_err(|e| io::Error::other(format!("clone tenant: {e}")))?;
-        process::read_report(exec_notify_pipe, false)?;
-        let pty = stdio.receive()?;
+        if let Err(error) = process::read_report_detailed(exec_notify_pipe, "tenant exec") {
+            if let Some(ref pidfd) = pidfd {
+                let _ = process::signal_pidfd(pidfd, Signal::SIGKILL);
+            } else if error.is_timeout() {
+                let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+            }
+            return Err(error.into_run_error());
+        }
+        let pty = match stdio.receive() {
+            Ok(pty) => pty,
+            Err(error) => {
+                if let Some(ref pidfd) = pidfd {
+                    let _ = process::signal_pidfd(pidfd, Signal::SIGKILL);
+                }
+                return Err(error);
+            }
+        };
         Ok(Spawned { pid, pty })
     }
 }

@@ -15,11 +15,13 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 
 pub(super) struct RunnerRegistry {
     entries: HashMap<String, Entry>,
     clone_support: clone::CloneSupport,
     root_pidns_fd: File,
+    stale_cgroups: Vec<PathBuf>,
 }
 
 struct Entry {
@@ -113,7 +115,20 @@ impl RunnerRegistry {
             entries: HashMap::new(),
             clone_support: Default::default(),
             root_pidns_fd: File::open("/proc/self/ns/pid")?,
+            stale_cgroups: Vec::new(),
         })
+    }
+
+    fn drain_stale_cgroups(&mut self) {
+        cgroup::drain_stale_paths(&mut self.stale_cgroups);
+    }
+
+    pub(super) fn defer_stale_cgroup(&mut self, path: PathBuf) {
+        cgroup::defer_stale_path(&mut self.stale_cgroups, path);
+    }
+
+    pub(super) fn clear_stale_cgroup(&mut self, path: &Path) {
+        cgroup::clear_stale_path(&mut self.stale_cgroups, path);
     }
 
     pub(super) fn build_init(
@@ -121,6 +136,7 @@ impl RunnerRegistry {
         spec: super::zygote::InitBuildSpec,
         fds: Vec<OwnedFd>,
     ) -> Result<Spawned, RunError> {
+        self.drain_stale_cgroups();
         let id = spec.container_id.clone();
         let result = self.create_init(spec, fds);
         match &result {
@@ -145,10 +161,12 @@ impl RunnerRegistry {
         spec: super::zygote::BuildSpec,
         fds: Vec<OwnedFd>,
     ) -> Result<Spawned, RunError> {
+        self.drain_stale_cgroups();
         self.spawn_tenant(spec, fds)
     }
 
     pub(super) fn start(&mut self, id: &str) -> Result<(), RunError> {
+        self.drain_stale_cgroups();
         let entry = self
             .entries
             .get_mut(id)
@@ -165,7 +183,13 @@ impl RunnerRegistry {
             State::Created(mut pending) => {
                 pending.start_gate_pipe.write_all(&[1])?;
                 drop(pending.start_gate_pipe);
-                process::read_report(pending.exec_notify_pipe, false)?;
+                if let Err(error) = process::read_report(pending.exec_notify_pipe, "init exec") {
+                    let _ = entry.identity.signal(Signal::SIGKILL);
+                    if let Some(group) = &entry.cgroup {
+                        let _ = group.kill();
+                    }
+                    return Err(error);
+                }
                 entry.state = State::Running;
                 Ok(())
             }
@@ -174,6 +198,7 @@ impl RunnerRegistry {
 
     pub(super) fn status(&mut self, id: &str) -> super::zygote::Status {
         use super::zygote::Status;
+        self.drain_stale_cgroups();
         let Some(entry) = self.entries.get_mut(id) else {
             return Status::Stopped;
         };
@@ -205,8 +230,15 @@ impl RunnerRegistry {
     }
 
     pub(super) fn remove(&mut self, id: &str) -> io::Result<()> {
+        self.drain_stale_cgroups();
         let result = self.signal(id, true);
-        self.entries.remove(id);
+        if let Some(entry) = self.entries.remove(id) {
+            if let Some(cgroup) = entry.cgroup {
+                if let Some(stale_path) = cgroup.cleanup_or_defer() {
+                    self.defer_stale_cgroup(stale_path);
+                }
+            }
+        }
         result
     }
 }

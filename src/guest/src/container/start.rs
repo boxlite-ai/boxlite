@@ -81,8 +81,65 @@ pub(crate) fn create_container_etc_files(
     Ok(())
 }
 
-/// Remove bundle directory
+/// Remove bundle directory, detaching any non-symlink `rootfs` mount first so
+/// `remove_dir_all` never traverses into a shared bind-mounted rootfs.
 pub(crate) fn cleanup_bundle_directory(bundle_path: &std::path::Path) {
+    cleanup_bundle_directory_with(bundle_path, |rootfs| {
+        nix::mount::umount2(rootfs, nix::mount::MntFlags::MNT_DETACH)
+    });
+}
+
+const MAX_UNMOUNT_LAYERS: usize = 64;
+
+fn cleanup_bundle_directory_with<F>(bundle_path: &Path, mut detach_rootfs: F)
+where
+    F: FnMut(&Path) -> nix::Result<()>,
+{
+    let rootfs = bundle_path.join("rootfs");
+    match std::fs::symlink_metadata(&rootfs) {
+        Ok(meta) if !meta.file_type().is_symlink() => {
+            let mut detached = false;
+            for _ in 0..MAX_UNMOUNT_LAYERS {
+                match detach_rootfs(&rootfs) {
+                    Ok(()) => {}
+                    Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOENT) => {
+                        detached = true;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            bundle_path = %bundle_path.display(),
+                            rootfs = %rootfs.display(),
+                            error = %e,
+                            "Failed to detach rootfs mount; skipping bundle removal"
+                        );
+                        return;
+                    }
+                }
+            }
+            if !detached {
+                tracing::warn!(
+                    bundle_path = %bundle_path.display(),
+                    rootfs = %rootfs.display(),
+                    max_layers = MAX_UNMOUNT_LAYERS,
+                    "Exceeded maximum rootfs unmount layers; skipping bundle removal"
+                );
+                return;
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(
+                bundle_path = %bundle_path.display(),
+                rootfs = %rootfs.display(),
+                error = %e,
+                "Failed to inspect bundle rootfs; skipping bundle removal"
+            );
+            return;
+        }
+    }
+
     if let Err(e) = std::fs::remove_dir_all(bundle_path) {
         if e.kind() == std::io::ErrorKind::NotFound {
             return;
@@ -92,5 +149,107 @@ pub(crate) fn cleanup_bundle_directory(bundle_path: &std::path::Path) {
             error = %e,
             "Failed to remove bundle directory"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::errno::Errno;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn cleanup_disk_symlink_preserves_target_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("disk-rootfs");
+        fs::create_dir(&target).unwrap();
+        let target_file = target.join("keep.txt");
+        fs::write(&target_file, b"keep").unwrap();
+
+        let bundle = dir.path().join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        symlink(&target, bundle.join("rootfs")).unwrap();
+
+        cleanup_bundle_directory_with(&bundle, |_| {
+            panic!("umount must not run on symlink rootfs");
+        });
+
+        assert!(!bundle.exists());
+        assert!(target_file.exists());
+        assert_eq!(fs::read(&target_file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn cleanup_non_mount_dir_removes_bundle_on_einval_or_enoent() {
+        for result in [Err(Errno::EINVAL), Err(Errno::ENOENT)] {
+            let dir = tempfile::tempdir().unwrap();
+            let bundle = dir.path().join("bundle");
+            let rootfs = bundle.join("rootfs");
+            fs::create_dir_all(&rootfs).unwrap();
+            fs::write(rootfs.join("file.txt"), b"data").unwrap();
+
+            cleanup_bundle_directory_with(&bundle, |_| result);
+
+            assert!(!bundle.exists());
+        }
+    }
+
+    #[test]
+    fn cleanup_detaches_stacked_mounts_until_einval() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        let rootfs = bundle.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::write(rootfs.join("file.txt"), b"data").unwrap();
+
+        let mut calls = 0;
+        cleanup_bundle_directory_with(&bundle, |_| {
+            calls += 1;
+            if calls <= 2 {
+                Ok(())
+            } else {
+                Err(Errno::EINVAL)
+            }
+        });
+
+        assert_eq!(calls, 3);
+        assert!(!bundle.exists());
+    }
+
+    #[test]
+    fn cleanup_aborts_when_unmount_exceeds_layer_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        let rootfs = bundle.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let rootfs_file = rootfs.join("shared.txt");
+        fs::write(&rootfs_file, b"shared").unwrap();
+
+        let mut calls = 0;
+        cleanup_bundle_directory_with(&bundle, |_| {
+            calls += 1;
+            Ok(())
+        });
+
+        assert_eq!(calls, MAX_UNMOUNT_LAYERS);
+        assert!(bundle.exists());
+        assert!(rootfs_file.exists());
+        assert_eq!(fs::read(&rootfs_file).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn cleanup_aborts_when_detach_fails_with_unexpected_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        let rootfs = bundle.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let rootfs_file = rootfs.join("shared.txt");
+        fs::write(&rootfs_file, b"shared").unwrap();
+
+        cleanup_bundle_directory_with(&bundle, |_| Err(Errno::EPERM));
+
+        assert!(bundle.exists());
+        assert!(rootfs_file.exists());
+        assert_eq!(fs::read(&rootfs_file).unwrap(), b"shared");
     }
 }

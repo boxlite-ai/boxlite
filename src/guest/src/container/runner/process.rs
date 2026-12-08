@@ -20,6 +20,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub(super) const EXEC_ACK: u8 = 1;
+pub(super) const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REPORT_BYTES: usize = 64 * 1024;
 
 pub(super) fn pipe() -> io::Result<(File, File)> {
     let (read, write) = unistd::pipe2(OFlag::O_CLOEXEC)?;
@@ -41,22 +46,120 @@ pub(super) fn child_exit(error: RunError, mut report: File) -> ! {
     unsafe { libc::_exit(code) }
 }
 
-pub(super) fn read_report(mut read: File, must_be_ready: bool) -> Result<(), RunError> {
+pub(super) enum ReportError {
+    TimedOut(RunError),
+    Other(RunError),
+}
+
+impl ReportError {
+    pub(super) fn is_timeout(&self) -> bool {
+        matches!(self, Self::TimedOut(_))
+    }
+
+    pub(super) fn into_run_error(self) -> RunError {
+        match self {
+            Self::TimedOut(error) | Self::Other(error) => error,
+        }
+    }
+}
+
+pub(super) fn read_report(read: File, stage: &str) -> Result<(), RunError> {
+    read_report_detailed(read, stage).map_err(ReportError::into_run_error)
+}
+
+pub(super) fn read_report_detailed(read: File, stage: &str) -> Result<(), ReportError> {
+    read_report_with_timeout(read, stage, LAUNCH_TIMEOUT)
+}
+
+pub(super) fn read_report_with_timeout(
+    mut read: File,
+    stage: &str,
+    timeout: Duration,
+) -> Result<(), ReportError> {
+    let flags = fcntl(read.as_raw_fd(), FcntlArg::F_GETFL)
+        .map_err(|e| ReportError::Other(io::Error::from(e).into()))?;
+    let nonblock = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+    fcntl(read.as_raw_fd(), FcntlArg::F_SETFL(nonblock))
+        .map_err(|e| ReportError::Other(io::Error::from(e).into()))?;
+
+    let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
-    read.read_to_end(&mut bytes)?;
-    match bytes.as_slice() {
-        [] if !must_be_ready => Ok(()), // execve or trusted in-process workload
-        [1] if must_be_ready => Ok(()),
-        [] => Err(RunError::Failed(
-            "init exited before reporting ready".into(),
-        )),
-        _ => match serde_json::from_slice(&bytes) {
-            Ok(super::super::zygote::BuildResult::Rejected { message, exit_code }) => {
-                Err(RunError::Rejected(CommandRejection { message, exit_code }))
+    let mut buf = [0u8; 4096];
+    loop {
+        loop {
+            match read.read(&mut buf) {
+                Ok(0) => return parse_report(&bytes, stage).map_err(ReportError::Other),
+                Ok(n) => {
+                    let remaining_cap = MAX_REPORT_BYTES.saturating_sub(bytes.len());
+                    if n > remaining_cap {
+                        return Err(ReportError::Other(RunError::Failed(format!(
+                            "{stage} status message exceeded {MAX_REPORT_BYTES} bytes"
+                        ))));
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(ReportError::Other(e.into())),
             }
-            Ok(super::super::zygote::BuildResult::Failed { error }) => Err(RunError::Failed(error)),
-            _ => Err(RunError::Failed("invalid child status message".into())),
-        },
+        }
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(ReportError::TimedOut(timeout_error(stage, timeout)));
+        };
+        if remaining.is_zero() {
+            return Err(ReportError::TimedOut(timeout_error(stage, timeout)));
+        }
+        let timeout_ms = (remaining.as_nanos().saturating_add(999_999) / 1_000_000)
+            .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: read.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(ReportError::Other(err.into()));
+        }
+        if rc == 0 {
+            return Err(ReportError::TimedOut(timeout_error(stage, timeout)));
+        }
+    }
+}
+
+fn timeout_error(stage: &str, timeout: Duration) -> RunError {
+    let duration = if timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    };
+    RunError::Failed(format!("{stage} timed out after {duration}"))
+}
+
+fn parse_report(bytes: &[u8], stage: &str) -> Result<(), RunError> {
+    // Writing EXEC_ACK immediately before the single execve syscall means that,
+    // with CLONE_PARENT and async REAPER reaping, a fatal signal in the narrow
+    // window at execve entry cannot be distinguished from an instant exit after
+    // execve without intrusive ptrace(PTRACE_O_TRACEEXEC).
+    match bytes {
+        [] => Err(RunError::Failed(format!("{stage} exited before exec"))),
+        [EXEC_ACK] => Ok(()),
+        _ => {
+            let payload = bytes.strip_prefix(&[EXEC_ACK]).unwrap_or(bytes);
+            match serde_json::from_slice(payload) {
+                Ok(super::super::zygote::BuildResult::Rejected { message, exit_code }) => {
+                    Err(RunError::Rejected(CommandRejection { message, exit_code }))
+                }
+                Ok(super::super::zygote::BuildResult::Failed { error }) => {
+                    Err(RunError::Failed(error))
+                }
+                _ => Err(RunError::Failed("invalid child status message".into())),
+            }
+        }
     }
 }
 
@@ -349,6 +452,22 @@ pub(super) struct Identity {
     proc: File,
 }
 
+pub(super) fn signal_pidfd(pidfd: &OwnedFd, signal: Signal) -> io::Result<()> {
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            signal as i32,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result == 0 || Errno::last() == Errno::ESRCH {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
 impl Identity {
     pub(super) fn open(pid: Pid, pidfd: Option<OwnedFd>) -> io::Result<Self> {
         let proc = File::open(format!("/proc/{pid}"))?;
@@ -394,20 +513,10 @@ impl Identity {
 
     pub(super) fn signal(&self, signal: Signal) -> io::Result<()> {
         if let Some(pidfd) = &self.pidfd {
-            let result = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    pidfd.as_raw_fd(),
-                    signal as i32,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0u32,
-                )
-            };
-            if result == 0 || Errno::last() == Errno::ESRCH {
-                return Ok(());
-            }
-            if Errno::last() != Errno::ENOSYS {
-                return Err(io::Error::last_os_error());
+            match signal_pidfd(pidfd, signal) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {}
+                Err(error) => return Err(error),
             }
         }
         if !self.is_alive() {
@@ -489,5 +598,80 @@ mod tests {
             Command::prepare(&spec).is_ok(),
             "later ELOOP must not override a PATH hit"
         );
+    }
+
+    #[test]
+    fn read_report_rejects_empty_eof_as_pre_exec_death() {
+        let (read, write) = pipe().unwrap();
+        drop(write);
+        match read_report(read, "tenant exec") {
+            Err(RunError::Failed(msg)) => assert!(msg.contains("exited before exec"), "{msg}"),
+            _ => panic!("expected Failed"),
+        }
+    }
+
+    #[test]
+    fn read_report_accepts_exec_ack_eof() {
+        let (read, mut write) = pipe().unwrap();
+        write.write_all(&[EXEC_ACK]).unwrap();
+        drop(write);
+        assert!(read_report(read, "tenant exec").is_ok());
+    }
+
+    #[test]
+    fn read_report_parses_rejection_after_exec_ack() {
+        use super::super::super::zygote::BuildResult;
+        let (read, mut write) = pipe().unwrap();
+        write.write_all(&[EXEC_ACK]).unwrap();
+        let json = serde_json::to_vec(&BuildResult::Rejected {
+            message: "permission denied".into(),
+            exit_code: 126,
+        })
+        .unwrap();
+        write.write_all(&json).unwrap();
+        drop(write);
+        match read_report(read, "tenant exec") {
+            Err(RunError::Rejected(rejection)) => {
+                assert_eq!(rejection.exit_code, 126);
+                assert_eq!(rejection.message, "permission denied");
+            }
+            _ => panic!("expected Rejected"),
+        }
+    }
+
+    #[test]
+    fn read_report_parses_failed_without_exec_ack() {
+        use super::super::super::zygote::BuildResult;
+        let (read, mut write) = pipe().unwrap();
+        let json = serde_json::to_vec(&BuildResult::Failed {
+            error: "start gate closed".into(),
+        })
+        .unwrap();
+        write.write_all(&json).unwrap();
+        drop(write);
+        match read_report(read, "init exec") {
+            Err(RunError::Failed(msg)) => assert_eq!(msg, "start gate closed"),
+            _ => panic!("expected Failed"),
+        }
+    }
+
+    #[test]
+    fn read_report_with_timeout_returns_timed_out_when_writer_stays_open() {
+        let (read, _write) = pipe().unwrap();
+        let err = read_report_with_timeout(read, "tenant exec", Duration::from_millis(50))
+            .expect_err("expected timeout error");
+        assert!(err.is_timeout());
+        match err.into_run_error() {
+            RunError::Failed(msg) => assert!(msg.contains("timed out"), "{msg}"),
+            _ => panic!("expected Failed timeout"),
+        }
+    }
+
+    #[test]
+    fn read_report_detailed_marks_non_timeout_errors_as_not_timed_out() {
+        let (read, write) = pipe().unwrap();
+        drop(write);
+        let err = read_report_detailed(read, "tenant exec").expect_err("expected pre-exec error");
+        assert!(!err.is_timeout());
     }
 }
