@@ -58,16 +58,22 @@ function AccountPreference({
   const query = useQuery({
     queryKey,
     queryFn: async ({ signal }): Promise<ConsolePreference> => {
+      const savingAtStart = writing.current
       const http = api.axiosInstance
-      return (await http.get('/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent', { signal }))
-        .data
+      const { data } = await http.get<ConsolePreference>(
+        '/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent',
+        { signal },
+      )
+      // A current scoped read replaces the local opt-in once the write has settled.
+      if (!savingAtStart && !writing.current && !signal.aborted) setOptedInAt(undefined)
+      return data
     },
     retry: false,
     refetchOnMount: 'always',
   })
   const allowed = query.data?.allowed
   // Keep the local Console opt-in separate from the saved preference for signup attribution.
-  useConsoleAnalytics(organizationId, optedInAt ?? (query.isError ? null : query.data?.enabledFrom))
+  useConsoleAnalytics(organizationId, query.isError ? null : (optedInAt ?? query.data?.enabledFrom))
 
   useEffect(() => {
     const source = takeSignupSource(sub, query.isError ? undefined : allowed)

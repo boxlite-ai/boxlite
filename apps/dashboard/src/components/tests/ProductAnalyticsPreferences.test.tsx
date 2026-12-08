@@ -142,6 +142,24 @@ it('tracks navigation during a pending opt-in without replaying the open page an
   expect(http.post).toHaveBeenCalledTimes(2)
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
 })
+it.each([true, false])('stops local reporting after a scoped denial with personal consent %s', async (allowed) => {
+  await mount()
+  await click('Product analytics', 'switch')
+  await click('Private project name')
+  expect(http.post).toHaveBeenCalledTimes(1)
+  expect(http.get).toHaveBeenCalledTimes(1)
+
+  http.get.mockResolvedValueOnce({ data: { allowed, enabledFrom: null } })
+  await act(async () => {
+    await client.invalidateQueries()
+    await pause()
+  })
+  await click('Open private box', 'link')
+
+  expect(http.get).toHaveBeenCalledTimes(2)
+  expect(http.post).toHaveBeenCalledTimes(1)
+  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe(String(allowed))
+})
 it('keeps analytics off if a user continues without granting consent', async () => {
   await mount()
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
