@@ -427,11 +427,16 @@ impl ImageStoreInner {
         Ok(VerifiedRecheck::Valid)
     }
 
-    fn has_valid_digest_alias(&self, digest_ref: &str) -> BoxliteResult<bool> {
-        Ok(self
-            .index
-            .get_if_valid(digest_ref)?
-            .is_some_and(|cached| cached.complete))
+    fn has_valid_digest_alias(
+        &self,
+        digest_ref: &str,
+        manifest: &ImageManifest,
+    ) -> BoxliteResult<bool> {
+        Ok(self.index.get_if_valid(digest_ref)?.is_some_and(|cached| {
+            cached.complete
+                && cached.manifest_digest == manifest.manifest_digest
+                && cached.config_digest == manifest.config_digest
+        }))
     }
 }
 
@@ -986,7 +991,7 @@ impl ImageStore {
                         VerifiedRecheck::Valid => {
                             if inner.verified.is_full()
                                 && (digest_ref == image_ref
-                                    || inner.has_valid_digest_alias(&digest_ref)?)
+                                    || inner.has_valid_digest_alias(&digest_ref, &manifest)?)
                             {
                                 inner.dedup_verified_config(&mut manifest);
                                 return Ok(Some(manifest));
@@ -1007,7 +1012,7 @@ impl ImageStore {
                 VerifiedRecheck::Removed => return Ok(None),
                 VerifiedRecheck::Valid => {}
             }
-            if digest_ref != image_ref && !inner.has_valid_digest_alias(&digest_ref)? {
+            if digest_ref != image_ref && !inner.has_valid_digest_alias(&digest_ref, &manifest)? {
                 inner.upsert(&digest_ref, &manifest)?;
             }
             inner.dedup_verified_config(&mut manifest);
@@ -8640,5 +8645,82 @@ pub(super) mod tests {
             .expect("corrupted digest alias must be repaired under write lock");
         assert!(repaired.complete);
         assert_eq!(repaired.manifest_digest, extra_digest);
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_tag_hit_falls_back_to_write_lock_when_digest_alias_mismatches_build() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let db = Database::open(&db_path).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        store.inner.write().await.verified = VerifiedManifestCache::new(1);
+        let warm_digest = format!("sha256:{}", "1".repeat(64));
+        let warm_ref = format!("127.0.0.1:1/acme/app@{warm_digest}");
+        seed_cached_build(&store, &warm_ref, &warm_digest).await;
+        store.pull(&warm_ref).await.unwrap();
+
+        let digest_a = format!("sha256:{}", "a".repeat(64));
+        let digest_b = format!("sha256:{}", "b".repeat(64));
+        let tag_str = "127.0.0.1:1/acme/app:mismatched-alias".to_string();
+        let digest_a_ref_str = format!("127.0.0.1:1/acme/app@{digest_a}");
+        let build_a = seed_cached_build(&store, &tag_str, &digest_a).await;
+        // Seed the digest_A alias row with valid, complete metadata for build B instead of build A.
+        seed_cached_build(&store, &digest_a_ref_str, &digest_b).await;
+        let tag_ref: Reference = tag_str.parse().unwrap();
+
+        let existing_alias = store
+            .inner
+            .read()
+            .await
+            .index
+            .get(&digest_a_ref_str)
+            .unwrap()
+            .expect("digest_A alias row should exist with build B metadata");
+        assert!(existing_alias.complete);
+        assert_eq!(existing_alias.manifest_digest, digest_b);
+
+        let mut fut = std::pin::pin!(store.cached_manifest(&tag_ref, &tag_str));
+        assert!(futures::poll!(&mut fut).is_pending());
+
+        // Hold a read guard so `try_write()` fails, read-lock sees build-mismatched digest alias,
+        // and `fut` genuinely falls back to waiting on `write().await`.
+        let read_guard = store.inner.read().await;
+        assert!(read_guard.verified.is_full());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut)
+                .await
+                .is_err(),
+            "mismatched digest alias must block waiting on write lock when read guard is held"
+        );
+        // Write-preferring RwLock queues readers behind the waiting writer.
+        assert!(store.inner.try_read().is_err());
+        drop(read_guard);
+
+        let result = fut.await.unwrap().expect("must return build A manifest");
+        assert_eq!(result.manifest_digest, build_a.manifest_digest);
+        assert_eq!(result.config_digest, build_a.config_digest);
+
+        let repaired = store
+            .inner
+            .read()
+            .await
+            .index
+            .get(&digest_a_ref_str)
+            .unwrap()
+            .expect("mismatched digest alias must be repaired under write lock");
+        assert!(repaired.complete);
+        assert_eq!(repaired.manifest_digest, build_a.manifest_digest);
+        assert_eq!(repaired.config_digest, build_a.config_digest);
+
+        let pulled_by_digest = store.pull(&digest_a_ref_str).await.unwrap();
+        assert_eq!(pulled_by_digest.manifest_digest, build_a.manifest_digest);
+        assert_eq!(pulled_by_digest.config_digest, build_a.config_digest);
     }
 }
