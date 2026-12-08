@@ -61,6 +61,7 @@ describe('sanitizeBoxError', () => {
     expect(sanitizeBoxError(reported)).toEqual({
       recoverable: true,
       errorReason: 'pulling docker.io/library/alpine:3.20: no space left on device',
+      runnerReported: true,
     })
   })
 
