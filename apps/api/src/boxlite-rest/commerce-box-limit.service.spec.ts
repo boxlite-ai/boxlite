@@ -25,6 +25,7 @@ const cacheAccess = jest.mocked(recordApiModuleCacheAccess)
 type RedisMock = {
   get: jest.Mock
   set: jest.Mock
+  pttl: jest.Mock
 }
 
 const makeService = (settings: Record<string, unknown> = {}, redisOverrides: Partial<RedisMock> = {}) => {
@@ -39,6 +40,7 @@ const makeService = (settings: Record<string, unknown> = {}, redisOverrides: Par
   const redis = {
     get: jest.fn().mockResolvedValue(null),
     set: jest.fn().mockResolvedValue('OK'),
+    pttl: jest.fn().mockResolvedValue(-1),
     ...redisOverrides,
   }
   return {
@@ -94,6 +96,33 @@ describe('CommerceBoxLimitService', () => {
     expect(redis.set).not.toHaveBeenCalled()
     expect(get).not.toHaveBeenCalled()
     expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'hit')
+  })
+
+  it('expires a promoted local limit with the shared key instead of a fresh 30-second window', async () => {
+    const { service, redis } = makeService(
+      {},
+      {
+        get: jest.fn().mockResolvedValue('limit:8'),
+        pttl: jest.fn().mockResolvedValue(5_000),
+      },
+    )
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+
+      // Inside the shared key's remaining window the promoted entry serves the hit.
+      now.mockReturnValue(1_000 + 4_999)
+      await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+      expect(redis.get).toHaveBeenCalledTimes(1)
+
+      // The local entry inherited the key's remaining TTL, so it lapses with
+      // the key instead of renewing itself to a full 30 seconds.
+      now.mockReturnValue(1_000 + 5_000)
+      await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+      expect(redis.get).toHaveBeenCalledTimes(2)
+    } finally {
+      now.mockRestore()
+    }
   })
 
   it('counts invalid cached limits as misses before consulting Commerce', async () => {
@@ -289,9 +318,59 @@ describe('CommerceBoxLimitService', () => {
     mockCommerce(catalog, { plan: { planId: 'pro' } })
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/org-1.*custom.*public catalog/))
-    expect(get).toHaveBeenCalledTimes(3)
-    expect(redis.set).toHaveBeenCalledTimes(2)
+    // The first resolution refreshes the catalog once past every cache layer
+    // before granting unlimited; the second resolution finds 'pro' in the copy
+    // the refresh wrote and only asks the organization endpoint.
+    expect(get).toHaveBeenCalledTimes(4)
+    expect(redis.set.mock.calls.filter(([key]) => String(key).startsWith('commerce:box-limit:'))).toHaveLength(1)
     expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+  })
+
+  it('refreshes a stale cached catalog once when the subscribed plan is missing from it', async () => {
+    let currentCatalog: unknown = [{ id: 'starter', concurrencyLimit: 2 }]
+    let currentPlan = 'starter'
+    get.mockImplementation(async (url: string) =>
+      String(url).includes('/organization/')
+        ? { data: { plan: { planId: currentPlan, entitlements: 'active' } } }
+        : { data: currentCatalog },
+    )
+    const { service, redis } = makeService()
+
+    // The first org caches the catalog that predates the newer plan.
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(2)
+    currentCatalog = [
+      { id: 'starter', concurrencyLimit: 2 },
+      { id: 'pro', concurrencyLimit: 8 },
+    ]
+    currentPlan = 'pro'
+
+    // The cached copy cannot know about 'pro'; one coalesced refresh finds it
+    // and the subscription is capped instead of left unlimited.
+    await expect(service.resolveMaxCreatedBoxes('org-2')).resolves.toBe(8)
+    expect(get.mock.calls.filter(([url]) => String(url).endsWith('/billing/plan'))).toHaveLength(2)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-2', 'limit:8', 'EX', 30)
+  })
+
+  it('leaves Box creation unlimited when the refreshed catalog still lacks the subscribed plan', async () => {
+    let currentPlan = 'starter'
+    get.mockImplementation(async (url: string) =>
+      String(url).includes('/organization/')
+        ? { data: { plan: { planId: currentPlan, entitlements: 'active' } } }
+        : { data: catalog },
+    )
+    const { service, redis } = makeService()
+    const warn = jest.spyOn((service as unknown as { logger: { warn: (message: string) => void } }).logger, 'warn')
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(2)
+    currentPlan = 'custom'
+    await expect(service.resolveMaxCreatedBoxes('org-2')).resolves.toBeUndefined()
+    expect(get.mock.calls.filter(([url]) => String(url).endsWith('/billing/plan'))).toHaveLength(2)
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/org-2.*custom.*public catalog/))
+    // The still-absent plan's unlimited answer is not cached for org-2; only
+    // org-1's resolved starter limit was written.
+    expect(redis.set.mock.calls.filter(([key]) => String(key).startsWith('commerce:box-limit:v1:org-2'))).toHaveLength(
+      0,
+    )
   })
 
   it('falls back to fetching the plan catalog over HTTP when the catalog cache read fails', async () => {
@@ -374,6 +453,40 @@ describe('CommerceBoxLimitService', () => {
     const catalogRequests = get.mock.calls.filter(([url]) => String(url).endsWith('/billing/plan'))
     expect(catalogRequests).toHaveLength(1)
     expect(get.mock.calls.filter(([url]) => String(url).includes('/organization/'))).toHaveLength(2)
+  })
+
+  it('promotes a cached plan catalog with its remaining window instead of a fresh one', async () => {
+    const catalogKey = 'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling'
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    const cached = JSON.stringify({ plans: catalog, expiresAt: 1_000 + 20_000 })
+    get.mockImplementation(async (url: string) =>
+      url.includes('/organization/')
+        ? { data: { plan: { planId: 'pro', entitlements: 'active' } } }
+        : { data: catalog },
+    )
+    const { service, redis } = makeService(
+      {},
+      { get: jest.fn(async (key: string) => (key === catalogKey ? cached : null)) },
+    )
+    try {
+      await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+      expect(get.mock.calls.filter(([url]) => !String(url).includes('/organization/'))).toHaveLength(0)
+
+      // Inside the record's remaining window a later org is served from the
+      // promoted copy without a Commerce catalog request.
+      now.mockReturnValue(1_000 + 19_999)
+      await expect(service.resolveMaxCreatedBoxes('org-2')).resolves.toBe(8)
+      expect(get.mock.calls.filter(([url]) => !String(url).includes('/organization/'))).toHaveLength(0)
+
+      // The copy lapses together with its record instead of renewing to a full
+      // 30 seconds, so the next org fetches the catalog again.
+      now.mockReturnValue(1_000 + 20_000)
+      await expect(service.resolveMaxCreatedBoxes('org-3')).resolves.toBe(8)
+      expect(get.mock.calls.filter(([url]) => !String(url).includes('/organization/'))).toHaveLength(1)
+      expect(redis.set).toHaveBeenCalledWith(catalogKey, expect.any(String), 'EX', 30)
+    } finally {
+      now.mockRestore()
+    }
   })
 
   it('rejects a configured Commerce API without the shared token before making a request', async () => {

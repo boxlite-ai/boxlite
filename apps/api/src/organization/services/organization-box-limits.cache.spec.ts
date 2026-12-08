@@ -220,6 +220,27 @@ describe('OrganizationBoxLimitsService cache', () => {
     expect(get).not.toHaveBeenCalled()
   })
 
+  it('expires a promoted local grant with the shared record instead of a fresh 30-second window', async () => {
+    jest.useFakeTimers()
+    const startedAt = Date.now()
+    redis.get.mockResolvedValue(JSON.stringify({ limits: subscribed, expiresAt: startedAt + 29_000 }))
+
+    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(get).not.toHaveBeenCalled()
+
+    // Inside the record's remaining window the promoted local entry answers.
+    jest.setSystemTime(startedAt + 28_999)
+    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(get).not.toHaveBeenCalled()
+
+    // The promotion inherited the record's remaining TTL, so it lapses with
+    // the record instead of renewing itself to a full 30 seconds.
+    get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
+    jest.setSystemTime(startedAt + 29_000)
+    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(get).toHaveBeenCalledTimes(1)
+  })
+
   it.each([
     ['missing', null],
     ['expired', JSON.stringify({ limits: subscribed, expiresAt: 0 })],

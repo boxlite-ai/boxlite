@@ -32,7 +32,7 @@ type OrganizationPlan = {
   entitlements?: 'active' | 'suspended'
 }
 
-type CachedBoxLimit = { hit: true; maxCreatedBoxes: number | undefined } | { hit: false }
+type CachedBoxLimit = { hit: true; maxCreatedBoxes: number | undefined; remainingTtlMs?: number } | { hit: false }
 
 type CommerceBoxLimitResolution = {
   maxCreatedBoxes: number | undefined
@@ -94,7 +94,9 @@ export class CommerceBoxLimitService {
   ): Promise<number | undefined> {
     const cachedLimit = await this.getCachedLimit(cacheKey)
     if (cachedLimit.hit) {
-      this.cacheLocalLimit(organizationId, cachedLimit.maxCreatedBoxes)
+      // The promoted local entry inherits the shared key's remaining window; a
+      // fresh 30s fill on top of an old shared entry would double the bound.
+      this.cacheLocalLimit(organizationId, cachedLimit.maxCreatedBoxes, await this.getRemainingTtlMs(cacheKey))
       return cachedLimit.maxCreatedBoxes
     }
 
@@ -112,13 +114,25 @@ export class CommerceBoxLimitService {
     return this.localUnlimited.get(organizationId) ? { hit: true, maxCreatedBoxes: undefined } : { hit: false }
   }
 
-  private cacheLocalLimit(organizationId: string, maxCreatedBoxes: number | undefined): void {
+  private cacheLocalLimit(organizationId: string, maxCreatedBoxes: number | undefined, ttlMs?: number): void {
     if (maxCreatedBoxes === undefined) {
       this.localLimits.delete(organizationId)
-      this.localUnlimited.set(organizationId, true)
+      this.localUnlimited.set(organizationId, true, ttlMs)
     } else {
       this.localUnlimited.delete(organizationId)
-      this.localLimits.set(organizationId, { maxCreatedBoxes })
+      this.localLimits.set(organizationId, { maxCreatedBoxes }, ttlMs)
+    }
+  }
+
+  // PTTL of the shared key: only a positive remaining window narrows the
+  // promoted entry. No expiry (or a vanished key between the reads) keeps the
+  // default local window.
+  private async getRemainingTtlMs(cacheKey: string): Promise<number | undefined> {
+    try {
+      const ttl = await this.redis.pttl(cacheKey)
+      return typeof ttl === 'number' && ttl > 0 ? ttl : undefined
+    } catch {
+      return undefined
     }
   }
 
@@ -196,10 +210,27 @@ export class CommerceBoxLimitService {
 
     const [catalog, organizationPlanResponse] = responses
     const organizationPlan = this.parseOrganizationPlan(organizationPlanResponse.data)
-    const selectedPlan =
+    const findPlan = (plans: PublicPlan[]) =>
       !organizationPlan || organizationPlan.entitlements === 'suspended'
-        ? catalog[0]
-        : catalog.find((plan) => plan.id === organizationPlan.planId)
+        ? plans[0]
+        : plans.find((plan) => plan.id === organizationPlan.planId)
+
+    let selectedPlan = findPlan(catalog)
+
+    // A plan missing from a cached catalog only means the cache predates the
+    // plan. One coalesced refresh past every cache layer checks the catalog's
+    // current answer before capping anything; its failure is answered the same
+    // as an absent plan rather than blocking admission.
+    if (organizationPlan && organizationPlan.entitlements !== 'suspended' && !selectedPlan) {
+      try {
+        selectedPlan = findPlan(await this.fetchPlanCatalog(baseUrl, requestConfig, true))
+      } catch {
+        this.logger.warn(
+          `Commerce plan catalog refresh for organization ${organizationId} failed; leaving Box creation unlimited`,
+        )
+        return { maxCreatedBoxes: undefined, isCacheable: false }
+      }
+    }
 
     // A plan absent from the public catalog may be a negotiated subscription;
     // leave it unlimited until Commerce exposes its effective limit.
@@ -213,35 +244,46 @@ export class CommerceBoxLimitService {
   }
 
   // Different organizations can be limited by the same public catalog, so a
-  // cold catalog also has its own singleflight rather than one per org.
+  // cold catalog also has its own singleflight rather than one per org. A
+  // refresh skips the local and shared reads but still writes them; its lane is
+  // separate so it never joins a load that would answer from a cache.
   private async fetchPlanCatalog(
     baseUrl: string,
     requestConfig: { timeout: number; headers: { authorization: string } },
+    refresh = false,
   ): Promise<PublicPlan[]> {
-    const local = this.localCatalogs.get(baseUrl)
-    if (local) return local.map((plan) => ({ ...plan }))
+    if (!refresh) {
+      const local = this.localCatalogs.get(baseUrl)
+      if (local) return local.map((plan) => ({ ...plan }))
+    }
 
-    const resolution = this.inFlightCatalogs.run(baseUrl, () => this.loadPlanCatalog(baseUrl, requestConfig))
+    const resolution = this.inFlightCatalogs.run(`${refresh ? 'refresh' : 'load'}:${baseUrl}`, () =>
+      this.loadPlanCatalog(baseUrl, requestConfig, refresh),
+    )
     return (await resolution).map((plan) => ({ ...plan }))
   }
 
   private async loadPlanCatalog(
     baseUrl: string,
     requestConfig: { timeout: number; headers: { authorization: string } },
+    refresh = false,
   ): Promise<PublicPlan[]> {
     const cacheKey = `${COMMERCE_PLAN_CATALOG_CACHE_KEY_PREFIX}${encodeURIComponent(baseUrl)}`
-    try {
-      const cached = await this.redis.get(cacheKey)
-      if (cached) {
-        const record: unknown = JSON.parse(cached)
-        if (isRecord(record) && typeof record.expiresAt === 'number' && record.expiresAt > Date.now()) {
-          const plans = this.parseCatalog(record.plans)
-          this.localCatalogs.set(baseUrl, plans)
-          return plans
+    if (!refresh) {
+      try {
+        const cached = await this.redis.get(cacheKey)
+        if (cached) {
+          const record: unknown = JSON.parse(cached)
+          if (isRecord(record) && typeof record.expiresAt === 'number' && record.expiresAt > Date.now()) {
+            const plans = this.parseCatalog(record.plans)
+            // Inherit the shared record's remaining window instead of a fresh one.
+            this.localCatalogs.set(baseUrl, plans, record.expiresAt - Date.now())
+            return plans
+          }
         }
+      } catch {
+        this.logger.warn(`Failed to read Commerce plan catalog cache for ${baseUrl}; falling back to Commerce`)
       }
-    } catch {
-      this.logger.warn(`Failed to read Commerce plan catalog cache for ${baseUrl}; falling back to Commerce`)
     }
 
     const response = await axios.get<unknown>(`${baseUrl}/plan`, requestConfig)

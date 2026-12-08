@@ -101,6 +101,47 @@ describe('TtlLruCache', () => {
         jest.useRealTimers()
       }
     })
+
+    it('expires a per-entry override at its own window instead of the constructor TTL', () => {
+      jest.useFakeTimers()
+      try {
+        const cache = new TtlLruCache<string, string>(4, 10_000)
+        cache.set('default', 'a')
+        cache.set('short', 'b', 1_000)
+
+        jest.advanceTimersByTime(1_000)
+        expect(cache.get('short')).toBeUndefined()
+        expect(cache.get('default')).toBe('a')
+
+        jest.advanceTimersByTime(9_000)
+        expect(cache.get('default')).toBeUndefined()
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    it('treats a shorter override as valid even when it is below the constructor TTL', () => {
+      jest.useFakeTimers()
+      try {
+        const cache = new TtlLruCache<string, string>(4, 10_000)
+        cache.set('key', 'value', 5_000)
+
+        jest.advanceTimersByTime(4_999)
+        expect(cache.get('key')).toBe('value')
+
+        jest.advanceTimersByTime(1)
+        expect(cache.get('key')).toBeUndefined()
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    it.each([0, -1])('treats a per-entry ttlMs of %s as a no-op set', (ttlMs) => {
+      const cache = new TtlLruCache<string, string>(4, 10_000)
+      cache.set('key', 'value', ttlMs)
+
+      expect(cache.get('key')).toBeUndefined()
+    })
   })
 
   describe('delete', () => {

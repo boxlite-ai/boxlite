@@ -2165,8 +2165,11 @@ invalidate that organization's entries, and an invalidated in-flight read
 cannot repopulate the cache. Registry credential routes
 are coalesced only while concurrent reads are in flight: sequential creates still
 revalidate additions and removals before selecting the runner image reference.
-Commerce box-count, resource-limit, and plan-catalog caches retain bounded 30-second
-windows.
+Commerce box-count, resource-limit, and plan-catalog caches retain bounded
+30-second windows; a local entry promoted from a shared hit inherits that entry's
+remaining window instead of opening a fresh one, so the effective bound stays
+about 30 seconds per layer, and a plan missing from a cached catalog triggers one
+coalesced catalog refresh before admission falls back to unlimited.
 
 Response-audit INSERT initializes its lease with the PostgreSQL clock, so acquiring
 the response lease does not issue a separate UPDATE. API-key `lastUsedAt` and Box

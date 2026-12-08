@@ -26,9 +26,14 @@ export class TtlLruCache<K, V> {
     return entry.value
   }
 
-  set(key: K, value: V): void {
+  // An optional per-entry ttlMs overrides the constructor TTL: a value promoted
+  // from a longer-lived shared cache inherits that entry's remaining window
+  // instead of opening a fresh one. A non-positive override is a no-op set.
+  set(key: K, value: V, ttlMs?: number): void {
+    if (ttlMs !== undefined && (!Number.isSafeInteger(ttlMs) || ttlMs <= 0)) return
+    const expiresAt = Date.now() + (ttlMs ?? this.ttlMs)
     this.entries.delete(key)
-    this.entries.set(key, { value, expiresAt: Date.now() + this.ttlMs })
+    this.entries.set(key, { value, expiresAt })
     while (this.entries.size > this.maxEntries) {
       const oldest = this.entries.keys().next().value as K
       this.entries.delete(oldest)
