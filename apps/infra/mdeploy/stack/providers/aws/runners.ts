@@ -123,6 +123,7 @@ export const awsRunnerProvider =
     dependsOn: any[]
   }): RunnerProvider =>
   (request: RunnerRequest): Runners => {
+    if (request.runnerZone !== undefined) throw new Error('runnerZone applies only to GCP runners')
     if (request.dataDiskGb !== undefined) {
       throw new Error('AWS runners do not support dataDiskGb; configure rootDiskGb instead')
     }

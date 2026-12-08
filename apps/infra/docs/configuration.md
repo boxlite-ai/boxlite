@@ -99,6 +99,9 @@ For example, a GCP stage can configure its runners as follows:
 }
 ```
 
+On GCP, `deploy.runners.runnerZone` optionally selects a zone within the stage region for newly created slots.
+Existing hosts and their data disks retain their recorded zones. See [runner placement](gcp/runners.md#runner-placement).
+
 Disk values are whole GiB from 20 through 4000. Omitting `dataDiskGb` keeps the 200 GiB default;
 the IOPS and throughput presets still come from `size`. AWS keeps box state on the root disk and
 rejects `dataDiskGb`; configure `rootDiskGb` there.

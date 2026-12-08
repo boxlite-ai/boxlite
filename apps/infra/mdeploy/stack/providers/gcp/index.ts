@@ -51,21 +51,7 @@ const gkeHost = (host: WorkloadHost): Extract<WorkloadHost, { cloud: 'gcp'; runt
   return value
 }
 
-/**
- * A zone in the stage's region: the one declared, or the region's first.
- *
- * An instance is zonal even where a subnet is not, so the two resources that
- * are machines — ClickHouse and the runners — need one. The default is derived
- * because "the first one" is what a stage with nothing to say about placement
- * means, and the override exists because that default can simply be unavailable:
- * a machine family is stocked per zone, and `asia-southeast1-a` refuses an N4
- * with `stockout` while `-b` creates one. A derived-only zone makes that a
- * deploy nothing can fix without editing this file.
- *
- * Exported because the roll asks the same question: `runner-update.ts` has to
- * list and reach the hosts a deploy created, and a second spelling of this
- * default is how the two come to disagree about where a fleet lives.
- */
+/** Default for zonal stage resources and new runner slots without an explicit runnerZone. */
 export const zoneIn = (region: string, declared: string | null): string => declared ?? `${region}-a`
 
 export const gcpStackProviders = ({
@@ -74,6 +60,7 @@ export const gcpStackProviders = ({
   project,
   appShort,
   zone: declaredZone = null,
+  runnerZones = new Map<string, string>(),
   domain,
   dashboardDomain = null,
   zoneId,
@@ -99,6 +86,7 @@ export const gcpStackProviders = ({
   appShort: string
   /** The zone machines are created in, or null for the region's first. */
   zone?: string | null
+  runnerZones?: Map<string, string>
   /** The stage's own domain. `api.<domain>` is where the control plane answers. */
   domain: string
   /** Where the dashboard is served, or null for the stage domain itself. */
@@ -208,7 +196,7 @@ export const gcpStackProviders = ({
         dependencies,
         project,
         region,
-        // The zone the runner data disks live in, which bounds the disk grant.
+        diskZones: [...new Set(runnerZones.values())].sort(),
         zone,
         domain,
         dashboardDomain,
@@ -261,6 +249,7 @@ export const gcpStackProviders = ({
     mintRunnerToken: (name) => new random.RandomPassword(name, { length: 64, special: false }).result,
     runners: ({ network, adminApiKey, regionId, dependsOn }) =>
       gcpRunnerProvider({
+        runnerZones,
         project,
         zone,
         placement: placement(network, 'runner'),

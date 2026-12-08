@@ -63,8 +63,8 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
       const { stdin, ...publicInputs } = lookup.args
       assert.ok(!JSON.stringify(publicInputs).includes('test-token'))
       assert.deepEqual(JSON.parse(stdin.value), [
-        { name: 'default', token: 'test-token-0', vmName: 'boxlite-app-dev-runner' },
-        ...(count === 2 ? [{ name: 'runner-2', token: 'test-token-1', vmName: 'boxlite-app-dev-runner-2' }] : []),
+        { name: 'default', token: 'test-token-0', zone: 'us-east5-a', vmName: 'boxlite-app-dev-runner' },
+        ...(count === 2 ? [{ name: 'runner-2', token: 'test-token-1', zone: 'us-east5-a', vmName: 'boxlite-app-dev-runner-2' }] : []),
       ])
       for (const host of request.fleet) {
         const instance = resources.get(host.slot.resourceName)!
