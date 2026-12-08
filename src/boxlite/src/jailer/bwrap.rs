@@ -32,10 +32,12 @@ use crate::runtime::advanced_options::SecurityOptions;
 use crate::runtime::layout::FilesystemLayout;
 use crate::util::{HostDiagnostic, find_binary};
 use std::io::Read;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Cached path to the bwrap binary (system or bundled).
@@ -176,35 +178,87 @@ enum ProbeOutput {
     TimedOut,
 }
 
-fn spawn_stderr_reader(mut stderr: ChildStderr) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    if let Err(err) = std::thread::Builder::new()
-        .name("bwrap-probe-stderr".to_string())
-        .spawn(move || {
-            let mut captured = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match stderr.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let remaining = USERNS_PROBE_STDERR_LIMIT.saturating_sub(captured.len());
-                        if remaining > 0 {
-                            captured.extend_from_slice(&buf[..n.min(remaining)]);
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            let _ = tx.send(captured);
-        })
-    {
-        tracing::warn!(error = %err, "Failed to spawn bwrap probe stderr reader");
+fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: fd is an open pipe descriptor owned by ChildStderr.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    rx
+    // SAFETY: enabling O_NONBLOCK on our owned pipe read end is safe.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
-fn kill_and_reap(child: &mut Child) {
+/// Drain all currently available bytes from a non-blocking stderr pipe.
+///
+/// Captures up to `USERNS_PROBE_STDERR_LIMIT` bytes while discarding excess
+/// output so the child cannot block on a full pipe. Returns `true` once EOF
+/// or an unrecoverable read error is reached.
+fn drain_stderr_nonblocking(stderr: &mut ChildStderr, captured: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 4096];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                let remaining = USERNS_PROBE_STDERR_LIMIT.saturating_sub(captured.len());
+                if remaining > 0 {
+                    captured.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+}
+
+fn poll_stderr(fd: RawFd, wait: Duration) {
+    let timeout_ms = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX).max(1);
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: pfd references a valid pollfd with an open pipe read descriptor.
+    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+}
+
+fn drain_stderr_until(stderr: &mut Option<ChildStderr>, captured: &mut Vec<u8>, deadline: Instant) {
+    while let Some(pipe) = stderr.as_mut() {
+        if drain_stderr_nonblocking(pipe, captured) {
+            *stderr = None;
+            break;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        poll_stderr(pipe.as_raw_fd(), remaining);
+    }
+}
+
+fn kill_process_group_and_reap(child: &mut Child) {
+    if let Ok(pgid) = i32::try_from(child.id())
+        && pgid > 0
+    {
+        // SAFETY: child was spawned with process_group(0), so pgid == child.id()
+        // is the probe's dedicated process group (never 0 or -1).
+        let ret = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        if ret != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                tracing::warn!(
+                    pgid = pgid,
+                    error = %err,
+                    "Failed to kill timed-out bwrap probe process group"
+                );
+            }
+        }
+    }
     if let Err(err) = child.kill()
         && err.kind() != std::io::ErrorKind::InvalidInput
     {
@@ -220,40 +274,60 @@ fn run_probe_command(mut cmd: Command, timeout: Duration) -> std::io::Result<Pro
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()?;
-    let stderr_rx = child.stderr.take().map(spawn_stderr_reader);
+    let mut stderr = child.stderr.take();
+    if let Some(pipe) = stderr.as_ref()
+        && let Err(err) = set_nonblocking(pipe.as_raw_fd())
+    {
+        kill_process_group_and_reap(&mut child);
+        return Err(err);
+    }
 
+    let mut captured_stderr = Vec::new();
     let deadline = Instant::now() + timeout;
     let mut poll_interval = USERNS_PROBE_INITIAL_POLL_INTERVAL;
 
     loop {
+        if let Some(pipe) = stderr.as_mut()
+            && drain_stderr_nonblocking(pipe, &mut captured_stderr)
+        {
+            stderr = None;
+        }
+
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stderr = if status.success() {
+                let stderr_text = if status.success() {
                     String::new()
                 } else {
-                    let wait = deadline
-                        .saturating_duration_since(Instant::now())
-                        .max(USERNS_PROBE_STDERR_GRACE);
-                    stderr_rx
-                        .and_then(|rx| rx.recv_timeout(wait).ok())
-                        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-                        .unwrap_or_default()
+                    let drain_deadline = Instant::now()
+                        + deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(USERNS_PROBE_STDERR_GRACE);
+                    drain_stderr_until(&mut stderr, &mut captured_stderr, drain_deadline);
+                    String::from_utf8_lossy(&captured_stderr).trim().to_string()
                 };
-                return Ok(ProbeOutput::Exited { status, stderr });
+                return Ok(ProbeOutput::Exited {
+                    status,
+                    stderr: stderr_text,
+                });
             }
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    kill_and_reap(&mut child);
+                    kill_process_group_and_reap(&mut child);
                     return Ok(ProbeOutput::TimedOut);
                 }
-                let remaining = deadline - now;
-                std::thread::sleep(remaining.min(poll_interval));
+                let wait = (deadline - now).min(poll_interval);
+                if let Some(pipe) = stderr.as_ref() {
+                    poll_stderr(pipe.as_raw_fd(), wait);
+                } else {
+                    std::thread::sleep(wait);
+                }
                 poll_interval = (poll_interval * 2).min(USERNS_PROBE_MAX_POLL_INTERVAL);
             }
             Err(err) => {
-                kill_and_reap(&mut child);
+                kill_process_group_and_reap(&mut child);
                 return Err(err);
             }
         }
@@ -967,7 +1041,7 @@ mod tests {
 
     #[test]
     fn user_namespace_probe_timeout_kills_reaps_and_unblocks_follower() {
-        use std::sync::Arc;
+        use std::sync::{Arc, mpsc};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("child.pid");
@@ -1046,6 +1120,77 @@ mod tests {
         assert!(
             !Path::new(&format!("/proc/{child_pid}")).exists(),
             "timed-out child process {child_pid} was not killed and reaped"
+        );
+    }
+
+    #[test]
+    fn user_namespace_probe_timeout_kills_descendant_holding_stderr() {
+        struct KillPidOnDrop(Option<i32>);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    // SAFETY: best-effort cleanup of test-spawned descendant on failure.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let leader_pid_file = dir.path().join("leader.pid");
+        let descendant_pid_file = dir.path().join("descendant.pid");
+
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"(printf 'descendant-open\n' >&2; exec sleep 15) &
+dpid=$!
+printf '%s\n' "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+printf '%s\n' "$dpid" > "$2.tmp" && mv "$2.tmp" "$2"
+exec sleep 15"#,
+            "_",
+            leader_pid_file.to_str().expect("utf-8 leader pid path"),
+            descendant_pid_file
+                .to_str()
+                .expect("utf-8 descendant pid path"),
+        ]);
+
+        let diag = probe_bwrap_command(cmd, Path::new("bwrap"), None, Duration::from_millis(250))
+            .expect_err("hung probe with descendant must time out");
+        assert!(
+            diag.operator().contains("bwrap") && diag.operator().contains("timed out"),
+            "unexpected timeout diagnostic: {}",
+            diag.operator()
+        );
+        crate::util::assert_client_safe(&diag.client, "test-box");
+
+        let leader_pid: u32 = std::fs::read_to_string(&leader_pid_file)
+            .expect("leader pid file written before timeout")
+            .trim()
+            .parse()
+            .expect("valid leader pid");
+        let descendant_pid: u32 = std::fs::read_to_string(&descendant_pid_file)
+            .expect("descendant pid file written before timeout")
+            .trim()
+            .parse()
+            .expect("valid descendant pid");
+        let _cleanup = KillPidOnDrop(i32::try_from(descendant_pid).ok());
+
+        assert!(
+            !Path::new(&format!("/proc/{leader_pid}")).exists(),
+            "timed-out leader process {leader_pid} was not killed and reaped"
+        );
+
+        let reap_deadline = Instant::now() + Duration::from_secs(1);
+        while Path::new(&format!("/proc/{descendant_pid}")).exists()
+            && Instant::now() < reap_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !Path::new(&format!("/proc/{descendant_pid}")).exists(),
+            "timed-out probe descendant {descendant_pid} survived timeout cleanup"
         );
     }
 
