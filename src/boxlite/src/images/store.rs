@@ -1451,7 +1451,7 @@ impl ImageStore {
             {
                 let first_digest_ref = digest_key(reference, &first_manifest);
                 if first_digest_ref == by_digest
-                    || inner.index.get_if_valid(&first_digest_ref)?.is_some()
+                    || inner.has_valid_digest_alias(&first_digest_ref, &first_manifest)?
                 {
                     inner.dedup_verified_config(&mut first_manifest);
                     inner.verified.insert(
@@ -8763,5 +8763,158 @@ pub(super) mod tests {
         let pulled_by_digest = store.pull(&digest_a_ref_str).await.unwrap();
         assert_eq!(pulled_by_digest.manifest_digest, build_a.manifest_digest);
         assert_eq!(pulled_by_digest.config_digest, build_a.config_digest);
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_cache_retained_tag_with_mismatched_digest_alias_so_tag_pull_repairs_it()
+     {
+        use sha2::{Digest, Sha256};
+
+        let layer_b = b"layer-for-retained-tag-mismatched-alias-b".to_vec();
+        let layer_b_digest = format!("sha256:{}", hex::encode(Sha256::digest(&layer_b)));
+        let config_b = image_config_with_diff_ids(&[&layer_b_digest]).into_bytes();
+        let config_b_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config_b)));
+        let manifest_b_body = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_b_digest,
+                "size": config_b.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer_b_digest,
+                "size": layer_b.len(),
+            }],
+        })
+        .to_string()
+        .into_bytes();
+        let digest_b = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_b_body)));
+        let digest_a = format!("sha256:{}", "a".repeat(64));
+        assert_ne!(digest_a, digest_b);
+
+        let host = registry_serving(vec![
+            ("/v2/".into(), 200, "application/json", b"{}".to_vec()),
+            (
+                "/v2/acme/app/manifests/v1".into(),
+                200,
+                "application/vnd.oci.image.manifest.v1+json",
+                manifest_b_body,
+            ),
+            (
+                format!("/v2/acme/app/blobs/{config_b_digest}"),
+                200,
+                "application/octet-stream",
+                config_b,
+            ),
+            (
+                format!("/v2/acme/app/blobs/{layer_b_digest}"),
+                200,
+                "application/octet-stream",
+                layer_b,
+            ),
+        ])
+        .await;
+
+        let tag = format!("{host}/acme/app:v1");
+        let digest_a_ref = format!("{host}/acme/app@{digest_a}");
+
+        let setup_cold_store = || async {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let db_path = temp_dir.path().join("test.db");
+            let images_dir = temp_dir.path().join("images");
+
+            let build_a = {
+                let store1 = ImageStore::new(
+                    images_dir.clone(),
+                    Database::open(&db_path).unwrap(),
+                    vec![ImageRegistry::http(&host)],
+                    None,
+                )
+                .unwrap();
+                let build_a = seed_cached_build(&store1, &tag, &digest_a).await;
+                // Seed digest_A alias row with valid, complete metadata for build B.
+                seed_cached_build(&store1, &digest_a_ref, &digest_b).await;
+                build_a
+            };
+
+            let store2 = ImageStore::new(
+                images_dir,
+                Database::open(&db_path).unwrap(),
+                vec![ImageRegistry::http(&host)],
+                None,
+            )
+            .unwrap();
+            (temp_dir, store2, build_a)
+        };
+
+        // Order 1: refresh tag to B, then pull tag, then pull digest A.
+        {
+            let (_temp_dir, store2, build_a) = setup_cold_store().await;
+
+            let refreshed = store2.refresh(&tag).await.unwrap();
+            assert_eq!(refreshed.manifest_digest, digest_b);
+            assert!(
+                !store2.inner.read().await.verified.contains_key(&tag),
+                "retained tag with mismatched digest alias must not be pre-cached in verified"
+            );
+
+            let pulled_tag = store2.pull(&tag).await.unwrap();
+            assert_eq!(pulled_tag.manifest_digest, build_a.manifest_digest);
+            assert_eq!(pulled_tag.config_digest, build_a.config_digest);
+
+            let repaired_alias = store2
+                .inner
+                .read()
+                .await
+                .index
+                .get(&digest_a_ref)
+                .unwrap()
+                .expect("digest_A alias row must exist after tag pull");
+            assert!(repaired_alias.complete);
+            assert_eq!(repaired_alias.manifest_digest, build_a.manifest_digest);
+            assert_eq!(repaired_alias.config_digest, build_a.config_digest);
+
+            let pulled_digest = store2.pull(&digest_a_ref).await.unwrap();
+            assert_eq!(pulled_digest.manifest_digest, build_a.manifest_digest);
+            assert_eq!(pulled_digest.config_digest, build_a.config_digest);
+        }
+
+        // Order 2: pull tag, then pull digest A, then refresh tag to B.
+        {
+            let (_temp_dir, store2, build_a) = setup_cold_store().await;
+
+            let pulled_tag = store2.pull(&tag).await.unwrap();
+            assert_eq!(pulled_tag.manifest_digest, build_a.manifest_digest);
+            assert_eq!(pulled_tag.config_digest, build_a.config_digest);
+
+            let repaired_alias = store2
+                .inner
+                .read()
+                .await
+                .index
+                .get(&digest_a_ref)
+                .unwrap()
+                .expect("digest_A alias row must exist after tag pull");
+            assert!(repaired_alias.complete);
+            assert_eq!(repaired_alias.manifest_digest, build_a.manifest_digest);
+            assert_eq!(repaired_alias.config_digest, build_a.config_digest);
+
+            let pulled_digest = store2.pull(&digest_a_ref).await.unwrap();
+            assert_eq!(pulled_digest.manifest_digest, build_a.manifest_digest);
+            assert_eq!(pulled_digest.config_digest, build_a.config_digest);
+
+            let refreshed = store2.refresh(&tag).await.unwrap();
+            assert_eq!(refreshed.manifest_digest, digest_b);
+
+            let pulled_tag_after = store2.pull(&tag).await.unwrap();
+            assert_eq!(pulled_tag_after.manifest_digest, build_a.manifest_digest);
+            assert_eq!(pulled_tag_after.config_digest, build_a.config_digest);
+
+            let pulled_digest_after = store2.pull(&digest_a_ref).await.unwrap();
+            assert_eq!(pulled_digest_after.manifest_digest, build_a.manifest_digest);
+            assert_eq!(pulled_digest_after.config_digest, build_a.config_digest);
+        }
     }
 }
