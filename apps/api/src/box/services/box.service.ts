@@ -629,7 +629,7 @@ export class BoxService {
       recordBoxRequested('box.create', insertedBox, ctx)
 
       this.eventEmitter
-        .emitAsync(BoxEvents.CREATED, new BoxCreatedEvent(insertedBox))
+        .emitAsync(BoxEvents.CREATED, new BoxCreatedEvent(copyEntity(insertedBox), { checkpointState: null }))
         .catch((err) => this.logger.error('Failed to emit BoxCreatedEvent', err))
 
       if (insertedBox.state === BoxState.STARTED) options.onStarted?.()

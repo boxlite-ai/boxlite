@@ -9,6 +9,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxManager } from './box.manager'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
+import { BoxCreatedEvent } from '../events/box-create.event'
 import { DONT_SYNC_AGAIN, SYNC_AGAIN } from './box-actions/box.action'
 
 const BOX = {
@@ -96,6 +97,28 @@ describe('BoxManager sync errors', () => {
     } finally {
       log.mockRestore()
     }
+  })
+
+  it('uses the committed snapshot carried by an ordinary create event', async () => {
+    const { manager, boxRepository, start } = makeManager(new Error('must not start'))
+    start.run.mockResolvedValue(DONT_SYNC_AGAIN)
+    const box = { ...BOX, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STARTED, pending: true }
+    const event = new BoxCreatedEvent(box as never, { checkpointState: null })
+
+    await (manager as any).handleBoxCreatedEvent(event)
+
+    expect(boxRepository.findWithCheckpointState).not.toHaveBeenCalled()
+    expect(start.run).toHaveBeenCalledWith(box, expect.anything())
+  })
+
+  it('keeps the fresh checkpoint read when a create event has no committed snapshot', async () => {
+    const { manager, boxRepository, start } = makeManager(new Error('must not start'))
+    start.run.mockResolvedValue(DONT_SYNC_AGAIN)
+    const box = { ...BOX, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STARTED, pending: true }
+
+    await (manager as any).handleBoxCreatedEvent(new BoxCreatedEvent(box as never))
+
+    expect(boxRepository.findWithCheckpointState).toHaveBeenCalledWith(box.id)
   })
 
   it('uses the committed snapshot carried by an explicit destroy event', async () => {

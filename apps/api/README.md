@@ -1860,7 +1860,9 @@ variants after the write; other API instances retain entries until their local T
 Fresh create passes the already known initial Box state into the state waiter. The waiter skips
 its redundant pre-subscription cached read but still performs the post-subscription uncached
 read that closes the event-registration race. This removes PG/Redis work without weakening the
-readiness guarantee.
+readiness guarantee. Ordinary fresh inserts also carry their committed Box and null checkpoint
+snapshot into CREATED reconciliation, skipping the lifecycle manager's repeated checkpoint read.
+Checkpoint recovery events omit that snapshot and retain the fresh checkpoint-state read.
 
 Before the API listens, bootstrap issues `SELECT 1` through `DB_POOL_MIN` connections in
 parallel. This makes the configured minimum an eager warm pool rather than only an idle-retention
@@ -1873,7 +1875,12 @@ histogram wraps both Promise and Callback forms of `pool.connect()`, measuring c
 rather than SQL execution. Pool occupancy, checkout latency, and the query/create-entry spans can
 therefore be compared without connection identifiers or credentials in telemetry. The automatic
 HTTP span starts when Node accepts the request; correlating it with an earlier LB receipt timestamp
-still requires joining the LB's own request log or a trusted ingress timestamp.
+still requires joining the LB's own request log or a trusted ingress timestamp. A prepend Node HTTP
+`request` listener captures the earliest application ingress before Express. Each request exports
+an `http.request_pre_route` span, a `http.request.pre_route.duration_ms` route-span attribute, and
+the `http.server.pre_route.duration` histogram with the same low-cardinality method/route/status
+attributes. Joining this span with the Cloud Run request log separates Cloud Run-to-Node waiting,
+Node-to-route dispatch, and route execution for both create and exec.
 
 WebSocket attach reads API keys and users through `ApiKeyStrategy`'s read-only lookup methods,
 including key-bound ticket lookup by hash. Misses backfill the same Redis entries and TTLs as
