@@ -313,7 +313,7 @@ impl Fixture {
         fake: Option<Arc<Mutex<FakeState>>>,
     ) -> Self {
         let (handle, controls) = control::channel().unwrap();
-        let mut blk = VirtioBlk::new(backend, controls);
+        let mut blk = VirtioBlk::new("test-disk".into(), backend, controls);
         let features = blk.spec().features;
         blk.set_features(features).unwrap();
         let leaked: &'static GuestMemoryMmap = Box::leak(Box::new(
