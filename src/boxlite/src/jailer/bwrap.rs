@@ -103,6 +103,7 @@ const USERNS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const USERNS_PROBE_INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const USERNS_PROBE_MAX_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const USERNS_PROBE_STDERR_LIMIT: usize = 64 * 1024;
+const USERNS_PROBE_DRAIN_BATCH_BYTES: usize = 64 * 1024;
 const USERNS_PROBE_STDERR_GRACE: Duration = Duration::from_millis(50);
 
 /// Probe whether bwrap can create user namespaces, caching only success.
@@ -191,27 +192,39 @@ fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Drain all currently available bytes from a non-blocking stderr pipe.
+enum DrainStatus {
+    WouldBlock,
+    BudgetReached,
+    Eof,
+}
+
+/// Drain up to `USERNS_PROBE_DRAIN_BATCH_BYTES` from a non-blocking stderr pipe.
 ///
 /// Captures up to `USERNS_PROBE_STDERR_LIMIT` bytes while discarding excess
-/// output so the child cannot block on a full pipe. Returns `true` once EOF
-/// or an unrecoverable read error is reached.
-fn drain_stderr_nonblocking(stderr: &mut ChildStderr, captured: &mut Vec<u8>) -> bool {
+/// output so finite large writes never deadlock. Bounding each call ensures
+/// callers always return to check their timeout deadline even under continuous
+/// stderr output.
+fn drain_stderr_nonblocking(stderr: &mut ChildStderr, captured: &mut Vec<u8>) -> DrainStatus {
     let mut buf = [0u8; 4096];
-    loop {
+    let mut drained = 0usize;
+    while drained < USERNS_PROBE_DRAIN_BATCH_BYTES {
         match stderr.read(&mut buf) {
-            Ok(0) => return true,
+            Ok(0) => return DrainStatus::Eof,
             Ok(n) => {
+                drained += n;
                 let remaining = USERNS_PROBE_STDERR_LIMIT.saturating_sub(captured.len());
                 if remaining > 0 {
                     captured.extend_from_slice(&buf[..n.min(remaining)]);
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return DrainStatus::WouldBlock;
+            }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return true,
+            Err(_) => return DrainStatus::Eof,
         }
     }
+    DrainStatus::BudgetReached
 }
 
 fn poll_stderr(fd: RawFd, wait: Duration) {
@@ -227,17 +240,26 @@ fn poll_stderr(fd: RawFd, wait: Duration) {
 
 fn drain_stderr_until(stderr: &mut Option<ChildStderr>, captured: &mut Vec<u8>, deadline: Instant) {
     while let Some(pipe) = stderr.as_mut() {
-        if drain_stderr_nonblocking(pipe, captured) {
-            *stderr = None;
-            break;
+        match drain_stderr_nonblocking(pipe, captured) {
+            DrainStatus::Eof => {
+                *stderr = None;
+                break;
+            }
+            DrainStatus::BudgetReached => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            DrainStatus::WouldBlock => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                poll_stderr(pipe.as_raw_fd(), remaining);
+            }
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        if remaining.is_zero() {
-            break;
-        }
-        poll_stderr(pipe.as_raw_fd(), remaining);
     }
 }
 
@@ -289,10 +311,13 @@ fn run_probe_command(mut cmd: Command, timeout: Duration) -> std::io::Result<Pro
     let mut poll_interval = USERNS_PROBE_INITIAL_POLL_INTERVAL;
 
     loop {
-        if let Some(pipe) = stderr.as_mut()
-            && drain_stderr_nonblocking(pipe, &mut captured_stderr)
-        {
-            stderr = None;
+        let mut hit_drain_budget = false;
+        if let Some(pipe) = stderr.as_mut() {
+            match drain_stderr_nonblocking(pipe, &mut captured_stderr) {
+                DrainStatus::Eof => stderr = None,
+                DrainStatus::BudgetReached => hit_drain_budget = true,
+                DrainStatus::WouldBlock => {}
+            }
         }
 
         match child.try_wait() {
@@ -300,11 +325,11 @@ fn run_probe_command(mut cmd: Command, timeout: Duration) -> std::io::Result<Pro
                 let stderr_text = if status.success() {
                     String::new()
                 } else {
-                    let drain_deadline = Instant::now()
-                        + deadline
-                            .saturating_duration_since(Instant::now())
-                            .max(USERNS_PROBE_STDERR_GRACE);
-                    drain_stderr_until(&mut stderr, &mut captured_stderr, drain_deadline);
+                    drain_stderr_until(
+                        &mut stderr,
+                        &mut captured_stderr,
+                        Instant::now() + USERNS_PROBE_STDERR_GRACE,
+                    );
                     String::from_utf8_lossy(&captured_stderr).trim().to_string()
                 };
                 return Ok(ProbeOutput::Exited {
@@ -317,6 +342,9 @@ fn run_probe_command(mut cmd: Command, timeout: Duration) -> std::io::Result<Pro
                 if now >= deadline {
                     kill_process_group_and_reap(&mut child);
                     return Ok(ProbeOutput::TimedOut);
+                }
+                if hit_drain_budget {
+                    continue;
                 }
                 let wait = (deadline - now).min(poll_interval);
                 if let Some(pipe) = stderr.as_ref() {
@@ -1191,6 +1219,112 @@ exec sleep 15"#,
         assert!(
             !Path::new(&format!("/proc/{descendant_pid}")).exists(),
             "timed-out probe descendant {descendant_pid} survived timeout cleanup"
+        );
+    }
+
+    #[test]
+    fn user_namespace_probe_timeout_under_continuous_stderr_flood() {
+        use std::sync::{Arc, mpsc};
+
+        struct KillPgrpOnDrop(Option<i32>);
+        impl Drop for KillPgrpOnDrop {
+            fn drop(&mut self) {
+                if let Some(pgid) = self.0 {
+                    // SAFETY: best-effort cleanup of test-spawned flooder pgrp on failure.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("flooder.pid");
+        let verified = Arc::new(AtomicBool::new(false));
+        let probe_lock = Arc::new(Mutex::new(()));
+
+        let (leader_tx, leader_rx) = mpsc::channel();
+        let leader_verified = Arc::clone(&verified);
+        let leader_lock = Arc::clone(&probe_lock);
+        let leader_pid_file = pid_file.clone();
+        let leader = std::thread::spawn(move || {
+            let result = verify_user_namespace(&leader_verified, &leader_lock, || {
+                let mut cmd = Command::new("sh");
+                cmd.args([
+                    "-c",
+                    r#"printf '%s\n' "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+yes >&2 &
+yes >&2 &
+yes >&2 &
+exec yes >&2"#,
+                    "_",
+                    leader_pid_file.to_str().expect("utf-8 pid path"),
+                ]);
+                // Expand the stderr pipe buffer to 1 MiB so concurrent writers
+                // keep the pipe continuously non-empty across O_NONBLOCK reads.
+                // SAFETY: fcntl(F_SETPIPE_SZ) is async-signal-safe.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let _ = libc::fcntl(libc::STDERR_FILENO, libc::F_SETPIPE_SZ, 1024 * 1024);
+                        Ok(())
+                    });
+                }
+                probe_bwrap_command(cmd, Path::new("bwrap"), None, Duration::from_millis(150))
+            });
+            let _ = leader_tx.send(result);
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        let child_pid: u32 = loop {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file) {
+                break contents.trim().parse().expect("valid flooder pid");
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "stderr flooding child never started"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let _cleanup = KillPgrpOnDrop(i32::try_from(child_pid).ok());
+
+        let (follower_tx, follower_rx) = mpsc::channel();
+        let follower_verified = Arc::clone(&verified);
+        let follower_lock = Arc::clone(&probe_lock);
+        let follower = std::thread::spawn(move || {
+            let result = verify_user_namespace(&follower_verified, &follower_lock, || {
+                probe_bwrap_command(
+                    Command::new("true"),
+                    Path::new("bwrap"),
+                    None,
+                    Duration::from_secs(5),
+                )
+            });
+            let _ = follower_tx.send(result);
+        });
+
+        let leader_result = leader_rx
+            .recv_timeout(Duration::from_millis(600))
+            .expect("flooding leader did not time out and release probe lock within 600ms");
+        let diag = leader_result.expect_err("flooding leader probe must return a retryable error");
+        assert!(
+            diag.operator().contains("bwrap") && diag.operator().contains("timed out"),
+            "unexpected timeout diagnostic: {}",
+            diag.operator()
+        );
+        crate::util::assert_client_safe(&diag.client, "test-box");
+
+        let follower_result = follower_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("follower did not acquire probe lock after flooding leader timeout");
+        follower_result.expect("follower retry probe must succeed");
+
+        leader.join().expect("leader thread panicked");
+        follower.join().expect("follower thread panicked");
+
+        assert!(verified.load(Ordering::Acquire));
+        assert!(
+            !Path::new(&format!("/proc/{child_pid}")).exists(),
+            "timed-out flooding child {child_pid} was not killed and reaped"
         );
     }
 
