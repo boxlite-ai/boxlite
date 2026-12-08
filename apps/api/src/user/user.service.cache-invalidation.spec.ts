@@ -10,10 +10,12 @@ describe('UserService authentication cache invalidation', () => {
   function makeService(redis?: { del: jest.Mock }) {
     const user = Object.assign(new User(), { id: 'user-1', emailVerified: false })
     const userRepository = { findOne: jest.fn().mockResolvedValue(user), save: jest.fn().mockResolvedValue(user) }
+    const commerce = {}
     const service = new UserService(
       userRepository as never,
       { emitAsync: jest.fn().mockResolvedValue([]) } as never,
       { transaction: jest.fn() } as never,
+      commerce as never,
       redis as never,
     )
     return { service, userRepository }
