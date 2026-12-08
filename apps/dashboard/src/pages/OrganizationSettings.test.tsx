@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
@@ -13,7 +14,13 @@ import OrganizationSettings from './OrganizationSettings'
 
 const mocks = vi.hoisted(() => ({
   copyToClipboard: vi.fn(async () => true),
-  api: { organizationsApi: { listOrganizationInvitations: vi.fn(async () => ({ data: [] })) } },
+  api: {
+    billingApi: {
+      getOrganizationReferralCode: vi.fn<(organizationId: string, signal: AbortSignal) => Promise<string>>(),
+    },
+    organizationsApi: { listOrganizationInvitations: vi.fn(async () => ({ data: [] })) },
+  },
+  config: { billingApiUrl: '' },
   organizations: { refreshOrganizations: async () => undefined },
   selection: {
     selectedOrganization: { id: 'org-1', name: 'Acme' },
@@ -25,6 +32,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/hooks/useApi', () => ({ useApi: () => mocks.api }))
+vi.mock('@/hooks/useConfig', () => ({ useConfig: () => mocks.config }))
 vi.mock('@/hooks/useOrganizations', () => ({ useOrganizations: () => mocks.organizations }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({ useSelectedOrganization: () => mocks.selection }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => mocks.auth }))
@@ -46,8 +54,13 @@ function Navigation() {
   )
 }
 
-describe('Organization settings tabs', () => {
+function referralLinkInput() {
+  return document.querySelector<HTMLInputElement>('input[aria-label="Referral Link"]')
+}
+
+describe('Organization settings', () => {
   let root: Root | null = null
+  let queryClient: QueryClient
 
   beforeAll(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -57,25 +70,34 @@ describe('Organization settings tabs', () => {
 
   beforeEach(() => {
     mocks.selection.authenticatedUserOrganizationMember.role = 'owner'
+    mocks.selection.selectedOrganization = { id: 'org-1', name: 'Acme' }
+    mocks.config.billingApiUrl = ''
+    mocks.api.billingApi.getOrganizationReferralCode.mockReset()
+    queryClient = new QueryClient({ defaultOptions: { queries: { placeholderData: keepPreviousData } } })
   })
 
   afterEach(() => {
     act(() => root?.unmount())
     root = null
+    queryClient.clear()
     document.body.innerHTML = ''
     vi.clearAllMocks()
   })
 
   async function renderPage(path = '/dashboard/settings', content = <OrganizationSettings />) {
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    await act(async () => {
+    if (!root) {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
       root = createRoot(host)
-      root.render(
-        <MemoryRouter initialEntries={[path]}>
-          {content}
-          <Navigation />
-        </MemoryRouter>,
+    }
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={[path]}>
+            {content}
+            <Navigation />
+          </MemoryRouter>
+        </QueryClientProvider>,
       )
     })
   }
@@ -132,6 +154,114 @@ describe('Organization settings tabs', () => {
     expect(copy).toBeTruthy()
     await act(async () => copy?.click())
     expect(mocks.copyToClipboard).toHaveBeenCalledWith('org-1')
+  })
+
+  it('shows and copies the complete referral link on the Console origin', async () => {
+    mocks.config.billingApiUrl = 'https://billing.example.test/api/billing'
+    mocks.api.billingApi.getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
+
+    await renderPage()
+
+    const query = [
+      'utm_medium=referral',
+      'utm_campaign=ambassador-program',
+      'utm_content=7kmnp4xzq2',
+      'referral-code=7KMNP4XZQ2',
+    ].join('&')
+    const value = `${window.location.origin}/?${query}`
+    await vi.waitFor(() => expect(referralLinkInput()?.value).toBe(value))
+    expect(referralLinkInput()?.readOnly).toBe(true)
+    expect(document.body.textContent).toContain("Share your organization's referral link to invite others to BoxLite.")
+    expect(mocks.api.billingApi.getOrganizationReferralCode).toHaveBeenCalledWith('org-1', expect.any(AbortSignal))
+    const copy = document.querySelector<HTMLButtonElement>('button[aria-label="Copy Referral Link"]')
+    await act(async () => copy!.click())
+    expect(mocks.copyToClipboard).toHaveBeenCalledWith(value)
+  })
+
+  it('copies the selected channel in order and restores the default link with BoxLite', async () => {
+    mocks.config.billingApiUrl = '/api/billing'
+    mocks.api.billingApi.getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
+    await renderPage()
+    await vi.waitFor(() => expect(referralLinkInput()).not.toBeNull())
+
+    const defaultLink = referralLinkInput()!.value
+    const channelGroup = document.querySelector('[role="radiogroup"][aria-label="Referral channel"]')!
+    const [boxlite, ...options] = [...channelGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
+    const channels = [
+      ['X', 'x'],
+      ['YouTube', 'youtube'],
+      ['Discord', 'discord'],
+      ['LinkedIn', 'linkedin'],
+      ['Threads', 'threads'],
+      ['Telegram', 'telegram'],
+      ['Reddit', 'reddit'],
+    ]
+    expect(boxlite.getAttribute('aria-label')).toBe('BoxLite')
+    expect(boxlite.getAttribute('aria-checked')).toBe('true')
+    expect(options.map((option) => option.getAttribute('aria-label'))).toEqual(channels.map(([label]) => label))
+
+    for (const [index, [, platform]] of channels.entries()) {
+      const option = options[index]
+      await act(async () => option.click())
+      const params = new URL(referralLinkInput()!.value).searchParams
+      expect([...params.keys()]).toEqual(['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'referral-code'])
+      expect(params.get('utm_source')).toBe(platform)
+      expect(option.getAttribute('aria-checked')).toBe('true')
+    }
+
+    const copy = document.querySelector<HTMLButtonElement>('button[aria-label="Copy Referral Link"]')!
+    await act(async () => copy.click())
+    expect(mocks.copyToClipboard).toHaveBeenCalledWith(referralLinkInput()!.value)
+    await act(async () => boxlite.click())
+    expect(boxlite.getAttribute('aria-checked')).toBe('true')
+    expect(referralLinkInput()!.value).toBe(defaultLink)
+  })
+
+  it.each(['member', 'unconfigured Billing'])('omits the referral row for %s', async (scope) => {
+    if (scope === 'member') {
+      mocks.config.billingApiUrl = '/api/billing'
+      mocks.selection.authenticatedUserOrganizationMember.role = 'member'
+    }
+
+    await renderPage()
+
+    expect(document.body.textContent).not.toContain('Referral Link')
+    expect(mocks.api.billingApi.getOrganizationReferralCode).not.toHaveBeenCalled()
+  })
+
+  it('retries a failed referral request without affecting the organization ID', async () => {
+    mocks.config.billingApiUrl = '/api/billing'
+    mocks.api.billingApi.getOrganizationReferralCode
+      .mockRejectedValueOnce(new Error('Billing unavailable'))
+      .mockResolvedValueOnce('7KMNP4XZQ2')
+
+    await renderPage()
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Could not load referral link.'))
+    expect(referralLinkInput()).toBeNull()
+    expect(document.querySelector<HTMLInputElement>('input[aria-label="Organization ID"]')?.value).toBe('org-1')
+    const retry = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Retry')
+    await act(async () => retry!.click())
+    await vi.waitFor(() => expect(referralLinkInput()?.value).toContain('7KMNP4XZQ2'))
+  })
+
+  it('discards a pending referral request when the organization changes', async () => {
+    mocks.config.billingApiUrl = '/api/billing'
+    let resolveOldCode!: (code: string) => void
+    mocks.api.billingApi.getOrganizationReferralCode
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveOldCode = resolve)))
+      .mockResolvedValueOnce('ABCD2345EF')
+
+    await renderPage()
+    expect(document.querySelector('[role="status"]')?.textContent).toBe('Loading referral link…')
+    const oldSignal = mocks.api.billingApi.getOrganizationReferralCode.mock.calls[0][1]
+    mocks.selection.selectedOrganization = { id: 'org-2', name: 'Research' }
+    await renderPage()
+    expect(oldSignal.aborted).toBe(true)
+    await act(async () => resolveOldCode('7KMNP4XZQ2'))
+
+    await vi.waitFor(() => expect(referralLinkInput()?.value).toContain('referral-code=ABCD2345EF'))
+    expect(mocks.api.billingApi.getOrganizationReferralCode).toHaveBeenLastCalledWith('org-2', expect.any(AbortSignal))
   })
 
   it('lets non-owners view members without requesting outgoing invitations', async () => {

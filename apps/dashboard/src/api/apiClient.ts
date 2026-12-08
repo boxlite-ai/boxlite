@@ -5,6 +5,7 @@
  */
 
 import type { FirstRunUseCase } from '@/lib/first-run'
+import { REFERRAL_CODE_HEADER } from '@/lib/referral'
 import type {
   CiSettings,
   CiConnectInput,
@@ -152,9 +153,19 @@ export class ApiClient {
     if (response.status !== 204) throw new BoxliteError('Feature request was not confirmed')
   }
 
-  public async register(turnstileToken: string): Promise<User> {
-    return (await this.http.post<User>('/auth/register', { turnstileToken }, { ...this.v1Config(), timeout: 30_000 }))
-      .data
+  public async register(turnstileToken: string, referralCode?: string): Promise<User> {
+    const config = this.v1Config()
+    return (
+      await this.http.post<User>(
+        '/auth/register',
+        { turnstileToken },
+        {
+          ...config,
+          headers: { ...config.headers, ...(referralCode && { [REFERRAL_CODE_HEADER]: referralCode }) },
+          timeout: 30_000,
+        },
+      )
+    ).data
   }
   public async getCiRepositories(
     organization: string,
