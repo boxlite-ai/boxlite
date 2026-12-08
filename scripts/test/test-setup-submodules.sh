@@ -2,6 +2,11 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
+
+# A hook exports GIT_DIR for the checkout that runs this test. The fixture
+# repositories below must stay scratch directories, so none of the caller's
+# git variables survive.
+for name in $(env | cut -d= -f1 | grep '^GIT_' || true); do unset "$name"; done
 subject="$repo_root/scripts/setup/setup-submodules.sh"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/boxlite-submodules-test.XXXXXX")"
 
