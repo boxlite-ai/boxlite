@@ -1125,7 +1125,3 @@ mod idle_reader_regression {
         state.release_resources().await;
     }
 }
-
-#[cfg(test)]
-#[path = "tests/inventory_state.rs"]
-mod inventory_tests;

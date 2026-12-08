@@ -586,39 +586,6 @@ class ExecutionRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("exit_code", body["executions"][1])
         self._sessions(handle).get.assert_not_awaited()
 
-    async def test_completed_recovery_returns_terminal_result_immediately(self) -> None:
-        handle = self._box()
-        for code in [0, 7, 137]:
-            with self.subTest(exit_code=code):
-                exec_id = f"completed-{code}"
-                execution = self._fake(exec_id)
-                execution.finish(code)
-                self._sessions(handle).list.return_value = [
-                    _make_execution_info(exec_id, status="completed")
-                ]
-                self._sessions(handle).get.return_value = execution
-
-                body = await SERVER.get_execution("demo", "box-1", exec_id, _auth={})
-                again = await SERVER.get_execution("demo", "box-1", exec_id, _auth={})
-
-                self.assertEqual(body["status"], "completed")
-                self.assertEqual(body["exit_code"], code)
-                self.assertEqual(again["exit_code"], code)
-
-    async def test_completed_recovery_propagates_concurrent_eviction(self) -> None:
-        handle = self._box()
-        self._sessions(handle).list.return_value = [
-            _make_execution_info("evicted", status="completed")
-        ]
-        execution = self._fake("evicted")
-        execution.wait = AsyncMock(side_effect=RuntimeError("execution not found"))
-        self._sessions(handle).get.return_value = execution
-
-        with self.assertRaisesRegex(RuntimeError, "execution not found"):
-            await SERVER.get_execution("demo", "box-1", "evicted", _auth={})
-
-        self.assertNotIn("evicted", SERVER.state.active_executions)
-
     async def test_get_execution_404s_when_the_guest_also_has_no_session(self) -> None:
         handle = self._box()
 

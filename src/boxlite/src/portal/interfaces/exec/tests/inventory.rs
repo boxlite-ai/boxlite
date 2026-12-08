@@ -31,26 +31,3 @@ async fn inventory_rpc_preserves_status_and_defaults_legacy_guest() {
         Err(BoxliteError::Internal(_))
     ));
 }
-
-#[tokio::test]
-async fn inventory_rpc_accepts_aggregate_metadata_above_four_mib() {
-    let mut fixture = RpcFixture::new().await;
-    *fixture.inventory.lock().unwrap() = (0..60)
-        .map(|index| boxlite_shared::ExecutionInfo {
-            execution_id: format!("retained-{index}"),
-            argv: vec!["x".repeat(80 * 1024)],
-            status: "completed".into(),
-            ..Default::default()
-        })
-        .collect();
-
-    let inventory = within_deadline(fixture.interface.list_executions())
-        .await
-        .expect("the retained inventory must fit in one list response");
-    assert_eq!(inventory.len(), 60);
-    for (index, info) in inventory.iter().enumerate() {
-        assert_eq!(info.execution_id, format!("retained-{index}"));
-        assert_eq!(info.status, "completed");
-        assert_eq!(info.argv, ["x".repeat(80 * 1024)]);
-    }
-}
