@@ -5,7 +5,10 @@
 
 import { Reflector } from '@nestjs/core'
 import { GUARDS_METADATA } from '@nestjs/common/constants'
+import { ConflictException } from '@nestjs/common'
 import { BoxController } from './box.controller'
+import { BoxService } from '../services/box.service'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxAccessGuard } from '../guards/box-access.guard'
 import { AttachTicketService } from '../services/attach-ticket.service'
 import { RequiredOrganizationResourcePermissions } from '../../organization/decorators/required-organization-resource-permissions.decorator'
@@ -15,6 +18,7 @@ import { OrganizationResourcePermission } from '../../organization/enums/organiz
 function fakeRedis() {
   const store = new Map<string, string>()
   return {
+    store,
     set: async (key: string, value: string) => (store.set(key, value), 'OK'),
     getdel: async (key: string) => {
       const value = store.get(key) ?? null
@@ -25,12 +29,24 @@ function fakeRedis() {
 }
 
 function makeController() {
-  const boxService = { findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid' }) }
+  // The real admission guard, so issuance exercises the controller↔service
+  // contract the attach upgrade then relies on.
+  const boxService = {
+    findOneByIdOrName: jest
+      .fn()
+      .mockResolvedValue({ id: 'box-uuid', creationAdmission: BoxCreationAdmission.ADMITTED }),
+    assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
+  }
   // The constructor subscribes to box events on a duplicate connection.
-  const redis = { duplicate: () => ({ subscribe: jest.fn(), on: jest.fn() }) }
-  const attachTickets = new AttachTicketService(fakeRedis() as never)
-  const controller = new BoxController({} as never, boxService as never, redis as never, attachTickets)
-  return { controller, boxService, attachTickets }
+  const redis = fakeRedis()
+  const attachTickets = new AttachTicketService(redis as never)
+  const controller = new BoxController(
+    {} as never,
+    boxService as never,
+    { duplicate: () => ({ subscribe: jest.fn(), on: jest.fn() }) } as never,
+    attachTickets,
+  )
+  return { controller, boxService, attachTickets, store: redis.store }
 }
 
 describe('BoxController.createAttachTicket', () => {
@@ -71,4 +87,21 @@ describe('BoxController.createAttachTicket', () => {
 
     await expect(attachTickets.consume(issued.ticket)).resolves.toMatchObject({ apiKeyHash: 'key-hash-1' })
   })
+
+  // The attach upgrade refuses unadmitted Boxes, so issuing must refuse them
+  // first: no ticket is ever minted for pending or rejected rows.
+  it.each([BoxCreationAdmission.PENDING, BoxCreationAdmission.REJECTED])(
+    'refuses a ticket for a %s box with 409 and persists nothing',
+    async (creationAdmission) => {
+      const { controller, boxService, store } = makeController()
+      boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', creationAdmission })
+      const authContext = { userId: 'user-1', organizationId: 'org-1' } as never
+
+      const attempt = controller.createAttachTicket(authContext, 'my-box', { executionId: 'exec-1' })
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException)
+      await expect(attempt).rejects.toMatchObject({ status: 409 })
+      expect(store.size).toBe(0)
+    },
+  )
 })

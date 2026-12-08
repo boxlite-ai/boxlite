@@ -24,7 +24,11 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
 
   beforeEach(async () => {
     await dataSource.query(`DROP TABLE IF EXISTS "${schema}"."box"`)
-    await dataSource.query(`CREATE TABLE "${schema}"."box" (id text PRIMARY KEY)`)
+    // `state` is a pre-existing production column; the cleanup index predicate
+    // references it, so the fixture table must carry it before up() runs.
+    await dataSource.query(
+      `CREATE TABLE "${schema}"."box" (id text PRIMARY KEY, "state" text NOT NULL DEFAULT 'started')`,
+    )
   })
 
   afterAll(async () => {
@@ -42,13 +46,42 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
 
     const rows = await runner.query(`SELECT "creationAdmission" FROM "${schema}"."box" WHERE id = 'box-1'`)
     expect(rows[0].creationAdmission).toBe('admitted')
-    await expect(runner.query(`INSERT INTO "${schema}"."box" (id, "creationAdmission") VALUES ('box-2', 'unknown')`)).rejects.toThrow()
-    const indexes = await runner.query(`SELECT indexname FROM pg_indexes WHERE schemaname = '${schema}' AND indexname = 'box_creation_admission_cleanup_idx'`)
+    await expect(
+      runner.query(`INSERT INTO "${schema}"."box" (id, "creationAdmission") VALUES ('box-2', 'unknown')`),
+    ).rejects.toThrow()
+    const indexes = await runner.query(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = '${schema}' AND indexname = 'box_creation_admission_cleanup_idx'`,
+    )
     expect(indexes).toHaveLength(1)
 
     await migration.down(runner)
-    const columns = await runner.query(`SELECT column_name FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = 'box'`)
-    expect(columns).toEqual([{ column_name: 'id' }])
+    const columns = await runner.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = 'box'`,
+    )
+    // Only the admission columns are reverted; the pre-existing state column stays.
+    expect(columns.map((row) => row.column_name)).toEqual(['id', 'state'])
+  })
+
+  it('refuses rollback while pending or rejected boxes remain', async () => {
+    const runner = dataSource.createQueryRunner()
+    const migration = new AddBoxCreationAdmission1796083200000()
+    await migration.up(runner)
+    await runner.query(`INSERT INTO "${schema}"."box" (id, "creationAdmission") VALUES ('box-pending', 'pending')`)
+
+    await expect(migration.down(runner)).rejects.toThrow(/still pending or rejected/)
+    // The refused rollback must not have dropped anything.
+    const surviving = await runner.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = 'box' AND column_name = 'creationAdmission'`,
+    )
+    expect(surviving).toHaveLength(1)
+
+    await runner.query(`UPDATE "${schema}"."box" SET "creationAdmission" = 'admitted' WHERE id = 'box-pending'`)
+    await migration.down(runner)
+    const columns = await runner.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = 'box'`,
+    )
+    expect(columns.map((row) => row.column_name)).toEqual(['id', 'state'])
+    await runner.release()
   })
 
   it('replaces an invalid index left by a cancelled concurrent build', async () => {
@@ -67,12 +100,13 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
       await builder.query("SET statement_timeout = '10s'")
       build = builder.query(`CREATE INDEX CONCURRENTLY "box_creation_admission_cleanup_idx"
         ON box ("creationAdmission", "creationAdmissionUpdatedAt")
-        WHERE "creationAdmission" <> 'admitted'`)
+        WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`)
       void build.catch(() => undefined)
       const deadline = Date.now() + 5000
       let phase: string | undefined
       while (Date.now() < deadline) {
-        phase = (await dataSource.query('SELECT phase FROM pg_stat_progress_create_index WHERE pid = $1', [pid]))[0]?.phase
+        phase = (await dataSource.query('SELECT phase FROM pg_stat_progress_create_index WHERE pid = $1', [pid]))[0]
+          ?.phase
         if (phase === 'waiting for old snapshots') break
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
