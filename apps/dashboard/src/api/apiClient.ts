@@ -41,6 +41,7 @@ import axios, { AxiosError, AxiosInstance, type AxiosRequestConfig } from 'axios
 import { BoxliteError } from './errors'
 import { couponClaimReceipt, CouponClaimUnconfirmedError, type CouponClaimReceipt } from './coupon-claim'
 import type { DomainList, HeldDomain, CustomDomain, CustomDomainList } from './domain-types'
+import type { SecretPage, SecretSpec } from './secret-types'
 import type { Checkpoint, CheckpointPage } from './checkpoint-types'
 import { readTunnelDescriptor, tunnelOperationError, TunnelRequestError, type TunnelDescriptor } from './tunnel'
 
@@ -552,6 +553,32 @@ export class ApiClient {
     // state, not an error, while the redirect navigates the page away. Reached
     // only on a successfully-started re-auth.
     return new Promise<never>(() => {})
+  }
+
+  private secretRequest(organizationId: string) {
+    if (!organizationId) throw new Error('Select an organization')
+    const config = this.v1Config()
+    return { ...config, headers: { ...config.headers, 'X-BoxLite-Organization-ID': organizationId }, timeout: 30_000 }
+  }
+
+  public async listOrganizationSecrets(organizationId: string, pageToken?: string, signal?: AbortSignal) {
+    return (
+      await this.http.get<SecretPage>('/v1/secrets', {
+        ...this.secretRequest(organizationId),
+        params: { pageSize: 100, pageToken },
+        signal,
+      })
+    ).data
+  }
+
+  public async createOrganizationSecret(organizationId: string, spec: SecretSpec) {
+    const response = await this.http.post('/v1/secrets', spec, this.secretRequest(organizationId))
+    if (response.status !== 201) throw new Error('Secret creation was not confirmed')
+  }
+
+  public async deleteOrganizationSecret(organizationId: string, id: string) {
+    const response = await this.http.delete(`/v1/secrets/${encodeURIComponent(id)}`, this.secretRequest(organizationId))
+    if (response.status !== 204) throw new Error('Secret deletion was not confirmed')
   }
 
   public async listDomains(organizationId: string): Promise<DomainList> {

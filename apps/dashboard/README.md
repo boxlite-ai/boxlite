@@ -1782,3 +1782,33 @@ and action wiring, not guest connectivity.
 ## Subscription cancellation
 
 Owners can cancel from Billing Overview or the Plans current-plan card using one shared dialog with optional feedback. See [subscription cancellation](docs/subscription-cancellation.md) for the request contract, retry behavior, release dependency and local mock review instructions.
+
+## Organization secrets
+
+Open **Infrastructure → Secrets** to manage credentials for the selected organization.
+Members with `read:secrets` can page through names and allowed hosts. Expand a row for
+its immutable ID, request header templates and guest placeholder. System
+administrators can manage organization secrets with the same access as the API.
+
+With `write:secrets`, choose **Create secret**. Give it a name of 1–64 ASCII
+letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
+asks you to correct spaces anywhere in the name before submitting. Names such
+as `registry-pull` and `registry_pull` conflict within the same organization.
+
+Enter the value in the masked field and supply at least one host and one header. For example, a template of
+`Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
+Each template takes one literal `{value}`.
+
+Closing the form, creating the secret or
+switching organizations clears the draft. Saved records show routing metadata.
+
+To remove a secret, choose **Delete** on its row and confirm the name.
+A Box that references the secret prevents removal, even while stopped. Destroy the
+referencing Box before retrying.
+
+After an interrupted creation or deletion, the Dashboard refreshes the organization's
+readable list. Check it before retrying an interrupted creation. Retrying an open
+delete confirmation targets the originally selected ID.
+
+In `start:mock`, Secrets are managed in the browser for the current session. The
+mock stores routing metadata and discards the entered credential value.
