@@ -8,7 +8,7 @@ import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
-import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { memoryMibOf } from '../utils/memory-allocation'
 
 // A chainable UPDATE query-builder stub whose terminal execute() is supplied
@@ -508,6 +508,76 @@ describe('BoxRepository.completeCreateBox', () => {
         pending: true,
       }),
     )
+  })
+})
+
+describe('BoxRepository.recoverFromCreateTimeout', () => {
+  it('recovers with one conditional statement and reports the ERROR previous state', async () => {
+    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        app_id: 'app-1',
+        environment_id: 'env-1',
+        memory_mib: 1536,
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        createdAt: new Date('2026-12-04T00:00:00Z'),
+        updatedAt,
+      },
+    ])
+
+    const box = await repo.recoverFromCreateTimeout('box123456789', '2.4.1')
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH updated_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box).toMatchObject({
+      id: 'box123456789',
+      state: BoxState.STARTED,
+      pending: false,
+      appId: 'app-1',
+      environmentId: 'env-1',
+      memoryMib: 1536,
+      updatedAt,
+    })
+    expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.ERROR, pending: true }))
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(
+      box,
+      expect.objectContaining({ state: BoxState.ERROR }),
+    )
+  })
+
+  it('binds the timeout error reason into the conditional update alongside the version', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+    await expect(repo.recoverFromCreateTimeout('box123456789', '2.4.1')).resolves.toBeNull()
+
+    expect(entityManager.createQueryBuilder).toHaveBeenCalled()
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.set).toHaveBeenCalledWith(
+      expect.objectContaining({ state: BoxState.STARTED, errorReason: null, pending: false, daemonVersion: '2.4.1' }),
+    )
+    expect(qb.where).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      }),
+    )
+  })
+
+  it('omits the daemon version from the SET clause when the job reports none', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+    await repo.recoverFromCreateTimeout('box123456789')
+
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.set).toHaveBeenCalledWith({ state: BoxState.STARTED, errorReason: null, pending: false })
   })
 })
 

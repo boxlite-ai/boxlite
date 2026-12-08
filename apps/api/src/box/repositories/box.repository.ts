@@ -33,7 +33,7 @@ import { registryProxyHost } from '../../registry/utils/registry-proxy.util'
 import { matchingCredential } from '../../registry/utils/matching-credential'
 import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
-import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -845,6 +845,65 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const returned = { ...raw, appId, environmentId, memoryMib }
     const box = this.manager.create(Box, returned)
     const previousBox = this.manager.create(Box, { ...returned, state: previousState, pending: true })
+    this.emitUpdateEvents(box, previousBox)
+    this.invalidateLookupCacheOnUpdate(box, previousBox)
+    await this.afterBoxWrite(box, previousBox)
+    return box
+  }
+
+  /**
+   * Starts a box that a startup timeout marked ERROR while its CREATE_BOX job
+   * went on to finish on the runner. One guarded statement: a box that moved on
+   * — different state, desired state, or error reason — matches nothing and
+   * answers null instead of being started from a stale decision. Events, cache
+   * invalidation, and organization activity run exactly as in
+   * completeCreateBox, because this STARTED transition is what opens the
+   * box's usage period.
+   */
+  async recoverFromCreateTimeout(boxId: string, daemonVersion?: string): Promise<Box | null> {
+    const update = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      .set({
+        state: BoxState.STARTED,
+        errorReason: null,
+        pending: false,
+        ...(daemonVersion ? { daemonVersion } : {}),
+      })
+      .where({
+        id: boxId,
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      })
+      .returning('*')
+    const [updateStatement, parameters] = update.getQueryAndParameters()
+    // RETURNING * answers in database column names, so the renamed columns are
+    // handed over explicitly before both snapshots, as in completeCreateBox.
+    // The guarded UPDATE pins the previous state to ERROR, so no previous_box
+    // CTE is needed to know it.
+    const rows: Array<
+      Partial<Box> & {
+        app_id?: string | null
+        environment_id?: string | null
+        memory_mib?: number | null
+      }
+    > = await this.manager.query(
+      `WITH updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT updated_box.* FROM updated_box`,
+      parameters,
+    )
+    if (rows.length === 0) return null
+
+    const { app_id: appId, environment_id: environmentId, memory_mib: memoryMib, ...raw } = rows[0]
+    const returned = { ...raw, appId, environmentId, memoryMib }
+    const box = this.manager.create(Box, returned)
+    const previousBox = this.manager.create(Box, { ...returned, state: BoxState.ERROR, pending: true })
     this.emitUpdateEvents(box, previousBox)
     this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)

@@ -17,7 +17,8 @@ import { Box } from '../entities/box.entity'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { ResourceType } from '../enums/resource-type.enum'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
-import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxMigrationJobReceiver, isMigrationJobType } from './box-migration-job-receiver.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
@@ -114,7 +115,7 @@ export class JobStateHandlerService {
         this.logger.debug(`CREATE_BOX job ${job.id} completed successfully, marking box ${boxId} as STARTED`)
         const box = await this.completeCreateBoxJob(boxId, updateData)
         if (!box) {
-          this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
+          await this.handleUnmatchedCreateBoxCompletion(job, updateData)
           return
         }
 
@@ -166,6 +167,70 @@ export class JobStateHandlerService {
   @WithInstrumentation('box.create_job_completion_update')
   private async completeCreateBoxJob(boxId: string, updateData: Partial<Box>): Promise<Box | null> {
     return this.boxRepository.completeCreateBox(boxId, updateData)
+  }
+
+  /**
+   * The completion whitelist only matches a pending, pre-STARTED box. A box
+   * that moved on while the runner still held the job needs a second look
+   * before the completion is dropped: two shapes are recoverable, everything
+   * else keeps the plain warn.
+   */
+  @WithInstrumentation('box.create_job_completion_cold_path')
+  private async handleUnmatchedCreateBoxCompletion(job: Job, updateData: Partial<Box>): Promise<void> {
+    const boxId = job.resourceId
+    const box = await this.boxRepository.findOne({ where: { id: boxId }, cache: false })
+    if (!box) {
+      this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
+      return
+    }
+
+    // A stalled start completed the box before this CREATE_BOX job finished.
+    // The state write already happened, so only the reported metadata may be
+    // missing: backfill it without writing state or reopening the usage period.
+    if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) {
+      if (typeof updateData.daemonVersion === 'string' && box.daemonVersion !== updateData.daemonVersion) {
+        try {
+          await this.boxRepository.update(boxId, {
+            updateData: { daemonVersion: updateData.daemonVersion },
+            entity: box,
+          })
+        } catch (error) {
+          // Another writer moved the row first; its state decision wins.
+          if (!(error instanceof BoxConflictError)) throw error
+        }
+      }
+      if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+        recordBoxJobOutcome('box.create', job.status, box, job)
+      }
+      return
+    }
+
+    // A startup timeout marked the box ERROR without cancelling its
+    // still-PENDING job, and the runner finished that job late. Recover the row
+    // with completion's statement machinery so the STARTED usage period opens.
+    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
+    if (
+      box.state === BoxState.ERROR &&
+      box.desiredState === BoxDesiredState.STARTED &&
+      box.errorReason === BOX_CREATE_TIMEOUT_ERROR_REASON &&
+      !runnerMismatch
+    ) {
+      const recovered = await this.boxRepository.recoverFromCreateTimeout(
+        boxId,
+        typeof updateData.daemonVersion === 'string' ? updateData.daemonVersion : undefined,
+      )
+      if (!recovered) {
+        this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
+        return
+      }
+      this.logger.warn(`Recovered box ${boxId} from a create timeout its CREATE_BOX job ${job.id} outlived`)
+      if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+        recordBoxJobOutcome('box.create', job.status, recovered, job)
+      }
+      return
+    }
+
+    this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
   }
 
   private async handleStartBoxJobCompletion(job: Job): Promise<void> {

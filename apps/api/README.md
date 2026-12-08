@@ -2171,8 +2171,14 @@ remain errors.
 CREATE completion uses one PostgreSQL statement to lock the eligible Box row,
 update it to `STARTED`, upsert last activity, and return both the new row and
 previous state. Cache invalidation, events, and organization activity run after the
-write. TypeORM uses Redis key prefix `typeorm:`; direct Box-cache invalidation must
-preserve that prefix and delete every current and previous lookup-key variant.
+write. A completion that matches no eligible Box re-reads the row cold: a
+create-timeout `ERROR` box whose job finished late on the runner is recovered
+through the same guarded statement (`recoverFromCreateTimeout`, pinned to the
+`Timeout while creating box` reason), and an already-`STARTED` box only gets a
+missed `daemonVersion` backfilled; destroy intent, genuine errors, and a box
+reassigned to another runner keep the plain warn. TypeORM uses Redis key prefix
+`typeorm:`; direct Box-cache invalidation must preserve that prefix and delete
+every current and previous lookup-key variant.
 
 Run `make test:apps:api TEST_FILES='box-activity.service.integration|box.repository.spec|box.service|box-state-waiter|job-state-handler|runner.service|commerce-box-limit|image-'`.
 Set the normal loopback `DB_*` variables to execute the real-PostgreSQL CTE cases;

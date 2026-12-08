@@ -9,8 +9,9 @@ import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxState } from '../enums/box-state.enum'
 import { recordBusinessEvent } from '../../common/utils/business-event.util'
-import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 
 jest.mock('../../common/utils/business-event.util', () => ({ recordBusinessEvent: jest.fn() }))
 
@@ -205,6 +206,173 @@ describe('JobStateHandlerService business events', () => {
 
     await service.handleJobCompletion(job(JobType.CREATE_BOX, JobStatus.COMPLETED))
 
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
+  })
+})
+
+describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () => {
+  beforeEach(() => jest.mocked(recordBusinessEvent).mockClear())
+
+  function completedCreateJob(daemonVersion?: string): Job {
+    const created = Object.assign(
+      new Job({
+        id: 'job-1',
+        type: JobType.CREATE_BOX,
+        status: JobStatus.COMPLETED,
+        runnerId: 'runner-1',
+        resourceType: ResourceType.BOX,
+        resourceId: 'box-1',
+      }),
+      { createdAt: new Date('2026-09-29T08:00:00.000Z'), completedAt: new Date('2026-09-29T08:00:03.000Z') },
+    )
+    if (daemonVersion) created.resultMetadata = JSON.stringify({ daemonVersion })
+    return created
+  }
+
+  function makeColdPathService(coldBox: Record<string, unknown>) {
+    const boxRepository = {
+      findOne: jest.fn().mockResolvedValue(coldBox),
+      update: jest.fn().mockResolvedValue(undefined),
+      completeCreateBox: jest.fn().mockResolvedValue(null),
+      recoverFromCreateTimeout: jest
+        .fn()
+        .mockResolvedValue({ id: 'box-1', organizationId: 'org-1', state: BoxState.STARTED }),
+    } as any
+    const redisLockProvider = { unlock: jest.fn().mockResolvedValue(undefined) } as any
+    const pullFailures = {
+      reasonFor: jest.fn(async (_box: unknown, reason: string) => reason),
+      isImageRelatedFailure: jest.fn().mockReturnValue(false),
+    } as any
+    return {
+      service: new JobStateHandlerService(boxRepository, redisLockProvider, {} as any, pullFailures, {} as any),
+      boxRepository,
+    }
+  }
+
+  // A startup-timeout marks the box ERROR while its job stays PENDING; the
+  // runner claims and finishes it later, the completion whitelist rejects the
+  // ERROR row, and without this rescue the box stays ERROR while its VM runs.
+  it('recovers a create-timeout ERROR box and records the job outcome', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      runnerId: 'runner-1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromCreateTimeout).toHaveBeenCalledWith('box-1', '2.4.1')
+    expect(recordBusinessEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'box.create', outcome: 'success', correlationId: 'box-1' }),
+    )
+  })
+
+  it('recovers without a daemon version when the job reports none', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      runnerId: 'runner-1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob())
+
+    expect(boxRepository.recoverFromCreateTimeout).toHaveBeenCalledWith('box-1', undefined)
+    expect(recordBusinessEvent).toHaveBeenCalledWith(expect.objectContaining({ name: 'box.create' }))
+  })
+
+  // The timeout fired on runner-1's box but the row now points at runner-2:
+  // recovering would mark a box started on a runner that never reported it.
+  it('skips recovery when the box was reassigned to another runner', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      runnerId: 'runner-2',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
+  })
+
+  // A stalled start beat the completion to the row. No state write, so no state
+  // events and no activity — only the metadata the completion carries.
+  it('backfills the reported daemon version onto an already-STARTED box', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      runnerId: 'runner-1',
+      daemonVersion: undefined,
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.update).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({ updateData: { daemonVersion: '2.4.1' } }),
+    )
+    expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'box.create', outcome: 'success', correlationId: 'box-1' }),
+    )
+  })
+
+  it('leaves an already-STARTED box untouched when it carries the same version', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      runnerId: 'runner-1',
+      daemonVersion: '2.4.1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.update).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).toHaveBeenCalledWith(expect.objectContaining({ name: 'box.create' }))
+  })
+
+  it('leaves a destroy-intent timeout alone', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.DESTROYED,
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      runnerId: 'runner-1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
+  })
+
+  it('leaves a non-timeout ERROR alone', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: 'Failed to create box',
+      runnerId: 'runner-1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
     expect(recordBusinessEvent).not.toHaveBeenCalled()
   })
 })

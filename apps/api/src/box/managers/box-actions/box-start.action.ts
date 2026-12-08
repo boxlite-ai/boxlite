@@ -28,6 +28,7 @@ import {
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../../utils/runner-volume-mount-options'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../../constants/box.constants'
 
 import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtualization-policy'
 
@@ -277,7 +278,7 @@ export class BoxStartAction extends BoxAction {
         }
         break
       case BoxState.CREATING: {
-        if (await this.checkTimeoutError(box, 15, 'Timeout while creating box')) {
+        if (await this.checkTimeoutError(box, 15, BOX_CREATE_TIMEOUT_ERROR_REASON)) {
           return DONT_SYNC_AGAIN
         }
         break

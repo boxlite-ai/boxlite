@@ -15,6 +15,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxEvents } from '../constants/box-events.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schemaName = `box_activity_flush_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -267,6 +268,73 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     const row = await boxes.findOneByOrFail({ id: target.id })
     expect(row.state).toBe(BoxState.CREATING)
     expect(row.pending).toBe(true)
+  })
+
+  // A startup-timeout ERROR row the runner finished late must be rescued here:
+  // the completion whitelist rejects ERROR rows, so this statement is the only
+  // thing between the box and a permanently ERROR row over a running VM.
+  it('recovers a create-timeout ERROR box to STARTED with activity and events', async () => {
+    const target = box('create-timeout-recovery')
+    target.pending = true
+    await boxes.insert(target)
+    await boxes.update(
+      { id: target.id },
+      { state: BoxState.ERROR, errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON, recoverable: false },
+    )
+    const eventEmitter = { emit: jest.fn() }
+    const repository = new BoxRepository(
+      dataSource,
+      eventEmitter as any,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { get: () => true } as any,
+    )
+
+    const recovered = await repository.recoverFromCreateTimeout(target.id, 'daemon-9')
+
+    expect(recovered).toMatchObject({
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      errorReason: null,
+      daemonVersion: 'daemon-9',
+    })
+    const row = await boxes.findOneByOrFail({ id: target.id })
+    expect(row.state).toBe(BoxState.STARTED)
+    expect(row.pending).toBe(false)
+    expect(row.errorReason).toBeNull()
+    expect(row.daemonVersion).toBe('daemon-9')
+    expect((await activity.findOneByOrFail({ boxId: target.id })).lastActivityAt).toEqual(recovered!.updatedAt)
+    expect(eventEmitter.emit).toHaveBeenCalledWith(
+      BoxEvents.STATE_UPDATED,
+      expect.objectContaining({ oldState: BoxState.ERROR, newState: BoxState.STARTED }),
+    )
+  })
+
+  it.each([
+    ['a destroy-intent box', BoxDesiredState.DESTROYED, BOX_CREATE_TIMEOUT_ERROR_REASON],
+    ['a box whose error reason is not the create timeout', BoxDesiredState.STARTED, 'Failed to create box'],
+  ])('does not recover %s', async (_label, desiredState, errorReason) => {
+    const target = box('create-timeout-ineligible')
+    target.pending = true
+    target.desiredState = desiredState
+    await boxes.insert(target)
+    await boxes.update({ id: target.id }, { state: BoxState.ERROR, errorReason, recoverable: false })
+    const eventEmitter = { emit: jest.fn() }
+    const repository = new BoxRepository(
+      dataSource,
+      eventEmitter as any,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { get: () => true } as any,
+    )
+
+    await expect(repository.recoverFromCreateTimeout(target.id, 'daemon-9')).resolves.toBeNull()
+
+    const row = await boxes.findOneByOrFail({ id: target.id })
+    expect(row.state).toBe(BoxState.ERROR)
+    expect(row.pending).toBe(true)
+    expect(row.errorReason).toBe(errorReason)
+    expect(await activity.findOneBy({ boxId: target.id })).toBeNull()
+    expect(eventEmitter.emit).not.toHaveBeenCalled()
   })
 
   it('flushes the boxes that still exist when one in the batch is gone', async () => {
