@@ -510,6 +510,9 @@ describe('BoxService stale runner state reports', () => {
         updateData: expect.objectContaining({ state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
       }),
     )
+    // The marker answers whose words the errorReason carries; a stop report
+    // carries none, so the write leaves it alone rather than clearing it.
+    expect(updateWhere.mock.calls[0][1].updateData).not.toHaveProperty('runnerReported')
   })
 
   /**
@@ -534,6 +537,11 @@ describe('BoxService stale runner state reports', () => {
           state: BoxState.ERROR,
           recoverable: true,
           errorReason: 'runtime failed',
+          // The runner's words are the origin of this failure, so the same
+          // write marks the row: the create recovery keys on the marker's
+          // false side, and a box that crashed right after start must not be
+          // resurrected by a CREATE_BOX completion arriving late.
+          runnerReported: true,
         }),
       }),
     )

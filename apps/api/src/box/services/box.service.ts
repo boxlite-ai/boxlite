@@ -1794,6 +1794,16 @@ export class BoxService {
       recoverable: false,
     }
 
+    // A runner reporting ERROR is the origin of the box's failure, so the row
+    // records the marker on the same write: the create recovery keys on its
+    // false side, and a box that crashed right after start must not be
+    // resurrected by a CREATE_BOX completion arriving late. Other transitions
+    // leave the marker alone — it answers whose words the errorReason carries,
+    // which only an error write changes here.
+    if (newState === BoxState.ERROR) {
+      updateData.runnerReported = true
+    }
+
     if (errorReason !== undefined) {
       // The runner's words, which can name the registry proxy ref it pulled.
       updateData.errorReason = withoutRegistryProxy(errorReason)
