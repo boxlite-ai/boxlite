@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-export const REFERRAL_CODE_PARAM = 'reffer-code'
+export const REFERRAL_CODE_PARAM = 'referral-code'
 export const REFERRAL_CODE_HEADER = 'X-BoxLite-Referral-Code'
 
 const REFERRAL_CODE_PATTERN = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{10}$/
