@@ -426,6 +426,13 @@ impl ImageStoreInner {
         }
         Ok(VerifiedRecheck::Valid)
     }
+
+    fn has_valid_digest_alias(&self, digest_ref: &str) -> BoxliteResult<bool> {
+        Ok(self
+            .index
+            .get_if_valid(digest_ref)?
+            .is_some_and(|cached| cached.complete))
+    }
 }
 
 // ============================================================================
@@ -910,8 +917,9 @@ impl ImageStore {
 
     /// Look up a verified local image without querying SQLite or reading blobs
     /// on a memory hit. On a miss, read the disk snapshot under a read lock,
-    /// verify layers outside the lock, and publish under a short write lock
-    /// only if no concurrent removal or layer eviction invalidated the snapshot.
+    /// verify layers outside the lock, and either publish under a write lock
+    /// (backfilling any missing digest alias) or return directly under a read
+    /// lock when the in-memory cache is full and no alias backfill is needed.
     async fn cached_manifest(
         &self,
         reference: &Reference,
@@ -959,36 +967,35 @@ impl ImageStore {
             tokio::task::yield_now().await;
 
             let digest_ref = digest_key(reference, &manifest);
-            let mut inner = if digest_ref == image_ref {
-                match self.inner.try_write() {
-                    Ok(inner) => inner,
-                    Err(_) => {
-                        let inner = self.inner.read().await;
-                        match inner.recheck_disk_hit(
-                            image_ref,
-                            &manifest,
-                            snapshot_gen,
-                            snapshot_evict_gen,
-                        )? {
-                            VerifiedRecheck::Published(cached) => return Ok(Some(cached)),
-                            VerifiedRecheck::Retry => {
-                                drop(inner);
-                                continue;
+            let mut inner = match self.inner.try_write() {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let inner = self.inner.read().await;
+                    match inner.recheck_disk_hit(
+                        image_ref,
+                        &manifest,
+                        snapshot_gen,
+                        snapshot_evict_gen,
+                    )? {
+                        VerifiedRecheck::Published(cached) => return Ok(Some(cached)),
+                        VerifiedRecheck::Retry => {
+                            drop(inner);
+                            continue;
+                        }
+                        VerifiedRecheck::Removed => return Ok(None),
+                        VerifiedRecheck::Valid => {
+                            if inner.verified.is_full()
+                                && (digest_ref == image_ref
+                                    || inner.has_valid_digest_alias(&digest_ref)?)
+                            {
+                                inner.dedup_verified_config(&mut manifest);
+                                return Ok(Some(manifest));
                             }
-                            VerifiedRecheck::Removed => return Ok(None),
-                            VerifiedRecheck::Valid => {
-                                if inner.verified.is_full() {
-                                    inner.dedup_verified_config(&mut manifest);
-                                    return Ok(Some(manifest));
-                                }
-                                drop(inner);
-                                self.inner.write().await
-                            }
+                            drop(inner);
+                            self.inner.write().await
                         }
                     }
                 }
-            } else {
-                self.inner.write().await
             };
 
             match inner.recheck_disk_hit(image_ref, &manifest, snapshot_gen, snapshot_evict_gen)? {
@@ -1000,7 +1007,7 @@ impl ImageStore {
                 VerifiedRecheck::Removed => return Ok(None),
                 VerifiedRecheck::Valid => {}
             }
-            if digest_ref != image_ref && inner.index.get_if_valid(&digest_ref)?.is_none() {
+            if digest_ref != image_ref && !inner.has_valid_digest_alias(&digest_ref)? {
                 inner.upsert(&digest_ref, &manifest)?;
             }
             inner.dedup_verified_config(&mut manifest);
@@ -8455,5 +8462,183 @@ pub(super) mod tests {
                 .verified
                 .contains_key(&extra_ref_str)
         );
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_tag_hit_reuses_valid_digest_alias_when_cache_full_under_read_lock() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        store.inner.write().await.verified = VerifiedManifestCache::new(1);
+        let warm_digest = format!("sha256:{}", "1".repeat(64));
+        let warm_ref = format!("127.0.0.1:1/acme/app@{warm_digest}");
+        seed_cached_build(&store, &warm_ref, &warm_digest).await;
+        store.pull(&warm_ref).await.unwrap();
+
+        let extra_digest = format!("sha256:{}", "7".repeat(64));
+        let tag_str = "127.0.0.1:1/acme/app:v1".to_string();
+        let digest_ref_str = format!("127.0.0.1:1/acme/app@{extra_digest}");
+        seed_cached_build(&store, &tag_str, &extra_digest).await;
+        seed_cached_build(&store, &digest_ref_str, &extra_digest).await;
+        let tag_ref: Reference = tag_str.parse().unwrap();
+
+        // Hold a read guard so `try_write()` fails and any `write().await` would deadlock.
+        let _read_guard = store.inner.read().await;
+        assert!(_read_guard.verified.is_full());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.cached_manifest(&tag_ref, &tag_str),
+        )
+        .await
+        .expect("full-cache tag lookup with valid digest alias must not block on write lock")
+        .unwrap()
+        .expect("disk hit must return verified manifest");
+
+        assert_eq!(result.manifest_digest, extra_digest);
+        assert_eq!(_read_guard.verified.len(), 1);
+        assert!(_read_guard.verified.contains_key(&warm_ref));
+        assert!(!_read_guard.verified.contains_key(&tag_str));
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_tag_hit_falls_back_to_write_lock_when_digest_alias_missing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        store.inner.write().await.verified = VerifiedManifestCache::new(1);
+        let warm_digest = format!("sha256:{}", "1".repeat(64));
+        let warm_ref = format!("127.0.0.1:1/acme/app@{warm_digest}");
+        seed_cached_build(&store, &warm_ref, &warm_digest).await;
+        store.pull(&warm_ref).await.unwrap();
+
+        let extra_digest = format!("sha256:{}", "8".repeat(64));
+        let tag_str = "127.0.0.1:1/acme/app:missing-alias".to_string();
+        let digest_ref_str = format!("127.0.0.1:1/acme/app@{extra_digest}");
+        seed_cached_build(&store, &tag_str, &extra_digest).await;
+        let tag_ref: Reference = tag_str.parse().unwrap();
+        assert!(
+            store
+                .inner
+                .read()
+                .await
+                .index
+                .get(&digest_ref_str)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut fut = std::pin::pin!(store.cached_manifest(&tag_ref, &tag_str));
+        assert!(futures::poll!(&mut fut).is_pending());
+
+        // Hold a read guard so `try_write()` fails, read-lock sees missing digest alias,
+        // and `fut` genuinely falls back to waiting on `write().await`.
+        let read_guard = store.inner.read().await;
+        assert!(read_guard.verified.is_full());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut)
+                .await
+                .is_err(),
+            "missing digest alias must block waiting on write lock when read guard is held"
+        );
+        // Write-preferring RwLock queues readers behind the waiting writer.
+        assert!(store.inner.try_read().is_err());
+        drop(read_guard);
+
+        let result = fut.await.unwrap().expect("must return manifest");
+        assert_eq!(result.manifest_digest, extra_digest);
+        let created = store
+            .inner
+            .read()
+            .await
+            .index
+            .get(&digest_ref_str)
+            .unwrap()
+            .expect("digest alias must be created under write lock");
+        assert!(created.complete);
+        assert_eq!(created.manifest_digest, extra_digest);
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_tag_hit_falls_back_to_write_lock_when_digest_alias_corrupted() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let db = Database::open(&db_path).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        store.inner.write().await.verified = VerifiedManifestCache::new(1);
+        let warm_digest = format!("sha256:{}", "1".repeat(64));
+        let warm_ref = format!("127.0.0.1:1/acme/app@{warm_digest}");
+        seed_cached_build(&store, &warm_ref, &warm_digest).await;
+        store.pull(&warm_ref).await.unwrap();
+
+        let extra_digest = format!("sha256:{}", "9".repeat(64));
+        let tag_str = "127.0.0.1:1/acme/app:corrupt-alias".to_string();
+        let digest_ref_str = format!("127.0.0.1:1/acme/app@{extra_digest}");
+        seed_cached_build(&store, &tag_str, &extra_digest).await;
+        seed_cached_build(&store, &digest_ref_str, &extra_digest).await;
+        let tag_ref: Reference = tag_str.parse().unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE image_index SET layers = 'not-json' WHERE reference = ?1",
+                    rusqlite::params![&digest_ref_str],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
+        assert!(store.inner.read().await.index.get(&digest_ref_str).is_err());
+
+        let mut fut = std::pin::pin!(store.cached_manifest(&tag_ref, &tag_str));
+        assert!(futures::poll!(&mut fut).is_pending());
+
+        // Hold a read guard so `try_write()` fails, read-lock sees corrupted digest alias,
+        // and `fut` genuinely falls back to waiting on `write().await`.
+        let read_guard = store.inner.read().await;
+        assert!(read_guard.verified.is_full());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut)
+                .await
+                .is_err(),
+            "corrupted digest alias must block waiting on write lock when read guard is held"
+        );
+        // Write-preferring RwLock queues readers behind the waiting writer.
+        assert!(store.inner.try_read().is_err());
+        drop(read_guard);
+
+        let result = fut.await.unwrap().expect("must return manifest");
+        assert_eq!(result.manifest_digest, extra_digest);
+        let repaired = store
+            .inner
+            .read()
+            .await
+            .index
+            .get(&digest_ref_str)
+            .unwrap()
+            .expect("corrupted digest alias must be repaired under write lock");
+        assert!(repaired.complete);
+        assert_eq!(repaired.manifest_digest, extra_digest);
     }
 }
