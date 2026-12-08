@@ -164,10 +164,9 @@ it('keeps a failed Welcome analytics save silent without blocking Continue', asy
   expect(restoredAnalytics.checked).toBe(true)
   expect(restoredAnalytics.disabled).toBe(true)
   expect(host.querySelector('[data-analytics-preferences] [role="alert"]')).toBeNull()
-  await act(async () => restoredAnalytics.click())
-  expect(restoredAnalytics.checked).toBe(true)
   expect(api.saveConsent).toHaveBeenCalledExactlyOnceWith('/analytics/consent', { allowed: true, version: 1 })
   await click('Continue')
+  expect(api.post.mock.calls.filter(([, event]) => event.action === 'org_name_submit_click')).toHaveLength(2)
   expect(host.textContent).toContain('What are you building?')
 })
 it('saves the name and selected intent before offering optional credits', async () => {

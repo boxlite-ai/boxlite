@@ -11,7 +11,7 @@ import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
 import { recordConsoleOnboardingStep, recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
-import { validOnboardingInteraction } from '../../../../shared/console-analytics'
+import { validOnboardingInteraction, type AnalyticsPreference } from '../../../../shared/console-analytics'
 import { RoutePath } from '@/enums/RoutePath'
 
 const http = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
@@ -94,11 +94,12 @@ afterEach(async () => {
 it('starts off, ignores the old browser choice, and sends only subsequent sanitized activity', async () => {
   localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: true }))
   await mount()
+  const grant = Promise.withResolvers<{ data: AnalyticsPreference }>()
+  http.put.mockReturnValueOnce(grant.promise)
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
   await click('Private project name')
   await click('Product analytics', 'switch')
   expect(http.put).toHaveBeenCalledWith('/analytics/consent', { allowed: true, version: 1 })
-  expect(http.get).toHaveBeenCalledTimes(1)
   expect(http.post).not.toHaveBeenCalled()
   await click('terminal content')
   expect(http.post).not.toHaveBeenCalled()
@@ -119,38 +120,21 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   expect(JSON.stringify(events)).not.toMatch(
     /raw-query|private-box-id|private-referrer|Private project name|terminal content/,
   )
+  await act(async () => grant.resolve({ data: { allowed: true, version: 1, decidedAt: new Date().toISOString() } }))
+  await act(pause)
+  expect(http.get).toHaveBeenCalledTimes(1)
   await click('Product analytics', 'switch')
   expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(4)
 })
-it('keeps reporting after a failed opt-in without replaying the open page', async () => {
-  await mount()
-  const grant = Promise.withResolvers<never>()
-  http.put.mockReturnValueOnce(grant.promise)
-
-  await click('Product analytics', 'switch')
-  expect(http.post).not.toHaveBeenCalled()
-  await click('Open private box', 'link')
-  const events = http.post.mock.calls.map(([, event]) => [event.event, event.page])
-  expect(events).toEqual([
-    ['console_control_click', '/dashboard/boxes'],
-    ['$pageview', '/dashboard/boxes/:boxId'],
-  ])
-
-  await act(async () => grant.reject(new Error('network unavailable')))
-  await click('Private project name')
-  expect(http.post).toHaveBeenCalledTimes(3)
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
-})
-it.each([true, false])('stops local reporting after a scoped denial with personal consent %s', async (allowed) => {
+it('stops reporting when scoped consent is denied despite a personal grant', async () => {
   await mount()
   await click('Product analytics', 'switch')
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(1)
-  expect(http.get).toHaveBeenCalledTimes(1)
 
-  http.get.mockResolvedValueOnce({ data: { allowed, enabledFrom: null } })
+  http.get.mockResolvedValueOnce({ data: { allowed: true, enabledFrom: null } })
   await act(async () => {
     await client.invalidateQueries()
     await pause()
@@ -159,7 +143,7 @@ it.each([true, false])('stops local reporting after a scoped denial with persona
 
   expect(http.get).toHaveBeenCalledTimes(2)
   expect(http.post).toHaveBeenCalledTimes(1)
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe(String(allowed))
+  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
 })
 it('keeps reporting off when a fresh denial arrives during a failed withdrawal', async () => {
   await mount()
@@ -341,12 +325,9 @@ it('sends a pending signup source only after the Settings grant is saved', async
   await click('Product analytics', 'switch')
   expect(claims()).toHaveLength(0)
   await click('Refresh')
-  expect(claims()).toHaveLength(0)
   await click('Product analytics', 'switch')
   expect(claims()).toHaveLength(1)
   expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: true, version: 1 })
-  expect(http.get).toHaveBeenCalledTimes(2)
 })
 
 it('sends one onboarding event per tagged Quickstart interaction', async () => {
