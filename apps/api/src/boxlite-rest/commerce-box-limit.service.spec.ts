@@ -458,6 +458,8 @@ describe('CommerceBoxLimitService', () => {
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Failed to write Commerce plan catalog cache/))
     expect(get).toHaveBeenCalledTimes(2)
+    // The hung catalog write does not stop the resolved limit from being shared.
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
   })
 
   it('ignores an expired catalog cache record and fetches a fresh catalog', async () => {
@@ -549,7 +551,7 @@ describe('CommerceBoxLimitService', () => {
     ['timeout', Object.assign(new Error('timeout'), { code: 'ECONNABORTED' })],
     ['Commerce 5xx', Object.assign(new Error('unavailable'), { response: { status: 502 } })],
   ])('temporarily allows creation without caching when Commerce is unavailable due to %s', async (_label, failure) => {
-    mockCommerce(failure, { data: {} })
+    mockCommerce(failure, {})
     const { service, redis } = makeService()
     const warn = jest.spyOn((service as unknown as { logger: { warn: (message: string) => void } }).logger, 'warn')
 
@@ -559,11 +561,11 @@ describe('CommerceBoxLimitService', () => {
   })
 
   it.each([
-    ['Commerce 4xx', Object.assign(new Error('unauthorized'), { response: { status: 401 } }), { data: {} }],
-    ['empty catalog', { data: [] }, { data: {} }],
-    ['invalid catalog', { data: [{ id: 'starter', concurrencyLimit: -1 }] }, { data: {} }],
-    ['invalid organization response', { data: catalog }, { data: { plan: null } }],
-    ['unexpected no-plan fields', { data: catalog }, { data: { subscription: null } }],
+    ['Commerce 4xx', Object.assign(new Error('unauthorized'), { response: { status: 401 } }), {}],
+    ['empty catalog', [], {}],
+    ['invalid catalog', [{ id: 'starter', concurrencyLimit: -1 }], {}],
+    ['invalid organization response', catalog, { plan: null }],
+    ['unexpected no-plan fields', catalog, { subscription: null }],
   ])('fails closed for %s', async (_label, catalogResult, organizationResult) => {
     mockCommerce(catalogResult, organizationResult)
 
