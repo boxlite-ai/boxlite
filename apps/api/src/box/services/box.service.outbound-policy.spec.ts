@@ -32,7 +32,7 @@ describe('BoxService outbound policy replacement', () => {
     await service.setOutboundNetwork('mybox', policy, 'org1')
 
     expect(service.findOneByIdOrName).toHaveBeenCalledWith('mybox', 'org1')
-    expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', policy, expect.any(Function), undefined)
+    expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', policy, expect.any(Function))
     expect(runnerService.findOne).toHaveBeenCalledWith('runner1')
     expect(send).toHaveBeenCalledWith('initial', { revision: 'candidate-b', policy })
   })
@@ -44,7 +44,7 @@ describe('BoxService outbound policy replacement', () => {
     await service.setOutboundNetwork('box1', { mode: 'enabled', allow_net: [' example.com '] }, 'org1')
 
     const trimmed = { mode: 'enabled', allow_net: ['example.com'] }
-    expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', trimmed, expect.any(Function), undefined)
+    expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', trimmed, expect.any(Function))
     expect(send).toHaveBeenCalledWith('initial', { revision: 'candidate-b', policy: trimmed })
   })
 

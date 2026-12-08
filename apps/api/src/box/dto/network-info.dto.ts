@@ -18,7 +18,7 @@ export class OutboundNetworkResponseDto {
   mode: NetworkMode
 
   @ApiProperty({
-    description: 'Outbound allowlist in force; empty means unrestricted egress',
+    description: 'Effective outbound allowlist. When enabled, an empty list leaves egress unrestricted.',
     type: [String],
     example: ['api.openai.com', '10.0.0.0/8'],
   })
@@ -48,7 +48,10 @@ export class NetworkInfoResponseDto {
 
   static fromBox(box: Pick<Box, 'inboundEnabled' | 'outboundEnabled' | 'outboundAllowNet'>): NetworkInfoResponseDto {
     return {
-      outbound: { mode: networkMode(box.outboundEnabled), allow_net: box.outboundAllowNet ?? [] },
+      outbound: {
+        mode: networkMode(box.outboundEnabled),
+        allow_net: box.outboundEnabled ? (box.outboundAllowNet ?? []) : [],
+      },
       inbound: { mode: networkMode(box.inboundEnabled), allow_net: [] },
     }
   }

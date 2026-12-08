@@ -841,19 +841,16 @@ for storage and lifecycle details.
 | `PUT`    | `/v1[/{prefix}]/domains/{domain}/target`                  | Routes an owned full hostname to a box port using `{"type":"box","box":"<id-or-name>","port":3000}`; replaces any existing binding without declaring the port public. |
 | `DELETE` | `/v1[/{prefix}]/domains/{domain}/target`                  | Requires the full held hostname; stops routing it and keeps ownership; `204`, idempotent. |
 | `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/inbound`            | Enables or disables a box's inbound access.             |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/network/outbound` | Reads the persisted complete policy and its strong revision ETag. |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/network/outbound/status` | Compares Cloud persistence, Runtime persistence and completed backend observation; pending or uncertain state is explicit. |
-| `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/outbound` | Replaces the complete policy; optional strong `If-Match` enforces the public precondition, and success returns the confirmed revision ETag. |
+| `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/outbound` | Replaces the entire outbound policy and returns the confirmed policy body. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Replaces guest SSH configuration once; counts as activity and may auto-resume a box. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh/enable`                 | Enables saved SSH configuration on a running box; no auto-resume or activity. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Reads guest SSH status without resuming the box or counting as activity. |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Disables guest SSH on a running box; otherwise `409`. No auto-resume or activity. |
 
-Outbound policy and status reads require organization membership; writes additionally require `write:boxes` and a running Box.
-Policy GET returns configuration, while status reports completion metadata rather than probing live destination traffic.
-Public callers provide optional `If-Match`; the internal candidate-revision header is rejected.
+Read saved outbound policy in `network.outbound` from Box details as an organization member.
+Replacement requires `write:boxes` and a running Box. Each successful replacement can overwrite the previously stored policy.
 
-See the [outbound control contract](../outbound-contract.md#public-cloud-control-resources) for strong comparison, durable pending and uncertain outcomes.
+See the [outbound control contract](../outbound-contract.md#public-cloud-control-resources) for idempotency and uncertain outcomes.
 
 Execution inventory is an organization-member read, like execution status; it
 does not require `write:boxes`. Box lookup remains scoped to that organization.

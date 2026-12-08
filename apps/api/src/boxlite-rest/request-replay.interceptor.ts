@@ -145,7 +145,6 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
         void session.markUnknown().catch(logFailure)
       },
       stop,
-      identity.outboundUpdate,
     )
     cleanup = () => {
       captureCleanup()

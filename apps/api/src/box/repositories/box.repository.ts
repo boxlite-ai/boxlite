@@ -34,8 +34,8 @@ import { matchingCredential } from '../../registry/utils/matching-credential'
 import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { OutboundControl } from '../runner-adapter/outbound-control'
-import { OutboundPolicyCoordinator, OutboundPrecondition } from '../services/outbound-policy.coordinator'
-import { OutboundPolicyStore, persistedOutbound } from '../stores/outbound-policy.store'
+import { OutboundPolicyCoordinator } from '../services/outbound-policy.coordinator'
+import { OutboundPolicyStore } from '../stores/outbound-policy.store'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 
 // SQLSTATE lock_not_available — a statement waited longer than lock_timeout to
@@ -112,27 +112,17 @@ export class BoxRepository extends BaseRepository<Box> {
     })
   }
 
-  async readOutbound(id: string, organizationId: string) {
-    return persistedOutbound(await new OutboundPolicyStore(this.dataSource).read(id, organizationId))
-  }
-
-  async outboundStatus(id: string, organizationId: string, control: (box: Box) => Promise<OutboundControl>) {
-    return new OutboundPolicyCoordinator(new OutboundPolicyStore(this.dataSource), control).status(id, organizationId)
-  }
-
   /** Reserve durable intent before applying through the revision-required Runner channel. */
   async replaceOutbound(
     id: string,
     organizationId: string,
     policy: OutboundPolicy,
     control: (box: Box) => Promise<OutboundControl>,
-    matches?: OutboundPrecondition,
   ): Promise<Box> {
     const updated = await new OutboundPolicyCoordinator(new OutboundPolicyStore(this.dataSource), control).replace(
       id,
       organizationId,
       policy,
-      matches,
     )
     this.invalidateLookupCacheOnUpdate(updated, updated)
     return updated

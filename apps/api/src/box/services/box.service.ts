@@ -113,7 +113,6 @@ import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { RunnerOutboundControl } from '../runner-adapter/outbound-control'
-import { OutboundPrecondition } from './outbound-policy.coordinator'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
 import {
   AUTO_DELETE_DISABLED,
@@ -1500,34 +1499,15 @@ export class BoxService {
     }
   }
 
-  async getOutboundNetwork(boxIdOrName: string, organizationId: string) {
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    return this.boxRepository.readOutbound(box.id, organizationId)
-  }
-
-  async getOutboundStatus(boxIdOrName: string, organizationId: string) {
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    return this.boxRepository.outboundStatus(box.id, organizationId, (locked) => this.outboundControl(locked))
-  }
-
-  async setOutboundNetwork(
-    boxIdOrName: string,
-    policy: OutboundPolicy,
-    organizationId: string,
-    matches?: OutboundPrecondition,
-  ): Promise<Box> {
+  async setOutboundNetwork(boxIdOrName: string, policy: OutboundPolicy, organizationId: string): Promise<Box> {
     if (hasDisabledOutboundRules(policy.mode, policy.allow_net)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     const resolved = { ...policy, allow_net: allowNet }
-    return this.boxRepository.replaceOutbound(
-      box.id,
-      organizationId,
-      resolved,
-      (locked) => this.outboundControl(locked),
-      matches,
+    return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, (locked) =>
+      this.outboundControl(locked),
     )
   }
 

@@ -8,7 +8,6 @@ import { createHash } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
 import type { Request } from 'express'
 import { routeShape } from '../mcp/mcp-routes'
-import { parseOutboundPrecondition } from './outbound-precondition'
 
 export const REPLAY_LIFETIME = 'PT24H'
 export const REPLAY_ONLY = Symbol('replay-only')
@@ -67,7 +66,16 @@ function stable(value: unknown): string {
   return JSON.stringify(value)
 }
 
-export function replayIdentity(req: Request): { operation: string; fingerprint: string; outboundUpdate: boolean } {
+export function validateHostedOutboundHeaders(headers: Request['headers']): void {
+  if (headers['x-boxlite-outbound-revision'] !== undefined) {
+    throw new BadRequestException('Outbound candidate revisions are internal control metadata')
+  }
+  if (headers['if-match'] !== undefined) {
+    throw new BadRequestException('If-Match is not supported for hosted outbound replacement')
+  }
+}
+
+export function replayIdentity(req: Request): { operation: string; fingerprint: string } {
   const route = canonicalRoute(String(req.route?.path ?? req.path))
   const method = req.method.toUpperCase()
   const shape = routeShape(route)
@@ -78,16 +86,12 @@ export function replayIdentity(req: Request): { operation: string; fingerprint: 
         ? 'startExecution'
         : `${method} ${shape}`
   const params = Object.fromEntries(Object.entries(req.params ?? {}).filter(([key]) => key !== 'prefix'))
-  const outboundUpdate = method === 'PUT' && /^\/(?:api\/)?v1\/boxes\/\*\/network\/outbound$/.test(shape)
-  const input = [method, params, req.query, req.body]
-  if (outboundUpdate) {
-    if (req.headers['x-boxlite-outbound-revision'] !== undefined) {
-      throw new BadRequestException('Outbound candidate revisions are internal control metadata')
-    }
-    input.push(parseOutboundPrecondition(req.headers['if-match']))
+  if (method === 'PUT' && /^\/(?:api\/)?v1\/boxes\/\*\/network\/outbound$/.test(shape)) {
+    validateHostedOutboundHeaders(req.headers)
   }
-  const fingerprint = `${outboundUpdate ? 'v3' : 'v2'}:${createHash('sha256').update(stable(input)).digest('hex')}`
-  return { operation, fingerprint, outboundUpdate }
+  const input = [method, params, req.query, req.body]
+  const fingerprint = `v2:${createHash('sha256').update(stable(input)).digest('hex')}`
+  return { operation, fingerprint }
 }
 
 /** Discovery describes registered routes; it never decides whether a new write is protected. */

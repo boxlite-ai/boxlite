@@ -130,6 +130,21 @@ describe('BoxLite lifecycle policy mapper', () => {
     expect(response.auto_resume).toBe(false)
   })
 
+  it.each([false, true])('reports the effective outbound rules when outboundEnabled is %s', (enabled) => {
+    const row = new Box('us', 'legacy-policy')
+    row.id = 'box-1'
+    row.outboundEnabled = enabled
+    row.outboundAllowNet = ['saved.example']
+
+    const response = boxToBoxResponse(BoxDto.fromBox(row))
+
+    expect(response.network?.outbound).toEqual({
+      mode: enabled ? 'enabled' : 'disabled',
+      allow_net: enabled ? ['saved.example'] : [],
+    })
+    expect(row.outboundAllowNet).toEqual(['saved.example'])
+  })
+
   it('defaults auto_resume to true when missing', () => {
     const response = boxToBoxResponse({
       id: 'box-1',

@@ -24,8 +24,6 @@ describe('outbound policy HTTP authorization', () => {
   let app: INestApplication
   let jwks: Server
   let issuer: string
-  let getPolicy: jest.Mock
-  let getStatus: jest.Mock
   let setPolicy: jest.Mock
   const keys = generateKeyPairSync('rsa', { modulusLength: 2048 })
   const organizationId = 'org-1'
@@ -95,8 +93,6 @@ describe('outbound policy HTTP authorization', () => {
       },
       updateLastUsedAt: jest.fn().mockResolvedValue(undefined),
     }
-    getPolicy = jest.fn().mockResolvedValue({ revision: 'rev-a', policy: { mode: 'enabled', allow_net: [] } })
-    getStatus = jest.fn().mockResolvedValue({ application_state: 'pending', pending_revision: 'rev-b' })
     setPolicy = jest.fn().mockResolvedValue({
       outboundEnabled: false,
       outboundAllowNet: null,
@@ -108,7 +104,7 @@ describe('outbound policy HTTP authorization', () => {
       providers: [
         {
           provide: BoxService,
-          useValue: { getOutboundNetwork: getPolicy, getOutboundStatus: getStatus, setOutboundNetwork: setPolicy },
+          useValue: { setOutboundNetwork: setPolicy },
         },
         { provide: BoxStateWaiterService, useValue: {} },
         { provide: CheckpointRecoverService, useValue: {} },
@@ -165,149 +161,71 @@ describe('outbound policy HTTP authorization', () => {
     if (jwks?.listening)
       await new Promise<void>((resolve, reject) => jwks.close((error) => (error ? reject(error) : resolve())))
   })
-  beforeEach(() => {
-    getPolicy.mockClear()
-    getStatus.mockClear()
-    setPolicy.mockClear()
-  })
+  beforeEach(() => setPolicy.mockClear())
 
-  async function request(
-    method: 'GET' | 'PUT',
-    prefix = '/org-1',
+  async function replacePolicy(
+    prefix: string,
     token?: string,
-    status = false,
     headers: Record<string, string> = {},
   ): Promise<Response> {
     return fetch(
-      `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/v1${prefix}/boxes/box1/network/outbound${status ? '/status' : ''}`,
+      `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/v1${prefix}/boxes/box1/network/outbound`,
       {
-        method,
+        method: 'PUT',
         headers: {
           'content-type': 'application/json',
           ...(token ? { authorization: `Bearer ${token}` } : {}),
           ...headers,
         },
-        ...(method === 'PUT' ? { body: JSON.stringify({ mode: 'disabled' }) } : {}),
+        body: JSON.stringify({ mode: 'disabled' }),
       },
     )
   }
 
-  function expectNoDispatch(): void {
-    expect(getPolicy).not.toHaveBeenCalled()
-    expect(getStatus).not.toHaveBeenCalled()
-    expect(setPolicy).not.toHaveBeenCalled()
-  }
-
-  it('allows read-only organization keys on canonical, explicit and legacy read routes', async () => {
+  it('allows a scoped write key on canonical, explicit and legacy routes', async () => {
     for (const prefix of ['', '/org-1', '/default']) {
-      const response = await request('GET', prefix, 'outbound-read-key')
+      const response = await replacePolicy(prefix, 'outbound-write-key')
       expect(response.status).toBe(200)
-      expect(response.headers.get('etag')).toBe('"rev-a"')
-      expect(await response.json()).toEqual({ mode: 'enabled', allow_net: [] })
-      expect((await request('GET', prefix, 'outbound-read-key', true)).status).toBe(200)
-    }
-    expect(getPolicy.mock.calls).toEqual(Array.from({ length: 3 }, () => ['box1', organizationId]))
-    expect(getStatus.mock.calls).toEqual(getPolicy.mock.calls)
-    expect(setPolicy).not.toHaveBeenCalled()
-  })
-
-  it('allows a scoped write key and preserves the public conditional policy request', async () => {
-    for (const prefix of ['', '/org-1', '/default']) {
-      const response = await request('PUT', prefix, 'outbound-write-key', false, { 'if-match': '"rev-a"' })
-      expect(response.status).toBe(200)
-      expect(response.headers.get('etag')).toBe('"rev-b"')
+      expect(response.headers.get('etag') ?? '').not.toMatch(/^"/)
       expect(await response.json()).toEqual({ mode: 'disabled', allow_net: [] })
     }
-    expect(setPolicy).toHaveBeenCalledTimes(3)
-    for (const [boxId, policy, org, matches] of setPolicy.mock.calls) {
-      expect([boxId, policy, org]).toEqual(['box1', { mode: 'disabled', allow_net: [] }, organizationId])
-      expect(matches('rev-a')).toBe(true)
-      expect(matches('other')).toBe(false)
-    }
+    expect(setPolicy.mock.calls).toEqual(
+      Array.from({ length: 3 }, () => ['box1', { mode: 'disabled', allow_net: [] }, organizationId]),
+    )
   })
 
-  // This Service double captures the production predicate; PostgreSQL integration checks its mutation outcome.
-  it.each<[string, string, boolean, boolean]>([
-    ['wildcard with HTTP whitespace', ' \t*\t ', true, true],
-    ['strong list', '"old", "rev-a"', true, false],
-    ['weak current tag', 'W/"rev-a"', false, false],
-    ['quoted comma', '"rev-a,other"', false, false],
-    ['leading empty element', ', "rev-a"', true, false],
-    ['interior empty element', '"old",, "rev-a"', true, false],
-    ['trailing empty element', '"rev-a",', true, false],
-    ['empty field', '', false, false],
-    ['only empty elements', ', ,', false, false],
-  ])('delivers the %s condition through the real HTTP controller', async (_name, header, current, other) => {
-    for (const prefix of ['', '/org-1', '/default']) {
-      expect((await request('PUT', prefix, 'outbound-write-key', false, { 'if-match': header })).status).toBe(200)
-    }
-    expect(setPolicy).toHaveBeenCalledTimes(3)
-    for (const [, , , matches] of setPolicy.mock.calls) {
-      expect(matches('rev-a')).toBe(current)
-      expect(matches('other')).toBe(other)
-    }
-  })
-
-  it.each([
-    '"rev-a", broken',
-    '"rev-a"tail',
-    '"rev-a", *',
-    ', *',
-    'w/"rev-a"',
-    '\u00a0"rev-a"',
-    '"rev-a"\u00a0',
-    '"' + 'a'.repeat(8192) + '"',
-  ])('rejects malformed or oversized public condition %j before mutation', async (header) => {
-    for (const prefix of ['', '/org-1', '/default']) {
-      expect((await request('PUT', prefix, 'outbound-write-key', false, { 'if-match': header })).status).toBe(400)
-    }
-    expectNoDispatch()
-  })
-
-  it('enforces the actual permission policy for signed JWT owners, writers and read-only members', async () => {
-    for (const user of ['owner', 'writer']) expect((await request('PUT', '/org-1', jwt(user))).status).toBe(200)
-    expect((await request('GET', '/org-1', jwt('reader'))).status).toBe(200)
-    expect((await request('PUT', '/org-1', jwt('reader'))).status).toBe(403)
+  it('enforces the permission policy for signed JWT owners, writers and read-only members', async () => {
+    for (const user of ['owner', 'writer']) expect((await replacePolicy('/org-1', jwt(user))).status).toBe(200)
+    expect((await replacePolicy('/org-1', jwt('reader'))).status).toBe(403)
     expect(setPolicy).toHaveBeenCalledTimes(2)
-    expect(getPolicy).toHaveBeenCalledTimes(1)
   })
 
-  it('rejects missing, unknown and expired credentials before reading or applying policy', async () => {
+  it('rejects missing, unknown and expired credentials before applying policy', async () => {
     for (const token of [undefined, 'unknown-key', 'outbound-expired-key', jwt('writer', true)]) {
-      expect((await request('GET', '/org-1', token)).status).toBe(401)
-      expect((await request('GET', '/org-1', token, true)).status).toBe(401)
-      expect((await request('PUT', '/org-1', token)).status).toBe(401)
+      expect((await replacePolicy('/org-1', token)).status).toBe(401)
     }
-    expectNoDispatch()
+    expect(setPolicy).not.toHaveBeenCalled()
   })
 
   it('rejects read-only writes, nonmembers and machine credentials at the real guards', async () => {
-    expect((await request('PUT', '/org-1', 'outbound-read-key')).status).toBe(403)
-    for (const token of ['outbound-outsider-key', 'outbound-machine-key', jwt('outsider')]) {
-      expect((await request('GET', '/org-1', token)).status).toBe(403)
-      expect((await request('GET', '/org-1', token, true)).status).toBe(403)
-      expect((await request('PUT', '/org-1', token)).status).toBe(403)
+    for (const token of ['outbound-read-key', 'outbound-outsider-key', 'outbound-machine-key', jwt('outsider')]) {
+      expect((await replacePolicy('/org-1', token)).status).toBe(403)
     }
-    expectNoDispatch()
+    expect(setPolicy).not.toHaveBeenCalled()
   })
 
   it('rejects foreign organization routes for scoped keys and signed JWT owners', async () => {
     for (const token of ['outbound-write-key', jwt('owner')]) {
-      expect((await request('GET', '/org-other', token)).status).toBe(403)
-      expect((await request('GET', '/org-other', token, true)).status).toBe(403)
-      expect((await request('PUT', '/org-other', token)).status).toBe(403)
+      expect((await replacePolicy('/org-other', token)).status).toBe(403)
     }
-    expectNoDispatch()
+    expect(setPolicy).not.toHaveBeenCalled()
   })
 
-  it('rejects internal candidate headers even from an authorized public writer', async () => {
-    expect(
-      (
-        await request('PUT', '/org-1', 'outbound-write-key', false, {
-          'x-boxlite-outbound-revision': 'caller-controlled',
-        })
-      ).status,
-    ).toBe(400)
-    expectNoDispatch()
-  })
+  it.each([{ 'x-boxlite-outbound-revision': 'caller-controlled' }, { 'if-match': '*' }] as Record<string, string>[])(
+    'rejects unsupported headers %j from an authorized writer',
+    async (headers) => {
+      expect((await replacePolicy('/org-1', 'outbound-write-key', headers)).status).toBe(400)
+      expect(setPolicy).not.toHaveBeenCalled()
+    },
+  )
 })

@@ -94,15 +94,6 @@ export type LockedOutboundBox = {
 export class OutboundPolicyStore {
   constructor(private readonly dataSource: DataSource) {}
 
-  async read(id: string, organizationId: string): Promise<Box> {
-    const runner = this.dataSource.createQueryRunner('master')
-    try {
-      return await this.find(runner.manager, id, organizationId, false)
-    } finally {
-      await runner.release()
-    }
-  }
-
   async locked<T>(
     id: string,
     organizationId: string,
@@ -114,7 +105,7 @@ export class OutboundPolicyStore {
       await runner.connect()
       await runner.startTransaction()
       await runner.query("SET LOCAL lock_timeout = '5s'")
-      const box = await this.find(runner.manager, id, organizationId, true)
+      const box = await this.find(runner.manager, id, organizationId)
       const result = await operation({
         box,
         write: async (control, confirmed) => {
@@ -152,13 +143,13 @@ export class OutboundPolicyStore {
     }
   }
 
-  private async find(manager: EntityManager, id: string, organizationId: string, lock: boolean): Promise<Box> {
-    const query = manager
+  private async find(manager: EntityManager, id: string, organizationId: string): Promise<Box> {
+    const box = await manager
       .createQueryBuilder(Box, 'box')
       .addSelect('box.outboundControl')
       .where('box.id = :id AND box.organizationId = :organizationId', { id, organizationId })
-    if (lock) query.setLock('pessimistic_write')
-    const box = await query.getOne()
+      .setLock('pessimistic_write')
+      .getOne()
     if (!box) throw new NotFoundException('Box not found')
     persistedOutbound(box)
     return box

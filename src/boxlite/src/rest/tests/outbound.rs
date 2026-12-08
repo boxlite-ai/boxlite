@@ -217,6 +217,56 @@ async fn outbound_rest_rejects_unconfirmed_acknowledgements_and_old_peers() {
 }
 
 #[tokio::test]
+async fn outbound_rest_distinguishes_unavailable_reads_from_a_missing_box() {
+    for (body, missing_box) in [
+        (
+            r#"{"statusCode":404,"message":"Cannot GET outbound policy","error":"Not Found"}"#,
+            false,
+        ),
+        (
+            r#"{"statusCode":404,"message":"Box not found","error":"Not Found","code":"not_found"}"#,
+            true,
+        ),
+    ] {
+        let (handle, server) = peer(404, "Content-Type: application/json\r\n", body).await;
+        let snapshot_error = handle.outbound_snapshot().await.unwrap_err();
+        assert_eq!(
+            matches!(snapshot_error, BoxliteError::NotFound(_)),
+            missing_box
+        );
+        assert_eq!(
+            matches!(snapshot_error, BoxliteError::Unsupported(_)),
+            !missing_box
+        );
+        assert!(
+            server
+                .await
+                .unwrap()
+                .0
+                .starts_with("GET /v1/boxes/policy-box/network/outbound ")
+        );
+
+        let (handle, server) = peer(404, "Content-Type: application/json\r\n", body).await;
+        let status_error = handle.outbound_status().await.unwrap_err();
+        assert_eq!(
+            matches!(status_error, BoxliteError::NotFound(_)),
+            missing_box
+        );
+        assert_eq!(
+            matches!(status_error, BoxliteError::Unsupported(_)),
+            !missing_box
+        );
+        assert!(
+            server
+                .await
+                .unwrap()
+                .0
+                .starts_with("GET /v1/boxes/policy-box/network/outbound/status ")
+        );
+    }
+}
+
+#[tokio::test]
 async fn outbound_rest_snapshot_reads_policy_and_strong_etag() {
     let (handle, server) = peer(
         200,

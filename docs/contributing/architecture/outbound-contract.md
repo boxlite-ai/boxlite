@@ -94,14 +94,14 @@ Internal metadata does not become an extra field accepted by strict policy decod
 
 | Boundary | Contract |
 | --- | --- |
-| Public policy read | Return the existing policy shape and a strong ETag identifying its persisted revision. |
-| Conditional public replacement | Evaluate `If-Match` under the update lock; a false precondition returns 412 before applying the candidate. |
+| Cloud policy | Read saved configuration from Box details and submit unconditional whole-policy replacements. |
+| Local server policy | Return the existing policy shape and a strong ETag. Evaluate `If-Match` under the update lock and return 412 if the precondition fails. |
 | Internal replacement | Compare the expected current revision under the existing ownership lock, then apply the complete candidate snapshot. |
 | Applied acknowledgement | Identify the exact installed candidate; missing, malformed, stale, or mismatched identity is not success. |
 | Live status | Distinguish persisted revision, observed applied revision when available, and an explicit application state. |
 | Old backend | Reject version-aware operations explicitly rather than silently discarding metadata or using unchecked replacement. |
 
-Expose application metadata through a separate outbound status resource.
+Runner and local server status resources expose application metadata.
 A stored policy or a successful HTTP status alone does not prove that the matching snapshot is live.
 Confirmed application describes the control-plane snapshot; it is not an Internet-connectivity probe.
 
@@ -109,7 +109,7 @@ Example: connection A captures `rev-a`, which permits `api.example.com` through 
 A conditional replacement installs `rev-b`, which permits only `updates.example.com`.
 Later `api.example.com` connections are rejected before dialing, while A retains its original snapshot.
 
-An update carrying stale `If-Match: "rev-a"` receives 412 without application.
+A local server update carrying stale `If-Match: "rev-a"` receives 412 before application.
 
 ## Application and recovery
 
@@ -405,17 +405,17 @@ Proven failed persistence may reserve the previous policy with a fresh revision 
 Restoration failure preserves its own pending evidence and returns failure.
 A successful restoration repairs state but does not make the original failed replacement successful.
 
-Cloud status compares its persisted snapshot with both Runtime persistence and completed backend observation.
-GET does not reconcile pending or wait behind the writer's row lock.
+Box details shows the last committed Cloud policy. During replacement, the coordinator compares Runtime persistence and live backend state before it finalizes a pending candidate.
 
-A later mutation may finalize a completed pending candidate before checking its public precondition; stale callers then receive 412.
-An unconditional complete replacement may fence unresolved older requests through a fresh CAS.
+A later whole-policy replacement can fence unresolved older requests through a fresh internal compare-and-swap.
 
-Cloud retains earlier reservations under the Box row lock. It confirms an earlier winner only if the current Runner reports the exact policy and revision and no remaining reservation can still apply against that revision. At capacity, it can resume the current boot's latest reservation before reserving a different requested policy.
+Cloud retains earlier reservations under the Box row lock. An earlier winner must match both Runner snapshots exactly and have no remaining successor that can apply against its revision. At capacity, Cloud reconciles through that readback, or returns 409 with the unresolved reservations intact.
 
-Migration completion records the target Runner beside the existing reservations. A Box with no control record starts at revision `initial`. While the imported Box is stopped, status stays pending and policy GET returns the last committed Cloud policy.
+Migration completion records the target Runner beside the existing reservations. A Box with no control record starts at revision `initial`. While the imported Box is stopped, Box details continues to show the last committed Cloud policy.
 
-After the target starts, a conditional update can first settle a recognized imported policy using a fresh revision, or the caller can submit a complete replacement for the current Runner. A handoff with all 16 source reservations occupied can reserve one target attempt while retaining the source evidence. Exact target confirmation retires those reservations.
+After the target starts, the first whole-policy replacement can settle a recognized imported policy at a fresh revision before applying the requested policy. A handoff with all 16 source reservations occupied can reserve one target attempt while retaining the source evidence. Exact target confirmation retires those reservations.
+
+If the target acknowledges import adoption and Cloud publication fails, primary readback determines whether the new revision committed. A failed publication keeps the adopted target policy active and preserves its reservation. A direct replacement during handoff can compensate only to the exact confirmed policy that preceded its dispatch on the target Runner.
 
 Runners that advertise `revision-recovery-v1` report the boot identity for the observed policy. Recovery binds the candidate to that boot and its original expected live revision. A restart may restore the same policy revision, but the old boot's request is refused by Runtime.
 
@@ -440,39 +440,72 @@ sequenceDiagram
     end
 ```
 
+When a Box returns to a former Runner with 17 reservations, the next replacement recovers in this order.
+
+| Step | Check or state change |
+| --- | --- |
+| Read target | Read the live and persisted policy, revision, and boot from the authenticated target. Both policy views must confirm the same snapshot. |
+| Fence dispatch | An attempt from another Runner or an identified prior boot cannot apply on the current boot. A current or unknown boot on this Runner cannot authorize slot reuse. |
+| Reuse the slot | Under the Box row lock, verify the imported policy against retained evidence and replace only the overflow reservation. Bind the new candidate to the current boot and observed revision. |
+| Confirm the import | Apply the imported policy at a fresh revision and confirm that exact result before clearing the other reservations. |
+| Recover publication | Read the primary after a lost COMMIT response. Preserve the target policy and adoption reservation if the publication failed. |
+| Apply the request | Reserve and apply the requested policy against the newly confirmed revision, then commit after confirmation. |
+
 An older `revision-v1` Runner can still apply a replacement against settled state. A recovery that requires an unresolved live revision on such a Runner returns a conflict. Upgrade the Runner pool before enabling Cloud writers that need recovery, and settle retained work before downgrading.
 
 Run `make test:apps:api TEST_FILES=outbound-policy.store.integration` with loopback `DB_HOST`, `DB_PORT`, `DB_USERNAME`, and `DB_DATABASE`.
 The suite owns a temporary schema and a PostgreSQL frame proxy that disconnects before forwarding COMMIT or before forwarding its server completion.
-It combines real transactions and HTTP with a controlled Runner peer; it does not exercise a guest VM or deployed Cloud instance.
+
+It exercises the migration completion receiver with real transactions and a controlled Runner peer. Set `REDIS_HOST` and `REDIS_PORT` to exercise lost hosted replies and fresh keys through the Cloud controller and durable coordinator.
+
+Run `make test:integration:runner FILTER=TestIntegrationOutboundRecoveryAfterReturnMove` to exercise native export, import, and start across two local Runner runtimes. Both boots share the imported policy at revision `initial`, so the stale writer can only be rejected by the boot check.
 
 A real PostgreSQL trigger rejects final publication after the Runner ACK to exercise restoration and failed-restoration intent.
 Socket loss and pending/uncertain readback checks distinguish matching revisions from completed application.
 
 ### Public Cloud control resources
 
-Public policy GET returns the existing policy object with a strong revision ETag; status GET returns completion metadata separately.
-Policy PUT retains its complete-replacement body and accepts optional HTTP `If-Match`, including strong tag lists and wildcard matching.
-The coordinator allocates candidate revisions; caller-supplied internal candidate headers are rejected.
+Read saved configuration from `GET /v1/boxes/{id}` in `network.outbound`. The response can lag live application while an update is unresolved.
 
-For a disabled legacy Box, Cloud reads the effective policy as disabled with an empty `allow_net`, even if the stored row has old rules. New writes still reject a nonempty list in disabled mode.
+`PUT /v1/boxes/{id}/network/outbound` replaces the entire policy and returns the confirmed policy body without a policy ETag. Cloud rejects `If-Match` and caller-supplied internal candidate headers on this operation.
 
-Public lists ignore empty elements; an empty list matches no revision, while weak tags never satisfy strong comparison.
-Wildcard stands alone, and the complete field is validated before any matching tag can authorize a mutation.
-Only HTTP SP and HTAB count as surrounding whitespace, including on internal single-revision control resources.
+When two callers read `[a.example]`, a successful replacement with `[a.example, c.example]` after a successful replacement with `[a.example, b.example]` leaves `[a.example, c.example]`. Internal revision checks fence delayed Runner writes against the observed runtime snapshot.
 
-An idempotency key for outbound PUT binds the policy body and the normalized `If-Match` condition. A matching replay returns the original body and strong ETag without sending another update. The same key with a different condition returns 409.
+For a disabled legacy Box, Cloud reads the effective policy as disabled with an empty `allow_net`, even if the stored row has old rules. New writes reject a nonempty list in disabled mode.
 
-Outbound records whose older fingerprint did not include the precondition remain reserved until they expire. Drain writers that use the old fingerprint before changing it across replicas. Before downgrading, keep a compatible replay reader until the last newer outbound record expires under the existing 24-hour retention.
+The outbound PUT idempotency fingerprint includes its policy body. A matching retained response replays the body with no new application. A retained key with different input or a different fingerprint version returns 409.
 
-These rules follow [RFC 9110 list parsing and whitespace](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6).
+Replay records expire 24 hours after reservation. A retained unknown outcome returns `422 idempotency_outcome_unknown`; after expiry the same key starts a new replacement. To deliberately converge on a desired policy, submit a new PUT with a fresh key and use that write's result.
+
+```mermaid
+sequenceDiagram
+    participant U as Caller
+    participant A as Cloud API
+    participant R as Runner
+    U->>A: PUT policy A with key K
+    A->>R: Apply policy A
+    R-->>A: Application completes
+    Note over U,A: Reply is lost and outcome is recorded as unknown
+    U->>A: Retry policy A with retained K
+    A-->>U: Return 422
+    U->>A: PUT policy B with a fresh key
+    A->>R: Confirm and replace with policy B
+    Note over A: Replay record K expires
+    U->>A: PUT policy A with expired K
+    A->>R: Process a new replacement with policy A
+```
 
 Reads require organization membership; writes also require the existing Box write permission.
-Status describes control-state agreement and does not probe destination connectivity.
-MCP access to these outbound resources requires an API key under its OAuth default-deny policy.
+MCP access to outbound replacement requires an API key under its OAuth default-deny policy.
 
 The HTTP authorization suite runs actual API-key and signed-JWT strategies and organization guards with controlled credential, membership, Redis, and Box storage.
 It checks canonical, organization-prefixed, and legacy paths; it does not boot the production Cloud application or guest VMs.
+
+At the handoff limit of 17 reservations, a verified import can reuse the overflow slot. After reboot, the coordinator requires exact agreement between the imported policy, live state, and Runtime persistence.
+
+The replacement uses the observed revision as its expected value, including a revision assigned during Runtime compensation. Inconclusive readback leaves the reservation history intact.
+
+When a Box returns to a former Runner, reservations for a verified earlier boot can still identify the imported policy. The coordinator keeps their evidence and reuses the overflow slot only if every prior dispatch is fenced. A reservation for the current Runner with a current or unknown boot identity blocks slot reuse.
 
 ### Runtime readback and coordinator recovery
 

@@ -48,6 +48,8 @@ let effects = 0
 let quota = false
 let entered = Promise.withResolvers<void>()
 let release = Promise.withResolvers<void>()
+let lastOutbound: unknown
+let loseOutboundReply = false
 @Controller(['v1/probe/:target', 'v1/:prefix/probe/:target'])
 class ProbeController {
   @Post()
@@ -107,10 +109,14 @@ class VolumeWriteController {
   }
 
   @Put(':boxId/network/outbound')
-  replaceOutbound(@Res({ passthrough: true }) response: Response) {
-    const revision = `revision-${++effects}`
-    response.setHeader('ETag', `"${revision}"`)
-    return { mode: 'disabled', allow_net: [] }
+  replaceOutbound(@Body() policy: unknown, @Res() response: Response) {
+    effects++
+    lastOutbound = policy
+    if (loseOutboundReply) {
+      response.destroy()
+      return
+    }
+    response.json(policy)
   }
 }
 
@@ -197,7 +203,7 @@ integration('Replay HTTP contract with shared Redis', () => {
     const deadline = Date.now() + 3000
     do {
       const keys = await redis.keys(`replay:${org}:*:${digest}`)
-      if (keys.length && (await redis.hget(keys[0], 'state')) === 'complete') return
+      if (keys.length && (await redis.hget(keys[0], 'state')) === 'complete') return keys[0]
       await delay(5)
     } while (Date.now() < deadline)
     throw new Error('Response persistence did not complete')
@@ -240,42 +246,86 @@ integration('Replay HTTP contract with shared Redis', () => {
     expect(effects).toBe(before + 2)
   })
 
-  async function replaceOutbound(key: string, precondition: string, replica = 0) {
+  async function replaceOutbound(
+    key: string,
+    body: unknown = { mode: 'disabled', allow_net: [] },
+    replica = 0,
+    headers: Record<string, string> = {},
+  ) {
     return fetch(`${bases[replica]}/api/v1/boxes/box/network/outbound`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': precondition },
-      body: JSON.stringify({ mode: 'disabled', allow_net: [] }),
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, ...headers },
+      body: JSON.stringify(body),
     })
   }
 
-  it('replays the original outbound ETag across API replicas', async () => {
+  it('replays the hosted outbound body across API replicas without a policy ETag', async () => {
     const before = effects
     const key = randomUUID()
-    const original = await replaceOutbound(key, '"initial"')
-    const policy = await original.json()
+    const original = await replaceOutbound(key)
     expect(original.status).toBe(200)
-    expect(original.headers.get('etag')).toBe(`"revision-${before + 1}"`)
+    expect(original.headers.get('etag') ?? '').not.toMatch(/^"/)
+    const policy = await original.json()
     await completed(key)
 
-    const replay = await replaceOutbound(key, '"initial"', 1)
+    const replay = await replaceOutbound(key, undefined, 1)
     expect(replay.status).toBe(200)
     expect(await replay.json()).toEqual(policy)
-    expect(replay.headers.get('etag')).toBe(original.headers.get('etag'))
-    expect(effects).toBe(before + 1)
-  })
-
-  it('rejects reusing an outbound idempotency key with a different precondition', async () => {
-    const before = effects
-    const key = randomUUID()
-    const original = await replaceOutbound(key, '"initial"')
-    expect(original.status).toBe(200)
-    await original.text()
-    await completed(key)
-
-    const mismatch = await replaceOutbound(key, '"another-revision"', 1)
+    expect(replay.headers.get('etag') ?? '').not.toMatch(/^"/)
+    const refused = await replaceOutbound(key, undefined, 1, { 'If-Match': '*' })
+    expect(refused.status).toBe(400)
+    const mismatch = await replaceOutbound(key, { mode: 'enabled', allow_net: [] }, 1)
     expect(mismatch.status).toBe(409)
     expect(await mismatch.json()).toMatchObject({ code: 'idempotency_request_mismatch' })
     expect(effects).toBe(before + 1)
+  })
+
+  it('keeps a draft outbound replay key reserved without running the new write', async () => {
+    const before = effects
+    const key = randomUUID()
+    const original = await replaceOutbound(key)
+    expect(original.status).toBe(200)
+    await original.text()
+    const record = await completed(key)
+    // Shape written by the draft headerless PUT: the last input was its absent condition.
+    const draftInput = '["PUT",{"boxId":"box"},{},{"allow_net":[],"mode":"disabled"},undefined]'
+    const draftFingerprint = `v3:${createHash('sha256').update(draftInput).digest('hex')}`
+    await redis.hset(record, 'fingerprint', draftFingerprint)
+
+    const mismatch = await replaceOutbound(key, undefined, 1)
+    expect(mismatch.status).toBe(409)
+    expect(await mismatch.json()).toMatchObject({ code: 'idempotency_request_mismatch' })
+    expect(effects).toBe(before + 1)
+  })
+
+  it('fences a retained unknown outbound reply and treats the expired key as a new write', async () => {
+    const firstKey = randomUUID()
+    const firstPolicy = { mode: 'disabled', allow_net: [] }
+    const newerPolicy = { mode: 'enabled', allow_net: ['newer.example'] }
+    const before = effects
+    loseOutboundReply = true
+    try {
+      await expect(replaceOutbound(firstKey, firstPolicy)).rejects.toThrow()
+    } finally {
+      loseOutboundReply = false
+    }
+    expect(lastOutbound).toEqual(firstPolicy)
+    const retained = await replaceOutbound(firstKey, firstPolicy, 1)
+    expect(retained.status).toBe(422)
+    expect(await retained.json()).toMatchObject({ code: 'idempotency_outcome_unknown' })
+    expect(effects).toBe(before + 1)
+
+    expect((await replaceOutbound(randomUUID(), newerPolicy)).status).toBe(200)
+    expect(lastOutbound).toEqual(newerPolicy)
+    const digest = createHash('sha256').update(firstKey).digest('hex')
+    const [record] = await redis.keys(`replay:${org}:*:${digest}`)
+    expect(await redis.ttl(record)).toBeGreaterThan(23 * 60 * 60)
+    await redis.pexpire(record, 1)
+    await delay(10)
+    expect(await redis.exists(record)).toBe(0)
+    expect((await replaceOutbound(firstKey, firstPolicy, 1)).status).toBe(200)
+    expect(lastOutbound).toEqual(firstPolicy)
+    expect(effects).toBe(before + 3)
   })
 
   it('rejects unauthenticated callers, unauthorized volumes and non-JSON keyed bodies before effects', async () => {

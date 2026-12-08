@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, HttpException } from '@nestjs/common'
+import { BadRequestException, ConflictException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { Box } from '../entities/box.entity'
 import { MAX_OUTBOUND_ATTEMPTS, outboundAttempts, OutboundPending } from '../entities/outbound-control-record'
@@ -21,9 +21,14 @@ import {
   persistedOutbound,
 } from '../stores/outbound-policy.store'
 
-type Attempt = { pending: OutboundPending; previous: OutboundSnapshot; confirmed: boolean; preparing?: true }
-type Reservation = { attempt: Attempt } | { completed: Box } | { preconditionFailed: true }
-export type OutboundPrecondition = (revision: string) => boolean
+type Attempt = {
+  pending: OutboundPending
+  previous: OutboundSnapshot
+  confirmed: boolean
+  adoptingImport?: true
+  restorationPolicy?: OutboundPolicy
+}
+type Reservation = { attempt: Attempt } | { completed: Box }
 
 function samePending(left: OutboundPending | undefined, right: OutboundPending): boolean {
   return (
@@ -62,50 +67,15 @@ export class OutboundPolicyCoordinator {
     private readonly control: (box: Box) => Promise<OutboundControl>,
   ) {}
 
-  async status(
-    id: string,
-    organizationId: string,
-  ): Promise<OutboundStatus & { runtime_persisted: OutboundSnapshot; capabilities: string[] }> {
-    const box = await this.store.read(id, organizationId)
-    const persisted = persistedOutbound(box)
-    const runtime = await (await this.control(box)).status()
-    const control = outboundRecord(box)
-    const pending = control.pending
-    const unsettled = !!pending || control.handoffRunnerId !== undefined
-    const confirmed = !unsettled && completed(runtime, persisted)
-    return {
-      persisted,
-      runtime_persisted: runtime.persisted,
-      observed: runtime.observed,
-      application_state: confirmed
-        ? 'confirmed'
-        : unsettled || runtime.application_state === 'pending'
-          ? 'pending'
-          : 'uncertain',
-      ...(pending
-        ? { pending_revision: pending.candidate.revision }
-        : runtime.pending_revision
-          ? { pending_revision: runtime.pending_revision }
-          : {}),
-      capabilities: ['revision-v1'],
-    }
-  }
-
-  async replace(
-    id: string,
-    organizationId: string,
-    policy: OutboundPolicy,
-    matches?: OutboundPrecondition,
-  ): Promise<Box> {
-    return this.replaceOnce(id, organizationId, policy, matches, true)
+  async replace(id: string, organizationId: string, policy: OutboundPolicy): Promise<Box> {
+    return this.replaceOnce(id, organizationId, policy, true)
   }
 
   private async replaceOnce(
     id: string,
     organizationId: string,
     policy: OutboundPolicy,
-    matches: OutboundPrecondition | undefined,
-    canPrepare: boolean,
+    canAdoptImport: boolean,
   ): Promise<Box> {
     const candidate: OutboundSnapshot = { revision: randomUUID(), policy: structuredClone(policy) }
     if (!validOutboundSnapshot(candidate)) throw new BadRequestException('Invalid outbound policy')
@@ -118,29 +88,63 @@ export class OutboundPolicyCoordinator {
       const runtime = await control.status()
       if (runtime.recovery && !runtime.boot_id)
         throw new ConflictException('Runner has no current outbound boot identity')
-      let previousAttempts = outboundAttempts(record).filter(
-        (attempt) =>
-          !runtime.boot_id ||
-          !attempt.bootId ||
-          attempt.runnerId !== locked.box.runnerId ||
-          attempt.bootId === runtime.boot_id,
+      let previousAttempts = outboundAttempts(record)
+      const fencedByBoot = (attempt: OutboundPending): boolean =>
+        attempt.runnerId === locked.box.runnerId &&
+        !!runtime.boot_id &&
+        !!attempt.bootId &&
+        attempt.bootId !== runtime.boot_id
+      const confirmed = previousAttempts.find(
+        (attempt) => attempt.runnerId === locked.box.runnerId && completed(runtime, attempt.candidate),
       )
-      // Leave room for one target reservation while the source evidence remains intact.
-      const hasHandoffSlot =
-        handoff === locked.box.runnerId &&
-        previousAttempts.length === MAX_OUTBOUND_ATTEMPTS &&
-        previousAttempts.every((attempt) => attempt.runnerId !== locked.box.runnerId)
       if (
-        matches &&
-        canPrepare &&
-        handoff === locked.box.runnerId &&
-        (previousAttempts.length < MAX_OUTBOUND_ATTEMPTS || hasHandoffSlot) &&
-        previousAttempts.every((attempt) => attempt.runnerId !== locked.box.runnerId) &&
+        confirmed &&
+        !previousAttempts.some(
+          (attempt) =>
+            attempt.runnerId === locked.box.runnerId &&
+            !fencedByBoot(attempt) &&
+            attempt.expected === confirmed.candidate.revision,
+        )
+      ) {
+        previous = confirmed.candidate
+        await locked.write({ version: 1, revision: previous.revision }, previous)
+        handoff = undefined
+        previousAttempts = []
+      } else if (!handoff && completed(runtime, previous)) {
+        previousAttempts = previousAttempts.filter((attempt) => !fencedByBoot(attempt))
+      }
+
+      const onHandoffTarget = handoff === locked.box.runnerId
+      const fencedAtTarget = (attempt: OutboundPending): boolean =>
+        attempt.runnerId !== locked.box.runnerId || fencedByBoot(attempt)
+      const allDispatchesFenced = previousAttempts.every(fencedAtTarget)
+      // Leave room for one target reservation while the source evidence remains intact.
+      const hasHandoffSlot = onHandoffTarget && previousAttempts.length === MAX_OUTBOUND_ATTEMPTS && allDispatchesFenced
+      const initialImport =
+        allDispatchesFenced &&
         runtime.persisted.revision === 'initial' &&
-        completed(runtime, runtime.persisted) &&
         [previous, ...previousAttempts.map((attempt) => attempt.candidate)].some((known) =>
           sameOutboundPolicy(known.policy, runtime.persisted.policy),
         )
+      const overflow =
+        onHandoffTarget && previousAttempts.length === MAX_OUTBOUND_ATTEMPTS + 1 ? record.pending : undefined
+      const priorOwnerEntries = overflow ? previousAttempts.slice(0, -1) : previousAttempts
+      const reuseOverflow =
+        overflow &&
+        runtime.recovery &&
+        runtime.boot_id &&
+        allDispatchesFenced &&
+        (initialImport ||
+          (fencedByBoot(overflow) && sameOutboundPolicy(overflow.candidate.policy, runtime.persisted.policy)))
+      const prepareInitialImport =
+        initialImport &&
+        (previousAttempts.length < MAX_OUTBOUND_ATTEMPTS || hasHandoffSlot) &&
+        !sameOutboundSnapshot(runtime.persisted, previous)
+      if (
+        canAdoptImport &&
+        onHandoffTarget &&
+        completed(runtime, runtime.persisted) &&
+        (reuseOverflow || prepareInitialImport)
       ) {
         const imported = { ...candidate, policy: runtime.persisted.policy }
         if (validOutboundSnapshot(imported)) {
@@ -150,48 +154,20 @@ export class OutboundPolicyCoordinator {
             runnerId: locked.box.runnerId,
             ...(runtime.boot_id ? { bootId: runtime.boot_id } : {}),
           }
-          await locked.write({ ...record, pending, earlier: previousAttempts })
-          return { attempt: { pending, previous, confirmed: false, preparing: true } }
+          await locked.write({ ...record, pending, earlier: priorOwnerEntries })
+          return { attempt: { pending, previous, confirmed: false, adoptingImport: true } }
         }
       }
       let expected = previous.revision
-      if (previousAttempts.length) {
-        const ownerAttempts = previousAttempts.filter((attempt) => attempt.runnerId === locked.box.runnerId)
-        const confirmed = ownerAttempts.find((attempt) => completed(runtime, attempt.candidate))
-        if (confirmed && !ownerAttempts.some((attempt) => attempt.expected === confirmed.candidate.revision)) {
-          previous = confirmed.candidate
-          await locked.write({ version: 1, revision: previous.revision }, previous)
-          handoff = undefined
-          previousAttempts = []
-          expected = previous.revision
-        } else {
-          if (matches || !runtime.observed)
-            throw new ConflictException('Outbound application is unresolved; retry a complete update')
-          // The next CAS fences a delayed request; observing its old expected revision alone never clears pending.
-          expected = runtime.observed.revision
-        }
-      }
-      if (matches && (handoff || (runtime.recovery && !completed(runtime, previous)))) {
-        throw new ConflictException('Outbound application is unresolved; retry a complete update')
-      }
-      if (matches && !matches(previous.revision)) return { preconditionFailed: true }
-      if (!matches && (handoff || runtime.recovery)) {
+      if (previousAttempts.length || handoff || runtime.recovery) {
         if (!runtime.observed) throw new ConflictException('Runner has no current outbound observation')
+        // The next CAS fences a delayed request; observing its old expected revision alone never clears pending.
         expected = runtime.observed.revision
       }
       if (!runtime.recovery && (previousAttempts.length || handoff) && !completed(runtime, runtime.persisted)) {
         throw new ConflictException('Runner lacks outbound recovery for an unresolved revision')
       }
       if (previousAttempts.length >= MAX_OUTBOUND_ATTEMPTS && !hasHandoffSlot) {
-        const latest = record.pending
-        if (
-          canPrepare &&
-          latest?.bootId &&
-          latest.bootId === runtime.boot_id &&
-          latest.runnerId === locked.box.runnerId
-        ) {
-          return { attempt: { pending: latest, previous, confirmed: false, preparing: true } }
-        }
         throw new ConflictException('Outbound attempts need reconciliation before dispatch')
       }
       const next: OutboundPending = {
@@ -207,15 +183,19 @@ export class OutboundPolicyCoordinator {
         ...(previousAttempts.length ? { earlier: previousAttempts } : {}),
         ...(handoff ? { handoffRunnerId: handoff } : {}),
       })
-      return { attempt: { pending: next, previous, confirmed: false } }
+      // During handoff, only the target's confirmed predecessor can authorize compensation.
+      const restorationPolicy = !handoff
+        ? previous.policy
+        : runtime.persisted.revision === expected && completed(runtime, runtime.persisted)
+          ? runtime.persisted.policy
+          : undefined
+      return { attempt: { pending: next, previous, confirmed: false, restorationPolicy } }
     })
-    if ('preconditionFailed' in reservation) throw new HttpException('Outbound precondition failed', 412)
     if ('completed' in reservation) return reservation.completed
     const attempt = reservation.attempt
     try {
       const result = await this.apply(id, organizationId, attempt)
-      if (!attempt.preparing || (!matches && sameOutboundPolicy(attempt.pending.candidate.policy, policy)))
-        return result
+      if (!attempt.adoptingImport || sameOutboundPolicy(attempt.pending.candidate.policy, policy)) return result
     } catch (cause) {
       if (!attempt.confirmed) throw cause
       // A missing COMMIT reply is not evidence that the candidate failed to persist.
@@ -230,9 +210,10 @@ export class OutboundPolicyCoordinator {
         requireRunning(locked.box)
         if (locked.box.runnerId !== attempt.pending.runnerId)
           throw new ConflictException('Outbound recovery runner changed')
+        if (!attempt.restorationPolicy) throw cause
         const restoration: OutboundPending = {
           expected: attempt.pending.candidate.revision,
-          candidate: { revision: randomUUID(), policy: attempt.previous.policy },
+          candidate: { revision: randomUUID(), policy: attempt.restorationPolicy },
           runnerId: locked.box.runnerId,
           ...(attempt.pending.bootId ? { bootId: attempt.pending.bootId } : {}),
         }
@@ -243,7 +224,7 @@ export class OutboundPolicyCoordinator {
         return { attempt: { pending: restoration, previous: persisted, confirmed: false } }
       })
       if ('completed' in recovery) {
-        if (!attempt.preparing || (!matches && sameOutboundPolicy(attempt.pending.candidate.policy, policy))) {
+        if (!attempt.adoptingImport || sameOutboundPolicy(attempt.pending.candidate.policy, policy)) {
           return recovery.completed
         }
       } else {
@@ -251,7 +232,7 @@ export class OutboundPolicyCoordinator {
         throw cause
       }
     }
-    return this.replaceOnce(id, organizationId, policy, matches, false)
+    return this.replaceOnce(id, organizationId, policy, false)
   }
 
   private async reserve(
