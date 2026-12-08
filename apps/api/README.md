@@ -125,8 +125,9 @@ deadline on both cached and database reads. A null deadline keeps a suspension i
 `OrganizationAccessCache` backs the HTTP guards and the WebSocket attach path with the
 same `organization:<id>` and `organization-user:<id>:<userId>` keys, JSON shapes and TTLs,
 so whichever writer landed last sets the expiry and every reader observes the same
-freshness. Organization identifiers are keyed in canonical lowercase, so a mixed-case UUID
-from a URL shares the entry its canonical form fills and invalidates; user ids stay
+freshness. Organization identifiers are keyed in canonical lowercase, so a mixed-case,
+bare or braced UUID from a URL shares the entry its canonical form fills and invalidates;
+a malformed spelling keeps its own key and fails in the loader. User ids stay
 verbatim, because PostgreSQL compares them case-sensitively. A Redis read, parse or write
 failure falls back to the database value instead of denying the request. Backfills run through `SET ... IF`
 against a per-key Redis generation counter, so a load that began before an invalidation

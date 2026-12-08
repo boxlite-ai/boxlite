@@ -41,17 +41,18 @@ export type OrganizationMembershipReference = {
   userId: string
 }
 
-// PostgreSQL reads a uuid from any of its text spellings (hyphenated, bare or
-// braced, in any case) while Redis keys are exact, so every spelling of an
-// organization identifier from a URL must share the entry its canonical form fills
-// and invalidates. Every reader and writer of `organization:<id>` goes through here.
+// Redis keys are exact while a client may spell an organization uuid hyphenated,
+// bare or in any case, so every spelling of an identifier from a URL must share
+// the entry its canonical form fills and invalidates. Only well-formed alternate
+// spellings (balanced braces, a `urn:uuid:` prefix) are normalized; anything else
+// keeps its own key and fails in the loader, as it did before the cache existed.
+// Every reader and writer of `organization:<id>` goes through here.
 const UUID_HEX = /^[0-9a-f]{32}$/
 export function canonicalOrganizationId(organizationId: string): string {
-  const hex = organizationId
-    .toLowerCase()
-    .replace(/^urn:uuid:/, '')
-    .replace(/[{}-]/g, '')
-  if (!UUID_HEX.test(hex)) return organizationId.toLowerCase()
+  const spelled = organizationId.toLowerCase()
+  const braced = spelled.startsWith('{') && spelled.endsWith('}') ? spelled.slice(1, -1) : spelled
+  const hex = braced.replace(/^urn:uuid:/, '').replace(/-/g, '')
+  if (!UUID_HEX.test(hex)) return spelled
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
