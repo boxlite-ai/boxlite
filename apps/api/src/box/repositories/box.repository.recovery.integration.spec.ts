@@ -119,11 +119,13 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
   })
 
   it('recovers a reconciliation-marked ERROR box whose CREATE_BOX job finished late', async () => {
-    // The sync error write's shape: ERROR, create intent, retryable marker,
-    // pending cleared by the invariant.
+    // The sync error write's shape: ERROR, create intent, retryable marker
+    // pair with the words kept as the control plane's, pending cleared by the
+    // invariant.
     const box = erroredBox('reconciliation', {
       errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
       recoverable: true,
+      runnerReported: false,
       runnerId: '00000000-0000-4000-8000-000000000002',
     })
     await boxes.insert(box)
@@ -135,9 +137,14 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
   })
 
   it('answers null for a reconciliation rescue on an error the runner reported', async () => {
+    // The runner's own report copied to the row, its recoverable claim intact:
+    // even a recoverable-looking failure is the runner's words, and the
+    // guarded statement must not start billing for a create the runner said
+    // failed.
     const box = erroredBox('runner-failure', {
-      errorReason: 'Failed to create box',
-      recoverable: false,
+      errorReason: 'Failed to pull image quay.io/acme/app: registry refused the pull',
+      recoverable: true,
+      runnerReported: true,
       runnerId: '00000000-0000-4000-8000-000000000002',
     })
     await boxes.insert(box)

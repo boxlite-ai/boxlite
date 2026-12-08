@@ -77,6 +77,28 @@ describe('JobStateHandlerService business events', () => {
     })
   })
 
+  // The failure copy persists whose words the reason carries: the runner's
+  // own claim travels verbatim, marker included, for the cold path to gate on.
+  it('records the runner claim and marker when a failed CREATE_BOX job is copied to the row', async () => {
+    const update = jest.fn().mockResolvedValue(undefined)
+    const service = makeService(BoxDesiredState.STARTED, update)
+
+    await service.handleJobCompletion(
+      job(
+        JobType.CREATE_BOX,
+        JobStatus.FAILED,
+        JSON.stringify({ recoverable: true, errorReason: 'pull failed: no space left on device' }),
+      ),
+    )
+
+    expect(update).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({ state: BoxState.ERROR, recoverable: true, runnerReported: true }),
+      }),
+    )
+  })
+
   it('records a completed START_BOX job as a box.start success', async () => {
     const service = makeService(BoxDesiredState.STARTED)
 
@@ -381,9 +403,10 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
 
   /**
    * A reconciliation pass hit a transient failure answering the runner and
-   * marked the box ERROR (the sync write's `recoverable` marker) without
-   * touching its still-PENDING job. The runner finished that job late: the
-   * completion is dropped unless the cold path recovers the row.
+   * marked the box ERROR (the sync write's marker pair — `recoverable`, the
+   * words kept as this control plane's) without touching its still-PENDING
+   * job. The runner finished that job late: the completion is dropped unless
+   * the cold path recovers the row.
    */
   it('recovers a reconciliation-marked ERROR box whose CREATE_BOX job finished late', async () => {
     const { service, boxRepository } = makeColdPathService({
@@ -393,6 +416,7 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
       desiredState: BoxDesiredState.STARTED,
       errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
       recoverable: true,
+      runnerReported: false,
       runnerId: 'runner-1',
     })
 
@@ -406,7 +430,29 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
   })
 
   // A create the runner itself reported failed carries the runner's claim, not
-  // the sync write's marker: the box really failed, and no completion rewrite.
+  // the sync write's marker pair: the box really failed, and no completion
+  // rewrite. The claim can even say recoverable — billing must not start.
+  it('does not recover an ERROR box a runner failure marked, even when the runner claimed recoverable', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: 'Failed to pull image quay.io/acme/app: registry refused the pull',
+      recoverable: true,
+      runnerReported: true,
+      runnerId: 'runner-1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromReconciliationError).not.toHaveBeenCalled()
+    expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
+  })
+
+  // A create the runner itself reported failed carries the runner's claim, not
+  // the sync write's marker pair: the box really failed, and no completion rewrite.
   it('does not recover an ERROR box a runner failure marked', async () => {
     const { service, boxRepository } = makeColdPathService({
       id: 'box-1',

@@ -164,6 +164,13 @@ export class Box {
   @Column({ default: false, type: 'boolean' })
   recoverable = false
 
+  // Whose words `errorReason` carries. True marks the runner's own failure
+  // report (its `recoverable` claim travels verbatim); false marks a failure
+  // this control plane hit while answering the runner. The create-completion
+  // recovery keys on the false side: a runner-reported failure never recovers.
+  @Column({ default: false, type: 'boolean' })
+  runnerReported = false
+
   @Column({
     type: 'jsonb',
     default: {},

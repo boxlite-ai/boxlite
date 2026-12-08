@@ -442,8 +442,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             // failure this control plane hit while reconciling — the transport
             // or store error answering the runner — is retryable, and a
             // CREATE_BOX job that still finishes outlives it (the completion
-            // cold path recovers the row by this marker).
+            // cold path recovers the row by these markers).
             recoverable: runnerReported ? recoverable : true,
+            runnerReported,
           }
 
           try {

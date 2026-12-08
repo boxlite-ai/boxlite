@@ -861,14 +861,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
   /**
    * Starts a box that a reconciliation pass marked ERROR while its CREATE_BOX
-   * job went on to finish on the runner. The guard is the recovery marker the
-   * sync error write records — `recoverable`, set because the failure was this
-   * control plane's (a transport or store error answering the runner), not the
-   * runner's own report of a failed create — so a create the runner really
-   * failed matches nothing and answers null.
+   * job went on to finish on the runner. The guard is the marker pair the sync
+   * error write records — `recoverable`, with the words kept as this control
+   * plane's (`runnerReported` false; a transport or store error answering the
+   * runner, not the runner's own report of a failed create) — so a create the
+   * runner really failed matches nothing and answers null, whatever it claimed.
    */
   async recoverFromReconciliationError(boxId: string, daemonVersion?: string): Promise<Box | null> {
-    return this.recoverErroredCreatedBox(boxId, { recoverable: true }, daemonVersion)
+    return this.recoverErroredCreatedBox(boxId, { recoverable: true, runnerReported: false }, daemonVersion)
   }
 
   /**
@@ -880,7 +880,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    */
   private async recoverErroredCreatedBox(
     boxId: string,
-    errorGuard: { errorReason?: string; recoverable?: boolean },
+    errorGuard: { errorReason?: string; recoverable?: boolean; runnerReported?: boolean },
     daemonVersion?: string,
   ): Promise<Box | null> {
     const update = this.manager

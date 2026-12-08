@@ -139,11 +139,15 @@ export class JobStateHandlerService {
       }
 
       this.logger.error(`CREATE_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
-      const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+      const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
       const updateData: Partial<Box> = {
         state: BoxState.ERROR,
         errorReason: (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to create box',
         recoverable,
+        // The row says whose words these are, so the completion cold path can
+        // tell a runner-reported failure from a sync error of this control
+        // plane — only the latter ever recovers.
+        runnerReported,
       }
       await this.updateCreateBoxJob(boxId, updateData, box)
       if (this.imagePullFailureService.isImageRelatedFailure(box, job.errorMessage)) {
@@ -232,14 +236,16 @@ export class JobStateHandlerService {
 
     // A reconciliation pass that hit a transient failure answering the runner
     // marked the box ERROR the same way — without touching its still-PENDING
-    // job — and the runner finished that job late. The `recoverable` marker is
-    // what the sync error write records for a failure of this control plane,
-    // so a create the runner itself reported failed (the runner's own claim)
-    // keeps the plain warn.
+    // job — and the runner finished that job late. The sync error write records
+    // those words as its own (`recoverable`, not `runnerReported`), so that
+    // marker pair is what the rescue accepts; a create the runner itself
+    // reported failed — `runnerReported`, whatever it claimed — keeps the
+    // plain warn.
     if (
       box.state === BoxState.ERROR &&
       box.desiredState === BoxDesiredState.STARTED &&
       box.recoverable === true &&
+      box.runnerReported !== true &&
       !runnerMismatch
     ) {
       const recovered = await this.boxRepository.recoverFromReconciliationError(
@@ -291,11 +297,12 @@ export class JobStateHandlerService {
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`START_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
         // A box created without starting pulls nothing until it starts.
         updateData.errorReason =
           (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to start box'
         updateData.recoverable = recoverable
+        updateData.runnerReported = runnerReported
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })
@@ -332,9 +339,10 @@ export class JobStateHandlerService {
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`STOP_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
         updateData.errorReason = errorReason || 'Failed to stop box'
         updateData.recoverable = recoverable
+        updateData.runnerReported = runnerReported
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })
@@ -365,9 +373,10 @@ export class JobStateHandlerService {
         if (box.state === BoxState.DESTROYED) return false
         this.logger.error(`DESTROY_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
         updateData.errorReason = errorReason || 'Failed to destroy box'
         updateData.recoverable = recoverable
+        updateData.runnerReported = runnerReported
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })

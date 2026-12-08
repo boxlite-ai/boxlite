@@ -2212,10 +2212,12 @@ through the same guarded statement (`recoverFromCreateTimeout`, pinned to the
 `Timeout while creating box` reason), and so is an `ERROR` box that a
 reconciliation pass marked recoverable while answering the runner transiently
 (`recoverFromReconciliationError`, guarded by the sync error write's
-`recoverable` marker), and an already-`STARTED` box only gets a missed
-`daemonVersion` backfilled; destroy intent, stop intent, errors the runner
-itself reported as failed, and a box reassigned to another runner keep the
-plain warn. TypeORM uses Redis key prefix
+`recoverable` marker with `runnerReported` false), and an already-`STARTED` box
+only gets a missed `daemonVersion` backfilled; destroy intent, stop intent, and
+a box reassigned to another runner keep the plain warn. A failure the runner
+itself reported never recovers: the box row carries the runner's words
+(`runnerReported` true, its own `recoverable` claim verbatim), and no completion
+rewrites a create the runner said failed. TypeORM uses Redis key prefix
 `typeorm:`; direct Box-cache invalidation must preserve that prefix and delete
 every current and previous lookup-key variant, one DEL per key through a
 pipeline so the batch stays Redis-Cluster safe.

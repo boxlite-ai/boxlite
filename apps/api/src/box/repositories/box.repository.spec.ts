@@ -605,9 +605,11 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
     expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(box, expect.objectContaining({ state: BoxState.ERROR }))
   })
 
-  // The guard is the recovery marker the sync error write records, not an
+  // The guard is the recovery marker pair the sync error write records —
+  // `recoverable` with the words kept as this control plane's — not an
   // errorReason: a reconciliation failure of the control plane is retryable,
-  // while a create the runner reported failed is not rewritable here.
+  // while a create the runner reported failed is not rewritable here, even
+  // when the runner claimed its own failure recoverable.
   it('binds the recoverable marker into the conditional update alongside the version', async () => {
     const { repo, entityManager, query } = makeRepository(jest.fn())
     query.mockResolvedValue([])
@@ -623,6 +625,7 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
         state: BoxState.ERROR,
         desiredState: BoxDesiredState.STARTED,
         recoverable: true,
+        runnerReported: false,
       }),
     )
     expect(qb.where).not.toHaveBeenCalledWith(expect.objectContaining({ errorReason: expect.anything() }))
