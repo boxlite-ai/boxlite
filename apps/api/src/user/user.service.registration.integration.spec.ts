@@ -8,9 +8,17 @@ import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter'
 import { Test, TestingModule } from '@nestjs/testing'
 import { getRepositoryToken } from '@nestjs/typeorm'
+import type { Response } from 'express'
 import { DataSource } from 'typeorm'
+import { JwtStrategy } from '../auth/jwt.strategy'
+import type { LoginEventRecorder } from '../auth/login-event.recorder'
+import type { RegistrationRequest } from '../auth/registration-jwt.guard'
+import { RegistrationController } from '../auth/registration.controller'
+import { RegistrationService } from '../auth/registration.service'
+import type { TurnstileService } from '../auth/turnstile.service'
 import { RedisLockProvider } from '../box/common/redis-lock.provider'
 import { BoxRepository } from '../box/repositories/box.repository'
+import { CommerceInternalClient } from '../commerce/commerce-internal.client'
 import { Context } from '../common/context/context'
 import { CustomNamingStrategy } from '../common/utils/naming-strategy.util'
 import { TypedConfigService } from '../config/typed-config.service'
@@ -26,7 +34,6 @@ import { RegionService } from '../region/services/region.service'
 import { SystemRole } from './enums/system-role.enum'
 import { UserCreatedEvent } from './events/user-created.event'
 import { User } from './user.entity'
-import { CommerceInternalClient } from '../commerce/commerce-internal.client'
 import { UserService } from './user.service'
 
 const integration = process.env.DB_HOST ? describe : describe.skip
@@ -122,6 +129,70 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
       })
       expect(await organizations.findOneByOrFail({ id: other.id })).toMatchObject({ referredByOrganizationId: null })
       expect(invitingOrganization).toMatchObject({ referredByOrganizationId: null })
+    })
+
+    it.each([
+      ['ordinary', false],
+      ['Turnstile', true],
+    ])('records the referral from the %s registration entry point', async (_mode, protectedRegistration) => {
+      const organizations = db.getRepository(Organization)
+      const inviter = await service.create({ id: 'inviter', name: 'Inviter' }, Context.user())
+      const invitingOrganization = await organizations.findOneByOrFail({ createdBy: inviter.id })
+      resolveReferralCode.mockResolvedValueOnce(invitingOrganization.id)
+
+      const identity = { sub: 'auth0|invitee', name: 'Invitee', email: 'invitee@gmail.com', email_verified: true }
+      const headers = new Headers({ 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' })
+      const request = {
+        get: (name: string) => headers.get(name) ?? undefined,
+        registrationIdentity: identity,
+      } as unknown as RegistrationRequest
+      const config = {
+        get: (key: string) => key === 'turnstile' && protectedRegistration,
+        getOrThrow: () => undefined,
+      } as unknown as TypedConfigService
+      const loginEvents = { recordFirstUse: jest.fn() } as unknown as LoginEventRecorder
+      const jwt = new JwtStrategy(
+        {
+          issuer: 'https://issuer.example.test/',
+          audience: 'boxlite-api',
+          jwksUri: 'https://issuer.example.test/jwks',
+        },
+        service,
+        config,
+        loginEvents,
+      )
+
+      if (protectedRegistration) {
+        await expect(jwt.validate(request, identity)).rejects.toMatchObject({
+          response: { code: 'registration_required' },
+        })
+        expect(await db.getRepository(User).existsBy({ id: identity.sub })).toBe(false)
+        const verify = jest.fn()
+        const registration = new RegistrationService(
+          service,
+          { verify } as unknown as TurnstileService,
+          config,
+          loginEvents,
+        )
+        const response = { status: jest.fn() } as unknown as Response
+        await new RegistrationController(registration).register(request, { turnstileToken: 'challenge' }, response)
+        expect(verify).toHaveBeenCalledWith('challenge')
+        expect(response.status).toHaveBeenCalledWith(201)
+      } else {
+        await expect(jwt.validate(request, identity)).resolves.toMatchObject({ userId: identity.sub })
+      }
+
+      expect(resolveReferralCode).toHaveBeenCalledTimes(1)
+      expect(resolveReferralCode).toHaveBeenCalledWith('7KMNP4XZQ2')
+      const owner = await db.getRepository(OrganizationUser).findOneByOrFail({
+        userId: identity.sub,
+        isDefaultForUser: true,
+        role: OrganizationMemberRole.OWNER,
+      })
+      expect(await organizations.findOneByOrFail({ id: owner.organizationId })).toMatchObject({
+        createdBy: identity.sub,
+        referredByOrganizationId: invitingOrganization.id,
+      })
     })
 
     it('rejects a duplicate ID with 409 without changing the user or emitting another creation event', async () => {

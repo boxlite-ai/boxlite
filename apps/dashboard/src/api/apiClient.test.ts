@@ -423,6 +423,21 @@ describe('ApiClient registration', () => {
       data: JSON.stringify({ turnstileToken: 'challenge-token' }),
       headers: { Authorization: 'Bearer renewed-token' },
     })
+    expect(requests[0].headers.has('X-BoxLite-Referral-Code')).toBe(false)
+  })
+
+  it('adds the referral header to the authenticated Turnstile request', async () => {
+    const requests: any[] = []
+    const api = await makeClient(vi.fn(), 201, {}, requests)
+    await api.register('challenge-token', '7KMNP4XZQ2')
+
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({
+      method: 'post',
+      url: '/auth/register',
+      data: JSON.stringify({ turnstileToken: 'challenge-token' }),
+      headers: { Authorization: 'Bearer tok', 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' },
+    })
   })
 
   it.each([
@@ -432,6 +447,8 @@ describe('ApiClient registration', () => {
     [403, 'turnstile_verification_failed'],
     [503, 'turnstile_unavailable'],
     [503, 'registration_rate_limit_unavailable'],
+    [422, 'invalid_referral_code'],
+    [503, 'referral_unavailable'],
   ])('preserves %i/%s without restarting authentication', async (status, code) => {
     const onUnauthorized = vi.fn()
     const api = await makeClient(onUnauthorized, Number(status), { code, message: 'Please retry' })
