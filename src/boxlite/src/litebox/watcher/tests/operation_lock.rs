@@ -46,7 +46,7 @@ async fn watched_box_with_policy(removes: bool) -> (tempfile::TempDir, Arc<BoxIm
     };
     let locker = runtime
         .lock_manager
-        .retain(bx.state.read().lock_id.unwrap())
+        .retrieve(bx.state.read().lock_id.unwrap())
         .unwrap();
     let watcher = BoxWatcher::new(&bx, BoxRun { pid, started_at }, None, locker, None);
     (home, bx, watcher)
@@ -388,11 +388,26 @@ async fn exit_cleanup_survives_dropping_all_box_handles() {
     let (_home, bx, mut watcher) = watched_box_with_policy(true).await;
     let runtime = bx.runtime.clone();
     let id = bx.id().clone();
+    let home = bx.config.box_home.clone();
+    std::fs::create_dir_all(&home).unwrap();
+    let competing = runtime.lock_manager.retrieve(watcher.locker.id()).unwrap();
+    let held = LockGuard::new(competing.as_ref());
     let weak = Arc::downgrade(&bx);
     drop(bx);
     assert!(weak.upgrade().is_none(), "watcher retained the box facade");
-    watcher.on_shim_exit().await;
+
+    let mut exit = Box::pin(watcher.on_shim_exit());
+    assert!(futures::poll!(&mut exit).is_pending());
+    assert_eq!(
+        runtime.box_manager.update_box(&id).unwrap().status,
+        BoxStatus::Running
+    );
+    assert!(home.is_dir());
+
+    drop(held);
+    timeout(Duration::from_secs(5), exit).await.unwrap();
     assert!(runtime.box_manager.box_by_id(&id).unwrap().is_none());
+    assert!(!home.exists());
     assert_eq!(
         runtime
             .runtime_metrics
@@ -437,7 +452,7 @@ async fn health_delivery_and_repeated_exit_use_the_box_facade() {
             run,
             BoxEvent::Exited {
                 health_checked: false,
-                admission: watcher.locker.acquire().await,
+                admission: LockGuard::new_async(watcher.locker.as_ref()).await,
             },
         )
         .await
@@ -484,64 +499,4 @@ async fn retained_handle_stop_preserves_unrelated_missing_state() {
         matches!(bx.stop().await, Err(BoxliteError::NotFound(_))),
         "separate removal without completed auto-removal must remain visible"
     );
-}
-
-#[tokio::test]
-async fn watcher_waits_for_rebuilt_lock_before_committing_exit() {
-    let (_home, bx, mut watcher) = watched_box_with_policy(true).await;
-    std::fs::create_dir_all(&bx.config.box_home).unwrap();
-    let id = watcher.locker.id();
-    bx.runtime.lock_manager.free(id).unwrap();
-    let replacement = bx.runtime.lock_manager.allocate_and_retrieve(id).unwrap();
-    // Blocking acquisition exercises flock independently of the runtime's local queue.
-    let held = LockGuard::new(replacement.as_ref());
-    let path = bx.runtime.layout.locks_dir().join(id.to_string());
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400)).unwrap();
-    let mut exit = Box::pin(watcher.on_shim_exit());
-
-    assert!(
-        futures::poll!(&mut exit).is_pending(),
-        "exit bypassed the rebuilt lock"
-    );
-    assert_eq!(
-        bx.runtime.box_manager.update_box(bx.id()).unwrap().status,
-        BoxStatus::Running
-    );
-    assert!(bx.config.box_home.is_dir());
-    drop(held);
-    timeout(Duration::from_secs(5), exit).await.unwrap();
-    assert!(bx.runtime.box_manager.box_by_id(bx.id()).unwrap().is_none());
-    assert!(!bx.config.box_home.exists());
-}
-
-#[tokio::test]
-async fn watcher_rechecks_rebuilt_lock_after_waiting_for_disk() {
-    let (_home, bx, mut watcher) = watched_box_with_policy(true).await;
-    std::fs::create_dir_all(&bx.config.box_home).unwrap();
-    let disk = bx.disk_locker().unwrap();
-    let held_disk = LockGuard::new_async(disk.as_ref()).await;
-    let id = watcher.locker.id();
-    let mut exit = Box::pin(watcher.on_shim_exit());
-    assert!(futures::poll!(&mut exit).is_pending());
-    assert_eq!(
-        bx.runtime.box_manager.update_box(bx.id()).unwrap().status,
-        BoxStatus::Stopped
-    );
-
-    bx.runtime.lock_manager.free(id).unwrap();
-    assert_eq!(bx.runtime.lock_manager.allocate().unwrap(), id);
-    let replacement = bx.runtime.lock_manager.retrieve(id).unwrap();
-    let held = LockGuard::new_async(replacement.as_ref()).await;
-    drop(held_disk);
-    assert!(
-        futures::poll!(&mut exit).is_pending(),
-        "cleanup bypassed the rebuilt lock"
-    );
-    assert!(bx.runtime.box_manager.box_by_id(bx.id()).unwrap().is_some());
-    assert!(bx.config.box_home.is_dir());
-    drop(held);
-    timeout(Duration::from_secs(5), exit).await.unwrap();
-    assert!(bx.runtime.box_manager.box_by_id(bx.id()).unwrap().is_none());
-    assert!(!bx.config.box_home.exists());
 }

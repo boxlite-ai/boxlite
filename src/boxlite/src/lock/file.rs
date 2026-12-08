@@ -3,15 +3,15 @@
 //! This implementation uses flock(2) for actual locking and file existence
 //! for allocation tracking. It is multiprocess-safe and suitable for production use.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-use super::{LockGates, LockId, LockManager, Locker, RetainedLock};
+use super::{LockGates, LockId, LockManager, Locker};
 use super::{lock_already_allocated, lock_not_allocated, lock_not_found};
 
 /// File-based lock manager for cross-process locking.
@@ -44,8 +44,6 @@ pub struct FileLockManager {
     allocated: RwLock<HashSet<LockId>>,
     alloc_lock: Mutex<()>,
     gates: LockGates,
-    // Active watcher handles follow reallocations of their ID in this manager.
-    retained: Mutex<HashMap<LockId, Weak<RetainedLock>>>,
 }
 
 impl FileLockManager {
@@ -85,7 +83,6 @@ impl FileLockManager {
             allocated: RwLock::new(allocated),
             alloc_lock: Mutex::new(()),
             gates: LockGates::default(),
-            retained: Mutex::default(),
         })
     }
 
@@ -112,46 +109,6 @@ impl FileLockManager {
         self.lock_dir.join(id.0.to_string())
     }
 
-    fn retained(&self, id: LockId) -> Option<Arc<RetainedLock>> {
-        let mut retained = self.retained.lock().unwrap();
-        let active = retained.get(&id)?.upgrade();
-        if active.is_none() {
-            retained.remove(&id);
-        }
-        active
-    }
-
-    fn locker(&self, id: LockId, file: File) -> Arc<dyn Locker> {
-        Arc::new(FileLock {
-            id,
-            file,
-            gate: self.gates.get(id),
-        })
-    }
-
-    fn open_locker(&self, id: LockId) -> BoxliteResult<Arc<dyn Locker>> {
-        let path = self.lock_path(id);
-
-        // Open the lock file
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    lock_not_found(id)
-                } else {
-                    BoxliteError::Storage(format!(
-                        "failed to open lock file {}: {}",
-                        path.display(),
-                        e
-                    ))
-                }
-            })?;
-
-        Ok(self.locker(id, file))
-    }
-
     /// Find the next available lock ID.
     fn next_available_id(&self) -> LockId {
         let allocated = self.allocated.read().unwrap();
@@ -160,19 +117,6 @@ impl FileLockManager {
             id = id.checked_add(1).expect("lock ID overflow");
         }
         LockId(id)
-    }
-}
-
-impl super::RuntimeLockManager for FileLockManager {
-    fn retain(&self, id: LockId) -> BoxliteResult<Arc<RetainedLock>> {
-        let _allocation = self.alloc_lock.lock().unwrap();
-        let mut retained = self.retained.lock().unwrap();
-        if let Some(active) = retained.get(&id).and_then(Weak::upgrade) {
-            return Ok(active);
-        }
-        let active = Arc::new(RetainedLock::new(self.open_locker(id)?));
-        retained.insert(id, Arc::downgrade(&active));
-        Ok(active)
     }
 }
 
@@ -203,18 +147,40 @@ impl LockManager for FileLockManager {
                 }
             })?;
 
-        let lock = self.locker(id, file);
-        if let Some(retained) = self.retained(id) {
-            retained.current.send_replace(lock);
-        }
+        drop(file);
+
+        // Track allocation
         self.allocated.write().unwrap().insert(id);
+        self.gates.get(id);
 
         Ok(id)
     }
 
     fn retrieve(&self, id: LockId) -> BoxliteResult<Arc<dyn Locker>> {
-        let _allocation = self.alloc_lock.lock().unwrap();
-        self.open_locker(id)
+        let path = self.lock_path(id);
+
+        // Open the lock file
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    lock_not_found(id)
+                } else {
+                    BoxliteError::Storage(format!(
+                        "failed to open lock file {}: {}",
+                        path.display(),
+                        e
+                    ))
+                }
+            })?;
+
+        Ok(Arc::new(FileLock {
+            id,
+            file,
+            gate: self.gates.get(id),
+        }))
     }
 
     fn allocate_and_retrieve(&self, id: LockId) -> BoxliteResult<Arc<dyn Locker>> {
@@ -248,33 +214,17 @@ impl LockManager for FileLockManager {
                 }
             })?;
 
-        let lock = self.locker(id, file);
-        let caller = if let Some(retained) = self.retained(id) {
-            // Independent opens are independent flock owners, including for callers
-            // that use a blocking lock directly instead of acquiring the local gate.
-            let caller = match self.open_locker(id) {
-                Ok(caller) => caller,
-                Err(error) => {
-                    fs::remove_file(&path).map_err(|rollback| {
-                        BoxliteError::Storage(format!(
-                            "failed to roll back allocation of lock {id} after {error}: {rollback}"
-                        ))
-                    })?;
-                    self.gates.remove(id);
-                    return Err(error);
-                }
-            };
-            retained.current.send_replace(lock);
-            caller
-        } else {
-            lock
-        };
+        // Track allocation
         self.allocated.write().unwrap().insert(id);
-        Ok(caller)
+
+        Ok(Arc::new(FileLock {
+            id,
+            file,
+            gate: self.gates.get(id),
+        }))
     }
 
     fn free(&self, id: LockId) -> BoxliteResult<()> {
-        let _allocation = self.alloc_lock.lock().unwrap();
         let path = self.lock_path(id);
 
         // Remove from tracking
@@ -299,12 +249,10 @@ impl LockManager for FileLockManager {
         })?;
 
         self.gates.remove(id);
-        self.retained(id);
         Ok(())
     }
 
     fn free_all(&self) -> BoxliteResult<()> {
-        let _allocation = self.alloc_lock.lock().unwrap();
         let mut allocated = self.allocated.write().unwrap();
 
         // Remove all lock files

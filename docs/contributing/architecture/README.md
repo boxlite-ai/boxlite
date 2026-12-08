@@ -184,13 +184,12 @@ Polling uses `waitid(WNOWAIT)` to keep a child shim's PID reserved while stop
 holds admission and may signal it. A host that ignores `SIGCHLD` automatically reaps children.
 The original handler then accepts `ECHILD` only after confirming the PID is absent.
 
-Each watched lock ID has a dedicated open file descriptor. If its permissions change,
-the watcher can still use that descriptor. If the runtime reallocates the ID,
-the file lock manager publishes an independent descriptor for the new allocation.
+At registration, the watcher opens the lifecycle lock for its run and keeps the handle.
+After observing an exit, it acquires that lock before reserving the child or reading the database.
+It holds the lock through the run identity check, terminal write and child reaping.
 
-The watcher records the exit, then acquires the current lifecycle lock before reserving the child or reading the database.
-It holds admission through the run identity check, terminal write and child reaping.
-Database retries release admission during backoff and acquire the current allocation again.
+Database retries release the lock during backoff and reacquire it using the same handle.
+A read-only lock file therefore still allows the watcher to record `Stopped` and reap its child.
 
 On natural exit the watcher persists the terminal state and then reaps the child.
 When a database read or write fails, the runtime retains the reservation during retries.
@@ -245,12 +244,8 @@ Exit writes use a short-lived SQLite connection with a zero busy timeout so meta
 queries remain available while another writer holds a transaction.
 
 After committing `Stopped`, the watcher releases the lifecycle lock. For automatic
-removal, cleanup takes the disk lock, then reacquires the lifecycle lock.
-
-If the lifecycle lock is rebuilt before cleanup acquires it, cleanup waits for the
-replacement lock before deleting the box row and directory. If the lock is rebuilt
-after acquisition, cleanup keeps the old guard and can delete the box while another
-operation holds the replacement. Production lock recovery runs during runtime initialization.
+removal, cleanup takes the disk lock, then reacquires the lifecycle lock using the
+same handle. Other operations holding that lock delay deletion until they release it.
 
 Under both locks, cleanup rechecks the persisted stopped status, absent PID,
 remove-on-stop policy, incomplete removal, and matching lock IDs before deletion.

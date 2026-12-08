@@ -73,13 +73,6 @@ impl InMemoryLockManager {
     }
 }
 
-impl super::RuntimeLockManager for InMemoryLockManager {
-    fn retain(&self, id: LockId) -> BoxliteResult<Arc<super::RetainedLock>> {
-        // An ID always uses the same preallocated atomic lock in this manager.
-        Ok(Arc::new(super::RetainedLock::new(self.retrieve(id)?)))
-    }
-}
-
 impl LockManager for InMemoryLockManager {
     fn allocate(&self) -> BoxliteResult<LockId> {
         let _guard = self.alloc_lock.lock().unwrap();

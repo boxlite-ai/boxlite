@@ -28,7 +28,7 @@ use crate::event_listener::EventListener;
 use crate::fs::BindMountHandle;
 use crate::litebox::copy::CopyOptions;
 use crate::litebox::{BoxConnection, BoxTunnel, SshConfig, SshStatus, TunnelOptions};
-use crate::lock::{LockGuard, Locker, RetainedLock};
+use crate::lock::{LockGuard, Locker};
 use crate::metrics::{BoxMetrics, BoxMetricsStorage};
 use crate::net::NetworkBackend;
 use crate::portal::GuestSession;
@@ -256,11 +256,11 @@ impl BoxImpl {
         Ok(())
     }
 
-    async fn complete_exit_cleanup(&self, lifecycle: &RetainedLock) -> BoxliteResult<()> {
+    async fn complete_exit_cleanup(&self, lifecycle: &dyn Locker) -> BoxliteResult<()> {
         let disk = self.disk_locker()?;
         let _disk_guard = LockGuard::new_async(disk.as_ref()).await;
         self.ensure_box_exists()?;
-        let _lifecycle_guard = lifecycle.acquire().await;
+        let _lifecycle_guard = LockGuard::new_async(lifecycle).await;
         let state = self.refresh_state()?;
         if state.status != BoxStatus::Stopped
             || state.pid.is_some()

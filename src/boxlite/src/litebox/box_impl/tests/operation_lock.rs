@@ -760,12 +760,12 @@ async fn disk_lock_natural_exit_auto_delete_waits_for_disk_and_completes() {
             .join(disk.id().to_string()),
     ];
     let guard = LockGuard::new_async(disk.as_ref()).await;
-    let lifecycle = bx.runtime.lock_manager.retain(disk.id()).unwrap();
+    let lifecycle = bx.runtime.lock_manager.retrieve(disk.id()).unwrap();
     let mut observation = Box::pin(bx.apply_observation(
         run,
         BoxEvent::Exited {
             health_checked: false,
-            admission: lifecycle.acquire().await,
+            admission: LockGuard::new_async(lifecycle.as_ref()).await,
         },
     ));
     let initial = futures::poll!(&mut observation);
@@ -778,8 +778,7 @@ async fn disk_lock_natural_exit_auto_delete_waits_for_disk_and_completes() {
     assert!(paths.iter().all(|path| path.is_file()));
     assert!(!bx.auto_removed.load(Ordering::Acquire));
     // Waiting for disk admission must not retain lifecycle admission.
-    let competing = bx.runtime.lock_manager.retrieve(lifecycle.id()).unwrap();
-    assert!(LockGuard::try_new(competing.as_ref()).is_some());
+    assert!(LockGuard::try_new(lifecycle.as_ref()).is_some());
     drop(guard);
 
     let cleaned = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1808,12 +1807,12 @@ async fn disk_admission_rejects_missing_identity_and_exit_cleanup_rechecks_statu
         .unwrap();
     let lifecycle = runtime
         .lock_manager
-        .retain(bx.state.read().lock_id.unwrap())
+        .retrieve(bx.state.read().lock_id.unwrap())
         .unwrap();
     // A competing operation opens its own descriptor for the same lock file.
     let competing = runtime.lock_manager.retrieve(lifecycle.id()).unwrap();
     let held = LockGuard::new(competing.as_ref());
-    let mut cleanup = Box::pin(bx.complete_exit_cleanup(&lifecycle));
+    let mut cleanup = Box::pin(bx.complete_exit_cleanup(lifecycle.as_ref()));
     assert!(futures::poll!(&mut cleanup).is_pending());
     assert!(LockGuard::try_new(bx.disk_locker().unwrap().as_ref()).is_none());
     let mut no_longer_stopped = runtime.box_manager.update_box(bx.id()).unwrap();
@@ -1847,7 +1846,7 @@ async fn disk_admission_rejects_missing_identity_and_exit_cleanup_rechecks_statu
             run,
             BoxEvent::Exited {
                 health_checked: false,
-                admission: lifecycle.acquire().await,
+                admission: LockGuard::new_async(lifecycle.as_ref()).await,
             }
         )
         .await

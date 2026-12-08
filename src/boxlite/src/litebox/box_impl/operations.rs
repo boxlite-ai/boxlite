@@ -23,7 +23,7 @@ pub(crate) enum BoxEvent<'a> {
     Exited {
         health_checked: bool,
         // Acquired before reserving the exited child.
-        admission: crate::lock::RetainedLockGuard<'a>,
+        admission: LockGuard<'a>,
     },
     Health {
         healthy: bool,
@@ -109,7 +109,7 @@ impl BoxImpl {
                 health_checked,
                 admission,
             } => {
-                let locker = admission.source;
+                let locker = admission.locker();
                 let current = self.refresh_state()?;
                 if self.runtime.shutdown_token.is_cancelled()
                     || current.lock_id != Some(locker.id())

@@ -18,7 +18,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::box_impl::{BoxEvent, BoxImpl, BoxRun};
 use super::{BoxState, BoxStatus};
-use crate::lock::RetainedLock;
+use crate::lock::{LockGuard, Locker};
 use crate::portal::GuestSession;
 use crate::runtime::rt_impl::RuntimeImpl;
 use crate::util::{PidRecord, ProcessMonitor};
@@ -105,7 +105,7 @@ struct WatchedRun {
     shim: PidRecord,
     shutdown: Option<CancellationToken>,
     // A stop that starts after observation can skip its signal. Shutdown may
-    // reap the PID only after the watcher acquires the current lifecycle lock.
+    // reap the PID only after the watcher acquires the lifecycle lock.
     exit_seen: bool,
 }
 
@@ -131,7 +131,7 @@ impl BoxWatchers {
         let lock_id = state
             .lock_id
             .ok_or_else(|| BoxliteError::Internal(format!("box {} is missing lock_id", bx.id())))?;
-        let locker = bx.runtime.lock_manager.retain(lock_id)?;
+        let locker = bx.runtime.lock_manager.retrieve(lock_id)?;
         let executor = match &registry.executor {
             Some(executor) => executor.clone(),
             None => {
@@ -329,8 +329,8 @@ impl Drop for WatchRegistration {
 
 /// A single task that observes one box's process for its whole life.
 pub(crate) struct BoxWatcher {
-    // Recovery can replace the current locker without another database lookup.
-    locker: Arc<RetainedLock>,
+    // Keep the descriptor opened at registration through exit and cleanup.
+    locker: Arc<dyn Locker>,
     watchers: Arc<BoxWatchers>,
     run: BoxRun,
     shim: PidRecord,
@@ -353,7 +353,7 @@ impl BoxWatcher {
         bx: &BoxImpl,
         run: BoxRun,
         shim: Option<PidRecord>,
-        locker: Arc<RetainedLock>,
+        locker: Arc<dyn Locker>,
         health: Option<HealthProbe>,
     ) -> Self {
         Self {
@@ -437,7 +437,7 @@ impl BoxWatcher {
             // After the last runtime owner finishes synchronous teardown, no stop
             // can signal this PID. Settle any waitable child even if a locker survives.
             let admission = tokio::select! {
-                guard = self.locker.acquire() => Some(guard),
+                guard = LockGuard::new_async(self.locker.as_ref()) => Some(guard),
                 _ = self.watchers.runtime_dropped.cancelled() => None,
             };
             if !self

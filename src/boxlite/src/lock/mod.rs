@@ -158,50 +158,6 @@ pub trait LockManager: Send + Sync {
     fn allocated_count(&self) -> BoxliteResult<u32>;
 }
 
-/// A native watcher retains a dedicated locker across handle handouts and lock recovery.
-pub(crate) trait RuntimeLockManager: LockManager {
-    fn retain(&self, id: LockId) -> BoxliteResult<Arc<RetainedLock>>;
-}
-
-pub(crate) struct RetainedLock {
-    id: LockId,
-    current: tokio::sync::watch::Sender<Arc<dyn Locker>>,
-}
-
-impl RetainedLock {
-    fn new(lock: Arc<dyn Locker>) -> Self {
-        Self {
-            id: lock.id(),
-            current: tokio::sync::watch::Sender::new(lock),
-        }
-    }
-
-    pub(crate) fn id(&self) -> LockId {
-        self.id
-    }
-
-    pub(crate) async fn acquire(&self) -> RetainedLockGuard<'_> {
-        let mut current = self.current.subscribe();
-        loop {
-            let locker = current.borrow_and_update().clone();
-            tokio::select! {
-                biased;
-                _ = current.changed() => continue,
-                guard = OwnedLockGuard::new_async(locker) => {
-                    if Arc::ptr_eq(&guard.lock, &current.borrow()) {
-                        return RetainedLockGuard { source: self, _guard: guard };
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub(crate) struct RetainedLockGuard<'a> {
-    pub(crate) source: &'a RetainedLock,
-    _guard: OwnedLockGuard,
-}
-
 /// A reader/writer lock with exclusive writes and shared reads.
 ///
 /// Handles for the same live allocation refer to the same underlying lock, even across
@@ -288,8 +244,9 @@ pub struct LockGuard<'a> {
 }
 
 impl<'a> LockGuard<'a> {
-    pub(crate) fn id(&self) -> LockId {
-        self.lock.id()
+    /// The locker can be acquired again after this guard releases admission.
+    pub(crate) fn locker(&self) -> &'a dyn Locker {
+        self.lock
     }
 
     /// Create a new guard, acquiring the lock.

@@ -4,7 +4,7 @@ use crate::images::{ImageDiskManager, ImageManager};
 use crate::litebox::box_impl::{BoxEvent, BoxRun};
 use crate::litebox::config::BoxConfig;
 use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
-use crate::lock::{FileLockManager, LockGuard, Locker, RuntimeLockManager};
+use crate::lock::{FileLockManager, LockGuard, LockManager, Locker};
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsStorage};
 use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
 use crate::runtime::id::{BoxID, BoxIDMint};
@@ -157,9 +157,9 @@ pub struct RuntimeImpl {
     ///
     /// Provides locks for individual entities (boxes, volumes, etc.) that work
     /// across multiple processes. Similar to Podman's lock manager.
-    pub(crate) lock_manager: Arc<dyn RuntimeLockManager>,
+    pub(crate) lock_manager: Arc<dyn LockManager>,
     /// Shared disk admission in a separate namespace, using persisted lifecycle IDs.
-    pub(crate) disk_lock_manager: Arc<dyn RuntimeLockManager>,
+    pub(crate) disk_lock_manager: Arc<dyn LockManager>,
     sync_cleanup_pending: AtomicBool,
 
     /// Abstract factory for boxes' network control backends (the one place a
@@ -357,7 +357,7 @@ impl RuntimeImpl {
         })?;
 
         // Initialize lock manager for per-entity multiprocess-safe locking
-        let lock_manager: Arc<dyn RuntimeLockManager> =
+        let lock_manager: Arc<dyn LockManager> =
             Arc::new(FileLockManager::new(layout.locks_dir()).map_err(|e| {
                 BoxliteError::Storage(format!(
                     "Failed to initialize lock manager at {}: {}",
@@ -366,7 +366,7 @@ impl RuntimeImpl {
                 ))
             })?);
 
-        let disk_lock_manager: Arc<dyn RuntimeLockManager> =
+        let disk_lock_manager: Arc<dyn LockManager> =
             Arc::new(FileLockManager::new(layout.disk_locks_dir())?);
 
         tracing::debug!(
