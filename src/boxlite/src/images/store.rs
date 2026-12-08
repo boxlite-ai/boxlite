@@ -74,6 +74,13 @@ enum DiskCacheLookup {
     },
 }
 
+enum VerifiedRecheck {
+    Published(ImageManifest),
+    Retry,
+    Removed,
+    Valid,
+}
+
 const MAX_VERIFIED_MANIFESTS: usize = 128;
 
 struct VerifiedCacheEntry {
@@ -162,6 +169,10 @@ impl VerifiedManifestCache {
 
     fn values(&self) -> impl Iterator<Item = &VerifiedCachedImage> {
         self.entries.values().map(|entry| &entry.value)
+    }
+
+    fn is_full(&self) -> bool {
+        self.entries.len() >= self.capacity
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -279,7 +290,7 @@ impl ImageStoreInner {
     fn upsert(&mut self, image_ref: &str, manifest: &ImageManifest) -> BoxliteResult<()> {
         let layers: Vec<String> = manifest.layers.iter().map(|l| l.digest.clone()).collect();
         let unchanged = matches!(
-            self.index.get(image_ref)?,
+            self.index.get_if_valid(image_ref)?,
             Some(existing)
                 if existing.complete
                     && existing.manifest_digest == manifest.manifest_digest
@@ -344,14 +355,55 @@ impl ImageStoreInner {
         });
     }
 
-    fn has_verified_for_layer(&self, layer_digest: &str) -> bool {
+    fn has_verified_for_any_layer(&self, layer_digests: &HashSet<&str>) -> bool {
         self.verified.values().any(|entry| {
             entry
                 .manifest
                 .layers
                 .iter()
-                .any(|layer| layer.digest == layer_digest)
+                .any(|layer| layer_digests.contains(layer.digest.as_str()))
         })
+    }
+
+    fn invalidate_verified_for_layers(&mut self, layer_digests: &HashSet<&str>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.layer_eviction_gen = self.layer_eviction_gen.wrapping_add(1);
+        self.verified.retain(|_, entry| {
+            !entry
+                .manifest
+                .layers
+                .iter()
+                .any(|layer| layer_digests.contains(layer.digest.as_str()))
+        });
+    }
+
+    fn recheck_disk_hit(
+        &self,
+        image_ref: &str,
+        manifest: &ImageManifest,
+        snapshot_gen: u64,
+        snapshot_evict_gen: u64,
+    ) -> BoxliteResult<VerifiedRecheck> {
+        if let Some(entry) = self.verified.get(image_ref) {
+            return Ok(VerifiedRecheck::Published(entry.manifest.clone()));
+        }
+        if self.layer_eviction_gen != snapshot_evict_gen {
+            return Ok(VerifiedRecheck::Retry);
+        }
+        if self.generation != snapshot_gen {
+            return match self.index.get(image_ref)? {
+                Some(cached)
+                    if cached.complete
+                        && cached.manifest_digest == manifest.manifest_digest
+                        && cached.config_digest == manifest.config_digest =>
+                {
+                    Ok(VerifiedRecheck::Valid)
+                }
+                Some(cached) if cached.complete => Ok(VerifiedRecheck::Retry),
+                _ => Ok(VerifiedRecheck::Removed),
+            };
+        }
+        Ok(VerifiedRecheck::Valid)
     }
 }
 
@@ -885,28 +937,49 @@ impl ImageStore {
             #[cfg(test)]
             tokio::task::yield_now().await;
 
-            let mut inner = self.inner.write().await;
-            if let Some(entry) = inner.verified.get(image_ref) {
-                return Ok(Some(entry.manifest.clone()));
-            }
-            if inner.layer_eviction_gen != snapshot_evict_gen {
-                continue;
-            }
-            if inner.generation != snapshot_gen {
-                match inner.index.get(image_ref)? {
-                    Some(cached)
-                        if cached.complete
-                            && cached.manifest_digest == manifest.manifest_digest
-                            && cached.config_digest == manifest.config_digest => {}
-                    Some(cached) if cached.complete => {
-                        drop(inner);
-                        continue;
-                    }
-                    _ => return Ok(None),
-                }
-            }
             let digest_ref = digest_key(reference, &manifest);
-            if digest_ref != image_ref && inner.index.get(&digest_ref)?.is_none() {
+            let mut inner = if digest_ref == image_ref {
+                match self.inner.try_write() {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        let inner = self.inner.read().await;
+                        match inner.recheck_disk_hit(
+                            image_ref,
+                            &manifest,
+                            snapshot_gen,
+                            snapshot_evict_gen,
+                        )? {
+                            VerifiedRecheck::Published(cached) => return Ok(Some(cached)),
+                            VerifiedRecheck::Retry => {
+                                drop(inner);
+                                continue;
+                            }
+                            VerifiedRecheck::Removed => return Ok(None),
+                            VerifiedRecheck::Valid => {
+                                if inner.verified.is_full() {
+                                    inner.dedup_verified_config(&mut manifest);
+                                    return Ok(Some(manifest));
+                                }
+                                drop(inner);
+                                self.inner.write().await
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.inner.write().await
+            };
+
+            match inner.recheck_disk_hit(image_ref, &manifest, snapshot_gen, snapshot_evict_gen)? {
+                VerifiedRecheck::Published(cached) => return Ok(Some(cached)),
+                VerifiedRecheck::Retry => {
+                    drop(inner);
+                    continue;
+                }
+                VerifiedRecheck::Removed => return Ok(None),
+                VerifiedRecheck::Valid => {}
+            }
+            if digest_ref != image_ref && inner.index.get_if_valid(&digest_ref)?.is_none() {
                 inner.upsert(&digest_ref, &manifest)?;
             }
             inner.dedup_verified_config(&mut manifest);
@@ -1344,7 +1417,9 @@ impl ImageStore {
                 && first_manifest.verified_config.is_some()
             {
                 let first_digest_ref = digest_key(reference, &first_manifest);
-                if first_digest_ref == by_digest || inner.index.get(&first_digest_ref)?.is_some() {
+                if first_digest_ref == by_digest
+                    || inner.index.get_if_valid(&first_digest_ref)?.is_some()
+                {
                     inner.dedup_verified_config(&mut first_manifest);
                     inner.verified.insert(
                         by_ref.clone(),
@@ -1560,6 +1635,7 @@ impl ImageStore {
             (Arc::clone(&inner.storage), inner.layer_eviction_gen)
         };
         let mut layers_to_download = Vec::new();
+        let mut missing_layers = HashSet::new();
         for layer in layers {
             if storage.has_layer(&layer.digest) {
                 match storage.verify_layer(&layer.digest, layer.size).await {
@@ -1589,18 +1665,23 @@ impl ImageStore {
                     .write()
                     .await
                     .invalidate_verified_for_layer(&layer.digest);
-            } else if self
-                .inner
-                .read()
-                .await
-                .has_verified_for_layer(&layer.digest)
-            {
+            } else {
+                missing_layers.insert(layer.digest.as_str());
+            }
+            layers_to_download.push(layer);
+        }
+
+        if !missing_layers.is_empty() {
+            let has_verified = {
+                let inner = self.inner.read().await;
+                inner.has_verified_for_any_layer(&missing_layers)
+            };
+            if has_verified {
                 self.inner
                     .write()
                     .await
-                    .invalidate_verified_for_layer(&layer.digest);
+                    .invalidate_verified_for_layers(&missing_layers);
             }
-            layers_to_download.push(layer);
         }
 
         if layers_to_download.is_empty() {
@@ -7444,6 +7525,705 @@ pub(super) mod tests {
                 .unwrap()
                 .manifest_digest,
             newer_digest
+        );
+    }
+
+    async fn spawn_blob_server(blobs: Vec<(String, Vec<u8>)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let blobs = Arc::new(blobs);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let blobs = Arc::clone(&blobs);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 8192];
+                    let read = socket.read(&mut request).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&request[..read]).to_string();
+                    let target = head.split_whitespace().nth(1).unwrap_or_default();
+                    let path = target.split('?').next().unwrap_or_default();
+
+                    let body = blobs
+                        .iter()
+                        .find(|(digest, _)| path.ends_with(&format!("/blobs/{digest}")))
+                        .map(|(_, data)| data.clone());
+
+                    let (status, payload) = match body {
+                        Some(data) => ("200 OK", data),
+                        None => ("404 Not Found", b"not found".to_vec()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                });
+            }
+        });
+
+        host
+    }
+
+    #[tokio::test]
+    async fn download_layers_missing_digests_without_verified_hits_skips_eviction_and_gen_bumps() {
+        use sha2::{Digest, Sha256};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (store, image_ref, _first) = store_with_cached_image(&temp_dir, "127.0.0.1:1").await;
+        store.pull(&image_ref).await.unwrap();
+
+        let (gen_before, evict_gen_before) = {
+            let inner = store.inner.read().await;
+            assert!(inner.verified.contains_key(&image_ref));
+            (inner.generation, inner.layer_eviction_gen)
+        };
+
+        let missing_a = b"missing-layer-a".to_vec();
+        let digest_a = format!("sha256:{}", hex::encode(Sha256::digest(&missing_a)));
+        let missing_b = b"missing-layer-b".to_vec();
+        let digest_b = format!("sha256:{}", hex::encode(Sha256::digest(&missing_b)));
+        let host = spawn_blob_server(vec![
+            (digest_a.clone(), missing_a.clone()),
+            (digest_b.clone(), missing_b.clone()),
+        ])
+        .await;
+
+        let client = oci_client::Client::new(ClientConfig {
+            protocol: ClientProtocol::Http,
+            ..Default::default()
+        });
+        let reference: Reference = format!("{host}/acme/other:latest").parse().unwrap();
+        let layers = vec![
+            LayerInfo {
+                digest: digest_a,
+                size: missing_a.len() as i64,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            },
+            LayerInfo {
+                digest: digest_b,
+                size: missing_b.len() as i64,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            },
+        ];
+
+        let returned_evict_gen = store
+            .download_layers(&client, &reference, &layers)
+            .await
+            .unwrap();
+
+        let inner = store.inner.read().await;
+        assert_eq!(returned_evict_gen, evict_gen_before);
+        assert_eq!(inner.generation, gen_before);
+        assert_eq!(inner.layer_eviction_gen, evict_gen_before);
+        assert!(inner.verified.contains_key(&image_ref));
+    }
+
+    #[tokio::test]
+    async fn download_layers_missing_digests_evicts_only_affected_verified_entries() {
+        use sha2::{Digest, Sha256};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        let affected_a_bytes = b"affected-layer-a-payload".to_vec();
+        let affected_a_digest =
+            format!("sha256:{}", hex::encode(Sha256::digest(&affected_a_bytes)));
+        let affected_b_bytes = b"affected-layer-b-payload".to_vec();
+        let affected_b_digest =
+            format!("sha256:{}", hex::encode(Sha256::digest(&affected_b_bytes)));
+        let unaffected_bytes = b"unaffected-layer-payload".to_vec();
+        let unaffected_digest =
+            format!("sha256:{}", hex::encode(Sha256::digest(&unaffected_bytes)));
+        let other_missing_bytes = b"other-missing-layer-payload".to_vec();
+        let other_missing_digest = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(&other_missing_bytes))
+        );
+
+        let affected_a_ref = "127.0.0.1:1/acme/affected-a:v1";
+        let affected_b_ref = "127.0.0.1:1/acme/affected-b:v1";
+        let unaffected_ref = "127.0.0.1:1/acme/unaffected:v1";
+        seed_cached_build_with_layer(
+            &store,
+            affected_a_ref,
+            &format!("sha256:{}", "a".repeat(64)),
+            &affected_a_bytes,
+        )
+        .await;
+        seed_cached_build_with_layer(
+            &store,
+            affected_b_ref,
+            &format!("sha256:{}", "c".repeat(64)),
+            &affected_b_bytes,
+        )
+        .await;
+        seed_cached_build_with_layer(
+            &store,
+            unaffected_ref,
+            &format!("sha256:{}", "b".repeat(64)),
+            &unaffected_bytes,
+        )
+        .await;
+
+        store.pull(affected_a_ref).await.unwrap();
+        store.pull(affected_b_ref).await.unwrap();
+        store.pull(unaffected_ref).await.unwrap();
+
+        // Remove both affected layers from disk so `download_layers` treats both as missing.
+        let storage = store.storage().await;
+        std::fs::remove_file(storage.layer_tarball_path(&affected_a_digest)).unwrap();
+        std::fs::remove_file(storage.layer_tarball_path(&affected_b_digest)).unwrap();
+        assert!(storage.has_layer(&unaffected_digest));
+
+        let (gen_before, evict_gen_before) = {
+            let inner = store.inner.read().await;
+            assert!(inner.verified.contains_key(affected_a_ref));
+            assert!(inner.verified.contains_key(affected_b_ref));
+            assert!(inner.verified.contains_key(unaffected_ref));
+            (inner.generation, inner.layer_eviction_gen)
+        };
+
+        let host = spawn_blob_server(vec![
+            (affected_a_digest.clone(), affected_a_bytes.clone()),
+            (affected_b_digest.clone(), affected_b_bytes.clone()),
+            (other_missing_digest.clone(), other_missing_bytes.clone()),
+        ])
+        .await;
+        let client = oci_client::Client::new(ClientConfig {
+            protocol: ClientProtocol::Http,
+            ..Default::default()
+        });
+        let reference: Reference = format!("{host}/acme/recheck:latest").parse().unwrap();
+        let layers = vec![
+            LayerInfo {
+                digest: affected_a_digest,
+                size: affected_a_bytes.len() as i64,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            },
+            LayerInfo {
+                digest: affected_b_digest,
+                size: affected_b_bytes.len() as i64,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            },
+            LayerInfo {
+                digest: other_missing_digest,
+                size: other_missing_bytes.len() as i64,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            },
+        ];
+
+        let returned_evict_gen = store
+            .download_layers(&client, &reference, &layers)
+            .await
+            .unwrap();
+
+        let inner = store.inner.read().await;
+        // Multiple missing layers referencing cached manifests perform a single batched eviction (+1).
+        assert_eq!(returned_evict_gen, evict_gen_before + 1);
+        assert_eq!(inner.generation, gen_before + 1);
+        assert_eq!(inner.layer_eviction_gen, evict_gen_before + 1);
+        assert!(!inner.verified.contains_key(affected_a_ref));
+        assert!(!inner.verified.contains_key(affected_b_ref));
+        assert!(inner.verified.contains_key(unaffected_ref));
+    }
+
+    #[tokio::test]
+    async fn refresh_repairs_corrupted_digest_row_layers_json_across_store_instances() {
+        use sha2::{Digest, Sha256};
+
+        // Scenario (a): same-digest refresh across store instances repairs damaged digest row.
+        let layer_a = b"layer-for-corrupt-digest-repair-a".to_vec();
+        let layer_a_digest = format!("sha256:{}", hex::encode(Sha256::digest(&layer_a)));
+        let config_a = image_config_with_diff_ids(&[&layer_a_digest]).into_bytes();
+        let config_a_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config_a)));
+        let manifest_a_body = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_a_digest,
+                "size": config_a.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer_a_digest,
+                "size": layer_a.len(),
+            }],
+        })
+        .to_string()
+        .into_bytes();
+
+        let host_a = registry_serving(vec![
+            ("/v2/".into(), 200, "application/json", b"{}".to_vec()),
+            (
+                "/v2/acme/app/manifests/v1".into(),
+                200,
+                "application/vnd.oci.image.manifest.v1+json",
+                manifest_a_body,
+            ),
+            (
+                format!("/v2/acme/app/blobs/{config_a_digest}"),
+                200,
+                "application/octet-stream",
+                config_a,
+            ),
+            (
+                format!("/v2/acme/app/blobs/{layer_a_digest}"),
+                200,
+                "application/octet-stream",
+                layer_a,
+            ),
+        ])
+        .await;
+
+        let temp_a = tempfile::tempdir().unwrap();
+        let db_path_a = temp_a.path().join("test.db");
+        let images_dir_a = temp_a.path().join("images");
+        let tag_a = format!("{host_a}/acme/app:v1");
+        let tag_a_ref: Reference = tag_a.parse().unwrap();
+
+        let digest_a_ref = {
+            let store1 = ImageStore::new(
+                images_dir_a.clone(),
+                Database::open(&db_path_a).unwrap(),
+                vec![ImageRegistry::http(&host_a)],
+                None,
+            )
+            .unwrap();
+            let pulled = store1.pull(&tag_a).await.unwrap();
+            digest_key(&tag_a_ref, &pulled)
+        };
+
+        // Corrupt only the digest row's stored layer list between store instances.
+        {
+            let conn = rusqlite::Connection::open(&db_path_a).unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE image_index SET layers = 'not-json' WHERE reference = ?1",
+                    rusqlite::params![&digest_a_ref],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
+
+        let store2 = ImageStore::new(
+            images_dir_a,
+            Database::open(&db_path_a).unwrap(),
+            vec![ImageRegistry::http(&host_a)],
+            None,
+        )
+        .unwrap();
+        assert!(store2.inner.read().await.index.get(&digest_a_ref).is_err());
+
+        let refreshed_a = store2.refresh(&tag_a).await.unwrap();
+        assert_eq!(digest_key(&tag_a_ref, &refreshed_a), digest_a_ref);
+        let repaired_row = store2
+            .inner
+            .read()
+            .await
+            .index
+            .get(&digest_a_ref)
+            .unwrap()
+            .expect("digest row must be repaired on first refresh");
+        assert_eq!(repaired_row.layers, vec![layer_a_digest.clone()]);
+
+        // Scenario (b): tag moved to new build B while old digest row A has corrupted layers JSON.
+        let layer_b = b"layer-for-corrupt-digest-repair-b".to_vec();
+        let layer_b_digest = format!("sha256:{}", hex::encode(Sha256::digest(&layer_b)));
+        let config_b = image_config_with_diff_ids(&[&layer_b_digest]).into_bytes();
+        let config_b_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config_b)));
+        let manifest_b_body = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_b_digest,
+                "size": config_b.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer_b_digest,
+                "size": layer_b.len(),
+            }],
+        })
+        .to_string()
+        .into_bytes();
+
+        let host_b = registry_serving(vec![
+            ("/v2/".into(), 200, "application/json", b"{}".to_vec()),
+            (
+                "/v2/acme/app/manifests/v1".into(),
+                200,
+                "application/vnd.oci.image.manifest.v1+json",
+                manifest_b_body,
+            ),
+            (
+                format!("/v2/acme/app/blobs/{config_b_digest}"),
+                200,
+                "application/octet-stream",
+                config_b,
+            ),
+            (
+                format!("/v2/acme/app/blobs/{layer_b_digest}"),
+                200,
+                "application/octet-stream",
+                layer_b,
+            ),
+        ])
+        .await;
+
+        let temp_b = tempfile::tempdir().unwrap();
+        let db_path_b = temp_b.path().join("test.db");
+        let images_dir_b = temp_b.path().join("images");
+        let tag_b = format!("{host_b}/acme/app:v1");
+        let tag_b_ref: Reference = tag_b.parse().unwrap();
+
+        let old_digest_ref = {
+            let store1 = ImageStore::new(
+                images_dir_b.clone(),
+                Database::open(&db_path_b).unwrap(),
+                vec![ImageRegistry::http(&host_b)],
+                None,
+            )
+            .unwrap();
+            let old_manifest =
+                seed_cached_build(&store1, &tag_b, &format!("sha256:{}", "1".repeat(64))).await;
+            let old_digest_ref = digest_key(&tag_b_ref, &old_manifest);
+            store1
+                .inner
+                .write()
+                .await
+                .upsert(&old_digest_ref, &old_manifest)
+                .unwrap();
+            old_digest_ref
+        };
+
+        {
+            let conn = rusqlite::Connection::open(&db_path_b).unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE image_index SET layers = '{bad' WHERE reference = ?1",
+                    rusqlite::params![&old_digest_ref],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
+
+        let store2_b = ImageStore::new(
+            images_dir_b,
+            Database::open(&db_path_b).unwrap(),
+            vec![ImageRegistry::http(&host_b)],
+            None,
+        )
+        .unwrap();
+        let refreshed_b = store2_b.refresh(&tag_b).await.unwrap();
+        let new_digest_ref = digest_key(&tag_b_ref, &refreshed_b);
+        assert_ne!(new_digest_ref, old_digest_ref);
+        let new_row = store2_b
+            .inner
+            .read()
+            .await
+            .index
+            .get(&new_digest_ref)
+            .unwrap()
+            .expect("new digest row must be indexed on first refresh");
+        assert_eq!(new_row.layers, vec![layer_b_digest]);
+
+        // Tag `cached_manifest` also repairs the corrupted old digest row when serving first build.
+        let cached_first = store2_b
+            .cached_manifest(&tag_b_ref, &tag_b)
+            .await
+            .unwrap()
+            .expect("cached_manifest should succeed and repair corrupted digest alias");
+        assert_eq!(digest_key(&tag_b_ref, &cached_first), old_digest_ref);
+        assert!(
+            store2_b
+                .inner
+                .read()
+                .await
+                .index
+                .get(&old_digest_ref)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_propagates_sqlite_error_instead_of_swallowing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let db = Database::open(&db_path).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        let tag_ref = "127.0.0.1:1/acme/app:v1";
+        let manifest =
+            seed_cached_build(&store, tag_ref, &format!("sha256:{}", "2".repeat(64))).await;
+
+        // Store a BLOB in `layers` so SQLite fails decoding TEXT with `InvalidColumnType`.
+        // Unlike `DROP TABLE`, if `get_if_valid` swallowed this error, `ON CONFLICT DO UPDATE`
+        // would silently overwrite the row and succeed.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE image_index SET layers = X'deadbeef' WHERE reference = ?1",
+                    rusqlite::params![tag_ref],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
+
+        let err = store
+            .inner
+            .write()
+            .await
+            .upsert(tag_ref, &manifest)
+            .unwrap_err();
+        assert!(matches!(err, BoxliteError::Database(_)));
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_digest_pinned_full_cache_uses_read_lock_when_try_write_fails() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        store.inner.write().await.verified = VerifiedManifestCache::new(1);
+        let warm_digest = format!("sha256:{}", "1".repeat(64));
+        let warm_ref = format!("127.0.0.1:1/acme/app@{warm_digest}");
+        seed_cached_build(&store, &warm_ref, &warm_digest).await;
+        store.pull(&warm_ref).await.unwrap();
+
+        let extra_digest = format!("sha256:{}", "2".repeat(64));
+        let extra_ref_str = format!("127.0.0.1:1/acme/app@{extra_digest}");
+        seed_cached_build(&store, &extra_ref_str, &extra_digest).await;
+        let extra_ref: Reference = extra_ref_str.parse().unwrap();
+
+        // Hold a read guard so `try_write()` fails and any `write().await` would deadlock.
+        let _read_guard = store.inner.read().await;
+        assert!(store.inner.read().await.verified.is_full());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.cached_manifest(&extra_ref, &extra_ref_str),
+        )
+        .await
+        .expect("full-cache digest-pinned lookup must not block on write lock")
+        .unwrap()
+        .expect("disk hit must return verified manifest");
+
+        assert_eq!(result.manifest_digest, extra_digest);
+        assert_eq!(_read_guard.verified.len(), 1);
+        assert!(!_read_guard.verified.contains_key(&extra_ref_str));
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_read_fast_path_retries_on_layer_eviction_gen_bump() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        store.inner.write().await.verified = VerifiedManifestCache::new(1);
+        let warm_digest = format!("sha256:{}", "1".repeat(64));
+        let warm_ref = format!("127.0.0.1:1/acme/app@{warm_digest}");
+        seed_cached_build(&store, &warm_ref, &warm_digest).await;
+        store.pull(&warm_ref).await.unwrap();
+
+        let extra_digest = format!("sha256:{}", "3".repeat(64));
+        let extra_ref_str = format!("127.0.0.1:1/acme/app@{extra_digest}");
+        seed_cached_build(&store, &extra_ref_str, &extra_digest).await;
+        let extra_ref: Reference = extra_ref_str.parse().unwrap();
+
+        let mut fut = std::pin::pin!(store.cached_manifest(&extra_ref, &extra_ref_str));
+        assert!(futures::poll!(&mut fut).is_pending());
+
+        // Keep the SQLite index row intact, remove the on-disk manifest blob, and bump
+        // `layer_eviction_gen`. Only a true `Retry` re-reads disk (`DiskCacheLookup::Miss`)
+        // and returns `None`; skipping the `layer_eviction_gen` check would match the intact
+        // SQLite row under `generation != snapshot_gen` and wrongly return `Some(manifest)`.
+        let storage = store.storage().await;
+        std::fs::remove_file(storage.manifest_path(&extra_digest)).unwrap();
+        store
+            .inner
+            .write()
+            .await
+            .invalidate_verified_for_layer("sha256:nonexistent");
+
+        let _read_guard = store.inner.read().await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), fut)
+            .await
+            .expect("retry path must not deadlock under read lock")
+            .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_read_fast_path_returns_none_when_removed_under_generation_bump() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        store.inner.write().await.verified = VerifiedManifestCache::new(1);
+        let warm_digest = format!("sha256:{}", "1".repeat(64));
+        let warm_ref = format!("127.0.0.1:1/acme/app@{warm_digest}");
+        seed_cached_build(&store, &warm_ref, &warm_digest).await;
+        store.pull(&warm_ref).await.unwrap();
+
+        let extra_digest = format!("sha256:{}", "4".repeat(64));
+        let extra_ref_str = format!("127.0.0.1:1/acme/app@{extra_digest}");
+        seed_cached_build(&store, &extra_ref_str, &extra_digest).await;
+        let extra_ref: Reference = extra_ref_str.parse().unwrap();
+
+        let mut fut = std::pin::pin!(store.cached_manifest(&extra_ref, &extra_ref_str));
+        assert!(futures::poll!(&mut fut).is_pending());
+
+        {
+            let mut inner = store.inner.write().await;
+            inner.index.remove(&extra_ref_str).unwrap();
+            inner.generation = inner.generation.wrapping_add(1);
+        }
+
+        let _read_guard = store.inner.read().await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), fut)
+            .await
+            .expect("removed path must not deadlock under read lock")
+            .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_read_fast_path_returns_published_entry_when_concurrently_inserted() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        // Capacity 2 keeps the cache non-full so completing while `_read_guard` is held
+        // strictly proves `VerifiedRecheck::Published` (falling through to `Valid` with
+        // `!is_full()` would block waiting for `write().await`).
+        store.inner.write().await.verified = VerifiedManifestCache::new(2);
+        let extra_digest = format!("sha256:{}", "5".repeat(64));
+        let extra_ref_str = format!("127.0.0.1:1/acme/app@{extra_digest}");
+        let mut published_manifest = seed_cached_build(&store, &extra_ref_str, &extra_digest).await;
+        let extra_ref: Reference = extra_ref_str.parse().unwrap();
+
+        let mut fut = std::pin::pin!(store.cached_manifest(&extra_ref, &extra_ref_str));
+        assert!(futures::poll!(&mut fut).is_pending());
+
+        let published_arc = Arc::new(
+            published_manifest
+                .verified_config
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
+        );
+        published_manifest.verified_config = Some(Arc::clone(&published_arc));
+        {
+            let mut inner = store.inner.write().await;
+            inner.verified.insert(
+                extra_ref_str.clone(),
+                VerifiedCachedImage {
+                    manifest: published_manifest,
+                    digest_ref: extra_ref_str.clone(),
+                },
+            );
+        }
+
+        let _read_guard = store.inner.read().await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), fut)
+            .await
+            .expect("published path must not deadlock under read lock")
+            .unwrap()
+            .expect("must return published entry");
+        assert!(Arc::ptr_eq(
+            result.verified_config.as_ref().unwrap(),
+            &published_arc
+        ));
+    }
+
+    #[tokio::test]
+    async fn cached_manifest_digest_pinned_falls_back_to_write_lock_when_cache_not_full() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        store.inner.write().await.verified = VerifiedManifestCache::new(2);
+        let extra_digest = format!("sha256:{}", "6".repeat(64));
+        let extra_ref_str = format!("127.0.0.1:1/acme/app@{extra_digest}");
+        seed_cached_build(&store, &extra_ref_str, &extra_digest).await;
+        let extra_ref: Reference = extra_ref_str.parse().unwrap();
+
+        let mut fut = std::pin::pin!(store.cached_manifest(&extra_ref, &extra_ref_str));
+        assert!(futures::poll!(&mut fut).is_pending());
+
+        // Hold a read guard so `try_write()` fails, read-lock sees `!is_full()`,
+        // and `fut` genuinely falls back to waiting on `write().await`.
+        let read_guard = store.inner.read().await;
+        assert!(!read_guard.verified.is_full());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut)
+                .await
+                .is_err(),
+            "non-full cache must block waiting on write lock when read guard is held"
+        );
+        // Write-preferring RwLock queues readers behind the waiting writer.
+        assert!(store.inner.try_read().is_err());
+        drop(read_guard);
+
+        let result = fut.await.unwrap().expect("must return manifest");
+        assert_eq!(result.manifest_digest, extra_digest);
+        assert!(
+            store
+                .inner
+                .read()
+                .await
+                .verified
+                .contains_key(&extra_ref_str)
         );
     }
 }
