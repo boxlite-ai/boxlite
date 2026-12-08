@@ -10,10 +10,17 @@ import { ApiClient } from '@/api/apiClient'
 import { ApiContext } from '@/contexts/ApiContext'
 import Secrets from '../Secrets'
 
-const session = vi.hoisted(() => ({ org: 'a', read: true, write: true, status: 'ready' }))
+const session = vi.hoisted(() => ({
+  org: 'a',
+  read: true,
+  write: true,
+  status: 'ready',
+  refreshMembers: vi.fn<() => Promise<void>>(),
+}))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
-    selectedOrganization: { id: session.org },
+    selectedOrganization: session.org ? { id: session.org } : null,
+    refreshOrganizationMembers: session.refreshMembers,
     organizationMembersStatus: session.status,
     authenticatedUserHasPermission: (permission: string) =>
       permission === 'read:secrets' ? session.read : permission === 'write:secrets' && session.write,
@@ -78,6 +85,7 @@ function deferred() {
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   Object.assign(session, { org: 'a', read: true, write: true, status: 'ready' })
+  session.refreshMembers.mockReset()
   requests = []
   respond = () => reply(200, { secrets: [original] })
   client = new QueryClient({ defaultOptions: { queries: { placeholderData: keepPreviousData } } })
@@ -162,6 +170,57 @@ describe('organization secrets', () => {
     click(button('Create secret'))
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })
+  it('rejects blank hosts and duplicate headers until the draft is corrected', async () => {
+    session.read = false
+    respond = () => reply(201, { id: original.id, name: original.name })
+    render()
+    fillSecret()
+    input('Hosts (one per line)', '  \n  ')
+    submit()
+    expect(screen.getByRole('alert').textContent).toContain('Enter at least one host')
+    expect(requests).toHaveLength(0)
+
+    input('Hosts (one per line)', '  registry.example.test  \n\n')
+    click(button('Add header'))
+    fireEvent.input(screen.getAllByLabelText('Header name')[1], { target: { value: '  authorization  ' } })
+    fireEvent.input(screen.getAllByLabelText('Template')[1], { target: { value: '{value}' } })
+    submit()
+    expect(screen.getByRole('alert').textContent).toContain('Use a different name for each header')
+    expect(requests).toHaveLength(0)
+
+    click(screen.getAllByRole('button', { name: 'Remove' })[1])
+    submit()
+    await screen.findByText('Secret created.')
+    expect(requests).toHaveLength(1)
+    expect(JSON.parse(requests[0].data)).toMatchObject({
+      hosts: ['registry.example.test'],
+      headers: { Authorization: 'Bearer {value}' },
+    })
+  })
+
+  it('disables another submission while creating and keeps the draft after an unknown outcome', async () => {
+    session.read = false
+    const pending = deferred()
+    respond = () => pending.pending
+    render()
+    fillSecret()
+    submit()
+    const dialog = screen.getByRole('dialog')
+    const create = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Create secret' })
+    expect(create.disabled).toBe(true)
+    await waitFor(() => expect(requests).toHaveLength(1))
+    await act(async () => click(create))
+    expect(requests).toHaveLength(1)
+
+    await act(async () => pending.finish(reply(500, { message: sentinel })))
+    expect(screen.getByRole('alert').textContent).toBe('Secret creation could not be confirmed.')
+    expect(screen.getByLabelText<HTMLInputElement>('Name').value).toBe(original.name)
+    expect(create.disabled).toBe(false)
+    expect(document.body.textContent).not.toContain(sentinel)
+    act(() => fireEvent.keyDown(dialog, { key: 'Escape' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
   it.each(['test2 ', ' test2', 'two words', 'tab\tname', 'name\u200b', 'api.key', '密钥', 'x'.repeat(65)])(
     'blocks the invalid secret name %j before posting',
     async (name) => {
@@ -215,6 +274,58 @@ describe('organization secrets', () => {
     expect(screen.queryByRole('button', { name: /create|delete/i })).toBeNull()
     expect(requests).toHaveLength(0)
   })
+  it('waits for organization selection and recovers when retrying membership permissions', async () => {
+    session.org = ''
+    render()
+    expect(screen.getByText('Select an organization to manage secrets.')).toBeTruthy()
+    expect(requests).toHaveLength(0)
+
+    Object.assign(session, { org: 'a', status: 'error' })
+    session.refreshMembers.mockRejectedValueOnce(new Error('could not refresh permissions')).mockResolvedValueOnce()
+    render()
+    expect(screen.getByRole('alert').textContent).toContain('Could not load permissions')
+    expect(screen.queryByRole('button', { name: 'Create secret' })).toBeNull()
+    await act(async () => click(button('Retry')))
+    expect(requests).toHaveLength(0)
+    await act(async () => click(button('Retry')))
+    expect(session.refreshMembers).toHaveBeenCalledTimes(2)
+
+    session.status = 'ready'
+    render()
+    await screen.findByText(original.name)
+    expect(requests.map((r) => r.method)).toEqual(['get'])
+  })
+
+  it('retries a failed list request in the same organization', async () => {
+    respond = () => reply(503, { message: sentinel })
+    render()
+    await screen.findByText('Secret list temporarily unavailable')
+    respond = () => reply(200, { secrets: [original] })
+    click(button('Retry'))
+    await screen.findByText(original.name)
+    expect(requests.map((r) => r.headers.get('X-BoxLite-Organization-ID'))).toEqual(['a', 'a'])
+  })
+
+  it('dismisses the delete confirmation with Escape without deleting the secret', async () => {
+    render()
+    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    act(() => fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByText(original.name)).toBeTruthy()
+    expect(requests.map((r) => r.method)).toEqual(['get'])
+  })
+
+  it('keeps the record and offers a retry when a delete response does not confirm removal', async () => {
+    respond = ({ method }) => (method === 'delete' ? reply(200) : reply(200, { secrets: [original] }))
+    render()
+    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    click(button('Delete secret'))
+    await screen.findByText(/deletion could not be confirmed/i)
+    expect(screen.getByRole('dialog').textContent).toContain('Delete registry?')
+    await screen.findByText(original.name)
+    expect(requests.map((r) => r.method)).toEqual(['get', 'delete', 'get'])
+  })
+
   it.each([403, 503])('distinguishes denied and unavailable lists (%i)', async (status) => {
     respond = () => reply(status, { message: sentinel })
     render()
