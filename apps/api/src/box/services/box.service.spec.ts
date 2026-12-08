@@ -580,6 +580,30 @@ describe('BoxService inbound defaults', () => {
     expect(boxRepository.insert).not.toHaveBeenCalled()
   })
 
+  it('rejects a speculative create past the platform memory and disk limits before persisting', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise<any>(() => undefined),
+      done: jest.fn(),
+    }
+
+    for (const absurd of [
+      { name: 'speculative-mem', memory: 999999, disk: undefined },
+      { name: 'speculative-disk', memory: undefined, disk: 999999 },
+    ]) {
+      await expect(
+        service.create(
+          { name: absurd.name, memory: absurd.memory, disk: absurd.disk, image: 'quay.io/acme/app:v1' } as any,
+          { id: 'org-1' } as any,
+          Context.user(),
+          { speculativeAdmission: work },
+        ),
+      ).rejects.toBeInstanceOf(PerBoxResourceLimitExceededError)
+      expect(boxRepository.insert).not.toHaveBeenCalled()
+    }
+  })
+
   it('rejects a speculative warm-pool claim past quota before mutating the shared box', async () => {
     const poolBox = {
       id: 'pool-1',

@@ -403,14 +403,14 @@ export class BoxService {
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
       // Reject over-limit requests at the boundary (the "security option"
       // per-box ceilings) rather than persisting out-of-range values. The
-      // speculative path enforces the kernel ceilings here — constants, no
-      // Commerce read — and leaves the org ceilings to the admission
-      // finalization, which runs after dispatch by design.
+      // speculative path enforces the kernel and platform ceilings here —
+      // constants, no Commerce read — and leaves the org ceilings to the
+      // admission finalization, which runs after dispatch by design.
       if (!speculative) {
         if (limitsResult.status === 'rejected') throw limitsResult.reason
         assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value as PerBoxLimits)
       } else {
-        assertWithinKernelLimits(cpu)
+        assertWithinKernelLimits(cpu, mem, disk)
       }
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
