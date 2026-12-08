@@ -197,6 +197,12 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     return userCache
   }
 
+  /** The role as stored now, for a caller about to let a cached role bypass every other check. */
+  async findUserUncached(userId: string): Promise<ApiKeyUserCache | null> {
+    const user = await this.userService.findOne(userId)
+    return user ? { userId: user.id, role: user.role, email: user.email } : null
+  }
+
   /** A cache fill is an optimization; its failure must not fail an authenticated request. */
   private async cacheBestEffort(key: string, ttlSeconds: number, value: string): Promise<void> {
     try {
@@ -228,7 +234,11 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
         // Preserve the shared revocation key while old cache entries age out after the scope migration.
         apiKey.permissions = apiKey.permissions
           ?.map((permission: string) =>
-            permission === 'read:tenant' ? 'read:members' : permission === 'write:tenant' ? 'write:members' : permission,
+            permission === 'read:tenant'
+              ? 'read:members'
+              : permission === 'write:tenant'
+                ? 'write:members'
+                : permission,
           )
           .filter(isCurrentResourcePermission)
         // Parse Date fields from cached data

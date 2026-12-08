@@ -1783,8 +1783,11 @@ authentication uses, and key-bound tickets are looked up by hash the same way. M
 backfill those entries, but attach does not update `lastUsedAt` or try runner and region
 credentials. The organization and membership come from `OrganizationAccessCache`, read
 concurrently since neither depends on the other. JWT verification, ticket consumption
-and binding, expiry, administrator and owner exceptions, `write:boxes`, and organization
-isolation are unchanged.
+and binding, expiry, the owner exception, `write:boxes`, and organization isolation are
+unchanged. A cached administrator exemption skips every membership check, so it is
+confirmed against the live user row first, one primary-key read for a rare role: a
+demoted administrator attaches as the live role and a deleted user is refused, instead of
+both waiting for the 60-second user entry to expire.
 
 `BoxliteProxyController` and WebSocket attach share one `RunnerProxyAgents` provider per
 API process, holding one HTTP and one HTTPS agent for runner forwarding only. Each

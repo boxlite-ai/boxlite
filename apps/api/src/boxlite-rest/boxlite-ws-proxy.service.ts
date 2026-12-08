@@ -520,9 +520,17 @@ export class BoxliteWsProxyService {
     }
   }
 
+  /** The cached user, except that a cached administrator role is confirmed against the live row first. */
   private async findUser(userId: string): Promise<User | null> {
     const cached = await this.apiKeyStrategy.findUser(userId)
-    return cached ? this.attachUser(cached) : null
+    if (!cached) return null
+    // The administrator exemption below skips every membership check, and the cache
+    // may be up to 60 seconds old: a demoted administrator continues as the live
+    // role and a deleted user is refused. Administrators are rare, so the extra
+    // read costs nothing.
+    if (cached.role !== SystemRole.ADMIN) return this.attachUser(cached)
+    const live = await this.apiKeyStrategy.findUserUncached(userId)
+    return live ? this.attachUser(live) : null
   }
 
   private attachUser(cached: ApiKeyUserCache): User {

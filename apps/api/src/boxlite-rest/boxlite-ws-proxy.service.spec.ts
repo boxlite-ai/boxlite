@@ -400,6 +400,60 @@ describe('BoxliteWsProxyService', () => {
     expect(organizationUserService.findOne).not.toHaveBeenCalled()
   })
 
+  function seedCachedAdministrator(redis: ReturnType<typeof fakeRedis>) {
+    redis.values.set(
+      apiKeyValidationCacheKey(generateApiKeyHash('cached-admin')),
+      JSON.stringify({ organizationId: 'org-1', userId: 'user-1', expiresAt: null, permissions: [] }),
+    )
+    redis.values.set(
+      'api-key:user:user-1',
+      JSON.stringify({ userId: 'user-1', role: 'admin', email: 'admin@acme.test' }),
+    )
+    redis.values.set('organization:org-1', JSON.stringify({ id: 'org-1', suspended: false }))
+  }
+
+  it('refuses a cached administrator that PostgreSQL no longer lists as one', async () => {
+    const { service, redis, userService, organizationUserService } = buildAuthHarness()
+    seedCachedAdministrator(redis)
+    userService.findOne.mockResolvedValue({ id: 'user-1', role: 'user', email: 'demoted@acme.test' })
+    organizationUserService.findOne.mockResolvedValue(null)
+
+    await expect(service.authenticate(authRequest('cached-admin'))).resolves.toBeNull()
+    expect(userService.findOne).toHaveBeenCalledWith('user-1')
+  })
+
+  it('refuses a cached administrator whose user row is gone', async () => {
+    const { service, redis, userService } = buildAuthHarness()
+    seedCachedAdministrator(redis)
+    userService.findOne.mockResolvedValue(null)
+
+    await expect(service.authenticate(authRequest('cached-admin'))).resolves.toBeNull()
+  })
+
+  it('continues a demoted administrator as an ordinary member with the live role', async () => {
+    const { service, redis, userService, organizationUserService, jwtStrategy } = buildAuthHarness()
+    seedCachedAdministrator(redis)
+    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
+    jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user_1', email: 'admin@acme.test' })
+    // JWTs carry no role; the cached user does, and it still says administrator.
+    redis.values.set(
+      'api-key:user:user_1',
+      JSON.stringify({ userId: 'user_1', role: 'admin', email: 'admin@acme.test' }),
+    )
+    userService.findOne.mockResolvedValue({ id: 'user_1', role: 'user', email: 'demoted@acme.test' })
+    organizationUserService.findOne.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'user_1',
+      role: 'owner',
+      assignedRoles: [],
+    })
+
+    await expect(service.authenticate(authRequest(jwt), 'org-1')).resolves.toMatchObject({
+      user: { id: 'user_1', role: 'user', email: 'demoted@acme.test' },
+    })
+    expect(organizationUserService.findOne).toHaveBeenCalledWith('org-1', 'user_1')
+  })
+
   it('rejects a JWT member whose roles lack write:boxes for websocket attach', async () => {
     const { service, organizationUserService, jwtStrategy } = buildAuthHarness()
     const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
