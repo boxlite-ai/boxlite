@@ -51,22 +51,33 @@ export class BoxActivityService {
     if (signal) {
       // A preview caller keeps its own cancellation boundary; sharing another
       // request's signal would let that request cancel this activity update.
-      await this.updateLastActivityAtRemote(boxId, lastActivityAt, signal)
-      throttle?.set(boxId, true)
+      const { leaseDeadline } = await this.updateLastActivityAtRemote(boxId, lastActivityAt, signal)
+      this.armLocalThrottle(boxId, throttle, leaseDeadline)
       return
     }
 
     await this.updateSingleflight.run(boxId, async () => {
       if (throttle?.get(boxId)) return
-      await this.updateLastActivityAtRemote(boxId, lastActivityAt)
+      const { leaseDeadline } = await this.updateLastActivityAtRemote(boxId, lastActivityAt)
       // Activity is approximate telemetry, not an admission or lifecycle
       // decision: the window is armed once the remote attempt completes —
-      // including when another instance held the throttle lease — so callers
-      // coalesce through this process's singleflight instead of every one
-      // paying the remote path. Failed writes are not cached and remain
-      // retryable.
-      throttle?.set(boxId, true)
+      // including when another instance held the throttle lease — but it
+      // never outlives the lease deadline it is anchored to, so a slow lock
+      // or buffer write cannot suppress updates past the auto-stop margin.
+      // Failed writes are not cached and remain retryable.
+      this.armLocalThrottle(boxId, throttle, leaseDeadline)
     })
+  }
+
+  /** Arms the local window only within the lease it is standing in for. */
+  private armLocalThrottle(
+    boxId: string,
+    throttle: TtlLruCache<string, true> | undefined,
+    leaseDeadline: number,
+  ): void {
+    if (!throttle) return
+    const remainingMs = leaseDeadline - Date.now()
+    if (remainingMs > 0) throttle.set(boxId, true, remainingMs)
   }
 
   private getLocalThrottle(): TtlLruCache<string, true> | undefined {
@@ -80,18 +91,26 @@ export class BoxActivityService {
     return this.localThrottle
   }
 
-  private async updateLastActivityAtRemote(boxId: string, lastActivityAt: Date, signal?: AbortSignal): Promise<void> {
+  private async updateLastActivityAtRemote(
+    boxId: string,
+    lastActivityAt: Date,
+    signal?: AbortSignal,
+  ): Promise<{ acquired: boolean; leaseDeadline: number }> {
     const throttleTtlSeconds = this.configService.getOrThrow('boxActivity.throttleTtlSeconds')
     // With throttling disabled there is no throttle lease to take: Redis
     // rejects a zero-second EX, so the update buffers directly every time.
     if (throttleTtlSeconds <= 0) {
       signal?.throwIfAborted()
       await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
-      return
+      return { acquired: false, leaseDeadline: Date.now() }
     }
 
     const lockKey = `box:update-last-activity:${boxId}`
     const owner = new LockCode(randomUUID())
+    // The lease deadline is anchored before the lock attempt: a slow lock or
+    // buffer write must not arm a suppression window that outlives the lease
+    // it is standing in for.
+    const leaseDeadline = Date.now() + throttleTtlSeconds * 1000
     const acquired = await this.redisLockProvider.lock(lockKey, throttleTtlSeconds, owner)
     if (signal?.aborted) {
       if (acquired) {
@@ -104,9 +123,10 @@ export class BoxActivityService {
       signal.throwIfAborted()
     }
     if (!acquired) {
-      return
+      return { acquired: false, leaseDeadline }
     }
     await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
+    return { acquired: true, leaseDeadline }
   }
 
   /**

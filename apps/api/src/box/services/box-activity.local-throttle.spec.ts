@@ -130,4 +130,27 @@ describe('BoxActivityService local pre-throttle', () => {
 
     expect(locks.lock).toHaveBeenCalledTimes(2)
   })
+
+  it('does not arm the local window after the throttle lease has expired', async () => {
+    let now = 1_000
+    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    const { service, redis, locks } = setup()
+    const pending = deferred<boolean>()
+    locks.lock.mockReturnValueOnce(pending.promise)
+
+    const slow = service.updateLastActivityAt('box', new Date(now))
+    // Let the deferred loader start its lock attempt before advancing time.
+    await Promise.resolve()
+    // The lock and buffer write take longer than the 5s lease: by the time
+    // the write lands, the lease it stood in for is already gone.
+    now += 6_000
+    pending.resolve(true)
+    await slow
+
+    // Arming here would suppress updates past the auto-stop margin, so the
+    // window is skipped and the next heartbeat pays the remote path again.
+    await service.updateLastActivityAt('box', new Date(now))
+    expect(locks.lock).toHaveBeenCalledTimes(2)
+    expect(redis.zadd).toHaveBeenCalledTimes(2)
+  })
 })
