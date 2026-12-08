@@ -298,8 +298,13 @@ appears within a few milliseconds of guest-ready.
 
 Other connection errors return immediately. A socket that never becomes
 connectable reaches the timeout; the retry covers connection establishment and
-does not replay RPCs. Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection`
-for delayed-listener, timeout, and permanent-error regressions.
+does not replay RPCs. `GuestSession::reset` clears the shared `Connection`
+channel cache so the next service interface lookup lazily establishes a fresh
+transport connection (for example, after a VM restore invalidates the previous
+channel). Existing interface handles keep their channel and in-flight RPCs are
+not replayed; when no channel is cached and no connect is in flight, `reset` is
+an immediate no-op. Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection`
+for delayed-listener, timeout, channel-reset, and permanent-error regressions.
 
 ### Guest agent
 

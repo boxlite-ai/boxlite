@@ -1,6 +1,11 @@
-use super::connect_unix;
-use boxlite_shared::{Ssh, SshClient, SshControlRequest, SshControlResponse, SshServer};
+use super::super::GuestSession;
+use super::{Connection, connect_unix};
+use boxlite_shared::{
+    BoxTransport, Ssh, SshClient, SshControlRequest, SshControlResponse, SshServer,
+};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
@@ -168,6 +173,155 @@ async fn unix_connect_invalid_path_fails_without_retrying() {
     let result = connect_unix(&file.join("control.sock")).await;
     assert!(result.is_err());
     assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+fn spawn_counting_ssh_server(
+    path: &Path,
+) -> (Arc<AtomicUsize>, oneshot::Sender<()>, JoinHandle<()>) {
+    if path.exists() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let listener = UnixListener::bind(path).unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_server = Arc::clone(&accepts);
+    let incoming = futures::stream::unfold(listener, move |listener| {
+        let accepts_server = Arc::clone(&accepts_server);
+        async move {
+            let res = listener.accept().await.map(|(stream, _)| {
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                stream
+            });
+            Some((res, listener))
+        }
+    });
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(SshServer::new(Control))
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    (accepts, stop, server)
+}
+
+#[tokio::test]
+async fn connection_reset_clears_cached_channel_and_reconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("box.sock");
+    let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+
+    let conn = Connection::new(BoxTransport::unix(sock));
+    let ch1 = conn.channel().await.unwrap();
+    SshClient::new(ch1)
+        .control(SshControlRequest::default())
+        .await
+        .unwrap();
+    // Calling channel() again reuses the cached connection without a second accept.
+    let ch1_cached = conn.channel().await.unwrap();
+    SshClient::new(ch1_cached)
+        .control(SshControlRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    conn.reset().await;
+    assert!(conn.channel.lock().await.is_none());
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    let ch2 = conn.channel().await.unwrap();
+    SshClient::new(ch2)
+        .control(SshControlRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    let _ = stop.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn guest_session_reset_forces_new_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("box.sock");
+    let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+
+    let session = GuestSession::new(BoxTransport::unix(sock));
+    session
+        .ssh()
+        .await
+        .unwrap()
+        .control(SshControlRequest::default())
+        .await
+        .unwrap();
+    // Subsequent interface calls reuse the cached channel until reset().
+    session
+        .ssh()
+        .await
+        .unwrap()
+        .control(SshControlRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    session.reset().await;
+    session
+        .ssh()
+        .await
+        .unwrap()
+        .control(SshControlRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    let _ = stop.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn connection_reset_before_first_connect_is_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("box.sock");
+    let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+
+    let conn = Connection::new(BoxTransport::unix(sock));
+    conn.reset().await;
+    conn.reset().await;
+    let ch = conn.channel().await.unwrap();
+    SshClient::new(ch)
+        .control(SshControlRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    let _ = stop.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn connection_failed_connect_does_not_cache_channel() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = home.path().join("sock-dir");
+    std::fs::write(&parent, b"").unwrap();
+    let sock = parent.join("control.sock");
+    let conn = Connection::new(BoxTransport::unix(sock.clone()));
+    assert!(conn.channel().await.is_err());
+
+    std::fs::remove_file(&parent).unwrap();
+    std::fs::create_dir(&parent).unwrap();
+    let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+
+    let ch = conn.channel().await.unwrap();
+    SshClient::new(ch)
+        .control(SshControlRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    let _ = stop.send(());
+    server.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
