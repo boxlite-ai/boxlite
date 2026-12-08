@@ -448,7 +448,13 @@ impl VirtQueues {
     }
 
     /// Returns the current state of queue `index`, if it exists.
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Used by device snapshot restore checks in later stages."
+        )
+    )]
     pub(crate) fn state(&self, index: usize) -> Option<QueueState> {
         self.queues.get(index).map(|queue| queue.state())
     }

@@ -951,13 +951,19 @@ through `ActivationContext`.
 - **Snapshots.** `MmioTransport::save_state` and `restore_state` (with
   `MmioInterrupt::save_state` and `restore_state`) persist and restore
   register, queue, interrupt, and active device state for devices declaring
-  `SnapshotSupport::Stopped`. `restore_state` requires a cold reset
-  transport, validates all invariants and (for active snapshots) ready-queue
-  guest memory before mutating state while preserving staged `QueueReady`
-  registers on inactive `FEATURES_OK` snapshots without validating ring memory,
-  restores interrupt registers without pulsing the edge line, and rolls back
-  worker preparation and interrupt registers (with best-effort device reset)
-  if `prepare`, `device.restore_state`, or `start` fails.
+  `SnapshotSupport::Stopped`. Active snapshots carry one canonical
+  `TransportQueues::Active(Vec<QueueSnapshot>)` verified against the transport
+  on save and restored once via `VirtQueues::restore` into `RestoreContext`
+  (removing duplicate queue state from device payloads), while inactive
+  snapshots carry `TransportQueues::Config(Vec<QueueConfig>)` to preserve
+  staged `QueueReady` registers without validating ring memory. `save_state`
+  requires explicit `WorkerControl::pending_kicks` support and propagates
+  `SnapshotError::Unsupported` from runtimes that do not expose kick state.
+  `restore_state` requires a cold reset transport with a pristine
+  `config_generation` (`0`), restores interrupt registers without pulsing the
+  edge line, catches panics from `device.restore_state` as fatal typed errors,
+  and rolls back worker preparation and interrupt registers (with best-effort
+  device reset) if `prepare`, `device.restore_state`, or `start` fails.
 
 ## Virtio workers
 
@@ -996,11 +1002,17 @@ replace the shared one without changing the transport, the devices or `Vm`.
   `DeviceFailed(Error::VirtioDevice)`; a `stop` that outlives its timeout fails
   the slot too. A poll error or a panic of the thread itself sends
   `DeviceFailed(Error::VirtioWorker)`.
-- **Pause and resume.** `pause` waits for any in-flight `on_event` without
-  closing registered sources or joining the worker thread, then calls
-  `VirtioDevice::quiesce` on each device. A transport restored while the runtime
-  is paused starts its slot directly in `Paused`. `resume` calls
-  `VirtioDevice::resume` and re-enables event delivery.
+- **Pause and resume.** Worker pause capability is controlled by
+  `VirtioDevice::supports_pause` (defaulting to `SnapshotSupport::Stopped`),
+  decoupling reversible pause from snapshot persistence. `pause` waits for any
+  in-flight `on_event` without closing registered sources or joining the worker
+  thread, then calls `VirtioDevice::quiesce` on each device. A
+  `DeviceError::Unsupported` return from `quiesce` is non-fatal: earlier slots
+  are resumed and all slots return to `Running` with `PauseError::Unsupported`.
+  A transport restored while the runtime is paused starts its slot directly in
+  `Paused`. `resume` calls `VirtioDevice::resume` and re-enables event
+  delivery; `DeviceError::Unsupported` from `resume` is fatal because the
+  quiesced device could not re-arm.
 - **Shutdown.** `shutdown` closes every source, wakes the thread and waits up
   to 300 s for it to exit before it joins it. A timeout reports
   `Error::VirtioWorker` with `TimedOut`, and a later call retries without having

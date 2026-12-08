@@ -95,9 +95,17 @@ impl MmioInterrupt {
 
     /// Restores the atomic interrupt, device status, and config generation
     /// registers without pulsing the edge-triggered interrupt line.
+    ///
+    /// Requires a pristine `config_generation` (`0`) so a reset-but-used
+    /// transport cannot move observed config-change generations backward.
     pub(crate) fn restore_state(&self, state: MmioInterruptState) -> Result<(), SnapshotError> {
         if state.status & !(USED | CONFIG) != 0 {
             return Err(SnapshotError::InvalidState("invalid interrupt status bits"));
+        }
+        if self.config_generation.load(Ordering::SeqCst) != 0 {
+            return Err(SnapshotError::InvalidState(
+                "interrupt config generation is not pristine",
+            ));
         }
         self.status.store(state.status, Ordering::SeqCst);
         self.device_status
@@ -105,6 +113,15 @@ impl MmioInterrupt {
         self.config_generation
             .store(state.config_generation, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Reverts an uncommitted [`Self::restore_state`] before guest execution.
+    pub(crate) fn rollback_state(&self, state: MmioInterruptState) {
+        self.status.store(state.status, Ordering::SeqCst);
+        self.device_status
+            .store(state.device_status, Ordering::SeqCst);
+        self.config_generation
+            .store(state.config_generation, Ordering::SeqCst);
     }
 
     /// Pulses the line. A failed pulse leaves the status bit set so a later

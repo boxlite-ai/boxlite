@@ -1147,7 +1147,7 @@ fn activation_requires_three_ready_queues_and_preserves_the_active_backend() {
 
 #[test]
 fn quiesce_succeeds_while_snapshots_stay_unsupported_and_event_buffers_remain_available() {
-    use crate::virtio::{DeviceSnapshot, RestoreContext, SnapshotError};
+    use crate::virtio::{DeviceSnapshot, RestoreContext, SnapshotError, queue::VirtQueues};
     let mut h = Harness::new(vec![]);
     let mut event = Driver::new(2);
     event.submit(&h.memory, &[], true, 4);
@@ -1178,6 +1178,18 @@ fn quiesce_succeeds_while_snapshots_stay_unsupported_and_event_buffers_remain_av
                 },
                 RestoreContext {
                     memory: h.memory.clone().into(),
+                    queues: VirtQueues::prepare(
+                        vec![
+                            Queue::new(256).unwrap(),
+                            Queue::new(256).unwrap(),
+                            Queue::new(256).unwrap(),
+                        ],
+                        &[256, 256, 256],
+                        false,
+                        false,
+                        h.memory.clone().into(),
+                    )
+                    .unwrap(),
                     interrupt: h.interrupt.clone(),
                     events: h.registrar.clone(),
                     waker: Arc::new(|| {}),

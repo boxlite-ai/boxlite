@@ -16,12 +16,12 @@ use std::{
 
 use boxlite_hypervisor::VcpuExit;
 use mio::{Interest, Registry, Token, event::Source, unix::SourceFd, unix::pipe};
-use virtio_queue::{QueueState, desc::split::Descriptor};
+use virtio_queue::desc::split::Descriptor;
 use vm_memory::{Bytes, GuestAddress};
 
 use super::{
     DeviceContext, MMIO_WINDOW_LEN, MmioResources, MmioTransport, MmioTransportState, QueueConfig,
-    Slot, Slots, add_device, announce,
+    Slot, Slots, TransportQueues, add_device, announce,
 };
 use crate::virtio::worker::VirtioWorkers;
 use crate::{
@@ -36,7 +36,8 @@ use crate::{
     virtio::{
         ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, EventError,
         EventRegistrar, EventSource, FeatureError, RestoreContext, SnapshotError, SnapshotSupport,
-        SourceId, VirtioDevice, VirtioInterrupt, WorkerContext, WorkerControl,
+        SourceId, VirtioDevice, VirtioDeviceSnapshot, VirtioInterrupt, WorkerContext,
+        WorkerControl,
         interrupt::{MmioInterrupt, MmioInterruptState},
         queue::{Completion, QueueSnapshot, VirtQueues},
     },
@@ -78,8 +79,10 @@ struct DeviceState {
     config_error: Option<DeviceError>,
     reset_error: Option<DeviceError>,
     restore_error: Option<DeviceError>,
+    restore_panic: bool,
+    save_queues_override: Option<Vec<QueueSnapshot>>,
     restored_snapshot: Option<DeviceSnapshot>,
-    restored_ctx: Option<RestoreContext>,
+    restored_flags: Option<(bool, bool)>,
 }
 
 struct TransportDevice {
@@ -158,7 +161,7 @@ impl VirtioDevice for TransportDevice {
         state.features = 0;
         state.activation = None;
         state.restored_snapshot = None;
-        state.restored_ctx = None;
+        state.restored_flags = None;
         if let Some(error) = state.reset_error {
             return Err(error);
         }
@@ -170,15 +173,30 @@ impl VirtioDevice for TransportDevice {
         Ok(())
     }
 
-    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
         if self.spec.snapshot == SnapshotSupport::Unsupported {
             return Err(SnapshotError::Unsupported);
         }
         let state = self.state.lock().unwrap();
-        Ok(DeviceSnapshot {
-            format: 1,
-            version: 1,
-            payload: state.features.to_le_bytes().to_vec(),
+        let queues = match &state.save_queues_override {
+            Some(override_queues) => override_queues.clone(),
+            None => state
+                .activation
+                .as_ref()
+                .ok_or(SnapshotError::InvalidState("device is not active"))?
+                .queues
+                .save()?
+                .into_iter()
+                .map(QueueSnapshot::from)
+                .collect(),
+        };
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: 1,
+                version: 1,
+                payload: state.features.to_le_bytes().to_vec(),
+            },
         })
     }
 
@@ -189,11 +207,16 @@ impl VirtioDevice for TransportDevice {
     ) -> Result<(), DeviceError> {
         let mut state = self.state.lock().unwrap();
         self.log.lock().unwrap().push("restore_state");
+        if state.restore_panic {
+            drop(state);
+            panic!("device restore_state boom");
+        }
         if let Some(error) = state.restore_error {
             return Err(error);
         }
         state.restored_snapshot = Some(snapshot);
-        state.restored_ctx = Some(ctx);
+        state.restored_flags = Some((ctx.event_idx, ctx.indirect));
+        state.activation = Some(ctx.into_activation());
         Ok(())
     }
 }
@@ -217,6 +240,7 @@ struct RecordingWorker {
     stops: AtomicUsize,
     kicks: Mutex<Vec<u16>>,
     pending: AtomicU32,
+    pending_kicks_error: Mutex<Option<SnapshotError>>,
 }
 
 impl RecordingWorker {
@@ -230,6 +254,7 @@ impl RecordingWorker {
             stops: AtomicUsize::new(0),
             kicks: Mutex::new(Vec::new()),
             pending: AtomicU32::new(0),
+            pending_kicks_error: Mutex::new(None),
         }
     }
 }
@@ -272,8 +297,11 @@ impl WorkerControl for RecordingWorker {
         }
     }
 
-    fn pending_kicks(&self) -> u32 {
-        self.pending.load(Ordering::SeqCst)
+    fn pending_kicks(&self) -> Result<u32, SnapshotError> {
+        if let Some(error) = *self.pending_kicks_error.lock().unwrap() {
+            return Err(error);
+        }
+        Ok(self.pending.load(Ordering::SeqCst))
     }
 }
 
@@ -1107,7 +1135,7 @@ fn inactive_transport_snapshot_roundtrips_negotiating_features_ok_and_failed_sta
         assert!(saved.device.is_none());
         assert_eq!(
             saved.queues,
-            vec![
+            TransportQueues::Config(vec![
                 QueueConfig {
                     size: 8,
                     desc: 0x1000,
@@ -1122,7 +1150,7 @@ fn inactive_transport_snapshot_roundtrips_negotiating_features_ok_and_failed_sta
                     used: 0x9100,
                     ready: 0,
                 },
-            ]
+            ])
         );
 
         let mut dst = make(spec(0b111));
@@ -1175,6 +1203,10 @@ fn active_transport_snapshot_roundtrips_and_enforces_lifecycle_order() {
         ["set_features", "prepare", "restore_state", "start"]
     );
     assert_eq!(dst.state.lock().unwrap().features, 0b111);
+    assert_eq!(
+        dst.state.lock().unwrap().restored_flags,
+        Some((false, false))
+    );
     assert_eq!(dst.read(0x060), 0x3);
     assert_eq!(dst.read(0x0fc), 1);
     assert_eq!(
@@ -1301,44 +1333,52 @@ fn restore_state_rejects_invalid_states_without_side_effects() {
         Err(SnapshotError::InvalidState("invalid device status bits"))
     ));
 
-    // Queue count mismatch, invalid ready, invalid size, avail == 0, out-of-bounds memory.
+    // Queue count mismatch, invalid size, avail == 0, out-of-bounds memory on active snapshots.
     let mut bad_q_count = valid_active.clone();
-    bad_q_count.queues.pop();
+    let TransportQueues::Active(ref mut qs) = bad_q_count.queues else {
+        panic!("expected active queues");
+    };
+    qs.pop();
     assert!(matches!(
         dst.transport.restore_state(bad_q_count),
-        Err(SnapshotError::InvalidState("queue count mismatch"))
-    ));
-
-    let mut bad_q_ready = valid_active.clone();
-    bad_q_ready.queues[0].ready = 2;
-    assert!(matches!(
-        dst.transport.restore_state(bad_q_ready),
-        Err(SnapshotError::InvalidState("invalid queue ready value"))
+        Err(SnapshotError::InvalidState("virtio queue count mismatch"))
     ));
 
     let mut bad_q_size = valid_active.clone();
-    bad_q_size.queues[0].size = 6; // not a power of two
+    let TransportQueues::Active(ref mut qs) = bad_q_size.queues else {
+        panic!("expected active queues");
+    };
+    qs[0].size = 6; // not a power of two
     assert!(matches!(
         dst.transport.restore_state(bad_q_size),
-        Err(SnapshotError::InvalidState("virtio queue size"))
+        Err(SnapshotError::InvalidState("invalid virtio queue state"))
     ));
 
     let mut zero_q_size = valid_active.clone();
-    zero_q_size.queues[0].size = 0;
+    let TransportQueues::Active(ref mut qs) = zero_q_size.queues else {
+        panic!("expected active queues");
+    };
+    qs[0].size = 0;
     assert!(matches!(
         dst.transport.restore_state(zero_q_size),
-        Err(SnapshotError::InvalidState("virtio queue size"))
+        Err(SnapshotError::InvalidState("invalid virtio queue state"))
     ));
 
     let mut oversized_q_size = valid_active.clone();
-    oversized_q_size.queues[0].size = 16; // exceeds max_size 8
+    let TransportQueues::Active(ref mut qs) = oversized_q_size.queues else {
+        panic!("expected active queues");
+    };
+    qs[0].size = 16; // exceeds max_size 8
     assert!(matches!(
         dst.transport.restore_state(oversized_q_size),
-        Err(SnapshotError::InvalidState("virtio queue size"))
+        Err(SnapshotError::InvalidState("invalid virtio queue state"))
     ));
 
     let mut bad_q_avail = valid_active.clone();
-    bad_q_avail.queues[0].avail = 0;
+    let TransportQueues::Active(ref mut qs) = bad_q_avail.queues else {
+        panic!("expected active queues");
+    };
+    qs[0].avail_ring = 0;
     assert!(matches!(
         dst.transport.restore_state(bad_q_avail),
         Err(SnapshotError::InvalidState(
@@ -1347,11 +1387,31 @@ fn restore_state_rejects_invalid_states_without_side_effects() {
     ));
 
     let mut bad_q_mem = valid_active.clone();
-    bad_q_mem.queues[0].used = 0x2_0000; // beyond 0x10000 guest RAM
+    let TransportQueues::Active(ref mut qs) = bad_q_mem.queues else {
+        panic!("expected active queues");
+    };
+    qs[0].used_ring = 0x2_0000; // beyond 0x10000 guest RAM
     assert_eq!(
         dst.transport.restore_state(bad_q_mem).err(),
         Some(SnapshotError::Memory)
     );
+
+    // Invalid ready value on inactive queue configs.
+    let mut bad_q_ready = valid_active.clone();
+    bad_q_ready.active = false;
+    bad_q_ready.device = None;
+    bad_q_ready.interrupt.device_status = ACKNOWLEDGE | DRIVER | FEATURES_OK;
+    bad_q_ready.queues = TransportQueues::Config(vec![
+        QueueConfig {
+            ready: 2,
+            ..QueueConfig::default()
+        },
+        QueueConfig::default(),
+    ]);
+    assert!(matches!(
+        dst.transport.restore_state(bad_q_ready),
+        Err(SnapshotError::InvalidState("invalid queue ready value"))
+    ));
 
     // Invalid pending_kicks: out-of-range queue index or inactive transport.
     let mut oob_kicks = valid_active.clone();
@@ -1365,6 +1425,7 @@ fn restore_state_rejects_invalid_states_without_side_effects() {
     inactive_kicks.active = false;
     inactive_kicks.device = None;
     inactive_kicks.interrupt.device_status = ACKNOWLEDGE | DRIVER | FEATURES_OK;
+    inactive_kicks.queues = TransportQueues::Config(vec![QueueConfig::default(); 2]);
     inactive_kicks.pending_kicks = 1;
     assert!(matches!(
         dst.transport.restore_state(inactive_kicks),
@@ -1377,6 +1438,7 @@ fn restore_state_rejects_invalid_states_without_side_effects() {
     bad_features_ok_status.device = None;
     bad_features_ok_status.features_ok = false;
     bad_features_ok_status.interrupt.device_status = ACKNOWLEDGE | DRIVER | FEATURES_OK;
+    bad_features_ok_status.queues = TransportQueues::Config(vec![QueueConfig::default(); 2]);
     assert!(matches!(
         dst.transport.restore_state(bad_features_ok_status),
         Err(SnapshotError::InvalidState(
@@ -1394,6 +1456,7 @@ fn restore_state_rejects_invalid_states_without_side_effects() {
 
     let mut inactive_with_dev = valid_active.clone();
     inactive_with_dev.active = false;
+    inactive_with_dev.queues = TransportQueues::Config(vec![QueueConfig::default(); 2]);
     assert!(matches!(
         dst.transport.restore_state(inactive_with_dev),
         Err(SnapshotError::InvalidState(_))
@@ -1402,6 +1465,7 @@ fn restore_state_rejects_invalid_states_without_side_effects() {
     let mut inactive_driver_ok = valid_active;
     inactive_driver_ok.active = false;
     inactive_driver_ok.device = None;
+    inactive_driver_ok.queues = TransportQueues::Config(vec![QueueConfig::default(); 2]);
     assert!(matches!(
         dst.transport.restore_state(inactive_driver_ok),
         Err(SnapshotError::InvalidState(_))
@@ -1465,6 +1529,170 @@ fn active_restore_rolls_back_on_prepare_device_and_start_failures() {
         assert!(!dst.transport.save_state().unwrap().active);
         assert!(!dst.transport.save_state().unwrap().features_ok);
     }
+}
+
+#[test]
+fn active_restore_panic_rolls_back_worker_and_interrupts() {
+    let saved = active_state_with_features(0b111);
+    assert!(saved.interrupt.config_generation > 0);
+
+    let mut dst = make(spec(0b111));
+    dst.state.lock().unwrap().restore_panic = true;
+
+    let result = dst.transport.restore_state(saved);
+    assert_eq!(
+        result,
+        Err(SnapshotError::Device(DeviceError::Fatal(
+            "restore_state panicked"
+        )))
+    );
+    assert_eq!(
+        *dst.log.lock().unwrap(),
+        ["prepare", "restore_state", "cancel"]
+    );
+    assert_eq!(dst.interrupt.save_state(), MmioInterruptState::default());
+    assert_eq!(dst.status(), 0);
+    assert!(!dst.transport.save_state().unwrap().active);
+    assert!(!dst.transport.save_state().unwrap().features_ok);
+}
+
+#[test]
+fn save_state_rejects_mismatched_device_queue_snapshot() {
+    let mut src = make(spec(0b111));
+    src.negotiate_with(VERSION_1 | 0b111);
+    src.activate();
+
+    let canonical = match src.transport.save_state().unwrap().queues {
+        TransportQueues::Active(queues) => queues,
+        TransportQueues::Config(_) => panic!("expected active queues"),
+    };
+
+    // Wrong descriptor table address disagrees with transport's ready queue.
+    let mut bad_addr = canonical.clone();
+    bad_addr[0].desc_table = 0x4000;
+    src.state.lock().unwrap().save_queues_override = Some(bad_addr);
+    assert_eq!(
+        src.transport.save_state().err(),
+        Some(SnapshotError::InvalidState(
+            "device queue snapshot mismatches transport state"
+        ))
+    );
+
+    // Wrong ready flag disagrees with transport's QueueReady shadow.
+    let mut bad_ready = canonical.clone();
+    bad_ready[0].ready = false;
+    src.state.lock().unwrap().save_queues_override = Some(bad_ready);
+    assert_eq!(
+        src.transport.save_state().err(),
+        Some(SnapshotError::InvalidState(
+            "device queue snapshot ready mismatch"
+        ))
+    );
+
+    // Wrong queue count is rejected.
+    let mut bad_count = canonical;
+    bad_count.pop();
+    src.state.lock().unwrap().save_queues_override = Some(bad_count);
+    assert_eq!(
+        src.transport.save_state().err(),
+        Some(SnapshotError::InvalidState(
+            "device queue snapshot count mismatch"
+        ))
+    );
+}
+
+#[test]
+fn restore_state_rejects_mismatched_queue_variant_and_passes_canonical_queues() {
+    let saved = active_state_with_features(0b111);
+    let mut dst = make(spec(0b111));
+
+    // Active snapshot with Config variant is rejected.
+    let mut active_with_config = saved.clone();
+    active_with_config.queues = TransportQueues::Config(vec![QueueConfig::default(); 2]);
+    assert_eq!(
+        dst.transport.restore_state(active_with_config).err(),
+        Some(SnapshotError::InvalidState(
+            "active transport requires active queue snapshots"
+        ))
+    );
+
+    // Inactive snapshot with Active variant is rejected.
+    let mut inactive_with_active = saved.clone();
+    inactive_with_active.active = false;
+    inactive_with_active.device = None;
+    inactive_with_active.interrupt.device_status = ACKNOWLEDGE | DRIVER | FEATURES_OK;
+    assert_eq!(
+        dst.transport.restore_state(inactive_with_active).err(),
+        Some(SnapshotError::InvalidState(
+            "inactive transport requires queue configs"
+        ))
+    );
+
+    // Active restore passes the canonical queues with preserved ring cursors to the device.
+    let mut advanced = saved;
+    let TransportQueues::Active(ref mut qs) = advanced.queues else {
+        panic!("expected active queues");
+    };
+    qs[0].next_avail = 5;
+    qs[0].next_used = 5;
+
+    dst.transport.restore_state(advanced.clone()).unwrap();
+    let device_q0 = dst
+        .state
+        .lock()
+        .unwrap()
+        .activation
+        .as_ref()
+        .unwrap()
+        .queues
+        .state(0)
+        .unwrap();
+    assert_eq!(device_q0.next_avail, 5);
+    assert_eq!(device_q0.next_used, 5);
+    assert!(device_q0.ready);
+    assert_eq!(dst.read(0x044), 1);
+    assert_eq!(dst.transport.save_state().unwrap(), advanced);
+}
+
+#[test]
+fn save_state_propagates_worker_pending_kicks_unsupported() {
+    let mut src = make(spec(0b111));
+    src.negotiate_with(VERSION_1 | 0b111);
+    src.activate();
+    *src.worker.pending_kicks_error.lock().unwrap() = Some(SnapshotError::Unsupported);
+
+    assert_eq!(
+        src.transport.save_state().err(),
+        Some(SnapshotError::Unsupported)
+    );
+}
+
+#[test]
+fn restore_state_rejects_reset_but_used_transport_with_nonzero_config_generation() {
+    let saved = active_state_with_features(0b111);
+    assert_eq!(saved.interrupt.config_generation, 1);
+
+    let mut dst = make(spec(0b111));
+    dst.negotiate();
+    dst.activate();
+    dst.interrupt.raise_config();
+    dst.interrupt.raise_config();
+    assert_eq!(dst.read(0x0fc), 2);
+    // Reset via Status=0 leaves active=false, status=0, features_ok=false, but config_generation=2.
+    dst.set_status(0);
+    assert_eq!(dst.status(), 0);
+    assert_eq!(dst.read(0x0fc), 2);
+
+    dst.state.lock().unwrap().log_set_features = true;
+    dst.log.lock().unwrap().clear();
+    assert_eq!(
+        dst.transport.restore_state(saved).err(),
+        Some(SnapshotError::InvalidState(
+            "transport is not in reset state"
+        ))
+    );
+    assert!(dst.log.lock().unwrap().is_empty());
+    assert_eq!(dst.read(0x0fc), 2);
 }
 
 struct E2ePipeSource {
@@ -1656,44 +1884,36 @@ impl VirtioDevice for E2ePipeDevice {
         }
     }
 
-    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
         let queues = self
             .queues
             .as_ref()
             .ok_or(SnapshotError::InvalidState("device not active"))?
-            .save()?;
-        let snapshots: Vec<QueueSnapshot> = queues.into_iter().map(Into::into).collect();
-        let payload = postcard::to_allocvec(&snapshots)
-            .map_err(|_| SnapshotError::InvalidState("encode queue snapshots"))?;
-        Ok(DeviceSnapshot {
-            format: 1,
-            version: 1,
-            payload,
+            .save()?
+            .into_iter()
+            .map(QueueSnapshot::from)
+            .collect();
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: 1,
+                version: 1,
+                payload: Vec::new(),
+            },
         })
     }
 
     fn restore_state(
         &mut self,
-        snapshot: DeviceSnapshot,
+        _snapshot: DeviceSnapshot,
         ctx: RestoreContext,
     ) -> Result<(), DeviceError> {
-        let snapshots: Vec<QueueSnapshot> = postcard::from_bytes(&snapshot.payload)
-            .map_err(|_| DeviceError::NeedsReset("decode queue snapshots"))?;
-        let states: Vec<QueueState> = snapshots.into_iter().map(Into::into).collect();
-        let queues = VirtQueues::restore(
-            &states,
-            self.spec.queue_max,
-            ctx.event_idx,
-            ctx.indirect,
-            ctx.memory.clone(),
-        )
-        .map_err(|_| DeviceError::NeedsReset("restore queues"))?;
         ctx.events
             .register(Box::new(E2ePipeSource {
                 receiver: Arc::clone(&self.pipe_rx),
             }))
             .map_err(|_| DeviceError::Fatal("register pipe on restore"))?;
-        self.queues = Some(queues);
+        self.queues = Some(ctx.queues);
         self.interrupt = Some(ctx.interrupt);
         self.events = Some(ctx.events);
         Ok(())
@@ -1889,6 +2109,7 @@ fn e2e_pause_save_restore_resume_preserves_queue_and_pipe_continuity() {
 fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
     struct MultiQueueDevice {
         spec: DeviceSpec,
+        queues: Option<VirtQueues>,
         gate: Option<Arc<E2eGate>>,
         kicks_seen: Arc<Mutex<Vec<u16>>>,
     }
@@ -1916,11 +2137,13 @@ fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
             Ok(())
         }
 
-        fn activate(&mut self, _ctx: ActivationContext) -> Result<(), DeviceError> {
+        fn activate(&mut self, ctx: ActivationContext) -> Result<(), DeviceError> {
+            self.queues = Some(ctx.queues);
             Ok(())
         }
 
         fn reset(&mut self) -> Result<(), DeviceError> {
+            self.queues = None;
             Ok(())
         }
 
@@ -1936,19 +2159,31 @@ fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
             Ok(())
         }
 
-        fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
-            Ok(DeviceSnapshot {
-                format: 1,
-                version: 1,
-                payload: Vec::new(),
+        fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
+            let queues = self
+                .queues
+                .as_ref()
+                .ok_or(SnapshotError::InvalidState("device not active"))?
+                .save()?
+                .into_iter()
+                .map(QueueSnapshot::from)
+                .collect();
+            Ok(VirtioDeviceSnapshot {
+                queues,
+                device: DeviceSnapshot {
+                    format: 1,
+                    version: 1,
+                    payload: Vec::new(),
+                },
             })
         }
 
         fn restore_state(
             &mut self,
             _snapshot: DeviceSnapshot,
-            _ctx: RestoreContext,
+            ctx: RestoreContext,
         ) -> Result<(), DeviceError> {
+            self.queues = Some(ctx.queues);
             Ok(())
         }
     }
@@ -1973,6 +2208,7 @@ fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
     let seen1 = Arc::new(Mutex::new(Vec::new()));
     let dev1: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(MultiQueueDevice {
         spec: dev_spec,
+        queues: None,
         gate: Some(Arc::clone(&gate)),
         kicks_seen: Arc::clone(&seen1),
     }));
@@ -2032,8 +2268,11 @@ fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
     assert_eq!(*seen1.lock().unwrap(), [0]);
 
     let saved = postcard_roundtrip(&transport1.save_state().unwrap());
-    assert_eq!(saved.queues[0].ready, 1);
-    assert_eq!(saved.queues[1].ready, 0);
+    let TransportQueues::Active(ref saved_queues) = saved.queues else {
+        panic!("expected active queues");
+    };
+    assert!(saved_queues[0].ready);
+    assert!(!saved_queues[1].ready);
     assert_eq!(saved.pending_kicks, 1 << 1);
 
     // Cold restore into paused runtime and resume: unready queue 1 kick is accepted and replayed.
@@ -2046,6 +2285,7 @@ fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
     let seen2 = Arc::new(Mutex::new(Vec::new()));
     let dev2: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(MultiQueueDevice {
         spec: dev_spec,
+        queues: None,
         gate: None,
         kicks_seen: Arc::clone(&seen2),
     }));

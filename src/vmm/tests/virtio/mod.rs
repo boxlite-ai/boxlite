@@ -228,8 +228,17 @@ fn activation() -> ActivationContext {
 
 fn restore_context_with(events: Arc<dyn EventRegistrar>, waker: Waker) -> RestoreContext {
     let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap());
+    let queues = VirtQueues::prepare(
+        vec![Queue::new(8).unwrap()],
+        &[8],
+        false,
+        false,
+        Arc::clone(&memory).into(),
+    )
+    .unwrap();
     RestoreContext {
         memory: memory.into(),
+        queues,
         interrupt: Arc::new(TestInterrupt::default()),
         events,
         waker,
@@ -455,20 +464,26 @@ fn restore_context_converts_into_activation_context() {
         counter.fetch_add(1, Ordering::SeqCst);
     });
     let restore = restore_context_with(registrar.clone(), control);
-    let queues = VirtQueues::prepare(
-        vec![Queue::new(8).unwrap()],
-        &[8],
-        restore.event_idx,
-        restore.indirect,
-        restore.memory.clone(),
-    )
-    .unwrap();
-    let activation = restore.into_activation(queues);
+    let activation = restore.into_activation();
     let id = activation.events.register(Box::new(TestSource)).unwrap();
     (activation.waker)();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(*registrar.sources.lock().unwrap(), vec![id]);
     assert_eq!(activation.queues.len(), 1);
+}
+
+#[test]
+fn supports_pause_defaults_to_snapshot_support() {
+    let supported = TestDevice::new();
+    assert!(supported.supports_pause());
+    let unsupported = TestDevice {
+        spec: DeviceSpec {
+            snapshot: SnapshotSupport::Unsupported,
+            ..supported.spec
+        },
+        ..TestDevice::new()
+    };
+    assert!(!unsupported.supports_pause());
 }
 
 #[path = "queue.rs"]

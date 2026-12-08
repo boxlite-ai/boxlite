@@ -172,6 +172,7 @@ struct Probe {
     resets: usize,
     quiesces: usize,
     resumes: usize,
+    supports_pause: Option<bool>,
     shutdown_hook: Option<QuiesceHook>,
     resume_hook: Option<QuiesceHook>,
     lifecycle_log: Option<Arc<Mutex<Vec<&'static str>>>>,
@@ -180,6 +181,11 @@ struct Probe {
 impl VirtioDevice for Probe {
     fn spec(&self) -> &DeviceSpec {
         &self.spec
+    }
+
+    fn supports_pause(&self) -> bool {
+        self.supports_pause
+            .unwrap_or(self.spec.snapshot == SnapshotSupport::Stopped)
     }
 
     fn set_features(&mut self, _negotiated: u64) -> Result<(), FeatureError> {
@@ -353,6 +359,16 @@ impl Rig {
         hook: Hook,
         shutdown_hook: Option<QuiesceHook>,
     ) -> Dev {
+        self.device_with_pause(device_spec, None, hook, shutdown_hook)
+    }
+
+    fn device_with_pause(
+        &self,
+        device_spec: DeviceSpec,
+        supports_pause: Option<bool>,
+        hook: Hook,
+        shutdown_hook: Option<QuiesceHook>,
+    ) -> Dev {
         let seen = Arc::new(Seen::default());
         let device = Arc::new(Mutex::new(Probe {
             spec: device_spec,
@@ -363,6 +379,7 @@ impl Rig {
             resets: 0,
             quiesces: 0,
             resumes: 0,
+            supports_pause,
             shutdown_hook,
             resume_hook: None,
             lifecycle_log: None,
@@ -962,6 +979,7 @@ fn a_driver_status_write_cannot_clear_needs_reset() {
         resets: 0,
         quiesces: 0,
         resumes: 0,
+        supports_pause: None,
         shutdown_hook: None,
         resume_hook: None,
         lifecycle_log: None,
@@ -1297,6 +1315,10 @@ impl WorkerRuntime for FakeRuntime {
         self.record(format!("cancel {}", slot.0));
     }
 
+    fn pending_kicks(&self, _slot: SlotId) -> Result<u32, crate::virtio::SnapshotError> {
+        Err(crate::virtio::SnapshotError::Unsupported)
+    }
+
     fn shutdown(&self) -> Result<(), ShutdownError> {
         self.record("shutdown".to_owned());
         match *self.shutdown_error.lock().unwrap() {
@@ -1341,6 +1363,7 @@ fn a_fake_runtime_drives_the_transport() {
         resets: 0,
         quiesces: 0,
         resumes: 0,
+        supports_pause: None,
         shutdown_hook: None,
         resume_hook: None,
         lifecycle_log: None,
@@ -2195,5 +2218,106 @@ fn pause_waits_for_in_flight_stopping_slot_within_deadline() {
 
     gate.open();
     let _ = stop_rx.recv_timeout(WAIT).unwrap();
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn pause_and_resume_allow_pause_only_device_without_snapshot_support() {
+    let rig = Rig::new();
+    let snap_dev = rig.device("blk", ok());
+    let pause_only = rig.device_with_pause(
+        DeviceSpec {
+            snapshot: SnapshotSupport::Unsupported,
+            ..spec("console")
+        },
+        Some(true),
+        ok(),
+        None,
+    );
+    snap_dev.start();
+    pause_only.start();
+
+    rig.workers.pause().unwrap();
+    assert_eq!(snap_dev.device.lock().unwrap().quiesces, 1);
+    assert_eq!(pause_only.device.lock().unwrap().quiesces, 1);
+
+    // Pause-only device still rejects MMIO snapshot persistence.
+    let pause_only_transport = transport(&pause_only);
+    assert_eq!(
+        pause_only_transport.save_state().err(),
+        Some(crate::virtio::SnapshotError::Unsupported)
+    );
+
+    pause_only.worker.kick(0);
+    thread::sleep(BLOCKED);
+    assert!(pause_only.seen.events().is_empty());
+
+    rig.workers.resume().unwrap();
+    assert_eq!(pause_only.device.lock().unwrap().resumes, 1);
+    assert_eq!(pause_only.seen.wait_for(1), [kick(0)]);
+
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn pause_quiesce_unsupported_is_non_fatal_and_rolls_back_all_slots() {
+    let mut rig = Rig::new();
+    let dev_a = rig.device("a", ok());
+    let dev_b = rig.device_with_shutdown(
+        "b",
+        ok(),
+        Some(Box::new(|| Err(DeviceError::Unsupported("dynamic mode")))),
+    );
+    dev_a.start();
+    dev_b.start();
+
+    assert_eq!(
+        rig.workers.pause(),
+        Err(PauseError::Unsupported { device: "b" })
+    );
+    assert_eq!(dev_a.device.lock().unwrap().resumes, 1);
+    rig.no_failure();
+
+    // Both slots returned to Running and continue processing kicks.
+    dev_a.worker.kick(0);
+    dev_b.worker.kick(1);
+    assert_eq!(dev_a.seen.wait_for(1), [kick(0)]);
+    assert_eq!(dev_b.seen.wait_for(1), [kick(1)]);
+
+    let _ = rig.workers.shutdown();
+}
+
+#[test]
+fn resume_unsupported_is_fatal_for_quiesced_slot_and_keeps_healthy_slots_running() {
+    let mut rig = Rig::new();
+    let healthy = rig.device("healthy", ok());
+    let bad = rig.device("bad", ok());
+    bad.device.lock().unwrap().resume_hook =
+        Some(Box::new(|| Err(DeviceError::Unsupported("cannot rearm"))));
+    healthy.start();
+    bad.start();
+
+    rig.workers.pause().unwrap();
+    assert_eq!(
+        rig.workers.resume(),
+        Err(PauseError::Device {
+            device: "bad",
+            reason: "cannot rearm",
+        })
+    );
+    assert!(matches!(
+        rig.failure(),
+        Event::DeviceFailed(Error::VirtioDevice {
+            device: "bad",
+            reason: "cannot rearm",
+        })
+    ));
+
+    healthy.worker.kick(0);
+    assert_eq!(healthy.seen.wait_for(1), [kick(0)]);
+    bad.worker.kick(0);
+    thread::sleep(BLOCKED);
+    assert!(bad.seen.events().is_empty());
+
     rig.workers.shutdown().unwrap();
 }

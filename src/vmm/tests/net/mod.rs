@@ -950,6 +950,9 @@ fn upstream_mmio_negotiates_and_queues_net_work_for_later_dispatch() {
             Ok(())
         }
         fn cancel_prepare(&self) {}
+        fn pending_kicks(&self) -> Result<u32, SnapshotError> {
+            Err(SnapshotError::Unsupported)
+        }
     }
     fn write(transport: &mut MmioTransport, offset: u64, value: u32) {
         transport.write(offset, &value.to_le_bytes());
@@ -1071,6 +1074,14 @@ fn quiesce_succeeds_and_snapshots_are_explicitly_unsupported() {
             },
             RestoreContext {
                 memory: h.memory.clone().into(),
+                queues: VirtQueues::prepare(
+                    vec![Queue::new(256).unwrap(), Queue::new(256).unwrap()],
+                    &[256, 256],
+                    false,
+                    false,
+                    h.memory.clone().into(),
+                )
+                .unwrap(),
                 interrupt: h.interrupt.clone(),
                 events: h.registrar.clone(),
                 waker: Arc::new(|| {}),
