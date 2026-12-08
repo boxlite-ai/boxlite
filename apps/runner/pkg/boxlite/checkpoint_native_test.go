@@ -111,6 +111,30 @@ func (s *nativeArchiveStore) Download(_ context.Context, _ string, path string) 
 	return os.WriteFile(path, s.data, 0600)
 }
 
+// Read the backing filename from the private qcow2 header produced by the native import.
+func checkpointParent(t *testing.T, path string) string {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	header := make([]byte, 20)
+	if _, err = io.ReadFull(file, header); err != nil {
+		t.Fatal(err)
+	}
+	offset := binary.BigEndian.Uint64(header[8:16])
+	length := binary.BigEndian.Uint32(header[16:20])
+	if length == 0 || length > 4096 {
+		t.Fatalf("invalid backing name length %d", length)
+	}
+	name := make([]byte, length)
+	if _, err = file.ReadAt(name, int64(offset)); err != nil {
+		t.Fatal(err)
+	}
+	return string(name)
+}
+
 func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testing.T) {
 	t.Setenv("ENVIRONMENT", "development")
 	t.Setenv("BOXLITE_API_URL", "http://127.0.0.1:1")
@@ -240,10 +264,33 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			if err != nil || replay.NativeID != result.NativeID || store.downloads != 1 {
 				t.Fatalf("replay imported again: %#v %v downloads=%d", replay, err, store.downloads)
 			}
+			privateDisk := func(id string) string { return filepath.Join(home, "boxes", id, "disks", "disk.qcow2") }
+			firstPath := privateDisk(result.NativeID)
+			parent := checkpointParent(t, firstPath)
+			infoBefore, err := os.Stat(firstPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cacheRoot, err := filepath.EvalSymlinks(filepath.Join(home, "immutable"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			parentInfo, err := os.Stat(parent)
+			if err != nil || parentInfo.Mode().Perm()&0222 != 0 || !strings.HasPrefix(parent, cacheRoot+string(os.PathSeparator)) {
+				t.Fatalf("expected sealed immutable parent, got %s: %v", parent, err)
+			}
 			request.OperationID, request.Sequence = uuid.NewString(), 2
 			second, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), downloads)
 			if err != nil || second.NativeID == result.NativeID {
 				t.Fatalf("second replacement: %#v %v", second, err)
+			}
+			secondPath := privateDisk(second.NativeID)
+			infoAfter, err := os.Stat(secondPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if checkpointParent(t, secondPath) != parent || os.SameFile(infoBefore, infoAfter) {
+				t.Fatal("two checkpoint restores must use one sealed parent and distinct writable disks")
 			}
 			if _, err := rt.GetInfo(ctx, result.NativeID); !sdk.IsNotFound(err) {
 				t.Fatalf("previous candidate retained: %v", err)

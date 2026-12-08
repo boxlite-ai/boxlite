@@ -36,6 +36,8 @@ pub struct Disk {
     virtual_size: u64,
     /// Actual bytes on disk (sparse file size).
     on_disk_size: u64,
+    // Keep the backing file open throughout VM startup and runtime ownership.
+    parent_lease: Option<crate::immutable_cache::ReadLease>,
 }
 
 impl Disk {
@@ -52,6 +54,7 @@ impl Disk {
             persistent,
             virtual_size: 0,
             on_disk_size: 0,
+            parent_lease: None,
         }
     }
 
@@ -71,7 +74,13 @@ impl Disk {
             persistent,
             virtual_size,
             on_disk_size,
+            parent_lease: None,
         }
+    }
+
+    pub(crate) fn with_parent(mut self, parent: Option<crate::immutable_cache::ReadLease>) -> Self {
+        self.parent_lease = parent;
+        self
     }
 
     /// Get the disk path.
@@ -99,10 +108,9 @@ impl Disk {
     ///
     /// Use when transferring ownership elsewhere or when cleanup
     /// should be handled manually.
-    pub fn leak(self) -> PathBuf {
-        let path = self.path.clone();
-        std::mem::forget(self);
-        path
+    pub fn leak(mut self) -> PathBuf {
+        self.persistent = true;
+        std::mem::take(&mut self.path)
     }
 }
 

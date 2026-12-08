@@ -178,6 +178,7 @@ impl BoxImpl {
                             base_disk_id: layer.id.clone(),
                             source_admission: Arc::clone(&source_admission),
                         }),
+                        None,
                     )
                     .await?;
 

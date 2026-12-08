@@ -1095,6 +1095,8 @@ Shared archive   download once → verify → retain for active imports → remo
 Canceling one waiter lets the other continue. After the last release, a later
 restore downloads the archive again.
 
+The native runtime retains the validated disk member in the same immutable cache as OCI image disks. Two Boxes restored from one capture use separate writable qcow2 children backed by the same read-only file. The source object URI and capture identity fix the version, so a later import with different disk bytes cannot replace its parent.
+
 `IMPORT_CHECKPOINT` downloads and verifies SHA-256, imports a candidate under an
 operation-specific native name, publishes its public-to-native identity mapping,
 and only then removes the predecessor. The candidate must be `stopped` with PID

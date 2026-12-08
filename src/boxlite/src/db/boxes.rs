@@ -267,6 +267,10 @@ impl BoxStore {
             params![config.id, state.status.as_str(), state.pid, state_json],
         ))?;
 
+        if let Some(parent) = &state.new_immutable_parent {
+            crate::immutable_cache::ImmutableCache::bind_on(&tx, config.id.as_str(), parent)?;
+        }
+
         // A clone and its backing-disk dependency become visible together.
         if let Some(base_disk_id) = base_disk_id {
             db_err!(tx.execute(

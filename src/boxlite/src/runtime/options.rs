@@ -1849,6 +1849,7 @@ pub(crate) enum ArchiveImportPolicy {
 pub struct BoxArchive {
     path: PathBuf,
     import_policy: ArchiveImportPolicy,
+    pub(crate) immutable_source: Option<crate::immutable_cache::ArtifactVersion>,
 }
 
 impl BoxArchive {
@@ -1861,6 +1862,7 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::Trusted,
+            immutable_source: None,
         }
     }
 
@@ -1875,7 +1877,23 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::UntrustedRemote,
+            immutable_source: None,
         }
+    }
+
+    /// Import a runner-authorized checkpoint from its verified private staging file.
+    /// The source identity comes from the control plane, independently of the archive manifest.
+    pub fn from_runner_checkpoint(
+        path: impl Into<PathBuf>,
+        scope: String,
+        version: String,
+    ) -> Self {
+        let mut archive = Self::new(path);
+        archive.immutable_source = Some(crate::immutable_cache::ArtifactVersion {
+            scope: format!("checkpoint:{scope}"),
+            version,
+        });
+        archive
     }
 
     /// Path to the archive file.

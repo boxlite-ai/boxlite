@@ -58,6 +58,7 @@ fn log_task_error(box_id: &BoxID, task_name: &str, err: &BoxliteError) {
 
 pub use boot_assets::BootAssetsTask;
 pub use container_rootfs::ContainerRootfsTask;
+pub(crate) use container_rootfs::recover_pending_image;
 pub use filesystem::FilesystemTask;
 pub use guest_connect::GuestConnectTask;
 pub use guest_init::GuestInitTask;

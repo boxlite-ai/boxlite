@@ -1117,6 +1117,7 @@ async fn remove_clone_while_sibling_is_registering(moved: bool) {
             base_disk_id: record.id().clone(),
             source_admission: source_admission.clone(),
         }),
+        None,
     ));
     if moved {
         assert!(futures::poll!(&mut publish).is_pending());

@@ -28,6 +28,7 @@ mod db;
 mod disk;
 mod fs;
 mod images;
+mod immutable_cache;
 mod portal;
 #[cfg(feature = "rest")]
 mod rest;

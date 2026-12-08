@@ -346,7 +346,7 @@ pub enum ContainerRootfsPrepResult {
     /// The disk is attached as a block device and mounted directly
     DiskImage {
         /// Path to the base ext4 disk image (cached, shared across boxes)
-        base_disk_path: PathBuf,
+        lease: crate::immutable_cache::ReadLease,
         /// Size of the disk in bytes (for creating COW overlay)
         disk_size: u64,
     },

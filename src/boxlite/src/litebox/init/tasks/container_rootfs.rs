@@ -64,6 +64,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
         };
 
         let (container_image_config, disk, resolved_image) = run_container_rootfs(
+            box_id.as_str(),
             &rootfs_spec,
             &env,
             &runtime,
@@ -95,6 +96,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
 /// Pull image and prepare rootfs, then create or reuse COW disk.
 #[allow(clippy::too_many_arguments)]
 async fn run_container_rootfs(
+    box_id: &str,
     rootfs_spec: &RootfsSpec,
     env: &[(String, String)],
     runtime: &SharedRuntimeImpl,
@@ -123,32 +125,41 @@ async fn run_container_rootfs(
             )));
         }
 
-        let disk = Disk::new(disk_path.clone(), DiskFormat::Qcow2, true);
+        // Resolve and verify the recorded parent before the private disk is opened.
+        let parent = runtime.immutable_cache.acquire_parent(box_id).await?;
+        let disk = Disk::new(disk_path.clone(), DiskFormat::Qcow2, true).with_parent(parent);
 
-        // Load container config
-        let image = match rootfs_spec {
-            RootfsSpec::Image(r) => {
-                image_for_restart(&runtime.image_manager, r, built_from).await?
-            }
-            RootfsSpec::RootfsPath(path) => {
-                let bundle_dir = std::path::Path::new(path);
+        let (mut container_image_config, resolved) =
+            if let Some(saved) = runtime.immutable_cache.bound_image(box_id)? {
+                (saved.config, saved.resolved)
+            } else {
+                let image = match rootfs_spec {
+                    RootfsSpec::Image(r) => {
+                        image_for_restart(&runtime.image_manager, r, built_from).await?
+                    }
+                    RootfsSpec::RootfsPath(path) => {
+                        let bundle_dir = std::path::Path::new(path);
 
-                if !bundle_dir.exists() {
-                    return Err(BoxliteError::Storage(format!(
-                        "Rootfs path does not exist: {}",
-                        path
-                    )));
-                }
+                        if !bundle_dir.exists() {
+                            return Err(BoxliteError::Storage(format!(
+                                "Rootfs path does not exist: {}",
+                                path
+                            )));
+                        }
 
-                runtime
-                    .image_manager
-                    .load_from_local(bundle_dir.to_path_buf(), format!("local:{}", path))
-                    .await?
-            }
-            RootfsSpec::Checkpoint(_) => return Err(checkpoint_unsupported()),
-        };
-        let image_config = image.load_config().await?;
-        let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
+                        runtime
+                            .image_manager
+                            .load_from_local(bundle_dir.to_path_buf(), format!("local:{}", path))
+                            .await?
+                    }
+                    RootfsSpec::Checkpoint(_) => return Err(checkpoint_unsupported()),
+                };
+                let image_config = image.load_config().await?;
+                (
+                    ContainerImageConfig::from_oci_config(&image_config)?,
+                    resolved_image_of(rootfs_spec, true, &image),
+                )
+            };
         if !env.is_empty() {
             container_image_config.merge_env(env.to_vec());
         }
@@ -160,11 +171,7 @@ async fn run_container_rootfs(
             working_dir_override,
         );
 
-        return Ok((
-            container_image_config,
-            disk,
-            resolved_image_of(rootfs_spec, reuse_rootfs, &image),
-        ));
+        return Ok((container_image_config, disk, resolved));
     }
 
     // Fresh start: pull or load image
@@ -190,7 +197,7 @@ async fn run_container_rootfs(
 
     // Prepare rootfs from image
     let rootfs_result = if USE_DISK_ROOTFS {
-        prepare_disk_rootfs(&runtime.image_disk_mgr, &image).await?
+        prepare_disk_rootfs(&runtime.image_disk_mgr, &runtime.immutable_cache, &image).await?
     } else if USE_OVERLAYFS {
         prepare_overlayfs_layers(&image).await?
     } else {
@@ -200,7 +207,11 @@ async fn run_container_rootfs(
     };
 
     let image_config = image.load_config().await?;
-    let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
+    let saved = crate::immutable_cache::BoundImageConfig {
+        config: ContainerImageConfig::from_oci_config(&image_config)?,
+        resolved: resolved_image_of(rootfs_spec, false, &image),
+    };
+    let mut container_image_config = saved.config.clone();
 
     if !env.is_empty() {
         container_image_config.merge_env(env.to_vec());
@@ -213,13 +224,16 @@ async fn run_container_rootfs(
         working_dir_override,
     );
 
-    let disk = create_cow_disk(&rootfs_result, layout, disk_size_gb)?;
+    let disk = create_cow_disk(&rootfs_result, layout, disk_size_gb, |key| {
+        runtime.immutable_cache.bind_image(box_id, key, &saved)
+    })?;
+    let parent = match rootfs_result {
+        ContainerRootfsPrepResult::DiskImage { lease, .. } => Some(lease),
+        _ => None,
+    };
+    let disk = disk.with_parent(parent);
 
-    Ok((
-        container_image_config,
-        disk,
-        resolved_image_of(rootfs_spec, reuse_rootfs, &image),
-    ))
+    Ok((container_image_config, disk, saved.resolved))
 }
 
 /// Create COW disk from base rootfs.
@@ -233,12 +247,14 @@ fn create_cow_disk(
     rootfs_result: &ContainerRootfsPrepResult,
     layout: &crate::runtime::layout::BoxFilesystemLayout,
     disk_size_gb: Option<u64>,
+    bind: impl FnOnce(&crate::immutable_cache::ArtifactVersion) -> BoxliteResult<()>,
 ) -> BoxliteResult<Disk> {
     match rootfs_result {
         ContainerRootfsPrepResult::DiskImage {
-            base_disk_path,
+            lease,
             disk_size: base_disk_size,
         } => {
+            let base_disk_path = lease.path("disk")?;
             // Calculate target disk size: use max of user-specified size and base disk size
             let target_disk_size = if let Some(size_gb) = disk_size_gb {
                 let user_size_bytes = size_gb * 1024 * 1024 * 1024;
@@ -248,16 +264,29 @@ fn create_cow_disk(
             };
 
             let cow_disk_path = layout.disk_path();
-            let temp_disk = Qcow2Helper::create_cow_child_disk_unsynced(
+            // Create and sync the complete header off-path. Never replace a Box's existing writes.
+            std::fs::create_dir_all(layout.disks_dir())?;
+            let staging = tempfile::tempdir_in(layout.disks_dir())?;
+            let child = Qcow2Helper::create_cow_child_disk(
                 base_disk_path,
                 BackingFormat::Raw,
-                &cow_disk_path,
+                &staging.path().join("disk.qcow2"),
                 target_disk_size,
             )?;
-
-            // Keep the COW disk across box restarts; delete it only when the box is removed.
-            let disk_path = temp_disk.leak(); // Prevent cleanup
-            let disk = Disk::new(disk_path, DiskFormat::Qcow2, true); // persistent=true
+            // The staged inode remains discoverable if the process exits after SQLite commits.
+            let pending = pending_child(&cow_disk_path);
+            if cow_disk_path.try_exists()? {
+                return Err(BoxliteError::Storage(
+                    "A private disk already exists".into(),
+                ));
+            }
+            std::fs::rename(child.path(), &pending)?;
+            let staged = Disk::new(pending, DiskFormat::Qcow2, false);
+            std::fs::File::open(layout.disks_dir())?.sync_all()?;
+            bind(&lease.version)?;
+            let _pending = staged.leak();
+            finish_private_disk(&cow_disk_path, lease)?;
+            let disk = Disk::new(cow_disk_path.clone(), DiskFormat::Qcow2, true);
 
             tracing::info!(
                 cow_disk = %cow_disk_path.display(),
@@ -275,6 +304,65 @@ fn create_cow_disk(
             Err(BoxliteError::Internal("Merged mode not supported".into()))
         }
     }
+}
+
+pub(crate) async fn recover_pending_image(
+    cache: &crate::immutable_cache::ImmutableCache,
+    box_id: &str,
+    disk: &std::path::Path,
+) -> BoxliteResult<()> {
+    let pending = pending_child(disk);
+    if !pending.try_exists()? {
+        return Ok(());
+    }
+    if let Some(lease) = cache.acquire_parent(box_id).await? {
+        finish_private_disk(disk, &lease)
+    } else if disk.try_exists()? {
+        Err(BoxliteError::Storage(
+            "Private image disk has an incomplete parent binding".into(),
+        ))
+    } else {
+        std::fs::remove_file(pending)?;
+        Ok(())
+    }
+}
+
+fn pending_child(disk: &std::path::Path) -> std::path::PathBuf {
+    disk.with_file_name(".immutable-child.qcow2")
+}
+
+/// Finish a committed parent binding without replacing an existing private disk.
+pub(super) fn finish_private_disk(
+    disk: &std::path::Path,
+    lease: &crate::immutable_cache::ReadLease,
+) -> BoxliteResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let pending = pending_child(disk);
+    let expected = lease.path("disk")?.canonicalize()?;
+    let backing = crate::disk::read_backing_file_path(&pending)?;
+    if backing.as_deref().map(std::path::Path::new) != Some(expected.as_path()) {
+        return Err(BoxliteError::Storage(
+            "Pending disk has the wrong immutable parent".into(),
+        ));
+    }
+    match std::fs::hard_link(&pending, disk) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let a = std::fs::symlink_metadata(&pending)?;
+            let b = std::fs::symlink_metadata(disk)?;
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                return Err(BoxliteError::Storage(
+                    "Another private disk already exists".into(),
+                ));
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let dir = std::fs::File::open(disk.parent().expect("box disk directory"))?;
+    dir.sync_all()?;
+    std::fs::remove_file(pending)?;
+    dir.sync_all()?;
+    Ok(())
 }
 
 /// Apply entrypoint, CMD, user, and working directory overrides to the
@@ -452,26 +540,73 @@ async fn prepare_overlayfs_layers(
 /// and ext4 creation with staged atomic install.
 async fn prepare_disk_rootfs(
     image_disk_mgr: &ImageDiskManager,
+    cache: &crate::immutable_cache::ImmutableCache,
     image: &crate::images::ImageObject,
 ) -> BoxliteResult<ContainerRootfsPrepResult> {
-    let disk = image_disk_mgr.get_or_create(image).await?;
-
-    let disk_path = disk.path().to_path_buf();
-    let disk_size = std::fs::metadata(&disk_path)
-        .map(|m| m.len())
-        .unwrap_or(64 * 1024 * 1024);
-
-    // Ownership stays with cache — prevent drop cleanup
-    let _ = disk.leak();
-
-    Ok(ContainerRootfsPrepResult::DiskImage {
-        base_disk_path: disk_path,
-        disk_size,
-    })
+    let lease = image_disk_mgr.acquire(cache, image).await?;
+    let disk_size = std::fs::metadata(lease.path("disk")?)?.len();
+    Ok(ContainerRootfsPrepResult::DiskImage { lease, disk_size })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn immutable_cache_binds_only_after_creating_a_private_disk() {
+        use crate::immutable_cache::{ArtifactVersion, ImmutableCache, StagedMember};
+        use crate::litebox::init::types::ContainerRootfsPrepResult;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("base");
+        std::fs::write(&source, [0; 4096]).unwrap();
+        let cache = ImmutableCache::new(
+            temp.path().join("cache"),
+            crate::db::Database::open(&temp.path().join("db")).unwrap(),
+        );
+        let version = ArtifactVersion {
+            scope: "image:example".into(),
+            version: "one".into(),
+        };
+        let lease = cache
+            .publish(
+                &version,
+                &[StagedMember {
+                    role: "disk",
+                    format: "raw",
+                    path: &source,
+                }],
+            )
+            .unwrap();
+        let image = ContainerRootfsPrepResult::DiskImage {
+            lease,
+            disk_size: 4096,
+        };
+        let layout = BoxFilesystemLayout::new(
+            temp.path().join("box"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        std::fs::create_dir_all(layout.disks_dir().parent().unwrap()).unwrap();
+        std::fs::write(layout.disks_dir(), b"obstacle").unwrap();
+        assert!(
+            super::create_cow_disk(&image, &layout, None, |_| panic!(
+                "parent bound before child creation"
+            ))
+            .is_err()
+        );
+        std::fs::remove_file(layout.disks_dir()).unwrap();
+        assert!(
+            super::create_cow_disk(&image, &layout, None, |_| Err(
+                boxlite_shared::errors::BoxliteError::Storage("failed binding".into())
+            ))
+            .is_err()
+        );
+        assert!(!layout.disk_path().exists());
+        let disk = super::create_cow_disk(&image, &layout, None, |key| {
+            assert_eq!(key, &version);
+            Ok(())
+        })
+        .unwrap();
+        assert!(disk.path().is_file());
+    }
     use super::{
         apply_user_overrides, image_for_new_disk, image_for_restart, names_one_build, pinned_ref,
         records_resolved_image, run_container_rootfs,
@@ -578,6 +713,106 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn immutable_cache_failed_boot_recovers_committed_child_and_its_image_config() {
+        use crate::disk::{BackingFormat, Qcow2Helper};
+        use crate::immutable_cache::{ArtifactVersion, BoundImageConfig, StagedMember};
+        use crate::litebox::state::BoxStatus;
+        let host = registry_answering(404).await;
+        let home = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().join("runtime"),
+            image_registries: vec![ImageRegistry::http(&host)],
+            ..Default::default()
+        })
+        .unwrap();
+        let tag = format!("{host}/acme/app:v1");
+        seed_cached_build(&runtime.image_manager, &tag, FIRST).await;
+        assert_eq!(
+            image_for_restart(&runtime.image_manager, &tag, None)
+                .await
+                .unwrap()
+                .manifest_digest(),
+            FIRST
+        );
+        let bx = runtime
+            .create(crate::BoxOptions::default(), None)
+            .await
+            .unwrap();
+        let id = bx.id().as_str();
+        let layout = runtime.layout.box_layout(id, false).unwrap();
+        std::fs::create_dir_all(layout.disks_dir()).unwrap();
+        let source = home.path().join("parent");
+        std::fs::write(&source, [0; 4096]).unwrap();
+        let key = ArtifactVersion {
+            scope: "image:registry/app".into(),
+            version: "disk-v2".into(),
+        };
+        let lease = runtime
+            .immutable_cache
+            .publish(
+                &key,
+                &[StagedMember {
+                    role: "disk",
+                    format: "ext4",
+                    path: &source,
+                }],
+            )
+            .unwrap();
+        let path = layout.disk_path();
+        let pending = super::pending_child(&path);
+        let staged = Qcow2Helper::create_cow_child_disk(
+            lease.path("disk").unwrap(),
+            BackingFormat::Raw,
+            &pending,
+            4096,
+        )
+        .unwrap();
+        let mut image_config = ContainerImageConfig::default();
+        image_config.entrypoint = vec!["/bin/app-b".into()];
+        image_config.cmd = vec!["second-build".into()];
+        runtime
+            .immutable_cache
+            .bind_image(
+                id,
+                &key,
+                &BoundImageConfig {
+                    config: image_config,
+                    resolved: Some(recorded(NEWER)),
+                },
+            )
+            .unwrap();
+        staged.leak();
+        drop(lease);
+        // Process stopped after SQLite committed, before the private file became visible.
+        assert!(!path.exists());
+        super::recover_pending_image(&runtime.immutable_cache, id, &path)
+            .await
+            .unwrap();
+        assert!(!pending.exists());
+        let reuse = crate::litebox::init::reuse_private_rootfs(BoxStatus::Failed, &path);
+        assert!(reuse);
+        let (config, disk, resolved) = run_container_rootfs(
+            id,
+            &RootfsSpec::Image(tag),
+            &[],
+            &runtime,
+            &layout,
+            reuse,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(disk.path(), path);
+        assert_eq!(config.final_cmd(), ["/bin/app-b", "second-build"]);
+        assert_eq!(resolved.unwrap().manifest_digest, NEWER);
+    }
+
     /// The cache may hold the tag, but a new disk still asks the registry.
     #[tokio::test]
     async fn a_new_disk_from_a_tag_asks_the_registry() {
@@ -673,6 +908,7 @@ mod tests {
             std::fs::write(&disk_path, b"existing disk").unwrap();
 
             let (image_config, _disk, build) = run_container_rootfs(
+                "box",
                 &RootfsSpec::Image(format!("{host}/{repository}:v1")),
                 &[],
                 &runtime,

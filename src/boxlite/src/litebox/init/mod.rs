@@ -184,6 +184,26 @@ fn validate_persisted_options(
     options.sanitize_persisted()
 }
 
+fn reuse_private_rootfs(status: BoxStatus, path: &std::path::Path) -> bool {
+    status == BoxStatus::Stopped
+        || (matches!(status, BoxStatus::Failed | BoxStatus::Configured) && path.is_file())
+}
+
+#[cfg(test)]
+mod immutable_retry_tests {
+    use super::*;
+    #[test]
+    fn immutable_cache_failed_boot_retries_use_the_existing_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = tmp.path().join("disk.qcow2");
+        assert!(!reuse_private_rootfs(BoxStatus::Failed, &child));
+        std::fs::write(&child, b"private writes").unwrap();
+        assert!(reuse_private_rootfs(BoxStatus::Failed, &child));
+        assert!(reuse_private_rootfs(BoxStatus::Configured, &child));
+        assert!(reuse_private_rootfs(BoxStatus::Stopped, &child));
+    }
+}
+
 impl BoxBuilder {
     /// Create a new builder from config and state.
     ///
@@ -237,7 +257,13 @@ impl BoxBuilder {
         } = self;
 
         let status = state.status;
-        let reuse_rootfs = status == BoxStatus::Stopped;
+        let disk_path = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)?
+            .disk_path();
+        tasks::recover_pending_image(&runtime.immutable_cache, config.id.as_str(), &disk_path)
+            .await?;
+        let reuse_rootfs = reuse_private_rootfs(status, &disk_path);
         let skip_guest_wait = status == BoxStatus::Running;
         // A new VM boots under the effective directory declarations. They are
         // read here, under the lifecycle admission of this start, and every
@@ -299,12 +325,13 @@ impl BoxBuilder {
             let (container_disk, guest_disk) = if status == BoxStatus::Running {
                 // Reattach: create disk reference to existing qcow2
                 use crate::disk::DiskFormat;
-                use crate::disk::constants::filenames;
-                let disk = crate::disk::Disk::new(
-                    ctx.config.box_home.join(filenames::CONTAINER_DISK),
-                    DiskFormat::Qcow2,
-                    true,
-                );
+                let parent = ctx
+                    .runtime
+                    .immutable_cache
+                    .acquire_parent(ctx.config.id.as_str())
+                    .await?;
+                let disk =
+                    crate::disk::Disk::new(disk_path, DiskFormat::Qcow2, true).with_parent(parent);
                 (disk, None)
             } else {
                 // Starting/Stopped: get disks from rootfs tasks

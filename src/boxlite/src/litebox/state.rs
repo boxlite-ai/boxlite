@@ -290,6 +290,9 @@ pub struct BoxState {
     /// Serde default keeps existing DB rows readable without migration.
     #[serde(default)]
     pub resolved_image: Option<crate::images::ResolvedImage>,
+    /// Consumed by BoxStore when it atomically registers an imported Box and its parent.
+    #[serde(skip)]
+    pub(crate) new_immutable_parent: Option<crate::immutable_cache::ArtifactVersion>,
 }
 
 /// Health status of a box.
@@ -393,6 +396,7 @@ impl BoxState {
             exit_code: None,
             started_at: None,
             resolved_image: None,
+            new_immutable_parent: None,
         }
     }
 

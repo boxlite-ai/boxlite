@@ -33,6 +33,10 @@ digest and reserved disk space share one in-flight ext4 build. Once the build
 installs the disk in the cache, waiting requests reuse it. Cache hits and builds
 for other image digests or reserve sizes do not wait for that build.
 
+The runtime publishes the resulting read-only ext4 file into the same local immutable cache used for Runner checkpoint disks. SQLite records an image version by repository, ordered layer digests and reserved space. Its manifest identifies the exact ext4 file by SHA-256 and size.
+
+A Box records its parent version and OCI launch configuration together and writes to its own qcow2 child. Restart verifies the cached parent and reuses the recorded configuration even if the image tag moved after a failed boot. The runtime finishes installing a staged child after an interrupted commit before opening the disk.
+
 ## Volume management
 
 When neither volumes nor mount specs are configured, BoxLite skips volume resolution,
