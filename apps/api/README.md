@@ -1329,8 +1329,12 @@ Welcome form clicks record `org_name_submit_click` or `use_case_submit_click`. A
 save separately records `use_case_selected` with the saved option. Use Case and Credits record separate
 Back actions. Check card status, Explore with BoxLite and Start quickstart also have distinct actions.
 
-The organization ID is the `organization` group. These events use the existing Console consent checks,
-and entries before an active grant are not replayed.
+The organization ID is the `organization` group. Selecting **Product analytics** starts Console submission
+for new clicks and pageviews in the current scope. Pageviews from before the selection are excluded.
+
+Saving the selection updates the personal preference without an additional GET.
+A fresh scoped consent response takes precedence once the opt-in write has settled.
+The API checks the saved user and creator grants against each event's original timestamp before delivery.
 
 ### Signup attribution
 
