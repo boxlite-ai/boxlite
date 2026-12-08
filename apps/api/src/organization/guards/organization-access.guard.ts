@@ -13,6 +13,7 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { Organization } from '../entities/organization.entity'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { OrganizationAccessCache } from '../services/organization-access-cache.service'
 
 @Injectable()
 export class OrganizationAccessGuard implements CanActivate {
@@ -124,22 +125,16 @@ export class OrganizationAccessGuard implements CanActivate {
     return organizationIdParam
   }
 
+  // Shares the WS attach path's entry: same key and TTL, and a backfill that a
+  // concurrent invalidation overtakes is refused instead of written back.
+  private accessCache?: OrganizationAccessCache
+
   private async getCachedOrganization(organizationId: string): Promise<Organization | null> {
     try {
-      const cachedOrganization = await this.redis.get(`organization:${organizationId}`)
-      if (cachedOrganization) {
-        const organization = JSON.parse(cachedOrganization)
-        if (organization.suspendedUntil != null) {
-          organization.suspendedUntil = new Date(organization.suspendedUntil)
-        }
-        return organization
-      }
-      const organization = await this.organizationService.findOne(organizationId)
-      if (organization) {
-        await this.redis.set(`organization:${organizationId}`, JSON.stringify(organization), 'EX', 10)
-        return organization
-      }
-      return null
+      this.accessCache ??= new OrganizationAccessCache(this.redis)
+      return await this.accessCache.getOrganization(organizationId, () =>
+        this.organizationService.findOne(organizationId),
+      )
     } catch (error) {
       this.logger.error('Error getting cached organization:', error)
       return null

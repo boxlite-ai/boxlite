@@ -49,13 +49,15 @@ function makeHarness() {
     prepare: jest.fn().mockResolvedValue({ isPublic: true, token: null }),
     revoke: jest.fn().mockResolvedValue(undefined),
   }
+  const proxyAgents = { forTarget: jest.fn(() => ({})), forTransfer: jest.fn(() => ({})) }
   const controller = new BoxliteProxyController(
     boxService as never,
     runnerService as never,
     autoResume as never,
     tunnelService as never,
+    proxyAgents as never,
   )
-  return { controller, boxService, runnerService, autoResume, tunnelService, proxyHandler }
+  return { controller, boxService, runnerService, autoResume, tunnelService, proxyHandler, proxyAgents }
 }
 
 describe('BoxliteProxyController', () => {
@@ -200,6 +202,15 @@ describe('BoxliteProxyController', () => {
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('public-box', 'org-1')
     expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
+  it('routes file transfers through their own pool and keeps exec on the management pool', async () => {
+    const { controller, proxyAgents } = makeHarness()
+    await controller.proxyFiles(activeAuth as never, 'public-box', { url: '/files' } as never, {} as never, jest.fn())
+    await controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn())
+
+    expect(proxyAgents.forTransfer).toHaveBeenCalledTimes(1)
+    expect(proxyAgents.forTarget).toHaveBeenCalledTimes(1)
   })
 
   it.each([false, true])('isolates file and exec timeouts (file routed first: %s)', async (fileFirst) => {

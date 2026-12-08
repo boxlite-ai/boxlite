@@ -4,7 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Body, Controller, Get, Post, Param, UseGuards, HttpCode, NotFoundException, ParseUUIDPipe } from '@nestjs/common'
+import {
+  Body,
+  Controller,
+  Get,
+  Post,
+  Param,
+  UseGuards,
+  HttpCode,
+  NotFoundException,
+  ParseUUIDPipe,
+  UnauthorizedException,
+} from '@nestjs/common'
 import { RunnerService } from '../services/runner.service'
 import { ApiOAuth2, ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiParam } from '@nestjs/swagger'
 import { SystemActionGuard } from '../../auth/system-action.guard'
@@ -42,7 +53,14 @@ export class RunnerController {
     type: RunnerFullDto,
   })
   async getInfoForAuthenticatedRunner(@RunnerContextDecorator() runnerContext: RunnerContext): Promise<RunnerFullDto> {
-    return this.runnerService.findOneFullOrFail(runnerContext.runnerId)
+    // The auth context may be up to 60 seconds old: a key rotated in place must not
+    // reach the previous key's holder, so the row is read uncached and must still
+    // carry the credential that authenticated.
+    const runner = await this.runnerService.findOneFullUncachedOrFail(runnerContext.runnerId)
+    if (runner.apiKey !== runnerContext.runner.apiKey) {
+      throw new UnauthorizedException('Runner API key is no longer valid')
+    }
+    return runner
   }
 
   @Get('/by-box/:boxId')
