@@ -14,9 +14,10 @@ mod store;
 pub use container_volume::{ContainerMount, ContainerVolumeManager};
 pub(crate) use container_volume::{ContainerMountPayload, MountRecord};
 pub use guest_volume::GuestVolumeManager;
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use local_store::validate_sub_path_syntax;
 pub(crate) use local_store::{
     LocalVolumeStore, ResolvedLocalMount, ResolvedLocalMountPayload, VolumeReferenceMode,
-    validate_sub_path_syntax,
 };
 pub use share::{VolumeShare, classify_volume_share};
 pub use staging::stage_single_file;
