@@ -404,6 +404,62 @@ describe('CommerceBoxLimitService', () => {
     expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
   })
 
+  // A hung Redis operation never settles, and without a deadline it would hold
+  // the shared in-flight lanes — and admission for every concurrent cold
+  // organization — forever, even though Commerce answers fine.
+  const hangs = new Promise<never>(() => {})
+
+  it('falls back to Commerce when a box-limit cache read hangs past the deadline', async () => {
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
+    const { service, redis } = makeService(
+      {},
+      {
+        get: jest.fn((key: string) => (String(key).startsWith('commerce:box-limit:') ? hangs : Promise.resolve(null))),
+        set: jest.fn().mockResolvedValue('OK'),
+      },
+    )
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'miss')
+    // The resolved limit is still shared for the next cold organization.
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+  })
+
+  it('fetches the plan catalog from Commerce when a catalog cache read hangs', async () => {
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
+    const { service, redis } = makeService(
+      {},
+      {
+        get: jest.fn((key: string) =>
+          String(key).startsWith('commerce:plan-catalog:') ? hangs : Promise.resolve(null),
+        ),
+        set: jest.fn().mockResolvedValue('OK'),
+      },
+    )
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+  })
+
+  it('keeps the resolved catalog when the shared catalog write hangs', async () => {
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
+    const { service, redis } = makeService(
+      {},
+      {
+        set: jest.fn((key: string) =>
+          String(key).startsWith('commerce:plan-catalog:') ? hangs : Promise.resolve('OK'),
+        ),
+      },
+    )
+    const warn = jest.spyOn((service as unknown as { logger: { warn: (message: string) => void } }).logger, 'warn')
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Failed to write Commerce plan catalog cache/))
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
   it('ignores an expired catalog cache record and fetches a fresh catalog', async () => {
     const catalogKey = 'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling'
     const expired = JSON.stringify({ plans: catalog, expiresAt: Date.now() - 1_000 })

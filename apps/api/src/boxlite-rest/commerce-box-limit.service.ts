@@ -15,6 +15,7 @@ import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../common/utils/singleflight.util'
 
 const COMMERCE_REQUEST_TIMEOUT_MS = 2_000
+const CACHE_TIMEOUT_MS = 1_000
 const COMMERCE_BOX_LIMIT_CACHE_KEY_PREFIX = 'commerce:box-limit:v1:'
 const COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS = 30
 const COMMERCE_PLAN_CATALOG_CACHE_TTL_SECONDS = 30
@@ -126,7 +127,7 @@ export class CommerceBoxLimitService {
   private async getCachedLimit(cacheKey: string): Promise<CachedBoxLimit> {
     let cached: string | null
     try {
-      cached = await this.redis.get(cacheKey)
+      cached = await this.withCacheTimeout(this.redis.get(cacheKey))
     } catch {
       recordApiModuleCacheAccess('commerce_box_limit', 'miss')
       this.logger.warn(`Failed to read Commerce box limit cache for ${cacheKey}; falling back to Commerce`)
@@ -161,7 +162,7 @@ export class CommerceBoxLimitService {
       maxCreatedBoxes === undefined ? UNLIMITED_CACHE_VALUE : `${LIMIT_CACHE_VALUE_PREFIX}${maxCreatedBoxes}`
 
     try {
-      await this.redis.set(cacheKey, cachedValue, 'EX', COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS)
+      await this.withCacheTimeout(this.redis.set(cacheKey, cachedValue, 'EX', COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS))
     } catch {
       this.logger.warn(`Failed to write Commerce box limit cache for ${cacheKey}`)
     }
@@ -257,7 +258,7 @@ export class CommerceBoxLimitService {
     const cacheKey = `${COMMERCE_PLAN_CATALOG_CACHE_KEY_PREFIX}${encodeURIComponent(baseUrl)}`
     if (!refresh) {
       try {
-        const cached = await this.redis.get(cacheKey)
+        const cached = await this.withCacheTimeout(this.redis.get(cacheKey))
         if (cached) {
           const record: unknown = JSON.parse(cached)
           if (isRecord(record) && typeof record.expiresAt === 'number' && record.expiresAt > Date.now()) {
@@ -276,11 +277,32 @@ export class CommerceBoxLimitService {
     this.localCatalogs.set(baseUrl, plans)
     const record = { plans, expiresAt: Date.now() + COMMERCE_PLAN_CATALOG_CACHE_TTL_SECONDS * 1_000 }
     try {
-      await this.redis.set(cacheKey, JSON.stringify(record), 'EX', COMMERCE_PLAN_CATALOG_CACHE_TTL_SECONDS)
+      await this.withCacheTimeout(
+        this.redis.set(cacheKey, JSON.stringify(record), 'EX', COMMERCE_PLAN_CATALOG_CACHE_TTL_SECONDS),
+      )
     } catch {
       this.logger.warn(`Failed to write Commerce plan catalog cache for ${baseUrl}`)
     }
     return plans
+  }
+
+  /**
+   * A hung Redis operation never settles, so the surrounding catch — and the
+   * singleflight lane sitting on top of it — would wait forever and hold
+   * admission for every concurrent cold organization behind one dead
+   * connection. The deadline turns a hang into an ordinary cache failure: a
+   * read misses into Commerce, a write keeps the already-validated result.
+   */
+  private async withCacheTimeout<T>(operation: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Commerce cache operation timed out')), CACHE_TIMEOUT_MS)
+    })
+    try {
+      return await Promise.race([operation, timeout])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private isTemporarilyUnavailable(error: unknown): boolean {
