@@ -326,4 +326,33 @@ describe('AuditWriteBatcher', () => {
     await expect(batcher.insert(audit('00000000-0000-4000-8000-000000000009'))).rejects.toThrow('connection refused')
     await batcher.onApplicationShutdown()
   })
+
+  it('restores the prior session timeouts of a shared connection', async () => {
+    const { batcher, query } = setup(async (sql, params) => {
+      if (sql.includes('current_setting')) return [{ statement_timeout: '30s', lock_timeout: '2s' }]
+      if (sql.includes('UPDATE audit_log')) return [[{ id: params?.[0] }], 1]
+      return []
+    })
+
+    await batcher.insert(audit('00000000-0000-4000-8000-000000000010'))
+    await new Promise((resolve) => setImmediate(resolve))
+    const setCalls = query.mock.calls.filter(([sql]) => sql.includes('set_config'))
+    expect(setCalls.at(-1)?.[1]).toEqual(['30s', '2s'])
+    await batcher.onApplicationShutdown()
+  })
+
+  it('evicts the oldest failed insert once the failure latch reaches its bound', async () => {
+    const { batcher } = setup(async (sql, params) => {
+      if (sql.includes('INSERT INTO audit_log')) throw new Error('invalid row')
+      if (sql.includes('UPDATE audit_log')) return [[{ id: params?.[0] }], 1]
+      return []
+    })
+    const ids = Array.from({ length: 1025 }, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`)
+
+    await Promise.all(ids.map((id) => expect(batcher.insert(audit(id))).rejects.toThrow('invalid row')))
+
+    await expect(batcher.completeResponse(ids[0], { statusCode: 200 })).resolves.toBeUndefined()
+    await expect(batcher.completeResponse(ids[1], { statusCode: 200 })).rejects.toThrow('Audit initial INSERT failed')
+    await batcher.onApplicationShutdown()
+  }, 30_000)
 })

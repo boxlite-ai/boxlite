@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { Logger } from '@nestjs/common'
 import { parentPort, workerData } from 'node:worker_threads'
 import { Pool, PoolClient } from 'pg'
 import { AuditLog } from '../entities/audit-log.entity'
@@ -24,6 +25,12 @@ const pool = new Pool({
   idleTimeoutMillis: database.pool.idleTimeoutMillis,
   application_name: 'boxlite-audit-worker',
   options: database.schema ? `-c search_path=${database.schema},public` : undefined,
+})
+// An idle client that dies (database restart, network blip) makes the pool emit
+// 'error'; unhandled, it would take the thread down and permanently disable
+// audit writes. The pool reconnects on the next checkout.
+pool.on('error', (error) => {
+  new Logger('AuditWritePool').error(`An idle audit pool client failed, reconnecting on next use: ${error.message}`)
 })
 
 class PgRunner {

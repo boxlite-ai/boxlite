@@ -13,10 +13,10 @@ const mockClient = {
   release: jest.fn().mockResolvedValue(undefined),
   connection: { stream: { destroy: jest.fn() } },
 }
-const mockPool = {
+const mockPool = Object.assign(new EventEmitter(), {
   connect: jest.fn().mockResolvedValue(mockClient),
   end: jest.fn().mockResolvedValue(undefined),
-}
+})
 
 jest.mock('node:worker_threads', () => ({
   get parentPort() {
@@ -226,6 +226,17 @@ describe('audit write worker entry', () => {
     await until(() => posted('result').length > 0)
 
     expect(posted('result')[0].error).toBe('Unknown audit command: explode')
+    awaitShutdown()
+  })
+
+  it('survives an idle pool client error and keeps accepting commands', async () => {
+    importWorker()
+    expect(() => mockPool.emit('error', new Error('server restarted'))).not.toThrow()
+
+    send({ kind: 'commands', commands: [{ requestId: 'r9', commandType: 'insert', id: 'id-9', log: audit('id-9') }] })
+    await until(() => posted('result').length > 0)
+    expect(posted('result')[0]).toMatchObject({ requestId: 'r9', auditId: 'id-9' })
+    expect(posted('result')[0].error).toBeUndefined()
     awaitShutdown()
   })
 

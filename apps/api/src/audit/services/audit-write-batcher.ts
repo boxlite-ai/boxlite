@@ -17,6 +17,7 @@ const QUEUE_CAPACITY = 2048
 const BATCH_SIZE = 64
 const IDLE_WAIT_MS = 50
 const SHUTDOWN_DRAIN_MS = 5000
+const FAILED_INSERT_LIMIT = 1024
 
 type Waiter = { resolve: () => void; reject: (error: Error) => void }
 type Command = {
@@ -165,7 +166,7 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     }
     if (this.queue.length >= QUEUE_CAPACITY) {
       const error = new Error('Audit write queue full')
-      if (command.type === 'insert') this.failedInserts.set(command.id, error)
+      if (command.type === 'insert') this.rememberFailedInsert(command.id, error)
       this.drop(command, error)
       return
     }
@@ -379,11 +380,21 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
   private fail(commands: Command[], error: Error): void {
     for (const command of commands) {
       if (command.type === 'insert' && !command.terminal) {
-        this.failedInserts.set(command.id, new Error('Audit initial INSERT failed', { cause: error }))
+        this.rememberFailedInsert(command.id, new Error('Audit initial INSERT failed', { cause: error }))
       }
       if (command.type.startsWith('complete')) this.failedInserts.delete(command.id)
       this.drop(command, error)
     }
+  }
+
+  // Completion commands may never arrive for a failed insert; bound the latch
+  // so a sustained failure window cannot grow it without limit.
+  private rememberFailedInsert(id: string, error: Error): void {
+    if (this.failedInserts.size >= FAILED_INSERT_LIMIT) {
+      const oldest = this.failedInserts.keys().next().value
+      if (oldest !== undefined) this.failedInserts.delete(oldest)
+    }
+    this.failedInserts.set(id, error)
   }
 
   private drop(command: Command, error: Error): void {
@@ -410,9 +421,11 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
       timer.unref()
     })
     const work = (async () => {
+      let previous = { statementTimeout: '0', lockTimeout: '0' }
       try {
         client = await runner.connect()
         controller.signal.throwIfAborted()
+        previous = await this.readSessionTimeouts(runner)
         const remaining = remainingAuditTime(deadlineAt)
         await runner.query("SELECT set_config('statement_timeout', $1, false), set_config('lock_timeout', $2, false)", [
           `${remaining}ms`,
@@ -432,8 +445,11 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
       } finally {
         try {
           if (client && !controller.signal.aborted) {
+            // Session-local settings outlive the checkout on a shared pool, so
+            // bring back whatever the connection had instead of assuming zeroes.
             await runner.query(
-              "SELECT set_config('statement_timeout', '0', false), set_config('lock_timeout', '0', false)",
+              "SELECT set_config('statement_timeout', $1, false), set_config('lock_timeout', $2, false)",
+              [previous.statementTimeout, previous.lockTimeout],
             )
           }
         } finally {
@@ -446,6 +462,20 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  private async readSessionTimeouts(runner: { query(sql: string, params?: unknown[]): Promise<unknown> }): Promise<{
+    statementTimeout: string
+    lockTimeout: string
+  }> {
+    const result = await runner.query(
+      "SELECT current_setting('statement_timeout') AS statement_timeout, current_setting('lock_timeout') AS lock_timeout",
+    )
+    const rows = (
+      Array.isArray((result as unknown[])?.[0]) ? (result as unknown[])[0] : (result ?? [])
+    ) as Array<Record<string, string | undefined>>
+    const row = rows[0] ?? {}
+    return { statementTimeout: row.statement_timeout ?? '0', lockTimeout: row.lock_timeout ?? '0' }
   }
 
   onApplicationShutdown(): Promise<void> {
