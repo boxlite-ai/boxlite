@@ -94,6 +94,7 @@ describe('BoxliteBoxController creation limit', () => {
     const work = {
       maxCreatedBoxes: Promise.resolve(3),
       resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn().mockResolvedValue(undefined),
     }
     let admit!: (value: unknown) => void
@@ -130,6 +131,7 @@ describe('BoxliteBoxController creation limit', () => {
     const work = {
       maxCreatedBoxes: Promise.resolve(3),
       resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn().mockResolvedValue(undefined),
     }
     const speculativeAdmission = {
@@ -159,6 +161,7 @@ describe('BoxliteBoxController creation limit', () => {
     const work = {
       maxCreatedBoxes: Promise.resolve(3),
       resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.ADMITTED,
       done: jest.fn().mockResolvedValue(undefined),
     }
     const speculativeAdmission = {
@@ -188,6 +191,7 @@ describe('BoxliteBoxController creation limit', () => {
     const work = {
       maxCreatedBoxes: Promise.resolve(3),
       resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn().mockResolvedValue(undefined),
     }
     let admissionSignal: AbortSignal | undefined
@@ -223,6 +227,7 @@ describe('BoxliteBoxController creation limit', () => {
     const work = {
       maxCreatedBoxes: Promise.resolve(3),
       resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn().mockResolvedValue(undefined),
     }
     let admissionSignal: AbortSignal | undefined
