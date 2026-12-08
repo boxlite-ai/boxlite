@@ -279,6 +279,29 @@ describe('BoxService lookup singleflight', () => {
     expect(right).toEqual(box)
     expect(left).not.toBe(right)
   })
+
+  it('does not coalesce locked lookups into a shared lane', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const box = { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
+    const boxRepository = { findOne: jest.fn().mockResolvedValue(box) }
+    Object.assign(service as any, { boxRepository })
+
+    // Each caller brings its own lock budget, so both reads run straight to the
+    // repository (with cache:false) instead of one caller's in-flight query
+    // answering for the other's lock window.
+    await Promise.all([
+      service.findOneByIdOrName('box-1', undefined, undefined, 500),
+      service.findOneByIdOrName('box-1', undefined, undefined, 750),
+    ])
+
+    expect(boxRepository.findOne).toHaveBeenCalledTimes(2)
+    expect(boxRepository.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ lockTimeoutMs: 500, cache: undefined }),
+    )
+    expect(boxRepository.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ lockTimeoutMs: 750, cache: undefined }),
+    )
+  })
 })
 
 describe('BoxService network tunnel URLs', () => {
@@ -642,7 +665,11 @@ describe('BoxService inbound defaults', () => {
   it('uses a no-external-IO DTO for create orchestration', async () => {
     const { service } = makeCreateService()
 
-    await service.create({ name: 'lightweight-box', image: 'quay.io/acme/app:v1' } as any, { id: 'org-1' } as any, Context.user())
+    await service.create(
+      { name: 'lightweight-box', image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+    )
 
     expect((service as any).toBoxDto).toHaveBeenCalledWith(expect.anything(), {
       lastActivityAt: undefined,

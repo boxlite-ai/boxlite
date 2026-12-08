@@ -2157,6 +2157,9 @@ local TTL; API-version reads have no process-local layer — the one-hour window
 lives only in the shared cache — and invalidation clears the local snapshot plus
 the shared entries when the version changes.
 
+Locked Box lookups bypass the shared in-flight read so one lock budget is never
+shared across callers.
+
 Digest catalog lookups have a ten-second local TTL. Tag resolutions and
 catalog misses are never cached, so a tag that rebinds upstream is picked
 up by the next create instead of staying pinned to the old digest for the
@@ -2192,7 +2195,8 @@ through the same guarded statement (`recoverFromCreateTimeout`, pinned to the
 missed `daemonVersion` backfilled; destroy intent, genuine errors, and a box
 reassigned to another runner keep the plain warn. TypeORM uses Redis key prefix
 `typeorm:`; direct Box-cache invalidation must preserve that prefix and delete
-every current and previous lookup-key variant.
+every current and previous lookup-key variant, one DEL per key through a
+pipeline so the batch stays Redis-Cluster safe.
 
 Run `make test:apps:api TEST_FILES='box-activity.service.integration|box.repository.spec|box.service|box-state-waiter|job-state-handler|runner.service|commerce-box-limit|image-'`.
 Set the normal loopback `DB_*` variables to execute the real-PostgreSQL CTE cases;

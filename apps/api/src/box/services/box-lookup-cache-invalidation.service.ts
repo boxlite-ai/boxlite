@@ -124,8 +124,15 @@ export class BoxLookupCacheInvalidationService {
   }
 
   private remove(cacheIds: string[], successMessage: string, failureMessage: string): void {
-    this.redis
-      .del(...cacheIds.map((cacheId) => `typeorm:${cacheId}`))
+    // One DEL per key through a pipeline: a multi-key DEL cannot name keys in
+    // different slots on Redis Cluster, and a pipeline keeps the whole batch at
+    // one round trip.
+    const pipeline = this.redis.pipeline()
+    for (const cacheId of cacheIds) {
+      pipeline.del(`typeorm:${cacheId}`)
+    }
+    pipeline
+      .exec()
       .then(() => this.logger.debug(successMessage))
       .catch((error) =>
         this.logger.warn(`${failureMessage}: ${error instanceof Error ? error.message : String(error)}`),

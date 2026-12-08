@@ -999,7 +999,13 @@ export class BoxService {
     lockTimeoutMs?: number,
     useCache = true,
   ): Promise<Box> {
-    if (!useCache) return this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, false)
+    // A locked lookup runs with cache:false and carries its own lock budget;
+    // coalescing it would hand one read/lock window to every waiter that
+    // arrived while it was in flight, so only identical cacheable reads share
+    // a lane.
+    if (!useCache || lockTimeoutMs !== undefined) {
+      return this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, false)
+    }
 
     const key = JSON.stringify([boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs])
     const singleflight = (this.boxLookupSingleflight ??= new Singleflight())
