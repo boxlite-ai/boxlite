@@ -318,6 +318,7 @@ export class JobService {
    * the WHERE clause, so a runner can only touch its own jobs and the read that
    * JobAccessGuard used to make is folded into the write.
    */
+  @WithInstrumentation('box.job_status_update')
   async updateRunnerJobStatus(
     jobId: string,
     runnerId: string,
