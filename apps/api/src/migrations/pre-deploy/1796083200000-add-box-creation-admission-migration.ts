@@ -6,33 +6,54 @@ export class AddBoxCreationAdmission1796083200000 implements MigrationInterface 
   transaction = false
 
   async up(queryRunner: QueryRunner): Promise<void> {
-    // Constant metadata makes the additive ALTER a metadata-only operation on
-    // supported PostgreSQL versions; do not backfill timestamps with now().
-    await queryRunner.query(`ALTER TABLE "box"
+    // Bound the ACCESS EXCLUSIVE wait the column ADD takes on the hot box
+    // table; session-scoped because the CONCURRENTLY index below cannot run
+    // inside a transaction.
+    await queryRunner.query(`SET lock_timeout = '5s'`)
+    try {
+      // Constant metadata makes the additive ALTER a metadata-only operation on
+      // supported PostgreSQL versions; do not backfill timestamps with now().
+      await queryRunner.query(`ALTER TABLE "box"
       ADD COLUMN IF NOT EXISTS "creationAdmission" text NOT NULL DEFAULT 'admitted',
       ADD COLUMN IF NOT EXISTS "creationAdmissionReason" text,
       ADD COLUMN IF NOT EXISTS "creationAdmissionUpdatedAt" timestamptz`)
-    await queryRunner.query(`DO $$
+      await queryRunner.query(`DO $$
       BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'box_creation_admission_check') THEN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'box_creation_admission_check' AND conrelid = 'box'::regclass
+        ) THEN
           ALTER TABLE "box"
             ADD CONSTRAINT "box_creation_admission_check"
             CHECK ("creationAdmission" IN ('pending', 'admitted', 'rejected')) NOT VALID;
         END IF;
       END $$`)
-    const [existing] = await queryRunner.query('SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)', [
-      INDEX_NAME,
-    ])
-    if (existing?.indisvalid === false) {
-      await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS "${INDEX_NAME}"`)
-    }
-    await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${INDEX_NAME}"
+      const [existing] = await queryRunner.query('SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)', [
+        INDEX_NAME,
+      ])
+      if (existing?.indisvalid === false) {
+        await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS "${INDEX_NAME}"`)
+      }
+      await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${INDEX_NAME}"
       ON "box" ("creationAdmission", "creationAdmissionUpdatedAt")
-      WHERE "creationAdmission" <> 'admitted'`)
-    await queryRunner.query('ALTER TABLE "box" VALIDATE CONSTRAINT "box_creation_admission_check"')
+      WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`)
+      await queryRunner.query('ALTER TABLE "box" VALIDATE CONSTRAINT "box_creation_admission_check"')
+    } finally {
+      await queryRunner.query('RESET lock_timeout')
+    }
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
+    // Dropping the columns strands in-flight speculative work: a pending or
+    // rejected Box could never be compensated afterwards.
+    const [{ stranded }] = await queryRunner.query(
+      `SELECT count(*)::int AS stranded FROM "box" WHERE "creationAdmission" <> 'admitted'`,
+    )
+    if (stranded > 0) {
+      throw new Error(
+        `Cannot revert box creation admission: ${stranded} box(es) are still pending or rejected; drain or destroy them first`,
+      )
+    }
     await queryRunner.query('DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"')
     await queryRunner.query(`ALTER TABLE "box"
       DROP CONSTRAINT IF EXISTS "box_creation_admission_check",

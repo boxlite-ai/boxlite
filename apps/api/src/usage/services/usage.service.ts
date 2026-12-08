@@ -14,6 +14,7 @@ import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxState } from '../../box/enums/box-state.enum'
+import { isBoxCommerciallyAdmitted } from '../../box/utils/box-admission.util'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxEvents } from './../../box/constants/box-events.constants'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -124,15 +125,18 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     // Billing opens when the Box is commercially admitted, not when it reaches
     // STARTED: speculative creates dispatch before admission, so a fast start
     // (or a warm-pool claim) lands while `creationAdmission` is still pending.
-    // The expected-period rule gates on admission, so a Box already started
-    // gets its period opened here; anything else opens at its next transition.
     if (event.box.state !== BoxState.STARTED) return
     const lease = await this.waitForLock(event.box.id)
     await this.withLease(
       lease,
       async (signal) => {
         signal.throwIfAborted()
-        await this.openUsagePeriodFor(event.box, BoxState.STARTED)
+        // The event carries the snapshot taken at commit time; a fast STOP or
+        // DELETE can land before this handler runs, so bill from the live row.
+        const box = await this.boxRepository.findOne({ where: { id: event.box.id } })
+        signal.throwIfAborted()
+        if (!box || box.state !== BoxState.STARTED) return
+        await this.openUsagePeriodFor(box, BoxState.STARTED)
         signal.throwIfAborted()
       },
       `box ${event.box.id}`,
@@ -480,6 +484,14 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
           if (!open) {
             return
           }
+          // A period on an unadmitted Box must never reach the export outbox:
+          // closing still archives and enqueues it, so void the rows instead.
+          if (!isBoxCommerciallyAdmitted(box)) {
+            await this.boxUsagePeriodRepository.delete({ boxId: candidate.box_id })
+            signal.throwIfAborted()
+            this.recordDrift('void-unadmitted', candidate.box_id)
+            return
+          }
           await this.closeUsagePeriod(candidate.box_id)
           signal.throwIfAborted()
           this.recordDrift('orphan', candidate.box_id)
@@ -514,7 +526,7 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     })
   }
 
-  private recordDrift(kind: 'missing' | 'orphan' | 'stale_shape', boxId: string): void {
+  private recordDrift(kind: 'missing' | 'orphan' | 'stale_shape' | 'void-unadmitted', boxId: string): void {
     getDriftCounter().add(1, { kind })
     this.logger.warn(`Repaired ${kind} usage period drift for box ${boxId}`)
   }

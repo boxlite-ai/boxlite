@@ -11,6 +11,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { PerBoxResourceLimitExceededError } from './per-box-limits'
 import { BoxEvents } from '../constants/box-events.constants'
 import Redis from 'ioredis'
@@ -510,7 +511,7 @@ describe('BoxService inbound defaults', () => {
       warmPoolService,
       runnerService,
       boxRepository,
-      eventEmitter: { emitAsync: jest.fn().mockResolvedValue(undefined) },
+      eventEmitter: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue(undefined) },
       toBoxDto: jest.fn((box) => box),
       imageAdmissionService: {
         assert: jest.fn().mockResolvedValue(undefined),
@@ -646,6 +647,67 @@ describe('BoxService inbound defaults', () => {
     ).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
     // The claim never reached the pool box's reassignment write.
     expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+  })
+
+  it('persists a speculative warm-pool claim as admitted without a deferred finalize', async () => {
+    const poolBox = {
+      id: 'pool-1',
+      runnerId: 'runner-1',
+      cpu: 2,
+      mem: 4,
+      disk: 10,
+      state: BoxState.STARTED,
+      organizationId: 'warm-pool-org',
+    }
+    const quotaStub = {
+      enabled: true,
+      reserveExisting: jest.fn().mockResolvedValue(undefined),
+      releaseExisting: jest.fn().mockResolvedValue(undefined),
+      trackCommitted: jest.fn().mockResolvedValue(undefined),
+    }
+    const { service, warmPoolService, boxRepository } = makeCreateService({
+      creationQuota: quotaStub,
+      runnerService: {
+        getRandomAvailableRunner: jest
+          .fn()
+          .mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY }),
+      },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      boxLookupCacheInvalidationService: { invalidate: jest.fn(), invalidateOrgId: jest.fn() },
+    })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue(poolBox)
+
+    const result = await service.create(
+      { image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+      {
+        speculativeAdmission: {
+          maxCreatedBoxes: Promise.resolve(3),
+          resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+          done: jest.fn(),
+        },
+      },
+    )
+
+    // The reservation happens once, at claim time; the claim persists as
+    // already ADMITTED (the pool Box is STARTED — there is no startup race),
+    // guarded on the row still being pool stock.
+    expect(quotaStub.reserveExisting).toHaveBeenCalledTimes(1)
+    expect(quotaStub.releaseExisting).not.toHaveBeenCalled()
+    expect(boxRepository.update).toHaveBeenCalledWith(
+      'pool-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({
+          creationAdmission: BoxCreationAdmission.ADMITTED,
+          organizationId: 'org-1',
+        }),
+        whereOrganizationId: expect.any(String),
+      }),
+    )
   })
 
   it('starts nested-policy, region and per-box-limit reads together', async () => {
@@ -2039,7 +2101,7 @@ describe('BoxService volume reference resolution', () => {
           .mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY }),
       },
       boxRepository,
-      eventEmitter: { emitAsync: jest.fn().mockResolvedValue(undefined) },
+      eventEmitter: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue(undefined) },
       toBoxDto: jest.fn((box) => box),
       imageAdmissionService: {
         assert: jest.fn().mockResolvedValue(undefined),

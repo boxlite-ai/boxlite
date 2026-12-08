@@ -490,11 +490,13 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
 
     await settleLedger()
 
-    // Closing keeps the row and ends it; the box must simply stop billing.
-    expect(await periods.count({ where: { boxId: 'usage-pend', endAt: IsNull() } })).toBe(0)
+    // The stray period is voided outright — closing would still archive and
+    // enqueue it to the export outbox — so it can never bill.
+    expect(await periods.count({ where: { boxId: 'usage-pend' } })).toBe(0)
     const open = await periods.find({ where: { endAt: IsNull() } })
     expect(open).toHaveLength(1)
     expect(open[0].boxId).toBe(box.id)
+    expect(await outboxes.count()).toBe(0)
   })
 
   it('starts the reopened period exactly where the closed one ended, with the same attribution', async () => {

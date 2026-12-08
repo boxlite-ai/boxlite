@@ -24,8 +24,8 @@ import {
   Optional,
   ForbiddenException,
   HttpException,
-  RequestTimeoutException,
 } from '@nestjs/common'
+import { BoxReadinessError } from '../box/errors/box-readiness.error'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
 import { ConfigService } from '@nestjs/config'
@@ -48,6 +48,7 @@ import { CheckpointRecoverService } from '../box/services/checkpoint-recover.ser
 import { recordBoxRequested } from '../box/utils/box-business-event.util'
 import { Box } from '../box/entities/box.entity'
 import { BoxState } from '../box/enums/box-state.enum'
+import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxResponseDto, ListBoxesResponseDto } from './dto/box-response.dto'
 import { CreateBoxDto, InboundNetworkSpecDto, OutboundNetworkSpecDto } from './dto/create-box.dto'
@@ -178,6 +179,9 @@ export class BoxliteBoxController {
     const createBoxDto = createBoxToCreateBox(dto)
     let speculativeWork: SpeculativeAdmissionWork | undefined
     let boxId: string | undefined
+    // The in-flight token releases with the deferred admission inside the try;
+    // this flag routes the finally backstop to the early-failure paths only.
+    let deferredAdmission = false
     try {
       if (this.speculativeAdmission?.isEnabled()) {
         speculativeWork = await this.speculativeAdmission.start(organization)
@@ -192,10 +196,14 @@ export class BoxliteBoxController {
         createdBy: authContext.userId,
         onStarted: request?.[ON_BOX_STARTED],
       })
+      // create() hands back its response DTO, which carries the admission the
+      // row was persisted with.
+      const persistedAdmission = (box as unknown as { creationAdmission?: string }).creationAdmission
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
 
-      if (speculativeWork) {
+      if (speculativeWork && persistedAdmission === BoxCreationAdmission.PENDING) {
+        deferredAdmission = true
         const abort = new AbortController()
         const admission = this.speculativeAdmission!.finalize(
           box,
@@ -206,19 +214,24 @@ export class BoxliteBoxController {
             disk: box.disk,
           },
           abort.signal,
-        ).catch(async (error) => {
-          // A startup failure aborts finalize mid-flight, so the rejection can
-          // surface as the waiter's AbortError instead of the cause; keep the
-          // persisted admission reason meaningful either way.
-          const reason =
-            (error as Error | undefined)?.name === 'AbortError' ? 'startup failed before admission completed' : error
-          await this.speculativeAdmission!.reject(box, reason)
-          // Aborting only after reject commits lets Promise.all settle with
-          // the admission error the caller can act on, rather than racing the
-          // waiter's abort.
-          abort.abort()
-          throw error
-        })
+        )
+          .catch(async (error) => {
+            // A startup failure aborts finalize mid-flight, so the rejection can
+            // surface as the waiter's AbortError instead of the cause; keep the
+            // persisted admission reason meaningful either way.
+            const reason =
+              (error as Error | undefined)?.name === 'AbortError' ? 'startup failed before admission completed' : error
+            await this.speculativeAdmission!.reject(box, reason)
+            abort.abort()
+            throw error
+          })
+          .finally(() => {
+            // The in-flight token releases when the deferred admission settles —
+            // not when the HTTP response returns, which can precede finalize on
+            // a startup wait timeout. The token is idempotent and the stale
+            // sweep bounds a hung Commerce read.
+            void speculativeWork.done()
+          })
         const started =
           box.state === BoxState.STARTED
             ? Promise.resolve(box)
@@ -235,15 +248,54 @@ export class BoxliteBoxController {
                 abort.signal,
               )
         const observedStartup = started.catch((error) => {
-          // A wait timeout is not a startup failure: the box keeps starting
-          // (its image pull outlives the request), so admission stays free to
-          // commit — or expire — behind the failed request. Only a settled
-          // startup failure aborts subsequent admission writes.
-          if (!(error instanceof RequestTimeoutException)) abort.abort()
+          // Only a settled startup failure aborts the deferred admission: a
+          // wait timeout keeps the box starting, and transient read errors
+          // leave admission free to commit behind the failed request.
+          if (error instanceof BoxReadinessError) abort.abort()
           throw error
         })
-        const [, startedBox] = await Promise.all([admission, observedStartup])
-        box = startedBox
+        const admissionOutcome = admission.then(
+          (admitted) => ({ kind: 'admission-committed' as const, box: admitted }),
+          (error) => ({ kind: 'admission-failed' as const, error }),
+        )
+        const startupOutcome = observedStartup.then(
+          (started) => ({ kind: 'startup-committed' as const, box: started }),
+          (error) => ({ kind: 'startup-failed' as const, error }),
+        )
+        // The response returns at the first settlement — a startup failure or
+        // timeout must not wait for Commerce.
+        const first = await Promise.race([admissionOutcome, startupOutcome])
+        switch (first.kind) {
+          case 'admission-committed': {
+            const startup = await startupOutcome
+            if (startup.kind === 'startup-failed') throw startup.error
+            box = startup.box
+            break
+          }
+          case 'admission-failed':
+            throw first.error
+          case 'startup-failed': {
+            // An AbortError startup rejection is the artifact of this handler
+            // aborting finalize (or of a cancel from the admission side): a
+            // commercial rejection that raced it wins the report. A settled
+            // startup failure (BoxReadinessError) is the real cause and wins
+            // over finalize's abort artifact.
+            const isAbortArtifact = (first.error as Error | undefined)?.name === 'AbortError'
+            if (isAbortArtifact || first.error instanceof BoxReadinessError) {
+              const settled = await admissionOutcome
+              if (settled.kind === 'admission-failed' && (settled.error as Error | undefined)?.name !== 'AbortError') {
+                throw settled.error
+              }
+            }
+            throw first.error
+          }
+          case 'startup-committed': {
+            const admission = await admissionOutcome
+            if (admission.kind === 'admission-failed') throw admission.error
+            box = first.box
+            break
+          }
+        }
       } else if (box.state !== BoxState.STARTED) {
         box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
           id: box.id,
@@ -256,7 +308,9 @@ export class BoxliteBoxController {
       this.logCreateFailure(error, dto, organization.id, boxId)
       throw error
     } finally {
-      await speculativeWork?.done()
+      // The token releases with the deferred admission above; this backstop
+      // covers failures that happen before that work was ever created.
+      if (!deferredAdmission) await speculativeWork?.done()
     }
   }
 

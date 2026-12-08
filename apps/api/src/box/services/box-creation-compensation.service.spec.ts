@@ -1,5 +1,6 @@
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxCreationCompensationService } from './box-creation-compensation.service'
+import { Box } from '../entities/box.entity'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
@@ -30,7 +31,12 @@ function makeService(initial = box(BoxState.STARTED, false)) {
   Object.assign(boxRepository, { manager: { getRepository: () => jobs } })
   const eventEmitter = { emit: jest.fn() }
   const lease = { signal: new AbortController().signal, release: jest.fn().mockResolvedValue(undefined) }
-  const lock = { acquireLease: jest.fn().mockResolvedValue(lease) }
+  const lock = {
+    acquireLease: jest.fn(async () => ({
+      signal: new AbortController().signal,
+      release: jest.fn().mockResolvedValue(undefined),
+    })),
+  }
   const quota = { releaseExisting: jest.fn().mockResolvedValue(undefined), enabled: true }
   const service = new BoxCreationCompensationService(
     boxRepository as any,
@@ -63,6 +69,59 @@ describe('BoxCreationCompensationService', () => {
       expect.objectContaining({ whereCondition: { pending: true, state: BoxState.ERROR } }),
     )
     expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.DESTROYED, expect.anything())
+  })
+
+  it('pins the entity contract the ERROR mapping relies on', () => {
+    // validateDesiredStateTransition refuses DESTROYED from UNKNOWN, so the
+    // plain soft delete fails assertValid before any update runs; recording
+    // the error first is what makes the teardown land.
+    const stuck = { ...box(BoxState.UNKNOWN, true), id: 'abcd1234efgh' } as any
+    const softDelete = Box.getSoftDeleteUpdate(stuck)
+    expect(() => Object.assign(Object.create(Box.prototype), stuck, softDelete).assertValid()).toThrow(
+      'not in a valid state to be destroyed',
+    )
+    const errored = Object.assign(Object.create(Box.prototype), stuck, softDelete, {
+      state: BoxState.ERROR,
+      recoverable: false,
+    })
+    expect(() => errored.assertValid()).not.toThrow()
+  })
+
+  it('rotates the rejected scan cursor across pages', async () => {
+    const page = (suffix: string, updatedAt: Date) =>
+      Array.from({ length: 100 }, (_, index) => ({
+        ...box(BoxState.ERROR, false),
+        id: `box-${suffix}-${index}`,
+        creationAdmissionUpdatedAt: updatedAt,
+      }))
+    const { service, boxRepository } = makeService(box(BoxState.ERROR, false))
+    boxRepository.findRejectedForCompensation
+      .mockResolvedValueOnce(page('a', new Date('2026-01-01T00:00:00Z')))
+      .mockResolvedValueOnce(page('b', new Date('2026-01-02T00:00:00Z')))
+      .mockResolvedValueOnce(page('c', new Date('2026-01-03T00:00:00Z')).slice(0, 5))
+
+    await service.reconcile()
+    await service.reconcile()
+    const [, secondCursor] = boxRepository.findRejectedForCompensation.mock.calls[1] as [
+      number,
+      { creationAdmissionUpdatedAt: Date; id: string },
+    ]
+    expect(secondCursor).toEqual({ creationAdmissionUpdatedAt: new Date('2026-01-01T00:00:00Z'), id: 'box-a-99' })
+
+    await service.reconcile()
+    const [, thirdCursor] = boxRepository.findRejectedForCompensation.mock.calls[2] as [
+      number,
+      { creationAdmissionUpdatedAt: Date; id: string },
+    ]
+    expect(thirdCursor).toEqual({ creationAdmissionUpdatedAt: new Date('2026-01-02T00:00:00Z'), id: 'box-b-99' })
+
+    // A short page wraps the cursor back to the scan head.
+    await service.reconcile()
+    const [, fourthCursor] = boxRepository.findRejectedForCompensation.mock.calls[3] as [
+      number,
+      { creationAdmissionUpdatedAt: Date; id: string } | undefined,
+    ]
+    expect(fourthCursor).toBeUndefined()
   })
 
   it('destroys a rejected Box stranded in an intermediate state with no lifecycle job', async () => {
@@ -154,7 +213,7 @@ describe('BoxCreationCompensationService', () => {
 
   it('rejects expired pending admissions and releases their reservations', async () => {
     const pending = { ...box(BoxState.CREATING, true), creationAdmission: BoxCreationAdmission.PENDING }
-    const { service, boxRepository, quota, lease } = makeService(pending)
+    const { service, boxRepository, quota, lock } = makeService(pending)
     boxRepository.findExpiredPendingAdmission.mockResolvedValue([pending])
 
     await service.reconcile()
@@ -166,7 +225,8 @@ describe('BoxCreationCompensationService', () => {
       'Commercial admission did not complete',
     )
     expect(quota.releaseExisting).toHaveBeenCalledWith('org-1', 'box-1')
-    expect(lease.release).toHaveBeenCalled()
+    const issuedLease = (await lock.acquireLease.mock.results[0].value) as { release: jest.Mock }
+    expect(issuedLease.release).toHaveBeenCalled()
   })
 
   it('bounds queued compensation while retaining PostgreSQL as the retry source', async () => {

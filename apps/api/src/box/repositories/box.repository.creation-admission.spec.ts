@@ -63,13 +63,45 @@ describe('BoxRepository creation admission', () => {
 
   it('excludes destroyed Boxes from the rejected compensation scan', async () => {
     const { repository } = makeRepository([])
-    const find = jest.fn().mockResolvedValue([])
-    ;(repository as any).repository.find = find
+    const getMany = jest.fn().mockResolvedValue([])
+    const queryBuilder: Record<string, any> = {}
+    for (const method of ['where', 'andWhere', 'orderBy', 'addOrderBy', 'take']) {
+      queryBuilder[method] = jest.fn().mockReturnValue(queryBuilder)
+    }
+    queryBuilder.getMany = getMany
+    ;(repository as any).repository.createQueryBuilder = jest.fn(() => queryBuilder)
 
     await repository.findRejectedForCompensation()
 
-    const options = find.mock.calls[0][0]
-    expect(options.where.creationAdmission).toBe('rejected')
-    expect(options.where.state).toBeDefined()
+    expect(queryBuilder.where).toHaveBeenCalledWith('box.creationAdmission = :admission', {
+      admission: 'rejected',
+    })
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith('box.state != :destroyed', { destroyed: 'destroyed' })
+    expect(queryBuilder.take).toHaveBeenCalledWith(100)
+    expect(queryBuilder.andWhere).not.toHaveBeenCalledWith(
+      '(box."creationAdmissionUpdatedAt", box.id) > (:afterUpdatedAt, :afterId)',
+      expect.anything(),
+    )
+  })
+
+  it('adds a tuple cursor when rotating the rejected scan', async () => {
+    const { repository } = makeRepository([])
+    const queryBuilder: Record<string, any> = {}
+    for (const method of ['where', 'andWhere', 'orderBy', 'addOrderBy', 'take']) {
+      queryBuilder[method] = jest.fn().mockReturnValue(queryBuilder)
+    }
+    queryBuilder.getMany = jest.fn().mockResolvedValue([])
+    ;(repository as any).repository.createQueryBuilder = jest.fn(() => queryBuilder)
+
+    await repository.findRejectedForCompensation(50, {
+      creationAdmissionUpdatedAt: new Date('2026-01-01T00:00:00Z'),
+      id: 'box-a',
+    })
+
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+      '(box."creationAdmissionUpdatedAt", box.id) > (:afterUpdatedAt, :afterId)',
+      { afterUpdatedAt: new Date('2026-01-01T00:00:00Z'), afterId: 'box-a' },
+    )
+    expect(queryBuilder.take).toHaveBeenCalledWith(50)
   })
 })

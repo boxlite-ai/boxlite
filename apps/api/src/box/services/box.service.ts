@@ -38,6 +38,7 @@ import { CreateBoxDto } from '../dto/create-box.dto'
 import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/checkpoint-deletion'
@@ -650,10 +651,12 @@ export class BoxService {
     const { maxCreatedBoxes, onStarted } = options
     const speculative = options.speculativeAdmission !== undefined
     // A warm-pool Box is already STARTED, so speculative admission gains no
-    // startup overlap here. Resolve the in-flight Commerce reads and reserve
-    // quota for this Box id before the claim mutates the shared pool row: an
-    // over-quota tenant is rejected without consuming pool stock. finalize's
-    // own reservation is idempotent for the same id.
+    // startup overlap and must not route through PENDING -> finalize: the
+    // quota reservation refuses a second claim on the same id, which would
+    // 409 the request and destroy a healthy pool Box. Resolve the in-flight
+    // Commerce reads and reserve quota for this Box id before the claim
+    // mutates the shared pool row, then persist it as already ADMITTED — the
+    // repository's warm-pool hook converts the reservation on commit.
     if (speculative) {
       const [limit, limits] = await Promise.all([
         options.speculativeAdmission!.maxCreatedBoxes,
@@ -676,7 +679,7 @@ export class BoxService {
       labels: createBoxDto.labels || {},
       organizationId: organization.id,
       createdAt: now,
-      ...(speculative ? { creationAdmission: BoxCreationAdmission.PENDING, creationAdmissionUpdatedAt: now } : {}),
+      ...(speculative ? { creationAdmission: BoxCreationAdmission.ADMITTED, creationAdmissionUpdatedAt: now } : {}),
     }
 
     const lifecyclePolicy = this.resolveLifecyclePolicy({
@@ -710,11 +713,13 @@ export class BoxService {
           updateData: { ...updateData, name: createBoxDto.name },
           entity: warmPoolBox,
           maxCreatedBoxes,
+          whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
         })
       : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
           this.boxRepository.update(warmPoolBox.id, {
             updateData: { ...updateData, name },
             maxCreatedBoxes,
+            whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
           }),
         )
 
@@ -737,6 +742,14 @@ export class BoxService {
     return this.toBoxDto(updatedBox)
   }
 
+  /** Tenant-facing reads and mutations must never reach a Box that has not
+   * cleared commercial admission; the data plane refuses the same rows. */
+  assertCommerciallyAdmitted(box: Pick<Box, 'creationAdmission'>): void {
+    if (!isBoxCommerciallyAdmitted(box)) {
+      throw new ConflictException('Box is not commercially admitted')
+    }
+  }
+
   /** Return at most pageSize + 1 visible matches after an immutable ID, before enrichment. */
   async findInventory(
     organizationId: string,
@@ -750,7 +763,13 @@ export class BoxService {
         if (state === BoxState.DESTROYED || (state === BoxState.ERROR && desiredState === BoxDesiredState.DESTROYED))
           continue
         if (query.status && publicBoxStatus(reportedBoxState({ state, desiredState })) !== query.status) continue
-        where.push({ organizationId, state, desiredState, ...(query.after ? { id: MoreThan(query.after) } : {}) })
+        where.push({
+          organizationId,
+          creationAdmission: BoxCreationAdmission.ADMITTED,
+          state,
+          desiredState,
+          ...(query.after ? { id: MoreThan(query.after) } : {}),
+        })
       }
     }
     if (!where.length) return []
@@ -832,6 +851,10 @@ export class BoxService {
 
     const baseFindOptions: FindOptionsWhere<Box> = {
       organizationId,
+      // Tenant listings never expose Boxes that have not cleared commercial
+      // admission; internal reads (waiters, compensation, runners) use their
+      // own queries.
+      creationAdmission: BoxCreationAdmission.ADMITTED,
       ...(labels ? { labels: JsonContains(labels) } : {}),
       ...(regionIds ? { region: In(regionIds) } : {}),
     }
@@ -1226,6 +1249,7 @@ export class BoxService {
       ? await this.findOne(boxIdOrName)
       : await this.findOneByIdOrName(boxIdOrName, organization.id)
     if (box.organizationId !== organization.id) throw new NotFoundException('Box not found')
+    this.assertCommerciallyAdmitted(box)
 
     const region = await this.regionService.findOne(box.region)
     if (!region) {
@@ -1313,6 +1337,7 @@ export class BoxService {
   ): Promise<Box> {
     const box = await this.lifecycleBox(boxIdOrName, organizationId, lookup, ctx.lockTimeoutMs)
 
+    this.assertCommerciallyAdmitted(box)
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
@@ -1347,6 +1372,7 @@ export class BoxService {
 
   async recover(boxIdOrName: string, organization: Organization, ctx: Context): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
+    this.assertCommerciallyAdmitted(box)
 
     if (box.state !== BoxState.ERROR) {
       throw new BadRequestError('Box must be in error state to recover')
@@ -1420,6 +1446,7 @@ export class BoxService {
 
   async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    this.assertCommerciallyAdmitted(box)
 
     const updateData: Partial<Box> = {
       inboundEnabled,
@@ -1688,6 +1715,7 @@ export class BoxService {
     }
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    this.assertCommerciallyAdmitted(box)
     const resolved = { ...policy, allow_net: allowNet }
     return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
       const runner = await this.runnerService.findOne(locked.runnerId)

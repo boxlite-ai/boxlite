@@ -431,6 +431,9 @@ export class BoxController {
     @Req() request?: Request,
   ): Promise<AttachTicketDto> {
     const box = await this.boxService.findOneByIdOrName(boxIdOrName, authContext.organizationId)
+    // A ticket grants WebSocket attach; the attach path refuses unadmitted
+    // Boxes, so issuing must refuse them too.
+    this.boxService.assertCommerciallyAdmitted(box)
     if (request) request[AUDIT_TARGET_ID] = box.id
     const ticket = await this.attachTickets.issue({
       userId: authContext.userId,

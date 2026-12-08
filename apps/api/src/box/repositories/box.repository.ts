@@ -6,7 +6,7 @@
 
 import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, MoreThan, Not } from 'typeorm'
+import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -182,28 +182,29 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * scan: a page of rows that cannot be cleaned yet (runner outage) must not
    * hide newer rows behind the fixed oldest-first window, so the caller
    * advances the cursor and wraps back to the head when a page comes up short.
+   * The tuple comparison keeps PostgreSQL's full timestamp precision — a JS
+   * `Date` cursor would truncate microseconds and misplace same-millisecond
+   * rows.
    */
   async findRejectedForCompensation(
     limit = 100,
     after?: { creationAdmissionUpdatedAt: Date; id: string },
   ): Promise<Box[]> {
-    return this.repository.find({
-      where: {
-        creationAdmission: BoxCreationAdmission.REJECTED,
-        state: Not(BoxState.DESTROYED),
-        ...(after
-          ? [
-              { creationAdmissionUpdatedAt: MoreThan(after.creationAdmissionUpdatedAt) },
-              {
-                creationAdmissionUpdatedAt: after.creationAdmissionUpdatedAt,
-                id: MoreThan(after.id),
-              },
-            ]
-          : []),
-      },
-      order: { creationAdmissionUpdatedAt: 'ASC', id: 'ASC' },
-      take: limit,
-    })
+    const queryBuilder = this.repository
+      .createQueryBuilder('box')
+      .where('box.creationAdmission = :admission', { admission: BoxCreationAdmission.REJECTED })
+      .andWhere('box.state != :destroyed', { destroyed: BoxState.DESTROYED })
+    if (after) {
+      queryBuilder.andWhere('(box."creationAdmissionUpdatedAt", box.id) > (:afterUpdatedAt, :afterId)', {
+        afterUpdatedAt: after.creationAdmissionUpdatedAt,
+        afterId: after.id,
+      })
+    }
+    return queryBuilder
+      .orderBy('box."creationAdmissionUpdatedAt"', 'ASC')
+      .addOrderBy('box.id', 'ASC')
+      .take(limit)
+      .getMany()
   }
 
   async countRejectedForCompensation(): Promise<number> {
@@ -254,7 +255,23 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         [id, from, to, reason ?? null],
       )) as [Record<string, unknown>[], number]
       if (rows.length !== 1) throw new BoxConflictError()
-      return manager.create(Box, rows[0])
+      // RETURNING exposes database column names; TypeORM maps property names,
+      // so snake_case columns (memory_mib, app_id, environment_id) would be
+      // dropped from the entity and downstream consumers — the ADMITTED
+      // event's usage opening in particular — would bill a fallback value.
+      const row = rows[0] as Record<string, unknown>
+      const snakeToCamel: Record<string, string> = {
+        memory_mib: 'memoryMib',
+        app_id: 'appId',
+        environment_id: 'environmentId',
+      }
+      for (const [snake, camel] of Object.entries(snakeToCamel)) {
+        if (snake in row) {
+          row[camel] = row[snake]
+          delete row[snake]
+        }
+      }
+      return manager.create(Box, row)
     })
     // Invalidate after COMMIT and await it: a delete issued inside the
     // transaction can be repopulated by a concurrent read that cannot yet see
@@ -395,15 +412,28 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    */
   async update(
     id: string,
-    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number },
+    params: {
+      updateData: Partial<Box>
+      entity?: Box
+      maxCreatedBoxes?: number
+      whereOrganizationId?: string
+    },
     raw?: false,
   ): Promise<Box>
   async update(
     id: string,
-    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number },
+    params: {
+      updateData: Partial<Box>
+      entity?: Box
+      maxCreatedBoxes?: number
+      /** Claims must only take a Box that is still pool stock: the optimistic
+       * guard pins the row to the unassigned organization instead of whatever
+       * the (possibly re-read) row currently says. */
+      whereOrganizationId?: string
+    },
     raw = false,
   ): Promise<Box | void> {
-    const { updateData, entity, maxCreatedBoxes } = params
+    const { updateData, entity, maxCreatedBoxes, whereOrganizationId } = params
 
     if (raw) {
       await this.repository.update(id, updateData)
@@ -429,7 +459,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
           state: previousBox.state,
           desiredState: previousBox.desiredState,
           pending: previousBox.pending,
-          organizationId: previousBox.organizationId,
+          organizationId: whereOrganizationId ?? previousBox.organizationId,
         },
         { ...updateData, ...invariantChanges },
       )
