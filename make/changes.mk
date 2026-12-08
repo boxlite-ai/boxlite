@@ -53,7 +53,8 @@ CHANGED_COMPONENTS := $(sort $(detect_changes))
 
 # Apps paths changed on this branch that still exist.
 CHANGED_APPS_PATHS := $(sort $(shell \
-  $(changed_paths) | grep -E '^apps/' | while IFS= read -r path; do \
+  CHANGED="$$($(changed_paths))"; \
+  echo "$$CHANGED" | grep -E '^apps/' | while IFS= read -r path; do \
     [ -f "$$path" ] && echo "$$path"; \
   done))
 
