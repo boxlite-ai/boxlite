@@ -543,6 +543,7 @@ describe('BoxService inbound defaults', () => {
     const work = {
       maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
       resourceLimits: new Promise<any>(() => undefined),
+      persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn(),
     }
 
@@ -554,6 +555,7 @@ describe('BoxService inbound defaults', () => {
     )
 
     expect(organizationBoxLimits.resolve).not.toHaveBeenCalled()
+    expect(work.persistedAdmission).toBe(BoxCreationAdmission.PENDING)
     expect(boxRepository.insert).toHaveBeenCalledWith(
       expect.objectContaining({ creationAdmission: 'pending' }),
       undefined,
@@ -565,6 +567,7 @@ describe('BoxService inbound defaults', () => {
     const work = {
       maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
       resourceLimits: new Promise<any>(() => undefined),
+      persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn(),
     }
 
@@ -586,6 +589,7 @@ describe('BoxService inbound defaults', () => {
     const work = {
       maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
       resourceLimits: new Promise<any>(() => undefined),
+      persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn(),
     }
 
@@ -680,17 +684,17 @@ describe('BoxService inbound defaults', () => {
     })
     warmPoolService.fetchWarmPoolBox.mockResolvedValue(poolBox)
 
+    const workSpec = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+      persistedAdmission: BoxCreationAdmission.ADMITTED,
+      done: jest.fn(),
+    }
     const result = await service.create(
       { image: 'quay.io/acme/app:v1' } as any,
       { id: 'org-1' } as any,
       Context.user(),
-      {
-        speculativeAdmission: {
-          maxCreatedBoxes: Promise.resolve(3),
-          resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
-          done: jest.fn(),
-        },
-      },
+      { speculativeAdmission: workSpec },
     )
 
     // The reservation happens once, at claim time; the claim persists as
@@ -708,6 +712,7 @@ describe('BoxService inbound defaults', () => {
         whereOrganizationId: expect.any(String),
       }),
     )
+    expect(workSpec.persistedAdmission).toBe(BoxCreationAdmission.ADMITTED)
   })
 
   it('starts nested-policy, region and per-box-limit reads together', async () => {

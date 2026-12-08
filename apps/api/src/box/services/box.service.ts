@@ -38,6 +38,7 @@ import { CreateBoxDto } from '../dto/create-box.dto'
 import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -156,6 +157,10 @@ const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 export type SpeculativeAdmissionWork = {
   maxCreatedBoxes: Promise<number | undefined>
   resourceLimits: Promise<PerBoxLimits>
+  /** What the caller persisted this create as: fresh speculative boxes stay
+   * PENDING until finalize commits, while warm-pool claims commit as already
+   * ADMITTED (a STARTED pool box has no startup race to overlap). */
+  persistedAdmission?: BoxCreationAdmission
   done: () => Promise<void>
 }
 
@@ -565,6 +570,10 @@ export class BoxService {
       box.pending = true
       box.creationAdmission = speculative ? BoxCreationAdmission.PENDING : BoxCreationAdmission.ADMITTED
       box.creationAdmissionUpdatedAt = new Date()
+      // Tell the controller what this create persisted as: fresh speculative
+      // boxes stay PENDING until the deferred admission finalizes, while the
+      // warm-pool claim below commits as already ADMITTED.
+      if (speculative) options.speculativeAdmission!.persistedAdmission = BoxCreationAdmission.PENDING
 
       // Complete local validation before transferring values. Only references
       // may reach insertion, transactional callbacks, or creation events.
@@ -657,6 +666,8 @@ export class BoxService {
     // Commerce reads and reserve quota for this Box id before the claim
     // mutates the shared pool row, then persist it as already ADMITTED — the
     // repository's warm-pool hook converts the reservation on commit.
+    let claimReserved = false
+    let claimCommitted = false
     if (speculative) {
       const [limit, limits] = await Promise.all([
         options.speculativeAdmission!.maxCreatedBoxes,
@@ -664,12 +675,12 @@ export class BoxService {
       ])
       assertWithinPerBoxLimits(warmPoolBox.cpu, warmPoolBox.mem, warmPoolBox.disk, limits)
       if (limit !== undefined) {
-        try {
-          await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, limit)
-        } catch (error) {
-          await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
-          throw error
-        }
+        // No release here on failure: a limit rejection already restored the
+        // count inside ACQUIRE, and a same-id conflict means another claim
+        // owns the reservation — releasing it would break that claim. An
+        // orphan from a crashed claim is reconciled within its grace window.
+        await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, limit)
+        claimReserved = true
       }
     }
     const now = new Date()
@@ -703,25 +714,40 @@ export class BoxService {
       throw new BoxError('Runner not found for warm pool box')
     }
 
-    // Resolve the name at persist time. A caller-provided name updates in one
-    // shot (reusing the pre-fetched entity). A generated default falls back to
-    // "{name}-{boxId}" on collision and omits `entity` so each attempt re-reads
-    // the row — reusing the mutated entity would corrupt the optimistic-update
-    // guard.
-    const updatedBox = createBoxDto.name
-      ? await this.boxRepository.update(warmPoolBox.id, {
-          updateData: { ...updateData, name: createBoxDto.name },
-          entity: warmPoolBox,
-          maxCreatedBoxes,
-          whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
-        })
-      : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
-          this.boxRepository.update(warmPoolBox.id, {
-            updateData: { ...updateData, name },
+    let updatedBox: Box
+    try {
+      // Resolve the name at persist time. A caller-provided name updates in one
+      // shot (reusing the pre-fetched entity). A generated default falls back to
+      // "{name}-{boxId}" on collision and omits `entity` so each attempt re-reads
+      // the row — reusing the mutated entity would corrupt the optimistic-update
+      // guard.
+      updatedBox = createBoxDto.name
+        ? await this.boxRepository.update(warmPoolBox.id, {
+            updateData: { ...updateData, name: createBoxDto.name },
+            entity: warmPoolBox,
             maxCreatedBoxes,
             whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
-          }),
-        )
+          })
+        : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
+            this.boxRepository.update(warmPoolBox.id, {
+              updateData: { ...updateData, name },
+              maxCreatedBoxes,
+              whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+            }),
+          )
+      claimCommitted = true
+    } catch (error) {
+      // The claim never committed, so our reservation is still ours to
+      // release — unless the CAS lost to another claim, whose reservation we
+      // must not touch (their lifecycle converts or releases it).
+      if (claimReserved && !claimCommitted && !(error instanceof BoxConflictError)) {
+        await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
+      }
+      throw error
+    }
+    // The claim committed: the repository hook converted the reservation, so
+    // the deferred admission in the controller must not run for this box.
+    if (speculative) options.speculativeAdmission!.persistedAdmission = BoxCreationAdmission.ADMITTED
 
     // Defensive invalidation of orgId cache since the box moved from unassigned to a real organization
     this.boxLookupCacheInvalidationService.invalidateOrgId({

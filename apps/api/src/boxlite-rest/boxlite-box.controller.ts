@@ -196,13 +196,10 @@ export class BoxliteBoxController {
         createdBy: authContext.userId,
         onStarted: request?.[ON_BOX_STARTED],
       })
-      // create() hands back its response DTO, which carries the admission the
-      // row was persisted with.
-      const persistedAdmission = (box as unknown as { creationAdmission?: string }).creationAdmission
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
 
-      if (speculativeWork && persistedAdmission === BoxCreationAdmission.PENDING) {
+      if (speculativeWork && speculativeWork.persistedAdmission === BoxCreationAdmission.PENDING) {
         deferredAdmission = true
         const abort = new AbortController()
         const admission = this.speculativeAdmission!.finalize(
