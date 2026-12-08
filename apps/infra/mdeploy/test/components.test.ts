@@ -13,6 +13,7 @@ import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
 import { componentTargets, deploymentComponents, type DeployedResource } from '../src/components.ts'
 import { runnerFleetFrom } from '../src/stack-env.ts'
+import { runnerZonesFromState } from '../stack/providers/gcp/runner-zones.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { awsImages, gcpImages } from '../stack/image.ts'
@@ -54,7 +55,7 @@ const unwrap = (input: any): any =>
         : input
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
-const runnerState = (count: number, build = false) => {
+const runnerState = (count: number, build = false, runnerZones?: Map<string, string>) => {
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
     new Proxy(function () {}, {
@@ -86,6 +87,7 @@ const runnerState = (count: number, build = false) => {
   })
   gcpRunnerProvider({
     project: scope.project!,
+    runnerZones,
     zone: scope.zone ?? `${scope.region}-a`,
     artifactsBucket: 'test-artifacts',
     volumePrefix: 'test-volume',
@@ -589,4 +591,72 @@ test('invalid CLI selections stop before login and stage-store access', async ()
       }),
       /AWS\/SST does not support|--components/,
     )
+})
+
+test('scale-out pins recorded VM and disk zones across subsequent defaults and policy updates', () => {
+  const region = scope.region!
+  const original = scope.zone!
+  const next = region + '-c'
+  const last = region + '-a'
+  function plan(count: number, defaultZone: string, resources: DeployedResource[]) {
+    const fleet = runnerFleetFrom({ environment: { RUNNERS: String(count) }, app, stage })
+    const zones = runnerZonesFromState({ app, stage, region, defaultZone, resources, fleet })
+    return runnerState(count, false, zones)
+  }
+  const before = plan(2, original, [])
+  const added = plan(3, next, before)
+  const retry = added.filter(r => r.name !== 'Runner-runner-3')
+  const final = plan(4, last, retry)
+  const inputs = (name: string) => final.find(r => r.name === name)!.inputs as any
+  for (const [suffix, zone] of [['', original], ['-runner-2', original], ['-runner-3', next], ['-runner-4', last]]) {
+    assert.equal(inputs('Runner' + suffix).zone, zone)
+    assert.equal(inputs('RunnerData' + suffix).zone, zone)
+    assert.match(inputs('Runner' + suffix).metadataStartupScript, new RegExp('GCP_ZONE=' + zone))
+  }
+  const targets = componentTargets({ components: 'runner', app, stage, resources: final, environment: { RUNNERS: '4' } })
+  for (const policy of final.filter(r => r.type.includes('OsPolicyAssignment'))) {
+    assert.ok(targets.includes(policy.urn))
+    for (const { labels } of policy.inputs!.instanceFilter!.inclusionLabels!) {
+      const vm = final.find(r => r.type.endsWith(':Instance') && r.inputs?.labels?.['boxlite-runner'] === labels['boxlite-runner'])
+      assert.equal(policy.inputs!.location, vm?.inputs?.zone)
+    }
+  }
+  assert.throws(() => plan(4, 'us-west1-a', final), /Expected a runner zone/)
+  const conflicting = before.map(r => r.name === 'RunnerData' ? { ...r, inputs: { ...r.inputs, zone: next } } : r)
+  assert.throws(() => plan(3, next, conflicting), /Conflicting recorded zones/)
+  assert.throws(() => plan(3, next, before.map(r => r.name === 'Runner' ? { ...r, inputs: {} } : r)), /Expected a runner zone/)
+})
+
+test('full GCP previews read runner placement from a valid stack export', async () => {
+  const resources = runnerState(2)
+  const pending = (name: string) => ({
+    resources, pending_operations: [{ resource: resources.find(r => r.name === name)! }],
+  })
+  const cases = [
+    { deployment: { manifest: {} }, expected: [] },
+    { deployment: pending('RunnerBinary'), expected: resources },
+    { deployment: pending('Runner'), error: /pending runner VM or disk/ },
+    { deployment: pending('RunnerData-runner-2'), error: /pending runner VM or disk/ },
+    { deployment: {}, error: /Cannot read runner placement/ },
+  ]
+  for (const { deployment, expected, error } of cases) {
+    const logs: string[] = []
+    let observed: DeployedResource[] | undefined
+    const result = await pulumiDeploy({
+      intent: 'diff', config, scope, identity, state: { bucket: 'test-state' },
+      stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'fixture' },
+      log: line => logs.push(line),
+      programWith: ({ readResources }) => async () => {
+        observed = await readResources!()
+        return {}
+      },
+      createStackWith: async ({ program }) => ({
+        setAllConfig: async () => {}, exportStack: async () => ({ deployment }),
+        preview: program, up: program, refresh: program, destroy: program,
+      }),
+    })
+    assert.equal(result, error ? 1 : 0)
+    assert.deepEqual(observed, expected)
+    if (error) assert.match(logs.join('\n'), error)
+  }
 })
