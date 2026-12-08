@@ -135,6 +135,7 @@ describe('create box instrumentation contracts', () => {
       getValidatedOrDefaultRegion: async () => {
         throw new Error('stop after admission starts')
       },
+      organizationBoxLimits: { resolve: async () => null },
     }
     await expect(
       BoxService.prototype.create.call(

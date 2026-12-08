@@ -37,6 +37,7 @@ function makeController(speculativeAdmission?: any) {
     commerceBoxLimitService as never,
     {} as never,
     {} as never,
+    { get: () => false } as never,
     speculativeAdmission,
   )
   return { controller, boxService, boxStateWaiter, commerceBoxLimitService }

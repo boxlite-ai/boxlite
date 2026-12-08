@@ -30,6 +30,7 @@ import { AddNestedVirtualizationAllowlist1793870400000 } from '../../migrations/
 import { FractionalBoxCpus1794405600000 } from '../../migrations/pre-deploy/1794405600000-fractional-box-cpus-migration'
 import { AddBoxMemoryMib1794484800000 } from '../../migrations/pre-deploy/1794484800000-add-box-memory-mib-migration'
 import { AddAppBoxOwnership1794500000000 } from '../../migrations/pre-deploy/1794500000000-add-app-box-ownership-migration'
+import { AddBoxCreationAdmission1796083200000 } from '../../migrations/pre-deploy/1796083200000-add-box-creation-admission-migration'
 import { BoxService } from '../../box/services/box.service'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.entity'
@@ -294,6 +295,9 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
         await queryRunner.rollbackTransaction()
         throw error
       }
+      // Adds the `creationAdmission` columns the Box entity SELECTs; its
+      // CONCURRENTLY index build keeps it outside the transaction block above.
+      await new AddBoxCreationAdmission1796083200000().up(queryRunner)
     } finally {
       await queryRunner.release()
     }
