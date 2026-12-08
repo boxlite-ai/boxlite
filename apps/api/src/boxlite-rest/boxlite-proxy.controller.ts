@@ -18,6 +18,7 @@ import {
   Next,
   UseGuards,
   Logger,
+  BadRequestException,
   NotFoundException,
   ConflictException,
   HttpCode,
@@ -45,6 +46,7 @@ import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { reportedBoxState } from '../box/utils/box-state.util'
 import { Box } from '../box/entities/box.entity'
+import { Runner } from '../box/entities/runner.entity'
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { requestTiming } from '../common/utils/request-timing.util'
@@ -74,6 +76,20 @@ const USER_OPERATION: ProxyActivityPolicy = { activity: true, autoResume: true }
 const OBSERVATION_ONLY: ProxyActivityPolicy = { activity: false, autoResume: false }
 // Allow up to 300s sync exec plus auto-resume, network, and kill overhead.
 const EXEC_PROXY_TIMEOUT_MS = 6 * 60 * 1000
+const SYNC_EXEC_CAPABILITY = 'sync-exec'
+
+function isSyncExecRequest(body: unknown): boolean {
+  return typeof body === 'object' && body !== null && (body as { sync?: unknown }).sync === true
+}
+
+function requireSyncExecCapability(runner: Runner, boxId: string): void {
+  if (!runner.capabilities?.includes(SYNC_EXEC_CAPABILITY)) {
+    throw new BadRequestException({
+      message: `Runner for box ${boxId} does not support synchronous exec`,
+      code: 'unsupported',
+    })
+  }
+}
 
 // The runner can implicitly boot a stopped box on exec, so disabled cloud
 // auto-resume must be enforced before forwarding the request.
@@ -294,6 +310,7 @@ export class BoxliteProxyController {
         {
           operation: req.method === 'POST' ? 'box.exec' : undefined,
           admit: req.method === 'POST' ? requireExecReady : undefined,
+          admitRunner: req.method === 'POST' && isSyncExecRequest(req.body) ? requireSyncExecCapability : undefined,
           proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
         },
       )
@@ -672,7 +689,13 @@ export class BoxliteProxyController {
     res: Response,
     next: NextFunction,
     policy: ProxyActivityPolicy,
-    opts?: { ws?: boolean; proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: {
+      ws?: boolean
+      proxyTimeoutMs?: number
+      admit?: ProxyAdmission
+      admitRunner?: (runner: Runner, boxId: string) => void
+      operation?: ProxiedOperation
+    },
   ) {
     if (res.destroyed || res.writableEnded) return
     const parentContext = context.active()
@@ -705,7 +728,12 @@ export class BoxliteProxyController {
     policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.
-    opts?: { proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: {
+      proxyTimeoutMs?: number
+      admit?: ProxyAdmission
+      admitRunner?: (runner: Runner, boxId: string) => void
+      operation?: ProxiedOperation
+    },
   ) {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (!box) {
@@ -760,6 +788,8 @@ export class BoxliteProxyController {
     if (!runner) {
       throw new NotFoundException(`Runner for box ${boxId} not found`)
     }
+
+    opts?.admitRunner?.(runner, boxId)
 
     const targetUrl = runner.apiUrl || runner.proxyUrl
     if (!targetUrl) {

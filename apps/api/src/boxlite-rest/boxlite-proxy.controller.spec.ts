@@ -55,7 +55,7 @@ function makeHarness() {
     autoResume as never,
     tunnelService as never,
   )
-  return { controller, boxService, autoResume, tunnelService, proxyHandler }
+  return { controller, boxService, runnerService, autoResume, tunnelService, proxyHandler }
 }
 
 describe('BoxliteProxyController', () => {
@@ -519,6 +519,64 @@ describe('BoxliteProxyController', () => {
     jest.advanceTimersByTime(900_000)
     expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
   })
+
+  it.each([['filestore'], null, undefined])(
+    'rejects sync exec when runner capabilities are %j',
+    async (capabilities) => {
+      const { controller, runnerService, proxyHandler } = makeHarness()
+      runnerService.findOne.mockResolvedValue({
+        apiUrl: 'http://runner.local',
+        apiKey: 'runner-key',
+        capabilities,
+      })
+
+      await expect(
+        controller.proxyExec(
+          activeAuth as never,
+          'mybox',
+          { method: 'POST', body: { sync: true } } as never,
+          new EventEmitter() as never,
+          jest.fn(),
+        ),
+      ).rejects.toMatchObject({ status: 400, response: expect.objectContaining({ code: 'unsupported' }) })
+      expect(proxyHandler).not.toHaveBeenCalled()
+    },
+  )
+
+  it('forwards sync exec when runner advertises sync-exec capability', async () => {
+    const { controller, runnerService, proxyHandler } = makeHarness()
+    runnerService.findOne.mockResolvedValue({
+      apiUrl: 'http://runner.local',
+      apiKey: 'runner-key',
+      capabilities: ['filestore', 'sync-exec'],
+    })
+    const req = { url: '/api/v1/boxes/public-box/exec', method: 'POST', body: { sync: true } }
+    const res = new EventEmitter()
+    const next = jest.fn()
+
+    await controller.proxyExec(activeAuth as never, 'public-box', req as never, res as never, next)
+
+    expect(proxyHandler).toHaveBeenCalledWith(req, res, next)
+  })
+
+  it.each([undefined, {}, { sync: false }])(
+    'forwards async exec (%j) even when runner lacks sync-exec capability',
+    async (body) => {
+      const { controller, runnerService, proxyHandler } = makeHarness()
+      runnerService.findOne.mockResolvedValue({
+        apiUrl: 'http://runner.local',
+        apiKey: 'runner-key',
+        capabilities: ['filestore'],
+      })
+      const req = { url: '/api/v1/boxes/public-box/exec', method: 'POST', body }
+      const res = new EventEmitter()
+      const next = jest.fn()
+
+      await controller.proxyExec(activeAuth as never, 'public-box', req as never, res as never, next)
+
+      expect(proxyHandler).toHaveBeenCalledWith(req, res, next)
+    },
+  )
 })
 
 describe('BoxliteProxyController business events', () => {

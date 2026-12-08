@@ -182,7 +182,7 @@ credential-policy enforcement or deployed infrastructure behavior.
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH
 management requests. After admission it resolves the runner for the current Box.
 The destination, internal Box path, credential and timeout belong to that request.
-File transfers disable the upstream timeout, while other routes use five minutes.
+File transfers disable the upstream timeout, `POST /exec` allows six minutes (360s) — and `sync: true` requests verify that the target runner advertises the `sync-exec` capability before forwarding — while other routes use five minutes.
 Overlapping operations can complete or disconnect independently.
 
 ## Request idempotency and replay
