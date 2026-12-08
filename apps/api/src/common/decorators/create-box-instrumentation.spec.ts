@@ -263,11 +263,13 @@ describe('create box instrumentation contracts', () => {
       { get: jest.fn().mockResolvedValue('limit:8'), set: jest.fn().mockResolvedValue('OK') } as any,
     )
     await expect(commerce.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
-    jest.spyOn(axios, 'get').mockImplementation(async (url: string) =>
-      String(url).includes('/organization/')
-        ? { data: { plan: { planId: 'pro' } } }
-        : { data: [{ id: 'pro', concurrencyLimit: 8 }] },
-    )
+    jest
+      .spyOn(axios, 'get')
+      .mockImplementation(async (url: string) =>
+        String(url).includes('/organization/')
+          ? { data: { plan: { planId: 'pro' } } }
+          : { data: [{ id: 'pro', concurrencyLimit: 8 }] },
+      )
     await (commerce as any).fetchMaxCreatedBoxes('org-1', 'https://commerce.test/api/billing', 'token')
     await (commerce as any).cacheResolvedLimit('cache-key', 8)
 

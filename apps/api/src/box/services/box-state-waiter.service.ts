@@ -111,12 +111,10 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         try {
           onReached?.()
           resolve(
-            await context.with(
-              waitContext,
-              () =>
-                this.toBoxDto(eventBox, {
-                  lastActivityAt: eventBox.updatedAt ? new Date(eventBox.updatedAt) : undefined,
-                }),
+            await context.with(waitContext, () =>
+              this.toBoxDto(eventBox, {
+                lastActivityAt: eventBox.updatedAt ? new Date(eventBox.updatedAt) : undefined,
+              }),
             ),
           )
         } catch (error) {
