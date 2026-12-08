@@ -1872,15 +1872,26 @@ requests when PostgreSQL is healthy.
 `DatabaseTelemetry` exposes the current `pg.Pool` counts as `db_pool_connections_total`,
 `db_pool_connections_idle`, and `db_pool_requests_waiting`. Its `db_pool_connection_wait_duration`
 histogram wraps both Promise and Callback forms of `pool.connect()`, measuring connection checkout
-rather than SQL execution. Pool occupancy, checkout latency, and the query/create-entry spans can
-therefore be compared without connection identifiers or credentials in telemetry. The automatic
-HTTP span starts when Node accepts the request; correlating it with an earlier LB receipt timestamp
+rather than SQL execution. Checkouts lasting at least 10ms also record whether they created a
+client, pool wait, physical connection, socket connect, and startup/authentication-to-ready time
+on the existing pool span, without adding a connection span. Pool occupancy, checkout latency,
+and the query/create-entry spans can therefore be compared without connection identifiers or
+credentials in telemetry. PostgreSQL
+queries lasting at least 10ms add protocol timing to their existing driver span without creating
+another span: queue length and wait, first-response type and wait, submit-to-command-complete wait,
+command-complete-to-ready-for-query wait, and ready-for-query-to-callback duration. This separates
+client queueing, server/row processing, protocol completion, and callback scheduling while keeping
+fast-query spans small. `RuntimeNodeInstrumentation` independently exports
+`nodejs.eventloop.delay.min/mean/p50/p90/p99/max` in seconds on the metric export interval, so
+slow-query windows can be compared with process-wide event-loop stalls.
+
+The automatic HTTP span starts when Node accepts the request; correlating it with an earlier LB receipt timestamp
 still requires joining the LB's own request log or a trusted ingress timestamp. A prepend Node HTTP
-`request` listener captures the earliest application ingress before Express. Each request exports
-an `http.request_pre_route` span, a `http.request.pre_route.duration_ms` route-span attribute, and
-the `http.server.pre_route.duration` histogram with the same low-cardinality method/route/status
-attributes. Joining this span with the Cloud Run request log separates Cloud Run-to-Node waiting,
-Node-to-route dispatch, and route execution for both create and exec.
+`request` listener captures the earliest application ingress before Express. Each route span carries
+`http.request.pre_route.duration_ms`, and the `http.server.pre_route.duration` histogram uses the
+same low-cardinality method/route/status attributes without adding another span. Joining these
+values with the Cloud Run request log separates Cloud Run-to-Node waiting, Node-to-route dispatch,
+and route execution for both create and exec.
 
 WebSocket attach reads API keys and users through `ApiKeyStrategy`'s read-only lookup methods,
 including key-bound ticket lookup by hash. Misses backfill the same Redis entries and TTLs as

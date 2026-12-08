@@ -259,15 +259,11 @@ describe('API request telemetry', () => {
     expect(serverSpans()).toHaveLength(1)
   })
 
-  it.each(['/api/v1/boxes', '/api/v1/public-box/exec'])('records Node ingress before the route for %s', async (path) => {
+  it.each(['/api/v1/boxes', '/api/v1/public-box/exec'])('records Node ingress on the route without another span for %s', async (path) => {
     await request(path, { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' })
 
     const root = serverSpans()[0]
-    const preRoute = finishedSpans().find((span) => span.name === 'http.request_pre_route')
-    expect(preRoute).toBeDefined()
-    expect(preRoute?.spanContext().traceId).toBe(root.spanContext().traceId)
-    expect(preRoute?.kind).toBe(SpanKind.INTERNAL)
-    expect(preRoute?.endTime[0]).toBeLessThanOrEqual(root.startTime[0])
+    expect(finishedSpans().find((span) => span.name === 'http.request_pre_route')).toBeUndefined()
     expect(root.attributes['http.request.pre_route.duration_ms']).toEqual(expect.any(Number))
   })
 
