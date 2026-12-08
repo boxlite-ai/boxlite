@@ -1292,6 +1292,15 @@ development against the Rust SDK directly, see `boxlite serve` at
 
 ## Tests
 
+Lifecycle test clients use test-owned temporary homes for checkpoint state.
+Shared fixtures allocate `t.TempDir()`; standalone runtime probes use a separate
+temporary home from clients whose persistence is under test.
+
+Checkpoint lock files persist after lease release so waiters share the same
+inode. Go test cleanup removes each temporary home after its test and subtests
+finish. Tests that inspect relative writes run serially in an isolated working
+directory.
+
 SSH control boundary tests run without a VM using
 `make test:apps:runner FILTER=TestSSHControlLifecycle`. They verify that enable
 and disable reject idle boxes before fetching a handle, send one bodyless
