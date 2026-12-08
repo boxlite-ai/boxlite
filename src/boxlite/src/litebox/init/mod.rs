@@ -40,12 +40,22 @@ pub(crate) use crate::litebox::box_impl::LiveState;
 
 /// What a completed build hands back.
 ///
-/// A struct rather than a tuple because the third element is unlike the other
-/// two: `live` and `guard` are the box, `resolved_image` is a fact about it the
-/// caller records.
+/// Retains `guard` (with the VMM handler still inside) until the caller finishes
+/// post-build persistence and calls [`Self::disarm_into_live_state`]. On a
+/// fresh start or restart, any failure or cancellation before that point drops
+/// the armed guard and stops the VM (including detached shims whose workload
+/// Bootstrap already started). On adoption of a `Running` box, `guard` is
+/// already disarmed so dropping `BuiltBox` leaves the live VM untouched.
 pub(crate) struct BuiltBox {
-    pub(crate) live: LiveState,
-    pub(crate) guard: types::CleanupGuard,
+    guard: types::CleanupGuard,
+    guest_session: crate::portal::GuestSession,
+    network: Option<Box<dyn crate::net::NetworkBackend>>,
+    published_ports: Option<crate::litebox::ports::LivePublishedPorts>,
+    metrics: BoxMetricsStorage,
+    container_disk: crate::disk::Disk,
+    guest_disk: Option<crate::disk::Disk>,
+    #[cfg(target_os = "linux")]
+    bind_mount: Option<crate::fs::BindMountHandle>,
     /// Whether Bootstrap also ran the container's init.
     pub(crate) container_started: bool,
     /// Present when this build made a new disk from a registry image; see
@@ -53,6 +63,103 @@ pub(crate) struct BuiltBox {
     pub(crate) resolved_image: Option<crate::images::ResolvedImage>,
     /// The directory mounts a new VM confirmed at start.
     pub(crate) mounts: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
+}
+
+impl BuiltBox {
+    pub(crate) fn from_context(
+        ctx: &mut types::InitPipelineContext,
+        status: BoxStatus,
+        metrics: BoxMetricsStorage,
+        container_started: bool,
+    ) -> BoxliteResult<Self> {
+        if ctx.guard.handler_pid().is_none() {
+            return Err(BoxliteError::Internal("handler was not set".into()));
+        }
+
+        // Get guest_session from GuestConnectTask
+        let guest_session = ctx
+            .guest_session
+            .take()
+            .ok_or_else(|| BoxliteError::Internal("guest_connect task must run first".into()))?;
+
+        // Get disks from context (for Running, create disk reference directly)
+        let (container_disk, guest_disk) = if status == BoxStatus::Running {
+            // Reattach: create disk reference to existing qcow2
+            use crate::disk::DiskFormat;
+            use crate::disk::constants::filenames;
+            let disk = crate::disk::Disk::new(
+                ctx.config.box_home.join(filenames::CONTAINER_DISK),
+                DiskFormat::Qcow2,
+                true,
+            );
+            (disk, None)
+        } else {
+            // Starting/Stopped: get disks from rootfs tasks
+            let container_disk = ctx
+                .container_disk
+                .take()
+                .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
+            (container_disk, ctx.guest_disk.take())
+        };
+
+        #[cfg(target_os = "linux")]
+        let bind_mount = ctx.bind_mount.take();
+
+        // Own the box's one network backend beside guest_session — created by
+        // vmm_spawn (which also used it to produce the wire spec) or, on the
+        // reattach path, by vmm_attach; both thread it here for runtime control.
+        let network = ctx.network_backend.take();
+        let published_ports = ctx.published_ports.take();
+
+        // Transfer the guard (with handler still inside) out of context only
+        // after all fallible extractions succeed, replacing ctx.guard with a
+        // disarmed placeholder.
+        let mut placeholder = types::CleanupGuard::new(ctx.runtime.clone(), ctx.config.id.clone());
+        placeholder.disarm();
+        let guard = std::mem::replace(&mut ctx.guard, placeholder);
+
+        Ok(Self {
+            guard,
+            guest_session,
+            network,
+            published_ports,
+            metrics,
+            container_disk,
+            guest_disk,
+            #[cfg(target_os = "linux")]
+            bind_mount,
+            container_started,
+            resolved_image: ctx.resolved_image.take(),
+            mounts: std::mem::take(&mut ctx.confirmed),
+        })
+    }
+
+    pub(crate) fn guest_session(&self) -> &crate::portal::GuestSession {
+        &self.guest_session
+    }
+
+    pub(crate) fn set_last_error(&mut self, err: &BoxliteError) {
+        self.guard.set_last_error(err);
+    }
+
+    pub(crate) fn disarm_into_live_state(mut self) -> LiveState {
+        let handler = self
+            .guard
+            .take_handler()
+            .expect("BuiltBox holds handler until disarm");
+        self.guard.disarm();
+        LiveState::new(
+            handler,
+            self.guest_session,
+            self.network,
+            self.published_ports,
+            self.metrics,
+            self.container_disk,
+            self.guest_disk,
+            #[cfg(target_os = "linux")]
+            self.bind_mount,
+        )
+    }
 }
 
 use crate::litebox::BoxStatus;
@@ -73,7 +180,7 @@ use tasks::{
     BootAssetsTask, ContainerRootfsTask, FilesystemTask, GuestConnectTask, GuestInitTask,
     GuestRootfsTask, InitCtx, VmmAttachTask, VmmSpawnTask,
 };
-use types::InitPipelineContext;
+pub(crate) use types::InitPipelineContext;
 
 // ============================================================================
 // EXECUTION PLAN
@@ -293,81 +400,16 @@ impl BoxBuilder {
 
             let mut ctx = ctx.lock().await;
             let total_create_duration_ms = total_start.elapsed().as_millis();
-            let handler = ctx
-                .guard
-                .take_handler()
-                .ok_or_else(|| BoxliteError::Internal("handler was not set".into()))?;
 
             let mut metrics = box_metrics_from_pipeline(&pipeline_metrics);
             metrics.set_total_create_duration(total_create_duration_ms);
 
             metrics.log_init_stages();
 
-            // Start guards remain armed through the caller's DB persist;
-            // the Running adoption guard was disarmed before pipeline work.
-
-            // Get guest_session from GuestConnectTask
-            let guest_session = ctx.guest_session.take().ok_or_else(|| {
-                BoxliteError::Internal("guest_connect task must run first".into())
-            })?;
-
-            // Get disks from context (for Running, create disk reference directly)
-            let (container_disk, guest_disk) = if status == BoxStatus::Running {
-                // Reattach: create disk reference to existing qcow2
-                use crate::disk::DiskFormat;
-                use crate::disk::constants::filenames;
-                let disk = crate::disk::Disk::new(
-                    ctx.config.box_home.join(filenames::CONTAINER_DISK),
-                    DiskFormat::Qcow2,
-                    true,
-                );
-                (disk, None)
-            } else {
-                // Starting/Stopped: get disks from rootfs tasks
-                let container_disk = ctx
-                    .container_disk
-                    .take()
-                    .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
-                (container_disk, ctx.guest_disk.take())
-            };
-
-            #[cfg(target_os = "linux")]
-            let bind_mount = ctx.bind_mount.take();
-
-            // Take the guard out of context, replacing with a disarmed placeholder.
-            // For starts, the caller disarms the returned guard after all
-            // operations succeed (including DB persist).
-            let mut placeholder =
-                types::CleanupGuard::new(ctx.runtime.clone(), ctx.config.id.clone());
-            placeholder.disarm();
-            let guard = std::mem::replace(&mut ctx.guard, placeholder);
-
-            // Own the box's one network backend beside guest_session — created by
-            // vmm_spawn (which also used it to produce the wire spec) or, on the
-            // reattach path, by vmm_attach; both thread it here for runtime control.
-            let network = ctx.network_backend.take();
-            let published_ports = ctx.published_ports.take();
-
-            // Build LiveState
-            let live_state = LiveState::new(
-                handler,
-                guest_session,
-                network,
-                published_ports,
-                metrics,
-                container_disk,
-                guest_disk,
-                #[cfg(target_os = "linux")]
-                bind_mount,
-            );
-
-            Ok::<BuiltBox, BoxliteError>(BuiltBox {
-                live: live_state,
-                guard,
-                container_started: started.load(Ordering::Relaxed),
-                resolved_image: ctx.resolved_image.take(),
-                mounts: std::mem::take(&mut ctx.confirmed),
-            })
+            // Start guards remain armed (with handler ownership) through the
+            // caller's DB persist; the Running adoption guard was disarmed
+            // before pipeline work.
+            BuiltBox::from_context(&mut ctx, status, metrics, started.load(Ordering::Relaxed))
         };
 
         match inner.await {

@@ -1556,126 +1556,154 @@ impl BoxImpl {
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
         let builder = BoxBuilder::new(Arc::clone(&self.runtime), config, state)?;
         let auto_start = start_container && !self.has_user_main_command();
-        let crate::litebox::init::BuiltBox {
-            live: live_state,
-            guard: mut cleanup_guard,
-            container_started,
-            resolved_image,
-            mounts,
-        } = builder.build(auto_start).await?;
+        let built = builder.build(auto_start).await?;
+        self.commit_built_box(built, adopting_running, is_first_start)
+            .await
+    }
 
-        // Read PID from file (single source of truth) and update state.
-        //
-        // The PID file is written by pre_exec hook immediately after fork().
-        // This is crash-safe: if we reach this point, the shim is running
-        // and the PID file exists.
-        //
-        // For reattach (status=Running), the PID file was written during
-        // the original spawn and is still valid.
-        // Only a *fresh boot* (Configured/Stopped → start) gets a health probe.
-        // An adopted box — already Running when we reached here — was armed
-        // exit-only during recovery, so a probe built here
-        // would be stranded (the watcher's cell is already taken). Adopted boxes
-        // are exit-only by design; see [`BoxWatcher`](super::watcher::BoxWatcher).
-        // Gating here also skips a guest fetch whose result we would discard.
-        //
-        // Fetched before the state lock — the await must not run under it — and
-        // before publishing Running below.
-        let health_guest =
-            if self.config.options.advanced.health_check.is_some() && !adopting_running {
-                Some(live_state.guest_session.guest().await?)
-            } else {
-                None
-            };
+    /// Persist a built box's PID and Running state, arm its watcher, and only
+    /// then disarm the cleanup guard and move the VMM handler into `LiveState`.
+    ///
+    /// Keeping `built` (and its armed guard + handler) alive across every
+    /// fallible or cancellable step ensures a newly started VM — including a
+    /// detached shim whose default workload Bootstrap already launched — is
+    /// stopped on error or cancellation, while disarmed adoption guards leave
+    /// adopted VMs untouched.
+    async fn commit_built_box(
+        &self,
+        mut built: crate::litebox::init::BuiltBox,
+        adopting_running: bool,
+        is_first_start: bool,
+    ) -> BoxliteResult<(LiveState, bool)> {
+        let container_started = built.container_started;
 
-        {
-            // PidFile is the single source of truth for shim identity
-            // (PID + optional starttime fingerprint). The starttime is
-            // consumed by recovery, not stored in the DB.
-            let pid_path = self.layout.pid_file_path();
-            let record = crate::util::PidFileReader::at(&pid_path).read()?;
-            let pid = record.pid;
+        let commit_result: BoxliteResult<()> =
+            async {
+                // Read PID from file (single source of truth) and update state.
+                //
+                // The PID file is written by pre_exec hook immediately after fork().
+                // This is crash-safe: if we reach this point, the shim is running
+                // and the PID file exists.
+                //
+                // For reattach (status=Running), the PID file was written during
+                // the original spawn and is still valid.
+                // Only a *fresh boot* (Configured/Stopped → start) gets a health probe.
+                // An adopted box — already Running when we reached here — was armed
+                // exit-only during recovery, so a probe built here
+                // would be stranded (the watcher's cell is already taken). Adopted boxes
+                // are exit-only by design; see [`BoxWatcher`](super::watcher::BoxWatcher).
+                // Gating here also skips a guest fetch whose result we would discard.
+                //
+                // Fetched before the state lock — the await must not run under it — and
+                // before publishing Running below.
+                let health_guest =
+                    if self.config.options.advanced.health_check.is_some() && !adopting_running {
+                        Some(built.guest_session().guest().await?)
+                    } else {
+                        None
+                    };
 
-            let mut state = self.state.write();
-            // An adopted box can lose its shim between the build's last live
-            // operation and this publish: the exit-only watcher armed during
-            // recovery records `Stopped` here first. Publishing
-            // `Running` over that would report a live box with a dead PID, and
-            // the watcher's cell is already taken — nothing would observe the
-            // death again. A fresh start always publishes from `Configured` or
-            // `Stopped`, so this check is adoption-only; its cleanup guard is
-            // already disarmed, so returning here does not tear the box down.
-            if adopting_running && state.status != BoxStatus::Running {
-                return Err(BoxliteError::InvalidState(format!(
-                    "Box {} stopped while it was being adopted ({})",
-                    self.config.id, state.status
-                )));
+                {
+                    // PidFile is the single source of truth for shim identity
+                    // (PID + optional starttime fingerprint). The starttime is
+                    // consumed by recovery, not stored in the DB.
+                    let pid_path = self.layout.pid_file_path();
+                    let record = crate::util::PidFileReader::at(&pid_path).read()?;
+                    let pid = record.pid;
+
+                    let mut state = self.state.write();
+                    // An adopted box can lose its shim between the build's last live
+                    // operation and this publish: the exit-only watcher armed during
+                    // recovery records `Stopped` here first. Publishing
+                    // `Running` over that would report a live box with a dead PID, and
+                    // the watcher's cell is already taken — nothing would observe the
+                    // death again. A fresh start always publishes from `Configured` or
+                    // `Stopped`, so this check is adoption-only; its cleanup guard is
+                    // already disarmed, so returning here does not tear the box down.
+                    if adopting_running && state.status != BoxStatus::Running {
+                        return Err(BoxliteError::InvalidState(format!(
+                            "Box {} stopped while it was being adopted ({})",
+                            self.config.id, state.status
+                        )));
+                    }
+                    let mut next_state = state.clone();
+                    next_state.set_pid(Some(pid));
+                    next_state.set_status(BoxStatus::Running);
+                    // A box entering Running publishes its PID, status, and `started_at`
+                    // timestamp atomically. An adopted Running box is the same lifecycle,
+                    // so its existing Some/None value must be preserved.
+                    if !adopting_running {
+                        next_state.mark_started();
+                    }
+
+                    // This is a fresh run of the box's main command, so the exit code
+                    // recorded for the previous one no longer describes it (docker
+                    // clears ExitCode on start too). The guest drops its matching
+                    // exit file in Container.Init.
+                    next_state.exit_code = None;
+
+                    next_state.record_resolved_image(built.resolved_image.take());
+
+                    // Initialize health status if health check is configured
+                    if self.config.options.advanced.health_check.is_some() {
+                        next_state.init_health_status();
+                    }
+
+                    // Save to DB (cache for queries and recovery). A new native VM
+                    // writes the mounts its start confirmed in the same transaction;
+                    // every other start only saves the state.
+                    if adopting_running || self.config.engine_kind != crate::vmm::VmmKind::Native {
+                        self.runtime
+                            .box_manager
+                            .save_box(&self.config.id, &next_state)?;
+                    } else {
+                        let mounts = std::mem::take(&mut built.mounts);
+                        self.runtime.box_manager.store().update_mounts(
+                            self.config.id.as_str(),
+                            |recorded| {
+                                recorded.state = next_state.clone();
+                                recorded.progress = mounts;
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    *state = next_state;
+
+                    // Arm the watcher under the *same* lock that publishes Running+pid.
+                    // A concurrent handout runs `arm_watcher(None)`, which reads the state
+                    // first: it either sees a not-yet-Running box and skips, or blocks
+                    // here and finds the watcher already armed. So it can never slip an
+                    // exit-only watcher in ahead of us and strand the health probe.
+                    let health =
+                        health_guest.map(|guest| {
+                            super::watcher::HealthProbe::new(
+                                guest,
+                                self.config.options.advanced.health_check.clone().expect(
+                                    "guest is fetched only when a health check is configured",
+                                ),
+                            )
+                        });
+                    self.spawn_watcher_once(pid, state.started_at, health);
+
+                    tracing::debug!(
+                        box_id = %self.config.id,
+                        pid = pid,
+                        "Read PID from file and saved to DB"
+                    );
+                }
+
+                Ok(())
             }
-            state.set_pid(Some(pid));
-            state.set_status(BoxStatus::Running);
-            // A box entering Running publishes its PID, status, and `started_at`
-            // timestamp atomically. An adopted Running box is the same lifecycle,
-            // so its existing Some/None value must be preserved.
-            if !adopting_running {
-                state.mark_started();
-            }
+            .await;
 
-            // This is a fresh run of the box's main command, so the exit code
-            // recorded for the previous one no longer describes it (docker
-            // clears ExitCode on start too). The guest drops its matching
-            // exit file in Container.Init.
-            state.exit_code = None;
-
-            state.record_resolved_image(resolved_image);
-
-            // Initialize health status if health check is configured
-            if self.config.options.advanced.health_check.is_some() {
-                state.init_health_status();
-            }
-
-            // Save to DB (cache for queries and recovery). A new native VM
-            // writes the mounts its start confirmed in the same transaction;
-            // every other start only saves the state.
-            if adopting_running || self.config.engine_kind != crate::vmm::VmmKind::Native {
-                self.runtime.box_manager.save_box(&self.config.id, &state)?;
-            } else {
-                self.runtime.box_manager.store().update_mounts(
-                    self.config.id.as_str(),
-                    |recorded| {
-                        recorded.state = state.clone();
-                        recorded.progress = mounts;
-                        Ok(())
-                    },
-                )?;
-            }
-
-            // Arm the watcher under the *same* lock that publishes Running+pid.
-            // A concurrent handout runs `arm_watcher(None)`, which reads the state
-            // first: it either sees a not-yet-Running box and skips, or blocks
-            // here and finds the watcher already armed. So it can never slip an
-            // exit-only watcher in ahead of us and strand the health probe.
-            let health = health_guest.map(|guest| {
-                super::watcher::HealthProbe::new(
-                    guest,
-                    self.config
-                        .options
-                        .advanced
-                        .health_check
-                        .clone()
-                        .expect("guest is fetched only when a health check is configured"),
-                )
-            });
-            self.spawn_watcher_once(pid, state.started_at, health);
-
-            tracing::debug!(
-                box_id = %self.config.id,
-                pid = pid,
-                "Read PID from file and saved to DB"
-            );
+        if let Err(err) = commit_result {
+            built.set_last_error(&err);
+            return Err(err);
         }
 
-        // All operations succeeded - disarm the cleanup guard
-        cleanup_guard.disarm();
+        // All operations succeeded - disarm the cleanup guard and move the
+        // handler into LiveState.
+        let live_state = built.disarm_into_live_state();
 
         // Archive any leftover crash artifact from a prior lifecycle so
         // the next attach preflight doesn't trip on stale evidence.
@@ -2724,6 +2752,257 @@ mod tests {
 
         assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.listener.count.load(Ordering::SeqCst), 0);
+    }
+
+    struct RecordingStopHandler {
+        pid: u32,
+        stop_calls: Arc<AtomicUsize>,
+    }
+
+    impl VmmHandler for RecordingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn metrics(&self) -> BoxliteResult<VmmMetrics> {
+            Ok(VmmMetrics::default())
+        }
+
+        fn is_running(&self) -> bool {
+            self.stop_calls.load(Ordering::SeqCst) == 0
+        }
+
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+    }
+
+    fn commit_test_box(
+        status: BoxStatus,
+        health_check: bool,
+        guest_session: GuestSession,
+    ) -> (
+        Arc<BoxImpl>,
+        crate::litebox::init::BuiltBox,
+        Arc<AtomicUsize>,
+        TempDir,
+    ) {
+        let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: temp_dir.path().to_path_buf(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create test runtime");
+
+        let id = BoxIDMint::mint();
+        let mut options = BoxOptions {
+            rootfs: RootfsSpec::Image("alpine:latest".into()),
+            detach: true,
+            auto_delete: Some(0),
+            ..Default::default()
+        };
+        if health_check {
+            options.advanced.health_check = Some(crate::HealthCheckOptions::default());
+        }
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options,
+            engine_kind: VmmKind::Libkrun,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        std::fs::create_dir_all(&config.box_home).expect("create box home");
+
+        let mut state = BoxState::new();
+        state.status = status;
+        if status == BoxStatus::Running {
+            state.mark_started();
+        }
+        let lock_id = runtime.lock_manager.allocate().expect("allocate lock");
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .unwrap();
+        state.set_lock_id(lock_id);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("persist test box");
+
+        let box_impl = Arc::new(BoxImpl::new(
+            config.clone(),
+            state,
+            runtime.clone(),
+            runtime.shutdown_token.child_token(),
+        ));
+
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut ctx = crate::litebox::init::InitPipelineContext::new(
+            config,
+            runtime,
+            false,
+            status == BoxStatus::Running,
+            None,
+        );
+        if status == BoxStatus::Running {
+            ctx.guard.disarm();
+        }
+        ctx.guard.set_handler(Box::new(RecordingStopHandler {
+            pid: std::process::id(),
+            stop_calls: Arc::clone(&stop_calls),
+        }));
+        ctx.guest_session = Some(guest_session);
+        ctx.container_disk = Some(Disk::new(
+            temp_dir.path().join("container.qcow2"),
+            DiskFormat::Qcow2,
+            true,
+        ));
+
+        let built = crate::litebox::init::BuiltBox::from_context(
+            &mut ctx,
+            status,
+            BoxMetricsStorage::new(),
+            status != BoxStatus::Running,
+        )
+        .expect("build BuiltBox from context");
+
+        (box_impl, built, stop_calls, temp_dir)
+    }
+
+    #[tokio::test]
+    async fn commit_built_box_stops_fresh_detached_handler_on_db_save_failure() {
+        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+            BoxStatus::Configured,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
+        );
+        std::fs::write(
+            box_impl.layout.pid_file_path(),
+            std::process::id().to_string(),
+        )
+        .expect("write pid file");
+        // Force save_box() to fail by removing the DB record before commit.
+        box_impl
+            .runtime
+            .box_manager
+            .remove_box(box_impl.id())
+            .expect("remove box row");
+
+        let err = box_impl
+            .commit_built_box(built, false, true)
+            .await
+            .err()
+            .expect("missing DB row must fail commit");
+        assert!(matches!(err, BoxliteError::NotFound(_)), "{err:?}");
+        assert_eq!(
+            stop_calls.load(Ordering::SeqCst),
+            1,
+            "failed persistence must stop the newly started detached handler"
+        );
+        assert_eq!(box_impl.state.read().status, BoxStatus::Configured);
+        assert!(!box_impl.is_started());
+    }
+
+    #[tokio::test]
+    async fn commit_built_box_stops_fresh_detached_handler_on_cancellation() {
+        let missing_sock = TempDir::new_in("/tmp")
+            .expect("create socket dir")
+            .path()
+            .join("never-created.sock");
+        // Unix transport retries with backoff for up to 30s, so guest().await
+        // reliably suspends until timeout cancels and drops the commit future.
+        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+            BoxStatus::Configured,
+            true,
+            GuestSession::new(boxlite_shared::BoxTransport::unix(missing_sock)),
+        );
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(40),
+            box_impl.commit_built_box(built, false, true),
+        )
+        .await;
+
+        assert!(cancelled.is_err(), "commit should suspend and be cancelled");
+        assert_eq!(
+            stop_calls.load(Ordering::SeqCst),
+            1,
+            "cancelling commit before persistence must stop the detached handler"
+        );
+        let (_, persisted) = box_impl
+            .runtime
+            .box_manager
+            .box_by_id(box_impl.id())
+            .expect("query box")
+            .expect("box record preserved");
+        assert_eq!(persisted.status, BoxStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn commit_built_box_preserves_adopted_handler_on_failure() {
+        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+            BoxStatus::Running,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
+        );
+        // No PID file -> PidFileReader fails before commit completes.
+        let err = box_impl
+            .commit_built_box(built, true, false)
+            .await
+            .err()
+            .expect("missing PID file must fail adoption commit");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            stop_calls.load(Ordering::SeqCst),
+            0,
+            "adoption failure must never stop the live VM handler"
+        );
+        let (_, persisted) = box_impl
+            .runtime
+            .box_manager
+            .box_by_id(box_impl.id())
+            .expect("query box")
+            .expect("box record preserved");
+        assert_eq!(persisted.status, BoxStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn commit_built_box_disarms_guard_on_success() {
+        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+            BoxStatus::Configured,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
+        );
+        std::fs::write(
+            box_impl.layout.pid_file_path(),
+            std::process::id().to_string(),
+        )
+        .expect("write pid file");
+
+        let (_live_state, started) = box_impl
+            .commit_built_box(built, false, true)
+            .await
+            .expect("commit succeeds");
+        assert!(started);
+        assert!(box_impl.is_started());
+        assert_eq!(
+            stop_calls.load(Ordering::SeqCst),
+            0,
+            "successful commit must disarm the guard without stopping the handler"
+        );
+        let (_, persisted) = box_impl
+            .runtime
+            .box_manager
+            .box_by_id(box_impl.id())
+            .expect("query box")
+            .expect("box record exists");
+        assert_eq!(persisted.status, BoxStatus::Running);
     }
 
     // Regression test for the silent-orphan bug in stop().
