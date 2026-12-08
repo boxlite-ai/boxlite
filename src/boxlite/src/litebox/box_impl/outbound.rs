@@ -296,6 +296,9 @@ impl BoxImpl {
                 "requested outbound policy exceeds gvproxy's replacement body limit".into(),
             ));
         }
+        let mut can_restore_locally = expected.is_none()
+            && observed.application_state == OutboundApplicationState::Confirmed
+            && observed.snapshot == previous;
         let fence_pending = control.attempts().any(|attempt| attempt.fence);
         let outstanding = control
             .attempts()
@@ -323,6 +326,13 @@ impl BoxImpl {
                     process,
                 )
                 .await?;
+            can_restore_locally = can_restore_locally
+                && observed.application_state == OutboundApplicationState::Confirmed
+                && (observed.snapshot.policy == previous.policy
+                    || previous
+                        .policy
+                        .equivalent_gvproxy_policy()
+                        .is_ok_and(|policy| policy == observed.snapshot.policy));
             stored = Some(control.clone());
         }
 
@@ -366,6 +376,11 @@ impl BoxImpl {
             std::future::pending::<()>().await;
         }
         if let Err(error) = self.confirm_outbound(applied) {
+            if !can_restore_locally {
+                return Err(BoxliteError::InvalidState(format!(
+                    "outbound persistence failed ({error}); application is uncertain"
+                )));
+            }
             return self
                 .restore_outbound(backend, previous, applied, control, process, error)
                 .await;
@@ -387,6 +402,16 @@ impl BoxImpl {
             if !bounded_retry || attempt.expected != observed.revision {
                 return Err(BoxliteError::InvalidState(
                     "outbound capacity fence is unresolved; read back its revision or restart the Box".into(),
+                ));
+            }
+            if attempt.candidate.policy != *requested
+                && !observed
+                    .policy
+                    .equivalent_gvproxy_policy()
+                    .is_ok_and(|policy| policy == attempt.candidate.policy)
+            {
+                return Err(BoxliteError::InvalidState(
+                    "outbound capacity fence holds a different policy; read back its revision or restart the Box".into(),
                 ));
             }
             attempt.replacement()?

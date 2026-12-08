@@ -347,16 +347,57 @@ async fn outbound_revision_does_not_apply_when_pending_marker_cannot_be_written(
 }
 
 #[tokio::test]
+async fn outbound_revision_preserves_cloud_intent_after_persistence_failure() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let db = database(bx);
+    db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let result = bx
+        .replace_outbound_snapshot(replacement("initial", candidate.clone()))
+        .await;
+
+    assert!(result.is_err());
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        backend.outbound_snapshot().await.unwrap().snapshot,
+        candidate
+    );
+    assert_eq!(
+        bx.persisted_outbound().unwrap().revision.as_str(),
+        "initial"
+    );
+    assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
+}
+
+#[tokio::test]
+async fn outbound_revision_preserves_live_policy_when_local_predecessor_differs() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    backend.observed.lock().unwrap().snapshot = snapshot("other-live", NetworkMode::Disabled);
+    let db = database(bx);
+    db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
+    let mut candidate = snapshot("rev-b", NetworkMode::Enabled);
+    candidate.policy.allow_net = vec!["api.example.com".to_string()];
+    let result = bx.replace_outbound_control(candidate.clone(), None).await;
+
+    assert!(result.is_err());
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        backend.outbound_snapshot().await.unwrap().snapshot,
+        candidate
+    );
+    assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
+}
+
+#[tokio::test]
 async fn outbound_revision_persistence_failure_restores_with_fresh_identity() {
     let (fixture, backend) = fixture(Reply::Ack).await;
     let bx = &fixture.box_impl;
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let result = bx
-        .replace_outbound_snapshot(replacement(
-            "initial",
-            snapshot("rev-b", NetworkMode::Disabled),
-        ))
+        .replace_outbound_control(snapshot("rev-b", NetworkMode::Disabled), None)
         .await;
     db.execute_batch("DROP TRIGGER reject_candidate").unwrap();
     assert!(matches!(result, Err(BoxliteError::Database(_))));
@@ -393,10 +434,7 @@ async fn outbound_revision_stale_restoration_preserves_uncertainty() {
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let result = bx
-        .replace_outbound_snapshot(replacement(
-            "initial",
-            snapshot("rev-b", NetworkMode::Disabled),
-        ))
+        .replace_outbound_control(snapshot("rev-b", NetworkMode::Disabled), None)
         .await;
     db.execute_batch("DROP TRIGGER reject_candidate").unwrap();
     assert!(result.unwrap_err().to_string().contains("uncertain"));
@@ -526,9 +564,7 @@ async fn outbound_revision_keeps_applied_identity_if_restoration_exceeds_wire_li
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let candidate = snapshot("rev-b", NetworkMode::Disabled);
-    let result = bx
-        .replace_outbound_snapshot(replacement("initial", candidate.clone()))
-        .await;
+    let result = bx.replace_outbound_control(candidate.clone(), None).await;
     db.execute_batch("DROP TRIGGER reject_candidate").unwrap();
     assert_eq!(
         backend.calls.lock().unwrap().len(),
@@ -607,6 +643,41 @@ async fn outbound_revision_at_capacity_can_replace_an_oversized_installed_policy
     assert_eq!(calls[16].candidate().policy, replacement);
     assert_eq!(calls[17].expected(), &calls[16].candidate().revision);
     assert_eq!(bx.persisted_outbound().unwrap(), *calls[17].candidate());
+}
+
+#[tokio::test]
+async fn outbound_revision_does_not_replay_a_different_saved_capacity_policy() {
+    let (fixture, backend) = fixture(Reply::BeforeApply).await;
+    let bx = &fixture.box_impl;
+    let mut observed = snapshot("initial", NetworkMode::Enabled);
+    observed.policy.allow_net = vec!["api.example.com".to_string(); 5_000];
+    backend.observed.lock().unwrap().snapshot = observed.clone();
+
+    for _ in 0..16 {
+        assert!(
+            bx.update_outbound(OutboundNetworkConfig::default())
+                .await
+                .is_err()
+        );
+    }
+    let earlier = snapshot("unused", NetworkMode::Disabled).policy;
+    assert!(bx.update_outbound(earlier.clone()).await.is_err());
+    let saved = control(bx).unwrap().pending.unwrap();
+    assert!(saved.fence);
+    assert_eq!(saved.candidate.policy, earlier);
+    assert_eq!(backend.calls.lock().unwrap().len(), 17);
+
+    backend.bounded_retry.store(true, Ordering::SeqCst);
+    *backend.reply.lock().unwrap() = Reply::Ack;
+    let result = bx.update_outbound(OutboundNetworkConfig::default()).await;
+
+    assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+    assert_eq!(backend.calls.lock().unwrap().len(), 17);
+    assert_eq!(
+        backend.outbound_snapshot().await.unwrap().snapshot,
+        observed
+    );
+    assert_eq!(control(bx).unwrap().pending.unwrap(), saved);
 }
 
 #[tokio::test]
@@ -766,7 +837,7 @@ async fn outbound_revision_waits_for_an_eligible_restoration() {
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let candidate = snapshot("rev-b", NetworkMode::Disabled);
     assert!(
-        bx.replace_outbound_snapshot(replacement("initial", candidate.clone()))
+        bx.replace_outbound_control(candidate.clone(), None)
             .await
             .is_err()
     );
@@ -848,10 +919,7 @@ async fn outbound_revision_restoration_persistence_failure_retains_pending_evide
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_confirmation BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.pending') IS NULL BEGIN SELECT RAISE(ABORT, 'confirmation rejected'); END;").unwrap();
     let error = bx
-        .replace_outbound_snapshot(replacement(
-            "initial",
-            snapshot("rev-b", NetworkMode::Disabled),
-        ))
+        .replace_outbound_control(snapshot("rev-b", NetworkMode::Disabled), None)
         .await
         .unwrap_err();
     db.execute_batch("DROP TRIGGER reject_confirmation")
