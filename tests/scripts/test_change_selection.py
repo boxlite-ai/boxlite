@@ -184,6 +184,32 @@ class ChangeSelectionTest(unittest.TestCase):
         self.assertEqual(self.select(), "apps")
         self.assertEqual(self.select("CHANGED_APPS_FILES"), "")
 
+    def test_changed_apps_files_exclude_typescript_outside_apps(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("checkout", "-qb", "topic")
+        self.change("apps/api/change.ts")
+        self.change("sdks/node/lib/change.ts")
+        self.commit()
+        self.assertEqual(self.select("CHANGED_APPS_PATHS"), "apps/api/change.ts")
+        self.assertEqual(self.select("CHANGED_APPS_FILES"), "api/change.ts")
+
+    def test_changed_apps_files_exclude_unstaged_typescript_outside_apps(self):
+        self.change("sdks/node/lib/change.ts")
+        tracked = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", tracked)
+        self.git("checkout", "-qb", "topic")
+        self.change("apps/api/change.ts")
+        self.change("sdks/node/lib/change.ts", "edited")
+        self.assertEqual(self.select("CHANGED_APPS_FILES"), "api/change.ts")
+
+    def test_changed_apps_files_omit_paths_deleted_in_commits(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("checkout", "-qb", "topic")
+        self.git("rm", "-q", "apps/api/change.ts")
+        self.change("apps/api/keep.ts")
+        self.commit()
+        self.assertEqual(self.select("CHANGED_APPS_FILES"), "api/keep.ts")
+
     def test_prettier_files_keep_the_formatter_covered_apps_paths(self):
         self.git("update-ref", "refs/remotes/origin/main", self.base)
         self.git("checkout", "-qb", "topic")
