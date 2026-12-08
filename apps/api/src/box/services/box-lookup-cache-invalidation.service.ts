@@ -21,6 +21,7 @@ type InvalidateBoxLookupCacheArgs =
       id: string
       organizationId: string
       name: string
+      authToken?: string
       previousOrganizationId?: string | null
       previousName?: string | null
     }
@@ -40,21 +41,26 @@ export class BoxLookupCacheInvalidationService {
   invalidate(args: InvalidateBoxLookupCacheArgs): void {
     if (!this.dataSource.queryResultCache) return
 
-    if ('authToken' in args) {
+    // A full box (checkpoint transitions hand the entity over) always carries
+    // its authToken, so the token key rides the same DEL as the lookup keys.
+    if ('id' in args) {
+      const cacheIds = this.boxCacheIds(args)
+      if (args.authToken) cacheIds.push(boxLookupCacheKeyByAuthToken({ authToken: args.authToken }))
+      if (cacheIds.length === 0) return
       this.remove(
-        [boxLookupCacheKeyByAuthToken({ authToken: args.authToken })],
-        `Invalidated box lookup cache for authToken ${args.authToken}`,
-        `Failed to invalidate box lookup cache for authToken ${args.authToken}`,
+        cacheIds,
+        `Invalidated box lookup cache for ${args.id}`,
+        `Failed to invalidate box lookup cache for ${args.id}`,
       )
       return
     }
 
-    const cacheIds = this.boxCacheIds(args)
-    if (cacheIds.length === 0) return
+    // Token-only invalidation has no box id to log, and the token itself never
+    // belongs in a log line.
     this.remove(
-      cacheIds,
-      `Invalidated box lookup cache for ${args.id}`,
-      `Failed to invalidate box lookup cache for ${args.id}`,
+      [boxLookupCacheKeyByAuthToken({ authToken: args.authToken })],
+      'Invalidated box lookup cache for an auth token',
+      'Failed to invalidate box lookup cache for an auth token',
     )
   }
 
@@ -84,7 +90,13 @@ export class BoxLookupCacheInvalidationService {
     )
   }
 
-  private boxCacheIds(args: Exclude<InvalidateBoxLookupCacheArgs, { authToken: string }>): string[] {
+  private boxCacheIds(args: {
+    id: string
+    organizationId: string
+    name: string
+    previousOrganizationId?: string | null
+    previousName?: string | null
+  }): string[] {
     const cacheIds: string[] = []
     for (const organizationId of [...this.organizationIds(args), undefined]) {
       for (const returnDestroyed of [false, true]) {
