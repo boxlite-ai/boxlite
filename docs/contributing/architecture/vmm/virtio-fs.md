@@ -223,6 +223,10 @@ flowchart TD
 
 The aggregate root has node ID 1. `local_ids` maps `(share index, backend inode)` to the global node ID. `NodeRecord` tracks lookup and open ownership separately. Each request retains an `Arc` while host I/O runs; a concurrent FORGET or RELEASE cannot invalidate that request. Backend identity includes the mount ID so identical inode numbers on distinct mounts do not collide. Cross-export rename/link returns EXDEV.
 
+The aggregate root only lists the exports and stays read-only: MKDIR, CREATE,
+MKNOD and SYMLINK on it return EROFS, so writable access goes through a mounted
+export.
+
 Guest-visible file identity is separate from the FUSE request node ID.
 `identities` maps `(share index, host device, host inode, host mount ID)` to a
 stable number used by READDIR's `d_ino` and by lookup, READDIRPLUS, getattr and
@@ -236,6 +240,29 @@ Host inode reuse may reuse a visible identity, but never revives a stale request
 node ID. Request node IDs remain independently allocated and are not reused.
 
 Read-only mutation policy belongs to the aggregate layer. Protocol lengths, descriptor direction and predictable response capacity are checked before effects. Ordinary file opens use direct I/O, zero entry/attribute timeouts and no writeback cache. WRITE returns the actual count; FSYNC/FSYNCDIR invoke host synchronization before replying. FLUSH is separate from durability. FORGET completes with zero reply bytes.
+
+INIT advertises `FUSE_DIRECT_IO_ALLOW_MMAP` and `FUSE_ALLOW_IDMAP` when the
+guest offers extended INIT flags. Shared and private mappings therefore work:
+a `MAP_SHARED` write reaches the host on `msync`, `munmap` or kernel writeback
+(`MAP_PRIVATE` writes stay copy-on-write private), and a mapping sees later host
+rewrites only after a direct write in the same range
+invalidates its pages. The idmapped-mount flag lets the guest agent show an
+export's host owner as the container user; creation requests keep accepting
+only root or the host identity. A write flagged `FUSE_WRITE_KILL_SUIDGID` and
+every writeback drop effective CAP_FSETID on the calling thread for the host
+write, so the host kernel clears setuid and setgid bits.
+
+MKNOD creates regular files, FIFOs and socket nodes, which accept metadata
+changes; device nodes and data opens of special files are refused. SYNCFS runs
+syncfs(2) on every registered export root and any retired export still retained
+by live nodes or handles, using a persistent readable root descriptor per export
+so `errseq_t` writeback errors stay observable across calls; one guest syncfs
+costs one whole-filesystem sync per export and stalls the shared worker until
+they finish. RENAME2 passes NOREPLACE, EXCHANGE and WHITEOUT to the host, which
+leaves a character device with rdev 0:0 under the old name. LSEEK hands negative SEEK_DATA and
+SEEK_HOLE offsets to the host. IOCTL replies EOPNOTSUPP, which the guest sees
+as ENOTSUP; other unhandled opcodes reply ENOSYS for the kernel's standard
+fallback.
 
 ## Ownership and cleanup
 
@@ -411,6 +438,13 @@ At this earlier verification stage, whole-Box Guest.Init and lifecycle integrati
 had not been exercised. The
 [native engine guide](../../../guides/native-vmm.md#linux-x86_64-m2-and-m3-matrices)
 describes the current integration, matrix commands and qualification limits.
+
+Current branch, checked on 2026-12-04 on Linux x86_64 with the 6.12.110 kernel:
+`make test:unit:vmm FILTER=virtio::fs` passed 113 tests, `make clippy:vmm`
+passed and `make test:integration:vmm:linux` passed all 23 tests. The boot tests
+map read-only with `MAP_PRIVATE` and `MAP_SHARED` and read the same initial byte
+as `read`.
+
 BSD source attribution has been checked; existing packaging is unchanged and real release
 archive builds and inspection remain outstanding. A local `make runtime` release
 attempt failed first because Go was absent from PATH. Retrying with the installed
@@ -427,11 +461,11 @@ These are open acceptance items, not passing results.
 | F07 | Small-buffer READDIR/PLUS over 300 files and reference reclamation | Test-fabricated replies are not evidence |
 | F08–F10 | Real symlink/hardlink/xattr, cross-share EXDEV and host moves outside directory boundaries | Unsupported operations retain explicit errno values |
 | F11–F12 | Actual WRITE counts; real FSYNC/FSYNCDIR; worker FSYNC/FDATASYNC gates verify reply waiting and EIO; READ after three FLUSH operations and RELEASE/FORGET fd regressions | Gates inject timing; successful synchronization executes real syscalls; FLUSH does not promise durability |
-| F13–F17 | Protocol tests for statfs, allocation, seek, rename flags, INIT and unsupported operations | Does not extend to DAX, locks or special-file data access |
+| F13–F17 | Protocol and backend tests for statfs, allocation, signed seeks, rename flags including WHITEOUT placeholders, INIT mmap and idmap flags, FIFO and socket nodes with their metadata, SYNCFS and the EOPNOTSUPP IOCTL reply | Does not extend to DAX, locks or special-file data access |
 | B01–B03 | Mixed exports on one device, same-name routing, independent identities, read-only mutation entry points and real guest combined mounts | Whole-Box integration remains experimental; full filesystem conformance and other platforms remain unqualified |
 | B04/B07/B12 | Out-of-boundary and renamed objects, host identity, writable write-through, read-only snapshots and EXDEV | Full jailed native Box acceptance not performed |
 | B05 | Separate lookup/open/inflight ownership, FORGET/PLUS and real fd reclamation | IDs are not reused within a session |
-| B06 | DIRECT_IO and zero-timeout contract; coordinated host rewrite through the same guest fd; initial MAP_PRIVATE faults and MAP_SHARED ENODEV | Later changes are not guaranteed visible through an existing private mmap |
+| B06 | DIRECT_IO and zero-timeout contract; coordinated host rewrite through the same guest fd; initial MAP_PRIVATE and MAP_SHARED reads through the boot test | Later changes are not guaranteed visible through an existing private mmap |
 | B08–B09 | Segmentation, direction, capacity, common frozen descriptors, indirect descriptors, dual queues, notifications and activation/reset | Follows common queue and transport boundaries |
 | B10 | Real lease-blocked OPEN, delays to other Fs devices, reset timeout/success, injected gates, RAM Arc checks and reset after a fixed 128-request batch | Continuous replenishment exposed a reset timeout; finite-input coverage does not qualify sustained-load stop progress; joint real Fs read callback and mock VM registration/release tests cover ownership |
 | B11 | EMFILE on root/auxiliary fds, second-export failure, injected ENOSPC/short writes and repeated populated reset/destroy/drop | Injected errors and real disk exhaustion are identified separately |
