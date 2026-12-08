@@ -52,14 +52,14 @@ export class SpeculativeCreateAdmissionService {
   async start(organization: Organization): Promise<SpeculativeAdmissionWork> {
     const maxCreatedBoxes = this.commerce.resolveMaxCreatedBoxes(organization.id)
     const resourceLimits = this.organizationBoxLimits.resolve(organization)
+    // Both reads race the Redis admission below. A rejection landing before the
+    // controller attaches its handlers would surface as an unhandledRejection
+    // and take the process down; mark them handled here — finalize still
+    // awaits the original promises and observes the rejection.
+    void maxCreatedBoxes.catch(() => undefined)
+    void resourceLimits.catch(() => undefined)
     const token = randomUUID()
-    try {
-      await this.acquireInflight(organization.id, token)
-    } catch (error) {
-      void maxCreatedBoxes.catch(() => undefined)
-      void resourceLimits.catch(() => undefined)
-      throw error
-    }
+    await this.acquireInflight(organization.id, token)
 
     let released = false
     return {

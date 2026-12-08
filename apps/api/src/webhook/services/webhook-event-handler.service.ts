@@ -52,6 +52,9 @@ export class WebhookEventHandlerService {
 
   @OnEvent(BoxEvents.STATE_UPDATED)
   async handleBoxStateUpdated(event: BoxStateUpdatedEvent) {
+    // External webhooks must not observe a Box they never received a
+    // created/admitted event for.
+    if (!isBoxCommerciallyAdmitted(event.box)) return
     if (!this.webhookService.isEnabled()) {
       return
     }

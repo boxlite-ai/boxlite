@@ -33,13 +33,19 @@ export class BoxLookupCacheInvalidationService {
   constructor(private readonly dataSource: DataSource) {}
 
   invalidate(args: InvalidateBoxLookupCacheArgs): void {
+    void this.invalidateAndWait(args)
+  }
+
+  /** Awaitable invalidation for paths where a stale entry defeats a caller's
+   * next lookup (admission commits, ownership changes). */
+  async invalidateAndWait(args: InvalidateBoxLookupCacheArgs): Promise<void> {
     const cache = this.dataSource.queryResultCache
     if (!cache) {
       return
     }
 
     if ('authToken' in args) {
-      cache
+      await cache
         .remove([boxLookupCacheKeyByAuthToken({ authToken: args.authToken })])
         .then(() => this.logger.debug(`Invalidated box lookup cache for authToken ${args.authToken}`))
         .catch((error) =>
@@ -87,7 +93,7 @@ export class BoxLookupCacheInvalidationService {
       return
     }
 
-    cache
+    await cache
       .remove(cacheIds)
       .then(() => this.logger.debug(`Invalidated box lookup cache for ${args.id}`))
       .catch((error) =>

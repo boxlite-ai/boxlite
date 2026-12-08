@@ -52,6 +52,27 @@ function makeService() {
 }
 
 describe('SpeculativeCreateAdmissionService', () => {
+  it('marks the in-flight Commerce reads handled before awaiting Redis admission', async () => {
+    // A fast-failing Commerce read rejects while the Redis admission below is
+    // still in flight. An unhandled rejection here would take the replica
+    // down; the no-op catches in start() must cover that window.
+    const { service, commerce, limits, redis } = makeService()
+    commerce.resolveMaxCreatedBoxes.mockReturnValue(Promise.reject(new Error('commerce unavailable')))
+    limits.resolve.mockReturnValue(Promise.reject(new Error('limits unavailable')))
+    const gate = new Promise<void>((resolve) => setTimeout(resolve, 20))
+    redis.eval.mockImplementation(async () => {
+      await gate
+      return [1, 1]
+    })
+
+    const started = service.start({ id: 'org-1' } as any)
+    await gate
+    await expect(started).resolves.toMatchObject({
+      maxCreatedBoxes: expect.any(Promise),
+      resourceLimits: expect.any(Promise),
+    })
+  })
+
   it('reserves quota after Runner dispatch and then marks the Box admitted', async () => {
     const { service, quota, repository, eventEmitter, work } = makeService()
     const order: string[] = []

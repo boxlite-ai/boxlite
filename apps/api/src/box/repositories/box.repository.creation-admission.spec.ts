@@ -12,7 +12,11 @@ describe('BoxRepository creation admission', () => {
     manager.transaction = (callback: (transactionalManager: any) => unknown) => callback(manager)
     Object.assign(repository as any, {
       repository: { manager },
-      boxLookupCacheInvalidationService: { invalidate: jest.fn() },
+      boxLookupCacheInvalidationService: {
+        invalidate: jest.fn(),
+        invalidateAndWait: jest.fn().mockResolvedValue(undefined),
+      },
+      logger: { warn: jest.fn(), log: jest.fn(), error: jest.fn(), debug: jest.fn() },
     })
     return { repository, query }
   }
@@ -28,8 +32,25 @@ describe('BoxRepository creation admission', () => {
     expect(lockParameters).toEqual(['5000ms'])
     const [sql, parameters] = query.mock.calls[1]
     expect(sql).toContain('WHERE id = $1 AND "creationAdmission" = $2')
+    // The ADMITTED commit refuses Boxes a concurrent delete or failure already
+    // moved past recovery.
+    expect(sql).toContain(`AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')`)
+    expect(sql).toContain(`AND "desiredState" <> 'destroyed'`)
     expect(sql).not.toContain('"state" =')
     expect(parameters).toEqual(['box-1', 'pending', 'admitted', null])
+    // The cache invalidation runs after the commit, awaited.
+    expect(repository['boxLookupCacheInvalidationService'].invalidateAndWait).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'box-1' }),
+    )
+  })
+
+  it('leaves the rejection transition unguarded by terminal states', async () => {
+    const { repository, query } = makeRepository([{ id: 'box-1', creationAdmission: 'rejected' }])
+
+    await repository.transitionCreationAdmission('box-1', 'pending' as any, 'rejected' as any, 'quota')
+
+    const [sql] = query.mock.calls[1]
+    expect(sql).not.toContain('archived')
   })
 
   it('rejects a stale or duplicate admission transition', async () => {

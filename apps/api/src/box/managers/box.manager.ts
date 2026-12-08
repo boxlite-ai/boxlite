@@ -267,6 +267,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           },
         )
         .andWhere('box."desiredState"::text != box.state::text')
+        // A commercially rejected Box is compensation's teardown target; its
+        // recorded desired state must never be re-driven from here.
+        .andWhere(`box."creationAdmission" <> 'rejected'`)
         .andWhere('box."desiredState"::text IN (:...supportedDesiredStates)', {
           supportedDesiredStates: [BoxDesiredState.STARTED, BoxDesiredState.STOPPED, BoxDesiredState.DESTROYED],
         })

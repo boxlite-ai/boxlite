@@ -12,6 +12,7 @@ import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { OnEvent } from '@nestjs/event-emitter'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
+import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxState } from '../../box/enums/box-state.enum'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxEvents } from './../../box/constants/box-events.constants'
@@ -112,6 +113,27 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
             break
           }
         }
+      },
+      `box ${event.box.id}`,
+    )
+  }
+
+  @OnEvent(BoxEvents.ADMITTED)
+  @TrackJobExecution()
+  async handleBoxAdmitted(event: BoxCreatedEvent) {
+    // Billing opens when the Box is commercially admitted, not when it reaches
+    // STARTED: speculative creates dispatch before admission, so a fast start
+    // (or a warm-pool claim) lands while `creationAdmission` is still pending.
+    // The expected-period rule gates on admission, so a Box already started
+    // gets its period opened here; anything else opens at its next transition.
+    if (event.box.state !== BoxState.STARTED) return
+    const lease = await this.waitForLock(event.box.id)
+    await this.withLease(
+      lease,
+      async (signal) => {
+        signal.throwIfAborted()
+        await this.openUsagePeriodFor(event.box, BoxState.STARTED)
+        signal.throwIfAborted()
       },
       `box ${event.box.id}`,
     )
@@ -391,12 +413,17 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
         // exclude it.
         .andWhere('b.pending = false')
         .andWhere('b."updatedAt" < :graceCutoff', { graceCutoff })
+        // Unadmitted Boxes bill nothing; they are only scanned when a stray
+        // period is still open, so the reconcile pass closes it instead of
+        // leaving billable rows behind.
+        .andWhere(`(b."creationAdmission" = 'admitted' OR p.id IS NOT NULL)`)
         .andWhere('b.state IN (:...trackedStates)', {
           trackedStates: [...BOX_STATES_WITH_OPEN_PERIOD, ...BOX_STATES_WITHOUT_OPEN_PERIOD],
         })
         .andWhere(
           `(
-           (b.state IN (:...withStates) AND (
+           (b."creationAdmission" <> 'admitted' AND p.id IS NOT NULL)
+        OR (b.state IN (:...withStates) AND (
                 p.id IS NULL
              OR p.disk <> b.disk
              -- the ledger stores organizationId as text, the box table as uuid

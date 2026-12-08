@@ -117,6 +117,7 @@ import {
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
+import { BoxCreationQuotaService } from './box-creation-quota.service'
 import { assertWithinKernelLimits, assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
@@ -261,6 +262,7 @@ export class BoxService {
     private readonly organizationBoxLimits: OrganizationBoxLimitsService,
     private readonly secretServerClient: SecretServerClient,
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
+    private readonly creationQuota?: BoxCreationQuotaService,
   ) {}
 
   protected getLockKey(id: string): string {
@@ -647,6 +649,26 @@ export class BoxService {
   ): Promise<BoxDto> {
     const { maxCreatedBoxes, onStarted } = options
     const speculative = options.speculativeAdmission !== undefined
+    // A warm-pool Box is already STARTED, so speculative admission gains no
+    // startup overlap here. Resolve the in-flight Commerce reads and reserve
+    // quota for this Box id before the claim mutates the shared pool row: an
+    // over-quota tenant is rejected without consuming pool stock. finalize's
+    // own reservation is idempotent for the same id.
+    if (speculative) {
+      const [limit, limits] = await Promise.all([
+        options.speculativeAdmission!.maxCreatedBoxes,
+        options.speculativeAdmission!.resourceLimits,
+      ])
+      assertWithinPerBoxLimits(warmPoolBox.cpu, warmPoolBox.mem, warmPoolBox.disk, limits)
+      if (limit !== undefined) {
+        try {
+          await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, limit)
+        } catch (error) {
+          await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
+          throw error
+        }
+      }
+    }
     const now = new Date()
     const updateData: Partial<Box> = {
       // POL-205: same default as the fresh-box path — see the comment there.

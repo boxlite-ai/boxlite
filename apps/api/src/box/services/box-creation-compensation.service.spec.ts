@@ -31,7 +31,7 @@ function makeService(initial = box(BoxState.STARTED, false)) {
   const eventEmitter = { emit: jest.fn() }
   const lease = { signal: new AbortController().signal, release: jest.fn().mockResolvedValue(undefined) }
   const lock = { acquireLease: jest.fn().mockResolvedValue(lease) }
-  const quota = { releaseExisting: jest.fn().mockResolvedValue(undefined) }
+  const quota = { releaseExisting: jest.fn().mockResolvedValue(undefined), enabled: true }
   const service = new BoxCreationCompensationService(
     boxRepository as any,
     eventEmitter as unknown as EventEmitter2,
@@ -68,12 +68,46 @@ describe('BoxCreationCompensationService', () => {
   it('destroys a rejected Box stranded in an intermediate state with no lifecycle job', async () => {
     // The dispatch never landed (process exit between persist and dispatch):
     // no job will ever settle, so waiting on the state would strand the row.
+    // validateDesiredStateTransition refuses DESTROYED from UNKNOWN, so the
+    // destroy records the failure on the row first.
     const { service, boxRepository, eventEmitter, jobs } = makeService(box(BoxState.UNKNOWN, true))
     jobs.exists.mockResolvedValue(false)
 
     await service.request('box-1')
 
-    expect(boxRepository.updateWhere).toHaveBeenCalled()
+    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({ state: BoxState.ERROR, recoverable: false }),
+        lockTimeoutMs: expect.any(Number),
+      }),
+    )
+    expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.DESTROYED, expect.anything())
+  })
+
+  it('never re-runs the soft delete for an already-destroyed rejected Box', async () => {
+    // getSoftDeleteUpdate mints a fresh name each pass; repeating it would
+    // grow the unique (organizationId, name) index until PostgreSQL refuses.
+    // The destroy pipeline already fired its event, so nothing re-emits.
+    const { service, boxRepository, eventEmitter, jobs } = makeService(box(BoxState.DESTROYED, true))
+    jobs.exists.mockResolvedValue(false)
+
+    await service.request('box-1')
+
+    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+    expect(eventEmitter.emit).not.toHaveBeenCalled()
+  })
+
+  it('re-emits only the destroy event when the soft delete already committed', async () => {
+    const { service, boxRepository, eventEmitter, jobs } = makeService({
+      ...box(BoxState.CREATING, true),
+      desiredState: BoxDesiredState.DESTROYED,
+    })
+    jobs.exists.mockResolvedValue(false)
+
+    await service.request('box-1')
+
+    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
     expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.DESTROYED, expect.anything())
   })
 
@@ -89,16 +123,18 @@ describe('BoxCreationCompensationService', () => {
     expect(eventEmitter.emit).not.toHaveBeenCalled()
   })
 
-  it('skips the periodic scan while both creation switches are off', async () => {
-    const { service, boxRepository, lock, quota } = makeService()
-    const configService = { get: jest.fn(() => false) }
-    ;(service as any).configService = configService
+  it('keeps scanning with the switches off but leaves the quota alone', async () => {
+    // An emergency rollback must not strand in-flight pending/rejected rows;
+    // the quota release, however, only applies while the quota switch is on.
+    const pending = { ...box(BoxState.CREATING, true), creationAdmission: BoxCreationAdmission.PENDING }
+    const { service, boxRepository, quota } = makeService(pending)
     ;(quota as any).enabled = false
+    boxRepository.findExpiredPendingAdmission.mockResolvedValue([pending])
 
     await service.reconcile()
 
-    expect(lock.acquireLease).not.toHaveBeenCalled()
-    expect(boxRepository.findExpiredPendingAdmission).not.toHaveBeenCalled()
+    expect(boxRepository.transitionCreationAdmission).toHaveBeenCalled()
+    expect(quota.releaseExisting).not.toHaveBeenCalled()
   })
 
   it('reuses the existing destroy lifecycle after CREATE settles', async () => {

@@ -14,6 +14,7 @@ import { DataSource, In, IsNull, MoreThan, Not } from 'typeorm'
 import { isUUID } from 'class-validator'
 import { Box } from '../entities/box.entity'
 import { memoryMibOf } from '../utils/memory-allocation'
+import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Checkpoint, CheckpointEnvironment, CheckpointKind } from '../entities/checkpoint.entity'
 import { Runner } from '../entities/runner.entity'
@@ -83,6 +84,14 @@ export class CheckpointService {
             lock: { mode: 'pessimistic_write' },
           }))
         if (!box) throw new NotFoundException('Source box not found')
+        // A Box that has not cleared commercial admission is invisible to its
+        // tenant everywhere else; checkpointing it would leak its contents.
+        if (!isBoxCommerciallyAdmitted(box)) {
+          throw new ConflictException({
+            message: 'Source box is not commercially admitted',
+            code: 'not_admitted',
+          })
+        }
         // The parent lock also serializes first use, when no coordination row exists yet.
         const checkpointState =
           (await manager.findOne(BoxCheckpointState, {

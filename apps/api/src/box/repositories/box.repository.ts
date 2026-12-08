@@ -6,7 +6,7 @@
 
 import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
+import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, MoreThan, Not } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -177,10 +177,31 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     super(dataSource, eventEmitter, Box)
   }
 
-  async findRejectedForCompensation(limit = 100): Promise<Box[]> {
+  /**
+   * Rejected Boxes due for compensation, oldest first. `after` rotates the
+   * scan: a page of rows that cannot be cleaned yet (runner outage) must not
+   * hide newer rows behind the fixed oldest-first window, so the caller
+   * advances the cursor and wraps back to the head when a page comes up short.
+   */
+  async findRejectedForCompensation(
+    limit = 100,
+    after?: { creationAdmissionUpdatedAt: Date; id: string },
+  ): Promise<Box[]> {
     return this.repository.find({
-      where: { creationAdmission: BoxCreationAdmission.REJECTED, state: Not(BoxState.DESTROYED) },
-      order: { creationAdmissionUpdatedAt: 'ASC' },
+      where: {
+        creationAdmission: BoxCreationAdmission.REJECTED,
+        state: Not(BoxState.DESTROYED),
+        ...(after
+          ? [
+              { creationAdmissionUpdatedAt: MoreThan(after.creationAdmissionUpdatedAt) },
+              {
+                creationAdmissionUpdatedAt: after.creationAdmissionUpdatedAt,
+                id: MoreThan(after.id),
+              },
+            ]
+          : []),
+      },
+      order: { creationAdmissionUpdatedAt: 'ASC', id: 'ASC' },
       take: limit,
     })
   }
@@ -213,27 +234,43 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // pessimistic writers; a bounded lock wait keeps a stuck transaction from
     // pinning a pooled connection on this hot path (see the file-head note on
     // lock timeouts). set_config only spans one connection, so the UPDATE
-    // runs inside the same transaction.
-    return this.manager.transaction(async (manager) => {
+    // runs inside the same transaction. The ADMITTED commit additionally
+    // refuses Boxes a concurrent delete or failure already moved past
+    // recovery — quota must not be granted to a Box that can no longer serve.
+    const admittedGuard =
+      to === BoxCreationAdmission.ADMITTED
+        ? `AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')
+           AND "desiredState" <> 'destroyed'`
+        : ''
+    const box = await this.manager.transaction(async (manager) => {
       await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${CREATION_ADMISSION_LOCK_TIMEOUT_MS}ms`])
       const [rows] = (await manager.query(
         `UPDATE box
          SET "creationAdmission" = $3,
              "creationAdmissionReason" = $4,
              "creationAdmissionUpdatedAt" = now()
-         WHERE id = $1 AND "creationAdmission" = $2
+         WHERE id = $1 AND "creationAdmission" = $2 ${admittedGuard}
          RETURNING *`,
         [id, from, to, reason ?? null],
       )) as [Record<string, unknown>[], number]
       if (rows.length !== 1) throw new BoxConflictError()
-      const box = manager.create(Box, rows[0])
-      this.boxLookupCacheInvalidationService.invalidate({
+      return manager.create(Box, rows[0])
+    })
+    // Invalidate after COMMIT and await it: a delete issued inside the
+    // transaction can be repopulated by a concurrent read that cannot yet see
+    // the commit, and a fire-and-forget delete can land after the 201 reaches
+    // the client — either way the caller's first lookup 409s on a stale
+    // pending row. A missed invalidation expires with the cache TTL.
+    try {
+      await this.boxLookupCacheInvalidationService.invalidateAndWait({
         id: box.id,
         organizationId: box.organizationId,
         name: box.name,
       })
-      return box
-    })
+    } catch (error) {
+      this.logger.warn(`Failed to invalidate box lookup cache after admission transition: ${error}`)
+    }
+    return box
   }
 
   @WithInstrumentation('box.repository_insert')
@@ -479,7 +516,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
   private countForCreationAdmission(manager: EntityManager, organizationId: string): Promise<number> {
     // A separate READ COMMITTED statement sees commits made before lock grant.
-    return manager.count(Box, { where: { organizationId, state: Not(In(BOX_CREATION_LIMIT_EXCLUDED_STATES)) } })
+    // Only admitted Boxes consume quota: stranded pending/rejected rows left by
+    // a rollback must not permanently consume an organization's PG quota after
+    // the legacy path takes over.
+    return manager.count(Box, {
+      where: {
+        organizationId,
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+        state: Not(In(BOX_CREATION_LIMIT_EXCLUDED_STATES)),
+      },
+    })
   }
 
   private hasParallelCreationHeadroom(count: number, max: number): boolean {

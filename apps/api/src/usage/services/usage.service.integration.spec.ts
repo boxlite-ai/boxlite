@@ -138,19 +138,26 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
    * cases cannot use the stub above.
    */
   const insertBox = (
-    overrides: Partial<typeof box> & { state: BoxState; runnerId?: string; pending?: boolean; updatedAtMsAgo?: number },
+    overrides: Partial<typeof box> & {
+      state: BoxState
+      runnerId?: string
+      pending?: boolean
+      updatedAtMsAgo?: number
+      creationAdmission?: string
+    },
   ) => {
     const row = {
       ...box,
       runnerId: null as string | null,
       pending: false,
       updatedAtMsAgo: SETTLED_AGO_MS,
+      creationAdmission: 'admitted',
       ...overrides,
     }
     return dataSource.query(
       `INSERT INTO "box" ("id","organizationId","name","region","osUser","authToken","state","desiredState",
-                          "cpu","gpu","mem","disk","runnerId","pending","updatedAt")
-       VALUES ($1,$2,$3,$4,'root',$5,$6,'started',$7,$8,$9,$10,$11,$12,$13)`,
+                          "cpu","gpu","mem","disk","runnerId","pending","updatedAt","creationAdmission")
+       VALUES ($1,$2,$3,$4,'root',$5,$6,'started',$7,$8,$9,$10,$11,$12,$13,$14)`,
       [
         row.id,
         row.organizationId,
@@ -165,6 +172,7 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
         row.runnerId,
         row.pending,
         new Date(Date.now() - row.updatedAtMsAgo),
+        row.creationAdmission,
       ],
     )
   }
@@ -471,6 +479,22 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
     await serviceForBoxState(BoxState.STARTED).closeAndReopenUsagePeriods()
 
     expect(await periods.find()).toEqual([expect.objectContaining({ id: warmPool.id, endAt: null })])
+  })
+
+  it('closes a stray period on a commercially pending box and keeps admitted billing', async () => {
+    // A pending Box must never bill, whatever transition reached STARTED
+    // before admission committed; the reconcile pass voids the stray period.
+    await insertBox({ id: 'usage-pend', state: BoxState.STARTED, creationAdmission: 'pending' })
+    await insertBox({ state: BoxState.STARTED })
+    await openPeriod({ boxId: 'usage-pend', startAt: new Date(Date.now() - SETTLED_AGO_MS) })
+
+    await settleLedger()
+
+    // Closing keeps the row and ends it; the box must simply stop billing.
+    expect(await periods.count({ where: { boxId: 'usage-pend', endAt: IsNull() } })).toBe(0)
+    const open = await periods.find({ where: { endAt: IsNull() } })
+    expect(open).toHaveLength(1)
+    expect(open[0].boxId).toBe(box.id)
   })
 
   it('starts the reopened period exactly where the closed one ended, with the same attribution', async () => {

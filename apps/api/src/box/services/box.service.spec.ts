@@ -483,6 +483,8 @@ describe('BoxService inbound defaults', () => {
   function makeCreateService(overrides: Record<string, unknown> = {}) {
     const boxRepository = {
       insert: jest.fn(async (box: any) => box),
+      update: jest.fn(async (_id: string, _params: any) => ({ id: _id })),
+      updateWhere: jest.fn(async (id: string, params: any) => ({ id, ...params?.updateData })),
       manager: {
         query: jest.fn(async (_sql, [_organizationId, environmentId]) =>
           environmentId === 'missing' ? [] : [{ id: environmentId === 'other-app' ? 'app-b' : 'app-a' }],
@@ -576,6 +578,50 @@ describe('BoxService inbound defaults', () => {
       ),
     ).rejects.toBeInstanceOf(PerBoxResourceLimitExceededError)
     expect(boxRepository.insert).not.toHaveBeenCalled()
+  })
+
+  it('rejects a speculative warm-pool claim past quota before mutating the shared box', async () => {
+    const poolBox = {
+      id: 'pool-1',
+      runnerId: 'runner-1',
+      cpu: 2,
+      mem: 4,
+      disk: 10,
+      state: BoxState.STARTED,
+      organizationId: 'warm-pool-org',
+    }
+    const { service, warmPoolService, boxRepository } = makeCreateService({
+      creationQuota: {
+        enabled: true,
+        reserveExisting: jest.fn().mockRejectedValue(new BoxCreationLimitExceededError(4, 3)),
+        releaseExisting: jest.fn().mockResolvedValue(undefined),
+      },
+      runnerService: {
+        getRandomAvailableRunner: jest
+          .fn()
+          .mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY }),
+      },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+    })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue(poolBox)
+
+    // A warm-pool Box is already STARTED: waiting for the in-flight Commerce
+    // read costs no startup overlap, and it keeps an over-quota tenant from
+    // draining the shared pool one claim at a time.
+    await expect(
+      service.create({ image: 'quay.io/acme/app:v1' } as any, { id: 'org-1' } as any, Context.user(), {
+        speculativeAdmission: {
+          maxCreatedBoxes: Promise.resolve(3),
+          resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+          done: jest.fn(),
+        },
+      }),
+    ).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
+    // The claim never reached the pool box's reassignment write.
+    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
   })
 
   it('starts nested-policy, region and per-box-limit reads together', async () => {
