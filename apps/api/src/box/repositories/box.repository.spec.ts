@@ -546,10 +546,7 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
       updatedAt,
     })
     expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.ERROR, pending: true }))
-    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(
-      box,
-      expect.objectContaining({ state: BoxState.ERROR }),
-    )
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(box, expect.objectContaining({ state: BoxState.ERROR }))
   })
 
   it('binds the timeout error reason into the conditional update alongside the version', async () => {

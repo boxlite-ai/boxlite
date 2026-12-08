@@ -109,10 +109,7 @@ export class BoxLookupCacheInvalidationService {
     return cacheIds
   }
 
-  private organizationIds(args: {
-    organizationId: string
-    previousOrganizationId?: string | null
-  }): string[] {
+  private organizationIds(args: { organizationId: string; previousOrganizationId?: string | null }): string[] {
     return Array.from(
       new Set(
         [args.organizationId, args.previousOrganizationId].filter((id): id is string =>

@@ -139,7 +139,8 @@ export class ImageResolverService {
       // caching either pins a stale answer onto boxes created during the
       // window. Tag lookups and misses share the singleflight (cold JOINs
       // coalesce) but are re-resolved on every call.
-      if (digest && resolved.imageId && this.catalogGeneration === generation) this.catalogCache.set(key, { ...resolved })
+      if (digest && resolved.imageId && this.catalogGeneration === generation)
+        this.catalogCache.set(key, { ...resolved })
       return resolved
     })
     return { ...resolved }

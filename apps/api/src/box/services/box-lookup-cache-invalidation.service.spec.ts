@@ -122,9 +122,7 @@ describe('BoxLookupCacheInvalidationService', () => {
       await new Promise((resolve) => setImmediate(resolve))
 
       expect(debug).not.toHaveBeenCalled()
-      expect(warn).toHaveBeenCalledWith(
-        `Failed to invalidate box lookup cache for an auth token: Redis unavailable`,
-      )
+      expect(warn).toHaveBeenCalledWith(`Failed to invalidate box lookup cache for an auth token: Redis unavailable`)
     } finally {
       jest.restoreAllMocks()
     }

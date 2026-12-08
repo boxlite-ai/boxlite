@@ -198,9 +198,7 @@ describe('ImageResolverService', () => {
       const service = new ImageResolverService(repository, registryCredentials as any)
       const digestRef = `quay.io/acme/app@${DIGEST}`
 
-      const results = await Promise.all(
-        Array.from({ length: 100 }, () => service.resolve(organization, digestRef)),
-      )
+      const results = await Promise.all(Array.from({ length: 100 }, () => service.resolve(organization, digestRef)))
       await service.resolve(organization, digestRef)
 
       expect(createQueryBuilder).toHaveBeenCalledTimes(1)

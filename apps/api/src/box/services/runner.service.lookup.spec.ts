@@ -211,10 +211,13 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     )
     // The whole entity is saved, so the stale L1 fields would have been written
     // back over the newer draining flag if the snapshot had come from the cache.
-    expect(entityManager.save).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      unschedulable: true,
-      draining: true,
-    }))
+    expect(entityManager.save).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        unschedulable: true,
+        draining: true,
+      }),
+    )
     expect(updated.unschedulable).toBe(true)
     expect(runnerRepository.findOne).not.toHaveBeenCalled()
     expect(runnerRepository.save).not.toHaveBeenCalled()
