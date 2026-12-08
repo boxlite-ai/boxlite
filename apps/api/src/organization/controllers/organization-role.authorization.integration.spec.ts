@@ -338,6 +338,49 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
         )
       }
     })
+
+    // Resolves once a backend is waiting on a lock for the role delete.
+    async function roleDeleteWaiting(db: DataSource) {
+      for (let i = 0; i < 100; i++) {
+        const waiting = (await db.query(
+          `SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'DELETE FROM organization_role%'`,
+        )) as unknown[]
+        if (waiting.length > 0) return
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      throw new Error('the role delete never waited on the held key share')
+    }
+
+    it('retries when an assignment commits while the role delete waits on its key share', async () => {
+      await assign('member-a')
+      const invalidate = jest.spyOn(redis, 'eval')
+      const holder = db.createQueryRunner()
+      await holder.connect()
+      await holder.startTransaction()
+      const spy = interleaveInDelete(async () => {
+        // Uncommitted: the role delete blocks on this insert's key share until it commits.
+        await holder.query(
+          `INSERT INTO organization_role_assignment ("organizationId","userId","roleId") VALUES ($1,$2,$3)`,
+          [orgA.id, 'owner-a', roleA.id],
+        )
+        void roleDeleteWaiting(db).then(() => holder.commitTransaction())
+      })
+
+      expect((await call('delete', roleA.id)).status).toBe(200)
+
+      spy.mockRestore()
+      await holder.release()
+      expect(await roles.findOneBy({ id: roleA.id })).toBeNull()
+      expect(await assigned()).toEqual([])
+      for (const userId of ['member-a', 'owner-a']) {
+        expect(invalidate).toHaveBeenCalledWith(
+          expect.stringContaining('INCR'),
+          2,
+          expect.stringContaining(':generation:'),
+          `organization-user:${orgA.id}:${userId}`,
+        )
+      }
+    })
   })
 
   describe.each(['update', 'delete'] as const)('%s identifiers', (operation) => {

@@ -138,10 +138,12 @@ nested-virtualization writes invalidate the organization entry after commit; mem
 add, update, removal, account-link moves and custom-role changes invalidate the affected
 membership entries. A failed invalidation falls back to the TTL. Deleting a custom role
 removes its assignments and the role in one transaction and invalidates the memberships
-the assignment delete returned; the role delete is conditional on no assignment remaining,
-so an assignment that lands meanwhile rolls the transaction back and the delete is retried
-rather than cascading a membership nobody invalidates. No role row lock is taken, so a
-concurrent assignment cannot deadlock with it.
+the assignment delete returned. The role delete is conditional on no assignment remaining,
+and an assignment that lands meanwhile is rolled back and retried so it is removed and
+reported as well: one committed between the two statements leaves the conditional at zero
+rows, and one still uncommitted there trips the role's foreign key once it commits, because
+the delete waits on its key share without re-evaluating the conditional. No role row lock
+is taken, so a concurrent assignment cannot deadlock with it.
 
 ## Request metadata caches
 

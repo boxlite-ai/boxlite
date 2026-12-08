@@ -18,6 +18,22 @@ import { invalidateMembershipAccessCaches, OrganizationMembershipReference } fro
 // rolled back and the whole delete is retried.
 class AssignmentLanded extends Error {}
 
+// The two foreign keys that reference organization_role(id), both ON DELETE NO ACTION.
+const ROLE_ASSIGNMENT_FOREIGN_KEYS = new Set([
+  'organization_role_assignment_roleId_fk',
+  'organization_role_assignment_invitation_roleId_fk',
+])
+
+/**
+ * An assignment inserted while the role delete was running: its transaction held the
+ * role's key share, so the delete waited for it and then removed the role without
+ * re-evaluating the conditional, and the foreign key fired once the insert committed.
+ */
+function isConcurrentAssignment(error: unknown): boolean {
+  const driverError = (error as { driverError?: { code?: string; constraint?: string } })?.driverError
+  return driverError?.code === '23503' && ROLE_ASSIGNMENT_FOREIGN_KEYS.has(driverError.constraint ?? '')
+}
+
 @Injectable()
 export class OrganizationRoleService {
   @InjectRedis() private readonly redis: Redis
@@ -124,13 +140,14 @@ export class OrganizationRoleService {
   /**
    * Removes the role's assignments and then the role itself in one transaction and
    * returns the memberships that lost the role, so their caches drop with it. The
-   * role delete is conditional on no assignment remaining: one that lands between
-   * the two statements leaves it at zero rows, which rolls the transaction back so
-   * the retry removes that assignment too, instead of cascading a membership nobody
-   * invalidates. No lock is taken on the
-   * role row, so a concurrent updateAccess, whose insert takes the role's
-   * foreign-key share, cannot deadlock with this; an insert that arrives after the
-   * conditional delete fails its foreign key instead.
+   * role delete is conditional on no assignment remaining, and an assignment that
+   * lands while the delete runs is rolled back and retried so it is removed and
+   * reported as well: one committed between the two statements leaves the conditional
+   * at zero rows, and one still uncommitted at that point makes the role's foreign key
+   * fire once it commits, because the delete waits on its key share and does not
+   * re-evaluate the conditional. No lock is taken on the role row, so a concurrent
+   * updateAccess, whose insert takes the role's key share, cannot deadlock with this;
+   * an insert that arrives after the role row is deleted fails its own foreign key.
    */
   private async deleteAssignmentsThenRole(roleId: string): Promise<OrganizationMembershipReference[]> {
     for (let attempt = 0; ; attempt++) {
@@ -154,7 +171,7 @@ export class OrganizationRoleService {
           return memberships
         })
         .catch((error: unknown) => {
-          if (error instanceof AssignmentLanded) return null
+          if (error instanceof AssignmentLanded || isConcurrentAssignment(error)) return null
           throw error
         })
       if (revoked) return revoked
