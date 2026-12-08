@@ -292,6 +292,33 @@ describe('ImageResolverService', () => {
       expect(createQueryBuilder).toHaveBeenCalledTimes(3)
     })
 
+    /**
+     * Tag validity is gated on the invalidated organization's own generation,
+     * not a process-global one: org-2's write retires org-2's warm tag answer
+     * and leaves org-1's standing, so one tenant's image push cannot cost
+     * every other tenant its warm tag entries.
+     */
+    it('keeps a warm tag entry when another organization invalidates', async () => {
+      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
+      const otherOrganization = { id: 'org-2' } as Organization
+      const tagRef = 'quay.io/acme/app:v1'
+      await service.resolve(organization, tagRef)
+      await service.resolve(otherOrganization, tagRef)
+      expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+
+      service.invalidateOrganization('org-2')
+
+      // org-1's entry answers from the cache; org-2 re-resolves its own tag.
+      await service.resolve(organization, tagRef)
+      await service.resolve(otherOrganization, tagRef)
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+
+      // The invalidated organization's own tag is still picked up fresh.
+      await service.resolve(otherOrganization, tagRef)
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
     it('does not write an in-flight result invalidated before its loader completes', async () => {
       const { repository, createQueryBuilder } = makeRepository(undefined)
       const builder = repository.createQueryBuilder('version')

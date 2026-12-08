@@ -47,11 +47,13 @@ type CatalogCacheEntry = {
   /** Absent on the immutable digest path; the tag path always stamps one. */
   epoch?: string
   /**
-   * The local generation the tag answer was minted under; absent on the digest
-   * path. A failed epoch INCR leaves the shared token standing while this
-   * instance has moved on, so the epoch alone cannot retire an entry.
+   * The organization's local generation the tag answer was minted under;
+   * absent on the digest path. A failed epoch INCR leaves the shared token
+   * standing while this instance has moved on, so the epoch alone cannot
+   * retire an entry — and because the generation is the organization's own,
+   * one organization's invalidation never retires another's warm answers.
    */
-  generation?: number
+  orgGeneration?: number
 }
 
 /** How long a silent Redis may hold the epoch read before the local fallback answers. */
@@ -92,9 +94,14 @@ export class ImageResolverService {
   // singleflight coalesces cold JOINs for all lookups.
   private readonly catalogCache = new TtlLruCache<string, CatalogCacheEntry>(10_000, 10_000)
   private readonly singleflight = new Singleflight()
-  // A global epoch bounds memory and prevents any invalidated in-flight read
-  // from repopulating a local cache. Unrelated loads may merely lose one fill.
+  // The digest path keeps a process-global generation: it bounds memory and
+  // prevents any invalidated in-flight read from repopulating a local cache,
+  // and unrelated loads may merely lose one fill. The tag path instead keys
+  // its validity and its singleflight lanes on a per-organization generation,
+  // so one organization's invalidation retires only that organization's warm
+  // tag answers instead of every organization's.
   private catalogGeneration = 0
+  private readonly orgCatalogGenerations = new Map<string, number>()
 
   constructor(
     @InjectRepository(ImageVersion)
@@ -105,8 +112,15 @@ export class ImageResolverService {
     @Optional() @InjectRedis() private readonly redis?: Redis,
   ) {}
 
+  // The organization's local tag generation on this instance; an entry stamped
+  // under a smaller number is gone.
+  private orgGeneration(organizationId: string): number {
+    return this.orgCatalogGenerations.get(organizationId) ?? 0
+  }
+
   invalidateOrganization(organizationId: string): void {
     this.catalogGeneration += 1
+    this.orgCatalogGenerations.set(organizationId, this.orgGeneration(organizationId) + 1)
     this.catalogCache.deleteWhere((key) => key.startsWith(`${organizationId}\n`))
     // Cross-replica invalidation is an INCR, not a delete: other replicas read
     // the epoch per tag resolution and drop entries minted under an older one.
@@ -183,18 +197,19 @@ export class ImageResolverService {
     // The epoch is read per resolution: an entry is served only while it was
     // minted under the epoch that still stands, so a bump on any replica
     // drops it everywhere on the next create. When Redis is unreachable the
-    // epoch is null and the local generation takes over exactly as before —
-    // an outage degrades invalidation to local-only instead of disabling the
-    // cache. The epoch is read before the cache check because serving is
-    // gated on it.
+    // epoch is null and the organization's local generation takes over exactly
+    // as before — an outage degrades invalidation to local-only instead of
+    // disabling the cache. The epoch is read before the cache check because
+    // serving is gated on it.
     const epoch = await this.readCatalogEpoch(organization.id)
-    const epochToken = epoch ?? `local:${this.catalogGeneration}`
+    const epochToken = epoch ?? `local:${this.orgGeneration(organization.id)}`
     const cached = this.catalogCache.get(key)
     if (cached) {
       // The generation rides beside the epoch: a failed epoch INCR leaves the
       // shared token standing while this instance has already invalidated, and
       // an entry minted before that must not answer again.
-      if (cached.epoch === epochToken && cached.generation === this.catalogGeneration) return { ...cached.resolved }
+      if (cached.epoch === epochToken && cached.orgGeneration === this.orgGeneration(organization.id))
+        return { ...cached.resolved }
       this.catalogCache.delete(key)
     }
 
@@ -202,16 +217,16 @@ export class ImageResolverService {
     // arrive after an invalidation must open their own query rather than join
     // the one in flight from before it, whose stale answer they would then
     // receive and persist. The fill guard below only protects the cache.
-    const generation = this.catalogGeneration
-    const resolved = await this.singleflight.run(`catalog:${epochToken}:${generation}:${key}`, async () => {
+    const orgGeneration = this.orgGeneration(organization.id)
+    const resolved = await this.singleflight.run(`catalog:${epochToken}:${orgGeneration}:${key}`, async () => {
       const resolved = await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
       assertPinnedOnCatalogHit(resolved)
       // Only a tag that actually resolved is cached, and it is stamped with
-      // the epoch and the local generation it answered under: a miss means
-      // "not pulled yet" and stays uncached, and a stamp from a superseded
-      // epoch or generation is dropped on read.
-      if (resolved.imageId && this.catalogGeneration === generation)
-        this.catalogCache.set(key, { resolved: { ...resolved }, epoch: epochToken, generation })
+      // the epoch and the organization's local generation it answered under:
+      // a miss means "not pulled yet" and stays uncached, and a stamp from a
+      // superseded epoch or generation is dropped on read.
+      if (resolved.imageId && this.orgGeneration(organization.id) === orgGeneration)
+        this.catalogCache.set(key, { resolved: { ...resolved }, epoch: epochToken, orgGeneration })
       return resolved
     })
     return { ...resolved }
