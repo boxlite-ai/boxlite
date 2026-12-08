@@ -334,6 +334,7 @@ describe('BoxLite REST routing', () => {
     expect(body.capabilities.exec_user_enabled).toBe(true)
     expect(body.capabilities.volume_read_only_enabled).toBe(true)
     expect(body.capabilities.typed_mounts_enabled).toBe(true)
+    expect(body.capabilities.sync_exec_enabled).toBe(true)
   })
 
   // An older API ignores isPublic and would publish the port, so clients
