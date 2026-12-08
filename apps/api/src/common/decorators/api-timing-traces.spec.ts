@@ -309,7 +309,7 @@ describe('API timing trace relationships', () => {
       runnerService,
       autoResume,
       {} as any,
-      { forTarget: () => ({}) } as never,
+      { forTarget: () => ({}), forTransfer: () => ({}) } as never,
     )
     const req = {
       method: 'POST',

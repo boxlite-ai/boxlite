@@ -448,6 +448,10 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     expect(agents.https.maxFreeSockets).toBe(16)
     expect(agents.http.maxTotalSockets).toBe(512)
     expect(agents.https.maxTotalSockets).toBe(512)
+    expect(agents.transferHttp.maxSockets).toBe(64)
+    expect(agents.transferHttps.maxSockets).toBe(64)
+    expect(agents.transferHttp.maxFreeSockets).toBe(16)
+    expect(agents.transferHttp.maxTotalSockets).toBe(512)
 
     const socket = idleSocket()
     setFreeSockets(agents.http, [socket])
@@ -465,6 +469,20 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     expect(socket.destroy).toHaveBeenCalledTimes(1)
     setFreeSockets(agents.http, [])
     agents.onModuleDestroy()
+  })
+
+  it('keeps file transfers on their own pool, with the runner CA trusted for HTTPS', () => {
+    const agents = new RunnerProxyAgents({ ca: 'runner-ca' })
+    expect(agents.forTransfer('http://runner.local')).toBe(agents.transferHttp)
+    expect(agents.forTransfer('https://runner.local')).toBe(agents.transferHttps)
+    expect(agents.forTarget('http://runner.local')).toBe(agents.http)
+    expect(agents.forTarget('https://runner.local')).toBe(agents.https)
+    expect((agents.transferHttps as any).options.ca).toEqual([...rootCertificates, 'runner-ca'])
+
+    const pooled = idleSocket()
+    setFreeSockets(agents.transferHttp, [pooled])
+    agents.onModuleDestroy()
+    expect(pooled.destroy).toHaveBeenCalledTimes(1)
   })
 
   it('schedules no idle timer for a socket Node evicted at the free cap', () => {

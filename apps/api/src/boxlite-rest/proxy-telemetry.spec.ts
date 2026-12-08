@@ -119,7 +119,7 @@ describe('runner proxy telemetry', () => {
       { findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }) } as any,
       { ensureReady: jest.fn() } as any,
       {} as any,
-      { forTarget: () => ({}) } as never,
+      { forTarget: () => ({}), forTransfer: () => ({}) } as never,
     )
     const req = {
       method: 'POST',

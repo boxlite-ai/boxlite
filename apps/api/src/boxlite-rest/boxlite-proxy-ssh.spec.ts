@@ -44,7 +44,7 @@ function makeHarness(box: Record<string, unknown>) {
     runnerService as never,
     autoResume as never,
     {} as never,
-    { forTarget: () => ({}) } as never,
+    { forTarget: () => ({}), forTransfer: () => ({}) } as never,
   )
   const call = (route: 'configureSsh' | 'enableSsh' | 'getSshStatus' | 'disableSsh') =>
     controller[route](auth, 'my-box', { url: '/ssh' } as never, {} as never, jest.fn())
@@ -348,7 +348,7 @@ async function startSshApp(principal?: Record<string, unknown>): Promise<SshApp>
       { provide: BoxService, useValue: { findOneByIdOrName, updateLastActivityAt } },
       { provide: RunnerService, useValue: { findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local' }) } },
       { provide: BoxAutoResumeService, useValue: { ensureReady: jest.fn().mockResolvedValue(undefined) } },
-      { provide: RunnerProxyAgents, useValue: { forTarget: () => ({}) } },
+      { provide: RunnerProxyAgents, useValue: { forTarget: () => ({}), forTransfer: () => ({}) } },
       { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
       {
         provide: OrganizationUserService,

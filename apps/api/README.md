@@ -1790,6 +1790,11 @@ isolation are unchanged.
 API process, holding one HTTP and one HTTPS agent for runner forwarding only. Each
 protocol is capped at 512 total sockets, with at most 64 sockets and 16 free sockets per
 runner origin; upgraded WebSocket sockets leave the free pool for their lifetime.
+File transfers use a second pair of agents with the same bounds. A transfer holds its
+socket for the whole upload or download and `proxyFiles` sets no upstream timeout, and
+a queued request's proxy timeout only starts once Node assigns it a socket, so without
+its own pool a runner serving 64 large transfers would hold every exec and termination
+request behind them indefinitely.
 
 The WebSocket proxy verifies the runner's TLS certificate against the API process's
 trust store; an HTTPS runner must present a certificate the API trusts, through the

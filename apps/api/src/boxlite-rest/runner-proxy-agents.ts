@@ -25,6 +25,13 @@ export type RunnerProxyTlsOptions = { ca?: string | Buffer | Array<string | Buff
 export class RunnerProxyAgents implements OnModuleDestroy {
   readonly http: http.Agent
   readonly https: https.Agent
+  // A file transfer holds its socket for the whole upload or download and runs
+  // without an upstream timeout, so transfers get their own pool with the same
+  // bounds: a runner serving many large transfers must not queue exec and
+  // termination requests behind them, because a request's proxy timeout only
+  // starts once Node assigns it a socket.
+  readonly transferHttp: http.Agent
+  readonly transferHttps: https.Agent
   private readonly idleSockets = new Map<Socket, NodeJS.Timeout>()
   private readonly trackedSockets = new WeakSet<Socket>()
 
@@ -43,17 +50,19 @@ export class RunnerProxyAgents implements OnModuleDestroy {
       maxTotalSockets: MAX_TOTAL_SOCKETS_PER_PROTOCOL,
     }
     const runnerCa = tls.ca ? (Array.isArray(tls.ca) ? tls.ca : [tls.ca]) : []
+    const tlsOptions = runnerCa.length > 0 ? { ca: [...rootCertificates, ...runnerCa] } : {}
     this.http = this.manageIdleSockets(new http.Agent(options))
-    this.https = this.manageIdleSockets(
-      new https.Agent({
-        ...options,
-        ...(runnerCa.length > 0 ? { ca: [...rootCertificates, ...runnerCa] } : {}),
-      }),
-    )
+    this.https = this.manageIdleSockets(new https.Agent({ ...options, ...tlsOptions }))
+    this.transferHttp = this.manageIdleSockets(new http.Agent(options))
+    this.transferHttps = this.manageIdleSockets(new https.Agent({ ...options, ...tlsOptions }))
   }
 
   forTarget(target: string): http.Agent | https.Agent {
     return target.toLowerCase().startsWith('https:') ? this.https : this.http
+  }
+
+  forTransfer(target: string): http.Agent | https.Agent {
+    return target.toLowerCase().startsWith('https:') ? this.transferHttps : this.transferHttp
   }
 
   private manageIdleSockets<T extends http.Agent>(agent: T): T {
@@ -94,7 +103,7 @@ export class RunnerProxyAgents implements OnModuleDestroy {
     this.idleSockets.clear()
     // Requests in flight keep their sockets until they finish; only pooled ones
     // are torn down here, so shutdown does not cut a live proxy response.
-    for (const agent of [this.http, this.https]) {
+    for (const agent of [this.http, this.https, this.transferHttp, this.transferHttps]) {
       for (const sockets of Object.values(agent.freeSockets)) {
         for (const socket of sockets ?? []) socket.destroy()
       }
