@@ -2151,9 +2151,12 @@ Box reads. Runner snapshots have a three-second local TTL; API-version reads kee
 the existing one-hour shared TTL and invalidate both local and shared entries when
 the version changes.
 
-Image catalog entries have a ten-second local TTL. Local catalog writes and
-image-related create failures invalidate that organization's entries, and an
-invalidated in-flight read cannot repopulate the cache. Registry credential routes
+Digest catalog lookups have a ten-second local TTL. Tag resolutions and
+catalog misses are never cached, so a tag that rebinds upstream is picked
+up by the next create instead of staying pinned to the old digest for the
+cache window. Local catalog writes and image-related create failures
+invalidate that organization's entries, and an invalidated in-flight read
+cannot repopulate the cache. Registry credential routes
 are coalesced only while concurrent reads are in flight: sequential creates still
 revalidate additions and removals before selecting the runner image reference.
 Commerce box-count, resource-limit, and plan-catalog caches retain bounded 30-second

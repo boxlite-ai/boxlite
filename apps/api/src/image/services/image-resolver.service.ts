@@ -64,8 +64,10 @@ export type ResolvedImage = {
  */
 @Injectable()
 export class ImageResolverService {
-  // Local catalog reads are bounded to ten seconds across deployments. Writes
-  // invalidate this instance immediately; singleflight coalesces cold JOINs.
+  // Digest lookups are cached locally for ten seconds; tag resolutions and
+  // catalog misses are not — a tag can rebind and a miss means "not pulled
+  // yet", so both re-resolve on every call. Writes invalidate this instance
+  // immediately; singleflight coalesces cold JOINs for all lookups.
   private readonly catalogCache = new TtlLruCache<string, ResolvedImage>(10_000, 10_000)
   private readonly singleflight = new Singleflight()
   // A global epoch bounds memory and prevents any invalidated in-flight read
@@ -131,7 +133,13 @@ export class ImageResolverService {
         ? await this.resolveByDigest(organization, name, ref, digest)
         : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
       assertPinnedOnCatalogHit(resolved)
-      if (this.catalogGeneration === generation) this.catalogCache.set(key, { ...resolved })
+      // Only a digest lookup that actually resolved is stable for the TTL
+      // window: a tag can rebind at any time, a miss means "not pulled yet"
+      // (for a digest too — the version row can appear right after), and
+      // caching either pins a stale answer onto boxes created during the
+      // window. Tag lookups and misses share the singleflight (cold JOINs
+      // coalesce) but are re-resolved on every call.
+      if (digest && resolved.imageId && this.catalogGeneration === generation) this.catalogCache.set(key, { ...resolved })
       return resolved
     })
     return { ...resolved }

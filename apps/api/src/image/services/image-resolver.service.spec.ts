@@ -191,32 +191,35 @@ describe('ImageResolverService', () => {
 
   describe('resolution cache', () => {
     it('coalesces 100 concurrent catalog and credential reads and returns independent results', async () => {
-      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      // Digest lookups are the cacheable path; tag resolutions are not (they
+      // re-resolve on every call so a rebind is never pinned for ten seconds).
+      const { repository, createQueryBuilder } = makeRepository({ imageId: 'img-1' })
       const registryCredentials = { routesThroughProxy: jest.fn(async () => false) }
       const service = new ImageResolverService(repository, registryCredentials as any)
+      const digestRef = `quay.io/acme/app@${DIGEST}`
 
       const results = await Promise.all(
-        Array.from({ length: 100 }, () => service.resolve(organization, 'quay.io/acme/app:v1')),
+        Array.from({ length: 100 }, () => service.resolve(organization, digestRef)),
       )
-      await service.resolve(organization, 'quay.io/acme/app:v1')
+      await service.resolve(organization, digestRef)
 
       expect(createQueryBuilder).toHaveBeenCalledTimes(1)
       expect(registryCredentials.routesThroughProxy).toHaveBeenCalledTimes(2)
       expect(results[0]).not.toBe(results[1])
       results[0].ref = 'mutated'
-      expect(results[1].ref).toBe(`quay.io/acme/app@${DIGEST}`)
+      expect(results[1].ref).toBe(digestRef)
     })
 
     it('expires catalog entries after ten seconds and always revalidates sequential credential reads', async () => {
       const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
       try {
-        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const { repository, createQueryBuilder } = makeRepository({ imageId: 'img-1' })
         const registryCredentials = { routesThroughProxy: jest.fn(async () => false) }
         const service = new ImageResolverService(repository, registryCredentials as any)
-        await service.resolve(organization, 'quay.io/acme/app:v1')
+        await service.resolve(organization, `quay.io/acme/app@${DIGEST}`)
 
         now.mockReturnValue(12_000)
-        await service.resolve(organization, 'quay.io/acme/app:v1')
+        await service.resolve(organization, `quay.io/acme/app@${DIGEST}`)
 
         expect(createQueryBuilder).toHaveBeenCalledTimes(2)
         expect(registryCredentials.routesThroughProxy).toHaveBeenCalledTimes(2)
@@ -240,28 +243,29 @@ describe('ImageResolverService', () => {
     })
 
     it('retries a failed credential read without caching the failure', async () => {
-      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      const { repository, createQueryBuilder } = makeRepository({ imageId: 'img-1' })
       const registryCredentials = {
         routesThroughProxy: jest.fn().mockRejectedValueOnce(new Error('database unavailable')).mockResolvedValue(false),
       }
       const service = new ImageResolverService(repository, registryCredentials as any)
-      await expect(service.resolve(organization, 'quay.io/acme/app:v1')).rejects.toThrow('database unavailable')
-      await service.resolve(organization, 'quay.io/acme/app:v1')
+      await expect(service.resolve(organization, `quay.io/acme/app@${DIGEST}`)).rejects.toThrow('database unavailable')
+      await service.resolve(organization, `quay.io/acme/app@${DIGEST}`)
 
       expect(registryCredentials.routesThroughProxy).toHaveBeenCalledTimes(2)
       expect(createQueryBuilder).toHaveBeenCalledTimes(1)
     })
 
     it('invalidates only the requested organization', async () => {
-      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      const { repository, createQueryBuilder } = makeRepository({ imageId: 'img-1' })
       const service = new ImageResolverService(repository, noLogins)
       const otherOrganization = { id: 'org-2' } as Organization
-      await service.resolve(organization, 'quay.io/acme/app:v1')
-      await service.resolve(otherOrganization, 'quay.io/acme/app:v1')
+      const digestRef = `quay.io/acme/app@${DIGEST}`
+      await service.resolve(organization, digestRef)
+      await service.resolve(otherOrganization, digestRef)
 
       service.invalidateOrganization('org-1')
-      await service.resolve(organization, 'quay.io/acme/app:v1')
-      await service.resolve(otherOrganization, 'quay.io/acme/app:v1')
+      await service.resolve(organization, digestRef)
+      await service.resolve(otherOrganization, digestRef)
 
       expect(createQueryBuilder).toHaveBeenCalledTimes(3)
     })
@@ -272,26 +276,27 @@ describe('ImageResolverService', () => {
       let finish!: (value: { digest: string; imageId: string }) => void
       jest.mocked(builder.getRawOne).mockReturnValue(new Promise((resolve) => (finish = resolve)))
       const service = new ImageResolverService(repository, noLogins)
-      const first = service.resolve(organization, 'quay.io/acme/app:v1')
+      const digestRef = `quay.io/acme/app@${DIGEST}`
+      const first = service.resolve(organization, digestRef)
       await Promise.resolve()
       service.invalidateOrganization('org-1')
       finish({ digest: DIGEST, imageId: 'img-1' })
       await first
 
-      await service.resolve(organization, 'quay.io/acme/app:v1')
+      await service.resolve(organization, digestRef)
       expect(createQueryBuilder).toHaveBeenCalledTimes(3)
     })
 
     /**
      * A caller that arrives after an invalidation must open its own query, not
      * join the one in flight from before it: joining would serve and cache the
-     * pre-invalidation digest, and the fill guard only protects the cache.
+     * pre-invalidation answer, and the fill guard only protects the cache. The
+     * digest path echoes the caller's ref, so the row identity in the answer is
+     * what tells the two reads apart.
      */
     it('starts a fresh query for a caller that arrives after an invalidation', async () => {
       const { repository, createQueryBuilder } = makeRepository(undefined)
       const builder = repository.createQueryBuilder('version')
-      const STALE = `sha256:${'b'.repeat(64)}`
-      const FRESH = `sha256:${'c'.repeat(64)}`
       const stale = deferred<{ digest: string; imageId: string }>()
       const fresh = deferred<{ digest: string; imageId: string }>()
       jest
@@ -300,26 +305,76 @@ describe('ImageResolverService', () => {
         .mockImplementationOnce(() => stale.promise)
         .mockImplementationOnce(() => fresh.promise)
       const service = new ImageResolverService(repository, noLogins)
+      const digestRef = `quay.io/acme/app@${DIGEST}`
 
-      const first = service.resolve(organization, 'quay.io/acme/app:v1')
+      const first = service.resolve(organization, digestRef)
       await Promise.resolve()
       service.invalidateOrganization('org-1')
-      const second = service.resolve(organization, 'quay.io/acme/app:v1')
+      const second = service.resolve(organization, digestRef)
       await Promise.resolve()
 
       // The pre-change read is still in flight; the post-change caller must
       // have opened its own.
       expect(createQueryBuilder).toHaveBeenCalledTimes(3)
 
-      stale.resolve({ digest: STALE, imageId: 'img-stale' })
-      fresh.resolve({ digest: FRESH, imageId: 'img-fresh' })
-      expect((await first).ref).toBe(`quay.io/acme/app@${STALE}`)
-      expect((await second).ref).toBe(`quay.io/acme/app@${FRESH}`)
+      stale.resolve({ digest: `sha256:${'b'.repeat(64)}`, imageId: 'img-stale' })
+      fresh.resolve({ digest: `sha256:${'c'.repeat(64)}`, imageId: 'img-fresh' })
+      expect((await first).imageId).toBe('img-stale')
+      expect((await second).imageId).toBe('img-fresh')
 
-      // The stale answer was not cached: the next read is served fresh without
-      // another query.
-      const third = await service.resolve(organization, 'quay.io/acme/app:v1')
-      expect(third.ref).toBe(`quay.io/acme/app@${FRESH}`)
+      // The invalidated answer was not cached: the next read is served from the
+      // post-change entry without another query.
+      const third = await service.resolve(organization, digestRef)
+      expect(third.imageId).toBe('img-fresh')
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
+    /**
+     * A tag points wherever the organization last pushed it, so caching its
+     * resolution would pin the old digest onto boxes created during the cache
+     * window after a rebind. Every tag lookup goes to the catalog.
+     */
+    it('re-resolves a tag on every call so the second caller sees a rebind', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      const OLD = `sha256:${'b'.repeat(64)}`
+      const NEW = `sha256:${'c'.repeat(64)}`
+      jest
+        .mocked(builder.getRawOne)
+        .mockReset()
+        .mockResolvedValueOnce({ digest: OLD, imageId: 'img-old' })
+        .mockResolvedValueOnce({ digest: NEW, imageId: 'img-new' })
+      const service = new ImageResolverService(repository, noLogins)
+
+      const first = await service.resolve(organization, 'quay.io/acme/app:v1')
+      const second = await service.resolve(organization, 'quay.io/acme/app:v1')
+
+      expect(first.ref).toBe(`quay.io/acme/app@${OLD}`)
+      expect(second.ref).toBe(`quay.io/acme/app@${NEW}`)
+      // One query per resolve: the first answer was never cached.
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
+    /**
+     * A miss means "not pulled yet". Caching it would turn the next create
+     * after the first pull into a miss too, so misses always re-query.
+     */
+    it('does not cache a digest miss', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      jest
+        .mocked(builder.getRawOne)
+        .mockReset()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ imageId: 'img-1' })
+      const service = new ImageResolverService(repository, noLogins)
+      const digestRef = `quay.io/acme/app@${DIGEST}`
+
+      const miss = await service.resolve(organization, digestRef)
+      const hit = await service.resolve(organization, digestRef)
+
+      expect(miss).toEqual({ ref: digestRef, isOrgOwned: true })
+      expect(hit).toEqual({ ref: digestRef, isOrgOwned: true, imageId: 'img-1' })
       expect(createQueryBuilder).toHaveBeenCalledTimes(3)
     })
   })
