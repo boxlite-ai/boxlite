@@ -2171,7 +2171,9 @@ windows.
 Response-audit INSERT initializes its lease with the PostgreSQL clock, so acquiring
 the response lease does not issue a separate UPDATE. API-key `lastUsedAt` and Box
 activity use bounded process-local pre-throttles before their existing Redis
-coordination. Failed writes are not cached locally, and a signaled activity caller
+coordination; a pre-throttle entry is armed only from a held lease and only for
+that lease's remaining window, and a non-positive throttle TTL disables the
+pre-throttle entirely. Failed writes are not cached locally, and a signaled activity caller
 never shares another request's cancellation boundary. Runner attach reuses only a
 live, non-recovered execution already held by that runner. Missing, completed, or
 recovered executions use the normal box-resolution and attach path; box mismatches

@@ -46,43 +46,67 @@ export class BoxActivityService {
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
     const throttle = this.getLocalThrottle()
-    if (throttle.get(boxId)) return
+    if (throttle?.get(boxId)) return
 
     if (signal) {
       // A preview caller keeps its own cancellation boundary; sharing another
       // request's signal would let that request cancel this activity update.
-      await this.updateLastActivityAtRemote(boxId, lastActivityAt, signal)
-      throttle.set(boxId, true)
+      await this.recordRemoteActivity(boxId, lastActivityAt, throttle, signal)
       return
     }
 
     await this.updateSingleflight.run(boxId, async () => {
-      if (throttle.get(boxId)) return
-      await this.updateLastActivityAtRemote(boxId, lastActivityAt)
-      // Activity is approximate telemetry, not an admission or lifecycle
-      // decision. Remote failures are not cached and remain retryable.
-      throttle.set(boxId, true)
+      if (throttle?.get(boxId)) return
+      await this.recordRemoteActivity(boxId, lastActivityAt, throttle)
     })
   }
 
-  private getLocalThrottle(): TtlLruCache<string, true> {
+  // The local throttle is armed only from a lease this instance actually holds,
+  // and only for that lease's remaining window: a lock-fail means another
+  // instance just recorded the activity, and charging this instance a full
+  // fresh window without a write could suppress later updates past the
+  // auto-stop threshold. Remote failures are not cached and remain retryable.
+  private async recordRemoteActivity(
+    boxId: string,
+    lastActivityAt: Date,
+    throttle: TtlLruCache<string, true> | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const { acquired, leaseDeadline } = await this.updateLastActivityAtRemote(boxId, lastActivityAt, signal)
+    if (!throttle || !acquired) return
+    const remainingMs = leaseDeadline - Date.now()
+    if (remainingMs <= 0) return
+    throttle.set(boxId, true, remainingMs)
+  }
+
+  private getLocalThrottle(): TtlLruCache<string, true> | undefined {
+    const throttleTtlSeconds = this.configService.getOrThrow('boxActivity.throttleTtlSeconds')
+    // A non-positive TTL disables throttling outright: no local layer, and
+    // every update goes to the remote path.
+    if (throttleTtlSeconds <= 0) return undefined
     if (!this.localThrottle) {
-      this.localThrottle = new TtlLruCache(
-        10_000,
-        this.configService.getOrThrow('boxActivity.throttleTtlSeconds') * 1000,
-      )
+      this.localThrottle = new TtlLruCache(10_000, throttleTtlSeconds * 1000)
     }
     return this.localThrottle
   }
 
-  private async updateLastActivityAtRemote(boxId: string, lastActivityAt: Date, signal?: AbortSignal): Promise<void> {
+  private async updateLastActivityAtRemote(
+    boxId: string,
+    lastActivityAt: Date,
+    signal?: AbortSignal,
+  ): Promise<{ acquired: boolean; leaseDeadline: number }> {
+    const throttleTtlSeconds = this.configService.getOrThrow('boxActivity.throttleTtlSeconds')
+    // With throttling disabled there is no throttle lease to take: Redis
+    // rejects a zero-second EX, so the update buffers directly every time.
+    if (throttleTtlSeconds <= 0) {
+      signal?.throwIfAborted()
+      await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
+      return { acquired: true, leaseDeadline: Date.now() }
+    }
+
     const lockKey = `box:update-last-activity:${boxId}`
     const owner = new LockCode(randomUUID())
-    const acquired = await this.redisLockProvider.lock(
-      lockKey,
-      this.configService.getOrThrow('boxActivity.throttleTtlSeconds'),
-      owner,
-    )
+    const acquired = await this.redisLockProvider.lock(lockKey, throttleTtlSeconds, owner)
     if (signal?.aborted) {
       if (acquired) {
         try {
@@ -94,9 +118,10 @@ export class BoxActivityService {
       signal.throwIfAborted()
     }
     if (!acquired) {
-      return
+      return { acquired: false, leaseDeadline: 0 }
     }
     await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
+    return { acquired: true, leaseDeadline: Date.now() + throttleTtlSeconds * 1000 }
   }
 
   /**

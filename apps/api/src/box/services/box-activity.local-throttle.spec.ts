@@ -68,6 +68,35 @@ describe('BoxActivityService local pre-throttle', () => {
     expect(locks.lock).toHaveBeenCalledTimes(2)
   })
 
+  it('does not arm the local throttle when the Redis lease is not acquired', async () => {
+    const { service, redis, locks } = setup()
+    locks.lock.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+
+    await service.updateLastActivityAt('box', new Date(1))
+    await service.updateLastActivityAt('box', new Date(2))
+    await service.updateLastActivityAt('box', new Date(3))
+
+    // The lock-failed update recorded nothing and must charge no window: the
+    // next heartbeat reaches the throttle lock again, and only the winner writes.
+    expect(locks.lock).toHaveBeenCalledTimes(2)
+    expect(redis.zadd).toHaveBeenCalledTimes(1)
+  })
+
+  it('skips the local throttle and the throttle lease when the configured TTL is zero', async () => {
+    const redis = { zadd: jest.fn().mockResolvedValue(1) }
+    const locks = { lock: jest.fn().mockResolvedValue(true) }
+    const config = { getOrThrow: jest.fn().mockReturnValue(0) }
+    const service = new BoxActivityService(redis as never, {} as never, locks as never, config as never)
+
+    await service.updateLastActivityAt('box', new Date(1))
+    await service.updateLastActivityAt('box', new Date(2))
+
+    // Every update proceeds to the remote path; a zero-second Redis lease is
+    // invalid, so throttling is bypassed outright.
+    expect(redis.zadd).toHaveBeenCalledTimes(2)
+    expect(locks.lock).not.toHaveBeenCalled()
+  })
+
   it('retries the remote throttle after the local TTL', async () => {
     let now = 1_000
     jest.spyOn(Date, 'now').mockImplementation(() => now)
