@@ -100,10 +100,18 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(updated.getResultMetadata()).toEqual({ exitCode: 0 })
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [sql, params] = jobRepository.query.mock.calls[0]
+    expect(sql).toContain('WITH previous AS')
+    // The pre-update status is read under the row lock and the UPDATE joins it,
+    // so overlapping terminal callbacks serialize and judge the transition
+    // against the committed status instead of their own snapshot.
+    expect(sql).toContain('FOR UPDATE')
     expect(sql).toContain('UPDATE job AS j')
+    expect(sql).toContain('FROM previous')
+    expect(sql).toContain('previous.status=$3')
     expect(sql).toContain('"runnerId"=$2')
     expect(sql).toContain('version=j.version+1')
     expect(sql).toContain('RETURNING j.*')
+    expect(sql).toContain('INNER JOIN previous')
     expect(sql).toContain('pg_input_is_valid')
     expect(params).toEqual([
       storedJob.id,
@@ -122,7 +130,9 @@ describe('JobService.updateRunnerJobStatus', () => {
   // The idempotent success branch stays: a runner that retries its terminal
   // callback still gets the row back (its 200) — but the completion was
   // handled when the job first reached that status, so the handler is not
-  // re-run, which is exactly what the pre-update status in the CTE answers.
+  // re-run, which is exactly what the locked pre-update status answers: the
+  // retry's own `previous` read returns the committed status under the row
+  // lock, so `previousStatus` equals the status it repeats.
   it('skips the completion handler when a callback repeats an already-terminal status', async () => {
     const storedJob = makeJob(JobStatus.COMPLETED)
     const retryRow = { ...makeJob(JobStatus.COMPLETED), version: 3, previousStatus: JobStatus.COMPLETED }
@@ -133,8 +143,9 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [sql] = jobRepository.query.mock.calls[0]
     expect(sql).toContain('WITH previous AS')
+    expect(sql).toContain('FOR UPDATE')
     expect(sql).toContain('AS "previousStatus"')
-    expect(sql).toContain('j.status=$3')
+    expect(sql).toContain('previous.status=$3')
     expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
   })
 

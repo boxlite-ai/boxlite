@@ -337,14 +337,19 @@ export class JobService {
     }
 
     const now = new Date()
-    // The pre-update status rides out of the same statement in a CTE: every
-    // WITH sub-statement reads the statement's snapshot, so `previous` is the
-    // status this callback arrived against, while the UPDATE's WHERE and SET
-    // stay as they were. A WITH..SELECT answers the bare row array (unlike a
-    // plain UPDATE, which TypeORM wraps in [rows, affected]).
+    // The pre-update status rides out of the same statement in a CTE, and the
+    // row lock travels with it: `previous` locks the job FOR UPDATE and the
+    // UPDATE joins it, so the transition is always judged against the locked
+    // status. Two overlapping terminal callbacks serialize at that lock — the
+    // second one's FOR UPDATE read blocks, then returns the first one's
+    // committed status (EvalPlanQual re-evaluates the row), so its
+    // `previousStatus` already equals the retried status and only the first
+    // dispatches the completion. The row still updates for the retry, so the
+    // runner's callback still succeeds. A WITH..SELECT answers the bare row
+    // array (unlike a plain UPDATE, which TypeORM wraps in [rows, affected]).
     const rows = (await this.jobRepository.query(
       `WITH previous AS (
-         SELECT id, status FROM job WHERE id=$1 AND "runnerId"=$2
+         SELECT id, status FROM job WHERE id=$1 AND "runnerId"=$2 FOR UPDATE
        ), updated AS (
          UPDATE job AS j
          SET status=$3,
@@ -374,17 +379,17 @@ export class JobService {
              END,
              "updatedAt"=$6,
              version=j.version+1
-         WHERE j.id=$1
-           AND "runnerId"=$2
+         FROM previous
+         WHERE j.id = previous.id
            AND (
-             j.status=$3
-             OR (j.status='PENDING' AND $3 IN ('IN_PROGRESS', 'FAILED'))
-             OR (j.status='IN_PROGRESS' AND $3 IN ('COMPLETED', 'FAILED'))
+             previous.status=$3
+             OR (previous.status='PENDING' AND $3 IN ('IN_PROGRESS', 'FAILED'))
+             OR (previous.status='IN_PROGRESS' AND $3 IN ('COMPLETED', 'FAILED'))
            )
          RETURNING j.*
        )
        SELECT updated.*, previous.status AS "previousStatus"
-       FROM updated LEFT JOIN previous ON previous.id = updated.id`,
+       FROM updated INNER JOIN previous ON previous.id = updated.id`,
       [jobId, runnerId, status, errorMessage || null, resultMetadata || null, now],
     )) as Array<Job & { previousStatus: JobStatus }>
 

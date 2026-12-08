@@ -203,6 +203,30 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     },
   )
 
+  // Two overlapping terminal callbacks must not both dispatch the completion:
+  // the first holds the row lock through its dispatch and commits; the second
+  // serializes at `previous`'s FOR UPDATE, reads the first one's committed
+  // status back (EvalPlanQual re-evaluates the row), and sees its own callback
+  // as a redelivery — while the row still updates, so both calls return it.
+  it('dispatches one completion when two callbacks race to the same terminal status', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS)
+
+    const [first, second] = await Promise.all([
+      updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED),
+      updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED),
+    ])
+
+    expect(first).toBeInstanceOf(Job)
+    expect(second).toBeInstanceOf(Job)
+    expect(first.status).toBe(JobStatus.COMPLETED)
+    expect(second.status).toBe(JobStatus.COMPLETED)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: job.id, status: JobStatus.COMPLETED }),
+    )
+    expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.COMPLETED)
+  })
+
   // `startedAt` can come from another API instance whose clock is ahead, and the admin
   // overview subtracts the two directly: completedAt must not precede it.
   it('never records completedAt before startedAt', async () => {
