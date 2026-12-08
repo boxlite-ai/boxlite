@@ -91,7 +91,7 @@ class BoxBuildContract(unittest.TestCase):
                     "BOX_TEST_HOST": "Linux-x86_64"}
 
     def run_box(self, *args, expected=0, **env):
-        result = subprocess.run(["/bin/bash", str(self.script), "--jobs", "2", *args], cwd=self.repo,
+        result = subprocess.run(["bash", str(self.script), "--jobs", "2", *args], cwd=self.repo,
                                 env={**self.env, **env}, text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
