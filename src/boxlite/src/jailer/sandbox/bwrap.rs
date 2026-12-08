@@ -182,6 +182,10 @@ impl BwrapSandbox {
             bwrap_cmd.setenv("RUST_BACKTRACE", rust_backtrace);
         }
         apply_thp_env(&mut bwrap_cmd, std::env::var_os("KRUN_USE_THP").as_deref());
+        apply_shim_timing_env(
+            &mut bwrap_cmd,
+            std::env::var_os("BOXLITE_SHIM_TIMING").as_deref(),
+        );
 
         bwrap_cmd.chdir("/");
 
@@ -219,8 +223,18 @@ fn bind_mounts<'a>(ctx: &'a SandboxContext<'_>) -> Vec<&'a PathAccess> {
         }
     }) {}
 
+    // The same path mounted both read-write and read-only resolves to the
+    // writable grant: per-mount read-only enforcement belongs to the VMM, so
+    // a read-only twin must not strip the writable mount's host access.
+    let writable_plain: std::collections::HashSet<&Path> = (0..paths.len())
+        .filter(|&i| !opaque[i] && paths[i].writable)
+        .map(|i| paths[i].path.as_path())
+        .collect();
+
     let mut plain_ro: Vec<_> = (0..paths.len())
-        .filter(|&i| !opaque[i] && !paths[i].writable)
+        .filter(|&i| {
+            !opaque[i] && !paths[i].writable && !writable_plain.contains(paths[i].path.as_path())
+        })
         .map(|i| paths[i])
         .collect();
     plain_ro.sort_by_key(|pa| (pa.path.components().count(), &pa.path));
@@ -274,6 +288,16 @@ fn bind_mounts<'a>(ctx: &'a SandboxContext<'_>) -> Vec<&'a PathAccess> {
 fn apply_thp_env(bwrap_cmd: &mut bwrap::BwrapCommand, krun_use_thp: Option<&std::ffi::OsStr>) {
     if krun_use_thp == Some(std::ffi::OsStr::new("1")) {
         bwrap_cmd.setenv("KRUN_USE_THP", "1");
+    }
+}
+
+/// Forward `BOXLITE_SHIM_TIMING=1` only when explicitly enabled on the host.
+fn apply_shim_timing_env(
+    bwrap_cmd: &mut bwrap::BwrapCommand,
+    shim_timing: Option<&std::ffi::OsStr>,
+) {
+    if shim_timing == Some(std::ffi::OsStr::new("1")) {
+        bwrap_cmd.setenv("BOXLITE_SHIM_TIMING", "1");
     }
 }
 
@@ -515,6 +539,39 @@ mod tests {
                     .windows(2)
                     .any(|w| w[0] == "--setenv" && w[1] == "KRUN_USE_THP"),
                 "unexpected KRUN_USE_THP for {disabled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_shim_timing_env_forwards_only_explicit_one() {
+        use std::ffi::OsStr;
+
+        let build_args = |val: Option<&OsStr>| -> Vec<String> {
+            let mut bwrap_cmd = bwrap::BwrapCommand::new();
+            apply_shim_timing_env(&mut bwrap_cmd, val);
+            bwrap_cmd.get_args().to_vec()
+        };
+
+        let enabled_args = build_args(Some(OsStr::new("1")));
+        assert!(
+            enabled_args
+                .windows(3)
+                .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_SHIM_TIMING" && w[2] == "1")
+        );
+
+        for disabled in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("true")),
+        ] {
+            let args = build_args(disabled);
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_SHIM_TIMING"),
+                "unexpected BOXLITE_SHIM_TIMING for {disabled:?}"
             );
         }
     }

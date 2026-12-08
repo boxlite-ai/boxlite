@@ -56,14 +56,33 @@ func TestBoxStartedAt(t *testing.T) {
 }
 
 // stubBoxReader serves a fixed set of boxes to the sync loop.
+func TestSSHUsageReceivesOnlySuccessfulBoxSyncInventory(t *testing.T) {
+	r := &stubBoxReader{infos: []sdkboxlite.BoxInfo{{ID: "native", Name: "CloudBox1234", PID: 42}}}
+	var snapshots [][]sdkboxlite.BoxInfo
+	service := &BoxSyncService{boxlite: r, observeInventory: func(boxes []sdkboxlite.BoxInfo) {
+		snapshots = append(snapshots, boxes)
+	}}
+	if _, err := service.GetLocalContainerStates(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.listErr = context.Canceled
+	if _, err := service.GetLocalContainerStates(t.Context()); err == nil {
+		t.Fatal("expected inventory error")
+	}
+	if len(snapshots) != 1 || len(snapshots[0]) != 1 || snapshots[0][0].ID != "native" || snapshots[0][0].Name != "CloudBox1234" {
+		t.Fatalf("subscription inventories: %#v", snapshots)
+	}
+}
+
 type stubBoxReader struct {
+	listErr error
 	infos   []sdkboxlite.BoxInfo
 	pending map[string]blclient.PulledImage
 	cleared []string
 }
 
 func (r *stubBoxReader) ListInfo(context.Context) ([]sdkboxlite.BoxInfo, error) {
-	return r.infos, nil
+	return r.infos, r.listErr
 }
 
 func (r *stubBoxReader) PendingImageReport(boxId string) (blclient.PulledImage, bool) {

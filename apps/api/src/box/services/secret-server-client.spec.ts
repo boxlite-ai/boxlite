@@ -6,6 +6,9 @@ import { Logger } from '@nestjs/common'
 import { GoogleAuth } from 'google-auth-library'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { SecretServerClient } from './secret-server-client'
+import { context, SpanStatusCode, trace } from '@opentelemetry/api'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 
 const ids = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222']
 const secrets = [
@@ -29,6 +32,9 @@ function client(url: string, overrides: Record<string, unknown> = {}) {
   return new SecretServerClient({ get: (key: string) => values[key] } as TypedConfigService)
 }
 
+const spanExporter = new InMemorySpanExporter()
+const tracerProvider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] })
+
 describe('SecretServerClient HTTP boundary', () => {
   let server: Server
   let url: string
@@ -38,6 +44,8 @@ describe('SecretServerClient HTTP boundary', () => {
   let logs: jest.SpyInstance
 
   beforeAll(async () => {
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+    trace.setGlobalTracerProvider(tracerProvider)
     server = createServer(async (request, response) => {
       const chunks: Buffer[] = []
       for await (const chunk of request) chunks.push(chunk)
@@ -50,6 +58,7 @@ describe('SecretServerClient HTTP boundary', () => {
   })
 
   beforeEach(() => {
+    spanExporter.reset()
     requests = []
     successStatus = 201
     logs = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined)
@@ -69,6 +78,9 @@ describe('SecretServerClient HTTP boundary', () => {
   afterAll(async () => {
     server.closeAllConnections()
     await new Promise<void>((resolve) => server.close(() => resolve()))
+    await tracerProvider.shutdown()
+    trace.disable()
+    context.disable()
   })
 
   it('creates an organization secret and returns its identity', async () => {
@@ -435,6 +447,23 @@ describe('SecretServerClient HTTP boundary', () => {
     })
   })
 
+  it('does not export malformed response contents through secret spans', async () => {
+    respond = (response) => response.end('value-marker')
+    await expect(client(url).storeBoxSecrets('Ab12Cd34Ef56', 'org', 'user', secrets)).rejects.toMatchObject({
+      status: 503,
+    })
+
+    const telemetry = spanExporter.getFinishedSpans().map((span) => ({
+      name: span.name,
+      status: span.status,
+      attributes: span.attributes,
+      events: span.events,
+    }))
+    expect(telemetry.some((span) => span.name === 'secret.store_transfer')).toBe(true)
+    expect(telemetry.find((span) => span.name === 'secret.store_transfer')?.status.code).toBe(SpanStatusCode.ERROR)
+    expect(JSON.stringify(telemetry)).not.toContain('value-marker')
+  })
+
   it('bounds a stalled response body', async () => {
     respond = (response) => {
       response.writeHead(201)
@@ -463,6 +492,22 @@ describe('SecretServerClient HTTP boundary', () => {
     ).rejects.toMatchObject({ status: 503 })
     await expect(client(url).storeBoxSecrets('id', 'org', undefined, secrets)).rejects.toMatchObject({ status: 503 })
     expect(requests).toHaveLength(0)
+  })
+
+  it('does not export identity acquisition errors through secret spans', async () => {
+    jest.spyOn(GoogleAuth.prototype, 'getIdTokenClient').mockRejectedValue(new Error('value-marker'))
+    await expect(
+      client(url, { 'secretServer.devToken': undefined }).storeBoxSecrets('id', 'org', 'user', secrets),
+    ).rejects.toMatchObject({ status: 503 })
+
+    const telemetry = spanExporter.getFinishedSpans().map((span) => ({
+      name: span.name,
+      status: span.status,
+      attributes: span.attributes,
+      events: span.events,
+    }))
+    expect(telemetry.find((span) => span.name === 'secret.store_auth')?.status.code).toBe(SpanStatusCode.ERROR)
+    expect(JSON.stringify(telemetry)).not.toContain('value-marker')
   })
 
   it('refuses identity headers without authorization before POST', async () => {

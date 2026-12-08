@@ -729,6 +729,30 @@ timestamps were stable before hashing. A cold start copies into a staging
 directory and renames it into place after writing the completion stamp. Boxes
 using the same shim and firmware share one published directory.
 
+- **Inline hot path.** `ShimController::start` calls `stage_shim_async`,
+  which first runs `try_stage_shim_cached` inline on the caller thread without
+  waiting on the `LIFECYCLE_LOCK` write lock or entering `spawn_blocking`. It
+  collects source metadata via `collect_sources` (the shim binary and adjacent
+  `libkrunfw.*` firmware), reuses the `MEMO` digest, takes a non-blocking
+  `LIFECYCLE_LOCK.try_read()`, and verifies `.complete` existence, cached file
+  lengths (`complete_stamp`), and the 60s `STAMP_REFRESH_INTERVAL`.
+- **Async singleflight on misses.** When the hot path misses (cold cache,
+  shim or firmware change, active `LIFECYCLE_LOCK` writer, or expired 60s
+  refresh), `stage_shim_async` coalesces callers in `ASYNC_STAGE_FLIGHTS`
+  (`Weak<tokio::sync::OnceCell<...>>`) keyed by `AsyncFlightKey`:
+  canonicalized `cache_dir` (including missing tail components), logical
+  `source_key` (canonicalized parent directory plus logical filename), and
+  source `fingerprints` so concurrent firmware changes do not return a stale
+  generation. While the initializing task stays active, at most one task per
+  wave enters `tokio::task::spawn_blocking(stage_shim)`. Waiters share the
+  `Ok`/`Err` outcome, the initializing task removes the flight entry on
+  completion to prevent cross-wave negative caching, and `Weak` references plus
+  `retain` prevent leaks after cancellation or drop. `ShimController::start`
+  falls back to `StagedShim::Fallback` only on storage errors and propagates
+  `BoxliteError::Engine` (such as blocking task join or panic errors).
+- **Synchronous path.** `stage_shim` remains for the synchronous fallback
+  (`ShimSpawner` / `StagedShim::Unstaged`) and unit tests.
+
 ## Guest boot contract
 
 The table compares what the guest gets from libkrun today with what it gets

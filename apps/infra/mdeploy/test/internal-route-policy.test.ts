@@ -127,6 +127,11 @@ test('ingress policies attach to public backends while GCP internal routing pres
   assert.ok(expression)
   const argument = expression.match(/\('([^']+)'\)/)![1]
   for (const [path, denied] of [
+    ['/api/apps/auth/start', false],
+    ['/api/apps/auth/callback/google', false],
+    ['/api/internal/apps/auth/start', true],
+    ['/api/internal/apps/auth/callback/google', true],
+    ['/api/internal/apps/ingress/env', true],
     ['/internal/v1/credentials/introspect', true],
     ['/api/%69NTERNAL/v1/credentials/introspect', true],
     ['/internal', true],

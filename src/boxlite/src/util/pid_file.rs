@@ -222,37 +222,41 @@ impl PidFileReader {
         ShimPidRecord::decode(&bytes)
     }
 
-    /// Return the verified lifecycle together with the shim's capabilities.
-    /// This is the trust boundary for runtime operations that must not attach
-    /// to a recycled PID or attribute resources to the wrong VM lifecycle.
-    pub(crate) fn verified_shim(&self) -> Option<ShimPidRecord> {
+    /// Keep the exact record checked against the OS so a later poll cannot
+    /// silently attach to a different generation of the same PID.
+    pub(crate) fn live_shim(&self) -> Option<ShimPidRecord> {
         let record = self.read_shim().ok()?;
         let identity = record.identity();
-        let expected_start_time = identity.start_time?;
         if !crate::util::is_process_alive(identity.pid)
-            || crate::util::process_start_time(identity.pid) != Some(expected_start_time)
+            || identity.start_time.is_some_and(|expected| {
+                crate::util::process_start_time(identity.pid) != Some(expected)
+            })
         {
             return None;
         }
         Some(record)
     }
 
+    /// Operations that require a verified lifecycle also require a recorded fingerprint.
+    pub(crate) fn verified_shim(&self) -> Option<ShimPidRecord> {
+        self.live_shim()
+            .filter(|shim| shim.identity().start_time.is_some())
+    }
+
     /// Read the PID file and classify the recorded process against the
     /// live OS view. `Absent` collapses three failure modes (file gone,
     /// process dead, fingerprint mismatch) — all map to "nothing to act on".
     pub fn process_identity(&self) -> ProcessIdentity {
-        let Ok(record) = self.read() else {
-            return ProcessIdentity::Absent;
-        };
-        if !crate::util::is_process_alive(record.pid) {
-            return ProcessIdentity::Absent;
-        }
-        match record.start_time {
-            None => ProcessIdentity::Legacy(record.pid),
-            Some(expected) if crate::util::process_start_time(record.pid) == Some(expected) => {
-                ProcessIdentity::Verified(record.pid)
-            }
-            Some(_) => ProcessIdentity::Absent,
+        match self.live_shim().map(|shim| shim.identity()) {
+            Some(PidRecord {
+                pid,
+                start_time: Some(_),
+            }) => ProcessIdentity::Verified(pid),
+            Some(PidRecord {
+                pid,
+                start_time: None,
+            }) => ProcessIdentity::Legacy(pid),
+            None => ProcessIdentity::Absent,
         }
     }
 }

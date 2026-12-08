@@ -279,7 +279,13 @@ const box = new SimpleBox({
     // A host bind (local runtimes only)...
     { hostPath: '/tmp/data', guestPath: '/data', readOnly: false },
     // ...or a managed volume, by id or by name (REST runtimes).
-    { managedVolume: 'my-data', guestPath: '/cache' }
+    { managedVolume: 'my-data', guestPath: '/cache' },
+    {
+      managedVolume: 'vol_01K2EXAMPLE',
+      guestPath: '/workspace',
+      readOnly: true,
+      subPath: 'team/backend',
+    }
   ],
   ports: [
     { hostPort: 8080, guestPort: 80 }
@@ -309,6 +315,15 @@ const pwdResult = await box.exec('pwd', [], undefined, {
   timeoutSecs: 30,
 });
 console.log(pwdResult.stdout); // "/tmp\n"
+
+// Synchronous command execution with bounded output (non-interactive)
+const syncResult = await box.exec('echo', ['hello'], undefined, {
+  cwd: '/tmp',
+  timeoutSecs: 10,
+  sync: true,
+  maxOutputBytes: 65536,
+});
+console.log(syncResult.exitCode, syncResult.stdout, syncResult.stdoutTruncated);
 
 // Get box info
 console.log(box.id);    // ULID
@@ -680,7 +695,9 @@ import {
   type ComputerBoxOptions,
   type InteractiveBoxOptions,
   type Secret,
+  type ExecOptions,
   type ExecResult,
+  type SyncExecResult,
   type Screenshot,
   type BrowserType
 } from 'boxlite';

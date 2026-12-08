@@ -5,15 +5,11 @@ import { join } from 'node:path'
 import { Writable } from 'node:stream'
 import type { Request as ExpressRequest, Response as ExpressResponse } from 'express'
 import { CloudAppInternalController } from './cloud-app-internal.controller'
-import { signState } from './engine/enduser/state'
 
 describe('internal hosted App endpoints', () => {
   const organization = '487bcad3-a535-4817-8f48-6209dcd73b41'
   const config = {
-    get: (key) =>
-      ({ cloudApps: { sessionSecret: 'test-state' }, 'cloudApps.artifactVersion': 'r1', 'proxy.protocol': 'https' })[
-        key
-      ],
+    get: (key) => ({ 'cloudApps.artifactVersion': 'r1', 'proxy.protocol': 'https' })[key],
   }
   function fixture(artifactDirectory = '') {
     const internal = jest.fn(async (_request: Request, _organization: string) => new Response(null, { status: 204 }))
@@ -27,8 +23,8 @@ describe('internal hosted App endpoints', () => {
     )
     return { controller, internal, ingress, supervisorOrganization }
   }
-  const request = (suffix: string, headers: Record<string, string> = {}, body?: unknown) =>
-    ({ originalUrl: '/api/internal/apps' + suffix, headers, method: body ? 'POST' : 'GET', body }) as ExpressRequest
+  const request = (suffix: string, headers: Record<string, string> = {}) =>
+    ({ originalUrl: '/api/internal/apps' + suffix, headers, method: 'GET' }) as ExpressRequest
   const response = () => {
     const chunks: Buffer[] = []
     const stream = Object.assign(
@@ -54,29 +50,13 @@ describe('internal hosted App endpoints', () => {
     expect(Buffer.concat(out.chunks).toString()).toBe('served')
   })
 
-  test('routes supervisor calls by bearer and sign-in callbacks by signed state', async () => {
+  test('routes supervisor calls to the organization identified by the bearer', async () => {
     const h = fixture()
     await expect(h.controller.supervisor(request('/sv/v1/spec'), response().output)).rejects.toThrow(ForbiddenException)
     await h.controller.supervisor(request('/sv/v1/spec', { authorization: 'Bearer box-test' }), response().output)
     expect(h.supervisorOrganization).toHaveBeenCalledWith('box-test')
-    const start = '/auth/start?organization=' + organization
-    await h.controller.oauth(request(start), response().output)
-    const state = signState('test-state', {
-      organization,
-      app: 'app',
-      env: 'main',
-      next: '/',
-      provider: 'github',
-      vh: 'v',
-    })
-    await h.controller.oauth(request('/auth/callback/github', {}, { state }), response().output)
-    await expect(h.controller.oauth(request('/auth/callback/github?state=invalid'), response().output)).rejects.toThrow(
-      ForbiddenException,
-    )
     expect(h.internal.mock.calls.map(([request, id]) => [request.url, id])).toEqual([
       ['http://platform.local/sv/v1/spec', organization],
-      ['http://platform.local' + start, organization],
-      ['http://platform.local/auth/callback/github', organization],
     ])
   })
 

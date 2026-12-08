@@ -93,6 +93,21 @@ with the box and rechecked on every local start. The VMM exposes virtualization
 extensions to the guest, then the guest agent grants only its `/dev/kvm` device
 to the OCI workload.
 
+### Guest agent runtime
+
+The guest starts the container zygote before creating Tokio threads. With one
+schedulable vCPU, the guest uses Tokio's `current_thread` runtime; with more
+than one, it uses the multithreaded runtime. On a 1-vCPU guest, blocking the
+runtime thread stalls all async tasks, including RPCs and the child reaper.
+Use `tokio::task::spawn_blocking` for blocking work in async guest paths,
+including synchronous storage I/O, process waits, and PTY handshakes. Do not
+use `block_in_place`, which requires the multithreaded runtime.
+
+The guest binds its listener and schedules the host notification before finishing
+boot preparation. The notification means the listener is bound, not that RPCs
+are already being served. The server processes RPCs only after preparation
+succeeds.
+
 ### Reader/writer locks
 
 `LockGuard::new_async` and `ReadLockGuard::new_async` first await a shared per-ID
@@ -121,9 +136,13 @@ and [Darwin blocking semantics](https://github.com/apple-oss-distributions/xnu/b
 
 ### Per-box lifecycle ownership
 
+At startup, the native runtime attaches its existing exit watcher to each live
+shim it adopts. A client can observe the terminal state and guest exit code
+through `list_info()` without opening a box handle.
+
 `BoxImpl::with_operation` acquires the box's lifecycle write lock and refreshes
 persisted state before start/stop, implicit boot/adoption, outbound updates, resize,
-and watcher reports. Internal boot and attach helpers reuse that admission; they never
+and health reports. Internal boot and attach helpers reuse that admission; they never
 acquire a second lifecycle lock. An initialized handle cannot attach its old live
 resources to a different PID or `started_at`.
 
@@ -139,35 +158,106 @@ this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
 still permits a restart; attach-before-start still permits preparing a fresh box.
 
-Watcher observes processes and probes health without holding admission. It reports
+Recovery preserves the shim's OS start-time fingerprint when the PID file provides one.
+If the PID is reused, the watcher observes the original shim's exit and leaves the replacement process alone.
+
+Each native runtime registers one watcher per box ID, shim PID and run start time.
+A disconnected SSH usage subscription can release its SDK handle while the
+same watcher continues observing the shim.
+
+The first watched run
+starts one Tokio worker thread for that native runtime. All its watchers share the
+thread until runtime shutdown, even if the SDK caller's Tokio runtime exits.
+
+Fresh boot registers its health probe when it publishes Running. The probe opens
+and reuses its own gRPC channel on the watcher thread. Dropping the boot caller's
+Tokio runtime leaves both the shim observer and the health connection running.
+
+The startup guard keeps the VM controller until registration succeeds, so a
+registration error also stops a detached VM before marking the box Failed.
+
+An explicit stop cancels handle operations immediately and cancels observation
+after it persists the stop. If the stop future is dropped or the write fails,
+the watcher can still record the shim's exit under lifecycle admission.
+
+Polling uses `waitid(WNOWAIT)` to keep a child shim's PID reserved while stop
+holds admission and may signal it. A host that ignores `SIGCHLD` automatically reaps children.
+The original handler then accepts `ECHILD` only after confirming the PID is absent.
+
+At registration, the watcher opens the lifecycle lock for its run and keeps the handle.
+After observing an exit, it acquires that lock before reserving the child or reading the database.
+It holds the lock through the run identity check, terminal write and child reaping.
+
+Database retries release the lock during backoff and reacquire it using the same handle.
+A read-only lock file therefore still allows the watcher to record `Stopped` and reap its child.
+
+On natural exit the watcher persists the terminal state and then reaps the child.
+When a database read or write fails, the runtime retains the reservation during retries.
+Retries start after 250 ms and back off to 5 s.
+
+Shutdown can reap the reserved child while SQLite is unavailable.
+If another lifecycle operation still holds the lock, the exit report waits for that operation to finish before releasing the PID.
+
+Later stops for that run skip signalling its released PID. Recovery can
+reconcile the persisted state when the database is writable again.
+
+```text
+Watcher (holds box lock)             Runtime shutdown         Later stop (same run)
+Acquire lock → reserve observed child
+Read state or write Stopped → database error
+Release box lock → wait to retry
+                                     Cancel watcher
+                                     Reap reserved child
+                                                             Acquire box lock
+                                                             Skip shim signal
+                                                             Retry terminal write
+```
+
+After SIGKILL, a reattached handler waits for child reaping before reporting success.
+For a shim owned by another parent, it waits for process exit.
+
+The watcher observes processes and probes health without holding admission. It reports
 events through `RuntimeImpl::apply_box_observation` using a weak runtime reference;
-resolving an event does not arm another watcher. Successful observation resolution
+resolving an event does not arm another watcher.
+
+Successful observation resolution
 reuses the in-process handle cache without reading config/state; a cache miss loads them.
 For cached lookup failures, `None` confirms the box row is gone; other lookup errors
-remain retryable by health reporting. In particular, a missing entity lock while
+remain retryable by health reporting.
+
+In particular, a missing entity lock while
 the row still exists leaves health probing enabled; a later tick can persist its
 report after the lock is restored. A missing row stops health reporting instead.
-The state refresh under lifecycle admission remains the sole authority.
-`BoxImpl::apply_observation` acquires lifecycle write admission, checks
-PID/`started_at`, and applies the report:
-health persistence or shared stop finalization (exit records, cache invalidation,
-and the configured cleanup decision). The name distinguishes this state-changing commit phase
-from the watcher's process observation and health probing outside admission.
+
+Each observation uses the persisted state under lifecycle admission to identify the run by PID and `started_at`.
+Health reports acquire admission in `BoxImpl::apply_observation`.
+Exit reports carry the guard acquired by the watcher through facade lookup and stop finalization.
+
 Successful automatic removal is recorded on that handle, so a later `stop()` remains
 idempotent even after its row and lock are gone. Unrelated missing state is not
 treated as completed automatic removal.
 
-Stop finalization publishes its in-memory terminal state only after persistence
-succeeds (or the row is already gone). A failed write leaves the run identity
-retryable instead of making the handle appear to belong to an earlier VM.
+While waiting for lifecycle admission or retrying a failed exit write, the watcher
+holds a weak runtime reference, allowing the last SDK owner to release the runtime home.
+Once final teardown completes, the watcher can reap an observed child even if a lock handle survives.
+Exit writes use a short-lived SQLite connection with a zero busy timeout so metadata
+queries remain available while another writer holds a transaction.
 
-Natural exit commits the stopped state and releases lifecycle admission before
-waiting for disk admission to complete remove-on-stop cleanup. Under both admissions,
-it rechecks persisted stopped status, absent PID, remove-on-stop policy, incomplete
-removal, and lock identity before deletion. The watcher ignores `NotFound` and
-`Stopped` cleanup errors and warns on other errors, without retries. Cleanup runs
-in the exit callback's future; aborting the watcher can cancel it, with startup
-`recover_boxes` remaining the fallback.
+After committing `Stopped`, the watcher releases the lifecycle lock. For automatic
+removal, cleanup takes the disk lock, then reacquires the lifecycle lock using the
+same handle. Other operations holding that lock delay deletion until they release it.
+
+Under both locks, cleanup rechecks the persisted stopped status, absent PID,
+remove-on-stop policy, incomplete removal, and matching lock IDs before deletion.
+
+The watcher ignores `NotFound` and
+`Stopped` cleanup errors and warns on other errors, without retries.
+
+Cleanup runs
+in the exit callback's future.
+
+If the native runtime shuts down during cleanup,
+startup `recover_boxes` handles the remaining work.
 
 Explicit start keeps `Container.Start` background and cancellable. Outbound updates
 use the host network backend without awaiting that RPC: a pending container start
@@ -266,6 +356,12 @@ path with atomic cgroup v2 placement and pre-`execve` setup; see the
 [Jailer threat model](../../../src/boxlite/src/jailer/README.md#no-fork-linux-spawn-and-atomic-cgroup-placement)
 for fallback conditions and contracts.
 
+On Linux, `bwrap` user-namespace capability probing (`src/boxlite/src/jailer/bwrap.rs`) uses a
+double-checked lock to singleflight concurrent cold starts, caching only successful probes so
+failed probes remain retryable. Each probe runs in its own process group with a 5-second timeout;
+on timeout, the process group is killed and the direct child is reaped before releasing the lock
+with a retryable error so waiting callers can re-probe.
+
 **Source:** `src/boxlite/src/jailer/`
 
 ### Portal (host-guest communication)
@@ -322,7 +418,15 @@ Runs inside the Box, receives commands from host via gRPC.
 
 - `container/`: OCI container lifecycle using libcontainer
 - `storage/`: Filesystem mounts and overlayfs management
-- `network.rs`: Virtual NIC configuration and DHCP
+- `network.rs`: Brings up loopback and the virtual NIC and applies the configured
+  IPv4 address, netmask, and default route using Linux socket ioctls. It leaves
+  the device MTU unchanged and needs neither `rtnetlink` nor the `ip` command.
+
+The guest reads process stats and mount information directly from `/proc` and
+uses same-filesystem atomic replacements for CA trust and SSH state files.
+`procfs` and `tempfile` are development dependencies only, for the boot probe
+and tests respectively. The unused parallel layer-copy code was removed along
+with the guest's direct dependency on `rayon`.
 
 ## Image store
 

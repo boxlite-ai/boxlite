@@ -23,6 +23,21 @@ func TestSSHUsageRESTIsUnsupportedWithoutHTTPRequest(t *testing.T) {
 	}
 }
 
+func TestSSHUsageWatchReleasesPendingReadOnCancel(t *testing.T) {
+	box := newSSHServer(t).box(t)
+	box.runtime.stopDrain()
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx := &usageWaitContext{Context: parent, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- box.SSH().RunnerWatchUsage(ctx, func(*SSHUsageBatch) { t.Error("unexpected batch") }) }()
+	waitForSSH(t, ctx.waiting, "subscription submission")
+	cancel()
+	if err := waitForSSH(t, done, "subscription cancellation"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
 func TestSSHUsageWaitsForHandleOwnership(t *testing.T) {
 	box := newSSHServer(t).box(t)
 	box.mu.Lock()
@@ -62,6 +77,28 @@ func TestSSHUsageRejectsCanceledAndClosedHandles(t *testing.T) {
 	var ssh *SSH
 	if _, err := ssh.RunnerTakeUsage(context.Background()); !IsInvalidState(err) {
 		t.Fatal(err)
+	}
+}
+
+func TestSSHUsageWatchValidatesReceiverContextAndHandle(t *testing.T) {
+	box := newSSHServer(t).box(t)
+	receive := func(*SSHUsageBatch) { t.Error("unexpected batch") }
+
+	if err := box.SSH().RunnerWatchUsage(t.Context(), nil); !IsInvalidArgument(err) {
+		t.Fatalf("nil receiver: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := box.SSH().RunnerWatchUsage(ctx, receive); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context: %v", err)
+	}
+	var ssh *SSH
+	if err := ssh.RunnerWatchUsage(t.Context(), receive); !IsInvalidState(err) {
+		t.Fatalf("nil SSH handle: %v", err)
+	}
+	box.Close()
+	if err := box.SSH().RunnerWatchUsage(t.Context(), receive); !IsInvalidState(err) {
+		t.Fatalf("closed box: %v", err)
 	}
 }
 

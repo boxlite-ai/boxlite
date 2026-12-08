@@ -20,14 +20,22 @@ has closed.
 | `region.sshGatewayUrl`                               | same                                             | same                                                                           |
 | `region.sshGatewayApiKeyHash` (+ its unique index)   | same                                             | same                                                                           |
 | `organization.template_deactivation_timeout_minutes` | every database                                   | the image catalog, which unmapped it and deferred the drop                     |
-| `organization.referralCode` (and its unique constraint) | databases with migration `1789500000000`       | removal of the organization referral-code endpoint                             |
 
 The SSH objects are absent from fresh databases, so their drop needs `IF EXISTS`.
 The baseline creates the template timeout column with `NOT NULL DEFAULT 20160`,
 so inserts can omit it until a later release drops it.
 
-Older API instances can still read and assign organization referral codes during rollout
-or after an image rollback. New API instances omit the nullable column on reads and writes.
+### Organization referral attribution
+
+The default organization created at signup can reference the organization that invited it.
+The pre-deploy migration adds the nullable UUID `organization.referredByOrganizationId`.
+Existing organizations start with null attribution. The old referral code identified its
+issuer and supplies no information about who invited that issuer.
+
+The post-deploy migration drops `organization.referralCode` and its unique constraint.
+Reverting this migration restores a nullable `varchar(10)` and the original uniqueness
+constraint. Restoring historical code values requires a backup taken before the drop.
+Reverting the pre-deploy migration drops the attribution column and its partial index.
 
 ## Overview
 
@@ -264,3 +272,11 @@ is not a production capacity guarantee.
 - Always test revert scripts in development before relying on them in production
 
 **Recommendation:** After reverting, you may need to also revert the corresponding entity changes and regenerate migrations to keep everything in sync.
+
+## Organization Region and Runner permissions
+
+After the new API is serving traffic, the post-deploy migration removes the five
+Region and Runner grants from API keys and organization roles, and removes their
+labels from both PostgreSQL enums. A key or role with only those grants keeps
+its identity and has an empty permission list. The migration rewrites the two
+permissions columns under table locks. Rollback restores the enum labels only.

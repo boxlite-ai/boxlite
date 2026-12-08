@@ -126,9 +126,15 @@ others continue to provide protection.
 | cgroups v2 | Limit CPU, memory, PIDs |
 
 Linux seccomp profiles are allowlists, so any syscall used by the VMM must be
-listed explicitly. The x86_64 and ARM64 GNU/musl profiles allow `renameat2`
-because libkrun's virtio-fs passthrough uses it when a guest renames a file on
-a writable shared filesystem; trapping that syscall kills the VMM.
+listed explicitly. The x86_64 profiles allow every syscall the virtio-fs
+passthrough issues for guest requests, from `renameat2`, `mknodat` and `syncfs`
+to `utimensat`, `fchownat` and `fallocate`; trapping one of them kills the VMM.
+ACCESS uses `faccessat2` with `AT_EACCESS` and only read, write and execute mode
+bits. `tests/seccomp_virtio_fs.rs` checks successful access and rejected arguments
+under the x86_64 filter, alongside the other syscall admission probes. The ARM64
+probe covers `renameat2` and `mknodat`; ARM64 hardware coverage is unverified.
+ARM64 profiles omit `syncfs`: native virtio-fs is x86_64-only, and libkrun does
+not dispatch SYNCFS.
 
 ##### No-fork Linux spawn and atomic cgroup placement
 

@@ -363,6 +363,14 @@ and high successful fetch counts.
 The default volume threshold is 100 successful requests for one Runner in five minutes, summed across revisions.
 `SECRET_SERVER_FETCH_LIMIT` overrides that count. Fetch-side metrics start receiving events when the fetch handler is deployed.
 
+### Extra Runner registration
+
+Registration accepts HTTP 201 and 409. On GCP, every registration POST that returns 401 triggers a retry, including failures caused by an invalid admin key.
+AWS registration fails immediately on 401. Both providers fail immediately on 403.
+
+Retries wait 5, 10, then 20 seconds, followed by 30-second intervals. The five-minute deadline starts at the first POST for each Runner.
+Network errors, 429s and server errors share a four-attempt budget.
+
 ### Verify a rollout
 
 1. Select the workflow branch and candidate ref. For a PR, review the resolved merge commit. For a stable release, review the workflow commit and the published artifact digests.

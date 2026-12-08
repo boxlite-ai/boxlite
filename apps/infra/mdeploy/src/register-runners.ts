@@ -16,10 +16,11 @@
  * Idempotent by design: a 409 means the row is already there, which is the
  * ordinary case on every redeploy after the first. A 429 or 5xx is transient —
  * the API answered `/api/health` but a single request can still blip — so it is
- * retried with a growing pause. Any other 4xx is a real client error that no
- * retry fixes, so it fails immediately and names the status.
+ * retried with a growing pause. GCP registration retries HTTP 401 within
+ * a five-minute window. Other denials fail immediately.
  *
  * Env:
+ *   REGISTRATION_CLOUD  provider hosting this deployment (gcp or aws)
  *   API_URL        base URL of the API service
  *   ADMIN_API_KEY  admin-scoped key for POST /api/admin/runners
  *   REGION_ID      region to register the hosts in (default "us")
@@ -43,6 +44,7 @@ const base = API_URL.replace(/\/+$/, '')
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const REQUEST_TIMEOUT_MS = 10_000
 const MAX_ATTEMPTS = 4
+const GCP_401_WINDOW_MS = 300_000
 const isRetryable = (status: number) => status === 429 || status >= 500
 
 /*
@@ -67,20 +69,28 @@ const waitForApi = async (): Promise<void> => {
 }
 
 const register = async ({ name, apiKey }: Registration): Promise<void> => {
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  const started = performance.now()
+  let deadline = Infinity
+  let authRetryDelay = 5000
+  let transientFailures = 0
+  const wait = (ms: number) => sleep(Math.min(ms, Math.max(0, deadline - performance.now())))
+  const deadlineError = () => new Error(`register-extra-runners: ${name} failed (401 retry deadline reached)`)
+  for (let attempt = 1; ; attempt++) {
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) throw deadlineError()
     let answer: Response
     try {
       answer = await fetch(`${base}/api/admin/runners`, {
         method: 'POST',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, Math.ceil(remaining))),
         headers: { 'content-type': 'application/json', authorization: `Bearer ${ADMIN_API_KEY}` },
         body: JSON.stringify({ name, apiKey, apiVersion: '2', regionId: REGION_ID }),
       })
-    } catch (cause) {
-      if (attempt === MAX_ATTEMPTS) {
-        throw new Error(`register-extra-runners: ${name} failed (network)`, { cause })
+    } catch {
+      if (++transientFailures >= MAX_ATTEMPTS) {
+        throw new Error(`register-extra-runners: ${name} failed (network)`)
       }
-      await sleep(attempt * 2000)
+      await wait(transientFailures * 2000)
       continue
     }
 
@@ -93,9 +103,18 @@ const register = async ({ name, apiKey }: Registration): Promise<void> => {
       console.log(`register-extra-runners: ${name} already registered`)
       return
     }
-    if (isRetryable(answer.status) && attempt < MAX_ATTEMPTS) {
+    if (answer.status === 401 && process.env.REGISTRATION_CLOUD === 'gcp') {
+      deadline = started + GCP_401_WINDOW_MS
+      const elapsed = Math.round(performance.now() - started)
+      if (performance.now() >= deadline) throw deadlineError()
+      console.warn(`register-extra-runners: ${name} attempt ${attempt} got 401 after ${elapsed}ms; waiting`)
+      await wait(authRetryDelay)
+      authRetryDelay = Math.min(authRetryDelay * 2, 30_000)
+      continue
+    }
+    if (isRetryable(answer.status) && ++transientFailures < MAX_ATTEMPTS) {
       console.warn(`register-extra-runners: ${name} attempt ${attempt} got ${answer.status}; retrying`)
-      await sleep(attempt * 2000)
+      await wait(transientFailures * 2000)
       continue
     }
     // No body in the message: a 4xx from this endpoint can echo the payload,

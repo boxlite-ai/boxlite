@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -121,6 +122,26 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 	}
 	// Extract trace context from job to continue distributed trace
 	ctx = e.extractTraceContext(ctx, job)
+	jobAttributes := []attribute.KeyValue{
+		attribute.String("job.id", job.GetId()),
+		attribute.String("job.type", string(job.GetType())),
+	}
+	if job.GetResourceType() == "BOX" {
+		jobAttributes = append(jobAttributes, attribute.String("box_id", job.GetResourceId()))
+	}
+	tracer := otel.Tracer("runner")
+	now := time.Now()
+	startedAt, hasCreatedAt := jobWaitStartedAt(job.GetCreatedAt(), now)
+	jobSpanOptions := []trace.SpanStartOption{trace.WithAttributes(jobAttributes...)}
+	if hasCreatedAt {
+		jobSpanOptions = append(jobSpanOptions, trace.WithTimestamp(startedAt))
+	}
+	ctx, jobSpan := tracer.Start(ctx, "job", jobSpanOptions...)
+	defer jobSpan.End()
+	if hasCreatedAt {
+		_, waitSpan := tracer.Start(ctx, "job.wait", trace.WithTimestamp(startedAt), trace.WithAttributes(attribute.String("job.type", string(job.GetType()))))
+		waitSpan.End(trace.WithTimestamp(now))
+	}
 
 	// Build log fields
 	jobLog := e.log.With(
@@ -156,6 +177,7 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		status = apiclient.JOBSTATUS_FAILED
 		errMsg := err.Error()
 		errorMessage = &errMsg
+		jobSpan.SetStatus(codes.Error, "job execution failed")
 		jobLog.ErrorContext(ctx, "Job failed", "error", err)
 	} else {
 		jobLog.InfoContext(ctx, "Job completed successfully")
@@ -165,8 +187,12 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		return
 	}
 	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
-	if err := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
-		jobLog.ErrorContext(ctx, "Failed to update job status", "error", err)
+	// Report status to API
+	reportErr := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage)
+	if reportErr != nil {
+		jobSpan.RecordError(reportErr)
+		jobSpan.SetStatus(codes.Error, "update job status failed")
+		jobLog.ErrorContext(ctx, "Failed to update job status", "error", reportErr)
 	} else {
 		e.acknowledgeCheckpointUpload(ctx, job)
 	}
@@ -231,7 +257,6 @@ func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, err
 
 	// Record error in span if present
 	if err != nil {
-		span.RecordError(err)
 		span.SetAttributes(attribute.Bool("error", true))
 		span.SetStatus(codes.Error, "job execution failed")
 	}
@@ -251,10 +276,6 @@ func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status api
 		),
 	)
 	defer span.End()
-
-	if errorMessage != nil {
-		span.SetAttributes(attribute.String("job.error", *errorMessage))
-	}
 
 	updateStatus := apiclient.NewUpdateJobStatus(status)
 	if errorMessage != nil {
@@ -292,6 +313,14 @@ func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status api
 	}
 
 	return err
+}
+
+func jobWaitStartedAt(createdAt string, now time.Time) (time.Time, bool) {
+	startedAt, err := time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil || startedAt.After(now) {
+		return time.Time{}, false
+	}
+	return startedAt, true
 }
 
 // parsePayload is a helper to parse job payload into a specific type

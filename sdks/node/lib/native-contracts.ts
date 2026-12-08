@@ -256,11 +256,13 @@ export interface JsManagedVolumeSpec {
   /** Managed volume, by server-assigned id or by name — the server resolves either. */
   managedVolume: string;
   guestPath: string;
+  /** Mount without write access when the server advertises read-only support. */
+  readOnly?: boolean;
   /**
-   * Read-only managed mounts are not implemented yet; `true` is rejected
-   * rather than silently downgraded to read-write.
+   * Relative directory below the managed volume. Requires the server's typed
+   * mounts capability; omitted means the whole volume.
    */
-  readOnly?: false;
+  subPath?: string;
 }
 
 export interface JsHostPathVolumeSpec {
@@ -531,6 +533,15 @@ export interface JsExecResult {
   errorMessage?: string;
 }
 
+export interface JsSyncExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  errorMessage?: string;
+}
+
 export interface JsExecStdout {
   next(): Promise<string | null>;
 }
@@ -791,6 +802,15 @@ export interface JsBox {
     timeoutSecs?: number | null,
     workingDir?: string | null,
   ): Promise<JsExecution>;
+  execSync(
+    command: string,
+    args?: string[] | null,
+    env?: Array<[string, string]> | null,
+    user?: string | null,
+    timeoutSecs?: number | null,
+    workingDir?: string | null,
+    maxOutputBytes?: number | null,
+  ): Promise<JsSyncExecResult>;
   readonly snapshot: JsSnapshotHandle;
   readonly network: JsNetworkHandle;
   readonly ssh: JsSshHandle;

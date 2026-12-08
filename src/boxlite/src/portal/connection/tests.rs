@@ -12,6 +12,22 @@ struct Control;
 
 #[tonic::async_trait]
 impl Ssh for Control {
+    type WatchUsageStream =
+        futures::stream::BoxStream<'static, Result<boxlite_shared::SshUsageResponse, Status>>;
+
+    async fn watch_usage(
+        &self,
+        request: Request<boxlite_shared::SshUsageRequest>,
+    ) -> Result<Response<Self::WatchUsageStream>, Status> {
+        let batch = self.take_usage(request).await?.into_inner();
+        use futures::StreamExt;
+        Ok(Response::new(
+            futures::stream::iter([Ok(batch)])
+                .chain(futures::stream::pending())
+                .boxed(),
+        ))
+    }
+
     async fn take_usage(
         &self,
         _: Request<boxlite_shared::SshUsageRequest>,

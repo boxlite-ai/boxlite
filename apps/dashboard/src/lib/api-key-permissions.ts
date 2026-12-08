@@ -17,17 +17,12 @@ export const API_KEY_PERMISSION_LABELS: Record<string, string> = {
   'read:registries': 'View registries',
   'write:registries': 'Manage registry credentials',
   'delete:registries': 'Delete registry credentials',
-  'read:secrets': 'List secret names',
+  'read:secrets': 'View secret metadata',
   'write:secrets': 'Create and delete secrets',
   'read:members': 'View members',
   'write:members': 'Manage members and invitations',
   'write:templates': 'Manage legacy templates',
   'delete:templates': 'Delete legacy templates',
-  'write:regions': 'Manage regions',
-  'delete:regions': 'Delete regions',
-  'read:runners': 'View runners',
-  'write:runners': 'Manage runners',
-  'delete:runners': 'Delete runners',
   'read:audit_logs': 'View audit logs',
 }
 export const API_KEY_PERMISSION_HELP: Record<string, string> = {
@@ -39,7 +34,6 @@ export const API_KEY_PERMISSION_HELP: Record<string, string> = {
   'write:images': 'Includes creating and deleting image aliases.',
   'write:members': 'Includes member and invitation management, and API key revocation.',
 }
-// The generated fallback represents an unknown API value, not a grant.
 export const SUPPORTED_API_KEY_PERMISSIONS = Object.values(Permission).filter(
   (permission) => permission !== Permission.UNKNOWN_DEFAULT_OPEN_API,
 )

@@ -218,6 +218,10 @@ fn build_path_access(
     mounts: &[MountSpec],
 ) -> Vec<PathAccess> {
     let mut paths = Vec::new();
+    // Runtime-owned directories granted read-only below. A user volume or
+    // bind mount naming one of these must not strip its read-only sandbox
+    // grant (see the retain before the return).
+    let mut runtime_ro = Vec::new();
 
     // Writable directories (shim creates files inside these at runtime)
     // Note: mounts_dir not included — host writes before spawn, shim accesses via shared_dir
@@ -283,6 +287,7 @@ fn build_path_access(
 
     let boot_dir = layout.boot_dir();
     if boot_dir.exists() {
+        runtime_ro.push(boot_dir.clone());
         paths.push(PathAccess {
             path: boot_dir,
             writable: false,
@@ -316,6 +321,7 @@ fn build_path_access(
         // mounting the logical path while libkrun opens the canonical one —
         // "Disk image not found" inside the sandbox.
         let bases_dir = bases_dir.canonicalize().unwrap_or(bases_dir);
+        runtime_ro.push(bases_dir.clone());
         paths.push(PathAccess {
             path: bases_dir,
             writable: false,
@@ -327,6 +333,7 @@ fn build_path_access(
     // stores readable inside the sandbox without granting broader /etc access.
     for path in system_ca_paths() {
         if path.exists() {
+            runtime_ro.push(path.clone());
             paths.push(PathAccess {
                 path,
                 writable: false,
@@ -340,10 +347,20 @@ fn build_path_access(
     // A managed volume names no host path, so there is nothing to grant; the
     // local runtime rejects one before boot anyway (`resolve_user_volumes`).
     for vol in volumes {
-        if vol.managed_volume.is_some() {
+        if vol.managed_volume.is_some() && !vol.has_cloud_compat_marker() {
             continue;
         }
         let p = PathBuf::from(&vol.host_path);
+        // A cloud root was already validated at resolve time by the bounded
+        // probe (real directory, no symlink). Re-statting it here would hang
+        // on a backend that wedged after the probe, so grant it directly.
+        if vol.has_cloud_compat_marker() {
+            paths.push(PathAccess {
+                path: p,
+                writable: !vol.read_only,
+            });
+            continue;
+        }
         if let Some(VolumeShare::Dir(dir)) = classify_volume_share(&p) {
             paths.push(PathAccess {
                 path: dir,
@@ -371,6 +388,22 @@ fn build_path_access(
             });
         }
     }
+
+    // A user volume or bind mount naming a runtime-owned path (boot state,
+    // bases, host trust stores) must not strip that path's read-only sandbox
+    // grant: the writable twin is dropped and the volume fails closed, rather
+    // than exposing the runtime's own files to writes from inside the box.
+    let runtime_ro: Vec<PathBuf> = runtime_ro
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    paths.retain(|pa| {
+        if !pa.writable {
+            return true;
+        }
+        let canonical = pa.path.canonicalize().unwrap_or_else(|_| pa.path.clone());
+        !runtime_ro.iter().any(|runtime| runtime == &canonical)
+    });
 
     paths
 }
@@ -455,9 +488,8 @@ impl<S: Sandbox> Jail for Jailer<S> {
             return Ok(());
         }
 
-        // Socket paths are part of the sandbox policy itself. Prepare them
-        // before building SandboxContext so failures stop the spawn instead of
-        // producing a profile with missing AF_UNIX grants.
+        // Prepare socket paths before command() builds the sandbox policy, so
+        // failures stop the spawn instead of dropping AF_UNIX grants.
         std::fs::create_dir_all(self.layout.sockets_dir()).map_err(|e| {
             boxlite_shared::errors::BoxliteError::Storage(format!(
                 "failed to create sockets dir: {e}"
@@ -465,7 +497,9 @@ impl<S: Sandbox> Jail for Jailer<S> {
         })?;
         self.layout.sockets().ensure()?;
 
-        self.sandbox.setup(&self.context())
+        // Setup only needs launch metadata (e.g. cgroup limits). Compute the
+        // filesystem policy in command(), after the writable files exist.
+        self.sandbox.setup(&self.setup_context())
     }
 
     fn command(&self, binary: &Path, args: &[String]) -> Command {
@@ -516,7 +550,11 @@ impl<S: Sandbox> Jailer<S> {
             }
         }
 
-        let mut ctx = self.context();
+        let mut ctx = if self.security.jailer_enabled {
+            self.context()
+        } else {
+            self.setup_context()
+        };
 
         let mut effective_binary = binary.to_path_buf();
         if self.security.jailer_enabled {
@@ -560,6 +598,17 @@ impl<S: Sandbox> Jailer<S> {
                 .into_iter()
                 .chain(effective_dir.as_deref())
             {
+                // A user volume naming the shim directory must not strip its
+                // read-only sandbox binding: drop the writable twin, the
+                // runtime binding wins (fail closed).
+                let dir_canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+                ctx.paths.retain(|pa| {
+                    if !pa.writable {
+                        return true;
+                    }
+                    let canonical = pa.path.canonicalize().unwrap_or_else(|_| pa.path.clone());
+                    canonical != dir_canonical
+                });
                 if !ctx.paths.iter().any(|pa| pa.path == dir && !pa.writable) {
                     ctx.paths.push(PathAccess {
                         path: dir.to_path_buf(),
@@ -751,9 +800,17 @@ impl<S: Sandbox> Jailer<S> {
         }
 
         SandboxContext {
-            id: &self.box_id,
             paths,
             unix_sockets,
+            ..self.setup_context()
+        }
+    }
+
+    fn setup_context(&self) -> SandboxContext<'_> {
+        SandboxContext {
+            id: &self.box_id,
+            paths: Vec::new(),
+            unix_sockets: UnixSocketAccess::default(),
             resource_limits: &self.security.resource_limits,
             network_enabled: self.security.network_enabled,
             sandbox_profile: self.security.sandbox_profile.as_deref(),
@@ -1174,12 +1231,14 @@ mod tests {
                 host_path: vol_ro.to_string_lossy().to_string(),
                 guest_path: "/mnt/input".to_string(),
                 read_only: true,
+                ..Default::default()
             },
             VolumeSpec {
                 managed_volume: None,
                 host_path: vol_rw.to_string_lossy().to_string(),
                 guest_path: "/mnt/output".to_string(),
                 read_only: false,
+                ..Default::default()
             },
         ];
 
@@ -1199,6 +1258,78 @@ mod tests {
     }
 
     #[test]
+    fn test_build_path_access_cloud_compat_marker_matches_read_only() {
+        let dir = tempdir().unwrap();
+        let layout = test_layout(dir.path().to_path_buf());
+        let cloud_root = dir.path().join("cloud-root");
+        std::fs::create_dir_all(&cloud_root).unwrap();
+
+        let volumes = vec![
+            VolumeSpec::cloud_bind_mount(
+                cloud_root.to_string_lossy().to_string(),
+                "/rw",
+                "team",
+                false,
+            ),
+            VolumeSpec::cloud_bind_mount(
+                cloud_root.to_string_lossy().to_string(),
+                "/ro",
+                "team",
+                true,
+            ),
+        ];
+        let paths = build_path_access(&layout, &volumes, &[]);
+
+        let rw = paths
+            .iter()
+            .find(|access| access.path == cloud_root && access.writable)
+            .expect("grant the RW cloud root");
+        assert!(rw.writable);
+        let ro = paths
+            .iter()
+            .find(|access| access.path == cloud_root && !access.writable)
+            .expect("grant the RO cloud root read-only");
+        assert!(!ro.writable);
+    }
+
+    #[test]
+    fn test_build_path_access_does_not_make_runtime_paths_writable() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let box_dir = home.join("boxes/box-1");
+        std::fs::create_dir_all(&box_dir).unwrap();
+        let bases_dir = home.join("bases");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        let layout = test_layout(box_dir);
+
+        // A user volume names the runtime-owned bases directory and asks for
+        // a writable mount.
+        let volumes = vec![VolumeSpec::bind_mount(
+            bases_dir.to_string_lossy().to_string(),
+            "/data",
+        )];
+        let paths = build_path_access(&layout, &volumes, &[]);
+
+        // The runtime read-only grant survives; no writable twin leaks for it.
+        // The pushed grant is the canonicalized bases path, so compare through
+        // canonicalize() the same way build_path_access does.
+        let bases_canonical = bases_dir.canonicalize().unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.path == bases_canonical && !p.writable),
+            "the bases grant must stay read-only"
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.path == bases_canonical && p.writable),
+            "a volume naming the runtime bases directory must not gain \
+             writable sandbox access"
+        );
+    }
+
+    #[test]
     fn test_build_path_access_nonexistent_volume_skipped() {
         let dir = tempdir().unwrap();
         let layout = test_layout(dir.path().to_path_buf());
@@ -1208,6 +1339,7 @@ mod tests {
             host_path: "/does/not/exist".to_string(),
             guest_path: "/mnt/data".to_string(),
             read_only: true,
+            ..Default::default()
         }];
 
         let paths = build_path_access(&layout, &volumes, &[]);
@@ -1233,6 +1365,7 @@ mod tests {
             host_path: file.to_string_lossy().to_string(),
             guest_path: "/etc/app.conf".to_string(),
             read_only: true,
+            ..Default::default()
         }];
 
         let paths = build_path_access(&layout, &volumes, &[]);
@@ -1486,6 +1619,7 @@ mod tests {
                 host_path: vol_dir.to_string_lossy().to_string(),
                 guest_path: "/mnt/data".to_string(),
                 read_only: false,
+                ..Default::default()
             }])
             .build()
             .unwrap();
@@ -1605,6 +1739,71 @@ mod tests {
             socket_names(&ctx.unix_sockets.connect),
             ["ready.sock", "ready.sock"]
         );
+    }
+
+    #[test]
+    fn prepare_passes_only_setup_metadata_and_command_builds_policy_after_precreation() {
+        struct InspectSandbox {
+            exit_path: PathBuf,
+            setup_calls: std::sync::atomic::AtomicUsize,
+            apply_calls: std::sync::atomic::AtomicUsize,
+        }
+        use std::sync::atomic::Ordering;
+
+        impl Sandbox for InspectSandbox {
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn name(&self) -> &'static str {
+                "inspect"
+            }
+
+            fn setup(&self, ctx: &SandboxContext) -> BoxliteResult<()> {
+                assert_eq!(ctx.id, "metadata-only");
+                assert_eq!(ctx.resource_limits.max_open_files, Some(1024));
+                assert!(ctx.paths.is_empty());
+                assert!(ctx.unix_sockets.bind.is_empty());
+                assert!(!self.exit_path.exists());
+                self.setup_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn apply(&self, ctx: &SandboxContext, _: &mut Command) {
+                assert!(self.exit_path.is_file());
+                assert!(
+                    ctx.writable_paths()
+                        .any(|entry| entry.path == self.exit_path)
+                );
+                assert!(
+                    ctx.unix_sockets
+                        .bind
+                        .iter()
+                        .any(|path| path.ends_with("box.sock"))
+                );
+                self.apply_calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let layout = test_layout(dir.path().to_path_buf());
+        let sandbox = InspectSandbox {
+            exit_path: layout.exit_file_path(),
+            setup_calls: 0.into(),
+            apply_calls: 0.into(),
+        };
+        let mut security = SecurityOptions::enabled();
+        security.resource_limits.max_open_files = Some(1024);
+        let jail = JailerBuilder::new()
+            .with_box_id("metadata-only")
+            .with_layout(layout)
+            .with_security(security)
+            .build_with(sandbox)
+            .unwrap();
+        jail.prepare().unwrap();
+        let _command = jail.command(Path::new("boxlite-shim"), &[]);
+        assert_eq!(jail.sandbox.setup_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(jail.sandbox.apply_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

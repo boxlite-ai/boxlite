@@ -26,6 +26,7 @@ import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
+import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
@@ -48,6 +49,15 @@ import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 
 /** Disk usage at or above this percentage is logged as critical pressure. */
 const RUNNER_DISK_CRITICAL_THRESHOLD = 90
+
+export class GetRunnerParams {
+  regions?: string[]
+  boxClass?: BoxClass
+  excludedRunnerIds?: string[]
+  availabilityScoreThreshold?: number
+  requiresPrivileged?: boolean
+  requiredCapability?: string
+}
 
 @Injectable()
 export class RunnerService {
@@ -196,6 +206,7 @@ export class RunnerService {
     })
   }
 
+  @WithInstrumentation('box.runner_lookup')
   async findOne(id: string): Promise<Runner | null> {
     return this.runnerRepository.findOne({
       where: { id },
@@ -224,6 +235,14 @@ export class RunnerService {
 
   async findOneFullOrFail(id: string): Promise<RunnerFullDto> {
     const runner = await this.findOneOrFail(id)
+    const region = await this.regionService.findOne(runner.region)
+
+    return RunnerFullDto.fromRunner(runner, region?.regionType)
+  }
+
+  /** The row as stored now, for a caller that compares credentials instead of trusting a cached copy. */
+  async findOneFullUncachedOrFail(id: string): Promise<RunnerFullDto> {
+    const runner = await this.findOneUncachedOrFail(id)
     const region = await this.regionService.findOne(runner.region)
 
     return RunnerFullDto.fromRunner(runner, region?.regionType)
@@ -313,10 +332,15 @@ export class RunnerService {
     })
 
     const { requiredCapability } = params
-    return runners
-      .filter((runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability))
-      .sort((a, b) => b.availabilityScore - a.availabilityScore)
-      .slice(0, 10)
+    const eligible = runners.filter(
+      (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
+    )
+    if (requiredCapability !== undefined && eligible.length === 0 && runners.length > 0) {
+      this.logger.warn(
+        `No runner advertises ${requiredCapability}; ${runners.length} otherwise eligible runner(s) were filtered`,
+      )
+    }
+    return eligible.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
   }
 
   /**
@@ -621,6 +645,7 @@ export class RunnerService {
                       signal: abortController.signal,
                       infoFailed: runnerInfoFailed,
                       nestedVirtualizationEnabled: runnerInfo?.nestedVirtualizationEnabled,
+                      capabilities: runnerInfo?.capabilities,
                     },
                   )
                 })(),
@@ -843,6 +868,7 @@ export class RunnerService {
     return runner
   }
 
+  @WithInstrumentation('box.runner_select')
   async getRandomAvailableRunner(params: GetRunnerParams): Promise<Runner> {
     const availableRunners = await this.findAvailableRunners(params)
 
@@ -1045,16 +1071,7 @@ export class RunnerService {
  * condition, and must not re-spell the string to recognise it.
  */
 export const NO_AVAILABLE_RUNNERS = 'No available runners'
-
-export class GetRunnerParams {
-  regions?: string[]
-  boxClass?: BoxClass
-  excludedRunnerIds?: string[]
-  availabilityScoreThreshold?: number
-  requiresPrivileged?: boolean
-  requiredCapability?: string
-}
-
+export { VOLUME_MOUNT_OPTIONS_CAPABILITY }
 interface AvailabilityScoreParams {
   cpuLoadAverage: number
   cpuUsage: number

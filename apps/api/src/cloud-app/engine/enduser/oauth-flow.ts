@@ -1,4 +1,4 @@
-/** The API-origin half of sign-in: `/auth/start`, `/auth/callback/<provider>`, `/auth/jwks.json`, and the handoff to the app origin. */
+/** Provider authorization and the one-time handoff from the public API to the App origin. */
 import { createHash, randomBytes } from 'node:crypto'
 import type { Hono } from 'hono'
 import { safeEqual, sha256hex } from '../auth'
@@ -10,7 +10,6 @@ import { escapeHtml } from '../http/html'
 import { recordLogs } from '../logsink'
 import { OAUTH_PROVIDERS, type OAuthProfile } from '../oauth-providers'
 import {
-  authCookiePath,
   AUTH_PATH,
   HANDOFF_TTL_S,
   OAUTH_TIMEOUT_MS,
@@ -36,24 +35,20 @@ import { signState, verifyState } from './state'
  * Every app env has its own origin (origins.ts); the OAuth app's one registered callback lives on
  * the API origin. A sign-in therefore crosses origins:
  *
- *   app origin  /.boxlite/auth/login?next=     → login nonce cookie `bxl_login`, 302 API /auth/start
- *                                                 (provider picked first if several)
- *   API origin  /auth/start                     → PKCE verifier cookie (Path=/auth/), 302 to the provider
- *   API origin  /auth/callback/<provider>       → state + PKCE checked, user upserted and mirrored,
- *                                                 one-time handoff code (60 s, hashed), 302 to the app origin
- *   app origin  /.boxlite/auth/complete?code=   → code + login nonce checked server-side, host-only
- *                                                 `bxl_session`, 302 next
- *   app origin  /.boxlite/auth/logout|me        → as before
- *   both        /auth/jwks.json, /.boxlite/auth/jwks.json
+ *   app origin  /.boxlite/auth/login               → set login nonce, redirect to API start
+ *   API origin  /api/apps/auth/start               → set PKCE verifier, redirect to provider
+ *   API origin  /api/apps/auth/callback/<provider> → verify state and code, return a one-time handoff
+ *   app origin  /.boxlite/auth/complete            → redeem handoff with nonce, set session, redirect to next
  */
 
 /** Mounted on the API origin (server.ts keeps them off app and console origins). */
 export function mountEndUserAuth(root: Hono, ctx: Ctx): void {
   root.get('/auth/jwks.json', () => jwksResponse(ctx))
-  root.get('/auth/start', async (c) => await start(ctx, c.req.raw))
-  root.get('/auth/callback/:provider', async (c) => await callback(ctx, c.req.param('provider'), c.req.raw))
+  root.get(`${AUTH_PATH}start`, async (c) => await start(ctx, c.req.raw))
+  const callbackRoute = `${AUTH_PATH}callback/:provider` as const
+  root.get(callbackRoute, async (c) => await callback(ctx, c.req.param('provider'), c.req.raw))
   // Apple answers with a form POST (response_mode=form_post); the fields are those of the GET.
-  root.post('/auth/callback/:provider', async (c) => {
+  root.post(callbackRoute, async (c) => {
     const url = new URL(c.req.url)
     const form = await c.req.raw.formData().catch(() => null)
     for (const k of ['code', 'state', 'error']) {
@@ -119,7 +114,7 @@ async function start(ctx: Ctx, req: Request): Promise<Response> {
         apiSecure(ctx),
         verifierCookieName(env.id),
         verifier,
-        authCookiePath(ctx),
+        AUTH_PATH,
         STATE_TTL_S,
         provider.formPost,
       ),
@@ -151,7 +146,7 @@ async function callback(ctx: Ctx, providerName: string, req: Request): Promise<R
   const verifier = readCookie(req.headers, verifierName)
   headers.append(
     'set-cookie',
-    setCookieValue(apiSecure(ctx), verifierName, '', authCookiePath(ctx), 0, provider?.formPost),
+    setCookieValue(apiSecure(ctx), verifierName, '', AUTH_PATH, 0, provider.formPost),
   )
 
   if (url.searchParams.get('error'))

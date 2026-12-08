@@ -232,8 +232,15 @@ and permanent deletion of the entire App require `delete:apps`.
 | `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
 | HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
 | HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
-| HTTP | `/internal/apps/auth/...` | Organization-aware App OAuth flow; independent of the dashboard's OIDC session. |
+| `GET` | `/api/apps/auth/start` | Starts a hosted App sign-in on the public API origin and redirects the browser to its provider. |
+| `GET`, `POST` | `/api/apps/auth/callback/{provider}` | Uses the signed state to select the organization and hands the browser back to the App. Apple returns the authorization code by form POST. |
 | `GET` | `/internal/apps/artifacts/{version}/{file}` | Agent instructions and Supervisor binaries bundled with the API image. |
+
+Register the full callback URL for each stage on both platform-managed and App-owned
+OAuth clients before switching traffic. For example, a GitHub client for
+`https://api.example.com` uses `https://api.example.com/api/apps/auth/callback/github`.
+The API scopes its PKCE verifier cookie to `/api/apps/auth/`. The browser completes
+sign-in on the App's own origin at `/.boxlite/auth/complete`.
 
 An early purge closes the restore window before resource cleanup starts. If cleanup
 fails partway through, retry the same request or let the App worker retry on its
@@ -341,6 +348,32 @@ organization boundaries.
 | `POST`   | `/auth/link/adopt`                                   | Moves a linked account's data for the Action.  |
 | `GET`    | `/auth/link/status`                                  | Tells the Action whether BoxLite knows a user. |
 
+#### Referral attribution at sign-up
+
+Send `X-BoxLite-Referral-Code` on the first JWT-authenticated request that creates
+the account (for example, `GET /api/users/me`). With Turnstile enabled, send it
+on `POST /api/auth/register`.
+
+TypeScript callers can use `usersApi.getAuthenticatedUser({ signal, timeout: 10_000 })`
+for an ordinary sign-up. For a referred sign-up, include the header on that first request.
+
+```ts
+await usersApi.getAuthenticatedUser({
+  signal,
+  timeout: 10_000,
+  headers: { 'X-BoxLite-Referral-Code': code },
+})
+```
+
+- With Commerce configured, the API resolves the code to the inviting organization's
+  ID and writes it to `organization.referredByOrganizationId` on the default
+  organization created at sign-up. Other organizations the user creates or joins
+  keep their own attribution. Case and surrounding spaces are ignored.
+- A malformed or unknown code returns 422 `invalid_referral_code`, and a Commerce
+  failure returns 503 `referral_unavailable`. Neither creates the account.
+- Existing accounts ignore the header. Attribution requires both `BILLING_API_URL`
+  and `USAGE_EXPORT_TOKEN`.
+
 </details>
 
 <details>
@@ -376,7 +409,7 @@ organization boundaries.
 </details>
 
 <details>
-<summary><b>Roles and regions</b> · 10 routes</summary>
+<summary><b>Roles and regions</b> · 5 routes</summary>
 
 All four organization-role routes require OWNER membership, subject to the existing
 system administrator exemption. Custom-role mutations require the role ID to belong
@@ -390,11 +423,6 @@ for metadata precedence and membership-cache timing.
 | `POST`   | `/organizations/{organizationId}/roles`          | Creates an organization role.                |
 | `PUT`    | `/organizations/{organizationId}/roles/{roleId}` | Updates an organization role.                |
 | `DELETE` | `/organizations/{organizationId}/roles/{roleId}` | Deletes an organization role.                |
-| `POST`   | `/regions`                                       | Creates a region.                            |
-| `GET`    | `/regions/{id}`                                  | Gets a region by ID.                         |
-| `PATCH`  | `/regions/{id}`                                  | Updates a region's configuration.            |
-| `DELETE` | `/regions/{id}`                                  | Deletes a region.                            |
-| `POST`   | `/regions/{id}/regenerate-proxy-api-key`         | Regenerates the region proxy's API key.      |
 | `GET`    | `/shared-regions`                                | Lists shared regions.                        |
 
 </details>
@@ -475,22 +503,18 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Runners and jobs</b> · 16 routes</summary>
+<summary><b>Runners and jobs</b> · 11 routes</summary>
+
+Platform operators register and manage runners through the administrator API. Runners use the endpoints below to report health and process jobs.
 
 | Method   | Path                                   | What it does                                                   |
 | -------- | -------------------------------------- | -------------------------------------------------------------- |
-| `GET`    | `/runners`                         | Lists runners.                                                 |
-| `POST`   | `/runners`                         | Registers a runner.                                            |
 | `GET`    | `/runners/me`                      | Returns the authenticated runner's identity and configuration. |
 | `POST`   | `/runners/me/cpu-incidents`         | Internal runner-only CPU incident ingestion; excluded from customer OpenAPI and SDKs. |
 | `POST`   | `/runners/me/memory-incidents`      | Internal runner-only top-five memory snapshot ingestion; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
-| `GET`    | `/runners/{id}`                    | Gets a runner by ID.                                           |
 | `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
-| `DELETE` | `/runners/{id}`                    | Deletes a runner.                                              |
-| `PATCH`  | `/runners/{id}/scheduling`         | Enables or disables scheduling onto a runner.                  |
-| `PATCH`  | `/runners/{id}/draining`           | Enables or disables runner draining.                           |
 | `POST`   | `/runners/healthcheck`             | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). |
 | `GET`    | `/jobs`                            | Lists jobs assigned to the authenticated runner.               |
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
@@ -1856,7 +1880,7 @@ their base URL from `GET /config` and disable the corresponding UI when it
 is unset; the same document carries PostHog's key and host to the browser.
 
 <details>
-<summary><b>External interfaces</b> · 5 APIs, 2 SaaS integrations</summary>
+<summary><b>External interfaces</b> · 6 APIs, 2 SaaS integrations</summary>
 
 | Interface     | Client                                                                                  | Base URL source                  | What it covers                                                                                                                                                                                             |
 | ------------- | --------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1864,6 +1888,7 @@ is unset; the same document carries PostHog's key and host to the browser.
 | Billing API   | [`billingApiClient.ts`](../../../../apps/dashboard/src/billing-api/billingApiClient.ts), hand-written  | `billingApiUrl`                  | 22 routes: wallet and top-ups, signup credit delivery, plans, payment methods, invoices, usage series and prices, coupons, billing emails, portal and checkout URLs.                                                               |
 | Box admission | [`commerce-box-limit.service.ts`](../../../../apps/api/src/boxlite-rest/commerce-box-limit.service.ts) | `billingApiUrl`                  | 2 server-side reads on Commerce: `GET /plan` and `GET /organization/{organizationId}/plan`, bearer `USAGE_EXPORT_TOKEN`, used by hosted CREATE BOX.                                                        |
 | Usage export  | [`api/src/usage/services`](../../../../apps/api/src/usage/services/), hand-written                     | `usageExport.url`                | 2 routes on the same Commerce service, server-side: `POST /internal/usage-events` and `POST /internal/allocation-snapshot`, bearer `USAGE_EXPORT_TOKEN`, which must equal Commerce's `USAGE_INGEST_TOKEN`. |
+| Referral code | [`commerce-internal.client.ts`](../../../../apps/api/src/commerce/commerce-internal.client.ts) | `usageExport.url` | `GET /internal/organization?referral-code=`, authenticated with `USAGE_EXPORT_TOKEN` at account creation. |
 | Internal state reads | [`box-billing-state.service.ts`](../../../../apps/api/src/box/services/box-billing-state.service.ts) | `usageExport.url` | `GET /internal/billing-states`, server-side bearer `USAGE_EXPORT_TOKEN`. |
 | PostHog              | `posthog-js` in the dashboard; `posthog-node` in the API                                               | `posthog.apiKey`, `posthog.host` | Browser analytics; legacy `api_*` captures; shared business and [Cloud readiness events](../../../../apps/api/README.md#cloud-readiness-metrics); organization grouping; feature flags. Shared events also reach OTLP. |
 | Pylon         | [`App.tsx`](../../../../apps/dashboard/src/App.tsx) widget, production builds only                     | `pylonAppId`                     | Outbound support-chat widget; it registers no route here.                                                                                                                                                  |

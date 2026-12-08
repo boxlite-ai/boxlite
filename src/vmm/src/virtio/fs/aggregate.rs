@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::filesystem::{
-    Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
-    OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
+    BACKEND_OPTIONS, Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply,
+    ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
 use super::linux::passthrough::{InodeAltKey, PassthroughFs};
 
@@ -565,16 +565,25 @@ impl AggregateFs {
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
         for (name, cookie) in [(c".", 1), (c"..", 2)] {
-            if offset >= cookie || (name == c".." && !node.root) {
+            if offset >= cookie {
                 continue;
             }
             let entry = if name == c"." {
                 let (mut attr, _) = node.export.backend.getattr(ctx, node.local, None)?;
                 attr.st_ino = node.identity;
                 entry_from_attr(node.global, attr)
-            } else {
+            } else if node.root {
                 let count = self.registry.lock().unwrap().exports.len();
                 entry_from_attr(ROOT, synthetic_attr(count))
+            } else {
+                let Ok(parent) = node.export.backend.parent_entry(node.local) else {
+                    // A moved-out or unsearchable directory cannot disclose a parent.
+                    continue;
+                };
+                let entry = self.map_entry(&node.export, parent)?;
+                // Linux does not acquire lookup references for dot entries.
+                self.forget_entry(entry.inode, 1, true);
+                entry
             };
             let result = add(
                 DirEntry {
@@ -694,7 +703,7 @@ impl FileSystem for AggregateFs {
         }
         self.registry.lock().unwrap().alive = true;
         self.install_roots();
-        Ok(options & (FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO))
+        Ok(options & BACKEND_OPTIONS)
     }
 
     fn destroy(&self) {
@@ -1067,6 +1076,38 @@ impl FileSystem for AggregateFs {
         node.export
             .backend
             .fsyncdir(ctx, node.local, datasync, held.local)
+    }
+
+    fn syncfs(&self) -> io::Result<()> {
+        // Exports may live on different host filesystems; reach every registered
+        // export and any retired export still retained by live nodes or handles
+        // before reporting the first failure.
+        let exports: Vec<Arc<Export>> = {
+            let registry = self.registry.lock().unwrap();
+            let state = self.state.lock().unwrap();
+            let mut seen = BTreeMap::<u64, Arc<Export>>::new();
+            for (&root, export) in &registry.exports {
+                seen.insert(root, export.clone());
+            }
+            for record in state.nodes.values() {
+                seen.entry(record.node.export.root)
+                    .or_insert_with(|| record.node.export.clone());
+            }
+            for handle in state.handles.values() {
+                if let Some(node) = &handle.node {
+                    seen.entry(node.export.root)
+                        .or_insert_with(|| node.export.clone());
+                }
+            }
+            seen.into_values().collect()
+        };
+        let mut first = None;
+        for export in &exports {
+            if let Err(error) = export.backend.syncfs() {
+                first.get_or_insert(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     fn readdir<F>(
