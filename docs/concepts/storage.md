@@ -117,6 +117,30 @@ be established. This prevents older runners from silently replacing files.
 REST copy-out currently extracts with overwrite enabled and does not enforce
 `CopyOptions::no_overwrite()`.
 
+## Box archive format
+
+A `.boxlite` export is a zstd-compressed tar archive. The first member must be a
+file-content `manifest.json` entry (at most 1 MiB on both export and import) so
+a streaming reader can validate the manifest before creating the extraction
+directory or unpacking any payload. Version 8 archives carry full VM memory and device state checkpoints and require
+`memory_checkpoint` metadata; versions 1–7 omit it. (While `MAX_SUPPORTED_VERSION`
+remains 7, public box import still rejects version 8 archives.)
+
+`memory_checkpoint` records `memory_size_bytes`, lowercase `engine` (e.g.
+`"libkrun"`), checkpoint `platform`, `container_id`, `vmstate_checksum`,
+`vmstate_size_bytes`, and `guest_rootfs_checksum`, plus an optional
+`outbound_disabled` flag (defaulting to `false`). The version 8 payload includes
+`vmstate.krun` and `guest-rootfs.ext4` alongside the container disk.
+
+`vmstate_checksum` uses a 64 KiB block-aligned canonical sparse digest
+(`sparse-sha256:<hex>`): it hashes the domain prefix
+`boxlite-sparse-sha256-v1\0`, the little-endian `u64` logical file length, and
+each non-zero 64 KiB block (`offset (u64 LE) || len (u32 LE) || bytes`, where an
+unaligned trailing block encodes its actual byte length), skipping all-zero
+blocks so sparse files with holes and solid zero-filled files of the same
+length produce identical digests. `container_disk_checksum` and
+`guest_rootfs_checksum` use `sha256:<hex>`.
+
 ## Home directory
 
 BoxLite keeps boxes, images, and its database under `~/.boxlite` by default. The directory's
