@@ -74,6 +74,30 @@ describe('JobService direct CREATE_BOX creation', () => {
   })
 })
 
+describe('JobService direct CREATE_BOX requeue', () => {
+  it('returns the requeued IN_PROGRESS job to PENDING with startedAt cleared', async () => {
+    const query = jest.fn().mockResolvedValue([[{ id: 'job-1' }], 1])
+    const service = new JobService({ query } as any, {} as any, {} as any, {} as any)
+
+    await expect(service.requeueDirectCreateJob('job-1', 'runner-1')).resolves.toBe(true)
+
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][1]).toEqual(['job-1', 'runner-1', expect.any(Date)])
+    const sql = query.mock.calls[0][0] as string
+    expect(sql).toContain("status='PENDING'")
+    expect(sql).toContain('"startedAt"=NULL')
+    expect(sql).toContain("j.status='IN_PROGRESS'")
+    expect(sql).toContain('j."runnerId"=$2')
+  })
+
+  it('reports nothing requeued when the job left IN_PROGRESS', async () => {
+    const query = jest.fn().mockResolvedValue([[], 0])
+    const service = new JobService({ query } as any, {} as any, {} as any, {} as any)
+
+    await expect(service.requeueDirectCreateJob('job-1', 'runner-1')).resolves.toBe(false)
+  })
+})
+
 describe('JobService creation diagnostics', () => {
   it('logs the job, runner, resource and database code without logging its payload', async () => {
     const failure = Object.assign(new Error('insert failed'), {

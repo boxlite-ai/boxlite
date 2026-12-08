@@ -1981,13 +1981,16 @@ registers the job ID and starts it in the background before answering 202. Every
 job type, checkpoint recovery, unsupported runners, and the disabled configuration keep
 `PENDING` insertion, Redis notification and long-poll claiming.
 
-The direct POST is not retried by the API. A rejection the runner provably did not act
-on — a status other than 202, or a connection it never accepted — fails the job through
-the normal completion path, which frees the box's incomplete-job slot at once so the
-create can be retried. A timeout or reset after the request left the API is ambiguous:
-the runner may already be executing, so the job is left `IN_PROGRESS` for the stale-job
-sweep or runner recovery rather than risk a second native Create. A running runner
-deduplicates repeats by job ID and re-sends only an
+The direct POST is not retried by the API. A rejection the runner answered — a status
+other than 202 — fails the job through the normal completion path, which frees the box's
+incomplete-job slot at once so the create can be retried. A connection that can never be
+established — refused, unresolvable, unroutable, or a failed TLS handshake — is a network
+failure the runner provably saw nothing of: the job returns to `PENDING` with a warn log
+(`box.direct_create_fallback`) and the normal Redis notification, so the long-poll chain
+takes it over when the runner is reachable again. A timeout or reset after the request
+left the API is ambiguous: the runner may already be executing, so the job is left
+`IN_PROGRESS` for the stale-job sweep or runner recovery rather than risk a second native
+Create. A running runner deduplicates repeats by job ID and re-sends only an
 unconfirmed terminal callback without repeating native Create; that cache is
 process-local and bounded, and a runner restart falls back to the existing `IN_PROGRESS`
 replay. A runner that has already begun shutting down answers 503 and never starts the

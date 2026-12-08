@@ -27,6 +27,28 @@ import { RunnerState } from '../enums/runner-state.enum'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 /**
+ * Connection-establishment failures: the HTTP exchange never started, so the runner
+ * provably holds no state for the job and the long-poll chain can take it over safely.
+ * Response-phase failures (ECONNABORTED request timeout, ECONNRESET) stay ambiguous —
+ * the runner may already be executing, and the polled path does not deduplicate by job
+ * ID, so requeueing them could start the work twice.
+ */
+const DIRECT_CREATE_UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EPROTO',
+])
+
+type DirectCreateDispatchOutcome =
+  | { kind: 'accepted' }
+  | { kind: 'rejected'; message: string; cause: unknown }
+  | { kind: 'unreachable'; code: string; message: string; cause: unknown }
+  | { kind: 'unknown'; cause: unknown }
+
+/**
  * RunnerAdapterV2 implements RunnerAdapter for v2 runners.
  * Instead of making direct API calls to the runner, it creates jobs in the database
  * that the v2 runner polls and processes asynchronously.
@@ -202,17 +224,52 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   }
 
   /**
-   * Posts a fresh CREATE_BOX to the runner. When the runner provably did not act on
-   * it — it answered with a status other than 202, or the connection was never
-   * accepted — the job is failed through normal completion handling, which frees the
-   * box's incomplete-job slot at once. A timeout or reset after the request left this
-   * process is ambiguous: the runner may already be executing, so the job stays
-   * IN_PROGRESS for the stale-job sweep or runner recovery.
+   * Posts a fresh CREATE_BOX to the runner. A rejection the runner answered — a status
+   * other than 202 — fails the job through normal completion handling, which frees the
+   * box's incomplete-job slot at once. A connection that could never be established is
+   * a network failure the runner provably saw nothing of: the job falls back to the
+   * long-poll chain with a warn log. A timeout or reset after the request left this
+   * process is ambiguous — the runner may already be executing, and the polled path
+   * does not deduplicate by job ID — so the job stays IN_PROGRESS for the stale-job
+   * sweep or runner recovery.
    */
   private async dispatchDirectCreate(job: Job): Promise<void> {
     const outcome = await this.postDirectCreate(job)
-    if (!outcome) return
-    if (outcome.rejected) {
+    if (outcome.kind === 'accepted') return
+    if (outcome.kind === 'unreachable') {
+      const requeued = await this.jobService
+        .requeueDirectCreateJob(job.id, this.runner.id)
+        .catch((error) => {
+          this.logger.warn(
+            {
+              event: 'box.direct_create_fallback',
+              jobId: job.id,
+              runnerId: this.runner.id,
+              code: outcome.code,
+              err: error,
+            },
+            `Could not requeue the unreachable job ${job.id}`,
+          )
+          return false
+        })
+      if (!requeued) {
+        throw new Error(`Direct CREATE_BOX dispatch failed for job ${job.id} on runner ${this.runner.id}`, {
+          cause: outcome.cause,
+        })
+      }
+      this.logger.warn(
+        {
+          event: 'box.direct_create_fallback',
+          jobId: job.id,
+          runnerId: this.runner.id,
+          code: outcome.code,
+        },
+        `Direct CREATE_BOX unreachable; job ${job.id} fell back to the long-poll chain`,
+      )
+      await this.jobService.notifyRunner(job.runnerId, job.id)
+      return
+    }
+    if (outcome.kind === 'rejected') {
       await this.jobService
         .updateJobStatus(job.id, JobStatus.FAILED, outcome.message)
         .catch((error) => this.logger.warn(`Could not fail the unaccepted job ${job.id}: ${error}`))
@@ -222,9 +279,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     })
   }
 
-  private async postDirectCreate(
-    job: Job,
-  ): Promise<{ rejected: boolean; message: string; cause: unknown } | undefined> {
+  private async postDirectCreate(job: Job): Promise<DirectCreateDispatchOutcome> {
     try {
       const response = await axios.post(
         `${this.runner.apiUrl!.replace(/\/+$/, '')}/internal/jobs/${encodeURIComponent(job.id)}/direct-create`,
@@ -234,17 +289,20 @@ export class RunnerAdapterV2 implements RunnerAdapter {
           timeout: 10_000,
         },
       )
-      if (response.status === 202) return undefined
+      if (response.status === 202) return { kind: 'accepted' }
       const message = `Runner returned HTTP ${response.status}`
-      return { rejected: true, message, cause: new Error(message) }
+      return { kind: 'rejected', message, cause: new Error(message) }
     } catch (error) {
-      if (axios.isAxiosError(error) && (error.response !== undefined || error.code === 'ECONNREFUSED')) {
-        const message = error.response
-          ? `Runner returned HTTP ${error.response.status}`
-          : `Runner refused the connection (${error.code})`
-        return { rejected: true, message, cause: error }
+      if (axios.isAxiosError(error) && error.response !== undefined) {
+        const message = `Runner returned HTTP ${error.response.status}`
+        return { kind: 'rejected', message, cause: error }
       }
-      return { rejected: false, message: 'dispatch outcome unknown', cause: error }
+      const code = axios.isAxiosError(error) ? (error.code ?? '') : ''
+      if (DIRECT_CREATE_UNREACHABLE_CODES.has(code)) {
+        const message = `Runner unreachable (${code})`
+        return { kind: 'unreachable', code, message, cause: error }
+      }
+      return { kind: 'unknown', cause: error }
     }
   }
 

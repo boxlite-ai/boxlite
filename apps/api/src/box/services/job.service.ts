@@ -137,6 +137,28 @@ export class JobService {
     })
   }
 
+  /**
+   * Requeues a direct-created CREATE_BOX whose dispatch provably never reached the
+   * runner: IN_PROGRESS returns to PENDING with startedAt cleared, so the long-poll
+   * chain can claim it again. Returns false when the job is no longer IN_PROGRESS on
+   * this runner and must not be requeued.
+   */
+  async requeueDirectCreateJob(jobId: string, runnerId: string): Promise<boolean> {
+    const [rows] = (await this.jobRepository.query(
+      `UPDATE job AS j
+       SET status='PENDING',
+           "startedAt"=NULL,
+           "updatedAt"=$3,
+           version=j.version+1
+       WHERE j.id=$1
+         AND j."runnerId"=$2
+         AND j.status='IN_PROGRESS'
+       RETURNING j.id`,
+      [jobId, runnerId, new Date()],
+    )) as [Job[], number]
+    return rows.length > 0
+  }
+
   async findOne(jobId: string): Promise<Job | null> {
     return this.jobRepository.findOneBy({ id: jobId })
   }

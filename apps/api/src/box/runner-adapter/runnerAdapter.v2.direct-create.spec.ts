@@ -4,6 +4,7 @@
  */
 
 import axios from 'axios'
+import { Logger } from '@nestjs/common'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
 import { RunnerState } from '../enums/runner-state.enum'
@@ -40,6 +41,7 @@ function makeAdapter(
     updateJobStatus: jest.fn().mockResolvedValue(job),
     updateRunnerJobStatus: jest.fn(),
     pollJobs: jest.fn(),
+    requeueDirectCreateJob: jest.fn().mockResolvedValue(true),
   }
   const jobRepository = { findOne: jest.fn(), manager: { transaction: jest.fn() } }
   const adapter = new RunnerAdapterV2({} as any, jobRepository as any, jobService as any)
@@ -229,11 +231,6 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
       }),
       /HTTP 503/,
     ],
-    [
-      'a refused connection',
-      Object.assign(new Error('connect ECONNREFUSED'), { isAxiosError: true, code: 'ECONNREFUSED' }),
-      /ECONNREFUSED/,
-    ],
   ])('fails the unaccepted job through completion handling on %s', async (_label, failure, expected) => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
@@ -250,13 +247,14 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(jobService.notifyRunner).not.toHaveBeenCalled()
   })
 
-  it('keeps the job in progress when the dispatch outcome is unknown', async () => {
+  it.each([
+    ['a request timeout', 'ECONNABORTED'],
+    ['a mid-flight connection reset', 'ECONNRESET'],
+  ])('keeps the job in progress when %s leaves the outcome unknown', async (_label, code) => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
-    // The request left this process before timing out: the runner may be executing.
-    post.mockRejectedValue(
-      Object.assign(new Error('timeout of 10000ms exceeded'), { isAxiosError: true, code: 'ECONNABORTED' }),
-    )
+    // The request left this process before the answer arrived: the runner may be executing.
+    post.mockRejectedValue(Object.assign(new Error(`${code} after the request was sent`), { isAxiosError: true, code }))
 
     await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
       `Direct CREATE_BOX dispatch failed for job ${jobId}`,
@@ -264,6 +262,78 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
 
     expect(jobService.updateJobStatus).not.toHaveBeenCalled()
     expect(jobService.updateRunnerJobStatus).not.toHaveBeenCalled()
+    expect(jobService.requeueDirectCreateJob).not.toHaveBeenCalled()
+    expect(jobService.notifyRunner).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a refused connection', 'ECONNREFUSED'],
+    ['an unresolvable runner host', 'ENOTFOUND'],
+    ['an unroutable runner host', 'EHOSTUNREACH'],
+    ['a failed TLS handshake', 'EPROTO'],
+  ])('falls back to the long-poll chain when the connection cannot be established on %s', async (_label, code) => {
+    const { adapter, jobService } = makeAdapter()
+    await initDirectRunner(adapter)
+    post.mockRejectedValue(Object.assign(new Error(`connect ${code}`), { isAxiosError: true, code }))
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+
+    await adapter.createBox({ id: 'box-1' } as any, 'alpine')
+
+    expect(jobService.requeueDirectCreateJob).toHaveBeenCalledWith(jobId, 'runner-1')
+    expect(jobService.notifyRunner).toHaveBeenCalledWith('runner-1', jobId)
+    expect(jobService.updateJobStatus).not.toHaveBeenCalled()
+    expect(jobService.updateRunnerJobStatus).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'box.direct_create_fallback',
+        jobId,
+        runnerId: 'runner-1',
+        code,
+      }),
+      expect.stringContaining('long-poll'),
+    )
+    warn.mockRestore()
+  })
+
+  it('fails the create when the requeue loses the job to another transition', async () => {
+    const { adapter, jobService } = makeAdapter()
+    await initDirectRunner(adapter)
+    post.mockRejectedValue(
+      Object.assign(new Error('connect ECONNREFUSED'), { isAxiosError: true, code: 'ECONNREFUSED' }),
+    )
+    jobService.requeueDirectCreateJob.mockResolvedValue(false)
+
+    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
+      `Direct CREATE_BOX dispatch failed for job ${jobId}`,
+    )
+
+    expect(jobService.notifyRunner).not.toHaveBeenCalled()
+    expect(jobService.updateJobStatus).not.toHaveBeenCalled()
+  })
+
+  it('fails the create when the requeue itself fails', async () => {
+    const { adapter, jobService } = makeAdapter()
+    await initDirectRunner(adapter)
+    post.mockRejectedValue(
+      Object.assign(new Error('connect ECONNREFUSED'), { isAxiosError: true, code: 'ECONNREFUSED' }),
+    )
+    jobService.requeueDirectCreateJob.mockRejectedValue(new Error('database unavailable'))
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+
+    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
+      `Direct CREATE_BOX dispatch failed for job ${jobId}`,
+    )
+
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'box.direct_create_fallback',
+        jobId,
+        runnerId: 'runner-1',
+        err: expect.any(Error),
+      }),
+      expect.stringContaining('Could not requeue'),
+    )
+    warn.mockRestore()
   })
 
   it('still reports the dispatch failure when the job cannot be failed', async () => {
