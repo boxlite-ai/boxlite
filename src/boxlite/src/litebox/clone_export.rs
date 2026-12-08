@@ -43,6 +43,11 @@ impl BoxImpl {
         .map_err(|error| BoxliteError::Internal(format!("copy options task: {error}")))?
     }
 
+    /// Refuse a copy that cannot boot before the caller changes any disk.
+    async fn check_copy_options(&self) -> BoxliteResult<()> {
+        self.options_for_copy().await.map(drop)
+    }
+
     pub(crate) async fn clone_box(
         &self,
         options: crate::runtime::options::CloneOptions,
@@ -61,6 +66,7 @@ impl BoxImpl {
     ///
     /// Copy the running box's top layer under quiesce, or fork the disk of a stopped box.
     /// Then create N thin overlays and provision each clone with its layer dependency.
+    /// A copy that cannot boot is refused before any disk changes.
     pub(crate) async fn clone_boxes(
         &self,
         _options: crate::runtime::options::CloneOptions,
@@ -95,6 +101,10 @@ impl BoxImpl {
                 )));
             }
 
+            // A copy that cannot boot is refused here, before the fork: a
+            // refused copy leaves no base layer behind.
+            self.check_copy_options().await?;
+
             let layer = self
                 .with_operation(async {
                     let status = self.state.read().status;
@@ -128,9 +138,10 @@ impl BoxImpl {
             let shared_container = layer.disk_info.to_path_buf();
 
             let container_vsize = layer.disk_info.container_disk_bytes;
-            // Before any staging directory exists: once one does, a caller that
-            // gives up must still get its clone, so nothing may await between
-            // staging and provisioning.
+            // Thaw commits state during a running box's capture, so a copy takes
+            // the options read after it. Before any staging directory exists:
+            // once one does, a caller that gives up must still get its clone, so
+            // nothing may await between staging and provisioning.
             let copy_options = self.options_for_copy().await?;
 
             // Phase B: Create N container overlay headers (VM is resumed, fast).
@@ -391,10 +402,16 @@ fn do_export_finalize(
 
 #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
 mod tests {
+    use std::path::PathBuf;
+
+    use boxlite_shared::errors::BoxliteError;
+
+    use crate::disk::Qcow2Helper;
+    use crate::disk::constants::filenames as disk_filenames;
     use crate::litebox::mounts::MountOptions;
     use crate::litebox::mounts::tests::Fixture;
     use crate::litebox::state::BoxStatus;
-    use crate::runtime::options::MountSpec;
+    use crate::runtime::options::{CloneOptions, MountSpec, VolumeSpec};
 
     #[tokio::test]
     async fn a_copy_boots_with_the_mounts_the_box_boots_with() {
@@ -440,5 +457,50 @@ mod tests {
             1,
             "the box's own configuration stays as created"
         );
+    }
+
+    #[tokio::test]
+    async fn a_clone_refused_by_its_mounts_leaves_no_base_disk() {
+        let cloud_root = tempfile::tempdir_in("/tmp").unwrap();
+        let fx = Fixture::with_legacy_volumes(
+            BoxStatus::Stopped,
+            vec![VolumeSpec::cloud_bind_mount(
+                cloud_root.path().to_str().unwrap(),
+                "/cloud",
+                "team",
+                true,
+            )],
+        );
+        let disks = fx.config.box_home.join("disks");
+        let container = disks.join(disk_filenames::CONTAINER_DISK);
+        Qcow2Helper::create_disk(&container, true).unwrap();
+        fx.runtime
+            .box_manager
+            .store()
+            .update_mounts(fx.id.as_str(), |mounts| {
+                mounts.declare(MountOptions {
+                    source: PathBuf::new(),
+                    target: "/work".into(),
+                    read_only: false,
+                    managed_volume: Some("data".into()),
+                    sub_path: Some("team/backend".into()),
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let error = fx
+            .handle()
+            .clone_boxes(CloneOptions::default(), 1, Vec::new())
+            .await
+            .err()
+            .expect("the clone is refused");
+        assert!(matches!(error, BoxliteError::InvalidState(_)), "{error}");
+        // The refusal came before the fork: no base layer was published for
+        // the source box, and nothing references one.
+        let published = std::fs::read_dir(fx.runtime.layout.bases_dir())
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(published, 0);
     }
 }

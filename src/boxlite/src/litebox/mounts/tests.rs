@@ -43,6 +43,11 @@ impl Fixture {
         Self::with_options(status, |options| options.mounts = mounts)
     }
 
+    /// A native box with its locks allocated, created with legacy `volumes`.
+    pub(crate) fn with_legacy_volumes(status: BoxStatus, volumes: Vec<VolumeSpec>) -> Self {
+        Self::with_options(status, |options| options.volumes = volumes)
+    }
+
     /// A native box with its locks allocated, created with the options that
     /// `customize` sets on the defaults.
     fn with_options(status: BoxStatus, customize: impl FnOnce(&mut BoxOptions)) -> Self {
@@ -572,14 +577,15 @@ async fn a_volume_sub_path_validates_symlinks_existence_and_promotes_legacy_boot
 #[tokio::test]
 async fn a_sub_path_mount_cannot_boot_beside_a_cloud_volume_of_a_legacy_box() {
     let cloud_root = tempfile::tempdir_in("/tmp").unwrap();
-    let fx = Fixture::with_options(BoxStatus::Stopped, |options| {
-        options.volumes = vec![VolumeSpec::cloud_bind_mount(
+    let fx = Fixture::with_legacy_volumes(
+        BoxStatus::Stopped,
+        vec![VolumeSpec::cloud_bind_mount(
             cloud_root.path().to_str().unwrap(),
             "/cloud",
             "team",
             true,
-        )];
-    });
+        )],
+    );
     let volumes = &fx.runtime.local_volume_store;
     let volume = volumes.create(Some("data")).unwrap();
     std::fs::create_dir_all(volumes.payload_dir(&volume.id).join("team/backend")).unwrap();
