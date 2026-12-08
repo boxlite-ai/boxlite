@@ -3,9 +3,7 @@ use crate::experimental::ExperimentalFeatures;
 use crate::images::{ImageDiskManager, ImageManager};
 use crate::litebox::box_impl::{BoxEvent, BoxRun};
 use crate::litebox::config::BoxConfig;
-use crate::litebox::{
-    BoxManager, BoxWatcher, LiteBox, LocalSnapshotBackend, RecoveredWatchers, SharedBoxImpl,
-};
+use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
 use crate::lock::{FileLockManager, LockGuard, LockManager, Locker};
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsStorage};
 use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
@@ -24,15 +22,15 @@ use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-fn litebox_from_impl(box_impl: SharedBoxImpl) -> LiteBox {
-    // A recovered facade shares the watcher already armed during startup.
-    box_impl.arm_watcher(None);
+fn litebox_from_impl(box_impl: SharedBoxImpl) -> BoxliteResult<LiteBox> {
+    // Startup recovery, fresh boot and handle handout share one watcher per run.
+    box_impl.watch_running_box()?;
 
     let box_backend: Arc<dyn crate::runtime::backend::BoxBackend> = box_impl.clone();
     let network_backend: Arc<dyn crate::runtime::backend::BoxNetworkBackend> = box_impl.clone();
     let snapshot_backend: Arc<dyn crate::runtime::backend::SnapshotBackend> =
         Arc::new(LocalSnapshotBackend::new(box_impl));
-    LiteBox::new(box_backend, network_backend, snapshot_backend)
+    Ok(LiteBox::new(box_backend, network_backend, snapshot_backend))
 }
 
 /// Record that the box's main command is over, taking its exit code from the
@@ -120,6 +118,7 @@ pub struct RuntimeImpl {
     /// Acquire this BEFORE accessing box_manager/image_manager
     /// when you need atomicity across multiple operations.
     pub(crate) sync_state: RwLock<SynchronizedState>,
+    pub(crate) watchers: Arc<crate::litebox::BoxWatchers>,
 
     // ========================================================================
     // COORDINATION REQUIRED: Acquire sync_state lock for multi-step operations
@@ -187,7 +186,6 @@ pub struct RuntimeImpl {
 /// Acquire this when you need atomicity across multiple operations on
 /// box_manager or image_manager.
 pub struct SynchronizedState {
-    recovered_watchers: RecoveredWatchers,
     /// Cache of active BoxImpl instances by ID.
     /// Uses Weak to allow automatic cleanup when all handles are dropped.
     active_boxes_by_id: HashMap<BoxID, Weak<crate::litebox::box_impl::BoxImpl>>,
@@ -389,8 +387,8 @@ impl RuntimeImpl {
             sync_state: RwLock::new(SynchronizedState {
                 active_boxes_by_id: HashMap::new(),
                 active_boxes_by_name: HashMap::new(),
-                recovered_watchers: RecoveredWatchers::new(),
             }),
+            watchers: Default::default(),
             box_manager,
             local_volume_store,
             image_manager,
@@ -413,10 +411,11 @@ impl RuntimeImpl {
         tracing::debug!("initialized runtime");
 
         // Recover boxes from database
-        let watchers = inner.recover_boxes()?;
-        let mut sync = inner.sync_state.write().unwrap();
-        sync.recovered_watchers = BoxWatcher::spawn_recovered(watchers)?;
-        drop(sync);
+        for (bx, shim) in inner.recover_boxes()? {
+            inner
+                .watchers
+                .arm(&bx, &bx.state.read(), None, Some(shim))?;
+        }
 
         Ok(inner)
     }
@@ -573,7 +572,7 @@ impl RuntimeImpl {
             .boxes_created
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        Ok((litebox_from_impl(box_impl), true))
+        Ok((litebox_from_impl(box_impl)?, true))
     }
 
     /// Adopt a box found either by the initial lookup or duplicate-create recovery.
@@ -585,7 +584,7 @@ impl RuntimeImpl {
     ) -> BoxliteResult<(LiteBox, bool)> {
         Self::check_options_compatibility(requested, &config)?;
         let (box_impl, _) = self.get_or_create_box_impl(config, state);
-        Ok((litebox_from_impl(box_impl), false))
+        Ok((litebox_from_impl(box_impl)?, false))
     }
 
     /// Reject reuse when the request disagrees with the box's stored options.
@@ -668,7 +667,7 @@ impl RuntimeImpl {
                 && let Some(strong) = weak.upgrade()
             {
                 tracing::trace!(box_id = %box_id, "Found box in cache by ID");
-                return Ok(Some(litebox_from_impl(strong)));
+                return Ok(Some(litebox_from_impl(strong)?));
             }
 
             // Try as name
@@ -676,7 +675,7 @@ impl RuntimeImpl {
                 && let Some(strong) = weak.upgrade()
             {
                 tracing::trace!(name = %id_or_name, "Found box in cache by name");
-                return Ok(Some(litebox_from_impl(strong)));
+                return Ok(Some(litebox_from_impl(strong)?));
             }
         }
 
@@ -697,7 +696,7 @@ impl RuntimeImpl {
 
             let (box_impl, _) = self.get_or_create_box_impl(config, state);
             tracing::trace!(id_or_name = %id_or_name, "LiteBox created successfully");
-            return Ok(Some(litebox_from_impl(box_impl)));
+            return Ok(Some(litebox_from_impl(box_impl)?));
         }
 
         tracing::trace!(id_or_name = %id_or_name, "Box not found");
@@ -864,6 +863,7 @@ impl RuntimeImpl {
 
         // Cancel the shutdown token - marks shutdown and signals all in-flight operations
         self.shutdown_token.cancel();
+        self.watchers.reap_pending_exits();
 
         // Collect all active non-detached boxes
         let active_boxes: Vec<SharedBoxImpl> = {
@@ -947,6 +947,7 @@ impl RuntimeImpl {
             return;
         }
         self.shutdown_token.cancel();
+        self.watchers.reap_pending_exits();
         self.sync_cleanup_pending.store(false, Ordering::Release);
 
         let boxes = match self.box_manager.all_boxes(true) {
@@ -1005,8 +1006,11 @@ impl RuntimeImpl {
             if state.status != BoxStatus::Running {
                 continue;
             }
-            let Some(pid) = state.pid else { continue };
-            if !crate::util::is_process_alive(pid) {
+            let Some(run) = BoxRun::from_state(&state) else {
+                continue;
+            };
+            let pid = run.pid;
+            if self.watchers.exit_observed(&config.id, run) || !crate::util::is_process_alive(pid) {
                 continue;
             }
 
@@ -1123,42 +1127,11 @@ impl RuntimeImpl {
             .and_then(|weak| weak.upgrade())
     }
 
-    /// Wait for the lifecycle lock without keeping the runtime home or a box handle alive.
-    pub(crate) async fn observe_exit(
-        owner: &Weak<Self>,
-        id: &BoxID,
-        run: BoxRun,
-        health_checked: bool,
-    ) -> BoxliteResult<()> {
-        let Some(locker) = owner
-            .upgrade()
-            .map(|rt| rt.box_locker(id))
-            .transpose()?
-            .flatten()
-        else {
-            return Ok(());
-        };
-        let guard = LockGuard::new_async(locker.as_ref()).await;
-        let Some(rt) = owner.upgrade() else {
-            return Ok(());
-        };
-        let Some((config, state)) = rt.box_manager.box_by_id(id)? else {
-            return Ok(());
-        };
-        if state.lock_id != Some(guard.id()) {
-            return Ok(());
-        }
-        let (bx, _) = rt.get_or_create_box_impl(config, state);
-        bx.apply_admitted_observation(run, BoxEvent::Exited { health_checked }, guard)
-            .await?;
-        Ok(())
-    }
-
     pub(crate) async fn apply_box_observation(
         self: &Arc<Self>,
         id: &BoxID,
         run: BoxRun,
-        event: BoxEvent,
+        event: BoxEvent<'_>,
     ) -> BoxliteResult<Option<crate::litebox::HealthStatus>> {
         if let Some(box_impl) = self.cached_box_impl(id) {
             // The facade owns its config and state; update_box still refreshes state
@@ -1354,15 +1327,28 @@ impl RuntimeImpl {
                 // detached box's inner pid-ns tree (inner bwrap + shim + VM) —
                 // which a single-pid kill misses, since #851 stopped tying
                 // detached boxes to the launcher's lifetime.
-                if let Some(pid) = state.pid {
+                let run = BoxRun::from_state(&state);
+                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
+                let stopped = if observed.is_some() {
+                    crate::jailer::reap_box(id);
+                    true
+                } else if let Some(pid) = state.pid {
                     tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
                     let mut handler = ShimHandler::from_pid(pid, config.id.clone());
-                    let _ = handler.stop();
-                }
+                    handler.stop().is_ok()
+                } else {
+                    false
+                };
                 // Update status to stopped and save
                 state.set_status(BoxStatus::Stopped);
                 state.set_pid(None);
                 self.box_manager.save_box(id, &state)?;
+                if let Some(run) = observed {
+                    self.watchers.reap_committed_exit(id, run);
+                }
+                if stopped && let Some(run) = run {
+                    self.watchers.cancel(id, run);
+                }
             } else {
                 // Non-force mode: error on active box
                 return Err(BoxliteError::InvalidState(format!(
@@ -1628,7 +1614,9 @@ impl RuntimeImpl {
     }
 
     /// Recover boxes from persistent storage on runtime startup.
-    fn recover_boxes(self: &Arc<Self>) -> BoxliteResult<Vec<BoxWatcher>> {
+    fn recover_boxes(
+        self: &Arc<Self>,
+    ) -> BoxliteResult<Vec<(SharedBoxImpl, crate::util::PidRecord)>> {
         use crate::util::PidFileReader;
 
         // Check for system reboot and reset active boxes
@@ -1837,9 +1825,8 @@ impl RuntimeImpl {
                 self.box_manager.save_box(box_id, &state)?;
             }
             if let Some(shim) = shim {
-                let started_at = state.started_at;
                 let (bx, _) = self.get_or_create_box_impl(config, state);
-                watchers.push(BoxWatcher::new(&bx, shim, started_at, None));
+                watchers.push((bx, shim));
             }
         }
 
@@ -1989,17 +1976,7 @@ impl RuntimeImpl {
         // Create new BoxImpl and cache in both maps
         // Pass a child token so box can be cancelled independently or via runtime shutdown
         let box_token = self.shutdown_token.child_token();
-        let recovered = sync.recovered_watchers.get(&box_id).filter(|(run, task)| {
-            !task.is_finished()
-                && state.status == BoxStatus::Running
-                && state.pid == Some(run.pid)
-                && state.started_at == run.started_at
-        });
-        let mut box_impl = BoxImpl::new(config, state, Arc::clone(self), box_token);
-        if let Some((_, task)) = recovered {
-            box_impl.use_recovered_watcher(task.clone());
-        }
-        let box_impl = Arc::new(box_impl);
+        let box_impl = Arc::new(BoxImpl::new(config, state, Arc::clone(self), box_token));
         let weak = Arc::downgrade(&box_impl);
 
         sync.active_boxes_by_id.insert(box_id.clone(), weak.clone());
@@ -2019,7 +1996,6 @@ impl RuntimeImpl {
     /// new handles from runtime.get() will get a fresh BoxImpl.
     pub(crate) fn invalidate_box_impl(&self, box_id: &BoxID, box_name: Option<&str>) {
         let mut sync = self.sync_state.write().unwrap();
-        sync.recovered_watchers.remove(box_id);
         sync.active_boxes_by_id.remove(box_id);
         if let Some(name) = box_name {
             sync.active_boxes_by_name.remove(name);
@@ -2315,6 +2291,7 @@ impl Drop for RuntimeImpl {
         // The synchronous path also retries cleanup deferred by a busy box.
         // shutdown_sync() logs per-box when it actually stops something.
         self.shutdown_sync();
+        self.watchers.runtime_dropped.cancel();
     }
 }
 

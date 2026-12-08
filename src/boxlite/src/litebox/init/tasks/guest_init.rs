@@ -307,6 +307,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    mod watcher_health;
+
     fn limits_for(cpus: Option<f64>, memory_mib: Option<u32>, cap: Option<u64>) -> (i64, u64, i64) {
         let mut options = BoxOptions {
             cpus,
@@ -381,6 +383,7 @@ mod tests {
         version: &'static str,
         safe_managed_volume_sub_path: bool,
         records_boot_mounts: bool,
+        ping_calls: Arc<std::sync::atomic::AtomicUsize>,
         guest_init_calls: Arc<std::sync::Mutex<usize>>,
         container_init_calls: Arc<std::sync::Mutex<usize>>,
         container_mounts: Arc<std::sync::Mutex<Vec<boxlite_shared::BindMount>>>,
@@ -404,6 +407,8 @@ mod tests {
             &self,
             _: tonic::Request<boxlite_shared::PingRequest>,
         ) -> Result<tonic::Response<boxlite_shared::PingResponse>, tonic::Status> {
+            self.ping_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(tonic::Response::new(boxlite_shared::PingResponse {
                 version: self.version.to_string(),
                 safe_managed_volume_sub_path: self.safe_managed_volume_sub_path,
@@ -531,6 +536,7 @@ mod tests {
             version,
             safe_managed_volume_sub_path,
             records_boot_mounts: true,
+            ping_calls: Arc::default(),
             guest_init_calls: Arc::new(std::sync::Mutex::new(0)),
             container_init_calls: Arc::new(std::sync::Mutex::new(0)),
             container_mounts: Arc::new(std::sync::Mutex::new(Vec::new())),

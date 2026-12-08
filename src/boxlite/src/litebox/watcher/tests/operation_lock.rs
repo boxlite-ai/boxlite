@@ -44,16 +44,66 @@ async fn watched_box_with_policy(removes: bool) -> (tempfile::TempDir, Arc<BoxIm
         runtime.box_manager.save_box(bx.id(), &state).unwrap();
         state.started_at
     };
-    let watcher = BoxWatcher::new(
-        &bx,
-        crate::util::PidRecord {
-            pid,
-            start_time: None,
-        },
-        started_at,
-        None,
-    );
+    let locker = runtime
+        .lock_manager
+        .retrieve(bx.state.read().lock_id.unwrap())
+        .unwrap();
+    let watcher = BoxWatcher::new(&bx, BoxRun { pid, started_at }, None, locker, None);
     (home, bx, watcher)
+}
+
+#[tokio::test]
+async fn watcher_registration_on_a_closed_scheduler_returns_and_clears_the_entry() {
+    let (_home, bx, _) = watched_box().await;
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let caller = bx.clone();
+    let worker = std::thread::spawn(move || {
+        let scheduler = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let closed = scheduler.handle().clone();
+        drop(scheduler);
+        let _entered = closed.enter();
+        caller.watch_running_box().unwrap();
+        done.send(()).unwrap();
+    });
+
+    timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("watcher registration deadlocked on the closed scheduler")
+        .expect("registration thread exited before reporting");
+    worker.join().unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !bx.runtime.watchers.registry.lock().runs.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the exited shim must release the watcher entry");
+    assert_eq!(
+        bx.runtime.box_manager.update_box(bx.id()).unwrap().status,
+        BoxStatus::Stopped
+    );
+}
+
+#[tokio::test]
+async fn watcher_executor_shuts_down_with_the_native_runtime() {
+    let (_home, bx, _) = watched_box().await;
+    bx.watch_running_box().unwrap();
+    let executor = bx
+        .runtime
+        .watchers
+        .registry
+        .lock()
+        .executor
+        .clone()
+        .unwrap();
+    let parked = executor.spawn(std::future::pending::<()>());
+    bx.runtime.shutdown(None).await.unwrap();
+    let stopped = timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("watcher worker is still running");
+    assert!(stopped.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -66,7 +116,7 @@ async fn cached_health_observation_reads_only_admission_state() {
         .runtime
         .apply_box_observation(
             bx.id(),
-            watcher.observed_run(),
+            watcher.run,
             BoxEvent::Health {
                 healthy: true,
                 retries: 0,
@@ -89,7 +139,7 @@ async fn cached_health_observation_retries_missing_lock() {
         .runtime
         .apply_box_observation(
             bx.id(),
-            watcher.observed_run(),
+            watcher.run,
             BoxEvent::Health {
                 healthy: true,
                 retries: 3,
@@ -112,7 +162,7 @@ async fn cached_health_observation_retries_missing_lock() {
         .runtime
         .apply_box_observation(
             bx.id(),
-            watcher.observed_run(),
+            watcher.run,
             BoxEvent::Health {
                 healthy: true,
                 retries: 3,
@@ -138,6 +188,7 @@ async fn watcher_health_ticks_resume_after_missing_lock() {
     let (_home, bx, mut watcher) = watched_box().await;
     // Keep the real process monitor alive while exercising the health arm.
     watcher.shim.pid = std::process::id();
+    watcher.run.pid = watcher.shim.pid;
     let lock_id = {
         let mut state = bx.state.write();
         state.pid = Some(watcher.shim.pid);
@@ -148,16 +199,10 @@ async fn watcher_health_ticks_resume_after_missing_lock() {
     // A listening socket with no server cannot answer Ping; the production
     // probe's timeout supplies a failed check without a VM or a fake report.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(format!(
-        "http://{}",
-        listener.local_addr().unwrap()
-    ))
-    .unwrap()
-    .connect_lazy();
     let interval = Duration::from_secs(1);
     let check_timeout = Duration::from_millis(10);
     watcher.health = Some(HealthProbe::new(
-        GuestInterface::new(channel),
+        BoxTransport::tcp(listener.local_addr().unwrap().port()),
         HealthCheckOptions {
             interval,
             timeout: check_timeout,
@@ -217,7 +262,7 @@ async fn uncached_health_observation_loads_facade_and_admission_state() {
         .runtime
         .apply_box_observation(
             bx.id(),
-            watcher.observed_run(),
+            watcher.run,
             BoxEvent::Health {
                 healthy: true,
                 retries: 0,
@@ -242,7 +287,7 @@ async fn cached_health_observation_drops_deleted_box() {
         .runtime
         .apply_box_observation(
             bx.id(),
-            watcher.observed_run(),
+            watcher.run,
             BoxEvent::Health {
                 healthy: true,
                 retries: 0,
@@ -254,6 +299,46 @@ async fn cached_health_observation_drops_deleted_box() {
     assert!(health.is_none());
     // After admission fails, confirm the row is gone before dropping the event.
     assert_eq!(store.read_counts(), (1, 2));
+}
+
+#[tokio::test]
+async fn watcher_leaves_child_waitable_while_stop_owns_admission() {
+    let (_home, bx, mut watcher) = watched_box().await;
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    let lock = bx
+        .runtime
+        .lock_manager
+        .retrieve(bx.state.read().lock_id.unwrap())
+        .unwrap();
+    let admission = LockGuard::new_async(lock.as_ref()).await;
+    {
+        let mut state = bx.state.write();
+        state.pid = Some(pid);
+        bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    }
+    watcher.shim.pid = pid;
+    watcher.run.pid = pid;
+    // Wait until the child is waitable, leaving the exit status for its owner.
+    // SAFETY: the OS fills info for this test's own child.
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    let mut watching = Box::pin(watcher.run());
+    assert!(futures::poll!(&mut watching).is_pending());
+    let status = child
+        .try_wait()
+        .expect("watcher reaped the child while stop owned admission");
+    assert!(status.unwrap().success());
+    drop(admission);
+    watching.await;
 }
 
 #[tokio::test]
@@ -303,11 +388,26 @@ async fn exit_cleanup_survives_dropping_all_box_handles() {
     let (_home, bx, mut watcher) = watched_box_with_policy(true).await;
     let runtime = bx.runtime.clone();
     let id = bx.id().clone();
+    let home = bx.config.box_home.clone();
+    std::fs::create_dir_all(&home).unwrap();
+    let competing = runtime.lock_manager.retrieve(watcher.locker.id()).unwrap();
+    let held = LockGuard::new(competing.as_ref());
     let weak = Arc::downgrade(&bx);
     drop(bx);
     assert!(weak.upgrade().is_none(), "watcher retained the box facade");
-    watcher.on_shim_exit().await;
+
+    let mut exit = Box::pin(watcher.on_shim_exit());
+    assert!(futures::poll!(&mut exit).is_pending());
+    assert_eq!(
+        runtime.box_manager.update_box(&id).unwrap().status,
+        BoxStatus::Running
+    );
+    assert!(home.is_dir());
+
+    drop(held);
+    timeout(Duration::from_secs(5), exit).await.unwrap();
     assert!(runtime.box_manager.box_by_id(&id).unwrap().is_none());
+    assert!(!home.exists());
     assert_eq!(
         runtime
             .runtime_metrics
@@ -322,7 +422,7 @@ async fn health_delivery_and_repeated_exit_use_the_box_facade() {
     let (_home, bx, mut watcher) = watched_box().await;
     let runtime = bx.runtime.clone();
     let id = bx.id().clone();
-    let run = watcher.observed_run();
+    let run = watcher.run;
     drop(bx);
     let health = runtime
         .apply_box_observation(
@@ -341,7 +441,7 @@ async fn health_delivery_and_repeated_exit_use_the_box_facade() {
         runtime.box_manager.update_box(&id).unwrap().status,
         BoxStatus::Running
     );
-    // A later user handle may arm another observer; duplicate exit reports are idempotent.
+    // A user handle can arrive between reports; repeated exit delivery is idempotent.
     let handle = runtime.get(id.as_str()).await.unwrap().unwrap();
     watcher.on_shim_exit().await;
     let stopped = runtime.box_manager.update_box(&id).unwrap();
@@ -352,6 +452,7 @@ async fn health_delivery_and_repeated_exit_use_the_box_facade() {
             run,
             BoxEvent::Exited {
                 health_checked: false,
+                admission: LockGuard::new_async(watcher.locker.as_ref()).await,
             },
         )
         .await
