@@ -890,6 +890,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         state: BoxState.STARTED,
         errorReason: null,
         pending: false,
+        // The rescue retires the error markers with the reason: a STARTED row
+        // carries neither a stale recoverability claim nor the control-plane
+        // words the guard matched on.
+        recoverable: false,
+        runnerReported: false,
         ...(daemonVersion ? { daemonVersion } : {}),
       })
       .where({

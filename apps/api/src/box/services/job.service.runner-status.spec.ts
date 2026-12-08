@@ -41,13 +41,13 @@ function updateRunnerJobStatus(
   return service.updateRunnerJobStatus(jobId, runnerId, status, errorMessage, resultMetadata)
 }
 
-function makeService(returnedRows: Array<Partial<Job>>, storedJob: Job | null) {
+function makeService(returnedRows: Array<Partial<Job> & { previousStatus?: JobStatus }>, storedJob: Job | null) {
   const entityManager = {
     findOne: jest.fn().mockResolvedValue(storedJob),
     save: jest.fn(async (_entity: unknown, job: Job) => job),
   }
   const jobRepository = {
-    query: jest.fn().mockResolvedValue([returnedRows, returnedRows.length]),
+    query: jest.fn().mockResolvedValue(returnedRows),
     findOneBy: jest.fn().mockResolvedValue(storedJob),
     manager: {
       transaction: jest.fn(async (callback: (manager: typeof entityManager) => Promise<unknown>) =>
@@ -117,6 +117,43 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.findOneBy).not.toHaveBeenCalled()
     expect(entityManager.findOne).not.toHaveBeenCalled()
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(updated)
+  })
+
+  // The idempotent success branch stays: a runner that retries its terminal
+  // callback still gets the row back (its 200) — but the completion was
+  // handled when the job first reached that status, so the handler is not
+  // re-run, which is exactly what the pre-update status in the CTE answers.
+  it('skips the completion handler when a callback repeats an already-terminal status', async () => {
+    const storedJob = makeJob(JobStatus.COMPLETED)
+    const retryRow = { ...makeJob(JobStatus.COMPLETED), version: 3, previousStatus: JobStatus.COMPLETED }
+    const { jobRepository, jobStateHandlerService, service } = makeService([retryRow], storedJob)
+
+    await updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.COMPLETED)
+
+    expect(jobRepository.query).toHaveBeenCalledTimes(1)
+    const [sql] = jobRepository.query.mock.calls[0]
+    expect(sql).toContain('WITH previous AS')
+    expect(sql).toContain('AS "previousStatus"')
+    expect(sql).toContain('j.status=$3')
+    expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+  })
+
+  it('invokes the completion handler once per unique transition', async () => {
+    const storedJob = makeJob(JobStatus.IN_PROGRESS)
+    const firstRow = {
+      ...makeJob(JobStatus.COMPLETED),
+      status: JobStatus.COMPLETED,
+      version: 2,
+      previousStatus: JobStatus.IN_PROGRESS,
+    }
+    const { jobRepository, jobStateHandlerService, service } = makeService([firstRow], storedJob)
+
+    await updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.COMPLETED)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+
+    jobRepository.query.mockResolvedValue([{ ...firstRow, version: 3, previousStatus: JobStatus.COMPLETED }])
+    await updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.COMPLETED)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
   })
 
   it('hides a job owned by another runner as NotFound', async () => {

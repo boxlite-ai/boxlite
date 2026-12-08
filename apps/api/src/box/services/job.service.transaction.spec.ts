@@ -44,7 +44,12 @@ function makeService(transactionalJob: Job) {
       return Promise.resolve()
     }),
   }
-  const service = new JobService(jobRepository as any, { find: async () => [] } as any, {} as any, jobStateHandlerService as any)
+  const service = new JobService(
+    jobRepository as any,
+    { find: async () => [] } as any,
+    {} as any,
+    jobStateHandlerService as any,
+  )
   return { entityManager, jobRepository, jobStateHandlerService, service }
 }
 
@@ -120,7 +125,7 @@ describe('JobService.updateJobStatus transaction boundary', () => {
     expect(lockedJob.status).toBe(JobStatus.COMPLETED)
   })
 
-  it('preserves idempotent completion handling after the transaction commits', async () => {
+  it('preserves idempotent completion bookkeeping without re-running the handler', async () => {
     const completedJob = makeJob(JobStatus.COMPLETED)
     const originalCompletedAt = completedJob.completedAt
     const { entityManager, jobStateHandlerService, service } = makeService(completedJob)
@@ -132,19 +137,22 @@ describe('JobService.updateJobStatus transaction boundary', () => {
     expect(entityManager.save).toHaveBeenCalledWith(Job, completedJob)
     expect(completedJob.completedAt).toEqual(originalCompletedAt)
     expect(completedJob.resultMetadata).toBe('{"daemonVersion":"new"}')
-    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(completedJob)
+    // A callback repeating the status the job already carries is a redelivery:
+    // its completion was handled when the job first reached it.
+    expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
   })
 
-  it('preserves the first failure time when a runner repeats a terminal report', async () => {
-    const failedJob = makeJob(JobStatus.FAILED)
-    failedJob.completedAt = new Date('2026-07-29T04:05:00.000Z')
-    const originalCompletedAt = failedJob.completedAt
-    const { service, jobStateHandlerService } = makeService(failedJob)
+  it('handles a failure once and preserves its time when a runner repeats the terminal report', async () => {
+    const job = makeJob(JobStatus.IN_PROGRESS)
+    const { service, jobStateHandlerService } = makeService(job)
 
-    await service.updateJobStatus(failedJob.id, JobStatus.FAILED, 'runner failed')
-    await service.updateJobStatus(failedJob.id, JobStatus.FAILED, 'runner failed again')
+    await service.updateJobStatus(job.id, JobStatus.FAILED, 'runner failed')
+    const firstCompletedAt = job.completedAt
+    await service.updateJobStatus(job.id, JobStatus.FAILED, 'runner failed again')
 
-    expect(failedJob.completedAt).toEqual(originalCompletedAt)
-    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
+    expect(firstCompletedAt).not.toBeNull()
+    expect(job.completedAt).toEqual(firstCompletedAt)
+    // The repeat is a redelivery: only the first transition runs the handler.
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
   })
 })

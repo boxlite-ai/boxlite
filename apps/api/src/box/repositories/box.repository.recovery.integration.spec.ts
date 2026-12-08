@@ -91,6 +91,7 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
   it('recovers a create-timeout ERROR box in the guarded statement and opens its activity', async () => {
     const box = erroredBox('timeout', {
       errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      recoverable: true,
       runnerId: '00000000-0000-4000-8000-000000000001',
     })
     await boxes.insert(box)
@@ -98,10 +99,15 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     const recovered = await repository.recoverFromCreateTimeout(box.id, '2.4.1')
 
     expect(recovered).toMatchObject({ id: box.id, state: BoxState.STARTED, pending: false, errorReason: null })
-    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+    const persisted = await boxes.findOneByOrFail({ id: box.id })
+    expect(persisted).toMatchObject({
       state: BoxState.STARTED,
       errorReason: null,
       daemonVersion: '2.4.1',
+      // The rescue retires the error markers: no stale recoverability claim
+      // outlives the STARTED transition.
+      recoverable: false,
+      runnerReported: false,
     })
     // The STARTED transition opens the usage period, so the activity row lands.
     expect(await dataSource.getRepository(BoxLastActivity).findOneBy({ boxId: box.id })).not.toBeNull()
@@ -119,12 +125,12 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
   })
 
   it('recovers a reconciliation-marked ERROR box whose CREATE_BOX job finished late', async () => {
-    // The sync error write's shape: ERROR, create intent, retryable marker
-    // pair with the words kept as the control plane's, pending cleared by the
-    // invariant.
+    // The sync error write's shape: ERROR, create intent, the words kept as
+    // the control plane's (`runnerReported` false, no recoverability claim),
+    // pending cleared by the invariant.
     const box = erroredBox('reconciliation', {
       errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
-      recoverable: true,
+      recoverable: false,
       runnerReported: false,
       runnerId: '00000000-0000-4000-8000-000000000002',
     })
@@ -133,7 +139,11 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     const recovered = await repository.recoverFromReconciliationError(box.id)
 
     expect(recovered).toMatchObject({ id: box.id, state: BoxState.STARTED, pending: false, errorReason: null })
-    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.STARTED })
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+      state: BoxState.STARTED,
+      recoverable: false,
+      runnerReported: false,
+    })
   })
 
   it('answers null for a reconciliation rescue on an error the runner reported', async () => {
@@ -153,10 +163,26 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
   })
 
+  // A gateway's JSON body records the same marker shape as any other
+  // control-plane failure — `runnerReported` false, no recoverability claim:
+  // its words are not the runner's, so a CREATE_BOX job that still finished
+  // outlives it exactly as a transport failure does.
+  it('recovers an ERROR row whose JSON failure was a gateway body, not a runner report', async () => {
+    const box = erroredBox('gateway-json', {
+      errorReason: '{"error":"bad gateway"}',
+      recoverable: false,
+      runnerReported: false,
+      runnerId: '00000000-0000-4000-8000-000000000002',
+    })
+    await boxes.insert(box)
+
+    expect(await repository.recoverFromReconciliationError(box.id)).toMatchObject({ state: BoxState.STARTED })
+  })
+
   it('answers null for a reconciliation rescue when the intent moved to destroy', async () => {
     const box = erroredBox('destroy-intent', {
       errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
-      recoverable: true,
+      recoverable: false,
       desiredState: BoxDesiredState.DESTROYED,
       runnerId: '00000000-0000-4000-8000-000000000002',
     })

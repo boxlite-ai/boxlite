@@ -557,7 +557,14 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
     expect(entityManager.createQueryBuilder).toHaveBeenCalled()
     const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
     expect(qb.set).toHaveBeenCalledWith(
-      expect.objectContaining({ state: BoxState.STARTED, errorReason: null, pending: false, daemonVersion: '2.4.1' }),
+      expect.objectContaining({
+        state: BoxState.STARTED,
+        errorReason: null,
+        pending: false,
+        recoverable: false,
+        runnerReported: false,
+        daemonVersion: '2.4.1',
+      }),
     )
     expect(qb.where).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -574,7 +581,13 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
     await repo.recoverFromCreateTimeout('box123456789')
 
     const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
-    expect(qb.set).toHaveBeenCalledWith({ state: BoxState.STARTED, errorReason: null, pending: false })
+    expect(qb.set).toHaveBeenCalledWith({
+      state: BoxState.STARTED,
+      errorReason: null,
+      pending: false,
+      recoverable: false,
+      runnerReported: false,
+    })
   })
 })
 
@@ -605,12 +618,12 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
     expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(box, expect.objectContaining({ state: BoxState.ERROR }))
   })
 
-  // The guard is the recovery marker pair the sync error write records —
-  // `recoverable` with the words kept as this control plane's — not an
-  // errorReason: a reconciliation failure of the control plane is retryable,
-  // while a create the runner reported failed is not rewritable here, even
-  // when the runner claimed its own failure recoverable.
-  it('binds the recoverable marker into the conditional update alongside the version', async () => {
+  // The guard is the recovery marker the sync error write records — the words
+  // kept as this control plane's — not an errorReason and not `recoverable`:
+  // a reconciliation failure of the control plane carries no recoverability
+  // claim, while a create the runner reported failed is not rewritable here,
+  // even when the runner claimed its own failure recoverable.
+  it('binds the runner-reported marker into the conditional update alongside the version', async () => {
     const { repo, entityManager, query } = makeRepository(jest.fn())
     query.mockResolvedValue([])
     await expect(repo.recoverFromReconciliationError('box123456789', '2.4.1')).resolves.toBeNull()
@@ -618,16 +631,23 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
     expect(entityManager.createQueryBuilder).toHaveBeenCalled()
     const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
     expect(qb.set).toHaveBeenCalledWith(
-      expect.objectContaining({ state: BoxState.STARTED, errorReason: null, pending: false, daemonVersion: '2.4.1' }),
+      expect.objectContaining({
+        state: BoxState.STARTED,
+        errorReason: null,
+        pending: false,
+        recoverable: false,
+        runnerReported: false,
+        daemonVersion: '2.4.1',
+      }),
     )
     expect(qb.where).toHaveBeenCalledWith(
       expect.objectContaining({
         state: BoxState.ERROR,
         desiredState: BoxDesiredState.STARTED,
-        recoverable: true,
         runnerReported: false,
       }),
     )
+    expect(qb.where).not.toHaveBeenCalledWith(expect.objectContaining({ recoverable: expect.anything() }))
     expect(qb.where).not.toHaveBeenCalledWith(expect.objectContaining({ errorReason: expect.anything() }))
   })
 })

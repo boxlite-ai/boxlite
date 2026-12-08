@@ -261,6 +261,9 @@ export class JobService {
     errorMessage?: string,
     resultMetadata?: string,
   ): Promise<Job> {
+    // Captured inside the transaction for the dispatch decision after it
+    // commits: a callback repeating the locked status is a redelivery.
+    let previousStatus: JobStatus | undefined
     const updatedJob = await this.jobRepository.manager.transaction(async (manager) => {
       const job = await manager.findOne(Job, {
         where: { id: jobId },
@@ -274,6 +277,7 @@ export class JobService {
         throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
       }
 
+      previousStatus = job.status
       job.status = status
       if (errorMessage) {
         job.errorMessage = errorMessage
@@ -303,7 +307,9 @@ export class JobService {
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
     // Handle job completion for v2 runners - update box, artifact, or backup state.
-    if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
+    // A callback repeating the status the job already carries is a redelivery,
+    // not a transition: its completion was handled when the job first reached it.
+    if ((status === JobStatus.COMPLETED || status === JobStatus.FAILED) && previousStatus !== status) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
         this.logger.error(`Error handling job completion for job ${jobId}:`, error)
@@ -331,45 +337,56 @@ export class JobService {
     }
 
     const now = new Date()
-    const [rows] = (await this.jobRepository.query(
-      `UPDATE job AS j
-       SET status=$3,
-           "errorMessage"=COALESCE($4, "errorMessage"),
-           "resultMetadata"=COALESCE($5, "resultMetadata"),
-           "startedAt"=CASE
-             WHEN $3='IN_PROGRESS' AND "startedAt" IS NULL THEN $6
-             ELSE "startedAt"
-           END,
-           "completedAt"=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED')
-               THEN COALESCE(j."completedAt", GREATEST($6, COALESCE(j."startedAt", $6)))
-             ELSE "completedAt"
-           END,
-           payload=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED') AND j.type='CREATE_BOX'
-               THEN CASE WHEN pg_input_is_valid(j.payload, 'jsonb')
-                 THEN CASE WHEN jsonb_typeof(j.payload::jsonb)='object'
-                   THEN CASE WHEN (j.payload::jsonb->'secretCredential') NOT IN (
-                     'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
-                   )
-                   THEN (j.payload::jsonb - 'secretCredential')::text
+    // The pre-update status rides out of the same statement in a CTE: every
+    // WITH sub-statement reads the statement's snapshot, so `previous` is the
+    // status this callback arrived against, while the UPDATE's WHERE and SET
+    // stay as they were. A WITH..SELECT answers the bare row array (unlike a
+    // plain UPDATE, which TypeORM wraps in [rows, affected]).
+    const rows = (await this.jobRepository.query(
+      `WITH previous AS (
+         SELECT id, status FROM job WHERE id=$1 AND "runnerId"=$2
+       ), updated AS (
+         UPDATE job AS j
+         SET status=$3,
+             "errorMessage"=COALESCE($4, "errorMessage"),
+             "resultMetadata"=COALESCE($5, "resultMetadata"),
+             "startedAt"=CASE
+               WHEN $3='IN_PROGRESS' AND "startedAt" IS NULL THEN $6
+               ELSE "startedAt"
+             END,
+             "completedAt"=CASE
+               WHEN $3 IN ('COMPLETED', 'FAILED')
+                 THEN COALESCE(j."completedAt", GREATEST($6, COALESCE(j."startedAt", $6)))
+               ELSE "completedAt"
+             END,
+             payload=CASE
+               WHEN $3 IN ('COMPLETED', 'FAILED') AND j.type='CREATE_BOX'
+                 THEN CASE WHEN pg_input_is_valid(j.payload, 'jsonb')
+                   THEN CASE WHEN jsonb_typeof(j.payload::jsonb)='object'
+                     THEN CASE WHEN (j.payload::jsonb->'secretCredential') NOT IN (
+                       'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
+                     )
+                     THEN (j.payload::jsonb - 'secretCredential')::text
+                     ELSE j.payload END
                    ELSE j.payload END
                  ELSE j.payload END
-               ELSE j.payload END
-             ELSE j.payload
-           END,
-           "updatedAt"=$6,
-           version=j.version+1
-       WHERE j.id=$1
-         AND "runnerId"=$2
-         AND (
-           j.status=$3
-           OR (j.status='PENDING' AND $3 IN ('IN_PROGRESS', 'FAILED'))
-           OR (j.status='IN_PROGRESS' AND $3 IN ('COMPLETED', 'FAILED'))
-         )
-       RETURNING j.*`,
+               ELSE j.payload
+             END,
+             "updatedAt"=$6,
+             version=j.version+1
+         WHERE j.id=$1
+           AND "runnerId"=$2
+           AND (
+             j.status=$3
+             OR (j.status='PENDING' AND $3 IN ('IN_PROGRESS', 'FAILED'))
+             OR (j.status='IN_PROGRESS' AND $3 IN ('COMPLETED', 'FAILED'))
+           )
+         RETURNING j.*
+       )
+       SELECT updated.*, previous.status AS "previousStatus"
+       FROM updated LEFT JOIN previous ON previous.id = updated.id`,
       [jobId, runnerId, status, errorMessage || null, resultMetadata || null, now],
-    )) as [Job[], number]
+    )) as Array<Job & { previousStatus: JobStatus }>
 
     if (rows.length === 0) {
       const job = await this.jobRepository.findOneBy({ id: jobId })
@@ -379,10 +396,14 @@ export class JobService {
       throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
     }
 
-    const updatedJob = Object.assign(Object.create(Job.prototype) as Job, rows[0])
+    const { previousStatus, ...returned } = rows[0]
+    const updatedJob = Object.assign(Object.create(Job.prototype) as Job, returned)
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
-    if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
+    // A callback repeating the status the job already carried is a redelivery,
+    // not a transition: its completion was handled when the job first reached
+    // it. The row still updates, so the runner's retry still succeeds.
+    if ((status === JobStatus.COMPLETED || status === JobStatus.FAILED) && previousStatus !== status) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
         this.logger.error(`Error handling job completion for job ${jobId}:`, error)
@@ -551,7 +572,11 @@ export class JobService {
    * Atomically claim pending jobs by updating their status to IN_PROGRESS
    * This prevents duplicate processing of the same job
    */
-  private async claimPendingJobs(runnerId: string, limit: number, declaredCapabilities: string[] = []): Promise<JobDto[]> {
+  private async claimPendingJobs(
+    runnerId: string,
+    limit: number,
+    declaredCapabilities: string[] = [],
+  ): Promise<JobDto[]> {
     // Find pending jobs. Mount-options eligibility is applied BEFORE the
     // limit window: gated jobs must not occupy the head of the queue and
     // starve the ordinary jobs queued behind them — a poll that cannot claim

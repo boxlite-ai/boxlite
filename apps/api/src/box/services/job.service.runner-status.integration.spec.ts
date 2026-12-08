@@ -117,8 +117,10 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(updated.createdAt).toBeInstanceOf(Date)
     expect(updated.updatedAt).toBeInstanceOf(Date)
     expect(updated.getResultMetadata()).toBeNull()
+    // Completion handling runs once per unique transition: a callback that
+    // repeats the status the job already carried is a redelivery.
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(
-      newStatus === JobStatus.COMPLETED || newStatus === JobStatus.FAILED ? 1 : 0,
+      currentStatus !== newStatus && (newStatus === JobStatus.COMPLETED || newStatus === JobStatus.FAILED) ? 1 : 0,
     )
   })
 
@@ -175,7 +177,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
   })
 
   it.each([JobStatus.COMPLETED, JobStatus.FAILED])(
-    'keeps the first completedAt and invokes completion handling on every %s retry',
+    'keeps the first completedAt and skips completion handling on an idempotent %s retry',
     async (status) => {
       const job = await insertJob(JobStatus.IN_PROGRESS, null, {
         errorMessage: 'original error',
@@ -186,6 +188,9 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
       await new Promise((resolve) => setTimeout(resolve, 5))
       const retry = await updateRunnerJobStatus(service, job.id, runnerId, status, 'new error', '{"new":true}')
 
+      // The retry still updates the row — the COALESCE bookkeeping applies and
+      // the runner's callback succeeds — but the completion was handled when
+      // the job first reached the terminal status.
       expect(first.errorMessage).toBe('original error')
       expect(first.getResultMetadata()).toEqual({ old: true })
       expect(retry.errorMessage).toBe('new error')
@@ -193,8 +198,8 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
       expect(retry.completedAt).toBeInstanceOf(Date)
       expect(retry.completedAt).toEqual(first.completedAt)
       expect(retry.version).toBe(3)
-      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
-      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenNthCalledWith(2, retry)
+      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+      expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalledWith(retry)
     },
   )
 
