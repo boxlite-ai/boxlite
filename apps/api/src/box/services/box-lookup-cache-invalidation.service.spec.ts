@@ -134,6 +134,78 @@ describe('BoxLookupCacheInvalidationService', () => {
       jest.restoreAllMocks()
     }
   })
+
+  // exec() resolves with one [error, result] tuple per command, so a
+  // command-level failure — a replica's READONLY, a NOPERM — rides the tuples
+  // while the promise itself succeeds, and must not log as a success.
+  it('warns with the failed keys when a del command fails inside the pipeline', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined)
+    try {
+      const { service, exec, del } = makeService()
+      const readonly = new Error('READONLY You cannot write against a read only replica')
+      exec.mockResolvedValue([
+        [null, 1],
+        [readonly, null],
+        [null, 1],
+        [null, 1],
+        [null, 1],
+        [null, 1],
+        [null, 1],
+        [null, 1],
+      ])
+
+      service.invalidate({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+      await new Promise((resolve) => setImmediate(resolve))
+
+      const failedKey = `typeorm:${boxLookupCacheKeyByName({ organizationId: 'org-1', returnDestroyed: false, boxName: 'name-1' })}`
+      expect(debug).not.toHaveBeenCalled()
+      expect(warn).toHaveBeenCalledWith(
+        `Failed to invalidate box lookup cache for box-1: 1 of ${del.mock.calls.length} del commands failed (${failedKey})`,
+      )
+    } finally {
+      jest.restoreAllMocks()
+    }
+  })
+
+  it('counts a failed auth-token key without naming the token', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined)
+    try {
+      const { service, exec, del } = makeService()
+      const readonly = new Error('READONLY You cannot write against a read only replica')
+      // The token key rides last in the pipeline and is the one that failed.
+      exec.mockResolvedValue([...Array.from({ length: 8 }, () => [null, 1] as [null, number]), [readonly, null]])
+
+      service.invalidate({ id: 'box-1', organizationId: 'org-1', name: 'name-1', authToken: 'plaintext-token' })
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(debug).not.toHaveBeenCalled()
+      expect(warn).toHaveBeenCalledWith(
+        `Failed to invalidate box lookup cache for box-1: 1 of ${del.mock.calls.length} del commands failed`,
+      )
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('plaintext-token')
+    } finally {
+      jest.restoreAllMocks()
+    }
+  })
+
+  it('logs success only when every del command in the pipeline succeeded', async () => {
+    const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined)
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    try {
+      const { service, del, exec } = makeService()
+      exec.mockResolvedValue(Array.from({ length: 8 }, () => [null, 1] as [null, number]))
+
+      service.invalidate({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(warn).not.toHaveBeenCalled()
+      expect(debug).toHaveBeenCalledWith('Invalidated box lookup cache for box-1')
+    } finally {
+      jest.restoreAllMocks()
+    }
+  })
 })
 
 describe('BoxLookupCacheInvalidationService orgId cache', () => {

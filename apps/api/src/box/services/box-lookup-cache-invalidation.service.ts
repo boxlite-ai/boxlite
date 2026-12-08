@@ -45,22 +45,30 @@ export class BoxLookupCacheInvalidationService {
     // its authToken, so the token key rides the same DEL as the lookup keys.
     if ('id' in args) {
       const cacheIds = this.boxCacheIds(args)
-      if (args.authToken) cacheIds.push(boxLookupCacheKeyByAuthToken({ authToken: args.authToken }))
+      // A full box (checkpoint transitions hand the entity over) always carries
+      // its authToken, so the token key rides the same DEL as the lookup keys —
+      // and it is declared secret so a failure line counts it without naming
+      // the token.
+      const tokenKey = args.authToken ? boxLookupCacheKeyByAuthToken({ authToken: args.authToken }) : undefined
+      if (tokenKey) cacheIds.push(tokenKey)
       if (cacheIds.length === 0) return
       this.remove(
         cacheIds,
         `Invalidated box lookup cache for ${args.id}`,
         `Failed to invalidate box lookup cache for ${args.id}`,
+        tokenKey ? [`typeorm:${tokenKey}`] : [],
       )
       return
     }
 
     // Token-only invalidation has no box id to log, and the token itself never
     // belongs in a log line.
+    const tokenKey = boxLookupCacheKeyByAuthToken({ authToken: args.authToken })
     this.remove(
-      [boxLookupCacheKeyByAuthToken({ authToken: args.authToken })],
+      [tokenKey],
       'Invalidated box lookup cache for an auth token',
       'Failed to invalidate box lookup cache for an auth token',
+      [`typeorm:${tokenKey}`],
     )
   }
 
@@ -123,17 +131,37 @@ export class BoxLookupCacheInvalidationService {
     return Array.from(new Set([args.name, args.previousName].filter((name): name is string => Boolean(name?.trim()))))
   }
 
-  private remove(cacheIds: string[], successMessage: string, failureMessage: string): void {
+  private remove(cacheIds: string[], successMessage: string, failureMessage: string, secretKeys: string[] = []): void {
     // One DEL per key through a pipeline: a multi-key DEL cannot name keys in
     // different slots on Redis Cluster, and a pipeline keeps the whole batch at
     // one round trip.
+    const keys = cacheIds.map((cacheId) => `typeorm:${cacheId}`)
     const pipeline = this.redis.pipeline()
-    for (const cacheId of cacheIds) {
-      pipeline.del(`typeorm:${cacheId}`)
+    for (const key of keys) {
+      pipeline.del(key)
     }
+    // exec() resolves with one [error, result] tuple per command, so a
+    // command-level failure — a replica's READONLY, a NOPERM — rides the
+    // tuples while the promise itself succeeds, and would otherwise log as a
+    // success.
     pipeline
       .exec()
-      .then(() => this.logger.debug(successMessage))
+      .then((results) => {
+        const failedKeys: string[] = []
+        keys.forEach((key, index) => {
+          const [error] = results?.[index] ?? [null]
+          if (error) failedKeys.push(key)
+        })
+        if (failedKeys.length === 0) {
+          this.logger.debug(successMessage)
+          return
+        }
+        // The token itself never belongs in a log line: a key derived from an
+        // auth token is counted among the failures, not named.
+        const namedKeys = failedKeys.filter((key) => !secretKeys.includes(key))
+        const failedList = namedKeys.length > 0 ? ` (${namedKeys.join(', ')})` : ''
+        this.logger.warn(`${failureMessage}: ${failedKeys.length} of ${keys.length} del commands failed${failedList}`)
+      })
       .catch((error) =>
         this.logger.warn(`${failureMessage}: ${error instanceof Error ? error.message : String(error)}`),
       )
