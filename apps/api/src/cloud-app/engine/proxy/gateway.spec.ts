@@ -135,6 +135,20 @@ describe('App origin gateway', () => {
     env.live_deployment = null
     await check(503, 'not_deployed')
   })
+  it('returns the billing error when the wake itself is refused for balance', async () => {
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('insufficient_balance')
+    const stopped = await request()
+    expect(stopped.status).toBe(403)
+    expect(await stopped.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
+    resources.boxStatus.mockResolvedValue('running')
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('BOX_STOPPED', { status: 503 }))
+    const reported = await request()
+    expect(reported.status).toBe(403)
+    expect(await reported.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
+    expect(resources.wake).toHaveBeenCalledTimes(2)
+  })
   it('distinguishes wake-up responses, an App-provided 503, a gateway failure and a timeout', async () => {
     const { request, resources } = site()
     const upstream = jest.spyOn(globalThis, 'fetch')
@@ -223,6 +237,11 @@ describe('App origin gateway', () => {
         billingAdmission.replace([])
       }
       expect(resources.wake).not.toHaveBeenCalled()
+
+      resources.boxStatus.mockResolvedValueOnce('stopped')
+      resources.wake.mockResolvedValueOnce('insufficient_balance')
+      await expectDenied()
+      expect(resources.wake).toHaveBeenCalledTimes(1)
 
       upstream.once('upgrade', (_req, socket) => {
         socket.end('HTTP/1.1 403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance\r\nContent-Length: 0\r\n\r\n')

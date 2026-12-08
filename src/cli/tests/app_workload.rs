@@ -189,7 +189,17 @@ async fn app_workload_exchanges_oidc_ticket_and_keeps_redirects_and_credentials_
 async fn app_workload_reports_insufficient_balance_without_status_flags() {
     let reason = json!({"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue.","next":"Top up the organization, wait for the balance to sync, then retry."});
     let expected = reason.clone();
+    let server_reason = json!({"code":"insufficient_balance","message":"Server balance reason","next":"Server next step"});
+    let expected_server_reason = server_reason.clone();
     let (site, _) = server(move |request| {
+        if request.path == "/server-message" {
+            return Response::builder()
+                .status(403)
+                .header("X-BoxLite-Error-Code", "insufficient_balance")
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({ "error": server_reason }).to_string()))
+                .unwrap();
+        }
         if request.path == "/headers" {
             return Response::builder()
                 .status(403)
@@ -228,6 +238,13 @@ async fn app_workload_reports_insufficient_balance_without_status_flags() {
         let refusal = run(home.path(), args, false).await;
         assert_eq!(refusal["error"], expected);
     }
+    let refusal = run(
+        home.path(),
+        &["curl", "/server-message", "-X", "GET"],
+        false,
+    )
+    .await;
+    assert_eq!(refusal["error"], expected_server_reason);
     let report = run(home.path(), &["status", "--diagnostics"], true).await;
     let problem = &report["problems"][0];
     assert_eq!(problem["id"], "reachable");

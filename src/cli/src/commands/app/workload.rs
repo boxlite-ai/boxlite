@@ -404,18 +404,11 @@ pub(super) async fn request(ctx: &Context<'_>, options: Request) -> Result<()> {
         })?;
     let elapsed = start.elapsed().as_millis();
     let status = response.status();
-    if status == reqwest::StatusCode::FORBIDDEN
+    let balance_header = status == reqwest::StatusCode::FORBIDDEN
         && response
             .headers()
             .get("x-boxlite-error-code")
-            .is_some_and(|code| code == "insufficient_balance")
-    {
-        return Err(failure(
-            "insufficient_balance",
-            boxlite::INSUFFICIENT_BALANCE_MESSAGE,
-            boxlite::INSUFFICIENT_BALANCE_NEXT,
-        ));
-    }
+            .is_some_and(|code| code == "insufficient_balance");
     let mut response_headers = json!({});
     for (key, value) in response.headers() {
         if key != header::SET_COOKIE {
@@ -447,6 +440,14 @@ pub(super) async fn request(ctx: &Context<'_>, options: Request) -> Result<()> {
         .and_then(|body| super::client::balance_refusal(status, body))
     {
         return Err(error);
+    }
+    // The header names the refusal when the body carries no readable reason.
+    if balance_header {
+        return Err(failure(
+            "insufficient_balance",
+            boxlite::INSUFFICIENT_BALANCE_MESSAGE,
+            boxlite::INSUFFICIENT_BALANCE_NEXT,
+        ));
     }
     let code = status.as_u16();
     let mismatch = !options.expect.is_empty() && !options.expect.contains(&code);

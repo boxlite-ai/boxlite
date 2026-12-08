@@ -570,7 +570,7 @@ export class BoxService {
       // cold-pull window without a box to show for it.
       let coldPullTicket: ColdPullTicket | undefined
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
-        if (!claim) checkBillingAdmission()
+        checkBillingAdmission()
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
           initialize

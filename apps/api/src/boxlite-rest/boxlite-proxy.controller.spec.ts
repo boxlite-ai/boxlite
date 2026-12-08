@@ -87,7 +87,7 @@ describe('BoxliteProxyController', () => {
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
-  it('refuses to forward a file request when the balance turns negative during readiness', async () => {
+  it('refuses a file request whose readiness may have started the Box as not retryable', async () => {
     const { controller, autoResume, proxyHandler } = makeHarness()
     autoResume.ensureReady.mockImplementationOnce(async () => billingAdmission.replace(['org-1']))
 
@@ -96,7 +96,7 @@ describe('BoxliteProxyController', () => {
       .proxyFiles(activeAuth as never, 'box', request as never, {} as never, jest.fn())
       .catch((error: unknown) => error)
     expect(error).toMatchObject({ response: { code: 'insufficient_balance' } })
-    expect(hasNoEffect(error)).toBe(true)
+    expect(hasNoEffect(error)).toBe(false)
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 

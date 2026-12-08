@@ -1939,6 +1939,11 @@ A Box-scoped ticket used with a Box name resolves the name to validate the
 grant first. Admin recovery and public tunnel traffic obtain the billing
 organization from the target Box.
 
+Box creation checks the balance again after runner selection, including creates
+with inline secrets, before any secret is written. An exec or file transfer refused after readiness may
+already have started the Box, so its `Idempotency-Key` replays the refusal
+instead of allowing another attempt.
+
 A Volume create that passes the guard can write its record and finish provisioning,
 even if the organization turns negative before either step. When an App deployment
 changes the current Box's image, size or volume mounts, the API checks the balance
