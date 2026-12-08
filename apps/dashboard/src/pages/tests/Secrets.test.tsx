@@ -405,21 +405,26 @@ describe('organization secrets', () => {
       Array(2).fill('/v1/secrets/' + original.id),
     )
   })
-  it('refreshes the readable list after a create response is lost', async () => {
+  it.each(['loaded', 'in flight'])('refreshes a list that was %s when a create response was lost', async (state) => {
+    const staleList = deferred()
     let saved = false
+    let reads = 0
     respond = ({ method }) => {
       if (method === 'post') {
         saved = true
         throw new Error('response lost')
       }
+      if (++reads === 1 && state === 'in flight') return staleList.pending
       return reply(200, { secrets: saved ? [original] : [] })
     }
     render()
-    await screen.findByText('No secrets on this page')
+    if (state === 'loaded') await screen.findByText('No secrets on this page')
+    await waitFor(() => expect(requests.map((r) => r.method)).toEqual(['get']))
     fillSecret()
     submit()
     await screen.findByText('Secret creation could not be confirmed.')
     click(button('Cancel'))
+    if (state === 'in flight') await act(async () => staleList.finish(reply(200, { secrets: [] })))
     await screen.findByText(original.name)
     expect(requests.map((r) => r.method)).toEqual(['get', 'post', 'get'])
   })
@@ -439,6 +444,7 @@ describe('organization secrets', () => {
     click(button('Delete secret'))
     await waitFor(() => expect(requests).toHaveLength(2))
     render(false)
+    await waitFor(() => expect(client.getQueryCache().findAll({ queryKey: ['organization-secrets', 'a'] })).toEqual([]))
     render()
     await waitFor(() => expect(requests.map((r) => r.method)).toEqual(['get', 'delete', 'get']))
     if (state === 'loaded') await screen.findByRole('button', { name: 'Delete registry' })
@@ -446,12 +452,10 @@ describe('organization secrets', () => {
       deleted = true
       removal.finish(reply(204))
     })
+    if (state === 'in flight') await act(async () => staleList.finish(reply(200, { secrets: [original] })))
     await screen.findByText('No secrets on this page')
-    if (state === 'in flight') {
-      expect(requests[2].signal?.aborted).toBe(true)
-      await act(async () => staleList.finish(reply(200, { secrets: [original] })))
-    }
     expect(screen.queryByRole('button', { name: 'Delete registry' })).toBeNull()
+    expect(requests.map((r) => r.method)).toEqual(['get', 'delete', 'get', 'get'])
   })
 
   it('allows a non-owner system administrator without explicit Secrets grants', async () => {

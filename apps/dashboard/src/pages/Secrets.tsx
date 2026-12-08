@@ -45,7 +45,9 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
 
   function refresh() {
     setTokens([])
-    void queryClient.invalidateQueries({ queryKey: listKey })
+    // A pending first load can otherwise be reused after the write.
+    const filters = { queryKey: listKey }
+    void queryClient.cancelQueries(filters).then(() => queryClient.invalidateQueries(filters))
   }
   async function create(spec: SecretSpec) {
     if (!canWrite || busy) return

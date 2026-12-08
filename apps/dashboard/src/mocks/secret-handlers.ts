@@ -2,6 +2,10 @@
 import { http, HttpResponse } from 'msw'
 import type { SecretMetadata, SecretSpec } from '@/api/secret-types'
 
+function normalizeSecretName(name: string) {
+  return name.replaceAll(/[^a-zA-Z0-9_]/gu, '_').toUpperCase()
+}
+
 export function secretHandlers() {
   const records = new Map<string, SecretMetadata[]>()
 
@@ -34,7 +38,8 @@ export function secretHandlers() {
 
       const { name, hosts, headers, placeholder = `<BOXLITE_SECRET:${name}>` } = spec
       const secrets = records.get(org) ?? []
-      if (secrets.some((secret) => secret.name.toUpperCase() === name.toUpperCase()))
+      const normalizedName = normalizeSecretName(name)
+      if (secrets.some((secret) => normalizeSecretName(secret.name) === normalizedName))
         return HttpResponse.json({}, { status: 409 })
 
       const id = crypto.randomUUID()

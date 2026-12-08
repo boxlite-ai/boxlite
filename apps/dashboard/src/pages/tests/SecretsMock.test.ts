@@ -42,3 +42,28 @@ it('handles mock secret requests locally and only lists metadata for the selecte
     vi.unstubAllEnvs()
   }
 })
+
+it('treats hyphens and underscores in secret names as equivalent within an organization', async () => {
+  const { secretHandlers } = await import('@/mocks/secret-handlers')
+  const server = setupServer(...secretHandlers())
+  server.listen({ onUnhandledRequest: 'error' })
+  try {
+    const path = 'https://dashboard-mock.test/api/v1/secrets'
+    const create = (name: string, organization = 'mock-org-a') =>
+      fetch(path, {
+        method: 'POST',
+        headers: { 'X-BoxLite-Organization-ID': organization, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          hosts: ['registry.example.test'],
+          headers: { Authorization: 'Bearer {value}' },
+          value: 'synthetic-credential-for-mock-test',
+        }),
+      })
+    expect((await create('my-key')).status).toBe(201)
+    expect((await create('my_key')).status).toBe(409)
+    expect((await create('my_key', 'mock-org-b')).status).toBe(201)
+  } finally {
+    server.close()
+  }
+})
