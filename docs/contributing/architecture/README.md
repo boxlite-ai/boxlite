@@ -136,9 +136,13 @@ and [Darwin blocking semantics](https://github.com/apple-oss-distributions/xnu/b
 
 ### Per-box lifecycle ownership
 
+At startup, the native runtime attaches its existing exit watcher to each live
+shim it adopts. A client can observe the terminal state and guest exit code
+through `list_info()` without opening a box handle.
+
 `BoxImpl::with_operation` acquires the box's lifecycle write lock and refreshes
 persisted state before start/stop, implicit boot/adoption, outbound updates, resize,
-and watcher reports. Internal boot and attach helpers reuse that admission; they never
+and other handle operations. Internal boot and attach helpers reuse that admission; they never
 acquire a second lifecycle lock. An initialized handle cannot attach its old live
 resources to a different PID or `started_at`.
 
@@ -154,35 +158,49 @@ this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
 still permits a restart; attach-before-start still permits preparing a fresh box.
 
-Watcher observes processes and probes health without holding admission. It reports
-events through `RuntimeImpl::apply_box_observation` using a weak runtime reference;
-resolving an event does not arm another watcher. Successful observation resolution
-reuses the in-process handle cache without reading config/state; a cache miss loads them.
-For cached lookup failures, `None` confirms the box row is gone; other lookup errors
-remain retryable by health reporting. In particular, a missing entity lock while
-the row still exists leaves health probing enabled; a later tick can persist its
-report after the lock is restored. A missing row stops health reporting instead.
-The state refresh under lifecycle admission remains the sole authority.
-`BoxImpl::apply_observation` acquires lifecycle write admission, checks
-PID/`started_at`, and applies the report:
-health persistence or shared stop finalization (exit records, cache invalidation,
-and the configured cleanup decision). The name distinguishes this state-changing commit phase
-from the watcher's process observation and health probing outside admission.
-Successful automatic removal is recorded on that handle, so a later `stop()` remains
-idempotent even after its row and lock are gone. Unrelated missing state is not
-treated as completed automatic removal.
+A recovered watcher keeps the OS start time verified from the shim PID file.
+If the OS assigns the PID to another process, the changed start time ends
+observation of the original shim. A legacy PID file contains only the PID.
 
-Stop finalization publishes its in-memory terminal state only after persistence
-succeeds (or the row is already gone). A failed write leaves the run identity
-retryable instead of making the handle appear to belong to an earlier VM.
+Health probes report through `RuntimeImpl::apply_box_observation`. A cache hit
+reuses the box handle and refreshes persisted state under the lifecycle lock.
+When that lock is temporarily missing, a later tick can report health while
+the box row still exists.
 
-Natural exit commits the stopped state and releases lifecycle admission before
-waiting for disk admission to complete remove-on-stop cleanup. Under both admissions,
-it rechecks persisted stopped status, absent PID, remove-on-stop policy, incomplete
-removal, and lock identity before deletion. The watcher ignores `NotFound` and
-`Stopped` cleanup errors and warns on other errors, without retries. Cleanup runs
-in the exit callback's future; aborting the watcher can cancel it, with startup
-`recover_boxes` remaining the fallback.
+On shim exit, the watcher holds a weak runtime reference while it waits for
+the lifecycle lock. The last SDK owner can release the runtime home during
+this wait. Once admitted, the watcher checks the persisted PID and box start
+time before recording the guest exit code.
+
+The watcher writes the terminal state through a short-lived SQLite connection
+with a zero busy timeout. While another writer holds a transaction, metadata
+queries can read the last committed state and shutdown can release the runtime home.
+
+A temporary write failure keeps the exit pending with exponential backoff from
+100 ms up to 30 seconds. Each attempt checks the run again. Shutdown cancels pending retries.
+
+```text
+Another SQLite connection holds a write transaction when the shim exits.
+Watcher attempts UPDATE → SQLITE_BUSY → releases lifecycle lock and backs off
+  ├─ list_info() while writer holds transaction → reads committed Running
+  ├─ writer rolls back → watcher rechecks run → commits Stopped and guest exit code
+  └─ shutdown during backoff → retry cancelled → last SDK owner drops → home lock released
+```
+
+An explicit `stop()` cancels in-flight SDK operations at teardown entry.
+It releases the exit watcher after committing the terminal state, so a cancelled
+stop or failed write still leaves an observer for that run.
+
+```text
+stop() caller     holds lifecycle lock ── caller cancels ── releases lock
+exit watcher      shim exits ── waits with weak runtime ── acquires lock ── records Stopped
+                                                    └── last SDK owner drops ── cancels wait
+```
+
+Natural exit releases lifecycle admission before waiting for disk admission
+to complete remove-on-stop cleanup. Under both locks it rechecks the stopped
+state, absent PID, removal policy and lock identity. Successful automatic
+removal leaves a later `stop()` on the same handle idempotent.
 
 Explicit start keeps `Container.Start` background and cancellable. Outbound updates
 use the host network backend without awaiting that RPC: a pending container start

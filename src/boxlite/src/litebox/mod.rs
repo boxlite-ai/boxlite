@@ -23,6 +23,7 @@ pub(crate) mod snapshot_mgr;
 mod ssh;
 mod state;
 mod watcher;
+pub(crate) use watcher::{BoxWatcher, RecoveredWatchers};
 
 pub use attach::AttachOptions;
 pub use copy::CopyOptions;
