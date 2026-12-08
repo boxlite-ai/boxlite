@@ -59,6 +59,15 @@ const httpsOptions: HttpsOptions = {
   key: process.env.CERT_KEY_PATH ? readFileSync(process.env.CERT_KEY_PATH) : undefined,
 }
 
+async function warmDatabasePool(app: INestApplication): Promise<void> {
+  const minimum = Math.max(0, app.get(TypedConfigService).get('database.pool.min') ?? 0)
+  if (minimum === 0) return
+  const dataSource = app.get(DataSource)
+  const results = await Promise.allSettled(Array.from({ length: minimum }, () => dataSource.query('SELECT 1')))
+  const failed = results.filter((result) => result.status === 'rejected').length
+  if (failed > 0) Logger.warn(`PG pool warmup: ${failed}/${minimum} connections failed`, 'Bootstrap')
+}
+
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bufferLogs: true,
@@ -199,6 +208,7 @@ async function bootstrap() {
     // MCP tools come from the v1 specs (bundled as assets) and the dashboard document,
     // limited to the routes this app registered, so init() runs first.
     await app.init()
+    await warmDatabasePool(app)
     const openapi = (name: string) => parseYaml(readFileSync(join(specDirectory, name), 'utf8'))
     const wsProxy = app.get(BoxliteWsProxyService)
     app.get(McpTools).register({

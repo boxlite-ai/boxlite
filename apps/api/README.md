@@ -661,6 +661,26 @@ Image-preparation timeouts retain `progress` and `Retry-After`. The ID remains
 available even if the best-effort progress lookup fails. HTTP status, message,
 and synchronous SDK behavior are unchanged; a timeout is not a running Box.
 
+## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
+
+The PostgreSQL pool defaults to `DB_POOL_MIN=20` retained connections with a 30-second idle
+timeout (`DB_POOL_IDLE_TIMEOUT_MS`). After `app.init()` and before `listen()`, bootstrap issues
+`SELECT 1` through every configured minimum connection in parallel, so the first requests do
+not pay fresh physical-connection setup. Warmup waits for all attempts, logs failures, and
+never blocks startup.
+
+`JobController` routes authenticate through `RunnerAuthGuard` alone. The guard resolves the
+bearer token itself via `ApiKeyStrategy.validateRunner(token)`, which skips the
+user API-key lookup path entirely and reads a 60-second, 10,000-entry in-process LRU of runner
+contexts keyed by the SHA-256 token hash (`api_module_cache_access{cache="runner_auth"}` counts
+hits and misses). A cold miss queries only Runner credentials; revocation or rotation can take
+up to 60 seconds to reach every API instance, and each method-level `JobAccessGuard` still
+scopes every status update and read to its own runner.
+
+Fresh create passes the returned Box state into `waitForStarted` as the initial snapshot. The
+state waiter skips its pre-subscription database read but still performs the post-subscription
+uncached read that closes the event-registration race, so readiness semantics are unchanged.
+
 ## Runner state reports
 
 Runners push their local view to `PUT /box/{boxId}/state`, and `BoxService.updateState`

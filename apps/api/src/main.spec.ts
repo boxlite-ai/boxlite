@@ -86,7 +86,12 @@ describe('API bootstrap listener', () => {
     const { readFileSync } = require('node:fs')
     readFileSync.mockImplementation((path: string) => (path.endsWith('/apps.openapi.yaml') ? expected : '{}'))
     const service = {
-      get: (key: string) => (key === 'port' ? 3300 : undefined),
+      get: (key: string) => {
+        if (key === 'port') return 3300
+        if (key === 'database.pool.min') return 2
+        return undefined
+      },
+      query: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
       register: jest.fn(),
       start: jest.fn().mockResolvedValue(undefined),
       matchAttachPath: jest.fn(() => false),
@@ -120,6 +125,9 @@ describe('API bootstrap listener', () => {
     require('./main')
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
+    expect(service.query).toHaveBeenCalledTimes(2)
+    expect(service.query).toHaveBeenCalledWith('SELECT 1')
+    expect(service.query.mock.invocationCallOrder[1]).toBeLessThan(listen.mock.invocationCallOrder[0])
     expect(app.setGlobalPrefix).toHaveBeenCalledWith('api', {
       exclude: ['internal/v1/credentials/introspect'],
     })
