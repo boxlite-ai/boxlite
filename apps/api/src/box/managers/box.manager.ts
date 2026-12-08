@@ -495,6 +495,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @WithMetric('box.created_event')
   @WithSpan()
   private async handleBoxCreatedEvent(event: BoxCreatedEvent) {
-    await this.syncInstanceState(event.box.id)
+    const committed = event.committedState
+      ? { box: event.box, checkpointState: event.committedState.checkpointState }
+      : undefined
+    await this.syncInstanceState(event.box.id, undefined, committed)
   }
 }

@@ -47,7 +47,7 @@ import { CiListenerService } from './ci/ci-listener.service'
 import { RequestReplayInterceptor } from './boxlite-rest/request-replay.interceptor'
 import { RequestReplayPolicy } from './boxlite-rest/request-replay-policy'
 import { ReplayValidationPipe } from './common/replay-validation.pipe'
-import { captureRequestTiming } from './common/utils/request-timing.util'
+import { captureNodeRequestTiming, captureRequestTiming } from './common/utils/request-timing.util'
 import { CloudAppService } from './cloud-app/cloud-app.service'
 import { CloudAppWebsocket } from './cloud-app/cloud-app-websocket'
 import { withRequestInstrumentation } from './common/decorators/otel.decorator'
@@ -93,6 +93,7 @@ async function bootstrap() {
     // after authentication.
     bodyParser: false,
   })
+  captureNodeRequestTiming(app.getHttpServer())
   app.use(captureRequestTiming)
   if (process.env.OTEL_ENABLED === 'true') app.use(withRequestInstrumentation)
   installCiWebhookBodyParser(app)

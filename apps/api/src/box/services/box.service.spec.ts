@@ -764,8 +764,12 @@ describe('BoxService inbound defaults', () => {
         expect(onPersist.mock.calls[0][1].secrets).toEqual(refs)
         expect(f.events.emitAsync).toHaveBeenCalledWith(
           BoxEvents.CREATED,
-          expect.objectContaining({ box: expect.objectContaining({ secrets: refs }) }),
+          expect.objectContaining({
+            box: expect.objectContaining({ secrets: refs }),
+            committedState: { checkpointState: null },
+          }),
         )
+        expect(f.events.emitAsync.mock.calls[0][1].box).not.toBe(onPersist.mock.calls[0][0])
         expect(JSON.stringify(f.events.emitAsync.mock.calls)).not.toMatch(/private-first|private-second|"value"/)
         expect(f.warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
       } finally {

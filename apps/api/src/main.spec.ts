@@ -139,6 +139,7 @@ describe('API bootstrap listener', () => {
       },
     })
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
+    expect(httpServer.listeners('request')).toHaveLength(1)
     expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
       exclude: ['internal/v1/credentials/introspect'],
     })
