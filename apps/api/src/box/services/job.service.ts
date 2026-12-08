@@ -21,6 +21,7 @@ import { propagation, context as otelContext } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { isUUID } from 'class-validator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
@@ -302,6 +303,85 @@ export class JobService {
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
     // Handle job completion for v2 runners - update box, artifact, or backup state.
+    if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
+      // Fire and forget - don't block the response
+      this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
+        this.logger.error(`Error handling job completion for job ${jobId}:`, error)
+      })
+    }
+
+    return updatedJob
+  }
+
+  /**
+   * Runner-scoped status update in one statement: the runner identity is part of
+   * the WHERE clause, so a runner can only touch its own jobs and the read that
+   * JobAccessGuard used to make is folded into the write.
+   */
+  @WithInstrumentation('box.job_status_update')
+  async updateRunnerJobStatus(
+    jobId: string,
+    runnerId: string,
+    status: JobStatus,
+    errorMessage?: string,
+    resultMetadata?: string,
+  ): Promise<Job> {
+    if (!isUUID(jobId)) {
+      throw new NotFoundException(`Job with ID ${jobId} not found`)
+    }
+
+    const now = new Date()
+    const [rows] = (await this.jobRepository.query(
+      `UPDATE job AS j
+       SET status=$3,
+           "errorMessage"=COALESCE($4, "errorMessage"),
+           "resultMetadata"=COALESCE($5, "resultMetadata"),
+           "startedAt"=CASE
+             WHEN $3='IN_PROGRESS' AND "startedAt" IS NULL THEN $6
+             ELSE "startedAt"
+           END,
+           "completedAt"=CASE
+             WHEN $3 IN ('COMPLETED', 'FAILED')
+               THEN COALESCE(j."completedAt", GREATEST($6, COALESCE(j."startedAt", $6)))
+             ELSE "completedAt"
+           END,
+           payload=CASE
+             WHEN $3 IN ('COMPLETED', 'FAILED') AND j.type='CREATE_BOX'
+               THEN CASE WHEN pg_input_is_valid(j.payload, 'jsonb')
+                 THEN CASE WHEN jsonb_typeof(j.payload::jsonb)='object'
+                   THEN CASE WHEN (j.payload::jsonb->'secretCredential') NOT IN (
+                     'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
+                   )
+                   THEN (j.payload::jsonb - 'secretCredential')::text
+                   ELSE j.payload END
+                 ELSE j.payload END
+               ELSE j.payload END
+             ELSE j.payload
+           END,
+           "updatedAt"=$6,
+           version=j.version+1
+       WHERE j.id=$1
+         AND "runnerId"=$2
+         AND (
+           j.status=$3
+           OR (j.status='PENDING' AND $3 IN ('IN_PROGRESS', 'FAILED'))
+           OR (j.status='IN_PROGRESS' AND $3 IN ('COMPLETED', 'FAILED'))
+         )
+       RETURNING j.*`,
+      [jobId, runnerId, status, errorMessage || null, resultMetadata || null, now],
+    )) as [Job[], number]
+
+    if (rows.length === 0) {
+      const job = await this.jobRepository.findOneBy({ id: jobId })
+      if (!job || job.runnerId !== runnerId) {
+        throw new NotFoundException(`Job with ID ${jobId} not found`)
+      }
+      throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
+    }
+
+    const updatedJob = Object.assign(Object.create(Job.prototype) as Job, rows[0])
+    this.logger.debug(`Updated job ${jobId} status to ${status}`)
+
     if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {

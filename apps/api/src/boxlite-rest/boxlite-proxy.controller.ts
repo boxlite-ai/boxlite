@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import type { Agent } from 'node:http'
 import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
@@ -47,6 +48,7 @@ import { reportedBoxState } from '../box/utils/box-state.util'
 import { Box } from '../box/entities/box.entity'
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
@@ -61,6 +63,7 @@ const RUNNER_ROUTE = Symbol('runnerRoute')
 type RunnerProxyRequest = Request & {
   [RUNNER_ROUTE]: {
     target: string
+    agent: Agent
     path: string
     apiKey: string
     timeout: number
@@ -145,6 +148,7 @@ export class BoxliteProxyController {
     router: (req, _res, options) => {
       // The middleware gives each request its own options copy before routing.
       options.proxyTimeout = req[RUNNER_ROUTE].timeout
+      options.agent = req[RUNNER_ROUTE].agent
       return req[RUNNER_ROUTE].target
     },
     pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
@@ -262,6 +266,7 @@ export class BoxliteProxyController {
     private readonly runnerService: RunnerService,
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
+    private readonly proxyAgents: RunnerProxyAgents,
   ) {}
 
   @All(':boxId/exec')
@@ -451,7 +456,7 @@ export class BoxliteProxyController {
       res,
       next,
       USER_OPERATION,
-      { proxyTimeoutMs: 0, operation: req.method === 'PUT' ? 'box.file_upload' : undefined },
+      { proxyTimeoutMs: 0, transfer: true, operation: req.method === 'PUT' ? 'box.file_upload' : undefined },
     )
   }
 
@@ -669,7 +674,13 @@ export class BoxliteProxyController {
     res: Response,
     next: NextFunction,
     policy: ProxyActivityPolicy,
-    opts?: { ws?: boolean; proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: {
+      ws?: boolean
+      proxyTimeoutMs?: number
+      admit?: ProxyAdmission
+      operation?: ProxiedOperation
+      transfer?: boolean
+    },
   ) {
     if (res.destroyed || res.writableEnded) return
     const parentContext = context.active()
@@ -702,7 +713,7 @@ export class BoxliteProxyController {
     policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.
-    opts?: { proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: { proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation; transfer?: boolean },
   ) {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (!box) {
@@ -766,6 +777,8 @@ export class BoxliteProxyController {
     const request = Object.assign(req, {
       [RUNNER_ROUTE]: {
         target: targetUrl,
+        // Transfers never share capacity with exec and termination requests.
+        agent: opts?.transfer ? this.proxyAgents.forTransfer(targetUrl) : this.proxyAgents.forTarget(targetUrl),
         path: targetPathForRunnerBox(box.id),
         apiKey: runner.apiKey,
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,

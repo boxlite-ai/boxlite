@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, NotFoundException } from '@nestjs/common'
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import Redis from 'ioredis'
 import { InjectRepository } from '@nestjs/typeorm'
 import { User } from './user.entity'
 import { DataSource, ILike, In, QueryFailedError, Repository } from 'typeorm'
@@ -23,11 +25,14 @@ import { UserAlreadyExistsException } from './user-already-exists.exception'
 
 @Injectable()
 export class UserService {
+  private readonly logger = new Logger(UserService.name)
+
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
     private readonly eventEmitter: EventEmitter2,
     private readonly dataSource: DataSource,
+    @Optional() @InjectRedis() private readonly redis?: Redis,
   ) {}
 
   /** Records the user.registration events of the new user, started by ctx. */
@@ -123,6 +128,7 @@ export class UserService {
       return event
     })
     await deletion.runAfterCommitTasks()
+    await this.invalidateAuthenticationCache(id)
   }
 
   // TODO: discuss if we need separate methods for updating specific fields
@@ -151,12 +157,29 @@ export class UserService {
 
     if (updateUserDto.emailVerified) {
       user.emailVerified = updateUserDto.emailVerified
-      await this.dataSource.transaction(async (em) => {
+      const verification = await this.dataSource.transaction(async (em) => {
         await em.save(user)
-        await this.eventEmitter.emitAsync(UserEvents.EMAIL_VERIFIED, new UserEmailVerifiedEvent(em, user.id))
+        const event = new UserEmailVerifiedEvent(em, user.id)
+        await this.eventEmitter.emitAsync(UserEvents.EMAIL_VERIFIED, event)
+        return event
       })
+      await verification.runAfterCommitTasks()
     }
 
-    return this.userRepository.save(user)
+    const saved = await this.userRepository.save(user)
+    await this.invalidateAuthenticationCache(userId)
+    return saved
+  }
+
+  /**
+   * The API-key user entry is consulted by HTTP authentication and WS attach for up
+   * to a minute, and a cached system role bypasses membership checks there, so a
+   * profile change or deletion must not leave the previous entry behind.
+   */
+  private async invalidateAuthenticationCache(userId: string): Promise<void> {
+    if (!this.redis) return
+    await this.redis.del(`api-key:user:${userId}`).catch((error) => {
+      this.logger.warn(`Could not evict cached user ${userId}: ${error}`)
+    })
   }
 }
