@@ -1561,6 +1561,9 @@ mod tests {
     #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
     fn restore_with_clock_realtime_advances_the_clock_by_downtime() {
         const DOWNTIME: u64 = 60 * 1_000_000_000;
+        // The fixture stamps realtime before the destination exists, so the
+        // upper bound must include fixture and capability-check time too.
+        let started = Instant::now();
         let state = snapshot_with_realtime(DOWNTIME);
         let destination = KvmVm::new().unwrap();
         let host_mask = destination.fd.check_extension_int(Cap::AdjustClock);
@@ -1585,7 +1588,6 @@ mod tests {
             eprintln!("skipping clock realtime restore: host KVM lacks KVM_CLOCK_REALTIME");
             return;
         }
-        let started = Instant::now();
         destination
             .restore_before_vcpus_with_options(
                 &state,
