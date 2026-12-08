@@ -8,11 +8,12 @@ port.close = jest.fn()
 let activePort: FakePort | null = port
 
 const mockDatabase: Record<string, unknown> = {}
-const mockClient = {
+const mockClient = Object.assign(new EventEmitter(), {
   query: jest.fn(),
-  release: jest.fn().mockResolvedValue(undefined),
+  end: jest.fn().mockResolvedValue(undefined),
+  release: jest.fn(),
   connection: { stream: { destroy: jest.fn() } },
-}
+})
 const mockPool = Object.assign(new EventEmitter(), {
   connect: jest.fn().mockResolvedValue(mockClient),
   end: jest.fn().mockResolvedValue(undefined),
@@ -83,12 +84,14 @@ function send(message: Record<string, unknown>): void {
 
 async function awaitShutdown(): Promise<void> {
   send({ kind: 'shutdown' })
-  await until(() => port.close.mock.calls.length > 0)
+  await until(() => port.close.mock.calls.length > 0, 1400)
 }
 
 beforeEach(() => {
   activePort = port
   port.removeAllListeners()
+  mockPool.removeAllListeners('error')
+  mockClient.removeAllListeners('error')
   port.postMessage.mockClear()
   port.close.mockClear()
   mockPool.connect.mockClear()
@@ -239,6 +242,70 @@ describe('audit write worker entry', () => {
     expect(posted('result')[0].error).toBeUndefined()
     awaitShutdown()
   })
+
+  it('fails an in-flight flush when the checked-out client drops, then keeps serving', async () => {
+    importWorker()
+    let breakQuery!: () => void
+    mockClient.query.mockImplementation(async (sql: unknown) => {
+      if (String(sql).includes('INSERT INTO audit_log')) {
+        return new Promise((_resolve, reject) => {
+          breakQuery = () => reject(new Error('server closed the connection'))
+        })
+      }
+      return { rows: [], rowCount: 0 }
+    })
+    send({ kind: 'commands', commands: [{ requestId: 'r10', commandType: 'insert', id: 'id-10', log: audit('id-10') }] })
+    await until(() => mockClient.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO audit_log')))
+
+    mockClient.emit('error', new Error('server closed the connection'))
+    breakQuery()
+    await until(() => posted('result').length > 0)
+    expect(posted('result')[0].error).toContain('server closed the connection')
+    expect(mockClient.release).toHaveBeenCalledWith(expect.any(Error))
+
+    mockClient.query.mockReset()
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 })
+    send({ kind: 'commands', commands: [{ requestId: 'r11', commandType: 'insert', id: 'id-11', log: audit('id-11') }] })
+    await until(() => posted('result').length > 1)
+    expect(posted('result')[1]).toMatchObject({ requestId: 'r11', auditId: 'id-11' })
+    expect(posted('result')[1].error).toBeUndefined()
+    expect(mockClient.release).toHaveBeenLastCalledWith()
+    awaitShutdown()
+  }, 15000)
+
+  it('shuts the client down on the flush deadline, then keeps serving', async () => {
+    importWorker()
+    let breakQuery!: () => void
+    mockClient.query.mockImplementation((sql: unknown) => {
+      if (String(sql).includes('INSERT INTO audit_log')) {
+        return new Promise((_resolve, reject) => {
+          breakQuery = () => reject(new Error('client has encountered a connection error'))
+        })
+      }
+      return { rows: [], rowCount: 0 }
+    })
+    send({ kind: 'commands', commands: [{ requestId: 'r12', commandType: 'insert', id: 'id-12', log: audit('id-12') }] })
+    await until(() => mockClient.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO audit_log')), 200)
+
+    await until(() => posted('result').length > 0, 1400)
+    expect(posted('result')[0].error).toContain('deadline')
+    expect(mockClient.end).toHaveBeenCalled()
+    // Destroying the socket settles the in-flight query, which lets the runner
+    // finish its release path (the real pg client behaves the same way).
+    breakQuery()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(mockClient.release).toHaveBeenCalledWith(expect.any(Error))
+
+    mockClient.query.mockReset()
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 })
+    send({ kind: 'commands', commands: [{ requestId: 'r13', commandType: 'insert', id: 'id-13', log: audit('id-13') }] })
+    await until(() => posted('result').length > 1)
+    expect(posted('result')[1].error).toBeUndefined()
+    // The shutdown handshake is verified by the dedicated test above; closing
+    // here is fire-and-forget because the pending r12 flush can outlive the
+    // five-second drain window inside this test's own lifecycle.
+    send({ kind: 'shutdown' })
+  }, 20000)
 
   it('ends the pool and closes the port after an acknowledged shutdown', async () => {
     importWorker()

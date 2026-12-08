@@ -30,18 +30,42 @@ const pool = new Pool({
 // 'error'; unhandled, it would take the thread down and permanently disable
 // audit writes. The pool reconnects on the next checkout.
 pool.on('error', (error) => {
-  new Logger('AuditWritePool').error(`An idle audit pool client failed, reconnecting on next use: ${error.message}`)
+  logger.error(`An idle audit pool client failed, reconnecting on next use: ${error.message}`)
+})
+
+const logger = new Logger('AuditWritePool')
+// An idle client that dies (database restart, network blip) makes the pool emit
+// 'error'; unhandled, it would take the thread down and permanently disable
+// audit writes. The pool reconnects on the next checkout.
+pool.on('error', (error) => {
+  logger.error(`An idle audit pool client failed, reconnecting on next use: ${error.message}`)
 })
 
 class PgRunner {
   private client?: PoolClient
+  private discard = false
+  private readonly onError = (error: Error) => {
+    this.discard = true
+    logger.error(`An audit client failed mid-flush, discarding it: ${error.message}`)
+  }
 
   async connect() {
     const client = await pool.connect()
     this.client = client
+    this.discard = false
+    // pg-pool removes its idle error listener while a client is checked out, so
+    // a dropped socket mid-flush must fail the in-flight query here instead of
+    // crashing the thread over an unhandled 'error' event.
+    client.on('error', this.onError)
     const stream = (client as unknown as { connection: { stream: { destroy(): void } } }).connection.stream
     return {
-      end: async () => undefined,
+      // Deliberate cancellation (the flush deadline) must use the real client
+      // shutdown path; a bare stream destroy reads to pg as an unexpected
+      // disconnect and poisons the client.
+      end: async () => {
+        this.discard = true
+        await (client as unknown as { end(): Promise<void> }).end()
+      },
       connection: { stream: { destroy: () => stream.destroy() } },
     }
   }
@@ -53,8 +77,12 @@ class PgRunner {
   }
 
   async release(): Promise<void> {
-    this.client?.release()
+    const client = this.client
     this.client = undefined
+    if (!client) return
+    client.off('error', this.onError)
+    if (this.discard) client.release(new Error('discarding broken audit client'))
+    else client.release()
   }
 }
 
