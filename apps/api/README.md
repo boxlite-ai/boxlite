@@ -675,7 +675,9 @@ user API-key lookup path entirely and reads a 60-second, 10,000-entry in-process
 contexts keyed by the SHA-256 token hash (`api_module_cache_access{cache="runner_auth"}` counts
 hits and misses). A cold miss queries only Runner credentials; revocation or rotation can take
 up to 60 seconds to reach every API instance, and each method-level `JobAccessGuard` still
-scopes every status update and read to its own runner.
+scopes every status update and read to its own runner. `validate` stays single-parameter
+because passport invokes it as `validate(token, verifiedCallback)`; a second flag parameter
+would receive that callback.
 
 Fresh create passes the returned Box state into `waitForStarted` as the initial snapshot. The
 state waiter skips its pre-subscription database read but still performs the post-subscription
