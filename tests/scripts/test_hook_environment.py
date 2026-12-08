@@ -13,7 +13,7 @@ SETUP_SUBMODULES_TEST = Path(__file__).resolve().parents[2] / "scripts/test/test
 
 class WithoutGitEnvTest(unittest.TestCase):
     def setUp(self):
-        self.scratch = self.enterContext(tempfile.TemporaryDirectory())
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.hook = Path(self.scratch) / "hook"
         self.fixture = Path(self.scratch) / "fixture"
         self.env = {
