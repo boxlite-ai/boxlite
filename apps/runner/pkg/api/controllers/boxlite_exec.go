@@ -37,18 +37,18 @@ var runSyncCmd = func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.Exe
 var startAsyncExec = func(ctx *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error) {
 	r, err := lookupRunner()
 	if err != nil {
-		logExecStartRefused(ctx.Request.Context(), boxID, "runner", http.StatusInternalServerError, "internal", err)
+		logExecStartRefused(ctx.Request.Context(), boxID, "runner", http.StatusInternalServerError, "internal")
 		return "", http.StatusInternalServerError, err
 	}
 	bx, err := r.Boxlite.GetBox(ctx.Request.Context(), boxID)
 	if err != nil {
-		logExecStartRefused(ctx.Request.Context(), boxID, "box_lookup", http.StatusNotFound, "box_not_found", nil)
+		logExecStartRefused(ctx.Request.Context(), boxID, "box_lookup", http.StatusNotFound, "box_not_found")
 		return "", http.StatusNotFound, fmt.Errorf("box not found: %s", err)
 	}
 	execID, err := execManager.Start(ctx.Request.Context(), bx, boxID, opts)
 	if err != nil {
 		status, reason := execStartOutcome(err)
-		logExecStartRefused(ctx.Request.Context(), boxID, "start", status, reason, err)
+		logExecStartRefused(ctx.Request.Context(), boxID, "start", status, reason)
 		return "", status, fmt.Errorf("exec failed: %s", err)
 	}
 	return execID, http.StatusCreated, nil
@@ -141,7 +141,7 @@ const (
 func BoxliteExec(ctx *gin.Context) {
 	var req ExecRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		logExecStartRefused(ctx.Request.Context(), ctx.Param("boxId"), "decode", http.StatusBadRequest, "invalid_request", nil)
+		logExecStartRefused(ctx.Request.Context(), ctx.Param("boxId"), "decode", http.StatusBadRequest, "invalid_request")
 		respondError(ctx, http.StatusBadRequest, fmt.Sprintf("invalid request: %s", err), "InvalidArgumentError", "invalid_argument")
 		return
 	}
@@ -311,17 +311,14 @@ func execStartOutcome(err error) (int, string) {
 }
 
 // logExecStartRefused records why POST /exec created no execution. stage is
-// where the handler gave up and reason a fixed word, so nothing from the
-// request is logged. The error text of a 4xx repeats what the client
-// received and can quote its input, so only a 5xx carries it. ctx is the
+// where the handler gave up and reason a fixed word. The line carries no
+// error text at any status: a start failure reports what the guest said,
+// which can quote an environment value or container init output. ctx is the
 // request context, which carries the trace: a gin.Context hides its values
 // from context.Context callers unless ContextWithFallback is on.
-func logExecStartRefused(ctx context.Context, boxId, stage string, status int, reason string, err error) {
-	args := []any{"boxId", boxId, "stage", stage, "status", status, "reason", reason}
-	if status >= http.StatusInternalServerError && err != nil {
-		args = append(args, "error", err.Error())
-	}
-	slog.WarnContext(ctx, "boxlite exec start refused", args...)
+func logExecStartRefused(ctx context.Context, boxId, stage string, status int, reason string) {
+	slog.WarnContext(ctx, "boxlite exec start refused",
+		"boxId", boxId, "stage", stage, "status", status, "reason", reason)
 }
 
 // allowedExecSignals is the whitelist of POSIX signal numbers callers may

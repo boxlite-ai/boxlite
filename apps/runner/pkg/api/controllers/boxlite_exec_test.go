@@ -16,6 +16,7 @@ import (
 
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
 
@@ -915,21 +916,24 @@ func TestBoxliteExecSyncSDKErrorMapping(t *testing.T) {
 	}
 }
 
-// The refusal line names the stage and a fixed reason. A 4xx carries no
-// error text: it repeats what the client received and can quote its input.
-// A 5xx is the runner's own failure and keeps the text.
-func TestExecStartRefusedLogCarriesErrorOnlyForServerFailures(t *testing.T) {
+// A 5xx is the refusal where the handler holds an error, and a start failure
+// reports what the guest said: its text can quote an environment value or
+// container init output. The line carries the stage, the status and a fixed
+// reason only.
+func TestBoxliteExecRefusalLogCarriesNoErrorText(t *testing.T) {
 	logs := captureAttachLogs(t)
-	ctx := context.Background()
+	previous := lookupRunner
+	lookupRunner = func() (*runner.Runner, error) {
+		return nil, errors.New("private-marker")
+	}
+	t.Cleanup(func() { lookupRunner = previous })
 
-	logExecStartRefused(ctx, "box-1", "start", http.StatusConflict, "stopped", errors.New("User 'x' not found"))
-	logExecStartRefused(ctx, "box-1", "start", http.StatusInternalServerError, "internal", errors.New("seccomp failed"))
-	logExecStartRefused(ctx, "box-1", "decode", http.StatusBadRequest, "invalid_request", nil)
+	w := runHandler(http.MethodPost, "/v1/boxes/:boxId/exec", "/v1/boxes/box-1/exec",
+		strings.NewReader(`{"command":"true"}`), BoxliteExec)
 
-	assertLogHas(t, logs, []string{"exec start refused", `"stage":"start"`, `"status":409`},
-		[]string{`"level":"WARN"`, `"boxId":"box-1"`, `"reason":"stopped"`}, "User")
-	assertLogHas(t, logs, []string{"exec start refused", `"status":500`},
-		[]string{`"reason":"internal"`, `"error":"seccomp failed"`})
-	assertLogHas(t, logs, []string{"exec start refused", `"stage":"decode"`},
-		[]string{`"status":400`, `"reason":"invalid_request"`}, `"error":`)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d body=%s", w.Code, w.Body.String())
+	}
+	assertLogHas(t, logs, []string{"exec start refused", `"boxId":"box-1"`, `"stage":"runner"`},
+		[]string{`"status":500`, `"reason":"internal"`}, "private-marker", `"error":`)
 }

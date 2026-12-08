@@ -569,9 +569,10 @@ unbounded). `finished` carries `boxId`, `execId`, `exitCode` and
 - `recovered=true`: the exec was found after a restart, so it has no
   `durationMs`.
 
-`boxlite exec start refused` carries `boxId`, `stage`, `status` and, for
-stage `start`, a `reason` from the SDK's error class. Its `error` text
-appears only for a 5xx.
+`boxlite exec start refused` carries `boxId`, `stage`, `status` and a fixed
+`reason` per the table below. It carries no error text at any status: a start
+failure reports what the guest said, which can quote an environment value or
+container init output.
 
 | `stage` | `status` | `reason` |
 | --- | --- | --- |
