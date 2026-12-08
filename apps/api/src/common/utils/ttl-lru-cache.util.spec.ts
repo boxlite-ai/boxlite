@@ -28,6 +28,7 @@ describe('TtlLruCache', () => {
     it('expires an entry once its TTL passes and forgets it', () => {
       jest.useFakeTimers()
       try {
+        const clockStart = Date.now()
         const cache = new TtlLruCache<string, string>(4, 1_000)
         cache.set('key', 'value')
 
@@ -37,7 +38,7 @@ describe('TtlLruCache', () => {
         // The expired read itself removed the entry: it is not served again on
         // a clock that moves back, and a later set is a fresh insertion, not a
         // revival of the stale one.
-        jest.advanceTimersByTime(-500)
+        jest.setSystemTime(clockStart + 500)
         expect(cache.get('key')).toBeUndefined()
         cache.set('key', 'fresh')
         jest.advanceTimersByTime(999)
