@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { In, MoreThan } from 'typeorm'
+import { In, LessThan, MoreThan } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobController } from '../controllers/job.controller'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
-import { JobService } from './job.service'
+import { JobService, RECOVERY_LISTING_MIN_AGE_MS } from './job.service'
 
 function makePendingJob(id: string): Job {
   return {
@@ -169,6 +169,11 @@ describe('JobService.claimPendingJobs', () => {
 })
 
 describe('JobService.findJobsForRunner', () => {
+  const now = new Date('2026-07-30T04:00:00.000Z')
+
+  beforeEach(() => jest.useFakeTimers({ now }))
+  afterEach(() => jest.useRealTimers())
+
   it('keeps numbered pages and seeks by immutable ID for cursor requests', async () => {
     const repository = { findAndCount: jest.fn().mockResolvedValue([[], 0]) }
     const service = new JobService(repository as any, { find: async () => [] } as any, {} as any, {} as any)
@@ -181,9 +186,13 @@ describe('JobService.findJobsForRunner', () => {
       skip: 0,
       take: 100,
     })
+    // The IN_PROGRESS listing feeds the startup recovery replay, which must not
+    // race a direct dispatch whose POST may still be in flight: rows younger
+    // than RECOVERY_LISTING_MIN_AGE_MS stay invisible to it.
+    const recoveryCutoff = LessThan(new Date(now.getTime() - RECOVERY_LISTING_MIN_AGE_MS))
     await service.findJobsForRunner(runnerId, status, 2, 100)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status },
+      where: { runnerId, status, updatedAt: recoveryCutoff },
       order: { createdAt: 'DESC' },
       skip: 100,
       take: 100,
@@ -197,7 +206,7 @@ describe('JobService.findJobsForRunner', () => {
       status,
     })
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status, id: MoreThan(cursor) },
+      where: { runnerId, status, id: MoreThan(cursor), updatedAt: recoveryCutoff },
       order: { id: 'ASC' },
       skip: 0,
       take: 100,

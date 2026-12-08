@@ -36,7 +36,7 @@ const DEFAULT_STALE_TIMEOUT_MINUTES = 10
  * timeout, so rows younger than this window cannot have come from a previous
  * runner process — the listing skips them.
  */
-const RECOVERY_LISTING_MIN_AGE_MS = 120_000
+export const RECOVERY_LISTING_MIN_AGE_MS = 120_000
 
 @Injectable()
 export class JobService {
