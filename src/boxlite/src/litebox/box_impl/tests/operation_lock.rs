@@ -99,6 +99,51 @@ async fn lifecycle_start_waits_for_entity_lock() {
 }
 
 #[tokio::test]
+async fn main_attach_rejects_box_stopped_while_waiting_for_admission() {
+    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+    let running = &fixture.box_impl;
+    let bx = BoxImpl::new(
+        running.config.clone(),
+        running.state.read().clone(),
+        Arc::clone(&running.runtime),
+        running.runtime.shutdown_token.child_token(),
+    );
+    let locker = bx
+        .runtime
+        .lock_manager
+        .retrieve(bx.state.read().lock_id.unwrap())
+        .unwrap();
+    let guard = LockGuard::new(locker.as_ref());
+
+    let mut attach = Box::pin(bx.attach(AttachOptions::main()));
+    assert!(
+        futures::poll!(&mut attach).is_pending(),
+        "main attach bypassed lifecycle admission"
+    );
+
+    // Publish the stop while attach is queued and its handle still sees Running.
+    let mut stopped = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+    stopped.force_status(BoxStatus::Stopped);
+    bx.runtime.box_manager.save_box(bx.id(), &stopped).unwrap();
+    drop(guard);
+
+    let error = tokio::time::timeout(Duration::from_secs(1), attach)
+        .await
+        .expect("main attach stalled after admission")
+        .err()
+        .expect("main attach accepted a stopped box");
+    assert!(
+        matches!(error, BoxliteError::InvalidState(ref message) if message.ends_with("it is stopped")),
+        "main attach must reject the stopped box before restarting: {error}"
+    );
+    assert!(!bx.live.initialized());
+    assert_eq!(
+        bx.runtime.box_manager.update_box(bx.id()).unwrap().status,
+        BoxStatus::Stopped
+    );
+}
+
+#[tokio::test]
 async fn execution_discovery_rechecks_state_after_admission() {
     let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
     let bx = &fixture.box_impl;
@@ -240,7 +285,7 @@ async fn lifecycle_implicit_boot_waits_for_entity_lock() {
         .retrieve(bx.state.read().lock_id.unwrap())
         .unwrap();
     let guard = LockGuard::new(locker.as_ref());
-    let boot = bx.ensure_booted();
+    let boot = bx.ensure_booted_for_main_attach();
     tokio::pin!(boot);
     assert!(
         futures::poll!(&mut boot).is_pending(),

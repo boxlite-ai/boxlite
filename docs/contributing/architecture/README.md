@@ -152,7 +152,9 @@ the local gate.
 Implicit operations recheck whether booting may run a user-specified command after
 this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
-still permits a restart; attach-before-start still permits preparing a fresh box.
+still permits a restart. Main-session attach can prepare a `Configured` box
+before start. For a valid handle, a refreshed `Stopped` status causes attach to
+return `InvalidState` before preparing a VM.
 
 Watcher observes processes and probes health without holding admission. It reports
 events through `RuntimeImpl::apply_box_observation` using a weak runtime reference;
