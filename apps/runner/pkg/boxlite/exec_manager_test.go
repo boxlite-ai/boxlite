@@ -242,6 +242,27 @@ func TestResolveReplacesRetainedMainOnlyWhenLiveAgain(t *testing.T) {
 	}
 }
 
+func TestResolveFetchesARestartedMainThatAlreadyExited(t *testing.T) {
+	manager := newQuietManager(t)
+	retained := registerStub(t, manager, "main", &stubExecHandle{})
+	retained.BoxID, retained.recovered = "api-box", true
+	retained.created = time.UnixMilli(1_000)
+	close(retained.Done)
+	restarted := &inventoryExecHandle{waitFn: func(context.Context) (int, error) { return 7, nil }}
+	source := &inventoryExecutionSource{
+		entries: []sdk.ExecutionInfo{{ExecutionID: "main", IsMainSession: true, Status: "completed", StartedAt: 2_000}},
+		handle:  restarted,
+	}
+
+	current, err := manager.resolve(context.Background(), source, "main", "api-box")
+	if err != nil || current == retained || current.ExitCode != 7 {
+		t.Fatalf("restarted main reused the previous exit result: execution=%v, err=%v", current, err)
+	}
+	if !retained.outputClosed {
+		t.Fatal("replaced main kept its output open")
+	}
+}
+
 func TestRetainedMainCleanupDoesNotEvictItsReplacement(t *testing.T) {
 	manager := newQuietManager(t)
 	retained := registerStub(t, manager, "main", &stubExecHandle{})

@@ -540,7 +540,6 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		return cached, nil
 	}
 	// The main session uses the container ID again after a box restart.
-	// A completed inventory entry still refers to the cached terminal result.
 	sessions, err := source.list(ctx)
 	if err != nil {
 		if cached != nil {
@@ -561,7 +560,9 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		}
 		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, id)
 	}
-	if cached != nil && info.Status != "running" {
+	// A completed entry settles for the cached result only while it is the same
+	// execution: a restarted main can exit before its next lookup.
+	if cached != nil && info.Status != "running" && cached.sameExecution(info.StartedAt) {
 		return cached, nil
 	}
 	handle, err := source.get(ctx, id)
@@ -596,6 +597,10 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 	}
 	m.execs[id] = execution
 	m.mu.Unlock()
+	if cached != nil {
+		// Nothing attaches to the replaced entry again; release its subscribers.
+		cached.closeOutput()
+	}
 	if info.Status == "running" {
 		go m.watchRecovered(execution)
 	}
@@ -616,6 +621,14 @@ func (m *ExecManager) AttachLive(id, boxID string) (*ManagedExec, bool, error) {
 		return nil, false, nil
 	}
 	return execution, true, nil
+}
+
+// sameExecution reports whether an inventory entry that started at startedAt
+// is this finished execution. Runner-started IDs are never reused; an adopted
+// one is identified by the start time it was adopted with, because the main
+// session and SSH sessions keep their IDs across box restarts.
+func (e *ManagedExec) sameExecution(startedAt uint64) bool {
+	return !e.recovered || e.created.UnixMilli() == int64(startedAt)
 }
 
 // Attach lazily acquires output for an adopted execution. Repeated WebSocket

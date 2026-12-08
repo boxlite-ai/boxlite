@@ -302,10 +302,11 @@ attachable output; this inventory is bounded recovery state, not durable history
 Control recovery does not acquire guest output. The first attach claims the
 single SDK output reader and reconnects reuse the same bounded broadcaster;
 an existing reader is never stolen. Fresh completed recovery obtains the retained
-result before answering status. A cached terminal result remains authoritative
-for a completed inventory entry. Main uses the container ID across box restarts,
-so a closed cached main is replaced only when inventory reports that ID running,
-without reusing the old output backlog.
+result before answering status. A cached terminal result stays authoritative
+while the completed inventory entry keeps the start time the entry was adopted
+with. Main uses the container ID across box restarts, so a cached main is
+replaced when inventory reports that ID running or completed with a later start
+time, without reusing the old output backlog.
 
 #### Call graph
 
