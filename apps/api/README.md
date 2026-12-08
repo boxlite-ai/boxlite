@@ -2574,7 +2574,7 @@ Timing boundaries matter:
 - HTTP `proxyReq` and WS `proxyReqWs` inject W3C `traceparent` from their captured operation contexts. Event callbacks retain those contexts explicitly instead of depending on a later `context.active()`. Span attributes include `box_id` and `execution_id` where known; these identifiers never become histogram labels. No output/data frame creates a span, metric, or additional log.
 - `box.state_wait_dto` remains a child of `box.state_wait` when a Redis message or timeout invokes the waiter callback.
 - `audit_pending_lease_complete_duration` includes an in-flight renewal wait and the terminal audit write.
-- `box_job_status_update_duration` ends after the status update schedules asynchronous completion handling; use the completion histograms for that later work.
+- `box_job_status_update_duration` ends after the status update schedules asynchronous completion handling; use the completion histograms for that later work. A batched terminal status flush restores each updated Job's saved W3C `traceContext` around its own completion handler, so Jobs for different Boxes do not share the flush callback's trace. A missing or invalid saved context starts an independent root; batching still uses one conditional PostgreSQL update and retains the existing per-Job error handling.
 - `box_state_notification_publish_duration` records when the Redis publish Promise settles, although the notification handler does not await it.
 - `secret_store_auth_duration` applies only to Google identity acquisition, not a configured development token. Secret Server spans retain operation status but suppress raw exception messages and stack traces.
 - `filestore_lookup_duration` covers the actual Filestore lookup, rather than a cache hit.

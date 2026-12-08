@@ -4,6 +4,10 @@
  */
 
 import { ConflictException, NotFoundException } from '@nestjs/common'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { context, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
+import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base'
+import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
 import { JobService } from './job.service'
@@ -61,6 +65,21 @@ function makeService(returnedRows: Array<Partial<Job>>, storedJob: Job | null) {
 }
 
 describe('JobService.updateRunnerJobStatus', () => {
+  const tracerProvider = new BasicTracerProvider()
+
+  beforeAll(() => {
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+    trace.setGlobalTracerProvider(tracerProvider)
+    propagation.setGlobalPropagator(new W3CTraceContextPropagator())
+  })
+
+  afterAll(async () => {
+    await tracerProvider.shutdown()
+    trace.disable()
+    propagation.disable()
+    context.disable()
+  })
+
   it('logs a completion-handler failure without failing the status update', async () => {
     const storedJob = makeJob(JobStatus.IN_PROGRESS)
     const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
@@ -101,22 +120,83 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [sql, params] = jobRepository.query.mock.calls[0]
     expect(sql).toContain('UPDATE job AS j')
-    expect(sql).toContain('"runnerId"=$2')
+    expect(sql).toContain('j."runnerId"=v."runnerId"')
     expect(sql).toContain('version=j.version+1')
     expect(sql).toContain('RETURNING j.*')
     expect(sql).toContain('pg_input_is_valid')
-    expect(params).toEqual([
-      storedJob.id,
-      storedJob.runnerId,
-      JobStatus.COMPLETED,
-      null,
-      '{"exitCode":0}',
-      expect.any(Date),
+    expect(params).toHaveLength(1)
+    expect(JSON.parse(params[0])).toEqual([
+      {
+        jobId: storedJob.id,
+        runnerId: storedJob.runnerId,
+        status: JobStatus.COMPLETED,
+        errorMessage: null,
+        resultMetadata: '{"exitCode":0}',
+        now: expect.any(String),
+      },
     ])
     expect(jobRepository.manager.transaction).not.toHaveBeenCalled()
     expect(jobRepository.findOneBy).not.toHaveBeenCalled()
     expect(entityManager.findOne).not.toHaveBeenCalled()
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(updated)
+  })
+
+  it('groups concurrent status updates into one PostgreSQL statement', async () => {
+    const first = makeJob(JobStatus.COMPLETED)
+    const second = {
+      ...makeJob(JobStatus.COMPLETED),
+      id: '00000000-0000-4000-8000-000000000003',
+    }
+    const { jobRepository, service } = makeService([first, second], null)
+
+    const [firstResult, secondResult] = await Promise.all([
+      updateRunnerJobStatus(service, first.id, first.runnerId, JobStatus.COMPLETED),
+      updateRunnerJobStatus(service, second.id, second.runnerId, JobStatus.COMPLETED),
+    ])
+
+    expect(firstResult.id).toBe(first.id)
+    expect(secondResult.id).toBe(second.id)
+    expect(jobRepository.query).toHaveBeenCalledTimes(1)
+    const [, params] = jobRepository.query.mock.calls[0]
+    expect(JSON.parse(params[0]).map((update: { jobId: string }) => update.jobId)).toEqual([first.id, second.id])
+  })
+
+  it('restores each job trace context when a batch completes different boxes', async () => {
+    const first = makeJob(JobStatus.COMPLETED)
+    const second = {
+      ...makeJob(JobStatus.COMPLETED),
+      id: '00000000-0000-4000-8000-000000000003',
+      resourceId: 'box-2',
+    }
+    const tracer = tracerProvider.getTracer('job-status-test')
+    const requestContexts = [first, second].map((job, index) => {
+      const span = tracer.startSpan(`box.create_${index + 1}`)
+      const requestContext = trace.setSpan(ROOT_CONTEXT, span)
+      job.traceContext = {}
+      propagation.inject(requestContext, job.traceContext)
+      return { requestContext, traceId: span.spanContext().traceId }
+    })
+    const completionTraceIds = new Map<string, string | undefined>()
+    const { service, jobStateHandlerService } = makeService([first, second], null)
+    jobStateHandlerService.handleJobCompletion.mockImplementation(async (job: Job) => {
+      completionTraceIds.set(job.id, trace.getActiveSpan()?.spanContext().traceId)
+    })
+
+    await Promise.all(
+      [first, second].map((job, index) =>
+        context.with(requestContexts[index].requestContext, () =>
+          updateRunnerJobStatus(service, job.id, job.runnerId, JobStatus.COMPLETED),
+        ),
+      ),
+    )
+
+    expect(completionTraceIds).toEqual(
+      new Map([
+        [first.id, requestContexts[0].traceId],
+        [second.id, requestContexts[1].traceId],
+      ]),
+    )
+    expect(requestContexts[0].traceId).not.toBe(requestContexts[1].traceId)
   })
 
   it('hides a job owned by another runner as NotFound', async () => {
@@ -162,5 +242,24 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(conflict.jobRepository.findOneBy).toHaveBeenCalledWith({ id: completedJob.id })
     expect(conflict.jobRepository.findOneBy).toHaveBeenCalledTimes(1)
     expect(conflict.jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+  })
+
+  it('still flushes one update per statement when JOB_STATUS_BATCH_FLUSH_ENABLED is false', async () => {
+    const storedJob = makeJob(JobStatus.IN_PROGRESS)
+    const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
+    process.env.JOB_STATUS_BATCH_FLUSH_ENABLED = 'false'
+    try {
+      const { jobRepository, jobStateHandlerService, service } = makeService([returnedRow], storedJob)
+
+      const updated = await updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.COMPLETED)
+
+      expect(updated.status).toBe(JobStatus.COMPLETED)
+      expect(jobRepository.query).toHaveBeenCalledTimes(1)
+      const [, params] = jobRepository.query.mock.calls[0]
+      expect(JSON.parse(params[0])).toHaveLength(1)
+      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(updated)
+    } finally {
+      delete process.env.JOB_STATUS_BATCH_FLUSH_ENABLED
+    }
   })
 })

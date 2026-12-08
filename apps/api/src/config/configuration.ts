@@ -444,6 +444,20 @@ export function boxMigrationConfig(env: NodeJS.ProcessEnv = process.env) {
   return { archivePrefix: `${scheme}${segments.join('/')}/` }
 }
 
+/**
+ * Batched flush of runner job-status updates. Batching defaults to true; only an
+ * explicit `JOB_STATUS_BATCH_FLUSH_ENABLED=false` degenerates it to an immediate
+ * flush (zero wait, batch of one) through the same code path.
+ *
+ * Exported so its rule can be tested directly rather than through an import
+ * whose side effect is reading the process environment.
+ */
+export function jobStatusFlushConfig(env: NodeJS.ProcessEnv = process.env) {
+  return {
+    batchEnabled: env.JOB_STATUS_BATCH_FLUSH_ENABLED?.trim().toLowerCase() !== 'false',
+  }
+}
+
 export const DEFAULT_PLATFORM_SUBDOMAIN_MIN_LENGTH = 5
 /** A DNS label is at most 63 octets (RFC 1035 §2.3.4). */
 export const DNS_LABEL_MAX_LENGTH = 63
