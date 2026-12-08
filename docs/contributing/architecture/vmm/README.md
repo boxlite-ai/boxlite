@@ -621,9 +621,9 @@ vCPUs but not KVM's in-kernel timers, so platform capture is non-atomic; PIT
 restore loses sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
 
 The state file has a 32-byte little-endian header containing the eight-byte
-magic `BXLVMST1`, `u32` version `1`, `u32` vCPU count, `u64` RAM length, and
-`u64` machine-state length. Postcard encodes the following vCPU and platform
-state. The memory file contains raw RAM from offset zero in `ram.ranges()`
+magic `BXLVMST1`, `u32` version `2`, `u32` vCPU count, `u64` RAM length, and
+`u64` machine-state length. Postcard encodes the following vCPU, platform, and
+named device state. The memory file contains raw RAM from offset zero in `ram.ranges()`
 order, skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
 
 The driver creates both files exclusively with `create_new` and mode `0600`
@@ -647,7 +647,7 @@ by exporting into a temporary directory and atomically renaming it on success.
 ### Snapshot restore
 
 On Linux x86_64, `Vm::from_state(state_path, memory_path)` opens the two files
-produced by `VmControl::export`. It validates the v1 header, vCPU and IRQ chip
+produced by `VmControl::export`. It validates the v2 header, vCPU and IRQ chip
 order, RAM layout, and KVM GPA limit. Each file must end at its declared
 payload boundary. The constructor streams the RAM image into anonymous
 mappings, creates the host VM, and registers the mappings. A successful

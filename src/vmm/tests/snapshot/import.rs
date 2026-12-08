@@ -181,7 +181,8 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
     let (valid, _) = snapshot(2, &payload);
     for (offset, value) in [
         (0, 0),   // magic
-        (8, 2),   // version
+        (8, 1),   // legacy v1 version rejected
+        (8, 3),   // unknown future version
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -231,6 +232,33 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
             io::ErrorKind::InvalidData
         );
     }
+}
+
+#[test]
+fn v1_snapshot_is_rejected_with_version_mismatch_before_machine_decode() {
+    #[derive(serde::Serialize)]
+    struct V1MachineState<'a> {
+        vcpus: &'a [VcpuRecord],
+        platform: &'a X86VmState,
+    }
+
+    let state = machine(1);
+    let v1_payload = postcard::to_allocvec(&V1MachineState {
+        vcpus: &state.vcpus,
+        platform: &state.platform,
+    })
+    .unwrap();
+    let mut v1_file = Vec::with_capacity(image::HEADER_LEN + v1_payload.len());
+    v1_file.extend_from_slice(image::MAGIC);
+    v1_file.extend_from_slice(&1u32.to_le_bytes());
+    v1_file.extend_from_slice(&1u32.to_le_bytes());
+    v1_file.extend_from_slice(&(PAGE as u64).to_le_bytes());
+    v1_file.extend_from_slice(&(v1_payload.len() as u64).to_le_bytes());
+    v1_file.extend_from_slice(&v1_payload);
+
+    let error = reject_before_host_prepare(v1_file.as_slice());
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "unknown snapshot magic or version");
 }
 
 #[test]

@@ -801,9 +801,9 @@ for the vCPU thread to exit. If the VM is terminal at the final lifecycle check,
 `finish_export` returns `TerminalOutcome`.
 
 The state file starts with a 32-byte little-endian header with the magic
-`BXLVMST1`, followed by Postcard machine state with vCPU records in ID order and
-named device snapshots (`<= 32` devices, unique non-empty names, `<= 64 KiB`
-payload each). The memory file contains exactly the header's declared RAM byte
+`BXLVMST1` and `u32` version `2`, followed by Postcard machine state with vCPU
+records in ID order and named device snapshots (`<= 32` devices, unique
+non-empty names, `<= 64 KiB` payload each). The memory file contains exactly the header's declared RAM byte
 count. Raw RAM starts at offset zero and follows guest physical address order,
 skipping the `[3 GiB, 4 GiB)` PCI hole. Machine state targets the same host
 and KVM environment.

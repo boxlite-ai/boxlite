@@ -15,7 +15,9 @@ use std::{
     time::Duration,
 };
 
-use super::{AlarmFields, CmosRtc, CmosSnapshot, SNAPSHOT_FORMAT, SNAPSHOT_VERSION};
+use super::{
+    AlarmFields, Armed, CmosRtc, CmosSnapshot, SECONDS_PER_DAY, SNAPSHOT_FORMAT, SNAPSHOT_VERSION,
+};
 use crate::{
     bus::{BusDevice, DeviceSnapshot, SnapshotSupport, UNCLAIMED_READ},
     error::{Error, Result},
@@ -778,4 +780,124 @@ fn restore_rejects_invalid_snapshots_with_zero_side_effects() {
     rtc.read(1, &mut val);
     assert_eq!(val[0], 0xab);
     assert_eq!(changes.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn restore_rejects_out_of_bounds_or_inconsistent_armed_seconds() {
+    let (mut rtc, _, changes) = rtc_with_line(0);
+    write(&mut rtc, 0x22, 0xab);
+    rtc.write(0, &[0x22]);
+    let valid = rtc.save_state().unwrap();
+    let (base_snap, _) = postcard::take_from_bytes::<CmosSnapshot>(&valid.payload).unwrap();
+    let encode = |snap: &CmosSnapshot| DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: postcard::to_allocvec(snap).unwrap(),
+    };
+
+    let min_guest_second = i64::MIN.div_euclid(NANOS);
+    let max_guest_second = i64::MAX.div_euclid(NANOS);
+    let cases: &[(&str, i64, i64, bool)] = &[
+        ("extreme overflow pair", i64::MAX, i64::MIN, false),
+        ("observed below guest range", 1, min_guest_second - 1, false),
+        (
+            "observed above guest range",
+            max_guest_second + 2,
+            max_guest_second + 1,
+            false,
+        ),
+        (
+            "target below guest range",
+            min_guest_second,
+            min_guest_second,
+            true,
+        ),
+        (
+            "target above max armed range",
+            max_guest_second + SECONDS_PER_DAY + 1,
+            max_guest_second,
+            false,
+        ),
+        (
+            "target more than one day ahead",
+            SECONDS_PER_DAY + 1,
+            0,
+            false,
+        ),
+        ("unmatched target equal to observed", 100, 100, false),
+        ("unmatched target behind observed", 99, 100, false),
+    ];
+
+    for &(label, target, observed, matched) in cases {
+        let mut bad = base_snap.clone();
+        bad.offset_from_clock = i64::MIN;
+        bad.matched = matched;
+        bad.armed_target_second = Some(target);
+        bad.armed_observed_second = Some(observed);
+        assert!(
+            matches!(rtc.restore_state(encode(&bad)), Err(Error::Snapshot(_))),
+            "expected restore_state to reject {label}"
+        );
+    }
+
+    // Zero side effects from rejected snapshots.
+    let mut val = [0u8];
+    rtc.read(1, &mut val);
+    assert_eq!(val[0], 0xab);
+    assert_eq!(changes.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    // Matched snapshots may have observed >= target (already fired) or
+    // 1 <= target - observed <= SECONDS_PER_DAY (rescheduled while AF latched).
+    let mut matched_past = base_snap.clone();
+    matched_past.matched = true;
+    matched_past.armed_target_second = Some(100);
+    matched_past.armed_observed_second = Some(150);
+    rtc.restore_state(encode(&matched_past)).unwrap();
+
+    let mut matched_rescheduled = base_snap;
+    matched_rescheduled.matched = true;
+    matched_rescheduled.armed_target_second = Some(200);
+    matched_rescheduled.armed_observed_second = Some(150);
+    rtc.restore_state(encode(&matched_rescheduled)).unwrap();
+}
+
+#[test]
+fn armed_after_saturates_near_i64_max() {
+    let fields = AlarmFields {
+        second: Some(0),
+        minute: Some(0),
+        hour: Some(0),
+    };
+    let armed = Armed::after(fields, i64::MAX);
+    assert_eq!(armed.target_second, i64::MAX);
+    assert_eq!(armed.observed_second, i64::MAX);
+}
+
+#[test]
+fn alarm_worker_does_not_panic_on_extreme_target_and_offset() {
+    let fields = AlarmFields {
+        second: Some(0),
+        minute: Some(0),
+        hour: Some(0),
+    };
+    let (mut rtc, _, _) = rtc_with_line(0);
+    rtc.pause().unwrap();
+    {
+        let mut state = rtc.alarm.state();
+        state.offset_from_clock = i64::MIN;
+        state.matched = false;
+        state.armed = Some(Armed {
+            target_second: i64::MAX,
+            observed_second: i64::MIN,
+            fields,
+        });
+    }
+    rtc.resume().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    rtc.alarm.state().stopping = true;
+    rtc.alarm.changed.notify_all();
+    let worker = rtc.worker.take().expect("alarm worker started on resume");
+    worker
+        .join()
+        .expect("cmos-alarm thread must not panic on extreme target/offset values");
 }
