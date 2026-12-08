@@ -418,6 +418,37 @@ describe('ImageResolverService', () => {
     })
 
     /**
+     * A Redis that stays connected but never answers does not reject its GET,
+     * so the epoch read needs its own deadline: without one the read would hold
+     * every tag resolution — including cache-hit serving — and the create that
+     * asked for it. The deadline answers null, and resolution proceeds through
+     * the local-generation fallback an unreachable Redis gets.
+     */
+    it('answers through the local fallback when a silent Redis stalls the epoch read', async () => {
+      jest.useFakeTimers()
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const redis = makeRedis()
+        redis.get.mockReturnValue(new Promise<string>(() => {}))
+        const service = new ImageResolverService(repository, noLogins, redis)
+
+        const resolving = service.resolve(organization, 'quay.io/acme/app:v1')
+        await jest.advanceTimersByTimeAsync(1_000)
+
+        expect(await resolving).toEqual({
+          ref: `quay.io/acme/app@${DIGEST}`,
+          isOrgOwned: true,
+          imageId: 'img-1',
+        })
+        // The fallback did not skip the catalog: the query ran once and its
+        // answer is what the create receives.
+        expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    /**
      * The INCR that carries invalidation to the other replicas is
      * fire-and-forget: when it fails, the shared epoch token stands while this
      * instance's generation has already moved. An entry minted before the

@@ -54,6 +54,9 @@ type CatalogCacheEntry = {
   generation?: number
 }
 
+/** How long a silent Redis may hold the epoch read before the local fallback answers. */
+const CATALOG_EPOCH_READ_TIMEOUT_MS = 1_000
+
 /**
  * Turns what a caller asked for into the ref a runner is given.
  *
@@ -218,10 +221,24 @@ export class ImageResolverService {
   // A key that was never bumped is epoch "0" — a normal, cacheable epoch.
   private async readCatalogEpoch(organizationId: string): Promise<string | null> {
     if (!this.redis) return null
+    // A connected-but-silent Redis never rejects its GET; without a deadline
+    // the read would hang tag resolution — including cache-hit serving, which
+    // reads the epoch first — and with it BoxService.create. Expiry answers
+    // null, the same local-generation fallback an unreachable Redis gets.
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      return (await this.redis.get(`image:catalog-epoch:${organizationId}`)) ?? '0'
+      return (
+        (await Promise.race([
+          this.redis.get(`image:catalog-epoch:${organizationId}`),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Catalog epoch read timed out')), CATALOG_EPOCH_READ_TIMEOUT_MS)
+          }),
+        ])) ?? '0'
+      )
     } catch {
       return null
+    } finally {
+      clearTimeout(timer)
     }
   }
 
