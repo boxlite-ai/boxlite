@@ -56,21 +56,31 @@ pub async fn execute(args: TopArgs, global: &GlobalFlags) -> anyhow::Result<()> 
         .get(&args.target_box)
         .await?
         .ok_or_else(|| anyhow::anyhow!("No such box: {}", args.target_box))?;
-    let executions = bx.executions().list().await?;
-    let executions = executions
+    let executions: Vec<_> = bx
+        .executions()
+        .list()
+        .await?
         .into_iter()
-        .filter(|execution| execution.status == "running");
-    let writer = &mut std::io::stdout().lock();
+        .filter(|execution| execution.status == "running")
+        .collect();
     if args.quiet {
         for execution in executions {
-            writeln!(writer, "{}", execution.execution_id)?;
+            println!("{}", execution.execution_id);
         }
         return Ok(());
     }
-    let rows: Vec<_> = executions.map(ExecutionPresenter::from).collect();
+    let rows: Vec<_> = executions
+        .into_iter()
+        .map(ExecutionPresenter::from)
+        .collect();
     let format = OutputFormat::from_str(&args.format)?;
-    formatter::print_output(writer, &rows, format, |writer, data| {
-        writeln!(writer, "{}", formatter::create_table(data))?;
-        Ok(())
-    })
+    formatter::print_output(
+        &mut std::io::stdout().lock(),
+        &rows,
+        format,
+        |writer, data| {
+            writeln!(writer, "{}", formatter::create_table(data))?;
+            Ok(())
+        },
+    )
 }
