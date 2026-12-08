@@ -2169,8 +2169,11 @@ shared state. Tag resolutions are cached for the same ten seconds behind a share
 per-organization Redis epoch (`image:catalog-epoch:${organizationId}`): every
 writer bumps the epoch on invalidation, and a replica serves a tag entry only
 while the epoch it was minted under still stands, so a tag that rebinds upstream
-is picked up by the next create on every replica. A Redis outage degrades to
-local-only invalidation instead of disabling the cache. Catalog misses are never
+is picked up by the next create on every replica. The replica also stamps each
+tag entry with its organization's own local generation, so one organization's
+write retires only that organization's warm tag entries instead of every
+organization's. A Redis outage degrades to local-only invalidation
+instead of disabling the cache. Catalog misses are never
 cached, so a miss cannot hide a version row that became READY. Local catalog
 writes and image-related create failures invalidate that organization's entries,
 and an invalidated in-flight read cannot repopulate the cache. Author tradeoff: a
@@ -2210,9 +2213,9 @@ write. A completion that matches no eligible Box re-reads the row cold: a
 create-timeout `ERROR` box whose job finished late on the runner is recovered
 through the same guarded statement (`recoverFromCreateTimeout`, pinned to the
 `Timeout while creating box` reason), and so is an `ERROR` box that a
-reconciliation pass marked recoverable while answering the runner transiently
-(`recoverFromReconciliationError`, guarded by the sync error write's
-`recoverable` marker with `runnerReported` false), and an already-`STARTED` box
+reconciliation pass marked with the control plane's own words while answering
+the runner transiently (`recoverFromReconciliationError`, guarded by the sync
+error write's `runnerReported` false marker), and an already-`STARTED` box
 only gets a missed `daemonVersion` backfilled; destroy intent, stop intent, and
 a box reassigned to another runner keep the plain warn. A failure the runner
 itself reported never recovers: the box row carries the runner's words

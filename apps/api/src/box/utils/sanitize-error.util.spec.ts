@@ -65,6 +65,36 @@ describe('sanitizeBoxError', () => {
     })
   })
 
+  // A gateway's error body parses as JSON but is nobody's runner report: the
+  // recovery markers must keep it on the control plane's side of the line, or
+  // the completion cold path would read it as the runner's own failure.
+  it('treats JSON without the runner shape as control-plane words', () => {
+    expect(sanitizeBoxError('{"error":"bad gateway"}')).toEqual({
+      recoverable: false,
+      errorReason: '{"error":"bad gateway"}',
+      runnerReported: false,
+    })
+  })
+
+  it('marks a report runner-reported only when both marker fields carry their types', () => {
+    expect(sanitizeBoxError(JSON.stringify({ recoverable: true, errorReason: 'disk full' }))).toEqual({
+      recoverable: true,
+      errorReason: 'disk full',
+      runnerReported: true,
+    })
+    expect(sanitizeBoxError(JSON.stringify({ recoverable: false, errorReason: 'denied' }))).toEqual({
+      recoverable: false,
+      errorReason: 'denied',
+      runnerReported: true,
+    })
+    // Half a report is not a report.
+    expect(sanitizeBoxError('{"recoverable":true}')).toEqual({
+      recoverable: false,
+      errorReason: '{"recoverable":true}',
+      runnerReported: false,
+    })
+  })
+
   it('keeps Filestore mount targets out of public error reasons', () => {
     const failure =
       'FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume volume-1 on instance ml-scratch for box box-1: ' +

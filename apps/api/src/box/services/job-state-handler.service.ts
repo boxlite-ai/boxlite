@@ -237,14 +237,12 @@ export class JobStateHandlerService {
     // A reconciliation pass that hit a transient failure answering the runner
     // marked the box ERROR the same way — without touching its still-PENDING
     // job — and the runner finished that job late. The sync error write records
-    // those words as its own (`recoverable`, not `runnerReported`), so that
-    // marker pair is what the rescue accepts; a create the runner itself
-    // reported failed — `runnerReported`, whatever it claimed — keeps the
-    // plain warn.
+    // those words as its own (`runnerReported` false), so that marker is what
+    // the rescue accepts; a create the runner itself reported failed
+    // (`runnerReported` true, whatever it claimed) keeps the plain warn.
     if (
       box.state === BoxState.ERROR &&
       box.desiredState === BoxDesiredState.STARTED &&
-      box.recoverable === true &&
       box.runnerReported !== true &&
       !runnerMismatch
     ) {

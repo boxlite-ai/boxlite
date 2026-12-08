@@ -437,12 +437,15 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             // A runner that pulls while it answers the call, rather than in a
             // job, reports a failed pull here.
             errorReason: await this.imagePullFailureService.reasonFor(box, errorReason),
-            // A failure the runner reported keeps the runner's own claim. A
-            // failure this control plane hit while reconciling — the transport
-            // or store error answering the runner — is retryable, and a
-            // CREATE_BOX job that still finishes outlives it (the completion
-            // cold path recovers the row by these markers).
-            recoverable: runnerReported ? recoverable : true,
+            // A failure the runner reported keeps the runner's own claim about
+            // recoverability. A failure this control plane hit while
+            // reconciling — the transport or store error answering the runner —
+            // is no runner's claim, so it records the control-plane words:
+            // `recoverable` false with `runnerReported` false. A CREATE_BOX job
+            // that still finishes outlives such a row — the completion cold
+            // path identifies it by `runnerReported` false, not by
+            // `recoverable`.
+            recoverable: runnerReported ? recoverable : false,
             runnerReported,
           }
 

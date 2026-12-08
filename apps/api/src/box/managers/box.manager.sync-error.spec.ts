@@ -78,11 +78,13 @@ describe('BoxManager sync errors', () => {
 
   /**
    * A failure the control plane hit while reconciling — the transport or store
-   * error answering the runner — is retryable, and a CREATE_BOX job that still
-   * finishes outlives it: the completion cold path recovers the row by this
-   * marker.
+   * error answering the runner — is not a runner's recoverability claim: it is
+   * recorded as the control plane's own words (`recoverable` false with
+   * `runnerReported` false), and a CREATE_BOX job that still finishes outlives
+   * the row — the completion cold path identifies it by `runnerReported`
+   * false.
    */
-  it('marks a control-plane sync failure recoverable', async () => {
+  it('marks a control-plane sync failure with the control plane’s own words', async () => {
     const { manager, boxRepository } = makeManager(new Error('connect ECONNREFUSED 10.0.0.8:443'))
 
     await manager.syncInstanceState(BOX.id)
@@ -90,7 +92,11 @@ describe('BoxManager sync errors', () => {
     expect(boxRepository.updateWhere).toHaveBeenCalledWith(
       BOX.id,
       expect.objectContaining({
-        updateData: expect.objectContaining({ state: BoxState.ERROR, recoverable: true }),
+        updateData: expect.objectContaining({
+          state: BoxState.ERROR,
+          recoverable: false,
+          runnerReported: false,
+        }),
       }),
     )
   })
@@ -104,7 +110,51 @@ describe('BoxManager sync errors', () => {
     expect(boxRepository.updateWhere).toHaveBeenCalledWith(
       BOX.id,
       expect.objectContaining({
-        updateData: expect.objectContaining({ state: BoxState.ERROR, recoverable: false, errorReason: 'explained' }),
+        updateData: expect.objectContaining({
+          state: BoxState.ERROR,
+          recoverable: false,
+          runnerReported: true,
+          errorReason: 'explained',
+        }),
+      }),
+    )
+  })
+
+  it('keeps a runner’s JSON report on the claim it carried', async () => {
+    const runnerFailure = new Error(JSON.stringify({ recoverable: true, errorReason: 'runner said retry me' }))
+    const { manager, boxRepository } = makeManager(runnerFailure)
+
+    await manager.syncInstanceState(BOX.id)
+
+    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
+      BOX.id,
+      expect.objectContaining({
+        updateData: expect.objectContaining({
+          state: BoxState.ERROR,
+          recoverable: true,
+          runnerReported: true,
+        }),
+      }),
+    )
+  })
+
+  // A gateway's JSON — anything that parses but is not a runner's
+  // `{ recoverable, errorReason }` report — is control-plane words: it must
+  // not inherit `recoverable` from nowhere nor look runner-reported, or the
+  // completion cold path would treat the create as the runner's own failure.
+  it('records a JSON body that is not a runner report as control-plane words', async () => {
+    const { manager, boxRepository } = makeManager(new Error('{"error":"bad gateway"}'))
+
+    await manager.syncInstanceState(BOX.id)
+
+    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
+      BOX.id,
+      expect.objectContaining({
+        updateData: expect.objectContaining({
+          state: BoxState.ERROR,
+          recoverable: false,
+          runnerReported: false,
+        }),
       }),
     )
   })

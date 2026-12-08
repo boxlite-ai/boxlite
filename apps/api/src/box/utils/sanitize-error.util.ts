@@ -50,11 +50,23 @@ export function sanitizeBoxError(error: any): {
 function parseBoxError(error: any): { recoverable: boolean; errorReason: string; runnerReported: boolean } {
   if (typeof error === 'string') {
     try {
-      const errObj = JSON.parse(error) as { recoverable: boolean; errorReason: string }
-      return { recoverable: errObj.recoverable, errorReason: errObj.errorReason, runnerReported: true }
+      const errObj = JSON.parse(error) as Record<string, unknown> | null
+      // A runner's own report travels shaped `{ recoverable, errorReason }`.
+      // Any other JSON the transport handed over — a gateway's
+      // `{"error":"bad gateway"}` — is this control plane's words, not the
+      // runner's, and keeps the raw body as its reason.
+      if (
+        errObj !== null &&
+        typeof errObj === 'object' &&
+        typeof errObj.recoverable === 'boolean' &&
+        typeof errObj.errorReason === 'string'
+      ) {
+        return { recoverable: errObj.recoverable, errorReason: errObj.errorReason, runnerReported: true }
+      }
     } catch {
-      return { recoverable: false, errorReason: error, runnerReported: false }
+      // Not JSON: the plain-error path below records the string as sent.
     }
+    return { recoverable: false, errorReason: error, runnerReported: false }
   } else if (typeof error === 'object' && error !== null && 'recoverable' in error && 'errorReason' in error) {
     return { recoverable: error.recoverable, errorReason: error.errorReason, runnerReported: true }
   } else if (typeof error === 'object' && error.message) {
