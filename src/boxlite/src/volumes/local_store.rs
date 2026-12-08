@@ -472,13 +472,26 @@ impl LocalVolumeStore {
         self.root.join(volume).join(PAYLOAD_DIR)
     }
 
-    /// The volume a mount added at runtime names, by id or by name as a
-    /// creation selector does: its id, and the directory a mount delivers.
+    /// Resolve a runtime mount selector (id or name) and open its directory
+    /// (the volume payload root, or a validated `sub_path` beneath it) without
+    /// following symlinks. Returns `(canonical_id, opened_dir, payload_root)`.
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn resolve_mount(&self, selector: &str) -> BoxliteResult<(String, PathBuf)> {
+    pub(crate) fn open_mount(
+        &self,
+        selector: &str,
+        sub_path: Option<&str>,
+    ) -> BoxliteResult<(String, std::fs::File, PathBuf)> {
+        if let Some(sub_path) = sub_path {
+            validate_sub_path_syntax(sub_path)?;
+        }
         self.with_registry_lock(false, || {
             let volume = self.resolve_selector(selector, VolumeReferenceMode::Selector)?;
-            Ok((volume.id.clone(), self.payload_dir(&volume.id)))
+            let payload_dir = self.payload_dir(&volume.id);
+            let directory = match sub_path {
+                Some(sub_path) => open_sub_path(&payload_dir, sub_path)?,
+                None => open_payload_root(&payload_dir, &volume.id)?,
+            };
+            Ok((volume.id, directory, payload_dir))
         })
     }
 
@@ -730,9 +743,8 @@ fn validate_name(name: &str) -> BoxliteResult<()> {
     }
 }
 
-/// Reject path traversal up front, then verify every component actually
-/// resolves inside `payload_root` via an O_NOFOLLOW openat walk.
-fn validate_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<()> {
+/// Validate `sub_path` syntax without touching the filesystem.
+pub(crate) fn validate_sub_path_syntax(sub_path: &str) -> BoxliteResult<()> {
     if sub_path.is_empty()
         || sub_path.contains('\0')
         || sub_path.len() > 4096
@@ -748,6 +760,31 @@ fn validate_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<()> {
             "invalid volume sub_path {sub_path:?}"
         )));
     }
+    Ok(())
+}
+
+/// Open `payload_root` itself as a real directory without following symlinks.
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+fn open_payload_root(payload_root: &Path, volume_id: &str) -> BoxliteResult<std::fs::File> {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    let fd = open(payload_root, flags, Mode::empty()).map_err(|error| match error {
+        nix::errno::Errno::ENOENT => {
+            BoxliteError::NotFound(format!("volume {volume_id} does not exist"))
+        }
+        nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP => {
+            BoxliteError::InvalidArgument(format!("volume {volume_id} is not a directory"))
+        }
+        _ => BoxliteError::Storage(format!("open volume {volume_id}: {error}")),
+    })?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// Reject path traversal up front, then open every component inside
+/// `payload_root` via an O_NOFOLLOW openat walk and return the final directory.
+fn open_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<std::fs::File> {
+    validate_sub_path_syntax(sub_path)?;
 
     use nix::fcntl::{OFlag, open, openat};
     use nix::sys::stat::Mode;
@@ -758,7 +795,13 @@ fn validate_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<()> {
         directory = openat(&directory, component, flags, Mode::empty())
             .map_err(|error| sub_path_io_error(payload_root, error))?;
     }
-    Ok(())
+    Ok(std::fs::File::from(directory))
+}
+
+/// Reject path traversal up front, then verify every component actually
+/// resolves inside `payload_root` via an O_NOFOLLOW openat walk.
+fn validate_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<()> {
+    open_sub_path(payload_root, sub_path).map(|_| ())
 }
 
 fn sub_path_io_error(_root: &Path, error: nix::errno::Errno) -> BoxliteError {

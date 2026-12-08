@@ -426,9 +426,13 @@ info, err := mount.Add(ctx, boxlite.MountOptions{
 
 To mount a whole managed volume, use
 `boxlite.MountOptions{ManagedVolume: "data", Target: "/data"}` instead.
-`MountInfo.ManagedVolume` contains its volume id and `Source` is empty.
-`List` and `Get` also report creation-time volume subdirectories in `SubPath`.
-Runtime additions accept whole volumes only.
+`MountOptions.SubPath` mounts one existing directory of that volume instead,
+for example `MountOptions{ManagedVolume: "data", SubPath: "team/backend", Target: "/work"}`.
+`SubPath` is refused without `ManagedVolume`. The directory must exist and contain
+neither `..` nor a symbolic link.
+`MountInfo.ManagedVolume` contains its volume id and `Source` is empty;
+`MountInfo.SubPath` reports the mounted subdirectory whenever one was given.
+Runtime additions mount a volume at most once, whatever `SubPath` they use.
 
 `Add` returns the mount for that operation: `MountMounted` on a running Box, or
 `MountConfigured` when a stopped Box saves it for its next start. `Get` returns `nil`

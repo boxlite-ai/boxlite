@@ -329,7 +329,32 @@ impl Mounts {
             .volumes
             .retain(|volume| !changed(&volume.guest_path));
         options.mounts.retain(|mount| !changed(&mount.target));
-        // The volume resolver rejects a mixture of the two formats.
+        // The volume resolver rejects a mixture of the two formats, and legacy
+        // VolumeSpec does not carry local sub_path. When a runtime change uses
+        // sub_path on a legacy-format box, promote the box's in-memory volumes
+        // to MountSpec for this boot without altering persisted config.
+        let needs_typed = self
+            .changes
+            .values()
+            .flatten()
+            .any(|request| request.sub_path.is_some());
+        if needs_typed && !options.volumes.is_empty() {
+            let promoted = options.volumes.drain(..).map(|volume| {
+                if let Some(managed) = volume.managed_volume {
+                    MountSpec {
+                        read_only: volume.read_only,
+                        sub_path: volume.sub_path,
+                        ..MountSpec::volume_mount(managed, volume.guest_path)
+                    }
+                } else {
+                    MountSpec {
+                        read_only: volume.read_only,
+                        ..MountSpec::bind_mount(volume.host_path, volume.guest_path)
+                    }
+                }
+            });
+            options.mounts.extend(promoted);
+        }
         let legacy = !options.volumes.is_empty();
         for request in self.changes.values().flatten() {
             // A declaration always comes from a checked request.
@@ -345,6 +370,7 @@ impl Mounts {
                 }),
                 (Some(volume), false) => options.mounts.push(MountSpec {
                     read_only: request.read_only,
+                    sub_path: request.sub_path.clone(),
                     ..MountSpec::volume_mount(volume, target)
                 }),
                 (None, true) => options.volumes.push(VolumeSpec {

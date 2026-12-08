@@ -413,6 +413,14 @@ async fn a_volume_request_is_checked_before_anything_is_declared() {
         },
         MountOptions {
             sub_path: Some("team".into()),
+            ..fx.request()
+        },
+        MountOptions {
+            sub_path: Some(String::new()),
+            ..request.clone()
+        },
+        MountOptions {
+            sub_path: Some("../escape".into()),
             ..request.clone()
         },
     ] {
@@ -465,4 +473,89 @@ async fn duplicate_creation_binds_keep_last_source() {
         .unwrap()
         .unwrap();
     assert_eq!(entry.source, second.path());
+}
+
+#[tokio::test]
+async fn a_volume_sub_path_validates_symlinks_existence_and_promotes_legacy_boot() {
+    use std::os::unix::fs::symlink;
+
+    let bind_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::new(BoxStatus::Stopped);
+    let volumes = &fx.runtime.local_volume_store;
+    let volume = volumes.create(Some("workspace")).unwrap();
+    let payload = volumes.payload_dir(&volume.id);
+    std::fs::create_dir_all(payload.join("team/backend")).unwrap();
+    std::fs::write(payload.join("team/file"), b"not-a-dir").unwrap();
+    symlink(bind_dir.path(), payload.join("team/escape")).unwrap();
+
+    let bx = fx.handle();
+    let with_sub = |sub: &str, target: &str| MountOptions {
+        sub_path: Some(sub.into()),
+        ..volume_request("workspace", target)
+    };
+    assert!(matches!(
+        bx.mount_add(with_sub("team/missing", "/work")).await,
+        Err(BoxliteError::NotFound(_))
+    ));
+    for bad in [
+        "team/escape",
+        "team/file",
+        "/abs",
+        "team/",
+        "team/../backend",
+    ] {
+        assert!(
+            matches!(
+                bx.mount_add(with_sub(bad, "/work")).await,
+                Err(BoxliteError::InvalidArgument(_))
+            ),
+            "expected InvalidArgument for sub_path {bad:?}"
+        );
+    }
+    assert!(bx.mount_list().await.unwrap().is_empty());
+
+    let added = bx
+        .mount_add(with_sub("team/backend", "/work"))
+        .await
+        .unwrap();
+    assert_eq!(added.managed_volume.as_deref(), Some(volume.id.as_str()));
+    assert_eq!(added.sub_path.as_deref(), Some("team/backend"));
+    assert_eq!(added.state, MountState::Configured);
+
+    // A second mount of the same volume (even at a different sub_path) is refused.
+    std::fs::create_dir_all(payload.join("team/other")).unwrap();
+    assert!(matches!(
+        bx.mount_add(with_sub("team/other", "/other")).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+
+    // Typed boot keeps sub_path on the MountSpec.
+    let boot = next_options(&fx);
+    assert_eq!(boot.mounts.len(), 1);
+    assert_eq!(boot.mounts[0].mount_type, MountType::Volume);
+    assert_eq!(boot.mounts[0].source.as_deref(), Some(volume.id.as_str()));
+    assert_eq!(boot.mounts[0].sub_path.as_deref(), Some("team/backend"));
+
+    // Legacy `-v` box options promote to MountSpec in memory so sub_path survives restart.
+    let mut legacy_options = BoxOptions {
+        volumes: vec![crate::runtime::options::VolumeSpec::bind_mount(
+            bind_dir.path().to_str().unwrap(),
+            "/legacy",
+        )],
+        ..Default::default()
+    };
+    fx.reopened()
+        .mounts(fx.id.as_str())
+        .unwrap()
+        .apply_to_boot(&mut legacy_options);
+    assert!(legacy_options.volumes.is_empty());
+    assert_eq!(legacy_options.mounts.len(), 2);
+    let promoted_vol = legacy_options
+        .mounts
+        .iter()
+        .find(|m| m.target == "/work")
+        .unwrap();
+    assert_eq!(promoted_vol.mount_type, MountType::Volume);
+    assert_eq!(promoted_vol.source.as_deref(), Some(volume.id.as_str()));
+    assert_eq!(promoted_vol.sub_path.as_deref(), Some("team/backend"));
 }

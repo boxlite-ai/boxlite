@@ -16,10 +16,13 @@ import (
 )
 
 // MountOptions delivers a host directory or local managed volume at Target.
-// Set exactly one of Source and ManagedVolume (a volume id or name).
+// Set exactly one of Source and ManagedVolume (a volume id or name). SubPath
+// selects an existing directory inside ManagedVolume; empty delivers the
+// whole volume. It is refused without ManagedVolume.
 type MountOptions struct {
 	Source        string
 	ManagedVolume string
+	SubPath       string
 	Target        string
 	ReadOnly      bool
 }
@@ -52,22 +55,25 @@ type Mount struct{ box *Box }
 // Mount returns the mount namespace without starting the box.
 func (b *Box) Mount() *Mount { return &Mount{box: b} }
 
-// Add delivers a directory or managed volume and reports its mount, confirmed
-// as MountMounted by a running box. A stopped box is never started: it saves
-// the mount and reports MountConfigured.
+// Add delivers a directory, a managed volume, or one directory of a managed
+// volume and reports its mount, confirmed as MountMounted by a running box.
+// A stopped box is never started: it saves the mount and reports
+// MountConfigured.
 func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error) {
 	if (options.Source == "") == (options.ManagedVolume == "") {
 		return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "set exactly one of Source and ManagedVolume"}
+	}
+	if options.SubPath != "" && options.ManagedVolume == "" {
+		return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "SubPath needs ManagedVolume"}
 	}
 	source := options.Source
 	if options.ManagedVolume != "" {
 		source = options.ManagedVolume
 	}
-	if err := validateMountPath(source); err != nil {
-		return MountInfo{}, err
-	}
-	if err := validateMountPath(options.Target); err != nil {
-		return MountInfo{}, err
+	for _, value := range []string{source, options.SubPath, options.Target} {
+		if err := validateMountPath(value); err != nil {
+			return MountInfo{}, err
+		}
 	}
 	return callMounts[MountInfo](ctx, m.box, func(box *C.CBoxHandle, data unsafe.Pointer, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		cSource := toCString(source)
@@ -75,7 +81,12 @@ func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error
 		target := toCString(options.Target)
 		defer C.free(unsafe.Pointer(target))
 		if options.ManagedVolume != "" {
-			return C.boxlite_box_mount_add_managed_volume(box, cSource, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
+			var subPath *C.char
+			if options.SubPath != "" {
+				subPath = toCString(options.SubPath)
+				defer C.free(unsafe.Pointer(subPath))
+			}
+			return C.boxlite_box_mount_add_managed_volume(box, cSource, subPath, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
 		}
 		return C.boxlite_box_mount_add(box, cSource, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
 	})

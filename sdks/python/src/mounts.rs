@@ -9,23 +9,26 @@ pub(crate) struct PyMountOptions {
     target: String,
     read_only: bool,
     managed_volume: Option<String>,
+    sub_path: Option<String>,
 }
 
 #[pymethods]
 impl PyMountOptions {
     #[new]
-    #[pyo3(signature = (*, source = None, target, read_only = false, managed_volume = None))]
+    #[pyo3(signature = (*, source = None, target, read_only = false, managed_volume = None, sub_path = None))]
     fn new(
         source: Option<String>,
         target: String,
         read_only: bool,
         managed_volume: Option<String>,
+        sub_path: Option<String>,
     ) -> Self {
         Self {
             source,
             target,
             read_only,
             managed_volume,
+            sub_path,
         }
     }
 }
@@ -64,7 +67,8 @@ pub(crate) struct PyMountHandle(pub(crate) MountHandle);
 
 #[pymethods]
 impl PyMountHandle {
-    /// Deliver a host directory or local managed volume into the container.
+    /// Deliver a host directory, a local managed volume, or one directory of
+    /// a managed volume into the container.
     ///
     /// A running box answers once the guest confirmed the mount. A stopped
     /// box saves it for its next start and answers `configured`.
@@ -75,7 +79,7 @@ impl PyMountHandle {
             target: (&options.target).into(),
             read_only: options.read_only,
             managed_volume: options.managed_volume.clone(),
-            sub_path: None,
+            sub_path: options.sub_path.clone(),
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             mount

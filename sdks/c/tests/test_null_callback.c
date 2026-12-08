@@ -100,10 +100,14 @@ static void test_mounts_null_cb(void) {
   BoxliteErrorCode code =
       boxlite_box_mount_add(NULL, "/host", "/target", false, NULL, NULL, &err);
   assert_null_cb_rejected(code, &err, "boxlite_box_mount_add(cb=NULL)");
-  code = boxlite_box_mount_add_managed_volume(NULL, "data", "/target", false,
-                                              NULL, NULL, &err);
+  code = boxlite_box_mount_add_managed_volume(NULL, "data", NULL, "/target",
+                                              false, NULL, NULL, &err);
   assert_null_cb_rejected(code, &err,
                           "boxlite_box_mount_add_managed_volume(cb=NULL)");
+  code = boxlite_box_mount_add_managed_volume(NULL, "data", "team", "/target",
+                                              false, NULL, NULL, &err);
+  assert_null_cb_rejected(
+      code, &err, "boxlite_box_mount_add_managed_volume(sub_path, cb=NULL)");
   code = boxlite_box_mount_remove(NULL, "/target", NULL, NULL, &err);
   assert_null_cb_rejected(code, &err, "boxlite_box_mount_remove(cb=NULL)");
   code = boxlite_box_mount_list(NULL, NULL, NULL, &err);

@@ -1276,6 +1276,7 @@ completion until opted in.
 export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
 boxlite mount add mybox --source /srv/project --box-path /work --read-only
 boxlite mount add mybox --volume data --box-path /data
+boxlite mount add mybox --volume data --sub-path team/backend --target /work
 boxlite mount ls mybox --format json
 boxlite mount inspect mybox --box-path /work --format json
 boxlite mount rm mybox --box-path /work
@@ -1284,10 +1285,15 @@ boxlite mount rm mybox --box-path /work
 `add` requires exactly one of `--source HOST_DIR` or `--volume VOLUME` and a
 `--target CONTAINER_PATH` (`--box-path` is also accepted). A volume selector accepts a local volume's ID or
 name. Both sources together, or neither, fail during argument parsing.
+`--sub-path SUB_PATH` mounts one directory of `--volume` instead of the whole
+volume. It needs `--volume`, so `--source` with `--sub-path` fails during
+argument parsing. The directory must exist, be relative, and contain neither
+`..` nor a symbolic link; a missing directory fails with `NotFound` and any
+other refused `sub_path` with `InvalidArgument`.
 Mounts are writable by default; `--read-only` denies writes. `rm` and `inspect`
 require `--target` or its `--box-path` alias. `ls` and `inspect` accept `--format table|json|yaml`
 (default `table`). The table's SOURCE column shows `volume:<id>` for a volume;
-JSON retains `managed_volume` and an empty `source`. JSON inspection of a missing
+JSON retains `managed_volume`, its `sub_path`, and an empty `source`. JSON inspection of a missing
 target returns `null`; removal of a missing target fails with `NotFound`.
 
 All four operations leave a stopped Box stopped. An add saves `configured` for

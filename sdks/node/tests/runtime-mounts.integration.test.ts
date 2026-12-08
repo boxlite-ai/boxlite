@@ -149,6 +149,54 @@ describe("runtime mounts on a REST runtime", () => {
     expect(routes).toContain(`DELETE ${detail}`);
   });
 
+  test("a volume subPath crosses the REST boundary", async () => {
+    const options = {
+      source: "",
+      managedVolume: "my-data",
+      subPath: "team/backend",
+      target,
+    };
+    // The server answers in the REST wire shape, not in the binding's camel case.
+    const wire = {
+      source: "",
+      target,
+      read_only: false,
+      state: "mounted",
+      managed_volume: volumeId,
+      sub_path: "team/backend",
+    };
+    replies.set("GET /v1/config", {
+      status: 200,
+      body: { capabilities: { runtime_mounts_enabled: true } },
+    });
+    replies.set(`GET /v1/boxes/${boxId}`, { status: 200, body: boxInfo });
+    replies.set(`POST ${collection}`, { status: 201, body: wire });
+    replies.set(`GET ${detail}`, { status: 200, body: wire });
+
+    const box = (await runtime.get(boxId))!;
+    const expected = {
+      ...options,
+      readOnly: false,
+      state: "mounted",
+      managedVolume: volumeId,
+      subPath: "team/backend",
+    };
+    expect(await box.mount.add(options)).toEqual(expected);
+    const posted = requests.filter(
+      ({ route }) => `POST ${collection}` === route,
+    );
+    expect(posted.map(({ body }) => JSON.parse(body))).toEqual([
+      {
+        source: "",
+        target,
+        read_only: false,
+        managed_volume: "my-data",
+        sub_path: "team/backend",
+      },
+    ]);
+    expect(await box.mount.get(target)).toEqual(expected);
+  });
+
   test("a server without the capability answers unsupported", async () => {
     replies.set("GET /v1/config", {
       status: 200,

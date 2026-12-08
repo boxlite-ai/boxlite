@@ -233,14 +233,16 @@ fn owned<'a>(
 /// open, and the target as every plane records it.
 #[derive(Clone)]
 struct CheckedRequest {
-    /// The host directory as given, or the payload directory of
-    /// `managed_volume` once `open` resolved it.
+    /// The host directory as given, or the opened directory path of
+    /// `managed_volume` (including `sub_path`) once `open` resolved it.
     source: String,
     target: String,
     read_only: bool,
     /// The volume to deliver instead of `source`: its id or name as given,
     /// and its id once `open` resolved it.
     managed_volume: Option<String>,
+    /// Optional relative subdirectory inside `managed_volume`.
+    sub_path: Option<String>,
 }
 
 impl CheckedRequest {
@@ -256,7 +258,7 @@ impl CheckedRequest {
             target: PathBuf::from(&self.target),
             read_only: self.read_only,
             managed_volume: self.managed_volume.clone(),
-            sub_path: None,
+            sub_path: self.sub_path.clone(),
         }
     }
 
@@ -275,13 +277,21 @@ impl CheckedRequest {
     }
 
     /// Resolve the volume, then open the directory to deliver and report
-    /// where it really is.
+    /// the canonical root used for overlap checks (volume payload root for
+    /// managed volumes, or opened directory for host binds).
     fn open(&self, volumes: &LocalVolumeStore) -> BoxliteResult<(Self, File, PathBuf)> {
         let mut request = self.clone();
         if let Some(volume) = &request.managed_volume {
-            let (id, payload) = volumes.resolve_mount(volume)?;
+            let (id, directory, payload_dir) =
+                volumes.open_mount(volume, request.sub_path.as_deref())?;
             request.managed_volume = Some(id);
-            request.source = payload.to_string_lossy().into_owned();
+            let opened_path =
+                std::fs::canonicalize(format!("/proc/self/fd/{}", directory.as_raw_fd())).map_err(
+                    |error| BoxliteError::Storage(format!("resolve {}: {error}", request.name())),
+                )?;
+            request.source = opened_path.to_string_lossy().into_owned();
+            let payload_root = payload_dir.canonicalize().unwrap_or(payload_dir);
+            return Ok((request, directory, payload_root));
         }
         let (directory, root) = open_source(Path::new(&request.source), &request.name())?;
         Ok((request, directory, root))
@@ -291,13 +301,6 @@ impl CheckedRequest {
 /// Validate a request. Invalid input stops here, before any descriptor, record
 /// or declaration exists.
 fn checked_request(request: &MountOptions) -> BoxliteResult<CheckedRequest> {
-    if request.sub_path.is_some() {
-        return Err(BoxliteError::InvalidArgument(
-            "a mount added at runtime delivers a whole volume; sub_path is only for a volume the \
-             box was created with"
-                .into(),
-        ));
-    }
     let (source, managed_volume) = match (
         request.managed_volume.as_deref(),
         request.source.as_os_str().is_empty(),
@@ -329,6 +332,18 @@ fn checked_request(request: &MountOptions) -> BoxliteResult<CheckedRequest> {
             (source.to_owned(), None)
         }
     };
+    let sub_path = match (&managed_volume, request.sub_path.as_deref()) {
+        (None, Some(_)) => {
+            return Err(BoxliteError::InvalidArgument(
+                "sub_path is only valid for a managed volume mount".into(),
+            ));
+        }
+        (Some(_), Some(sub_path)) => {
+            crate::volumes::validate_sub_path_syntax(sub_path)?;
+            Some(sub_path.to_owned())
+        }
+        (_, None) => None,
+    };
     let target = target_key(&request.target)?;
     // The runtime mounts its own filesystems before any user mount applies,
     // so a directory there, above or below one would hide it.
@@ -342,6 +357,7 @@ fn checked_request(request: &MountOptions) -> BoxliteResult<CheckedRequest> {
         target,
         read_only: request.read_only,
         managed_volume,
+        sub_path,
     })
 }
 
@@ -468,8 +484,15 @@ fn require_disjoint_source(
         if other == &request.target {
             continue;
         }
+        if request.managed_volume.is_some() && on_record.managed_volume == request.managed_volume {
+            return Err(BoxliteError::InvalidState(format!(
+                "{} is already mounted at {other}; a start could not deliver both",
+                request.name()
+            )));
+        }
         let resolved = if let Some(volume) = on_record.managed_volume.as_deref() {
-            volumes.payload_dir(volume)
+            let payload = volumes.payload_dir(volume);
+            payload.canonicalize().unwrap_or(payload)
         } else {
             // A host directory that cannot be resolved is named by the next start.
             let Ok(resolved) = on_record.source.canonicalize() else {

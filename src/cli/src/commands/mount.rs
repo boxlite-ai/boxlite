@@ -35,6 +35,17 @@ enum MountCommand {
         /// Local managed volume ID or name
         #[arg(long, value_name = "VOLUME")]
         volume: Option<String>,
+        /// Existing directory inside `--volume` to mount instead of the whole volume
+        ///
+        /// A relative path without `..` or symbolic links. It must exist when
+        /// added and whenever the box starts.
+        #[arg(
+            long,
+            value_name = "SUB_PATH",
+            requires = "volume",
+            conflicts_with = "source"
+        )]
+        sub_path: Option<String>,
         /// Absolute container path to mount at
         #[arg(long = "target", alias = "box-path", value_name = "CONTAINER_PATH")]
         box_path: PathBuf,
@@ -140,6 +151,7 @@ pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()
         MountCommand::Add {
             source,
             volume,
+            sub_path,
             box_path,
             read_only,
             ..
@@ -150,7 +162,7 @@ pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()
                     target: box_path,
                     read_only,
                     managed_volume: volume,
-                    sub_path: None,
+                    sub_path,
                 })
                 .await?;
             print_mounts(&Some(info), OutputFormat::Table)
@@ -166,24 +178,75 @@ pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use boxlite::MountOptions;
     use clap::error::ErrorKind;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
 
+    use super::{MountArgs, MountCommand};
+
     #[test]
     fn mount_add_requires_exactly_one_source() {
-        for (source_flags, expected) in [
+        for (flags, expected) in [
             (vec![], ErrorKind::MissingRequiredArgument),
             (
                 vec!["--source", "/srv/data", "--volume", "data"],
                 ErrorKind::ArgumentConflict,
             ),
+            (
+                vec!["--sub-path", "team"],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                vec!["--source", "/srv/data", "--sub-path", "team"],
+                ErrorKind::ArgumentConflict,
+            ),
         ] {
             let mut argv = vec!["boxlite", "mount", "add", "box", "--box-path", "/data"];
-            argv.extend(source_flags);
+            argv.extend(flags);
             let error = crate::cli::try_parse_from(argv).unwrap_err();
             assert_eq!(error.kind(), expected);
         }
+    }
+
+    #[test]
+    fn mount_add_passes_a_volume_sub_path_to_the_request() {
+        let parsed = crate::cli::try_parse_from([
+            "boxlite",
+            "mount",
+            "add",
+            "box",
+            "--volume",
+            "data",
+            "--sub-path",
+            "team/backend",
+            "--target",
+            "/work",
+        ])
+        .unwrap();
+        let request = match &parsed.command {
+            crate::cli::Commands::Mount(MountArgs {
+                command:
+                    MountCommand::Add {
+                        source,
+                        volume,
+                        sub_path,
+                        box_path,
+                        read_only,
+                        ..
+                    },
+            }) => MountOptions {
+                source: source.clone().unwrap_or_default(),
+                target: box_path.clone(),
+                read_only: *read_only,
+                managed_volume: volume.clone(),
+                sub_path: sub_path.clone(),
+            },
+            _ => unreachable!("parsed `mount add`"),
+        };
+        assert_eq!(request.managed_volume.as_deref(), Some("data"));
+        assert_eq!(request.sub_path.as_deref(), Some("team/backend"));
+        assert!(request.source.as_os_str().is_empty());
     }
 
     #[test]

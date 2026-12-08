@@ -162,10 +162,14 @@ await box.mount.remove("/workspace");
 For a local managed volume, set `managedVolume` to its name or id instead of `source`:
 `await box.mount.add({ managedVolume: "my-data", target: "/data" })`.
 Exactly one source is required; the runtime rejects both or neither.
+To mount one directory of a volume, add `subPath`, which must name an existing relative
+directory without `..` or a symbolic link:
+`await box.mount.add({ managedVolume: "my-data", subPath: "team/backend", target: "/work" })`.
+`subPath` is refused without `managedVolume`.
 Returned entries expose `source`, `target`, `readOnly`, `state`, `managedVolume`, and
 `subPath`. A volume entry has an empty `source` and its canonical id in `managedVolume`;
-`subPath` identifies a creation-time volume subdirectory. Both nullable fields are
-`null` when absent. Runtime additions mount the whole volume.
+`subPath` identifies the mounted subdirectory. Both nullable fields are
+`null` when absent. A runtime addition mounts a volume at most once, whatever `subPath` it uses.
 
 No mount operation starts the Box: `add` saves a stopped Box's mount for its next start as
 `configured`, and returns `mounted` on a running Box after guest confirmation. `get` and

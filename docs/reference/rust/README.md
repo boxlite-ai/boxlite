@@ -581,17 +581,22 @@ state representation.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `add` | `async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo>` | Save a host directory or a managed volume, and deliver it immediately if the container is running |
+| `add` | `async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo>` | Save a host directory, a managed volume, or one directory of a managed volume, and deliver it immediately if the container is running |
 | `remove` | `async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()>` | Remove a declaration and lazily detach its live mount |
 | `list` | `async fn list(&self) -> BoxliteResult<Vec<MountInfo>>` | Read saved mounts and current delivery progress |
 | `get` | `async fn get(&self, target: impl AsRef<Path>) -> BoxliteResult<Option<MountInfo>>` | Read one entry by normalized container path, or `None` if absent |
 
 `MountOptions` names exactly one source: an absolute host directory in
 `source`, or a managed volume of the local runtime in `managed_volume`, by id
-or by name. With both or neither, or with `sub_path`, it returns
-`InvalidArgument`: `add` delivers whole volumes. A volume that is neither an
-existing id nor a name returns `NotFound`, and the entry `add` returns names
-the volume by its id. Either way it takes a UTF-8 target below `/` and
+or by name. With both or neither it returns `InvalidArgument`. With a
+managed volume, `sub_path` selects one existing directory inside it instead
+of the whole volume; with a host directory, an empty `sub_path`, or one that
+is absolute or contains `..`, it returns `InvalidArgument`. A `sub_path`
+directory that does not exist returns `NotFound`; one that passes through a
+symbolic link or a non-directory returns `InvalidArgument`. A volume
+that is neither an existing id nor a name returns `NotFound`, and the entry
+`add` returns names the volume by its id and keeps `sub_path` as given.
+Either way it takes a UTF-8 target below `/` and
 `read_only`, using the same `Options` naming as snapshot, clone, and export.
 The target may omit intermediate directories and must exclude
 `..`. A directory added at runtime, and a saved one at its next start, lands
@@ -602,7 +607,8 @@ new mount would cover that one. A target below an existing mount is allowed.
 A target at, below or above `/proc`, `/dev`, `/sys` or `/tmp` returns
 `InvalidArgument`: the container mounts those itself. A source that is, holds
 or lies inside a delivered directory returns `InvalidState`, and so does a
-volume the box already mounts, in either creation format or through `add`: the
+volume the box already mounts, in either creation format or through `add`,
+whatever `sub_path` either mount uses: the
 next start delivers each declaration as its own share, refuses overlapping
 ones, and mounts a volume once. The error names the target the volume is
 mounted at.
@@ -622,11 +628,17 @@ another directory through an image link or two spellings of one target. You
 can remove its declaration even if the host directory has disappeared; the
 target is then free for good. Directory binds and managed volumes from either
 creation format, `BoxOptions.volumes` or `BoxOptions.mounts`, belong to the
-same declarations: `list` and `get` report a volume by its id and, for a
-volume the box was created with, its `sub_path`, and `remove` takes it like
-any other mount. A declared volume that no longer exists is reported by the
+same declarations: `list` and `get` report a volume by its id and its
+`sub_path`, and `remove` takes it like
+any other mount. A declared volume or `sub_path` directory that no longer
+exists is reported by the
 next start, which names the volume; the declaration stays until removed. A
 clone or an export carries every committed `add` and `remove`.
+
+A box created with `BoxOptions.volumes` keeps that persisted format. When a
+saved `sub_path` mount would otherwise lose its directory at the next start,
+that start delivers the box's volumes as typed mounts instead; nothing on disk
+changes.
 
 A guest agent or kernel that cannot record mounts still starts a box whose
 mounts were all created with it: they are delivered without a record, so
@@ -693,6 +705,20 @@ let info = mounts
     })
     .await?;
 assert_eq!(info.managed_volume.as_deref(), Some(volume.id.as_str()));
+assert_eq!(info.state, MountState::Mounted);
+mounts.remove("/data").await?;
+
+// One directory of the volume, which must already exist.
+let info = mounts
+    .add(MountOptions {
+        source: "".into(),
+        target: "/work".into(),
+        read_only: false,
+        managed_volume: Some("data".into()),
+        sub_path: Some("team/backend".into()),
+    })
+    .await?;
+assert_eq!(info.sub_path.as_deref(), Some("team/backend"));
 assert_eq!(info.state, MountState::Mounted);
 ```
 

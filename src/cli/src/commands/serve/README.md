@@ -202,11 +202,14 @@ BOXLITE_EXPERIMENTAL=native-vmm boxlite serve
 POST takes `target` with exactly one source: a host directory in `source`, for example
 `{"source":"/srv/projects/demo","target":"/workspace","read_only":true}`, or a managed volume
 of the server's local runtime in `managed_volume`, by id or name, for example
-`{"target":"/data","managed_volume":"my-data"}`. `read_only` is optional (default `false`).
-Details and listings name a volume by its id in `managed_volume`; a volume the box was created
-with also carries `sub_path`, which a request cannot set. Both sources, neither, `sub_path`, or
-a malformed volume id or name return `400`; a well-formed volume that does not exist returns
-`404`.
+`{"target":"/data","managed_volume":"my-data"}`. A volume request may add `sub_path` to
+mount one existing directory of the volume, for example
+`{"target":"/work","managed_volume":"my-data","sub_path":"team/backend"}`. `read_only` is optional (default `false`).
+Details and listings name a volume by its id in `managed_volume` and carry its `sub_path` when
+one was given, whether the box was created with it or it was added later. Both sources, neither,
+`sub_path` with `source`, an empty or malformed `sub_path`, or
+a malformed volume id or name return `400`; a well-formed volume, or a `sub_path` directory,
+that does not exist returns `404`.
 All routes use the server's authentication and browser guard, never start a box, and
 answer `unsupported` until the feature is enabled. `GET /v1/config` then advertises
 `runtime_mounts_enabled`. A missing box returns `404`; a malformed body or target

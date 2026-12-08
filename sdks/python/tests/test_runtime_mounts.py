@@ -150,6 +150,35 @@ async def test_runtime_mounts_async_and_simple_box(mount_server, selector):
         assert await mount.list() == []
 
 
+@pytest.mark.asyncio
+async def test_volume_sub_path_crosses_the_rest_boundary(mount_server):
+    url, _replies, requests, record = mount_server
+    volume_id = "7adf5f5d-9830-4424-894e-58b36e97cc87"
+    record.update(
+        source="",
+        managed_volume=volume_id,
+        sub_path="team/backend",
+        state="mounted",
+    )
+    runtime = Boxlite.rest(BoxliteRestOptions(url=url))
+    box = await runtime.get(BOX)
+
+    added = await box.mount.add(
+        MountOptions(managed_volume="my-data", sub_path="team/backend", target=TARGET)
+    )
+
+    assert added.managed_volume == volume_id
+    assert added.sub_path == "team/backend"
+    assert posted_mount(requests) == {
+        "source": "",
+        "target": TARGET,
+        "read_only": False,
+        "managed_volume": "my-data",
+        "sub_path": "team/backend",
+    }
+    assert (await box.mount.get(TARGET)).sub_path == "team/backend"
+
+
 @pytest.mark.skipif(not sync_present, reason="greenlet not installed")
 def test_runtime_mounts_sync_and_simple_box(mount_server):
     url, replies, requests, record = mount_server

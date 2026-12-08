@@ -120,13 +120,20 @@ async fn runtime_mount_routes_preserve_authentication_and_strict_targets() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
-async fn runtime_mount_add_parses_a_volume_request_without_source() {
+async fn runtime_mount_add_parses_volume_requests() {
     let (url, server) = start_app(true, false).await;
     let client = reqwest::Client::new();
+    let directory = client
+        .post(format!("{url}{COLLECTION}"))
+        .json(&serde_json::json!({"source": "/srv/data", "target": "/data"}))
+        .send()
+        .await
+        .unwrap();
+    let directory = (directory.status(), directory.json::<Value>().await.unwrap());
     let mut replies = Vec::new();
     for body in [
-        serde_json::json!({"source": "/srv/data", "target": "/data"}),
         serde_json::json!({"target": "/data", "managed_volume": "data"}),
+        serde_json::json!({"target": "/data", "managed_volume": "data", "sub_path": "team/backend"}),
         serde_json::json!({"target": "/data", "managed_volume": 5}),
     ] {
         let response = client
@@ -137,7 +144,10 @@ async fn runtime_mount_add_parses_a_volume_request_without_source() {
             .unwrap();
         replies.push((response.status(), response.json::<Value>().await.unwrap()));
     }
-    assert_eq!(replies[0], replies[1], "a volume request needs no source");
+    assert_eq!(replies[0], directory, "a volume request needs no source");
+    // The volume and its sub_path pass parsing and reach box resolution, like
+    // a directory request does: the box is missing either way.
+    assert_eq!(replies[1], directory, "a sub_path request reaches the box");
     assert_eq!(replies[2].0, StatusCode::BAD_REQUEST);
     assert_eq!(replies[2].1["error"]["code"], "invalid_argument");
     server.abort();

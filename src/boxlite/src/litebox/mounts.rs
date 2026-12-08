@@ -44,8 +44,8 @@ pub struct MountOptions {
     /// name and keeps the id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_volume: Option<String>,
-    /// A directory inside `managed_volume` instead of all of it. Only a
-    /// volume the box was created with has one: `add` delivers whole volumes.
+    /// A relative directory inside `managed_volume` instead of all of it.
+    /// Must be non-empty when set and only valid with `managed_volume`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_path: Option<String>,
 }
@@ -96,7 +96,7 @@ pub struct MountInfo {
     /// The managed volume the content comes from, by its id, instead of `source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_volume: Option<String>,
-    /// The directory inside `managed_volume` when the box was created with a `sub_path`.
+    /// The relative directory inside `managed_volume` when mounted with a `sub_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_path: Option<String>,
     /// Where the mount is in its lifecycle.

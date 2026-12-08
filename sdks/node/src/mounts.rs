@@ -10,6 +10,7 @@ pub struct JsMountOptions {
     pub target: String,
     pub read_only: Option<bool>,
     pub managed_volume: Option<String>,
+    pub sub_path: Option<String>,
 }
 
 #[napi(object, use_nullable = true)]
@@ -46,7 +47,8 @@ pub struct JsMountHandle(pub(crate) MountHandle);
 
 #[napi]
 impl JsMountHandle {
-    /// Deliver a host directory or local managed volume into the container.
+    /// Deliver a host directory, a local managed volume, or one directory of
+    /// a managed volume into the container.
     ///
     /// A running box answers once the guest confirmed the mount. A stopped
     /// box saves it for its next start and answers `configured`.
@@ -58,7 +60,7 @@ impl JsMountHandle {
                 target: options.target.into(),
                 read_only: options.read_only.unwrap_or_default(),
                 managed_volume: options.managed_volume,
-                sub_path: None,
+                sub_path: options.sub_path,
             })
             .await
             .map(JsMountInfo::from)
