@@ -67,9 +67,17 @@ function parseBoxError(error: any): { recoverable: boolean; errorReason: string;
       // Not JSON: the plain-error path below records the string as sent.
     }
     return { recoverable: false, errorReason: error, runnerReported: false }
-  } else if (typeof error === 'object' && error !== null && 'recoverable' in error && 'errorReason' in error) {
+  } else if (
+    error !== null &&
+    typeof error === 'object' &&
+    typeof error.recoverable === 'boolean' &&
+    typeof error.errorReason === 'string'
+  ) {
+    // The in-process shape is the same report without the JSON envelope, so
+    // the marker fields must carry the same types before the words count as
+    // the runner's — a half-written object keeps the plain path below.
     return { recoverable: error.recoverable, errorReason: error.errorReason, runnerReported: true }
-  } else if (typeof error === 'object' && error.message) {
+  } else if (typeof error === 'object' && error !== null && error.message) {
     return parseBoxError(error.message)
   }
 

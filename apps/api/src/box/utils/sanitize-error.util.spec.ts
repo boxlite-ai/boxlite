@@ -95,6 +95,31 @@ describe('sanitizeBoxError', () => {
     })
   })
 
+  // The report also travels as an object in process, and its marker fields
+  // must carry their types there too: nobody typed the shape a transport
+  // invented, and wrong-typed markers are control-plane words like any other.
+  it('marks an object report runner-reported only when its fields carry their types', () => {
+    expect(sanitizeBoxError({ recoverable: true, errorReason: 'disk full' })).toEqual({
+      recoverable: true,
+      errorReason: 'disk full',
+      runnerReported: true,
+    })
+    expect(sanitizeBoxError({ recoverable: 'yes', errorReason: 'disk full' })).toEqual({
+      recoverable: false,
+      errorReason: '[object Object]',
+      runnerReported: false,
+    })
+    expect(sanitizeBoxError({ recoverable: true })).toEqual({
+      recoverable: false,
+      errorReason: '[object Object]',
+      runnerReported: false,
+    })
+  })
+
+  it('handles a null error as control-plane words', () => {
+    expect(sanitizeBoxError(null)).toEqual({ recoverable: false, errorReason: 'null', runnerReported: false })
+  })
+
   it('keeps Filestore mount targets out of public error reasons', () => {
     const failure =
       'FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume volume-1 on instance ml-scratch for box box-1: ' +
