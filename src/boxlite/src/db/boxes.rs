@@ -614,7 +614,7 @@ mod tests {
             let reopened = BoxStore::new(Database::open(&path).unwrap());
             let mounts = reopened.mounts(TEST_ID_1).unwrap();
             let mut options = reopened.load_config(TEST_ID_1).unwrap().unwrap().options;
-            mounts.apply_to_boot(&mut options);
+            mounts.apply_to_boot(&mut options).unwrap();
             let targets: Vec<_> = options
                 .volumes
                 .iter()

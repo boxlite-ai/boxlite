@@ -317,10 +317,12 @@ impl Mounts {
 
     /// Write the committed changes into the options a box boots under: removed
     /// targets go, added mounts join in the box's own creation format, a volume
-    /// as a volume.
-    pub(crate) fn apply_to_boot(&self, options: &mut BoxOptions) {
+    /// as a volume. Fails when an added mount has a `sub_path` and the box
+    /// keeps a cloud volume mount: the typed format a `sub_path` needs cannot
+    /// deliver it.
+    pub(crate) fn apply_to_boot(&self, options: &mut BoxOptions) -> BoxliteResult<()> {
         if self.changes.is_empty() {
-            return;
+            return Ok(());
         }
         let changed = |target: &str| {
             normalize_target(target).is_some_and(|key| self.changes.contains_key(&key))
@@ -333,12 +335,26 @@ impl Mounts {
         // VolumeSpec does not carry local sub_path. When a runtime change uses
         // sub_path on a legacy-format box, promote the box's in-memory volumes
         // to MountSpec for this boot without altering persisted config.
-        let needs_typed = self
+        let with_sub_path = self
             .changes
             .values()
             .flatten()
-            .any(|request| request.sub_path.is_some());
-        if needs_typed && !options.volumes.is_empty() {
+            .find(|request| request.sub_path.is_some());
+        if let Some(request) = with_sub_path.filter(|_| !options.volumes.is_empty()) {
+            // A cloud volume mount is a host bind with a sub path of its own,
+            // which only the legacy format delivers.
+            if let Some(cloud) = options
+                .volumes
+                .iter()
+                .find(|volume| volume.has_cloud_compat_marker())
+            {
+                return Err(BoxliteError::InvalidState(format!(
+                    "cannot apply the directory declared at {}: a mount with a sub_path cannot be \
+                     combined with the cloud volume mount at {}; remove either mount",
+                    request.target.display(),
+                    cloud.guest_path
+                )));
+            }
             let promoted = options.volumes.drain(..).map(|volume| {
                 if let Some(managed) = volume.managed_volume {
                     MountSpec {
@@ -383,6 +399,7 @@ impl Mounts {
                 }),
             }
         }
+        Ok(())
     }
 
     /// Refuse a declared host directory that is no longer a directory, before

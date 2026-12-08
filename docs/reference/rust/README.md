@@ -638,7 +638,9 @@ clone or an export carries every committed `add` and `remove`.
 A box created with `BoxOptions.volumes` keeps that persisted format. When a
 saved `sub_path` mount would otherwise lose its directory at the next start,
 that start delivers the box's volumes as typed mounts instead; nothing on disk
-changes.
+changes. A cloud volume mount cannot become a typed mount. While the box
+keeps one, the next start, clone or export returns `InvalidState` and names
+it. Remove it or the saved `sub_path` mount to boot again.
 
 A guest agent or kernel that cannot record mounts still starts a box whose
 mounts were all created with it: they are delivered without a record, so

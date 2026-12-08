@@ -35,7 +35,7 @@ impl BoxImpl {
                     .box_manager
                     .store()
                     .mounts(id.as_str())?
-                    .apply_to_boot(&mut options);
+                    .apply_to_boot(&mut options)?;
             }
             Ok(options)
         })
