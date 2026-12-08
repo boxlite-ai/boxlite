@@ -256,11 +256,13 @@ export interface JsManagedVolumeSpec {
   /** Managed volume, by server-assigned id or by name — the server resolves either. */
   managedVolume: string;
   guestPath: string;
+  /** Mount without write access when the server advertises read-only support. */
+  readOnly?: boolean;
   /**
-   * Read-only managed mounts are not implemented yet; `true` is rejected
-   * rather than silently downgraded to read-write.
+   * Relative directory below the managed volume. Requires the server's typed
+   * mounts capability; omitted means the whole volume.
    */
-  readOnly?: false;
+  subPath?: string;
 }
 
 export interface JsHostPathVolumeSpec {

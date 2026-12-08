@@ -1192,6 +1192,7 @@ impl Default for RootfsSpec {
 /// boxes on disk carry a `host_path` key, so renaming the field — not the
 /// constructor — would strand every box written before such a rename.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
     /// Managed volume to mount, addressed by its server-assigned id **or** by
     /// its name — the server resolves either.
@@ -1202,7 +1203,8 @@ pub struct VolumeSpec {
     pub managed_volume: Option<String>,
 
     /// Host directory or file to bind into the box. Empty when
-    /// `managed_volume` is set.
+    /// `managed_volume` names a managed volume. Cloud mounts set an empty
+    /// compatibility marker instead; see [`VolumeSpec::cloud_bind_mount`].
     #[serde(default)]
     pub host_path: String,
 
@@ -1211,6 +1213,22 @@ pub struct VolumeSpec {
 
     /// Mount without write access.
     pub read_only: bool,
+
+    /// Relative directory selected from `host_path` for a cloud bind mount.
+    ///
+    /// This is persisted so stop/start keeps the exact mount target. `None`
+    /// means the whole cloud volume root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_path: Option<String>,
+
+    /// Marks a mount created through the cloud volume C ABI.
+    ///
+    /// Unlike a user-written host bind, the host path is always a managed
+    /// volume root: it must be a real directory, and its relative subpath is
+    /// safely created by the guest when the mount is writable. Persisting this
+    /// marker keeps restart behavior identical to create behavior.
+    #[serde(default)]
+    pub cloud_volume: bool,
 }
 
 impl VolumeSpec {
@@ -1221,6 +1239,8 @@ impl VolumeSpec {
             host_path: host_path.into(),
             guest_path: guest_path.into(),
             read_only: false,
+            sub_path: None,
+            cloud_volume: false,
         }
     }
 
@@ -1231,7 +1251,42 @@ impl VolumeSpec {
             host_path: String::new(),
             guest_path: guest_path.into(),
             read_only: false,
+            sub_path: None,
+            cloud_volume: false,
         }
+    }
+
+    /// Bind one directory from a cloud-managed volume root.
+    ///
+    /// An empty `sub_path` selects the whole root. When writable, missing
+    /// subpath components may be created inside that root; read-only mounts
+    /// never create anything. The runner is responsible for preparing the
+    /// backend volume root itself before calling this option.
+    pub fn cloud_bind_mount(
+        host_path: impl Into<String>,
+        guest_path: impl Into<String>,
+        sub_path: impl Into<String>,
+        read_only: bool,
+    ) -> Self {
+        let sub_path = sub_path.into();
+        Self {
+            // The empty marker makes an old runtime reject the persisted config
+            // as "both origins": it knows managed_volume and host_path but not
+            // sub_path/cloud_volume. Without it, rollback would ignore the new
+            // fields and mount the whole volume root.
+            managed_volume: Some(String::new()),
+            read_only,
+            sub_path: (!sub_path.is_empty()).then_some(sub_path),
+            cloud_volume: true,
+            ..Self::bind_mount(host_path, guest_path)
+        }
+    }
+
+    /// True only for the internal empty marker written by
+    /// [`VolumeSpec::cloud_bind_mount`]. A caller-provided nonempty
+    /// managed_volume is never a cloud mount.
+    pub(crate) fn has_cloud_compat_marker(&self) -> bool {
+        self.cloud_volume && matches!(&self.managed_volume, Some(value) if value.is_empty())
     }
 
     /// Reject a mount that names no origin, both origins, or an empty one.
@@ -1240,14 +1295,36 @@ impl VolumeSpec {
     /// shape, so this runs at create rather than only in the constructors.
     pub fn validate(&self) -> BoxliteResult<()> {
         let guest_path = &self.guest_path;
+        // Only `cloud_bind_mount` may set the cloud flag: it writes the empty
+        // managed_volume marker that keeps a rolled-back runtime from falling
+        // back to a whole-root bind. A hand-built cloud volume without the
+        // marker would silently mount the entire root after a rollback.
+        if self.cloud_volume && self.managed_volume.is_none() {
+            return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
+                format!("cloud volume mount {guest_path:?} lacks the cloud compatibility marker"),
+            ));
+        }
+        if self.cloud_volume && !self.has_cloud_compat_marker() && self.managed_volume.is_some() {
+            return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
+                format!("cloud volume mount {guest_path:?} cannot also set managed_volume"),
+            ));
+        }
+        if !self.cloud_volume && self.sub_path.is_some() {
+            return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
+                format!(
+                    "volume mount {guest_path:?} cannot set sub_path without the cloud volume marker"
+                ),
+            ));
+        }
+        let cloud_marker = self.has_cloud_compat_marker();
         match &self.managed_volume {
-            Some(volume) if !self.host_path.is_empty() => Err(
+            Some(volume) if !cloud_marker && !self.host_path.is_empty() => Err(
                 boxlite_shared::errors::BoxliteError::InvalidArgument(format!(
                     "volume mount {guest_path:?} sets both managed_volume ({volume:?}) and \
                      host_path; use exactly one"
                 )),
             ),
-            Some(volume) if volume.trim().is_empty() => Err(
+            Some(volume) if !cloud_marker && volume.trim().is_empty() => Err(
                 boxlite_shared::errors::BoxliteError::InvalidArgument(format!(
                     "volume mount {guest_path:?} has an empty managed_volume; pass a volume id \
                      or name"
@@ -1901,6 +1978,82 @@ mod tests {
         let capitalized = r#"{"type":"Volume","source":"run42","target":"/workspace"}"#;
         serde_json::from_str::<MountSpec>(capitalized)
             .expect_err("the persisted spelling is lowercase only");
+    }
+
+    /// Cloud mount fields are the persisted safety boundary. An old runtime
+    /// has neither field, so serde must refuse the unknown keys rather than
+    /// silently turning a subdirectory mount into a whole-root bind.
+    #[test]
+    fn cloud_volume_spec_is_versioned_by_unknown_field_rejection() {
+        let cloud = VolumeSpec::cloud_bind_mount("/mnt/cloud-root", "/data", "team/backend", true);
+        let json = serde_json::to_value(&cloud).unwrap();
+        assert_eq!(json["managed_volume"], "");
+        assert_eq!(json["host_path"], "/mnt/cloud-root");
+        assert_eq!(json["read_only"], true);
+        assert_eq!(json["sub_path"], "team/backend");
+        assert_eq!(json["cloud_volume"], true);
+        cloud
+            .validate()
+            .expect("the new runtime accepts its marker");
+
+        // Model the old runtime's schema: it never learned sub_path or
+        // cloud_volume, so serde drops them and its existing "both origins"
+        // validation must reject the remaining marker + host_path pair.
+        #[derive(serde::Deserialize)]
+        struct OldVolumeSpec {
+            #[serde(default)]
+            managed_volume: Option<String>,
+            #[serde(default)]
+            host_path: String,
+        }
+        let old: OldVolumeSpec = serde_json::from_value(json).unwrap();
+        assert!(old.managed_volume.is_some());
+        assert!(!old.host_path.is_empty());
+
+        let old_shape = r#"{"host_path":"/mnt/cloud-root","guest_path":"/data","read_only":true}"#;
+        let restored: VolumeSpec = serde_json::from_str(old_shape).unwrap();
+        assert!(!restored.cloud_volume);
+        assert!(restored.sub_path.is_none());
+
+        serde_json::from_str::<VolumeSpec>(r#"{"host_path":"/mnt/cloud-root","guest_path":"/data","read_only":true,"sub_path":"team/backend","cloud_volume":true,"future_runtime_field":true}"#)
+            .expect_err("a mount option this runtime does not understand must fail closed");
+    }
+
+    /// A whole-volume read-write mount behaves identically on both runtime
+    /// generations, so it must persist in the pre-mount-options shape: no
+    /// `managed_volume` key for the old runtime's "both origins" rule to trip
+    /// over. This is what lets a rolled-back runner restart a box that was
+    /// created without any of the new mount options.
+    #[test]
+    fn whole_volume_rw_binds_persist_in_the_rollback_compatible_shape() {
+        let plain = VolumeSpec::bind_mount("/volume-root", "/data");
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(json["host_path"], "/volume-root");
+        assert_eq!(json["guest_path"], "/data");
+        assert_eq!(json["read_only"], false);
+        assert!(json.get("managed_volume").is_none(), "{json}");
+        assert_eq!(json["cloud_volume"], false);
+        assert!(json.get("sub_path").is_none(), "{json}");
+        plain
+            .validate()
+            .expect("the new runtime accepts a plain host bind");
+
+        // Model the old runtime's schema: it never learned sub_path or
+        // cloud_volume, so serde drops them, and the surviving shape is a
+        // plain host bind with no origin conflict.
+        #[derive(serde::Deserialize, Debug)]
+        struct OldVolumeSpec {
+            #[serde(default)]
+            managed_volume: Option<String>,
+            #[serde(default)]
+            host_path: String,
+        }
+        let old: OldVolumeSpec = serde_json::from_value(json).unwrap();
+        assert!(
+            old.managed_volume.is_none(),
+            "no marker may reach the old runtime: {old:?}"
+        );
+        assert!(!old.host_path.is_empty());
     }
 
     /// Boxes written before `mounts` existed have no such key in their config;
@@ -2838,6 +2991,7 @@ mod tests {
                 host_path: "/tmp/data".into(),
                 guest_path: "/data".into(),
                 read_only: false,
+                ..Default::default()
             }],
             ..Default::default()
         };

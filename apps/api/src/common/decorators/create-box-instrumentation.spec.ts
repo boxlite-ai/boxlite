@@ -194,6 +194,7 @@ describe('create box instrumentation contracts', () => {
         insert: jest.fn().mockResolvedValue(undefined),
         manager: { transaction: jest.fn(async (operation) => operation(manager)) },
       } as any,
+      {} as any,
       { lpush: jest.fn().mockResolvedValue(1) } as any,
       { handleJobCompletion: jest.fn().mockResolvedValue(undefined) } as any,
     )
@@ -351,6 +352,7 @@ describe('create box instrumentation contracts', () => {
     await new Promise(setImmediate)
 
     const jobs = new JobService(
+      {} as any,
       {} as any,
       { lpush: jest.fn().mockRejectedValue(new Error('Redis unavailable')) } as any,
       {} as any,

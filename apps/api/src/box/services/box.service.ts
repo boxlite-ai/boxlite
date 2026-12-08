@@ -6,7 +6,14 @@
 
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
-import { ForbiddenException, Injectable, Logger, NotFoundException, ConflictException } from '@nestjs/common'
+import {
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ConflictException,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import {
   Not,
@@ -113,6 +120,12 @@ import { assertWithinPerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
+import {
+  probeVolumeMountOptions,
+  requiresVolumeMountOptions,
+  VOLUME_MOUNT_OPTIONS_CAPABILITY,
+  VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
+} from '../utils/runner-volume-mount-options'
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
@@ -272,9 +285,13 @@ export class BoxService {
     runnerParams: GetRunnerParams,
     persist: (runner: Runner) => Promise<Box>,
   ): Promise<Box> {
-    const runner = await this.runnerService.getRandomAvailableRunner(
-      box.privileged ? { ...runnerParams, requiresPrivileged: true } : runnerParams,
-    )
+    const runner = await this.runnerService.getRandomAvailableRunner({
+      ...runnerParams,
+      ...(box.privileged ? { requiresPrivileged: true } : {}),
+      ...(box.requiresVolumeMountOptions || requiresVolumeMountOptions(box.volumes)
+        ? { requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }
+        : {}),
+    })
     box.runnerId = runner.id
     return persist(runner)
   }
@@ -502,6 +519,7 @@ export class BoxService {
       if (createBoxDto.volumes !== undefined) {
         box.volumes = this.resolveVolumes(createBoxDto.volumes)
       }
+      box.requiresVolumeMountOptions = createBoxDto.typedMountsRequested
 
       box.pending = true
 
@@ -1294,6 +1312,27 @@ export class BoxService {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
+    // The live probe decides: a stored capability row lags a runner upgrade,
+    // so rejecting recovery on the stored row alone would strand the box
+    // until the next heartbeat. Unsupported stays forbidden; a probe that
+    // cannot run keeps recovery retryable.
+    if (requiresVolumeMountOptions(box.volumes)) {
+      const probe = await probeVolumeMountOptions(
+        runnerAdapter,
+        this.configService.getOrThrow('runnerHealthTimeout') * 1000,
+      )
+      if (probe.status === 'unsupported') {
+        this.logger.warn(`Runner ${runner.id} cannot recover box ${box.id}: missing ${VOLUME_MOUNT_OPTIONS_CAPABILITY}`)
+        throw new ForbiddenException(VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
+      }
+      if (probe.status === 'unavailable') {
+        this.logger.warn(
+          `Runner ${runner.id} mount-options probe failed; recovery remains retryable: ${probe.error.message}`,
+        )
+        throw new ServiceUnavailableException('VOLUME_MOUNT_OPTIONS_PROBE_UNAVAILABLE')
+      }
+    }
+
     try {
       await runnerAdapter.recoverBox(box)
     } catch (error) {
@@ -1821,19 +1860,23 @@ export class BoxService {
   }
 
   private resolveVolumes(volumes: BoxVolume[]): BoxVolume[] {
+    // Canonicalize before validation: legacy "/" and "." spellings describe
+    // mounts the old Runner accepted, and every later path must validate the
+    // same persisted contract it will dispatch.
+    const canonicalVolumes = volumes.map(boxVolumeForDispatch)
     try {
-      validateMountPaths(volumes)
+      validateMountPaths(canonicalVolumes)
     } catch (error) {
       throw new BadRequestError(error instanceof Error ? error.message : 'Invalid volume mount configuration')
     }
 
     try {
-      validateSubpaths(volumes)
+      validateSubpaths(canonicalVolumes)
     } catch (error) {
       throw new BadRequestError(error instanceof Error ? error.message : 'Invalid volume subpath configuration')
     }
 
-    return volumes
+    return canonicalVolumes
   }
 }
 

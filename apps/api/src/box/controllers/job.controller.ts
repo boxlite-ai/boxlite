@@ -101,6 +101,13 @@ export class JobController {
     type: Number,
     description: 'Maximum number of jobs to return (default: 10, max: 100)',
   })
+  @ApiQuery({
+    name: 'capabilities',
+    required: false,
+    type: String,
+    description:
+      'Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it.',
+  })
   @ApiResponse({
     status: 200,
     description:
@@ -112,11 +119,16 @@ export class JobController {
     @RunnerContextDecorator() runnerContext: RunnerContext,
     @Query('timeout') timeout?: number,
     @Query('limit') limit?: number,
+    @Query('capabilities') capabilities?: string,
   ): Promise<PollJobsResponseDto> {
     this.logger.debug(`Runner ${runnerContext.runnerId} polling for jobs (timeout: ${timeout}s, limit: ${limit})`)
 
     const timeoutSeconds = timeout ? Math.min(Number(timeout), 60) : 30
     const limitNumber = limit ? Math.min(Number(limit), 100) : 10
+    const declaredCapabilities = (capabilities ?? '')
+      .split(',')
+      .map((capability) => capability.trim())
+      .filter(Boolean)
 
     // Create AbortSignal from request's 'close' event
     const abortController = new AbortController()
@@ -132,6 +144,7 @@ export class JobController {
         limitNumber,
         timeoutSeconds,
         abortController.signal,
+        declaredCapabilities,
       )
       this.logger.debug(`Returning ${jobs.length} jobs to runner ${runnerContext.runnerId}`)
       return { jobs }

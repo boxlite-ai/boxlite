@@ -118,6 +118,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     jobs = dataSource.getRepository(Job)
     const jobService = new JobService(
       jobs,
+      { find: async () => [] } as any,
       {
         lpush: async (_queue: string, id: string) => {
           const observed = await jobs.findOneBy({ id })

@@ -218,6 +218,10 @@ fn build_path_access(
     mounts: &[MountSpec],
 ) -> Vec<PathAccess> {
     let mut paths = Vec::new();
+    // Runtime-owned directories granted read-only below. A user volume or
+    // bind mount naming one of these must not strip its read-only sandbox
+    // grant (see the retain before the return).
+    let mut runtime_ro = Vec::new();
 
     // Writable directories (shim creates files inside these at runtime)
     // Note: mounts_dir not included — host writes before spawn, shim accesses via shared_dir
@@ -283,6 +287,7 @@ fn build_path_access(
 
     let boot_dir = layout.boot_dir();
     if boot_dir.exists() {
+        runtime_ro.push(boot_dir.clone());
         paths.push(PathAccess {
             path: boot_dir,
             writable: false,
@@ -316,6 +321,7 @@ fn build_path_access(
         // mounting the logical path while libkrun opens the canonical one —
         // "Disk image not found" inside the sandbox.
         let bases_dir = bases_dir.canonicalize().unwrap_or(bases_dir);
+        runtime_ro.push(bases_dir.clone());
         paths.push(PathAccess {
             path: bases_dir,
             writable: false,
@@ -327,6 +333,7 @@ fn build_path_access(
     // stores readable inside the sandbox without granting broader /etc access.
     for path in system_ca_paths() {
         if path.exists() {
+            runtime_ro.push(path.clone());
             paths.push(PathAccess {
                 path,
                 writable: false,
@@ -340,10 +347,20 @@ fn build_path_access(
     // A managed volume names no host path, so there is nothing to grant; the
     // local runtime rejects one before boot anyway (`resolve_user_volumes`).
     for vol in volumes {
-        if vol.managed_volume.is_some() {
+        if vol.managed_volume.is_some() && !vol.has_cloud_compat_marker() {
             continue;
         }
         let p = PathBuf::from(&vol.host_path);
+        // A cloud root was already validated at resolve time by the bounded
+        // probe (real directory, no symlink). Re-statting it here would hang
+        // on a backend that wedged after the probe, so grant it directly.
+        if vol.has_cloud_compat_marker() {
+            paths.push(PathAccess {
+                path: p,
+                writable: !vol.read_only,
+            });
+            continue;
+        }
         if let Some(VolumeShare::Dir(dir)) = classify_volume_share(&p) {
             paths.push(PathAccess {
                 path: dir,
@@ -371,6 +388,22 @@ fn build_path_access(
             });
         }
     }
+
+    // A user volume or bind mount naming a runtime-owned path (boot state,
+    // bases, host trust stores) must not strip that path's read-only sandbox
+    // grant: the writable twin is dropped and the volume fails closed, rather
+    // than exposing the runtime's own files to writes from inside the box.
+    let runtime_ro: Vec<PathBuf> = runtime_ro
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    paths.retain(|pa| {
+        if !pa.writable {
+            return true;
+        }
+        let canonical = pa.path.canonicalize().unwrap_or_else(|_| pa.path.clone());
+        !runtime_ro.iter().any(|runtime| runtime == &canonical)
+    });
 
     paths
 }
@@ -526,6 +559,17 @@ impl<S: Sandbox> Jail for Jailer<S> {
                 .into_iter()
                 .chain(effective_dir.as_deref())
             {
+                // A user volume naming the shim directory must not strip its
+                // read-only sandbox binding: drop the writable twin, the
+                // runtime binding wins (fail closed).
+                let dir_canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+                ctx.paths.retain(|pa| {
+                    if !pa.writable {
+                        return true;
+                    }
+                    let canonical = pa.path.canonicalize().unwrap_or_else(|_| pa.path.clone());
+                    canonical != dir_canonical
+                });
                 if !ctx.paths.iter().any(|pa| pa.path == dir && !pa.writable) {
                     ctx.paths.push(PathAccess {
                         path: dir.to_path_buf(),
@@ -1108,12 +1152,14 @@ mod tests {
                 host_path: vol_ro.to_string_lossy().to_string(),
                 guest_path: "/mnt/input".to_string(),
                 read_only: true,
+                ..Default::default()
             },
             VolumeSpec {
                 managed_volume: None,
                 host_path: vol_rw.to_string_lossy().to_string(),
                 guest_path: "/mnt/output".to_string(),
                 read_only: false,
+                ..Default::default()
             },
         ];
 
@@ -1133,6 +1179,78 @@ mod tests {
     }
 
     #[test]
+    fn test_build_path_access_cloud_compat_marker_matches_read_only() {
+        let dir = tempdir().unwrap();
+        let layout = test_layout(dir.path().to_path_buf());
+        let cloud_root = dir.path().join("cloud-root");
+        std::fs::create_dir_all(&cloud_root).unwrap();
+
+        let volumes = vec![
+            VolumeSpec::cloud_bind_mount(
+                cloud_root.to_string_lossy().to_string(),
+                "/rw",
+                "team",
+                false,
+            ),
+            VolumeSpec::cloud_bind_mount(
+                cloud_root.to_string_lossy().to_string(),
+                "/ro",
+                "team",
+                true,
+            ),
+        ];
+        let paths = build_path_access(&layout, &volumes, &[]);
+
+        let rw = paths
+            .iter()
+            .find(|access| access.path == cloud_root && access.writable)
+            .expect("grant the RW cloud root");
+        assert!(rw.writable);
+        let ro = paths
+            .iter()
+            .find(|access| access.path == cloud_root && !access.writable)
+            .expect("grant the RO cloud root read-only");
+        assert!(!ro.writable);
+    }
+
+    #[test]
+    fn test_build_path_access_does_not_make_runtime_paths_writable() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let box_dir = home.join("boxes/box-1");
+        std::fs::create_dir_all(&box_dir).unwrap();
+        let bases_dir = home.join("bases");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        let layout = test_layout(box_dir);
+
+        // A user volume names the runtime-owned bases directory and asks for
+        // a writable mount.
+        let volumes = vec![VolumeSpec::bind_mount(
+            bases_dir.to_string_lossy().to_string(),
+            "/data",
+        )];
+        let paths = build_path_access(&layout, &volumes, &[]);
+
+        // The runtime read-only grant survives; no writable twin leaks for it.
+        // The pushed grant is the canonicalized bases path, so compare through
+        // canonicalize() the same way build_path_access does.
+        let bases_canonical = bases_dir.canonicalize().unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.path == bases_canonical && !p.writable),
+            "the bases grant must stay read-only"
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.path == bases_canonical && p.writable),
+            "a volume naming the runtime bases directory must not gain \
+             writable sandbox access"
+        );
+    }
+
+    #[test]
     fn test_build_path_access_nonexistent_volume_skipped() {
         let dir = tempdir().unwrap();
         let layout = test_layout(dir.path().to_path_buf());
@@ -1142,6 +1260,7 @@ mod tests {
             host_path: "/does/not/exist".to_string(),
             guest_path: "/mnt/data".to_string(),
             read_only: true,
+            ..Default::default()
         }];
 
         let paths = build_path_access(&layout, &volumes, &[]);
@@ -1167,6 +1286,7 @@ mod tests {
             host_path: file.to_string_lossy().to_string(),
             guest_path: "/etc/app.conf".to_string(),
             read_only: true,
+            ..Default::default()
         }];
 
         let paths = build_path_access(&layout, &volumes, &[]);
@@ -1420,6 +1540,7 @@ mod tests {
                 host_path: vol_dir.to_string_lossy().to_string(),
                 guest_path: "/mnt/data".to_string(),
                 read_only: false,
+                ..Default::default()
             }])
             .build()
             .unwrap();

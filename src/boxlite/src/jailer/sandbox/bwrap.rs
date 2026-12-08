@@ -217,8 +217,18 @@ fn bind_mounts<'a>(ctx: &'a SandboxContext<'_>) -> Vec<&'a PathAccess> {
         }
     }) {}
 
+    // The same path mounted both read-write and read-only resolves to the
+    // writable grant: per-mount read-only enforcement belongs to the VMM, so
+    // a read-only twin must not strip the writable mount's host access.
+    let writable_plain: std::collections::HashSet<&Path> = (0..paths.len())
+        .filter(|&i| !opaque[i] && paths[i].writable)
+        .map(|i| paths[i].path.as_path())
+        .collect();
+
     let mut plain_ro: Vec<_> = (0..paths.len())
-        .filter(|&i| !opaque[i] && !paths[i].writable)
+        .filter(|&i| {
+            !opaque[i] && !paths[i].writable && !writable_plain.contains(paths[i].path.as_path())
+        })
         .map(|i| paths[i])
         .collect();
     plain_ro.sort_by_key(|pa| (pa.path.components().count(), &pa.path));

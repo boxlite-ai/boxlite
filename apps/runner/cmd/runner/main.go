@@ -27,6 +27,7 @@ import (
 	"github.com/boxlite-ai/runner/internal/metrics"
 	"github.com/boxlite-ai/runner/internal/sshusage"
 	"github.com/boxlite-ai/runner/pkg/api"
+	rundto "github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/backend"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/runner"
@@ -259,10 +260,11 @@ func run() int {
 		}
 
 		pollerService, err := poller.NewService(&poller.PollerServiceConfig{
-			PollTimeout: cfg.PollTimeout,
-			PollLimit:   cfg.PollLimit,
-			Logger:      logger,
-			Executor:    executorService,
+			PollTimeout:  cfg.PollTimeout,
+			PollLimit:    cfg.PollLimit,
+			Capabilities: rundto.CompiledCapabilities(),
+			Logger:       logger,
+			Executor:     executorService,
 		})
 		if err != nil {
 			logger.Error("Failed to create poller service", "error", err)

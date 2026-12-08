@@ -262,8 +262,8 @@ type JsVolumeSpec =
       // The volume's server-assigned id or its name - the server resolves either.
       managedVolume: string;
       guestPath: string;
-      // Read-only managed mounts are not implemented yet; `true` is rejected.
-      readOnly?: false;
+      readOnly?: boolean;  // Default: false
+      subPath?: string;    // Relative directory; omitted mounts the whole volume
     }
   | {
       hostPath: string;    // Path on host
@@ -275,9 +275,19 @@ type JsVolumeSpec =
 ```typescript
 volumes: [
   { managedVolume: "my-data", guestPath: "/data" },
-  { managedVolume: "vol_01K2EXAMPLE", guestPath: "/cache" },
+  {
+    managedVolume: "vol_01K2EXAMPLE",
+    guestPath: "/workspace",
+    readOnly: true,
+    subPath: "team/backend",
+  },
 ];
 ```
+
+`subPath` promotes a managed mount to the typed mount contract and requires the
+server to advertise `typed_mounts_enabled`; read-only managed mounts require
+`volume_read_only_enabled`. An empty `subPath` is rejected rather than treated
+as whole-volume.
 
 Setting both origins, or neither, is rejected. Host bind mounts are
 local-runtime only; a REST runtime refuses them.
