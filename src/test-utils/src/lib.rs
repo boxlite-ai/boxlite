@@ -32,6 +32,10 @@ pub const TEST_SHUTDOWN_TIMEOUT: i32 = 10;
 /// Images to pre-pull during cache warm-up.
 pub const TEST_IMAGES: &[&str] = &["alpine:latest", "python:alpine"];
 
+/// The static executable that `build.rs` compiles for tests that run inside
+/// bwrap. The file exists on Linux only.
+pub const JAILER_PROBE: &str = env!("BOXLITE_TEST_JAILER_PROBE");
+
 /// Docker Hub mirrors and `docker.io` itself: on a miss, the local registry
 /// records whichever answers first.
 pub const UPSTREAM_REGISTRIES: &[&str] = &[

@@ -43,9 +43,10 @@ nix develop -c git push
 Each worktree uses its own `flake.nix`; environment fixes on another branch do
 not change the shell here. Update this checkout before entering its dev shell.
 Host-run tests resolve ordinary commands through `PATH`. The dev shell supplies
-`bwrap`; the `boxlite` build script compiles a static probe on Linux for the
-sandbox tests, so their assertions do not depend on a host shell or dynamic
-loader in the sandbox.
+`bwrap`. Building the tests compiles a static probe on Linux for the sandbox
+tests, so their assertions do not depend on a host shell or dynamic loader in
+the sandbox. The probe needs a static libc; only the `boxlite-test-utils` build
+script compiles it, so a build that uses `boxlite` as a library never does.
 
 - `flake.lock` pins nixpkgs (`nixos-26.05`), so every host gets the same gcc,
   musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin. Go is `go_1_25`,

@@ -1194,41 +1194,6 @@ fn main() {
             .compile("kvm_smoke");
     }
 
-    // Compile the probe the sandbox tests run inside bwrap (Linux only). The
-    // sandbox exposes neither a host shell nor its loader, so the probe links
-    // statically. Tests read its path at compile time; other hosts get the path
-    // without the file, because bwrap tests there skip before using it.
-    let jailer_probe = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("jailer-probe");
-    #[cfg(target_os = "linux")]
-    {
-        println!("cargo:rerun-if-changed=src/jailer/sandbox/tests/probe.rs");
-        let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let status = Command::new(rustc)
-            .args([
-                "--edition=2024",
-                "-O",
-                "-C",
-                "target-feature=+crt-static",
-                "-C",
-                "relocation-model=static",
-                "src/jailer/sandbox/tests/probe.rs",
-                "-o",
-            ])
-            .arg(&jailer_probe)
-            .status()
-            .unwrap_or_else(|error| {
-                panic!(
-                    "Failed to start the Rust compiler for the sandbox test probe: {}",
-                    error
-                )
-            });
-        assert!(status.success(), "Failed to compile the sandbox test probe");
-    }
-    println!(
-        "cargo:rustc-env=BOXLITE_TEST_JAILER_PROBE={}",
-        jailer_probe.display()
-    );
-
     // Compile seccomp filters at build time (fast, required for include_bytes!())
     compile_seccomp_filters();
 
