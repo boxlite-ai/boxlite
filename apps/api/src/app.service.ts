@@ -19,6 +19,9 @@ import { RegionType } from './region/enums/region-type.enum'
 import { RunnerState } from './box/enums/runner-state.enum'
 import { Context } from './common/context/context'
 import { PlatformReason } from './common/context/platform-reason.enum'
+import { assertPostgresVersion } from './common/utils/postgres-version.util'
+import { InjectDataSource } from '@nestjs/typeorm'
+import { DataSource } from 'typeorm'
 
 export const BOXLITE_ADMIN_USER_ID = 'boxlite-admin'
 
@@ -36,6 +39,7 @@ export class AppService implements OnApplicationBootstrap, OnApplicationShutdown
     private readonly regionService: RegionService,
     private readonly runnerService: RunnerService,
     private readonly runnerAdapterFactory: RunnerAdapterFactory,
+    @InjectDataSource() private readonly dataSource: DataSource,
   ) {}
 
   async onApplicationShutdown(signal?: string) {
@@ -44,6 +48,7 @@ export class AppService implements OnApplicationBootstrap, OnApplicationShutdown
   }
 
   async onApplicationBootstrap() {
+    await assertPostgresVersion(this.dataSource)
     if (this.configService.get('disableCronJobs') || this.configService.get('maintananceMode')) {
       await this.stopAllCronJobs()
     }

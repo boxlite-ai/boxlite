@@ -24,6 +24,7 @@ import { RunnerService } from '../box/services/runner.service'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { TunnelService } from '../box/services/tunnel.service'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { BoxRequestReplayService } from './box-request-replay.service'
 import { RequestReplayInterceptor } from './request-replay.interceptor'
 import { HttpAdapterHost } from '@nestjs/core'
@@ -49,6 +50,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
   let redis: Redis
   let app: INestApplication
   let runner: Server
+  let proxyAgents: RunnerProxyAgents
   let base: string
   let reply: (req: IncomingMessage, res: ServerResponse) => void
   let dispatcher: McpDispatcher | undefined
@@ -84,6 +86,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
     runner.listen(0, '127.0.0.1')
     await once(runner, 'listening')
     const runnerUrl = `http://127.0.0.1:${(runner.address() as AddressInfo).port}`
+    proxyAgents = new RunnerProxyAgents()
     const module = await Test.createTestingModule({
       controllers: [BoxliteProxyController],
       providers: [
@@ -94,6 +97,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
         { provide: RunnerService, useValue: { findOne: async () => ({ apiUrl: runnerUrl, apiKey: 'runner-secret' }) } },
         { provide: BoxAutoResumeService, useValue: autoResume },
         { provide: TunnelService, useValue: {} },
+        { provide: RunnerProxyAgents, useValue: proxyAgents },
       ],
     })
       .useMocker(() => ({}))
@@ -128,6 +132,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
   afterAll(async () => {
     await dispatcher?.onModuleDestroy()
     await app?.close()
+    proxyAgents?.onModuleDestroy()
     if (runner) {
       runner.closeAllConnections()
       const closed = once(runner, 'close')
@@ -267,8 +272,8 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       boxService as never,
       dependency as never,
       autoResume as never,
-      dependency as never,
       undefined,
+      dependency as never,
       dependency as never,
       dependency as never,
     )

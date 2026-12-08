@@ -10,6 +10,7 @@ import { AuditService } from './services/audit.service'
 import { AuditInterceptor } from './interceptors/audit.interceptor'
 import { AuditLogSubscriber } from './subscribers/audit-log.subscriber'
 import { BoxliteProxyController } from '../boxlite-rest/boxlite-proxy.controller'
+import { RunnerProxyAgents } from '../boxlite-rest/runner-proxy-agents'
 import { BoxService } from '../box/services/box.service'
 import { RunnerService } from '../box/services/runner.service'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
@@ -28,6 +29,7 @@ databaseSuite('response audit lifetime on PostgreSQL', () => {
   let schema: string
   let app: INestApplication
   let upstream: Server
+  let proxyAgents: RunnerProxyAgents
   let upstreamResponse: ServerResponse
   let client: ClientRequest
   let service: AuditService
@@ -88,6 +90,7 @@ databaseSuite('response audit lifetime on PostgreSQL', () => {
       markForwarded()
     })
     await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+    proxyAgents = new RunnerProxyAgents()
     const module = await Test.createTestingModule({
       controllers: [BoxliteProxyController],
       providers: [
@@ -111,6 +114,7 @@ databaseSuite('response audit lifetime on PostgreSQL', () => {
         },
         { provide: BoxAutoResumeService, useValue: {} },
         { provide: TunnelService, useValue: {} },
+        { provide: RunnerProxyAgents, useValue: proxyAgents },
       ],
     })
       .overrideGuard(CombinedAuthGuard)
@@ -138,6 +142,7 @@ databaseSuite('response audit lifetime on PostgreSQL', () => {
     upstreamResponse?.destroy()
     upstream?.closeAllConnections()
     await app?.close()
+    proxyAgents?.onModuleDestroy()
     if (leaseAcquired) await terminalWrite
     if (upstream) await new Promise<void>((resolve) => upstream.close(() => resolve()))
     if (db?.isInitialized) {

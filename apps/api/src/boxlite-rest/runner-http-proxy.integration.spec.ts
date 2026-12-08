@@ -17,6 +17,7 @@ import { RunnerService } from '../box/services/runner.service'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { TunnelService } from '../box/services/tunnel.service'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 
 jest.mock('http-proxy-middleware', () =>
   process.getBuiltinModule('node:module').createRequire(__filename)('http-proxy-middleware'),
@@ -119,6 +120,7 @@ describe('HTTP runner proxy isolation', () => {
         },
         { provide: BoxAutoResumeService, useValue: {} },
         { provide: TunnelService, useValue: {} },
+        RunnerProxyAgents,
       ],
     })
       .overrideGuard(CombinedAuthGuard)

@@ -44,7 +44,15 @@ async fn watched_box_with_policy(removes: bool) -> (tempfile::TempDir, Arc<BoxIm
         runtime.box_manager.save_box(bx.id(), &state).unwrap();
         state.started_at
     };
-    let watcher = BoxWatcher::new(&bx, pid, started_at, None);
+    let watcher = BoxWatcher::new(
+        &bx,
+        crate::util::PidRecord {
+            pid,
+            start_time: None,
+        },
+        started_at,
+        None,
+    );
     (home, bx, watcher)
 }
 
@@ -129,10 +137,10 @@ async fn cached_health_observation_retries_missing_lock() {
 async fn watcher_health_ticks_resume_after_missing_lock() {
     let (_home, bx, mut watcher) = watched_box().await;
     // Keep the real process monitor alive while exercising the health arm.
-    watcher.shim_pid = std::process::id();
+    watcher.shim.pid = std::process::id();
     let lock_id = {
         let mut state = bx.state.write();
-        state.pid = Some(watcher.shim_pid);
+        state.pid = Some(watcher.shim.pid);
         state.init_health_status();
         bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
         state.lock_id.unwrap()

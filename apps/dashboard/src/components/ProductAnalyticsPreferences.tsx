@@ -15,7 +15,8 @@ type ConsolePreference = AnalyticsPreference & { enabledFrom: string | null }
 type Choice = {
   allowed: boolean | null | undefined
   saving: boolean
-  error: string | null
+  loadError: string | null
+  saveError: string | null
   save: (allowed: boolean) => void
   refresh: () => void
 }
@@ -49,21 +50,31 @@ function AccountPreference({
 }) {
   const api = useApi()
   const queryClient = useQueryClient()
+  const [optedInAt, setOptedInAt] = useState<string>()
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
-  const writing = useRef(false)
+  const pendingChoice = useRef<boolean | undefined>(undefined)
+  const accountQueryKey = ['product-analytics', sub] as const
+  const queryKey = [...accountQueryKey, organizationId] as const
   const query = useQuery({
-    queryKey: ['product-analytics', sub, organizationId],
+    queryKey,
     queryFn: async ({ signal }): Promise<ConsolePreference> => {
+      const optInPendingAtStart = pendingChoice.current === true
       const http = api.axiosInstance
-      return (await http.get('/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent', { signal }))
-        .data
+      const { data } = await http.get<ConsolePreference>(
+        '/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent',
+        { signal },
+      )
+      // A read overlapping an opt-in may still reflect the preference before the grant.
+      if (!optInPendingAtStart && pendingChoice.current !== true && !signal.aborted) setOptedInAt(undefined)
+      return data
     },
     retry: false,
     refetchOnMount: 'always',
   })
   const allowed = query.data?.allowed
-  useConsoleAnalytics(organizationId, query.isError ? null : query.data?.enabledFrom)
+  // Keep the local Console opt-in separate from the saved preference for signup attribution.
+  useConsoleAnalytics(organizationId, query.isError ? null : (optedInAt ?? query.data?.enabledFrom))
 
   useEffect(() => {
     const source = takeSignupSource(sub, query.isError ? undefined : allowed)
@@ -71,40 +82,52 @@ function AccountPreference({
   }, [api, sub, allowed, query.isError])
 
   const save = async (next: boolean) => {
-    if (writing.current) return
-    writing.current = true
+    if (pendingChoice.current !== undefined) return
+    pendingChoice.current = next
     setSaving(true)
     setSaveError(null)
+    if (next) {
+      const selectedAt = new Date().toISOString()
+      setOptedInAt((current) => current ?? selectedAt)
+    }
     try {
       const { data: decision } = await api.axiosInstance.put<AnalyticsPreference>('/analytics/consent', {
         allowed: next,
         version: analyticsNoticeVersion,
       })
-      const accountQueries = { queryKey: ['product-analytics', sub] }
       // Discard consent reads that started before the decision was saved.
-      await queryClient.cancelQueries(accountQueries)
+      if (!decision.allowed) setOptedInAt(undefined)
       if (decision.allowed === false) {
+        const accountQueries = { queryKey: accountQueryKey }
+        await queryClient.cancelQueries(accountQueries)
         clearSignupSource()
         queryClient.setQueriesData<ConsolePreference>(accountQueries, { ...decision, enabledFrom: null })
       } else {
-        // A personal grant still needs the organization's creator grant.
-        await queryClient.invalidateQueries(accountQueries)
+        await queryClient.cancelQueries({ queryKey, exact: true })
+        queryClient.setQueryData<ConsolePreference>(queryKey, (cached) => ({
+          ...decision,
+          enabledFrom: cached?.enabledFrom ?? null,
+        }))
       }
     } catch {
       setSaveError('Could not confirm your preference. Check your connection and try again.')
     } finally {
       setSaving(false)
-      writing.current = false
+      pendingChoice.current = undefined
     }
   }
   return (
     <Preferences.Provider
       value={{
-        allowed,
+        allowed: optedInAt ? true : allowed,
         saving,
         save,
-        error: saveError || (query.isError ? 'Could not load your preference.' : null),
-        refresh: () => void query.refetch(),
+        loadError: query.isError ? 'Could not load your preference.' : null,
+        saveError,
+        refresh: () => {
+          setOptedInAt(undefined)
+          void query.refetch()
+        },
       }}
     >
       {children}
@@ -130,9 +153,9 @@ export function WelcomeAnalyticsConsent() {
         <label htmlFor="welcome-product-analytics" className="cursor-pointer text-body leading-6">
           Share Console/Feature usage with PostHog to help improve BoxLite.
         </label>
-        {choice.error && (
+        {choice.loadError && (
           <p role="alert" className="mt-2 text-meta text-destructive">
-            {choice.error}
+            {choice.loadError}
           </p>
         )}
       </div>
@@ -142,6 +165,7 @@ export function WelcomeAnalyticsConsent() {
 
 export function ProductAnalyticsSettings() {
   const choice = useContext(Preferences)
+  const error = choice?.saveError ?? choice?.loadError
   return (
     <section data-analytics-preferences aria-labelledby="privacy-preferences" className="border border-border p-5">
       <h2 id="privacy-preferences" className="text-em font-semibold">
@@ -164,7 +188,7 @@ export function ProductAnalyticsSettings() {
               : choice.saving
                 ? 'Saving…'
                 : choice.allowed === undefined
-                  ? choice.error
+                  ? error
                     ? 'Unavailable'
                     : 'Loading…'
                   : choice.allowed
@@ -180,10 +204,10 @@ export function ProductAnalyticsSettings() {
           />
         </div>
       </div>
-      {choice?.error && (
+      {choice && error && (
         <div className="mt-2 flex items-center gap-2">
           <p role="alert" className="text-meta text-destructive">
-            {choice.error}
+            {error}
           </p>
           <Button variant="outline" size="sm" onClick={choice.refresh}>
             Refresh

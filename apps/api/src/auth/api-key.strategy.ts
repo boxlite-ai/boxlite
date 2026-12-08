@@ -21,8 +21,10 @@ import { RegionService } from '../region/services/region.service'
 import { isCurrentResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { JWT_REGEX } from './constants/jwt-regex.constant'
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
+import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../common/utils/singleflight.util'
 
-type UserCache = {
+export type ApiKeyUserCache = {
   userId: string
   role: SystemRole
   email: string
@@ -31,6 +33,8 @@ type UserCache = {
 @Injectable()
 export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implements OnModuleInit {
   private readonly logger = new Logger(ApiKeyStrategy.name)
+  private readonly runnerAuthCache = new TtlLruCache<string, AuthContextType>(10_000, 60_000)
+  private readonly validationSingleflight = new Singleflight()
 
   constructor(
     @InjectRedis() private readonly redis: Redis,
@@ -50,8 +54,11 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
 
   @WithInstrumentation('auth.api_key_validate')
   async validate(token: string): Promise<AuthContextType | null> {
+    return this.validationSingleflight.run(generateApiKeyHash(token), () => this.validateUncached(token))
+  }
+
+  private async validateUncached(token: string): Promise<AuthContextType | null> {
     this.logger.debug('Validate method called')
-    this.logger.debug(`Validating API key: ${token.substring(0, 8)}...`)
 
     // Tokens matching JWT structure are not API keys. Return null so Passport can continue with the JWT strategy.
     if (JWT_REGEX.test(token)) {
@@ -86,43 +93,20 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       }
     }
 
+    const runnerCacheEnabled = this.isRunnerAuthCacheEnabled()
+    const cachedRunner = runnerCacheEnabled ? this.runnerAuthCache.get(generateApiKeyHash(token)) : undefined
+    if (cachedRunner) {
+      return cachedRunner
+    }
+
     try {
-      let apiKey = await this.getApiKeyCache(token)
-      if (!apiKey) {
-        // Cache miss - validate from database
-        apiKey = await this.apiKeyService.getApiKeyByValue(token)
-        this.logger.debug(`API key found for userId: ${apiKey.userId}`)
-
-        // Check expiry BEFORE caching to prevent storing expired keys
-        if (apiKey.expiresAt && apiKey.expiresAt < new Date()) {
-          throw new UnauthorizedException('This API key has expired')
-        }
-
-        const validationCacheTtl = this.configService.get('apiKey.validationCacheTtlSeconds')
-        const cacheKey = this.generateValidationCacheKey(token)
-        await this.redis.setex(cacheKey, validationCacheTtl, JSON.stringify(apiKey))
-      }
-      if (apiKey.expiresAt && apiKey.expiresAt < new Date()) {
-        throw new UnauthorizedException('This API key has expired')
-      }
-
-      this.logger.debug(`Updating last used timestamp for API key: ${token.substring(0, 8)}...`)
+      const apiKey = await this.findApiKey(token)
       await this.apiKeyService.updateLastUsedAt(apiKey.organizationId, apiKey.userId, apiKey.name, new Date())
 
-      let userCache = await this.getUserCache(apiKey.userId)
+      const userCache = await this.findUser(apiKey.userId)
       if (!userCache) {
-        const user = await this.userService.findOne(apiKey.userId)
-        if (!user) {
-          this.logger.error(`Api key has invalid user: ${apiKey.keySuffix} - ${apiKey.userId}`)
-          throw new UnauthorizedException('User not found')
-        }
-        userCache = {
-          userId: user.id,
-          role: user.role,
-          email: user.email,
-        }
-        const userCacheTtl = this.configService.get('apiKey.userCacheTtlSeconds')
-        await this.redis.setex(this.generateUserCacheKey(apiKey.userId), userCacheTtl, JSON.stringify(userCache))
+        this.logger.error(`Api key has invalid user: ${apiKey.keySuffix} - ${apiKey.userId}`)
+        throw new UnauthorizedException('User not found')
       }
 
       const result = {
@@ -144,11 +128,13 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       const runner = await this.runnerService.findByApiKey(token)
       if (runner) {
         this.logger.debug(`Runner API key found for runner: ${runner.id}`)
-        return {
+        const context: AuthContextType = {
           role: 'runner',
           runnerId: runner.id,
           runner,
         }
+        if (this.isRunnerAuthCacheEnabled()) this.runnerAuthCache.set(generateApiKeyHash(token), context)
+        return context
       }
     } catch (error) {
       this.logger.debug('Error checking runner API key:', error)
@@ -170,7 +156,63 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     return null
   }
 
-  private async getUserCache(userId: string): Promise<UserCache | null> {
+  private isRunnerAuthCacheEnabled(): boolean {
+    return this.configService.get('runnerAuthCache.enabled') !== false
+  }
+
+  async findApiKey(token: string): Promise<ApiKey> {
+    return this.readApiKey(generateApiKeyHash(token), () => this.apiKeyService.getApiKeyByValue(token))
+  }
+
+  async findApiKeyByHash(keyHash: string): Promise<ApiKey> {
+    return this.readApiKey(keyHash, () => this.apiKeyService.getApiKeyByHash(keyHash))
+  }
+
+  private async readApiKey(keyHash: string, loader: () => Promise<ApiKey>): Promise<ApiKey> {
+    let apiKey = await this.getApiKeyCache(keyHash)
+    if (!apiKey) {
+      apiKey = await loader()
+      this.logger.debug(`API key found for userId: ${apiKey.userId}`)
+      if (apiKey.expiresAt && apiKey.expiresAt < new Date()) {
+        throw new UnauthorizedException('This API key has expired')
+      }
+      const validationCacheTtl = this.configService.get('apiKey.validationCacheTtlSeconds')
+      await this.cacheBestEffort(apiKeyValidationCacheKey(keyHash), validationCacheTtl, JSON.stringify(apiKey))
+    }
+    if (apiKey.expiresAt && apiKey.expiresAt < new Date()) {
+      throw new UnauthorizedException('This API key has expired')
+    }
+    return apiKey
+  }
+
+  async findUser(userId: string): Promise<ApiKeyUserCache | null> {
+    let userCache = await this.getUserCache(userId)
+    if (userCache) return userCache
+
+    const user = await this.userService.findOne(userId)
+    if (!user) return null
+    userCache = { userId: user.id, role: user.role, email: user.email }
+    const userCacheTtl = this.configService.get('apiKey.userCacheTtlSeconds')
+    await this.cacheBestEffort(`api-key:user:${userId}`, userCacheTtl, JSON.stringify(userCache))
+    return userCache
+  }
+
+  /** The role as stored now, for a caller about to let a cached role bypass every other check. */
+  async findUserUncached(userId: string): Promise<ApiKeyUserCache | null> {
+    const user = await this.userService.findOne(userId)
+    return user ? { userId: user.id, role: user.role, email: user.email } : null
+  }
+
+  /** A cache fill is an optimization; its failure must not fail an authenticated request. */
+  private async cacheBestEffort(key: string, ttlSeconds: number, value: string): Promise<void> {
+    try {
+      await this.redis.setex(key, ttlSeconds, value)
+    } catch (error) {
+      this.logger.warn(`Could not fill ${key} in Redis: ${error}`)
+    }
+  }
+
+  private async getUserCache(userId: string): Promise<ApiKeyUserCache | null> {
     try {
       const userCacheRaw = await this.redis.get(`api-key:user:${userId}`)
       if (userCacheRaw) {
@@ -183,17 +225,20 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     }
   }
 
-  private async getApiKeyCache(token: string): Promise<ApiKey | null> {
+  private async getApiKeyCache(keyHash: string): Promise<ApiKey | null> {
     try {
-      const cacheKey = this.generateValidationCacheKey(token)
-      const cached = await this.redis.get(cacheKey)
+      const cached = await this.redis.get(apiKeyValidationCacheKey(keyHash))
       if (cached) {
         this.logger.debug('Using cached API key validation')
         const apiKey = JSON.parse(cached)
         // Preserve the shared revocation key while old cache entries age out after the scope migration.
         apiKey.permissions = apiKey.permissions
           ?.map((permission: string) =>
-            permission === 'read:tenant' ? 'read:members' : permission === 'write:tenant' ? 'write:members' : permission,
+            permission === 'read:tenant'
+              ? 'read:members'
+              : permission === 'write:tenant'
+                ? 'write:members'
+                : permission,
           )
           .filter(isCurrentResourcePermission)
         // Parse Date fields from cached data
@@ -213,13 +258,5 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       this.logger.error('Error getting API key cache:', error)
       return null
     }
-  }
-
-  private generateValidationCacheKey(token: string): string {
-    return apiKeyValidationCacheKey(generateApiKeyHash(token))
-  }
-
-  private generateUserCacheKey(userId: string): string {
-    return `api-key:user:${userId}`
   }
 }

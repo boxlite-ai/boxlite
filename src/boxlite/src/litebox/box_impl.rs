@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{OnceCell, oneshot};
+use tokio::task::AbortHandle;
+#[cfg(test)]
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -162,7 +164,7 @@ pub(crate) struct BoxImpl {
     /// first arm — `arm_watcher` is called on every handle the runtime hands out
     /// (and on start), so the `OnceLock` makes "one watcher per box" race-free,
     /// exactly as [`Self::live`] does for the VM. Held so `stop()` can abort it.
-    watcher: std::sync::OnceLock<JoinHandle<()>>,
+    watcher: std::sync::OnceLock<AbortHandle>,
 
     /// Single-flights Container.Start across implicit and explicit callers.
     /// Bootstrap and reattach pre-set the cell when init is already running.
@@ -225,6 +227,10 @@ impl BoxImpl {
         }
     }
 
+    pub(crate) fn use_recovered_watcher(&mut self, task: AbortHandle) {
+        self.watcher = task.into();
+    }
+
     /// Watch this box's main command, if it is running and nobody is watching it
     /// yet.
     ///
@@ -262,7 +268,17 @@ impl BoxImpl {
         health: Option<super::watcher::HealthProbe>,
     ) {
         self.watcher.get_or_init(|| {
-            super::watcher::BoxWatcher::new(self, shim_pid, started_at, health).spawn()
+            super::watcher::BoxWatcher::new(
+                self,
+                crate::util::PidRecord {
+                    pid: shim_pid,
+                    start_time: None,
+                },
+                started_at,
+                health,
+            )
+            .spawn()
+            .abort_handle()
         });
     }
 
@@ -918,18 +934,6 @@ impl BoxImpl {
             return Ok(());
         }
 
-        // Abort the box watcher (if armed) so it does not run past stop().
-        // `stop()` also cancels the shutdown token the watcher selects on, but the
-        // abort stops it immediately even if it is mid-probe. `abort` takes `&self`,
-        // so the `OnceLock` need not be emptied.
-        if let Some(task) = self.watcher.get() {
-            tracing::debug!(
-                box_id = %self.config.id,
-                "Aborting box watcher"
-            );
-            task.abort();
-        }
-
         // Clear health status (box is no longer running)
         {
             let mut state = self.state.write();
@@ -981,7 +985,11 @@ impl BoxImpl {
             ),
         }
 
-        if matches!(self.finish_stop(StopReason::Requested)?, StopCommit::Remove) {
+        let commit = self.finish_stop(StopReason::Requested)?;
+        if let Some(task) = self.watcher.get() {
+            task.abort();
+        }
+        if matches!(commit, StopCommit::Remove) {
             self.runtime.remove_box_locked(self.id(), false)?;
             self.auto_removed.store(true, Ordering::Release);
         }
@@ -1029,7 +1037,15 @@ impl BoxImpl {
                 // Box was persisted - sync to DB
                 // Note: If the box was already removed (e.g., by cleanup after init failure),
                 // this will return NotFound. We ignore that error since the box is already gone.
-                match self.runtime.box_manager.save_box(&self.config.id, &state) {
+                let result = match reason {
+                    StopReason::Requested => self.runtime.box_manager.save_box(self.id(), &state),
+                    StopReason::Exited { .. } => crate::db::BoxStore::try_write_exit(
+                        &self.runtime.layout.db_path(),
+                        self.id().as_str(),
+                        &state,
+                    ),
+                };
+                match result {
                     Ok(()) => {}
                     Err(BoxliteError::NotFound(_)) => {
                         tracing::debug!(
@@ -1558,7 +1574,7 @@ impl BoxImpl {
         // the original spawn and is still valid.
         // Only a *fresh boot* (Configured/Stopped → start) gets a health probe.
         // An adopted box — already Running when we reached here — was armed
-        // exit-only by the handout that first observed it, so a probe built here
+        // exit-only during recovery, so a probe built here
         // would be stranded (the watcher's cell is already taken). Adopted boxes
         // are exit-only by design; see [`BoxWatcher`](super::watcher::BoxWatcher).
         // Gating here also skips a guest fetch whose result we would discard.
@@ -1582,8 +1598,8 @@ impl BoxImpl {
 
             let mut state = self.state.write();
             // An adopted box can lose its shim between the build's last live
-            // operation and this publish: the exit-only watcher armed when the
-            // box was first handed out records `Stopped` here first. Publishing
+            // operation and this publish: the exit-only watcher armed during
+            // recovery records `Stopped` here first. Publishing
             // `Running` over that would report a live box with a dead PID, and
             // the watcher's cell is already taken — nothing would observe the
             // death again. A fresh start always publishes from `Configured` or

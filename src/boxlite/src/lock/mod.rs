@@ -244,6 +244,10 @@ pub struct LockGuard<'a> {
 }
 
 impl<'a> LockGuard<'a> {
+    pub(crate) fn id(&self) -> LockId {
+        self.lock.id()
+    }
+
     /// Create a new guard, acquiring the lock.
     ///
     /// The blocking constructor waits on the kernel lock alone. It cannot wait on
