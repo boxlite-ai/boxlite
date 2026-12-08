@@ -156,7 +156,9 @@ the local gate.
 Implicit operations recheck whether booting may run a user-specified command after
 this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
-still permits a restart; attach-before-start still permits preparing a fresh box.
+still permits a restart. Main-session attach can prepare a `Configured` box
+before start. For a valid handle, a refreshed `Stopped` status causes attach to
+return `InvalidState` before preparing a VM.
 
 Recovery preserves the shim's OS start-time fingerprint when the PID file provides one.
 If the PID is reused, the watcher observes the original shim's exit and leaves the replacement process alone.

@@ -651,29 +651,12 @@ impl BoxImpl {
             ));
         }
 
-        // Attach follows a box that is running or about to be started (`run`
-        // boots a fresh, `Configured` one and starts it right after). A box that
-        // already stopped has no session to follow, and rebooting it to attach
-        // would be a surprise — refuse it, as docker refuses attaching to a
-        // stopped container.
-        let status = self.state.read().status;
-        if (existing_id.is_some() && status != BoxStatus::Running)
-            || (existing_id.is_none()
-                && !matches!(
-                    status,
-                    BoxStatus::Configured | BoxStatus::Running | BoxStatus::Paused
-                ))
-        {
-            return Err(BoxliteError::InvalidState(format!(
-                "Cannot attach to box {}: it is {}",
-                self.config.id, status
-            )));
-        }
+        self.check_attach_status(existing_id.is_some())?;
 
         let live = if existing_id.is_some() {
             self.existing_live_state().await?
         } else {
-            self.ensure_booted().await?
+            self.ensure_booted_for_main_attach().await?
         };
         let mut exec_interface = live.guest_session.execution().await?;
         let components = exec_interface
@@ -704,6 +687,28 @@ impl BoxImpl {
             Some(ExecStderr::new(components.stderr_rx)),
         )
         .with_output_drops(components.output_drops))
+    }
+
+    fn check_attach_status(&self, has_execution_id: bool) -> BoxliteResult<()> {
+        let status = self.state.read().status;
+        let allowed = if has_execution_id {
+            status == BoxStatus::Running
+        } else {
+            // Foreground run attaches before starting a new box. A stopped box
+            // has no main session to follow and requires an explicit restart.
+            matches!(
+                status,
+                BoxStatus::Configured | BoxStatus::Running | BoxStatus::Paused
+            )
+        };
+        if !allowed {
+            return Err(BoxliteError::InvalidState(format!(
+                "Cannot attach to box {}: it is {}",
+                self.id(),
+                status
+            )));
+        }
+        Ok(())
     }
 
     /// Live sessions in the box. Inactive boxes have none; paused boxes reject
@@ -750,7 +755,7 @@ impl BoxImpl {
         ))
     }
 
-    /// Recover a running VM only. Unlike ensure_booted, this path can never
+    /// Recover a running VM only. Unlike main attach, this path can never
     /// select a create/restart pipeline, even if status changes during attach.
     async fn existing_live_state(&self) -> BoxliteResult<&LiveState> {
         if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
@@ -1263,30 +1268,23 @@ impl BoxImpl {
         Ok(live)
     }
 
-    /// Boot the box to the point its container is *created* — VM up, guest
-    /// connected, `Container.Init` done — without running init.
-    ///
-    /// Refuses to hand back a **spent** handle. A box can now stop *itself* — its
-    /// main command exits, the guest powers the VM off, the watcher marks it
-    /// Stopped — and this `OnceCell` still holds that dead VM's `LiveState`.
-    /// `OnceCell` cannot be re-initialized, so `get_or_try_init` would return the
-    /// corpse and the promised restart would silently not happen. The guard lives
-    /// in `ensure_booted_locked`, shared by `live_state`, `start`, and `attach`.
-    ///
-    /// A `Stopped` box whose cell is empty is fine: that is a fresh handle, and
-    /// booting it is the restart. Only an *initialized* cell on a box that is no
-    /// longer Running means the VM behind it is dead.
-    async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
+    /// Prepare the main session before foreground run starts the container.
+    /// Recheck the persisted status refreshed by lifecycle admission before
+    /// selecting a boot path, since stop may have won the lock.
+    async fn ensure_booted_for_main_attach(&self) -> BoxliteResult<&LiveState> {
         self.with_operation(async {
             if self.shutdown_token.is_cancelled() {
                 return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
             }
+            self.check_attach_status(false)?;
             self.ensure_booted_locked().await
         })
         .await
     }
 
-    /// Caller owns lifecycle admission, including when stop attaches for teardown.
+    /// Boot or recover the VM up to container creation. The caller owns
+    /// lifecycle admission. A fresh handle may restart a stopped box, but an
+    /// initialized cell still belongs to that handle's previous VM.
     async fn ensure_booted_locked(&self) -> BoxliteResult<&LiveState> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
