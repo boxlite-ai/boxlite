@@ -237,6 +237,9 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
       recoverFromCreateTimeout: jest
         .fn()
         .mockResolvedValue({ id: 'box-1', organizationId: 'org-1', state: BoxState.STARTED }),
+      recoverFromReconciliationError: jest
+        .fn()
+        .mockResolvedValue({ id: 'box-1', organizationId: 'org-1', state: BoxState.STARTED }),
     } as any
     const redisLockProvider = { unlock: jest.fn().mockResolvedValue(undefined) } as any
     const pullFailures = {
@@ -373,6 +376,86 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
     await service.handleJobCompletion(completedCreateJob('2.4.1'))
 
     expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
+  })
+
+  /**
+   * A reconciliation pass hit a transient failure answering the runner and
+   * marked the box ERROR (the sync write's `recoverable` marker) without
+   * touching its still-PENDING job. The runner finished that job late: the
+   * completion is dropped unless the cold path recovers the row.
+   */
+  it('recovers a reconciliation-marked ERROR box whose CREATE_BOX job finished late', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
+      recoverable: true,
+      runnerId: 'runner-1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromReconciliationError).toHaveBeenCalledWith('box-1', '2.4.1')
+    expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'box.create', outcome: 'success', correlationId: 'box-1' }),
+    )
+  })
+
+  // A create the runner itself reported failed carries the runner's claim, not
+  // the sync write's marker: the box really failed, and no completion rewrite.
+  it('does not recover an ERROR box a runner failure marked', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: 'Failed to pull image quay.io/acme/app: registry refused the pull',
+      recoverable: false,
+      runnerId: 'runner-1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromReconciliationError).not.toHaveBeenCalled()
+    expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
+  })
+
+  it('skips the reconciliation rescue when the box was reassigned to another runner', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
+      recoverable: true,
+      runnerId: 'runner-2',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromReconciliationError).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
+  })
+
+  it('leaves a stop-intent reconciliation ERROR alone', async () => {
+    const { service, boxRepository } = makeColdPathService({
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STOPPED,
+      errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
+      recoverable: true,
+      runnerId: 'runner-1',
+    })
+
+    await service.handleJobCompletion(completedCreateJob('2.4.1'))
+
+    expect(boxRepository.recoverFromReconciliationError).not.toHaveBeenCalled()
     expect(recordBusinessEvent).not.toHaveBeenCalled()
   })
 })

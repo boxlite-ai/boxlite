@@ -578,6 +578,57 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
   })
 })
 
+describe('BoxRepository.recoverFromReconciliationError', () => {
+  it('recovers with one conditional statement and reports the ERROR previous state', async () => {
+    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        createdAt: new Date('2026-12-04T00:00:00Z'),
+        updatedAt,
+      },
+    ])
+
+    const box = await repo.recoverFromReconciliationError('box123456789', '2.4.1')
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH updated_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box).toMatchObject({ id: 'box123456789', state: BoxState.STARTED, pending: false, updatedAt })
+    expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.ERROR, pending: true }))
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(box, expect.objectContaining({ state: BoxState.ERROR }))
+  })
+
+  // The guard is the recovery marker the sync error write records, not an
+  // errorReason: a reconciliation failure of the control plane is retryable,
+  // while a create the runner reported failed is not rewritable here.
+  it('binds the recoverable marker into the conditional update alongside the version', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+    await expect(repo.recoverFromReconciliationError('box123456789', '2.4.1')).resolves.toBeNull()
+
+    expect(entityManager.createQueryBuilder).toHaveBeenCalled()
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.set).toHaveBeenCalledWith(
+      expect.objectContaining({ state: BoxState.STARTED, errorReason: null, pending: false, daemonVersion: '2.4.1' }),
+    )
+    expect(qb.where).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        recoverable: true,
+      }),
+    )
+    expect(qb.where).not.toHaveBeenCalledWith(expect.objectContaining({ errorReason: expect.anything() }))
+  })
+})
+
 describe('BoxRepository.updateWhere', () => {
   it.each([500, undefined])(
     'uses the optional lock timeout (%s) and propagates a row-lock failure',

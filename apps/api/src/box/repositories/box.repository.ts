@@ -853,14 +853,36 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
   /**
    * Starts a box that a startup timeout marked ERROR while its CREATE_BOX job
-   * went on to finish on the runner. One guarded statement: a box that moved on
-   * — different state, desired state, or error reason — matches nothing and
-   * answers null instead of being started from a stale decision. Events, cache
-   * invalidation, and organization activity run exactly as in
-   * completeCreateBox, because this STARTED transition is what opens the
-   * box's usage period.
+   * went on to finish on the runner.
    */
   async recoverFromCreateTimeout(boxId: string, daemonVersion?: string): Promise<Box | null> {
+    return this.recoverErroredCreatedBox(boxId, { errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON }, daemonVersion)
+  }
+
+  /**
+   * Starts a box that a reconciliation pass marked ERROR while its CREATE_BOX
+   * job went on to finish on the runner. The guard is the recovery marker the
+   * sync error write records — `recoverable`, set because the failure was this
+   * control plane's (a transport or store error answering the runner), not the
+   * runner's own report of a failed create — so a create the runner really
+   * failed matches nothing and answers null.
+   */
+  async recoverFromReconciliationError(boxId: string, daemonVersion?: string): Promise<Box | null> {
+    return this.recoverErroredCreatedBox(boxId, { recoverable: true }, daemonVersion)
+  }
+
+  /**
+   * One guarded statement behind both rescues: a box that moved on — different
+   * state, desired state, or error guard — matches nothing and answers null
+   * instead of being started from a stale decision. Events, cache invalidation,
+   * and organization activity run exactly as in completeCreateBox, because this
+   * STARTED transition is what opens the box's usage period.
+   */
+  private async recoverErroredCreatedBox(
+    boxId: string,
+    errorGuard: { errorReason?: string; recoverable?: boolean },
+    daemonVersion?: string,
+  ): Promise<Box | null> {
     const update = this.manager
       .createQueryBuilder()
       .update(Box)
@@ -874,7 +896,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         id: boxId,
         state: BoxState.ERROR,
         desiredState: BoxDesiredState.STARTED,
-        errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+        ...errorGuard,
       })
       .returning('*')
     const [updateStatement, parameters] = update.getQueryAndParameters()

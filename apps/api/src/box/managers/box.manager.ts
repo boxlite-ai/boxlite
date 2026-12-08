@@ -422,7 +422,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             break
           }
 
-          const { recoverable, errorReason } = sanitizeBoxError(error)
+          const { recoverable, errorReason, runnerReported } = sanitizeBoxError(error)
           this.logger.error(
             {
               event: 'box.sync.failed',
@@ -438,7 +438,12 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             // A runner that pulls while it answers the call, rather than in a
             // job, reports a failed pull here.
             errorReason: await this.imagePullFailureService.reasonFor(box, errorReason),
-            recoverable,
+            // A failure the runner reported keeps the runner's own claim. A
+            // failure this control plane hit while reconciling — the transport
+            // or store error answering the runner — is retryable, and a
+            // CREATE_BOX job that still finishes outlives it (the completion
+            // cold path recovers the row by this marker).
+            recoverable: runnerReported ? recoverable : true,
           }
 
           try {

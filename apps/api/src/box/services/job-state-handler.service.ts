@@ -172,7 +172,7 @@ export class JobStateHandlerService {
   /**
    * The completion whitelist only matches a pending, pre-STARTED box. A box
    * that moved on while the runner still held the job needs a second look
-   * before the completion is dropped: two shapes are recoverable, everything
+   * before the completion is dropped: three shapes are recoverable, everything
    * else keeps the plain warn.
    */
   @WithInstrumentation('box.create_job_completion_cold_path')
@@ -224,6 +224,33 @@ export class JobStateHandlerService {
         return
       }
       this.logger.warn(`Recovered box ${boxId} from a create timeout its CREATE_BOX job ${job.id} outlived`)
+      if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+        recordBoxJobOutcome('box.create', job.status, recovered, job)
+      }
+      return
+    }
+
+    // A reconciliation pass that hit a transient failure answering the runner
+    // marked the box ERROR the same way — without touching its still-PENDING
+    // job — and the runner finished that job late. The `recoverable` marker is
+    // what the sync error write records for a failure of this control plane,
+    // so a create the runner itself reported failed (the runner's own claim)
+    // keeps the plain warn.
+    if (
+      box.state === BoxState.ERROR &&
+      box.desiredState === BoxDesiredState.STARTED &&
+      box.recoverable === true &&
+      !runnerMismatch
+    ) {
+      const recovered = await this.boxRepository.recoverFromReconciliationError(
+        boxId,
+        typeof updateData.daemonVersion === 'string' ? updateData.daemonVersion : undefined,
+      )
+      if (!recovered) {
+        this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
+        return
+      }
+      this.logger.warn(`Recovered box ${boxId} from a reconciliation error its CREATE_BOX job ${job.id} outlived`)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }

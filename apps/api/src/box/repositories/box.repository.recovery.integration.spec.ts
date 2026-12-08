@@ -1,0 +1,161 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0
+ */
+
+import { randomUUID } from 'node:crypto'
+import { DataSource, Repository } from 'typeorm'
+import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
+import { Box } from '../entities/box.entity'
+import { BoxLastActivity } from '../entities/box-last-activity.entity'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxState } from '../enums/box-state.enum'
+import { BoxRepository } from './box.repository'
+
+const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const schemaName = `box_recovery_${process.pid}_${randomUUID().replaceAll('-', '')}`
+const organizationId = '00000000-0000-4000-8000-0000000000ff'
+
+function erroredBox(name: string, overrides: Partial<Box> = {}): Box {
+  const box = new Box('us', name)
+  box.organizationId = organizationId
+  box.osUser = 'boxlite'
+  box.state = BoxState.ERROR
+  box.desiredState = BoxDesiredState.STARTED
+  box.pending = false
+  Object.assign(box, overrides)
+  return box
+}
+
+describeIfDatabase('BoxRepository create recovery (integration, real Postgres)', () => {
+  let dataSource: DataSource
+  let boxes: Repository<Box>
+  let repository: BoxRepository
+  let ownsSchema = false
+
+  beforeAll(async () => {
+    dataSource = await new DataSource({
+      type: 'postgres',
+      host: process.env.DB_HOST,
+      port: Number(process.env.DB_PORT || 5432),
+      username: process.env.DB_USERNAME,
+      password: process.env.DB_PASSWORD,
+      database: process.env.DB_DATABASE,
+      schema: schemaName,
+      entities: [Box, BoxLastActivity],
+      namingStrategy: new CustomNamingStrategy(),
+      entitySkipConstructor: true,
+      synchronize: false,
+      // TypeORM creates the enum types inside `schema` but copies partial-index
+      // predicates into CREATE INDEX verbatim, so box_active_only_idx's
+      // `::box_state_enum` cast arrives unqualified and would resolve against
+      // the default search_path instead of this run's schema. Putting the schema
+      // on the search_path is what lets synchronize() build that index here.
+      extra: { options: `-c search_path=${schemaName},public` },
+    }).initialize()
+
+    await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
+    ownsSchema = true
+    await dataSource.synchronize()
+    boxes = dataSource.getRepository(Box)
+    repository = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as any,
+      {
+        invalidate: jest.fn(),
+        invalidateOrgId: jest.fn(),
+      } as any,
+    )
+  })
+
+  afterAll(async () => {
+    if (!dataSource?.isInitialized) {
+      return
+    }
+
+    try {
+      if (ownsSchema) {
+        await dataSource.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
+      }
+    } finally {
+      await dataSource.destroy()
+    }
+  })
+
+  beforeEach(async () => {
+    await dataSource.query(`DELETE FROM "${schemaName}"."box_last_activity"`)
+    await dataSource.query(`DELETE FROM "${schemaName}"."box"`)
+  })
+
+  it('recovers a create-timeout ERROR box in the guarded statement and opens its activity', async () => {
+    const box = erroredBox('timeout', {
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      runnerId: '00000000-0000-4000-8000-000000000001',
+    })
+    await boxes.insert(box)
+
+    const recovered = await repository.recoverFromCreateTimeout(box.id, '2.4.1')
+
+    expect(recovered).toMatchObject({ id: box.id, state: BoxState.STARTED, pending: false, errorReason: null })
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+      state: BoxState.STARTED,
+      errorReason: null,
+      daemonVersion: '2.4.1',
+    })
+    // The STARTED transition opens the usage period, so the activity row lands.
+    expect(await dataSource.getRepository(BoxLastActivity).findOneBy({ boxId: box.id })).not.toBeNull()
+  })
+
+  it('answers null for a create-timeout rescue when the error reason moved on', async () => {
+    const box = erroredBox('reassigned-reason', {
+      errorReason: 'Failed to create box',
+      runnerId: '00000000-0000-4000-8000-000000000001',
+    })
+    await boxes.insert(box)
+
+    await expect(repository.recoverFromCreateTimeout(box.id)).resolves.toBeNull()
+    expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
+  })
+
+  it('recovers a reconciliation-marked ERROR box whose CREATE_BOX job finished late', async () => {
+    // The sync error write's shape: ERROR, create intent, retryable marker,
+    // pending cleared by the invariant.
+    const box = erroredBox('reconciliation', {
+      errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
+      recoverable: true,
+      runnerId: '00000000-0000-4000-8000-000000000002',
+    })
+    await boxes.insert(box)
+
+    const recovered = await repository.recoverFromReconciliationError(box.id)
+
+    expect(recovered).toMatchObject({ id: box.id, state: BoxState.STARTED, pending: false, errorReason: null })
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.STARTED })
+  })
+
+  it('answers null for a reconciliation rescue on an error the runner reported', async () => {
+    const box = erroredBox('runner-failure', {
+      errorReason: 'Failed to create box',
+      recoverable: false,
+      runnerId: '00000000-0000-4000-8000-000000000002',
+    })
+    await boxes.insert(box)
+
+    await expect(repository.recoverFromReconciliationError(box.id)).resolves.toBeNull()
+    expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
+  })
+
+  it('answers null for a reconciliation rescue when the intent moved to destroy', async () => {
+    const box = erroredBox('destroy-intent', {
+      errorReason: 'connect ECONNREFUSED 10.0.0.8:443',
+      recoverable: true,
+      desiredState: BoxDesiredState.DESTROYED,
+      runnerId: '00000000-0000-4000-8000-000000000002',
+    })
+    await boxes.insert(box)
+
+    await expect(repository.recoverFromReconciliationError(box.id)).resolves.toBeNull()
+    expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
+  })
+})
