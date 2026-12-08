@@ -66,6 +66,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub(crate) use tasks::PortPublishTask;
+pub(crate) use tasks::prepare_runner_parent;
 use tasks::{
     BootAssetsTask, ContainerRootfsTask, FilesystemTask, GuestConnectTask, GuestInitTask,
     GuestRootfsTask, InitCtx, VmmAttachTask, VmmSpawnTask,

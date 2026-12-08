@@ -62,6 +62,7 @@ extern "C" fn shutdown_on_exit() {
 #[derive(Clone)]
 pub struct BoxliteRuntime {
     backend: Arc<dyn RuntimeBackend>,
+    local_cache: Option<super::rt_impl::SharedRuntimeImpl>,
     checkpoint_backend: Option<Arc<dyn CheckpointBackend>>,
     /// Image capability — an `Arc` view of the same backend, local or REST.
     image_backend: Arc<dyn ImageBackend>,
@@ -87,6 +88,80 @@ pub struct BoxliteRuntime {
 // ============================================================================
 
 impl BoxliteRuntime {
+    fn runner_local(&self) -> BoxliteResult<&super::rt_impl::RuntimeImpl> {
+        self.local_cache.as_deref().ok_or_else(|| {
+            BoxliteError::Unsupported("Cache replicas require a local runtime".into())
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn runner_cache_downloads_dir(&self) -> BoxliteResult<std::path::PathBuf> {
+        Ok(self.runner_local()?.immutable_cache.downloads_dir())
+    }
+
+    #[doc(hidden)]
+    pub fn runner_cache_inventory(&self) -> BoxliteResult<Vec<crate::CacheCandidate>> {
+        self.runner_local()?.immutable_cache.inventory()
+    }
+
+    #[doc(hidden)]
+    pub async fn runner_cache_parent(
+        &self,
+        id: &str,
+        access: crate::CacheAccess,
+    ) -> BoxliteResult<Option<crate::CacheCandidate>> {
+        let local = self.runner_local()?;
+        match crate::litebox::prepare_runner_parent(local, id, access).await? {
+            Some(key) => local.immutable_cache.describe(&key),
+            None => Ok(None),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn runner_cache_inspect(
+        &self,
+        scope: String,
+        version: String,
+    ) -> BoxliteResult<Option<crate::CacheCandidate>> {
+        self.runner_local()?
+            .immutable_cache
+            .describe(&crate::immutable_cache::ArtifactVersion { scope, version })
+    }
+
+    #[doc(hidden)]
+    pub fn runner_cache_eligible(&self, candidate: &crate::CacheCandidate) -> BoxliteResult<bool> {
+        self.runner_local()?.immutable_cache.eligible(candidate)
+    }
+
+    #[doc(hidden)]
+    pub fn runner_cache_finish(&self, id: &str) -> BoxliteResult<()> {
+        self.runner_local()?.immutable_cache.take_prepared_image(id);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn runner_evict_local(
+        &self,
+        candidate: &crate::CacheCandidate,
+        receipt: &crate::RecoveryRef,
+    ) -> BoxliteResult<crate::EvictResult> {
+        self.runner_local()?
+            .immutable_cache
+            .evict_local(candidate, receipt)
+    }
+
+    #[doc(hidden)]
+    pub fn runner_register_local(
+        &self,
+        candidate: &crate::CacheCandidate,
+        receipt: &crate::RecoveryRef,
+        path: &std::path::Path,
+    ) -> BoxliteResult<()> {
+        self.runner_local()?
+            .immutable_cache
+            .register_local(candidate, receipt, path)
+    }
+
     /// Create a new BoxliteRuntime with the provided options (local backend).
     ///
     /// **Prepare Before Execute**: All setup (filesystem, locks, managers) completes
@@ -133,11 +208,13 @@ impl BoxliteRuntime {
     }
 
     pub(super) fn from_local(local: LocalRuntime) -> Self {
+        let local_cache = Some(local.0.clone());
         let backend_arc = Arc::new(local);
         let image_backend = Arc::clone(&backend_arc) as Arc<dyn ImageBackend>;
         let volume_backend = Arc::clone(&backend_arc) as Arc<dyn VolumeBackend>;
         Self {
             backend: backend_arc,
+            local_cache,
             checkpoint_backend: None,
             image_backend,
             volume_backend: Some(volume_backend),
@@ -176,6 +253,7 @@ impl BoxliteRuntime {
         let checkpoint_backend = Arc::clone(&rest_runtime) as Arc<dyn CheckpointBackend>;
         Ok(Self {
             backend: rest_runtime,
+            local_cache: None,
             checkpoint_backend: Some(checkpoint_backend),
             image_backend,
             volume_backend: Some(volume_backend),

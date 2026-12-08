@@ -111,6 +111,13 @@ func run() int {
 	}
 	defer boxliteClient.Close()
 
+	stopCacheTier, err := boxliteClient.StartCacheTier(ctx, cfg.ImmutableCacheGCSPrefix, cfg.ImmutableCacheHigh, cfg.ImmutableCacheLow)
+	if err != nil {
+		logger.Error("Invalid immutable cache configuration", "error", err)
+		return 2
+	}
+	defer stopCacheTier()
+
 	logger.Info("BoxLite runtime initialized")
 
 	stopSSHUsage := startSSHUsage(ctx, cfg, boxliteClient, logger)

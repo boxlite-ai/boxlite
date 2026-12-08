@@ -16,7 +16,6 @@ use crate::runtime::options::{
     ArchiveImportPolicy, BoxArchive, BoxOptions, RootfsSpec, normalize_legacy_ports,
 };
 use crate::runtime::rt_impl::RuntimeImpl;
-use crate::runtime::types::BoxStatus;
 
 /// Import a box from a `.boxlite` archive.
 ///
@@ -55,16 +54,24 @@ pub(crate) async fn import_box(
     let parent = archive.immutable_source;
     let cache = runtime.immutable_cache.clone();
     let version = parent.clone();
+    let cold = archive.cold_checkpoint;
     let _lease = tokio::task::spawn_blocking(move || {
-        install_disks(&temp_path, &staging_clone, &cache, version.as_ref())
+        let lease = install_disks(&temp_path, &staging_clone, &cache, version.as_ref())?;
+        if let (Some(key), Some((generation, sha))) = (version.as_ref(), cold) {
+            cache.record_checkpoint_source(key, generation, &sha)?;
+        }
+        Ok::<_, BoxliteError>(lease)
     })
     .await
     .map_err(|e| BoxliteError::Internal(format!("Import install task panicked: {}", e)))??;
 
+    // Imported archives carry the original Box options but no resolved OCI manifest record.
+    let binding = parent.map(|version| crate::immutable_cache::BoxParent {
+        version,
+        image: None,
+    });
     let litebox = runtime
-        // An archive carries the box's options but not what its image resolved
-        // to, so an imported box has no record until one is rebuilt.
-        .provision_box(staging_dir, name, options, BoxStatus::Stopped, None, None, parent)
+        .provision_box(staging_dir, name, options, None, None, binding)
         .await?;
 
     tracing::info!(

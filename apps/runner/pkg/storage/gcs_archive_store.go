@@ -94,32 +94,38 @@ func uploadArchive(ctx context.Context, obj *gcs.ObjectHandle, reader io.Reader)
 // and renames into place, so a broken download never leaves a truncated
 // archive where the caller looks for a whole one.
 func (s *GCSArchiveStore) Download(ctx context.Context, arcPath, localPath string) error {
+	_, err := s.DownloadWithGeneration(ctx, arcPath, localPath)
+	return err
+}
+
+// DownloadWithGeneration returns the generation the reader actually consumed.
+func (s *GCSArchiveStore) DownloadWithGeneration(ctx context.Context, arcPath, localPath string) (int64, error) {
 	obj, err := s.object(ctx, arcPath)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to read %s: %w", arcPath, err)
+		return 0, fmt.Errorf("failed to read %s: %w", arcPath, err)
 	}
 	defer reader.Close()
 
 	file, err := os.CreateTemp(filepath.Dir(localPath), "."+filepath.Base(localPath)+"-*.part")
 	if err != nil {
-		return fmt.Errorf("failed to create download staging file for %s: %w", localPath, err)
+		return 0, fmt.Errorf("failed to create download staging file for %s: %w", localPath, err)
 	}
 	partial := file.Name()
 	defer os.Remove(partial)
 	_, copyErr := io.Copy(file, reader)
 	closeErr := file.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
-		return fmt.Errorf("failed to download %s to %s: %w", arcPath, localPath, err)
+		return 0, fmt.Errorf("failed to download %s to %s: %w", arcPath, localPath, err)
 	}
 	if err := os.Rename(partial, localPath); err != nil {
-		return fmt.Errorf("failed to move %s into place: %w", partial, err)
+		return 0, fmt.Errorf("failed to move %s into place: %w", partial, err)
 	}
-	return nil
+	return reader.Attrs.Generation, nil
 }
 
 // Remove deletes the archive; one that is already gone counts as removed, which

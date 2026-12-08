@@ -18,10 +18,11 @@ import (
 // DownloadedArchive owns one import's path. Imports prepare target-specific
 // files beside it and release the shared source when native import finishes.
 type DownloadedArchive struct {
-	Path      string
-	Artifact  Artifact
-	directory string
-	release   func() error
+	GCSGeneration int64
+	Path          string
+	Artifact      Artifact
+	directory     string
+	release       func() error
 }
 
 func (a *DownloadedArchive) Close() error {
@@ -47,9 +48,10 @@ type downloadKey struct {
 }
 
 type archiveTransfer struct {
-	ready  chan struct{}
-	cancel context.CancelFunc
-	users  int
+	generation int64
+	ready      chan struct{}
+	cancel     context.CancelFunc
+	users      int
 	// The worker publishes directory and err by closing ready.
 	directory string
 	err       error
@@ -108,6 +110,7 @@ func (d *Downloads) Acquire(ctx context.Context, record Artifact, importJobID st
 	case <-transfer.ready:
 		err = errors.Join(ctx.Err(), transfer.err)
 		if err == nil {
+			archive.GCSGeneration = transfer.generation
 			err = os.Link(filepath.Join(transfer.directory, "archive.boxlite"), archive.Path)
 		}
 	}
@@ -132,7 +135,7 @@ func (d *Downloads) join(ctx context.Context, root string, key downloadKey) *arc
 		defer close(t.ready)
 		t.directory, t.err = os.MkdirTemp(root, ".transfer-")
 		if t.err == nil {
-			t.err = d.download(worker, key, filepath.Join(t.directory, "archive.boxlite"))
+			t.generation, t.err = d.download(worker, key, filepath.Join(t.directory, "archive.boxlite"))
 		}
 		if t.err != nil {
 			// A fresh attempt may retry while earlier waiters collect their error.
@@ -171,19 +174,26 @@ func (d *Downloads) release(key downloadKey, t *archiveTransfer) error {
 	return os.RemoveAll(t.directory)
 }
 
-func (d *Downloads) download(ctx context.Context, key downloadKey, path string) error {
-	if err := d.store.Download(ctx, key.ArcPath, path); err != nil {
-		return err
+func (d *Downloads) download(ctx context.Context, key downloadKey, path string) (int64, error) {
+	var generation int64
+	var err error
+	if versioned, ok := d.store.(storage.GenerationDownloader); ok {
+		generation, err = versioned.DownloadWithGeneration(ctx, key.ArcPath, path)
+	} else {
+		err = d.store.Download(ctx, key.ArcPath, path)
+	}
+	if err != nil {
+		return 0, err
 	}
 	size, digest, err := checksum(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if size != key.size {
-		return fmt.Errorf("downloaded checkpoint length does not match its recorded size")
+		return 0, fmt.Errorf("downloaded checkpoint length does not match its recorded size")
 	}
 	if digest != key.digest {
-		return fmt.Errorf("downloaded checkpoint SHA-256 does not match its record")
+		return 0, fmt.Errorf("downloaded checkpoint SHA-256 does not match its record")
 	}
-	return os.Chmod(path, 0400)
+	return generation, os.Chmod(path, 0400)
 }

@@ -45,7 +45,6 @@ async fn disk_lock_create_provision_stop_shutdown_and_restart_pair_lifetimes() {
                 auto_delete: Some(0),
                 ..Default::default()
             },
-            BoxStatus::Stopped,
             None,
             None,
             None,
@@ -102,15 +101,7 @@ async fn disk_lock_db_insert_failure_rolls_back_create_and_provision() {
     std::fs::create_dir_all(&staging).unwrap();
     assert!(
         runtime
-            .provision_box(
-                staging,
-                None,
-                BoxOptions::default(),
-                BoxStatus::Stopped,
-                None,
-                None,
-                None,
-            )
+            .provision_box(staging, None, BoxOptions::default(), None, None, None,)
             .await
             .is_err()
     );
@@ -144,15 +135,7 @@ async fn disk_lock_b2_failed_allocation_preserves_file_and_reserves_id() {
     let staging = runtime.layout.temp_dir().join("staged");
     std::fs::create_dir_all(&staging).unwrap();
     let provisioned = runtime
-        .provision_box(
-            staging,
-            None,
-            BoxOptions::default(),
-            BoxStatus::Stopped,
-            None,
-            None,
-            None,
-        )
+        .provision_box(staging, None, BoxOptions::default(), None, None, None)
         .await
         .expect("provision reused the ID reserved after failed disk allocation");
     assert_ne!(assert_pair(&runtime, provisioned.id(), true), id);

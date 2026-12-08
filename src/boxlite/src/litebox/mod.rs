@@ -49,6 +49,7 @@ pub use state::{BoxResources, BoxState, BoxStatus, HealthState, HealthStatus};
 
 pub(crate) use box_impl::SharedBoxImpl;
 pub(crate) use init::BoxBuilder;
+pub(crate) use init::prepare_runner_parent;
 pub(crate) use local_snapshot::LocalSnapshotBackend;
 
 use std::path::Path;

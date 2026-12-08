@@ -1111,7 +1111,6 @@ async fn remove_clone_while_sibling_is_registering(moved: bool) {
         stage.path().to_owned(),
         Some("sibling".into()),
         options,
-        BoxStatus::Stopped,
         None,
         Some(CloneDependency {
             base_disk_id: record.id().clone(),

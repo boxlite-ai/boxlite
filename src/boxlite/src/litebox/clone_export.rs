@@ -83,6 +83,11 @@ impl BoxImpl {
         let source_admission =
             Arc::new(crate::lock::OwnedLockGuard::new_async(self.disk_locker()?).await);
         self.ensure_box_exists()?;
+        let parent = self
+            .runtime
+            .immutable_cache
+            .acquire_parent(self.id().as_str())
+            .await?;
         (async {
             let rt = Arc::clone(&self.runtime);
             let src_disks = self.config.box_home.join("disks");
@@ -163,6 +168,13 @@ impl BoxImpl {
             // Each clone's disk is a copy of this one, so it runs the same build.
             // Read before the loop: the state lock must not be held across an await.
             let resolved_image = self.state.read().resolved_image.clone();
+            let image = rt.immutable_cache.bound_image(self.id().as_str())?;
+            let inherited = parent
+                .as_ref()
+                .map(|lease| crate::immutable_cache::BoxParent {
+                    version: lease.version.clone(),
+                    image,
+                });
             let mut clones = Vec::with_capacity(count);
             for (i, staging) in staging_dirs.into_iter().enumerate() {
                 // Keep the TempDir alive until provisioning moves it to the final box home.
@@ -172,13 +184,12 @@ impl BoxImpl {
                         staging.path().to_path_buf(),
                         names.get(i).cloned(),
                         copy_options.clone(),
-                        BoxStatus::Stopped,
                         resolved_image.clone(),
                         Some(crate::runtime::rt_impl::CloneDependency {
                             base_disk_id: layer.id.clone(),
                             source_admission: Arc::clone(&source_admission),
                         }),
-                        None,
+                        inherited.clone(),
                     )
                     .await?;
 

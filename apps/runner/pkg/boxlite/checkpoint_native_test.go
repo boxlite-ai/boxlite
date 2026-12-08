@@ -24,6 +24,7 @@ import (
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 )
 
 type archiveSource struct{ Path, SHA256, PinnedImage string }
@@ -106,6 +107,10 @@ func (s *nativeArchiveStore) Upload(context.Context, string, string) error {
 func (s *nativeArchiveStore) Remove(context.Context, string) error {
 	return fmt.Errorf("unexpected removal")
 }
+func (s *nativeArchiveStore) DownloadWithGeneration(ctx context.Context, uri, path string) (int64, error) {
+	return 41, s.Download(ctx, uri, path)
+}
+
 func (s *nativeArchiveStore) Download(_ context.Context, _ string, path string) error {
 	s.downloads++
 	return os.WriteFile(path, s.data, 0600)
@@ -295,6 +300,69 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			if _, err := rt.GetInfo(ctx, result.NativeID); !sdk.IsNotFound(err) {
 				t.Fatalf("previous candidate retained: %v", err)
 			}
+			t.Run("cold parent reopens for offline export", func(t *testing.T) {
+				var stats unix.Statfs_t
+				if err := unix.Statfs(home, &stats); err != nil {
+					t.Fatal(err)
+				}
+				used := uint8((uint64(stats.Blocks) - uint64(stats.Bavail)) * 100 / uint64(stats.Blocks))
+				if used < 2 {
+					t.Skip("filesystem usage is below the smallest configurable high watermark")
+				}
+				reads := 0
+				foreignHold := true
+				cold := testColdStore{
+					onProtect: func(_ context.Context, m sdk.RunnerCacheMember) (sdk.RunnerRecoveryRef, error) {
+						if m.Source == nil || m.Source.URI != ref.ArcPath || m.Source.Generation != 41 || *m.Source.ArchiveSHA != artifact.SHA256 {
+							return sdk.RunnerRecoveryRef{}, fmt.Errorf("wrong checkpoint receipt")
+						}
+						if foreignHold {
+							return sdk.RunnerRecoveryRef{}, fmt.Errorf("foreign hold")
+						}
+						return *m.Source, nil
+					},
+					onFetch: func(_ context.Context, m sdk.RunnerCacheMember, path string) error {
+						if m.Recovery.URI != ref.ArcPath || m.Recovery.Generation != 41 {
+							return fmt.Errorf("wrong download generation")
+						}
+						reads++
+						return os.WriteFile(path, store.data, 0600)
+					},
+				}
+				tier, err := openTier(ctx, rt, cold, filepath.Join(home, "work", "immutable-cache"), client.logger)
+				if err != nil {
+					t.Fatal(err)
+				}
+				client.cacheTier = tier
+				sweep := func() (uint64, error) { return tier.sweep(ctx, 2, 1, func() (uint8, error) { return used, nil }) }
+				if freed, err := sweep(); err == nil || freed != 0 {
+					t.Fatalf("foreign hold authorized eviction: freed=%d err=%v", freed, err)
+				}
+				foreignHold = false
+				bx, err := rt.Get(ctx, second.NativeID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer bx.Close()
+				if _, err = client.ExportBox(ctx, target, t.TempDir()); err != nil || reads != 0 {
+					t.Fatalf("Box failed to open locally after foreign hold release: reads=%d err=%v", reads, err)
+				}
+				if freed, err := sweep(); err != nil || freed == 0 {
+					t.Fatalf("reclaim stopped checkpoint parent: %d %v", freed, err)
+				}
+				if _, err = os.Stat(parent); !os.IsNotExist(err) {
+					t.Fatalf("parent still local: %v", err)
+				}
+				if _, err = client.ExportBox(ctx, target, t.TempDir()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = os.Stat(parent); err != nil || reads != 1 {
+					t.Fatalf("restored parent: reads=%d stat=%v", reads, err)
+				}
+				if checkpointParent(t, secondPath) != parent {
+					t.Fatal("cold restore replaced the private disk parent")
+				}
+			})
 			if err := client.RetireCheckpointTarget(ctx, target); err != nil {
 				t.Fatal(err)
 			}

@@ -292,7 +292,7 @@ pub struct BoxState {
     pub resolved_image: Option<crate::images::ResolvedImage>,
     /// Consumed by BoxStore when it atomically registers an imported Box and its parent.
     #[serde(skip)]
-    pub(crate) new_immutable_parent: Option<crate::immutable_cache::ArtifactVersion>,
+    pub(crate) new_immutable_parent: Option<crate::immutable_cache::BoxParent>,
 }
 
 /// Health status of a box.

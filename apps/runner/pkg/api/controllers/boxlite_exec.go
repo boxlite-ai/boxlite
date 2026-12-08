@@ -105,7 +105,12 @@ func BoxliteExec(ctx *gin.Context) {
 		return
 	}
 
-	execId, err := execManager.Start(ctx.Request.Context(), bx, boxId, startOptionsFrom(req))
+	var execId string
+	err = r.Boxlite.WithGuestDisk(ctx.Request.Context(), boxId, bx, func() error {
+		var startErr error
+		execId, startErr = execManager.Start(ctx.Request.Context(), bx, boxId, startOptionsFrom(req))
+		return startErr
+	})
 	if err != nil {
 		ctx.JSON(execStartStatus(err), gin.H{"error": fmt.Sprintf("exec failed: %s", err)})
 		return

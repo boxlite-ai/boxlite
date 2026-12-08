@@ -333,7 +333,7 @@ func TestCheckpointNativeAdapterImport(t *testing.T) {
 				t.Fatal(err)
 			}
 			native := nativeCheckpointRecovery{client: client, target: "target"}
-			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
+			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{Reference: checkpoint.Reference{ArcPath: "gs://test/source.boxlite", SourceBoxID: "source", CheckpointID: "checkpoint", ExportJobID: "export"}, PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
 			id, err := native.Import(t.Context(), source, map[string]string{"BOXLITE_BOX_ID": "target"}, "checkpoint-test")
 			if fail {
 				if err == nil {

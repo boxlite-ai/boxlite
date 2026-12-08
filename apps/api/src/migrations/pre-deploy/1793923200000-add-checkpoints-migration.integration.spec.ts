@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { DataSource, QueryRunner } from 'typeorm'
 import { AddCheckpoints1793923200000 } from './1793923200000-add-checkpoints-migration'
 
+import { PinCheckpointDeletionGeneration1796688000000 } from './1796688000000-pin-checkpoint-deletion-generation-migration'
+
 const describeWithDatabase = process.env.DB_HOST ? describe : describe.skip
 const schema = `checkpoint_migration_${process.pid}_${randomUUID().replaceAll('-', '')}`
 
@@ -92,6 +94,22 @@ describeWithDatabase('checkpoint migration (real PostgreSQL)', () => {
     })
     await runner.query(`DELETE FROM "box" WHERE "id" = 'source'`)
     expect(await runner.query(`SELECT * FROM "box_checkpoint_state"`)).toEqual([])
+  })
+
+  it('keeps a captured deletion generation through upgrades and guards rollback', async () => {
+    const pin = new PinCheckpointDeletionGeneration1796688000000()
+    await runner.query(
+      `INSERT INTO "checkpoint" ("id","organizationId","name","sourceBoxId","sourceRunnerId","sourceState","arcPath","environment")
+       VALUES ($1,$2,'pending','source',$3,'stopped','gs://bucket/archive','{}')`,
+      [randomUUID(), randomUUID(), randomUUID()],
+    )
+    await pin.up(runner)
+    expect(await runner.query('SELECT "deletionGeneration" FROM "checkpoint"')).toEqual([{ deletionGeneration: null }])
+    await runner.query(`UPDATE "checkpoint" SET state = 'deleting', "deletionGeneration" = '41'`)
+    await expect(pin.down(runner)).rejects.toThrow('Finish pending checkpoint deletions')
+    await runner.query('DELETE FROM "checkpoint"')
+    await pin.down(runner)
+    expect(await runner.hasColumn('checkpoint', 'deletionGeneration')).toBe(false)
   })
 
   it('refuses rollback while archives are retained and keeps their historical source independent', async () => {

@@ -25,6 +25,7 @@ mod network;
 mod options;
 mod registries;
 mod rest;
+mod runner_immutable_cache;
 mod runtime;
 mod ssh;
 #[cfg(test)]

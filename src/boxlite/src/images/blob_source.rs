@@ -441,6 +441,36 @@ mod tests {
             std::fs::metadata(a.path()).unwrap().ino(),
             std::fs::metadata(b.path()).unwrap().ino()
         );
+
+        drop(second);
+        drop(parent);
+        let cold = dir.path().join("generation-19.ext4");
+        std::fs::copy(&path, &cold).unwrap();
+        let member = reopened.inventory().unwrap().pop().unwrap();
+        let receipt = crate::RecoveryRef {
+            scope: member.scope.clone(),
+            digest: member.digest.clone(),
+            uri: "gs://test/cache/oci".into(),
+            generation: 19,
+            archive_sha: None,
+        };
+        assert!(matches!(
+            reopened.evict_local(&member, &receipt).unwrap(),
+            crate::EvictResult::Evicted { .. }
+        ));
+        assert!(!path.exists());
+        reopened.register_local(&member, &receipt, &cold).unwrap();
+        let (one, two) = tokio::join!(
+            disks.acquire(&reopened, &image),
+            disks.acquire(&reopened, &image)
+        );
+        let one = one.unwrap();
+        let two = two.unwrap();
+        assert_eq!(one.path("disk").unwrap(), two.path("disk").unwrap());
+        assert_eq!(
+            crate::litebox::archive::sha256_file(one.path("disk").unwrap()).unwrap(),
+            checksum
+        );
     }
 
     /// Helper to create a minimal OCI bundle for testing

@@ -89,22 +89,29 @@ impl ImageDiskManager {
         }
     }
 
+    pub(crate) fn cache_version(
+        &self,
+        image: &ImageObject,
+    ) -> crate::immutable_cache::ArtifactVersion {
+        let scope = image
+            .reference()
+            .parse::<oci_client::Reference>()
+            .map(|r| format!("image:{}/{}", r.registry(), r.repository()))
+            .unwrap_or_else(|_| format!("image:{}", image.reference()));
+        crate::immutable_cache::ArtifactVersion {
+            scope,
+            version: format!("{}-r{}", image.compute_image_digest(), self.reserve_bytes),
+        }
+    }
+
     /// Resolve the authorized image to its exact, read-only ext4 bytes.
     pub(crate) async fn acquire(
         &self,
         cache: &crate::immutable_cache::ImmutableCache,
         image: &ImageObject,
     ) -> BoxliteResult<crate::immutable_cache::ReadLease> {
-        use crate::immutable_cache::{ArtifactVersion, StagedMember};
-        let scope = image
-            .reference()
-            .parse::<oci_client::Reference>()
-            .map(|r| format!("image:{}/{}", r.registry(), r.repository()))
-            .unwrap_or_else(|_| format!("image:{}", image.reference()));
-        let key = ArtifactVersion {
-            scope,
-            version: format!("{}-r{}", image.compute_image_digest(), self.reserve_bytes),
-        };
+        use crate::immutable_cache::StagedMember;
+        let key = self.cache_version(image);
         let cache = cache.clone();
         let lookup = cache.clone();
         let version = key.clone();

@@ -1850,6 +1850,7 @@ pub struct BoxArchive {
     path: PathBuf,
     import_policy: ArchiveImportPolicy,
     pub(crate) immutable_source: Option<crate::immutable_cache::ArtifactVersion>,
+    pub(crate) cold_checkpoint: Option<(i64, String)>,
 }
 
 impl BoxArchive {
@@ -1863,6 +1864,7 @@ impl BoxArchive {
             path: path.into(),
             import_policy: ArchiveImportPolicy::Trusted,
             immutable_source: None,
+            cold_checkpoint: None,
         }
     }
 
@@ -1878,6 +1880,7 @@ impl BoxArchive {
             path: path.into(),
             import_policy: ArchiveImportPolicy::UntrustedRemote,
             immutable_source: None,
+            cold_checkpoint: None,
         }
     }
 
@@ -1887,8 +1890,10 @@ impl BoxArchive {
         path: impl Into<PathBuf>,
         scope: String,
         version: String,
+        cold: Option<(i64, String)>,
     ) -> Self {
         let mut archive = Self::new(path);
+        archive.cold_checkpoint = cold;
         archive.immutable_source = Some(crate::immutable_cache::ArtifactVersion {
             scope: format!("checkpoint:{scope}"),
             version,

@@ -41,6 +41,7 @@ type PulledImage struct {
 // Client wraps the BoxLite Go SDK to provide the same interface as the Docker client.
 // It manages VMs instead of containers, providing hardware-level isolation.
 type Client struct {
+	cacheTier  *immutableTier
 	runtime    *boxlite.Runtime
 	logger     *slog.Logger
 	homeDir    string
@@ -735,12 +736,22 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	if !skipStart {
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
+		finish, err := c.beginCacheAccess(startSpanCtx, bx.ID(), boxlite.CacheStart)
+		if err != nil {
+			startSpan.RecordError(err)
+			startSpan.SetStatus(codes.Error, "disk preparation failed")
+			startSpan.End()
+			return bx.ID(), "", fmt.Errorf("prepare box disk: %w", err)
+		}
+		started := false
+		defer func() { finish(started) }()
 		if err := bx.Start(startSpanCtx); err != nil {
 			startSpan.RecordError(err)
 			startSpan.SetStatus(codes.Error, "box start failed")
 			startSpan.End()
 			return bx.ID(), "", fmt.Errorf("failed to start box: %w", err)
 		}
+		started = true
 		startSpan.End()
 		c.recordPulledImage(ctx, boxDto.Id, bx)
 	}
@@ -814,7 +825,7 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	if err != nil {
 		return "", err
 	}
-	if err := bx.Start(ctx); err != nil {
+	if err := c.withCacheParent(ctx, bx.ID(), boxlite.CacheStart, func() error { return bx.Start(ctx) }); err != nil {
 		return "", err
 	}
 	// The other place a box is first started: one created with SkipStart has
@@ -963,10 +974,12 @@ func (c *Client) StartExecution(ctx context.Context, boxId string, command strin
 	if err != nil {
 		return nil, err
 	}
-	return bx.StartExecution(ctx, command, args, &boxlite.ExecutionOptions{
-		TTY:    tty,
-		Stdout: stdout,
-		Stderr: stderr,
+	return guestResult(ctx, c, boxId, bx, func() (*boxlite.Execution, error) {
+		return bx.StartExecution(ctx, command, args, &boxlite.ExecutionOptions{
+			TTY:    tty,
+			Stdout: stdout,
+			Stderr: stderr,
+		})
 	})
 }
 
@@ -977,7 +990,7 @@ func (c *Client) Exec(ctx context.Context, boxId string, command string, args ..
 		return nil, err
 	}
 
-	result, err := bx.Exec(ctx, command, args...)
+	result, err := guestResult(ctx, c, boxId, bx, func() (*boxlite.ExecResult, error) { return bx.Exec(ctx, command, args...) })
 	if err != nil {
 		return nil, err
 	}
@@ -995,7 +1008,7 @@ func (c *Client) CopyInto(ctx context.Context, boxId string, hostSrc, guestDst s
 	if err != nil {
 		return err
 	}
-	return bx.CopyInto(ctx, hostSrc, guestDst)
+	return c.WithGuestDisk(ctx, boxId, bx, func() error { return bx.CopyInto(ctx, hostSrc, guestDst) })
 }
 
 // CopyOut copies a file from a box to the host.
@@ -1004,7 +1017,7 @@ func (c *Client) CopyOut(ctx context.Context, boxId string, guestSrc, hostDst st
 	if err != nil {
 		return err
 	}
-	return bx.CopyOut(ctx, guestSrc, hostDst)
+	return c.WithGuestDisk(ctx, boxId, bx, func() error { return bx.CopyOut(ctx, guestSrc, hostDst) })
 }
 
 // CopyInStream streams raw tar bytes from r into guestDst without staging.
@@ -1013,7 +1026,7 @@ func (c *Client) CopyInStream(ctx context.Context, boxId, guestDst string, r io.
 	if err != nil {
 		return err
 	}
-	return bx.CopyInStream(ctx, guestDst, r, options...)
+	return c.WithGuestDisk(ctx, boxId, bx, func() error { return bx.CopyInStream(ctx, guestDst, r, options...) })
 }
 
 // CopyOutStream streams a tar of guestSrc to w without staging.
@@ -1022,7 +1035,7 @@ func (c *Client) CopyOutStream(ctx context.Context, boxId, guestSrc string, w io
 	if err != nil {
 		return err
 	}
-	return bx.CopyOutStream(ctx, guestSrc, w)
+	return c.WithGuestDisk(ctx, boxId, bx, func() error { return bx.CopyOutStream(ctx, guestSrc, w) })
 }
 
 // ListImages returns all locally cached images.
@@ -1052,7 +1065,7 @@ func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetr
 	if err != nil {
 		return nil, err
 	}
-	return bx.Metrics(ctx)
+	return guestResult(ctx, c, boxId, bx, func() (*boxlite.BoxMetrics, error) { return bx.Metrics(ctx) })
 }
 
 // ListInfo returns info for all boxes managed by this runtime.

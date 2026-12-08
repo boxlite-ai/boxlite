@@ -286,6 +286,11 @@ impl BoxImpl {
         let locker = self.disk_locker()?;
         let _lock = LockGuard::new_async(locker.as_ref()).await;
         self.ensure_box_exists()?;
+        let _parent = self
+            .runtime
+            .immutable_cache
+            .acquire_parent(self.id().as_str())
+            .await?;
         fut.await
     }
 
@@ -514,7 +519,7 @@ impl BoxImpl {
         // A box with no command of its own boots the image's default — the
         // cloud's agent daemon, the SDK's boot-and-exec — and waking that is the
         // whole point of the implicit start, so it stays.
-        if self.has_user_main_command() {
+        if self.config.has_user_main_command() {
             let already = if status == BoxStatus::Stopped {
                 "its main command has already run, and starting the box again would run it \
                  a second time"
@@ -529,20 +534,6 @@ impl BoxImpl {
         }
 
         Ok(())
-    }
-
-    /// Whether this box's init is a command the *user* chose.
-    ///
-    /// Both `cmd` and `entrypoint` land in init's argv — `final_cmd()` is
-    /// entrypoint ++ cmd — so either one makes init the user's workload, and
-    /// restarting the box re-runs it. Keying only on `cmd` would miss
-    /// `run --entrypoint /bin/send-payment`, whose init is *entirely* the
-    /// user's command and whose `cmd` is None.
-    ///
-    /// A box with neither boots the image's own default, which is the cloud's
-    /// agent daemon and the SDK's boot-and-exec model: restarting it is intended.
-    fn has_user_main_command(&self) -> bool {
-        self.config.options.cmd.is_some() || self.config.options.entrypoint.is_some()
     }
 
     pub(crate) async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {

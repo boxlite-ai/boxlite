@@ -7,7 +7,7 @@
 //! Each table has queryable columns for efficient filtering + JSON blob for full data.
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 13;
 
 /// Schema version tracking table.
 pub const SCHEMA_VERSION_TABLE: &str = r#"
@@ -153,13 +153,24 @@ CREATE INDEX IF NOT EXISTS idx_snapshot_box ON snapshot(box_id);
 /// Immutable manifests are published whole. Each Box pins the exact version it uses.
 pub(crate) const IMMUTABLE_CACHE: &str = r#"
 CREATE TABLE IF NOT EXISTS immutable_artifact (
-    scope TEXT NOT NULL, version TEXT NOT NULL, members TEXT NOT NULL, last_used INTEGER NOT NULL,
+    scope TEXT NOT NULL, version TEXT NOT NULL, members TEXT NOT NULL,
     PRIMARY KEY (scope, version)
 );
 CREATE TABLE IF NOT EXISTS immutable_box_parent (
     box_id TEXT PRIMARY KEY REFERENCES box_config(id) ON DELETE CASCADE,
     scope TEXT NOT NULL, version TEXT NOT NULL, image_config TEXT,
     FOREIGN KEY (scope, version) REFERENCES immutable_artifact(scope, version)
+);
+"#;
+
+pub(crate) const IMMUTABLE_COLD_MEMBERS: &str = r#"
+CREATE TABLE IF NOT EXISTS immutable_checkpoint_source (
+    scope TEXT NOT NULL, version TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0), archive_sha TEXT NOT NULL,
+    PRIMARY KEY(scope,version), FOREIGN KEY(scope,version) REFERENCES immutable_artifact(scope,version)
+);
+CREATE TABLE IF NOT EXISTS immutable_cold_member (
+    scope TEXT NOT NULL, content TEXT NOT NULL, uri TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0), archive_sha TEXT,
+    PRIMARY KEY(scope,content)
 );
 "#;
 
@@ -175,5 +186,6 @@ pub fn all_schemas() -> Vec<&'static str> {
         BASE_DISK_REF_TABLE,
         SNAPSHOT_TABLE,
         IMMUTABLE_CACHE,
+        IMMUTABLE_COLD_MEMBERS,
     ]
 }

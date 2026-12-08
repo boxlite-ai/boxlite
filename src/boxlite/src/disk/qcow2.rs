@@ -1178,7 +1178,7 @@ fn has_qcow2_magic(path: &Path) -> BoxliteResult<bool> {
 }
 
 /// Test a chain against a canonical candidate without treating failed reads as a negative.
-pub(super) fn chain_references(root: &Path, candidate: &Path) -> BoxliteResult<bool> {
+pub(crate) fn chain_references(root: &Path, candidate: &Path) -> BoxliteResult<bool> {
     let mut current = root.to_owned();
     let mut seen = std::collections::HashSet::new();
     loop {

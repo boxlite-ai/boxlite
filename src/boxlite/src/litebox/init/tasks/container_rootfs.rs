@@ -176,7 +176,10 @@ async fn run_container_rootfs(
 
     // Fresh start: pull or load image
     let image = match rootfs_spec {
-        RootfsSpec::Image(r) => image_for_new_disk(&runtime.image_manager, r).await?,
+        RootfsSpec::Image(r) => match runtime.immutable_cache.take_prepared_image(box_id) {
+            Some(image) => image,
+            None => image_for_new_disk(&runtime.image_manager, r).await?,
+        },
         RootfsSpec::RootfsPath(path) => {
             let bundle_dir = std::path::Path::new(path);
 
@@ -236,6 +239,45 @@ async fn run_container_rootfs(
     Ok((container_image_config, disk, saved.resolved))
 }
 
+/// Resolve a managed first boot once, so changing a tag during a GCS fetch
+/// cannot substitute a different image between preparation and startup.
+pub(crate) async fn prepare_runner_parent(
+    runtime: &crate::runtime::rt_impl::RuntimeImpl,
+    id: &str,
+    access: crate::CacheAccess,
+) -> BoxliteResult<Option<crate::immutable_cache::ArtifactVersion>> {
+    let cache = &runtime.immutable_cache;
+    let bound = cache.parent(id)?;
+    if access == crate::CacheAccess::Bound || !USE_DISK_ROOTFS {
+        return Ok(bound);
+    }
+    let Some((config, state)) = runtime.box_manager.lookup_box(id)? else {
+        return Err(BoxliteError::NotFound(id.to_owned()));
+    };
+    if access == crate::CacheAccess::Guest
+        && (!state.status.can_exec() || state.status.is_active() || config.has_user_main_command())
+    {
+        return Ok(None);
+    }
+    if bound.is_some() {
+        return Ok(bound);
+    }
+    let disk = config
+        .box_home
+        .join(crate::runtime::layout::dirs::DISKS_DIR)
+        .join(crate::disk::constants::filenames::CONTAINER_DISK);
+    if disk.try_exists()? {
+        return Ok(None);
+    }
+    let RootfsSpec::Image(reference) = config.options.rootfs else {
+        return Ok(None);
+    };
+    let image = image_for_new_disk(&runtime.image_manager, &reference).await?;
+    let version = runtime.image_disk_mgr.cache_version(&image);
+    cache.prepare_image(id, image);
+    Ok(Some(version))
+}
+
 /// Create COW disk from base rootfs.
 ///
 /// # Arguments
@@ -267,7 +309,7 @@ fn create_cow_disk(
             // Create and sync the complete header off-path. Never replace a Box's existing writes.
             std::fs::create_dir_all(layout.disks_dir())?;
             let staging = tempfile::tempdir_in(layout.disks_dir())?;
-            let child = Qcow2Helper::create_cow_child_disk(
+            let child = Qcow2Helper::create_cow_child_disk_unsynced(
                 base_disk_path,
                 BackingFormat::Raw,
                 &staging.path().join("disk.qcow2"),
@@ -280,6 +322,7 @@ fn create_cow_disk(
                     "A private disk already exists".into(),
                 ));
             }
+            std::fs::File::open(child.path())?.sync_all()?;
             std::fs::rename(child.path(), &pending)?;
             let staged = Disk::new(pending, DiskFormat::Qcow2, false);
             std::fs::File::open(layout.disks_dir())?.sync_all()?;
@@ -768,9 +811,11 @@ mod tests {
             4096,
         )
         .unwrap();
-        let mut image_config = ContainerImageConfig::default();
-        image_config.entrypoint = vec!["/bin/app-b".into()];
-        image_config.cmd = vec!["second-build".into()];
+        let image_config = ContainerImageConfig {
+            entrypoint: vec!["/bin/app-b".into()],
+            cmd: vec!["second-build".into()],
+            ..Default::default()
+        };
         runtime
             .immutable_cache
             .bind_image(

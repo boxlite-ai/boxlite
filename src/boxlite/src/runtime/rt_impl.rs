@@ -1458,7 +1458,7 @@ impl RuntimeImpl {
     /// Caller provides `staging_dir` (already created with disks in place) and
     /// `options` for the box configuration. The staging directory is renamed to
     /// the canonical `boxes_dir/<box_id>` path. The box is persisted with the
-    /// given `initial_status` (typically `Stopped` for clone/import operations).
+    /// stopped state for clone and import operations.
     ///
     /// `resolved_image` is what the staged disk was built from, when the caller
     /// knows. It has to be passed in: the new box's first start reuses that
@@ -1470,10 +1470,9 @@ impl RuntimeImpl {
         staging_dir: std::path::PathBuf,
         name: Option<String>,
         options: BoxOptions,
-        initial_status: BoxStatus,
         resolved_image: Option<crate::images::ResolvedImage>,
         clone_dependency: Option<CloneDependency>,
-        immutable_parent: Option<crate::immutable_cache::ArtifactVersion>,
+        immutable_parent: Option<crate::immutable_cache::BoxParent>,
     ) -> BoxliteResult<LiteBox> {
         use crate::litebox::config::ContainerRuntimeConfig;
 
@@ -1505,7 +1504,7 @@ impl RuntimeImpl {
         };
 
         let mut state = BoxState::new();
-        state.set_status(initial_status);
+        state.set_status(BoxStatus::Stopped);
         state.resolved_image = resolved_image;
         state.new_immutable_parent = immutable_parent;
 
