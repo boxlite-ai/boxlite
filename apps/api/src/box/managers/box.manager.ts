@@ -333,6 +333,11 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
    * Loop to handle SYNC_AGAIN without releasing the lock or re-fetching.
    * The box entity is mutated in-place by repository.update() on each iteration,
    * and the lock guarantees no concurrent modification.
+   *
+   * A committed event snapshot seeds the loop, but the lock only serializes
+   * actors — it does not keep the snapshot current. Before the first dispatch
+   * the live row is re-read, so a snapshot that waited out a process pause
+   * cannot act on state another replica already superseded.
    */
   async syncInstanceState(
     boxId: string,
@@ -353,7 +358,8 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     }
 
     try {
-      const { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
+      let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
+      let snapshotUnvalidated = committed !== undefined
 
       // Checkpoint import commits its configuration before ordinary lifecycle
       // reconciliation may start or stop the replacement.
@@ -372,6 +378,19 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           this.logger.warn(`Box ${boxId} is already in the desired state ${box.desiredState}, skipping sync`)
           // Break sync loop if box is already in the desired state.
           break
+        }
+
+        if (snapshotUnvalidated) {
+          snapshotUnvalidated = false
+          const live = await this.boxRepository.findWithCheckpointState(boxId)
+
+          // Checkpoint import commits its configuration before ordinary lifecycle
+          // reconciliation may start or stop the replacement.
+          if (live.checkpointState?.activeJobId) return
+
+          box = live.box
+          checkpointState = live.checkpointState
+          continue
         }
 
         // Rely on the box action to return SYNC_AGAIN or DONT_SYNC_AGAIN to continue/break the sync loop.

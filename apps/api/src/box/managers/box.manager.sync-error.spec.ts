@@ -76,6 +76,39 @@ describe('BoxManager sync errors', () => {
     )
   })
 
+  /**
+   * A failure the control plane hit while reconciling — the transport or store
+   * error answering the runner — is retryable, and a CREATE_BOX job that still
+   * finishes outlives it: the completion cold path recovers the row by this
+   * marker.
+   */
+  it('marks a control-plane sync failure recoverable', async () => {
+    const { manager, boxRepository } = makeManager(new Error('connect ECONNREFUSED 10.0.0.8:443'))
+
+    await manager.syncInstanceState(BOX.id)
+
+    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
+      BOX.id,
+      expect.objectContaining({
+        updateData: expect.objectContaining({ state: BoxState.ERROR, recoverable: true }),
+      }),
+    )
+  })
+
+  it('keeps a runner-reported failure on the claim the runner itself recorded', async () => {
+    const runnerFailure = Object.assign(new Error('ignored'), { recoverable: false, errorReason: 'runner said so' })
+    const { manager, boxRepository } = makeManager(runnerFailure)
+
+    await manager.syncInstanceState(BOX.id)
+
+    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
+      BOX.id,
+      expect.objectContaining({
+        updateData: expect.objectContaining({ state: BoxState.ERROR, recoverable: false, errorReason: 'explained' }),
+      }),
+    )
+  })
+
   it('keeps database query parameters out of the final sync error log', async () => {
     const failure = new QueryFailedError(
       'INSERT INTO job VALUES (?)',
@@ -99,16 +132,45 @@ describe('BoxManager sync errors', () => {
     }
   })
 
-  it('uses the committed snapshot carried by an ordinary create event', async () => {
+  /**
+   * The committed snapshot seeds the loop, but a dispatch re-reads the live row
+   * first: the lock serializes actors, it does not keep a snapshot that waited
+   * out a pause current.
+   */
+  it('validates a committed create snapshot against the live row before dispatching', async () => {
     const { manager, boxRepository, start } = makeManager(new Error('must not start'))
     start.run.mockResolvedValue(DONT_SYNC_AGAIN)
     const box = { ...BOX, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STARTED, pending: true }
+    boxRepository.findWithCheckpointState.mockResolvedValue({ box: { ...box }, checkpointState: null })
     const event = new BoxCreatedEvent(box as never, { checkpointState: null })
 
     await (manager as any).handleBoxCreatedEvent(event)
 
-    expect(boxRepository.findWithCheckpointState).not.toHaveBeenCalled()
-    expect(start.run).toHaveBeenCalledWith(box, expect.anything())
+    expect(boxRepository.findWithCheckpointState).toHaveBeenCalledWith(box.id)
+    expect(start.run).toHaveBeenCalledWith(
+      expect.objectContaining({ state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STARTED }),
+      expect.anything(),
+    )
+  })
+
+  /**
+   * While this handler waited for the lock, another replica finished the create
+   * and stopped the box. Dispatching off the insert-time UNKNOWN snapshot would
+   * make the runner adopt the stopped box and start it, leaving the row STOPPED
+   * while the VM runs.
+   */
+  it('does not dispatch a create off a snapshot another replica superseded', async () => {
+    const { manager, boxRepository, start } = makeManager(new Error('must not start'))
+    const stale = { ...BOX, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STARTED, pending: true }
+    boxRepository.findWithCheckpointState.mockResolvedValue({
+      box: { ...BOX, state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED, pending: true },
+      checkpointState: null,
+    })
+
+    await (manager as any).handleBoxCreatedEvent(new BoxCreatedEvent(stale as never, { checkpointState: null }))
+
+    expect(start.run).not.toHaveBeenCalled()
+    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
   })
 
   it('keeps the fresh checkpoint read when a create event has no committed snapshot', async () => {
@@ -129,12 +191,15 @@ describe('BoxManager sync errors', () => {
       desiredState: BoxDesiredState.DESTROYED,
       pending: true,
     }
+    boxRepository.findWithCheckpointState.mockResolvedValue({ box: { ...box }, checkpointState: null })
     const event = new (BoxDestroyedEvent as any)(box, { checkpointState: null })
 
     await (manager as any).handleBoxDestroyedEvent(event)
 
-    expect(boxRepository.findWithCheckpointState).not.toHaveBeenCalled()
-    expect(destroy.run).toHaveBeenCalledWith(box, expect.anything())
+    expect(destroy.run).toHaveBeenCalledWith(
+      expect.objectContaining({ state: BoxState.STOPPED, desiredState: BoxDesiredState.DESTROYED }),
+      expect.anything(),
+    )
   })
 
   it('does not look up Runner apiVersion when a destroy action needs no more synchronization', async () => {
