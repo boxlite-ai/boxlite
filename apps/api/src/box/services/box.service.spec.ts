@@ -690,12 +690,9 @@ describe('BoxService inbound defaults', () => {
       persistedAdmission: BoxCreationAdmission.ADMITTED,
       done: jest.fn(),
     }
-    const result = await service.create(
-      { image: 'quay.io/acme/app:v1' } as any,
-      { id: 'org-1' } as any,
-      Context.user(),
-      { speculativeAdmission: workSpec },
-    )
+    await service.create({ image: 'quay.io/acme/app:v1' } as any, { id: 'org-1' } as any, Context.user(), {
+      speculativeAdmission: workSpec,
+    })
 
     // The reservation happens once, at claim time; the claim persists as
     // already ADMITTED (the pool Box is STARTED — there is no startup race),
