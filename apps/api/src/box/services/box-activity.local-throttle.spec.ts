@@ -82,7 +82,7 @@ describe('BoxActivityService local pre-throttle', () => {
     expect(redis.zadd).not.toHaveBeenCalled()
   })
 
-  it('opens a fresh local window when the coalesced write completes', async () => {
+  it('arms the local window up to the lease deadline once the coalesced write lands', async () => {
     const { service, redis, locks } = setup()
     const pending = deferred<boolean>()
     locks.lock.mockReturnValueOnce(pending.promise)
@@ -95,8 +95,9 @@ describe('BoxActivityService local pre-throttle', () => {
     pending.resolve(true)
     await Promise.all([first, joiner])
 
-    // The window runs from the write's completion, so the next heartbeat is
-    // suppressed locally without another throttle lease or write.
+    // The window is capped by the lease deadline the write stood in for, so
+    // the next heartbeat within it is suppressed locally without another
+    // throttle lease or write.
     await service.updateLastActivityAt('box', new Date(3))
     expect(locks.lock).toHaveBeenCalledTimes(1)
     expect(redis.zadd).toHaveBeenCalledTimes(1)

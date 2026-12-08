@@ -95,14 +95,14 @@ export class BoxActivityService {
     boxId: string,
     lastActivityAt: Date,
     signal?: AbortSignal,
-  ): Promise<{ acquired: boolean; leaseDeadline: number }> {
+  ): Promise<{ leaseDeadline: number }> {
     const throttleTtlSeconds = this.configService.getOrThrow('boxActivity.throttleTtlSeconds')
     // With throttling disabled there is no throttle lease to take: Redis
     // rejects a zero-second EX, so the update buffers directly every time.
     if (throttleTtlSeconds <= 0) {
       signal?.throwIfAborted()
       await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
-      return { acquired: false, leaseDeadline: Date.now() }
+      return { leaseDeadline: Date.now() }
     }
 
     const lockKey = `box:update-last-activity:${boxId}`
@@ -123,10 +123,10 @@ export class BoxActivityService {
       signal.throwIfAborted()
     }
     if (!acquired) {
-      return { acquired: false, leaseDeadline }
+      return { leaseDeadline }
     }
     await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
-    return { acquired: true, leaseDeadline }
+    return { leaseDeadline }
   }
 
   /**
