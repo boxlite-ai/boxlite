@@ -15,6 +15,8 @@
 //! - Caller-controlled GuestSession creation
 
 mod handler;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_spawn;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod mount_control;
 mod shim;

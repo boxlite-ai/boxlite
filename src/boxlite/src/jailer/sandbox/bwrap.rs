@@ -60,7 +60,28 @@ impl Sandbox for BwrapSandbox {
         Ok(())
     }
 
+    fn name(&self) -> &'static str {
+        "bwrap"
+    }
+
     fn apply(&self, ctx: &SandboxContext, cmd: &mut Command) {
+        self.wrap_command(ctx, cmd);
+
+        // Add cgroup join as a pre_exec hook (async-signal-safe).
+        if let Some(cgroup_procs) = cgroup::build_cgroup_procs_path(ctx.id) {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = cgroup::add_self_to_cgroup_raw(&cgroup_procs);
+                    Ok(())
+                });
+            }
+        }
+    }
+}
+
+impl BwrapSandbox {
+    pub(crate) fn wrap_command(&self, ctx: &SandboxContext, cmd: &mut Command) {
         let binary = cmd.get_program().to_owned();
         let args: Vec<String> = cmd
             .get_args()
@@ -166,21 +187,6 @@ impl Sandbox for BwrapSandbox {
 
         // Replace the command with bwrap-wrapped version.
         *cmd = bwrap_cmd.build(&shim_plan.executable, &args);
-
-        // Add cgroup join as a pre_exec hook (async-signal-safe).
-        if let Some(cgroup_procs) = cgroup::build_cgroup_procs_path(ctx.id) {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.pre_exec(move || {
-                    let _ = cgroup::add_self_to_cgroup_raw(&cgroup_procs);
-                    Ok(())
-                });
-            }
-        }
-    }
-
-    fn name(&self) -> &'static str {
-        "bwrap"
     }
 }
 

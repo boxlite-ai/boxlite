@@ -1,0 +1,775 @@
+//! Linux no-fork spawn (`clone3` + `CLONE_INTO_CGROUP`) contract and boundary tests.
+
+use super::ShimSpawner;
+use crate::BoxOptions;
+use crate::jailer::{Jail, JailerBuilder, LinuxSpawnPlan, ResourceLimits};
+use crate::runtime::id::BoxIDMint;
+use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+use crate::vmm::controller::linux_spawn::{NoForkOutcome, spawn_no_fork};
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct TestEnv {
+    _home: tempfile::TempDir,
+    layout: BoxFilesystemLayout,
+    box_id: String,
+}
+
+impl TestEnv {
+    fn new(box_id: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let layout = BoxFilesystemLayout::new(
+            home.path().join("boxes").join(box_id),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        Self {
+            _home: home,
+            layout,
+            box_id: box_id.to_string(),
+        }
+    }
+}
+
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(content) = fs::read_to_string(path)
+            && !content.is_empty()
+        {
+            return content;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for non-empty file {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn waitpid_exit(pid: u32) -> i32 {
+    let mut status: i32 = 0;
+    loop {
+        let ret = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            panic!("waitpid({pid}) failed: {err}");
+        }
+        return status;
+    }
+}
+
+fn pipe_no_cloexec() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0 as RawFd; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+fn parse_proc_limit(limits_text: &str, label: &str) -> (String, String) {
+    for line in limits_text.lines() {
+        if let Some(rest) = line.strip_prefix(label) {
+            let cols: Vec<&str> = rest.split_whitespace().collect();
+            assert!(
+                cols.len() >= 2,
+                "unexpected /proc/self/limits row for {label}: {line}"
+            );
+            return (cols[0].to_string(), cols[1].to_string());
+        }
+    }
+    panic!("missing {label} in /proc/self/limits:\n{limits_text}");
+}
+
+fn parse_stat_pgid_sid(stat_line: &str) -> (u32, i32, i32) {
+    let rparen = stat_line.rfind(')').expect("valid /proc/self/stat");
+    let pid: u32 = stat_line[..stat_line.find('(').unwrap()]
+        .trim()
+        .parse()
+        .unwrap();
+    let fields: Vec<&str> = stat_line[rparen + 2..].split_whitespace().collect();
+    // After ')': field[0]=state, field[1]=ppid, field[2]=pgrp, field[3]=session
+    let pgid: i32 = fields[2].parse().unwrap();
+    let sid: i32 = fields[3].parse().unwrap();
+    (pid, pgid, sid)
+}
+
+fn require_writable_cgroup_dir(box_id: &str) -> PathBuf {
+    let dir = crate::jailer::cgroup::cgroup_path(box_id);
+    if !crate::jailer::cgroup::is_cgroup_v2_available() {
+        panic!("cgroup v2 is not available on this host; requires writable cgroup v2");
+    }
+    if let Some(parent) = dir.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::write(parent.join("cgroup.subtree_control"), "+pids");
+    }
+    if let Err(e) = fs::create_dir_all(&dir) {
+        panic!(
+            "cannot create writable cgroup dir {} (requires root /sys/fs/cgroup/boxlite or systemd delegated user slice): {e}",
+            dir.display()
+        );
+    }
+    let procs = dir.join("cgroup.procs");
+    if !procs.exists() {
+        let _ = fs::remove_dir(&dir);
+        panic!(
+            "cgroup dir {} lacks cgroup.procs; requires writable cgroup v2",
+            dir.display()
+        );
+    }
+    dir
+}
+
+#[test]
+fn shim_pid_written_before_spawn_returns() {
+    let env = TestEnv::new("no-fork-pid");
+    let script_dir = tempfile::tempdir().unwrap();
+    let binary = write_script(script_dir.path(), "shim.sh", "cat >/dev/null\nsleep 0.2");
+
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = false;
+
+    let mut spawned = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options)
+        .spawn("{}", true)
+        .unwrap();
+
+    let pid_text = fs::read_to_string(env.layout.pid_file_path())
+        .expect("shim.pid must already exist when spawn() returns");
+    let lines: Vec<&str> = pid_text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected 3-line shim.pid, got: {pid_text:?}"
+    );
+
+    let file_pid: u32 = lines[0].parse().expect("line 1 must be u32 pid");
+    assert_eq!(file_pid, spawned.child.id());
+
+    let start_time: u64 = lines[1]
+        .parse()
+        .expect("line 2 must be positive u64 start_time");
+    assert!(start_time > 0, "start_time must be positive");
+    assert_eq!(lines[2], "services-mux-v1");
+
+    assert!(spawned.child.wait().unwrap().success());
+}
+
+#[test]
+fn rlimits_enforced_before_exec_without_polluting_parent() {
+    let env = TestEnv::new("no-fork-rlimits");
+    let script_dir = tempfile::tempdir().unwrap();
+    let out = env.layout.logs_dir().join("limits.txt");
+    let binary = write_script(
+        script_dir.path(),
+        "limits.sh",
+        &format!(
+            "cat >/dev/null\ncat /proc/self/limits > '{}'",
+            out.display()
+        ),
+    );
+
+    let mut parent_nofile = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let mut parent_fsize = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let mut parent_cpu = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut parent_nofile), 0);
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut parent_fsize), 0);
+        assert_eq!(libc::getrlimit(libc::RLIMIT_CPU, &mut parent_cpu), 0);
+    }
+
+    let target_nofile = 512u64.min(parent_nofile.rlim_max);
+    let target_fsize = (64 * 1024 * 1024u64).min(parent_fsize.rlim_max);
+    let target_cpu = 120u64.min(parent_cpu.rlim_max);
+
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = false;
+    options.advanced.security.resource_limits = ResourceLimits {
+        max_open_files: Some(target_nofile),
+        max_file_size: Some(target_fsize),
+        max_cpu_time: Some(target_cpu),
+        ..Default::default()
+    };
+
+    let mut spawned = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options)
+        .spawn("{}", true)
+        .unwrap();
+    assert!(spawned.child.wait().unwrap().success());
+
+    let limits_text = fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        parse_proc_limit(&limits_text, "Max open files"),
+        (target_nofile.to_string(), target_nofile.to_string())
+    );
+    assert_eq!(
+        parse_proc_limit(&limits_text, "Max file size"),
+        (target_fsize.to_string(), target_fsize.to_string())
+    );
+    assert_eq!(
+        parse_proc_limit(&limits_text, "Max cpu time"),
+        (target_cpu.to_string(), target_cpu.to_string())
+    );
+
+    let mut after_nofile = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let mut after_fsize = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let mut after_cpu = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut after_nofile), 0);
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut after_fsize), 0);
+        assert_eq!(libc::getrlimit(libc::RLIMIT_CPU, &mut after_cpu), 0);
+    }
+    assert_eq!(
+        (after_nofile.rlim_cur, after_nofile.rlim_max),
+        (parent_nofile.rlim_cur, parent_nofile.rlim_max)
+    );
+    assert_eq!(
+        (after_fsize.rlim_cur, after_fsize.rlim_max),
+        (parent_fsize.rlim_cur, parent_fsize.rlim_max)
+    );
+    assert_eq!(
+        (after_cpu.rlim_cur, after_cpu.rlim_max),
+        (parent_cpu.rlim_cur, parent_cpu.rlim_max)
+    );
+}
+
+#[test]
+fn detach_setsid_and_attached_setpgid_watchdog_and_fd_cleanup() {
+    let (extra_rd, _extra_wr) = pipe_no_cloexec();
+    let dup_fd = unsafe { libc::fcntl(extra_rd.as_raw_fd(), libc::F_DUPFD, 20) };
+    assert!(dup_fd >= 20, "fcntl(F_DUPFD, 20) failed");
+    let _extra_dup = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+    let extra_fd = _extra_dup.as_raw_fd();
+    assert!(extra_fd > 3);
+
+    // 1. Detached: sid == pid, no watchdog FD 3, extra FD closed.
+    {
+        let env = TestEnv::new("no-fork-detach");
+        let script_dir = tempfile::tempdir().unwrap();
+        let stat_out = env.layout.logs_dir().join("stat.txt");
+        let fds_out = env.layout.logs_dir().join("fds.txt");
+        let binary = write_script(
+            script_dir.path(),
+            "detach.sh",
+            &format!(
+                "cat >/dev/null\ncat /proc/$$/stat > '{}'\nfds=\"\"\nfor fd in 3 {extra_fd}; do if [ -e \"/proc/self/fd/$fd\" ]; then fds=\"$fds $fd\"; fi; done\nprintf '%s\\n' $fds > '{}'",
+                stat_out.display(),
+                fds_out.display()
+            ),
+        );
+        let mut options = BoxOptions::default();
+        options.advanced.security.jailer_enabled = false;
+
+        let mut spawned = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options)
+            .spawn("{}", true)
+            .unwrap();
+        assert!(spawned.keepalive.is_none());
+        assert!(spawned.child.wait().unwrap().success());
+
+        let (pid, _pgid, sid) = parse_stat_pgid_sid(&fs::read_to_string(&stat_out).unwrap());
+        assert_eq!(sid, pid as i32, "detached child must be session leader");
+
+        let fds_raw = fs::read_to_string(&fds_out).unwrap();
+        let fds: Vec<&str> = fds_raw.lines().map(str::trim).collect();
+        assert!(!fds.contains(&"3"), "detached child must not have FD 3");
+        assert!(
+            !fds.contains(&extra_fd.to_string().as_str()),
+            "extra non-CLOEXEC FD {extra_fd} must be closed"
+        );
+    }
+
+    // 2. Attached: pgid == pid, FD 3 receives POLLHUP/EOF on drop(keepalive), extra FD closed.
+    {
+        let env = TestEnv::new("no-fork-attach");
+        let script_dir = tempfile::tempdir().unwrap();
+        let stat_out = env.layout.logs_dir().join("stat.txt");
+        let fds_out = env.layout.logs_dir().join("fds.txt");
+        let eof_out = env.layout.logs_dir().join("eof.txt");
+        let binary = write_script(
+            script_dir.path(),
+            "attach.sh",
+            &format!(
+                "cat >/dev/null\ncat /proc/$$/stat > '{}'\nfds=\"\"\nfor fd in 3 {extra_fd}; do if [ -e \"/proc/self/fd/$fd\" ]; then fds=\"$fds $fd\"; fi; done\nprintf '%s\\n' $fds > '{}'\ncat <&3 >/dev/null\necho eof > '{}'",
+                stat_out.display(),
+                fds_out.display(),
+                eof_out.display()
+            ),
+        );
+        let mut options = BoxOptions::default();
+        options.advanced.security.jailer_enabled = false;
+
+        let mut spawned = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options)
+            .spawn("{}", false)
+            .unwrap();
+        assert!(spawned.keepalive.is_some());
+
+        let stat_text = wait_for_file(&stat_out, Duration::from_secs(5));
+        let (pid, pgid, _sid) = parse_stat_pgid_sid(&stat_text);
+        assert_eq!(
+            pgid, pid as i32,
+            "attached child must be process group leader"
+        );
+        assert!(
+            spawned.child.try_wait().unwrap().is_none(),
+            "child must stay blocked on watchdog FD 3 while keepalive is alive"
+        );
+
+        let fds_text = wait_for_file(&fds_out, Duration::from_secs(5));
+        let fds: Vec<&str> = fds_text.lines().map(str::trim).collect();
+        assert!(fds.contains(&"3"), "attached child must receive FD 3");
+        assert!(
+            !fds.contains(&extra_fd.to_string().as_str()),
+            "extra non-CLOEXEC FD {extra_fd} must be closed"
+        );
+
+        drop(spawned.keepalive.take());
+        assert!(spawned.child.wait().unwrap().success());
+        assert_eq!(fs::read_to_string(&eof_out).unwrap().trim(), "eof");
+    }
+}
+
+#[test]
+fn low_fd_collision_safe_remapping() {
+    const SUBPROC_ENV: &str = "BOXLITE_TEST_LOW_FD_SUBPROC";
+    const OUT_ENV: &str = "BOXLITE_TEST_LOW_FD_OUT";
+    const STDERR_ENV: &str = "BOXLITE_TEST_LOW_FD_STDERR";
+    const PID_FILE_ENV: &str = "BOXLITE_TEST_LOW_FD_PID_FILE";
+
+    if std::env::var_os(SUBPROC_ENV).is_some() {
+        let out = PathBuf::from(std::env::var_os(OUT_ENV).expect("missing OUT_ENV"));
+        let stderr_path = PathBuf::from(std::env::var_os(STDERR_ENV).expect("missing STDERR_ENV"));
+        let pid_file_path =
+            PathBuf::from(std::env::var_os(PID_FILE_ENV).expect("missing PID_FILE_ENV"));
+
+        let code = (|| -> i32 {
+            unsafe {
+                libc::close(0);
+                libc::close(1);
+                libc::close(2);
+            }
+            // Allocate pipe + stderr_file into low FDs (< 4) to force collision with 0/1/2/3.
+            let mut pipe_fds = [0 as RawFd; 2];
+            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+                return 10;
+            }
+            let src_fd = pipe_fds[0];
+            let mut wr = unsafe { File::from_raw_fd(pipe_fds[1]) };
+            if wr.write_all(b"fd5-ok").is_err() {
+                return 11;
+            }
+            drop(wr);
+
+            let stderr_file = match File::create(&stderr_path) {
+                Ok(f) => f,
+                Err(_) => return 12,
+            };
+            if src_fd >= 4 {
+                return 13;
+            }
+
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(format!(
+                "in_val=$(cat); fd5_val=$(cat <&5); \
+                 if [ -e /proc/self/fd/3 ] || [ -e /proc/self/fd/4 ]; then exit 21; fi; \
+                 if test -c /proc/self/fd/1; then stdout_devnull=yes; else stdout_devnull=no; fi; \
+                 echo \"err-ok\" >&2; \
+                 echo \"in=$in_val;fd5=$fd5_val;stdout_devnull=$stdout_devnull\" > '{}'",
+                out.display()
+            ));
+
+            let plan = LinuxSpawnPlan {
+                cmd,
+                resource_limits: ResourceLimits::default(),
+                pid_file_path,
+                preserved_fds: vec![(src_fd, 5)],
+                detach: true,
+                cgroup_dir: None,
+            };
+
+            let outcome = match spawn_no_fork(&plan, &stderr_file) {
+                Ok(o) => o,
+                Err(_) => return 14,
+            };
+            let NoForkOutcome::Spawned {
+                pid,
+                mut stdin_write,
+            } = outcome
+            else {
+                return 15;
+            };
+            unsafe { libc::close(src_fd) };
+            if stdin_write.write_all(b"stdin-ok").is_err() {
+                return 16;
+            }
+            drop(stdin_write);
+
+            let status = waitpid_exit(pid);
+            if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+                return 17;
+            }
+            drop(stderr_file);
+            0
+        })();
+        // Exit without flushing libc stdio buffers, since FDs 0/1/2 were closed and reused.
+        unsafe { libc::_exit(code) };
+    }
+
+    let env = TestEnv::new("no-fork-low-fd");
+    let out = env.layout.logs_dir().join("remap.txt");
+    let stderr_path = env.layout.stderr_file_path();
+    let pid_file_path = env.layout.pid_file_path();
+
+    let test_name = format!(
+        "{}::low_fd_collision_safe_remapping",
+        module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest)
+    );
+    let output = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(&test_name)
+        .arg("--test-threads=1")
+        .env(SUBPROC_ENV, "1")
+        .env(OUT_ENV, &out)
+        .env(STDERR_ENV, &stderr_path)
+        .env(PID_FILE_ENV, &pid_file_path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("re-exec test binary for low-FD collision test");
+    assert!(
+        output.status.success(),
+        "low-FD helper exited with {:?}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&out).unwrap().trim(),
+        "in=stdin-ok;fd5=fd5-ok;stdout_devnull=yes"
+    );
+    assert_eq!(fs::read_to_string(&stderr_path).unwrap().trim(), "err-ok");
+}
+
+#[test]
+fn sigpipe_reset_to_default_in_child() {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let env = TestEnv::new("no-fork-sigpipe");
+    let script_dir = tempfile::tempdir().unwrap();
+    let out = env.layout.logs_dir().join("status.txt");
+    let binary = write_script(
+        script_dir.path(),
+        "sigpipe.sh",
+        &format!(
+            "cat >/dev/null\ngrep '^SigIgn:' /proc/self/status > '{}'",
+            out.display()
+        ),
+    );
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = false;
+
+    let mut spawned = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options)
+        .spawn("{}", true)
+        .unwrap();
+    assert!(spawned.child.wait().unwrap().success());
+
+    let line = fs::read_to_string(&out).unwrap();
+    let hex = line
+        .split_whitespace()
+        .nth(1)
+        .expect("SigIgn hex mask in /proc/self/status");
+    let mask = u64::from_str_radix(hex, 16).unwrap();
+    // SIGPIPE is signal 13 -> bit 12.
+    assert_eq!(mask & (1u64 << 12), 0, "SIGPIPE must be SIG_DFL in child");
+}
+
+#[test]
+fn relative_program_path_and_current_dir() {
+    let env = TestEnv::new("no-fork-cwd");
+    let target_dir = tempfile::tempdir().unwrap();
+    let out = env.layout.logs_dir().join("pwd.txt");
+    let stderr_file = File::create(env.layout.stderr_file_path()).unwrap();
+
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("cat >/dev/null\npwd > '{}'", out.display()))
+        .current_dir(target_dir.path());
+
+    let plan = LinuxSpawnPlan {
+        cmd,
+        resource_limits: ResourceLimits::default(),
+        pid_file_path: env.layout.pid_file_path(),
+        preserved_fds: Vec::new(),
+        detach: true,
+        cgroup_dir: None,
+    };
+
+    let NoForkOutcome::Spawned {
+        pid,
+        mut stdin_write,
+    } = spawn_no_fork(&plan, &stderr_file).unwrap()
+    else {
+        panic!("expected NoForkOutcome::Spawned on Linux 5.7+");
+    };
+    stdin_write.write_all(b"ok").unwrap();
+    drop(stdin_write);
+
+    let status = waitpid_exit(pid);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    assert_eq!(
+        PathBuf::from(fs::read_to_string(&out).unwrap().trim())
+            .canonicalize()
+            .unwrap(),
+        target_dir.path().canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn child_guard_reaps_child_on_stdin_epipe() {
+    let env = TestEnv::new("no-fork-epipe");
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = false;
+
+    // 2 MiB exceeds Linux's pipe buffer even on 64 KiB page kernels (1 MiB), triggering EPIPE against /bin/true.
+    let big_config = "a".repeat(2 * 1024 * 1024);
+    let err = ShimSpawner::new(Path::new("/bin/true"), &env.layout, &env.box_id, &options)
+        .spawn(&big_config, true)
+        .err()
+        .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
+    assert!(
+        err.to_string()
+            .contains("Failed to write config to shim stdin"),
+        "unexpected error: {err}"
+    );
+
+    let pid_text = fs::read_to_string(env.layout.pid_file_path()).unwrap();
+    let child_pid: u32 = pid_text.lines().next().unwrap().parse().unwrap();
+
+    let mut status: i32 = 0;
+    let ret = unsafe { libc::waitpid(child_pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    assert_eq!(
+        ret, -1,
+        "ChildGuard must have already reaped child {child_pid}"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD),
+        "expected ECHILD proving zero zombies"
+    );
+}
+
+#[test]
+fn public_jail_command_contract_preserved() {
+    let env = TestEnv::new("no-fork-jail-cmd");
+    let script_dir = tempfile::tempdir().unwrap();
+    let out_limits = env.layout.logs_dir().join("limits.txt");
+    let out_fds = env.layout.logs_dir().join("fds.txt");
+    let out_stat = env.layout.logs_dir().join("stat.txt");
+    let (extra_rd, _extra_wr) = pipe_no_cloexec();
+    // Place above FD 20 to avoid dash's internal script FD (typically FD 10).
+    let dup_fd = unsafe { libc::fcntl(extra_rd.as_raw_fd(), libc::F_DUPFD, 20) };
+    assert!(dup_fd >= 20, "fcntl(F_DUPFD, 20) failed");
+    let _extra_dup = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+    let extra_fd = _extra_dup.as_raw_fd();
+
+    let binary = write_script(
+        script_dir.path(),
+        "jail_cmd.sh",
+        &format!(
+            "cat /proc/self/limits > '{}'\nif [ -e \"/proc/self/fd/{extra_fd}\" ]; then echo open; else echo closed; fi > '{}'\ncat /proc/$$/stat > '{}'",
+            out_limits.display(),
+            out_fds.display(),
+            out_stat.display()
+        ),
+    );
+
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = false;
+    options.advanced.security.resource_limits.max_cpu_time = Some(90);
+
+    let jail = JailerBuilder::new()
+        .with_box_id(&env.box_id)
+        .with_layout(env.layout.clone())
+        .with_security(options.advanced.security.clone())
+        .with_detach(true)
+        .build()
+        .unwrap();
+    jail.prepare().unwrap();
+
+    let stderr_file = File::create(env.layout.stderr_file_path()).unwrap();
+    let mut cmd = jail.command(&binary, &[]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
+
+    let mut child = cmd.spawn().unwrap();
+    let child_pid = child.id();
+    assert!(child.wait().unwrap().success());
+
+    let pid_text = fs::read_to_string(env.layout.pid_file_path()).unwrap();
+    let file_pid: u32 = pid_text.lines().next().unwrap().parse().unwrap();
+    assert_eq!(file_pid, child_pid);
+
+    assert_eq!(
+        parse_proc_limit(&fs::read_to_string(&out_limits).unwrap(), "Max cpu time"),
+        ("90".to_string(), "90".to_string())
+    );
+    assert_eq!(
+        fs::read_to_string(&out_fds).unwrap().trim(),
+        "closed",
+        "extra non-CLOEXEC FD {extra_fd} must be closed"
+    );
+
+    let (pid, _pgid, sid) = parse_stat_pgid_sid(&fs::read_to_string(&out_stat).unwrap());
+    assert_eq!(sid, pid as i32);
+}
+
+#[test]
+#[ignore = "requires Linux writable cgroup v2 and bubblewrap"]
+fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
+    assert!(
+        crate::jailer::bwrap::is_available(),
+        "test requires bubblewrap"
+    );
+    let probe_id = BoxIDMint::mint();
+    let probe_dir = require_writable_cgroup_dir(probe_id.as_str());
+    let _ = fs::remove_dir(&probe_dir);
+
+    for iter in 0..20 {
+        let box_id = BoxIDMint::mint();
+        let env = TestEnv::new(box_id.as_str());
+        let cgroup_dir = crate::jailer::cgroup::cgroup_path(box_id.as_str());
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let self_cg = env.layout.logs_dir().join("self_cgroup.txt");
+        let child_cg = env.layout.logs_dir().join("grandchild_cgroup.txt");
+        let binary = write_script(
+            script_dir.path(),
+            "probe.sh",
+            &format!(
+                "cat /proc/self/cgroup > '{}'\n(cat /proc/self/cgroup > '{}'; sleep 30) &\nsleep 30",
+                self_cg.display(),
+                child_cg.display()
+            ),
+        );
+
+        let options = BoxOptions::default();
+        let mut spawned = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+            .spawn("{}", true)
+            .unwrap();
+
+        let self_text = wait_for_file(&self_cg, Duration::from_secs(5));
+        let child_text = wait_for_file(&child_cg, Duration::from_secs(5));
+        assert!(
+            self_text.contains(box_id.as_str()),
+            "iter {iter}: inner process escaped cgroup: {self_text}"
+        );
+        assert!(
+            child_text.contains(box_id.as_str()),
+            "iter {iter}: grandchild escaped cgroup: {child_text}"
+        );
+
+        let procs_before = fs::read_to_string(cgroup_dir.join("cgroup.procs")).unwrap();
+        assert!(
+            !procs_before.trim().is_empty(),
+            "iter {iter}: host cgroup.procs must contain process tree"
+        );
+
+        crate::jailer::reap_box(&box_id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let procs_after =
+                fs::read_to_string(cgroup_dir.join("cgroup.procs")).unwrap_or_default();
+            if procs_after.trim().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "iter {iter}: cgroup.procs not empty after reap_box: {procs_after}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        spawned
+            .child
+            .wait()
+            .expect("iter direct child must be reaped after reap_box");
+        let _ = fs::remove_dir(&cgroup_dir);
+    }
+}
+
+#[test]
+#[ignore = "requires Linux writable cgroup v2 with pids controller"]
+fn cgroup_pids_max_not_bypassed_on_eagain() {
+    let box_id = BoxIDMint::mint();
+    let cgroup_dir = require_writable_cgroup_dir(box_id.as_str());
+    fs::write(cgroup_dir.join("pids.max"), "1").unwrap();
+
+    let mut occupant = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(cgroup_dir.join("cgroup.procs"), occupant.id().to_string()).unwrap();
+
+    let env = TestEnv::new(box_id.as_str());
+    let marker = env.layout.logs_dir().join("should_not_exist");
+    let stderr_file = File::create(env.layout.stderr_file_path()).unwrap();
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(format!("touch '{}'", marker.display()));
+    let plan = LinuxSpawnPlan {
+        cmd,
+        resource_limits: ResourceLimits::default(),
+        pid_file_path: env.layout.pid_file_path(),
+        preserved_fds: Vec::new(),
+        detach: true,
+        cgroup_dir: Some(cgroup_dir.clone()),
+    };
+
+    let res = spawn_no_fork(&plan, &stderr_file);
+    let _ = occupant.kill();
+    let _ = occupant.wait();
+    let _ = fs::remove_dir(&cgroup_dir);
+
+    assert!(
+        res.is_err(),
+        "spawn_no_fork must fail on pids.max EAGAIN without stripping CLONE_INTO_CGROUP"
+    );
+    assert!(
+        !marker.exists(),
+        "marker file must not be created when pids.max is exhausted"
+    );
+}

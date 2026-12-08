@@ -36,7 +36,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 pub const PID_RECORD_MAX_BYTES: usize = 48;
 
 const RUNTIME_PORT_CONTROL_CAPABILITY: &[u8] = b"services-mux-v1";
-const SHIM_PID_RECORD_MAX_BYTES: usize =
+pub(crate) const SHIM_PID_RECORD_MAX_BYTES: usize =
     PID_RECORD_MAX_BYTES + RUNTIME_PORT_CONTROL_CAPABILITY.len() + 1;
 
 // ============================================================================
@@ -124,6 +124,14 @@ impl ShimPidRecord {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn from_parts(pid: u32, start_time: Option<u64>) -> Self {
+        Self {
+            identity: PidRecord { pid, start_time },
+            has_runtime_port_control: true,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn legacy(identity: PidRecord) -> Self {
         Self {
@@ -162,8 +170,10 @@ impl ShimPidRecord {
         })
     }
 
-    fn encode(&self, buf: &mut [u8]) -> usize {
-        debug_assert!(buf.len() >= SHIM_PID_RECORD_MAX_BYTES);
+    pub(crate) fn encode(&self, buf: &mut [u8]) -> Option<usize> {
+        if buf.len() < SHIM_PID_RECORD_MAX_BYTES {
+            return None;
+        }
         let mut pos = self.identity.encode(buf);
         if self.has_runtime_port_control {
             // Capability is always line 3. Preserve the empty start-time line
@@ -178,7 +188,7 @@ impl ShimPidRecord {
             buf[pos] = b'\n';
             pos += 1;
         }
-        pos
+        Some(pos)
     }
 }
 
@@ -301,7 +311,7 @@ impl PidFileWriter {
     /// `open`/`write`/`close` syscalls and a stack buffer.
     pub(crate) fn write_shim(&self, record: &ShimPidRecord) -> Result<(), i32> {
         let mut buf = [0u8; SHIM_PID_RECORD_MAX_BYTES];
-        let len = record.encode(&mut buf);
+        let len = record.encode(&mut buf).ok_or(libc::EINVAL)?;
         self.write_bytes(&buf[..len])
     }
 
@@ -411,7 +421,7 @@ fn read_self_start_time_raw() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_start_time_from_stat(slice: &[u8]) -> Option<u64> {
+pub(crate) fn parse_start_time_from_stat(slice: &[u8]) -> Option<u64> {
     // /proc/PID/stat: PID (COMM) STATE PPID ... START_TIME(22) ...
     // COMM may contain spaces/close-parens; split on the LAST `)`.
     let close = slice.iter().rposition(|&b| b == b')')?;
@@ -592,7 +602,7 @@ mod tests {
             start_time: Some(67890),
         });
         let mut buf = [0u8; SHIM_PID_RECORD_MAX_BYTES];
-        let len = record.encode(&mut buf);
+        let len = record.encode(&mut buf).expect("encode");
 
         assert_eq!(&buf[..len], b"12345\n67890\nservices-mux-v1\n");
         assert_eq!(ShimPidRecord::decode(&buf[..len]).unwrap(), record);
@@ -605,7 +615,7 @@ mod tests {
             start_time: None,
         });
         let mut buf = [0u8; SHIM_PID_RECORD_MAX_BYTES];
-        let len = record.encode(&mut buf);
+        let len = record.encode(&mut buf).expect("encode");
 
         assert_eq!(&buf[..len], b"7\n\nservices-mux-v1\n");
         assert_eq!(ShimPidRecord::decode(&buf[..len]).unwrap(), record);

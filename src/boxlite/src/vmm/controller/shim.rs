@@ -1,6 +1,6 @@
 //! ShimController and ShimHandler - Universal process management for all Box engines.
 
-use std::{path::PathBuf, process::Child, sync::Mutex, time::Instant};
+use std::{path::PathBuf, sync::Mutex, time::Instant};
 
 use crate::{
     BoxID,
@@ -13,7 +13,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use super::watchdog;
 use super::{
     VmmController, VmmHandler as VmmHandlerTrait, VmmMetrics,
-    spawn::{ShimSpawner, SpawnedShim},
+    spawn::{ShimSpawner, SpawnedChild, SpawnedShim},
 };
 
 // ============================================================================
@@ -29,9 +29,9 @@ pub struct ShimHandler {
     #[allow(dead_code)]
     box_id: BoxID,
     /// Child process handle for proper lifecycle management.
-    /// When we spawn the process, we keep the Child to properly wait() on stop.
+    /// When we spawn the process, we keep the handle to properly wait() on stop.
     /// When we attach to an existing process, this is None.
-    process: Option<Child>,
+    process: Option<SpawnedChild>,
     /// Watchdog keepalive. Dropping closes the pipe write end, delivering
     /// POLLHUP to the shim and triggering graceful shutdown.
     /// Defense-in-depth: even if `stop()` is never called, dropping the
