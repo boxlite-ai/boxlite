@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
 import type { SecretMetadata, SecretSpec } from '@/api/secret-types'
 import { BoxliteError } from '@/api/errors'
@@ -26,10 +26,11 @@ const creationErrors: Record<number, string> = {
 function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead: boolean; canWrite: boolean }) {
   const api = useApi()
   const [tokens, setTokens] = useState<string[]>([])
-  const [revision, setRevision] = useState(0)
+  const queryClient = useQueryClient()
+  const listKey = ['organization-secrets', org]
   const token = tokens.at(-1)
   const list = useQuery({
-    queryKey: ['organization-secrets', org, token, revision],
+    queryKey: [...listKey, token],
     queryFn: ({ signal }) => api.listOrganizationSecrets(org, token, signal),
     enabled: canRead,
     placeholderData: undefined,
@@ -42,10 +43,9 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
 
-  // A completed write starts a fresh first page only in its originating view.
   function refresh() {
     setTokens([])
-    setRevision((value) => value + 1)
+    void queryClient.invalidateQueries({ queryKey: listKey })
   }
   async function create(spec: SecretSpec) {
     if (!canWrite || busy) return
@@ -55,9 +55,11 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
       await api.createOrganizationSecret(org, spec)
       setCreating(false)
       setNotice('Secret created.')
-      if (canRead) refresh()
+      refresh()
     } catch (error) {
-      setNotice(creationErrors[statusOf(error) ?? 0] ?? 'Secret creation could not be confirmed.')
+      const status = statusOf(error)
+      setNotice(creationErrors[status ?? 0] ?? 'Secret creation could not be confirmed.')
+      if (status !== 400 && status !== 403 && status !== 409) refresh()
     } finally {
       setBusy(false)
     }
@@ -206,6 +208,7 @@ export default function Secrets() {
   const {
     selectedOrganization,
     authenticatedUserHasPermission,
+    authenticatedUserOrganizationMember,
     organizationMembersStatus,
     refreshOrganizationMembers,
   } = useSelectedOrganization()
@@ -218,8 +221,9 @@ export default function Secrets() {
       />
     )
   if (organizationMembersStatus !== 'ready') return <ResourceLoadingState title="Loading permissions…" />
-  const canRead = authenticatedUserHasPermission(Permission.READ_SECRETS)
-  const canWrite = authenticatedUserHasPermission(Permission.WRITE_SECRETS)
+  const systemAdmin = authenticatedUserOrganizationMember?.isSystemAdmin === true
+  const canRead = systemAdmin || authenticatedUserHasPermission(Permission.READ_SECRETS)
+  const canWrite = systemAdmin || authenticatedUserHasPermission(Permission.WRITE_SECRETS)
   return (
     <OrganizationSecrets
       key={`${selectedOrganization.id}:${canRead}:${canWrite}`}

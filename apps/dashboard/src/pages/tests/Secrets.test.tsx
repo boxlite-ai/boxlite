@@ -15,12 +15,14 @@ const session = vi.hoisted(() => ({
   read: true,
   write: true,
   status: 'ready',
+  systemAdmin: false,
   refreshMembers: vi.fn<() => Promise<void>>(),
 }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: session.org ? { id: session.org } : null,
     refreshOrganizationMembers: session.refreshMembers,
+    authenticatedUserOrganizationMember: { role: 'member', isSystemAdmin: session.systemAdmin },
     organizationMembersStatus: session.status,
     authenticatedUserHasPermission: (permission: string) =>
       permission === 'read:secrets' ? session.read : permission === 'write:secrets' && session.write,
@@ -44,13 +46,11 @@ let client: QueryClient
 let root: Root
 let requests: InternalAxiosRequestConfig[]
 
-function render() {
+function render(showSecrets = true) {
   act(() =>
     root.render(
       <QueryClientProvider client={client}>
-        <ApiContext.Provider value={api}>
-          <Secrets />
-        </ApiContext.Provider>
+        <ApiContext.Provider value={api}>{showSecrets && <Secrets />}</ApiContext.Provider>
       </QueryClientProvider>,
     ),
   )
@@ -84,7 +84,7 @@ function deferred() {
 }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  Object.assign(session, { org: 'a', read: true, write: true, status: 'ready' })
+  Object.assign(session, { org: 'a', read: true, write: true, status: 'ready', systemAdmin: false })
   session.refreshMembers.mockReset()
   requests = []
   respond = () => reply(200, { secrets: [original] })
@@ -405,6 +405,63 @@ describe('organization secrets', () => {
       Array(2).fill('/v1/secrets/' + original.id),
     )
   })
+  it('refreshes the readable list after a create response is lost', async () => {
+    let saved = false
+    respond = ({ method }) => {
+      if (method === 'post') {
+        saved = true
+        throw new Error('response lost')
+      }
+      return reply(200, { secrets: saved ? [original] : [] })
+    }
+    render()
+    await screen.findByText('No secrets on this page')
+    fillSecret()
+    submit()
+    await screen.findByText('Secret creation could not be confirmed.')
+    click(button('Cancel'))
+    await screen.findByText(original.name)
+    expect(requests.map((r) => r.method)).toEqual(['get', 'post', 'get'])
+  })
+
+  it.each(['loaded', 'in flight'])('refreshes a remounted list that was %s when deletion completed', async (state) => {
+    const removal = deferred()
+    const staleList = deferred()
+    let reads = 0
+    let deleted = false
+    respond = ({ method }) => {
+      if (method === 'delete') return removal.pending
+      if (++reads === 2 && state === 'in flight') return staleList.pending
+      return reply(200, { secrets: deleted ? [] : [original] })
+    }
+    render()
+    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    click(button('Delete secret'))
+    await waitFor(() => expect(requests).toHaveLength(2))
+    render(false)
+    render()
+    await waitFor(() => expect(requests.map((r) => r.method)).toEqual(['get', 'delete', 'get']))
+    if (state === 'loaded') await screen.findByRole('button', { name: 'Delete registry' })
+    await act(async () => {
+      deleted = true
+      removal.finish(reply(204))
+    })
+    await screen.findByText('No secrets on this page')
+    if (state === 'in flight') {
+      expect(requests[2].signal?.aborted).toBe(true)
+      await act(async () => staleList.finish(reply(200, { secrets: [original] })))
+    }
+    expect(screen.queryByRole('button', { name: 'Delete registry' })).toBeNull()
+  })
+
+  it('allows a non-owner system administrator without explicit Secrets grants', async () => {
+    Object.assign(session, { read: false, write: false, systemAdmin: true })
+    render()
+    await screen.findByRole('button', { name: 'Delete registry' })
+    expect(button('Create secret')).toBeTruthy()
+    expect(requests[0].headers.get('X-BoxLite-Organization-ID')).toBe('a')
+  })
+
   it('clears the confirmation and ignores an old organization’s completed deletion', async () => {
     const late = deferred()
     respond = ({ method }) => (method === 'delete' ? late.pending : reply(200, { secrets: [original] }))
