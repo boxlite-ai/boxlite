@@ -4,6 +4,7 @@
  */
 
 import { RequestHandler } from 'express'
+import type { Server } from 'node:http'
 
 export interface RequestTiming {
   requestedAt: Date
@@ -20,6 +21,13 @@ export function requestTiming(request?: object): RequestTiming {
       monotonicStart: performance.now(),
     }
   )
+}
+
+export function captureNodeRequestTiming(server: Server): void {
+  server.prependListener('request', (request) => {
+    const timed = request as TimedRequest
+    timed[REQUEST_TIMING] ??= { requestedAt: new Date(), monotonicStart: performance.now() }
+  })
 }
 
 /** Capture ingress before parsing and authentication; this performs no I/O. */
