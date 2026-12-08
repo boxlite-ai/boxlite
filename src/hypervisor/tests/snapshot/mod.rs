@@ -352,6 +352,30 @@ fn snapshot_defaults_fail_closed_for_an_unsnapshotable_backend() {
                 && source.raw_os_error().is_none())
         );
     }
+    // Default options delegate to restore_before_vcpus, while an explicit
+    // realtime restore must fail closed on a backend that cannot advance the
+    // guest clock.
+    let error = Backend
+        .restore_before_vcpus_with_options(&platform, crate::X86RestoreOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::VmState { operation: "restore", ref source }
+            if source.kind() == std::io::ErrorKind::Unsupported
+                && source.to_string().contains("unsupported backend"))
+    );
+    let error = Backend
+        .restore_before_vcpus_with_options(
+            &platform,
+            crate::X86RestoreOptions {
+                clock_realtime: true,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::VmState { operation: "restore", ref source }
+            if source.kind() == std::io::ErrorKind::Unsupported
+                && source.to_string().contains("clock_realtime"))
+    );
     for (operation, error) in [
         (
             "save CPU state (unsupported backend)",
