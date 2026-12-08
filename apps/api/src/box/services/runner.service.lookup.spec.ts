@@ -60,14 +60,42 @@ describe('RunnerService lookup caching', () => {
     }
   })
 
-  it('serves repeated apiVersion reads from the repository, not a process-local layer', async () => {
+  it('serves repeated apiVersion reads from the process-local layer without a repository query', async () => {
     const { service, runnerRepository } = makeService()
 
     await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
     await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
 
-    // The hour-long window lives in the shared query-result cache, not in this
-    // process, so an invalidation from any replica is visible immediately.
+    // The one-hour process-local layer answers the hot path; the shared
+    // query-result cache absorbs the cold read behind it.
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not let an invalidated in-flight apiVersion read repopulate the stale version', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    const releases: Array<(value: typeof runner) => void> = []
+    runnerRepository.findOneOrFail.mockImplementation(
+      () => new Promise<typeof runner>((resolve) => releases.push(resolve)),
+    )
+
+    const staleRead = service.getRunnerApiVersion('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(1)
+
+    // A version-changing writer invalidates while the first read is in
+    // flight; a caller arriving after it must open its own query.
+    service.invalidateRunnerCache('runner-1', true)
+    const freshRead = service.getRunnerApiVersion('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+
+    // The fresh lane completes first and fills the local entry; the stale
+    // lane lands last and must not overwrite it with the old version.
+    releases[1]({ ...runner, apiVersion: '3' })
+    releases[0](runner)
+    await Promise.all([staleRead, freshRead])
+
+    await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('3')
     expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
   })
 

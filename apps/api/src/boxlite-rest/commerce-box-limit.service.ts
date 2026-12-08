@@ -32,7 +32,7 @@ type OrganizationPlan = {
   entitlements?: 'active' | 'suspended'
 }
 
-type CachedBoxLimit = { hit: true; maxCreatedBoxes: number | undefined; remainingTtlMs?: number } | { hit: false }
+type CachedBoxLimit = { hit: true; maxCreatedBoxes: number | undefined } | { hit: false }
 
 type CommerceBoxLimitResolution = {
   maxCreatedBoxes: number | undefined
@@ -94,9 +94,7 @@ export class CommerceBoxLimitService {
   ): Promise<number | undefined> {
     const cachedLimit = await this.getCachedLimit(cacheKey)
     if (cachedLimit.hit) {
-      // The promoted local entry inherits the shared key's remaining window; a
-      // fresh 30s fill on top of an old shared entry would double the bound.
-      this.cacheLocalLimit(organizationId, cachedLimit.maxCreatedBoxes, await this.getRemainingTtlMs(cacheKey))
+      this.cacheLocalLimit(organizationId, cachedLimit.maxCreatedBoxes)
       return cachedLimit.maxCreatedBoxes
     }
 
@@ -114,25 +112,13 @@ export class CommerceBoxLimitService {
     return this.localUnlimited.get(organizationId) ? { hit: true, maxCreatedBoxes: undefined } : { hit: false }
   }
 
-  private cacheLocalLimit(organizationId: string, maxCreatedBoxes: number | undefined, ttlMs?: number): void {
+  private cacheLocalLimit(organizationId: string, maxCreatedBoxes: number | undefined): void {
     if (maxCreatedBoxes === undefined) {
       this.localLimits.delete(organizationId)
-      this.localUnlimited.set(organizationId, true, ttlMs)
+      this.localUnlimited.set(organizationId, true)
     } else {
       this.localUnlimited.delete(organizationId)
-      this.localLimits.set(organizationId, { maxCreatedBoxes }, ttlMs)
-    }
-  }
-
-  // PTTL of the shared key: only a positive remaining window narrows the
-  // promoted entry. No expiry (or a vanished key between the reads) keeps the
-  // default local window.
-  private async getRemainingTtlMs(cacheKey: string): Promise<number | undefined> {
-    try {
-      const ttl = await this.redis.pttl(cacheKey)
-      return typeof ttl === 'number' && ttl > 0 ? ttl : undefined
-    } catch {
-      return undefined
+      this.localLimits.set(organizationId, { maxCreatedBoxes })
     }
   }
 
@@ -276,8 +262,7 @@ export class CommerceBoxLimitService {
           const record: unknown = JSON.parse(cached)
           if (isRecord(record) && typeof record.expiresAt === 'number' && record.expiresAt > Date.now()) {
             const plans = this.parseCatalog(record.plans)
-            // Inherit the shared record's remaining window instead of a fresh one.
-            this.localCatalogs.set(baseUrl, plans, record.expiresAt - Date.now())
+            this.localCatalogs.set(baseUrl, plans)
             return plans
           }
         }

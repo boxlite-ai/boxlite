@@ -2152,34 +2152,52 @@ conversion.
 Cold lookups for the same Box, runner, or image share an in-flight read, and a
 read that started before an invalidation cannot repopulate the local cache after
 it. Proxy lifecycle admission and the post-subscription readiness gap check bypass
-cached Box reads. Runner snapshots have a three-second
-local TTL; API-version reads have no process-local layer — the one-hour window
-lives only in the shared cache — and invalidation clears the local snapshot plus
-the shared entries when the version changes.
+cached Box reads. Runner snapshots have a three-second local TTL, and invalidation
+clears the local snapshot plus the shared entries when the version changes.
+`getRunnerApiVersion` keeps a one-hour process-local read-through cache on top of
+the shared one-hour query cache. Author tradeoff: invalidation of that layer is
+per-writer-instance, so a version change written on another replica can stay
+visible to this replica for up to an hour or until its own next cold read —
+accepted because apiVersion is read on hot dispatch paths and almost never
+changes.
 
 Locked Box lookups bypass the shared in-flight read so one lock budget is never
 shared across callers.
 
-Digest catalog lookups have a ten-second local TTL. Tag resolutions and
-catalog misses are never cached, so a tag that rebinds upstream is picked
-up by the next create instead of staying pinned to the old digest for the
-cache window. Local catalog writes and image-related create failures
-invalidate that organization's entries, and an invalidated in-flight read
-cannot repopulate the cache. Registry credential routes
+Digest catalog lookups have a ten-second local TTL, answered without touching
+shared state. Tag resolutions are cached for the same ten seconds behind a shared
+per-organization Redis epoch (`image:catalog-epoch:${organizationId}`): every
+writer bumps the epoch on invalidation, and a replica serves a tag entry only
+while the epoch it was minted under still stands, so a tag that rebinds upstream
+is picked up by the next create on every replica. A Redis outage degrades to
+local-only invalidation instead of disabling the cache. Catalog misses are never
+cached, so a miss cannot hide a version row that became READY. Local catalog
+writes and image-related create failures invalidate that organization's entries,
+and an invalidated in-flight read cannot repopulate the cache. Author tradeoff: a
+tag resolution can pin its digest for up to one ten-second window, accepted in
+exchange for one Redis GET replacing the catalog JOIN on most tag creates.
+Registry credential routes
 are coalesced only while concurrent reads are in flight: sequential creates still
 revalidate additions and removals before selecting the runner image reference.
 Commerce box-count, resource-limit, and plan-catalog caches retain bounded
-30-second windows; a local entry promoted from a shared hit inherits that entry's
-remaining window instead of opening a fresh one, so the effective bound stays
-about 30 seconds per layer, and a plan missing from a cached catalog triggers one
-coalesced catalog refresh before admission falls back to unlimited.
+30-second windows, and a local entry promoted from a shared hit opens a fresh
+30-second window of its own; a plan missing from a cached catalog triggers one
+coalesced catalog refresh before admission falls back to unlimited. Author
+tradeoff: a Commerce-side change can take up to about 60 seconds to reach Box
+admission for a subscription entitlement (shared window plus promoted local
+window), and up to about 120 seconds for a plan-catalog edit — accepted to halve
+the Commerce fetch frequency on warm replicas.
 
 Response-audit INSERT initializes its lease with the PostgreSQL clock, so acquiring
 the response lease does not issue a separate UPDATE. API-key `lastUsedAt` and Box
 activity use bounded process-local pre-throttles before their existing Redis
-coordination; a pre-throttle entry is armed only from a held lease and only for
-that lease's remaining window, and a non-positive throttle TTL disables the
-pre-throttle entirely. Failed writes are not cached locally, and a signaled activity caller
+coordination; a non-positive throttle TTL disables the pre-throttle entirely, so
+every update buffers remotely. A Box-activity window is armed when the remote
+attempt completes — including when another replica held the throttle lease — and
+concurrent callers coalesce through the process singleflight with an in-loader
+double-check. Author tradeoff: activity is approximate telemetry, and under
+cross-replica lock contention a full local window can suppress a write — accepted
+so a lost lease race does not send every caller back to Redis. Failed writes are not cached locally, and a signaled activity caller
 never shares another request's cancellation boundary. Runner attach reuses only a
 live, non-recovered execution already held by that runner. Missing, completed, or
 recovered executions use the normal box-resolution and attach path; box mismatches
@@ -2198,7 +2216,7 @@ reassigned to another runner keep the plain warn. TypeORM uses Redis key prefix
 every current and previous lookup-key variant, one DEL per key through a
 pipeline so the batch stays Redis-Cluster safe.
 
-Run `make test:apps:api TEST_FILES='box-activity.service.integration|box.repository.spec|box.service|box-state-waiter|job-state-handler|runner.service|commerce-box-limit|image-'`.
+Run `make test:apps:api TEST_FILES='box-activity|box.repository.spec|box.service|box-state-waiter|job-state-handler|runner.service|commerce-box-limit|image-|organization-box-limits|ttl-lru-cache'`.
 Set the normal loopback `DB_*` variables to execute the real-PostgreSQL CTE cases;
 without `DB_HOST`, that integration suite skips.
 

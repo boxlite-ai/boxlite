@@ -80,10 +80,8 @@ export class OrganizationBoxLimitsService {
   ): Promise<PerBoxLimits> {
     const cached = await this.getCachedLimits(cacheKey)
     if (cached) {
-      // The promoted local entry lives only as long as the shared record it
-      // came from; a fresh 30s window here would double the effective bound.
-      this.localLimits.set(organizationId, cached.limits, cached.expiresAt - Date.now())
-      return cached.limits
+      this.localLimits.set(organizationId, cached)
+      return cached
     }
 
     const { data } = await axios.get<unknown>(
@@ -97,7 +95,7 @@ export class OrganizationBoxLimitsService {
   }
 
   @WithInstrumentation('commerce.box_resource_limits_cache_read')
-  private async getCachedLimits(cacheKey: string): Promise<{ limits: PerBoxLimits; expiresAt: number } | undefined> {
+  private async getCachedLimits(cacheKey: string): Promise<PerBoxLimits | undefined> {
     try {
       const cached = await this.withCacheTimeout(this.redis.get(cacheKey))
       if (cached === null) {
@@ -114,7 +112,7 @@ export class OrganizationBoxLimitsService {
         return undefined
       }
       recordApiModuleCacheAccess('commerce_box_resource_limits', 'hit')
-      return { limits, expiresAt: record.expiresAt }
+      return limits
     } catch {
       recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
       this.logger.warn(`Unable to read Box resource limit cache for ${cacheKey}; checking Commerce`)

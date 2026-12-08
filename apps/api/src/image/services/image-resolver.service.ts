@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, InternalServerErrorException } from '@nestjs/common'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import { Injectable, InternalServerErrorException, Logger, Optional } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository } from 'typeorm'
+import { Redis } from 'ioredis'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { assertSupportedImage } from '../../box/constants/curated-images.constant'
@@ -39,6 +41,13 @@ export type ResolvedImage = {
   imageId?: string
 }
 
+/** A cached resolution, stamped with the epoch whose answer it still is. */
+type CatalogCacheEntry = {
+  resolved: ResolvedImage
+  /** Absent on the immutable digest path; the tag path always stamps one. */
+  epoch?: string
+}
+
 /**
  * Turns what a caller asked for into the ref a runner is given.
  *
@@ -64,11 +73,15 @@ export type ResolvedImage = {
  */
 @Injectable()
 export class ImageResolverService {
-  // Digest lookups are cached locally for ten seconds; tag resolutions and
-  // catalog misses are not — a tag can rebind and a miss means "not pulled
-  // yet", so both re-resolve on every call. Writes invalidate this instance
-  // immediately; singleflight coalesces cold JOINs for all lookups.
-  private readonly catalogCache = new TtlLruCache<string, ResolvedImage>(10_000, 10_000)
+  private readonly logger = new Logger(ImageResolverService.name)
+  // Digest lookups are immutable for as long as a version row exists, so they
+  // are cached locally for ten seconds with no shared-state read on the hit
+  // path. Tag resolutions are cached too — but a tag can rebind, so an entry
+  // is served only while its organization's shared Redis epoch is unchanged;
+  // misses ("not pulled yet") are never cached and re-resolve on every call.
+  // Writes invalidate this instance immediately and bump the shared epoch;
+  // singleflight coalesces cold JOINs for all lookups.
+  private readonly catalogCache = new TtlLruCache<string, CatalogCacheEntry>(10_000, 10_000)
   private readonly singleflight = new Singleflight()
   // A global epoch bounds memory and prevents any invalidated in-flight read
   // from repopulating a local cache. Unrelated loads may merely lose one fill.
@@ -78,11 +91,25 @@ export class ImageResolverService {
     @InjectRepository(ImageVersion)
     private readonly versionRepository: Repository<ImageVersion>,
     private readonly registryCredentials: RegistryCredentialService,
+    // Optional so a directly constructed instance (tests, tooling) degrades to
+    // local-only invalidation; every deployment provides the shared client.
+    @Optional() @InjectRedis() private readonly redis?: Redis,
   ) {}
 
   invalidateOrganization(organizationId: string): void {
     this.catalogGeneration += 1
     this.catalogCache.deleteWhere((key) => key.startsWith(`${organizationId}\n`))
+    // Cross-replica invalidation is an INCR, not a delete: other replicas read
+    // the epoch per tag resolution and drop entries minted under an older one.
+    // Fire-and-forget — a failed bump is logged and the replicas fall back to
+    // their own ten-second windows rather than failing the write.
+    this.redis
+      ?.incr(`image:catalog-epoch:${organizationId}`)
+      .catch((error) =>
+        this.logger.warn(
+          `Failed to bump the image catalog epoch for ${organizationId}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
   }
 
   @WithInstrumentation('image.resolve')
@@ -120,30 +147,68 @@ export class ImageResolverService {
     tag: string | undefined,
   ): Promise<ResolvedImage> {
     const key = `${organization.id}\n${ref}`
-    const cached = this.catalogCache.get(key)
-    if (cached) return { ...cached }
+    if (digest) {
+      const cached = this.catalogCache.get(key)
+      if (cached) return { ...cached.resolved }
 
-    // The generation is captured before the lane key is built: callers that
-    // arrive after an invalidation must open their own query rather than join
-    // the one in flight from before it, whose stale answer they would then
-    // receive and persist. The fill guard below only protects the cache.
+      // The generation is captured before the lane key is built: callers that
+      // arrive after an invalidation must open their own query rather than join
+      // the one in flight from before it, whose stale answer they would then
+      // receive and persist. The fill guard below only protects the cache.
+      const generation = this.catalogGeneration
+      const resolved = await this.singleflight.run(`catalog:${generation}:${key}`, async () => {
+        const resolved = await this.resolveByDigest(organization, name, ref, digest)
+        assertPinnedOnCatalogHit(resolved)
+        // Only a digest lookup that actually resolved is stable for the TTL
+        // window: a miss means "not pulled yet" — the version row can appear
+        // right after — and caching one pins a stale answer onto boxes created
+        // during the window. Digest misses share the singleflight (cold JOINs
+        // coalesce) but are re-resolved on every call.
+        if (resolved.imageId && this.catalogGeneration === generation)
+          this.catalogCache.set(key, { resolved: { ...resolved } })
+        return resolved
+      })
+      return { ...resolved }
+    }
+
+    // The epoch is read per resolution: an entry is served only while it was
+    // minted under the epoch that still stands, so a bump on any replica
+    // drops it everywhere on the next create. When Redis is unreachable the
+    // epoch is null and the local generation takes over exactly as before —
+    // an outage degrades invalidation to local-only instead of disabling the
+    // cache. The epoch is read before the cache check because serving is
+    // gated on it.
+    const epoch = await this.readCatalogEpoch(organization.id)
+    const epochToken = epoch ?? `local:${this.catalogGeneration}`
+    const cached = this.catalogCache.get(key)
+    if (cached) {
+      if (cached.epoch === epochToken) return { ...cached.resolved }
+      this.catalogCache.delete(key)
+    }
+
     const generation = this.catalogGeneration
-    const resolved = await this.singleflight.run(`catalog:${generation}:${key}`, async () => {
-      const resolved = digest
-        ? await this.resolveByDigest(organization, name, ref, digest)
-        : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
+    const resolved = await this.singleflight.run(`catalog:${epochToken}:${key}`, async () => {
+      const resolved = await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
       assertPinnedOnCatalogHit(resolved)
-      // Only a digest lookup that actually resolved is stable for the TTL
-      // window: a tag can rebind at any time, a miss means "not pulled yet"
-      // (for a digest too — the version row can appear right after), and
-      // caching either pins a stale answer onto boxes created during the
-      // window. Tag lookups and misses share the singleflight (cold JOINs
-      // coalesce) but are re-resolved on every call.
-      if (digest && resolved.imageId && this.catalogGeneration === generation)
-        this.catalogCache.set(key, { ...resolved })
+      // Only a tag that actually resolved is cached, and it is stamped with
+      // the epoch it answered under: a miss means "not pulled yet" and stays
+      // uncached, and a stamp from a superseded epoch is dropped on read.
+      if (resolved.imageId && this.catalogGeneration === generation)
+        this.catalogCache.set(key, { resolved: { ...resolved }, epoch: epochToken })
       return resolved
     })
     return { ...resolved }
+  }
+
+  // The organization's shared catalog epoch, or null when it cannot be read.
+  // A key that was never bumped is epoch "0" — a normal, cacheable epoch.
+  private async readCatalogEpoch(organizationId: string): Promise<string | null> {
+    if (!this.redis) return null
+    try {
+      return (await this.redis.get(`image:catalog-epoch:${organizationId}`)) ?? '0'
+    } catch {
+      return null
+    }
   }
 
   private async resolveCredentialRoute(organizationId: string, host: string, repository: string): Promise<boolean> {

@@ -25,7 +25,6 @@ const cacheAccess = jest.mocked(recordApiModuleCacheAccess)
 type RedisMock = {
   get: jest.Mock
   set: jest.Mock
-  pttl: jest.Mock
 }
 
 const makeService = (settings: Record<string, unknown> = {}, redisOverrides: Partial<RedisMock> = {}) => {
@@ -40,7 +39,6 @@ const makeService = (settings: Record<string, unknown> = {}, redisOverrides: Par
   const redis = {
     get: jest.fn().mockResolvedValue(null),
     set: jest.fn().mockResolvedValue('OK'),
-    pttl: jest.fn().mockResolvedValue(-1),
     ...redisOverrides,
   }
   return {
@@ -98,26 +96,20 @@ describe('CommerceBoxLimitService', () => {
     expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'hit')
   })
 
-  it('expires a promoted local limit with the shared key instead of a fresh 30-second window', async () => {
-    const { service, redis } = makeService(
-      {},
-      {
-        get: jest.fn().mockResolvedValue('limit:8'),
-        pttl: jest.fn().mockResolvedValue(5_000),
-      },
-    )
+  it('promotes a shared hit into a fresh 30-second local window', async () => {
+    const { service, redis } = makeService({}, { get: jest.fn().mockResolvedValue('limit:8') })
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
     try {
       await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
 
-      // Inside the shared key's remaining window the promoted entry serves the hit.
-      now.mockReturnValue(1_000 + 4_999)
+      // Inside the promoted window the hit is served without another Redis read.
+      now.mockReturnValue(1_000 + 29_999)
       await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
       expect(redis.get).toHaveBeenCalledTimes(1)
 
-      // The local entry inherited the key's remaining TTL, so it lapses with
-      // the key instead of renewing itself to a full 30 seconds.
-      now.mockReturnValue(1_000 + 5_000)
+      // The promotion opened a full 30-second window of its own, so it only
+      // lapses at +30s and the next resolve reads the shared key again.
+      now.mockReturnValue(1_000 + 30_000)
       await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
       expect(redis.get).toHaveBeenCalledTimes(2)
     } finally {
@@ -455,7 +447,7 @@ describe('CommerceBoxLimitService', () => {
     expect(get.mock.calls.filter(([url]) => String(url).includes('/organization/'))).toHaveLength(2)
   })
 
-  it('promotes a cached plan catalog with its remaining window instead of a fresh one', async () => {
+  it('promotes a cached plan catalog into a fresh 30-second local window', async () => {
     const catalogKey = 'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling'
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
     const cached = JSON.stringify({ plans: catalog, expiresAt: 1_000 + 20_000 })
@@ -472,15 +464,15 @@ describe('CommerceBoxLimitService', () => {
       await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
       expect(get.mock.calls.filter(([url]) => !String(url).includes('/organization/'))).toHaveLength(0)
 
-      // Inside the record's remaining window a later org is served from the
-      // promoted copy without a Commerce catalog request.
-      now.mockReturnValue(1_000 + 19_999)
+      // Inside the promoted window a later org is served from the local copy
+      // without a Commerce catalog request, even past the record's own expiry.
+      now.mockReturnValue(1_000 + 25_000)
       await expect(service.resolveMaxCreatedBoxes('org-2')).resolves.toBe(8)
       expect(get.mock.calls.filter(([url]) => !String(url).includes('/organization/'))).toHaveLength(0)
 
-      // The copy lapses together with its record instead of renewing to a full
-      // 30 seconds, so the next org fetches the catalog again.
-      now.mockReturnValue(1_000 + 20_000)
+      // The promotion opened a full 30-second window, so the copy only lapses
+      // at +30s and the next org fetches the catalog again.
+      now.mockReturnValue(1_000 + 30_000)
       await expect(service.resolveMaxCreatedBoxes('org-3')).resolves.toBe(8)
       expect(get.mock.calls.filter(([url]) => !String(url).includes('/organization/'))).toHaveLength(1)
       expect(redis.set).toHaveBeenCalledWith(catalogKey, expect.any(String), 'EX', 30)

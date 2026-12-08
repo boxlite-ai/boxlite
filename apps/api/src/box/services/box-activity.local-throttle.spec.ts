@@ -68,17 +68,37 @@ describe('BoxActivityService local pre-throttle', () => {
     expect(locks.lock).toHaveBeenCalledTimes(2)
   })
 
-  it('does not arm the local throttle when the Redis lease is not acquired', async () => {
+  it('arms the local window even when the Redis lease is not acquired', async () => {
     const { service, redis, locks } = setup()
     locks.lock.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
 
     await service.updateLastActivityAt('box', new Date(1))
     await service.updateLastActivityAt('box', new Date(2))
-    await service.updateLastActivityAt('box', new Date(3))
 
-    // The lock-failed update recorded nothing and must charge no window: the
-    // next heartbeat reaches the throttle lock again, and only the winner writes.
-    expect(locks.lock).toHaveBeenCalledTimes(2)
+    // The lock-failed update recorded nothing, but it still opens the full
+    // local window (accepted telemetry tradeoff): the next heartbeat within
+    // the window is suppressed here instead of racing the holder's lease.
+    expect(locks.lock).toHaveBeenCalledTimes(1)
+    expect(redis.zadd).not.toHaveBeenCalled()
+  })
+
+  it('opens a fresh local window when the coalesced write completes', async () => {
+    const { service, redis, locks } = setup()
+    const pending = deferred<boolean>()
+    locks.lock.mockReturnValueOnce(pending.promise)
+
+    const first = service.updateLastActivityAt('box', new Date(1))
+    const joiner = service.updateLastActivityAt('box', new Date(2))
+    await Promise.resolve()
+    expect(locks.lock).toHaveBeenCalledTimes(1)
+
+    pending.resolve(true)
+    await Promise.all([first, joiner])
+
+    // The window runs from the write's completion, so the next heartbeat is
+    // suppressed locally without another throttle lease or write.
+    await service.updateLastActivityAt('box', new Date(3))
+    expect(locks.lock).toHaveBeenCalledTimes(1)
     expect(redis.zadd).toHaveBeenCalledTimes(1)
   })
 

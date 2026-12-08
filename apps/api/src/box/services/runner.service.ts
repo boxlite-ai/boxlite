@@ -71,6 +71,12 @@ export class RunnerService {
   // Local reads avoid Redis round trips while retaining a short bound for
   // runner health and scheduling fields written by other API instances.
   private readonly runnerLookupCache = new TtlLruCache<string, Runner>(10_000, 3_000)
+  // apiVersion is read on hot dispatch paths and almost never changes, so it
+  // keeps a one-hour process-local read-through layer on top of the shared
+  // query cache. Invalidating it is per-writer-instance (see
+  // invalidateRunnerCache) — the accepted tradeoff for never paying a shared
+  // read on the hot path.
+  private readonly runnerApiVersionCache = new TtlLruCache<string, string>(10_000, 60 * 60 * 1000)
   // A global epoch bounds memory and prevents any invalidated in-flight read
   // from repopulating a local cache. Unrelated loads may merely lose one fill.
   private runnerLookupGeneration = 0
@@ -234,7 +240,10 @@ export class RunnerService {
           milliseconds: RUNNER_LOOKUP_CACHE_TTL_MS,
         },
       })
-      if (runner && this.runnerLookupGeneration === generation) this.runnerLookupCache.set(id, runner)
+      if (runner && this.runnerLookupGeneration === generation) {
+        this.runnerLookupCache.set(id, runner)
+        this.runnerApiVersionCache.set(id, runner.apiVersion)
+      }
       return runner
     })
     return runner ? copyEntity(runner) : null
@@ -920,11 +929,13 @@ export class RunnerService {
   }
 
   async getRunnerApiVersion(runnerId: string): Promise<string> {
-    // No process-local layer: apiVersion is rare but load-bearing, and
-    // invalidateRunnerCache(id, true) clears the shared key on every replica.
-    // The one-hour window lives in the shared query-result cache; the
-    // generation in the lane keeps post-invalidation callers off a query
-    // that started before it.
+    // The one-hour process-local layer answers the hot path without a shared
+    // read; a miss falls through to the generation-laned loader, whose fill is
+    // guarded so an invalidated in-flight read cannot repopulate a stale
+    // version.
+    const cached = this.runnerApiVersionCache.get(runnerId)
+    if (cached !== undefined) return cached
+
     const generation = this.runnerLookupGeneration
     return this.lookupSingleflight.run(`runner:apiVersion:${generation}:${runnerId}`, async () => {
       const result = await this.runnerRepository.findOneOrFail({
@@ -935,6 +946,7 @@ export class RunnerService {
           milliseconds: 60 * 60 * 1000,
         },
       })
+      if (this.runnerLookupGeneration === generation) this.runnerApiVersionCache.set(runnerId, result.apiVersion)
       return result.apiVersion
     })
   }
@@ -963,6 +975,7 @@ export class RunnerService {
   invalidateRunnerCache(runnerId: string, includeApiVersion = false): void {
     this.runnerLookupGeneration += 1
     this.runnerLookupCache.delete(runnerId)
+    if (includeApiVersion) this.runnerApiVersionCache.delete(runnerId)
     const cache = this.dataSource.queryResultCache
     if (!cache) return
 

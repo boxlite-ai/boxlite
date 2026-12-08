@@ -6,12 +6,24 @@
 import { InternalServerErrorException } from '@nestjs/common'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Repository } from 'typeorm'
+import { Redis } from 'ioredis'
 import { Organization } from '../../organization/entities/organization.entity'
 import { RegistryCredentialService } from '../../registry/services/registry-credential.service'
 import { ImageVersion } from '../entities/image-version.entity'
 import { assertPinnedOnCatalogHit, ImageResolverService } from './image-resolver.service'
 
 const DIGEST = `sha256:${'a'.repeat(64)}`
+
+/**
+ * The shared Redis client's catalog surface. `get` answers epoch "0" (a key
+ * that was never bumped); tests that need an epoch of their own override it.
+ */
+function makeRedis() {
+  return {
+    get: jest.fn(async () => null),
+    incr: jest.fn(async () => 1),
+  } as unknown as Redis & { get: jest.Mock; incr: jest.Mock }
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -66,7 +78,7 @@ describe('ImageResolverService', () => {
       ['ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0', 'boxlite-agent-node'],
     ])('resolves %s from the curated set', async (selector, expected) => {
       const { repository } = makeRepository(undefined)
-      const resolved = await new ImageResolverService(repository, noLogins).resolve(
+      const resolved = await new ImageResolverService(repository, noLogins, makeRedis()).resolve(
         organization,
         selector as string | undefined,
       )
@@ -83,7 +95,7 @@ describe('ImageResolverService', () => {
      */
     it('reaches no database at all', async () => {
       const { repository, createQueryBuilder } = makeRepository(undefined)
-      await new ImageResolverService(repository, noLogins).resolve(organization, 'python')
+      await new ImageResolverService(repository, noLogins, makeRedis()).resolve(organization, 'python')
       expect(createQueryBuilder).not.toHaveBeenCalled()
     })
   })
@@ -92,7 +104,10 @@ describe('ImageResolverService', () => {
     it('pins a tag to the digest the catalog has it pointing at', async () => {
       const { repository } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
 
-      const resolved = await new ImageResolverService(repository, noLogins).resolve(organization, 'quay.io/acme/app:v1')
+      const resolved = await new ImageResolverService(repository, noLogins, makeRedis()).resolve(
+        organization,
+        'quay.io/acme/app:v1',
+      )
 
       expect(resolved).toEqual({ ref: `quay.io/acme/app@${DIGEST}`, isOrgOwned: true, imageId: 'img-1' })
     })
@@ -106,7 +121,10 @@ describe('ImageResolverService', () => {
     it('looks a bare repository up under the tag the registry serves it as', async () => {
       const { repository, conditions, parameters } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
 
-      const resolved = await new ImageResolverService(repository, noLogins).resolve(organization, 'quay.io/acme/app')
+      const resolved = await new ImageResolverService(repository, noLogins, makeRedis()).resolve(
+        organization,
+        'quay.io/acme/app',
+      )
 
       expect(conditions).toContain('tag.name = :tag')
       expect(parameters.tag).toBe('latest')
@@ -119,7 +137,7 @@ describe('ImageResolverService', () => {
       let finishCatalog!: (value: undefined) => void
       jest.mocked(builder.getRawOne).mockReturnValue(new Promise<undefined>((resolve) => (finishCatalog = resolve)))
       const registryCredentials = { routesThroughProxy: jest.fn(async () => false) }
-      const resolving = new ImageResolverService(repository, registryCredentials as any).resolve(
+      const resolving = new ImageResolverService(repository, registryCredentials as any, makeRedis()).resolve(
         organization,
         'quay.io/acme/app:v1',
       )
@@ -133,7 +151,7 @@ describe('ImageResolverService', () => {
     it('reports the row for a ref the caller already pinned', async () => {
       const { repository } = makeRepository({ imageId: 'img-1' })
 
-      const resolved = await new ImageResolverService(repository, noLogins).resolve(
+      const resolved = await new ImageResolverService(repository, noLogins, makeRedis()).resolve(
         organization,
         `quay.io/acme/app@${DIGEST}`,
       )
@@ -148,7 +166,7 @@ describe('ImageResolverService', () => {
      */
     it('excludes soft-deleted images from every lookup', async () => {
       const { repository, conditions } = makeRepository(undefined)
-      const service = new ImageResolverService(repository, noLogins)
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
 
       await service.resolve(organization, 'quay.io/acme/app:v1')
       await service.resolve(organization, `quay.io/acme/app@${DIGEST}`)
@@ -161,7 +179,10 @@ describe('ImageResolverService', () => {
     it('passes a tag through unchanged rather than inventing a digest', async () => {
       const { repository } = makeRepository(undefined)
 
-      const resolved = await new ImageResolverService(repository, noLogins).resolve(organization, 'quay.io/acme/app:v1')
+      const resolved = await new ImageResolverService(repository, noLogins, makeRedis()).resolve(
+        organization,
+        'quay.io/acme/app:v1',
+      )
 
       expect(resolved).toEqual({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
     })
@@ -169,7 +190,10 @@ describe('ImageResolverService', () => {
     it('leaves a bare repository exactly as typed', async () => {
       const { repository } = makeRepository(undefined)
 
-      const resolved = await new ImageResolverService(repository, noLogins).resolve(organization, 'quay.io/acme/app')
+      const resolved = await new ImageResolverService(repository, noLogins, makeRedis()).resolve(
+        organization,
+        'quay.io/acme/app',
+      )
 
       // `latest` is what the catalog was searched for, not something to write
       // into the ref: a runner resolves a bare repository the same way.
@@ -180,7 +204,7 @@ describe('ImageResolverService', () => {
     it('keeps an already-pinned ref when the catalog does not know it', async () => {
       const { repository } = makeRepository(undefined)
 
-      const resolved = await new ImageResolverService(repository, noLogins).resolve(
+      const resolved = await new ImageResolverService(repository, noLogins, makeRedis()).resolve(
         organization,
         `quay.io/acme/app@${DIGEST}`,
       )
@@ -191,11 +215,11 @@ describe('ImageResolverService', () => {
 
   describe('resolution cache', () => {
     it('coalesces 100 concurrent catalog and credential reads and returns independent results', async () => {
-      // Digest lookups are the cacheable path; tag resolutions are not (they
-      // re-resolve on every call so a rebind is never pinned for ten seconds).
+      // Digest lookups are the cacheable path; tag misses and cache-promotion
+      // are exercised in the tag-epoch block below.
       const { repository, createQueryBuilder } = makeRepository({ imageId: 'img-1' })
       const registryCredentials = { routesThroughProxy: jest.fn(async () => false) }
-      const service = new ImageResolverService(repository, registryCredentials as any)
+      const service = new ImageResolverService(repository, registryCredentials as any, makeRedis())
       const digestRef = `quay.io/acme/app@${DIGEST}`
 
       const results = await Promise.all(Array.from({ length: 100 }, () => service.resolve(organization, digestRef)))
@@ -213,7 +237,7 @@ describe('ImageResolverService', () => {
       try {
         const { repository, createQueryBuilder } = makeRepository({ imageId: 'img-1' })
         const registryCredentials = { routesThroughProxy: jest.fn(async () => false) }
-        const service = new ImageResolverService(repository, registryCredentials as any)
+        const service = new ImageResolverService(repository, registryCredentials as any, makeRedis())
         await service.resolve(organization, `quay.io/acme/app@${DIGEST}`)
 
         now.mockReturnValue(12_000)
@@ -230,7 +254,7 @@ describe('ImageResolverService', () => {
       const { repository, createQueryBuilder } = makeRepository(undefined)
       const builder = repository.createQueryBuilder('version')
       jest.mocked(builder.getRawOne).mockRejectedValueOnce(new Error('database unavailable'))
-      const service = new ImageResolverService(repository, noLogins)
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
       await expect(service.resolve(organization, 'quay.io/acme/app:v1')).rejects.toThrow('database unavailable')
 
       jest.mocked(builder.getRawOne).mockResolvedValue({ digest: DIGEST, imageId: 'img-1' })
@@ -245,7 +269,7 @@ describe('ImageResolverService', () => {
       const registryCredentials = {
         routesThroughProxy: jest.fn().mockRejectedValueOnce(new Error('database unavailable')).mockResolvedValue(false),
       }
-      const service = new ImageResolverService(repository, registryCredentials as any)
+      const service = new ImageResolverService(repository, registryCredentials as any, makeRedis())
       await expect(service.resolve(organization, `quay.io/acme/app@${DIGEST}`)).rejects.toThrow('database unavailable')
       await service.resolve(organization, `quay.io/acme/app@${DIGEST}`)
 
@@ -255,7 +279,7 @@ describe('ImageResolverService', () => {
 
     it('invalidates only the requested organization', async () => {
       const { repository, createQueryBuilder } = makeRepository({ imageId: 'img-1' })
-      const service = new ImageResolverService(repository, noLogins)
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
       const otherOrganization = { id: 'org-2' } as Organization
       const digestRef = `quay.io/acme/app@${DIGEST}`
       await service.resolve(organization, digestRef)
@@ -273,7 +297,7 @@ describe('ImageResolverService', () => {
       const builder = repository.createQueryBuilder('version')
       let finish!: (value: { digest: string; imageId: string }) => void
       jest.mocked(builder.getRawOne).mockReturnValue(new Promise((resolve) => (finish = resolve)))
-      const service = new ImageResolverService(repository, noLogins)
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
       const digestRef = `quay.io/acme/app@${DIGEST}`
       const first = service.resolve(organization, digestRef)
       await Promise.resolve()
@@ -302,7 +326,7 @@ describe('ImageResolverService', () => {
         .mockReset()
         .mockImplementationOnce(() => stale.promise)
         .mockImplementationOnce(() => fresh.promise)
-      const service = new ImageResolverService(repository, noLogins)
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
       const digestRef = `quay.io/acme/app@${DIGEST}`
 
       const first = service.resolve(organization, digestRef)
@@ -328,11 +352,25 @@ describe('ImageResolverService', () => {
     })
 
     /**
-     * A tag points wherever the organization last pushed it, so caching its
-     * resolution would pin the old digest onto boxes created during the cache
-     * window after a rebind. Every tag lookup goes to the catalog.
+     * A tag points wherever the organization last pushed it, so its resolution
+     * is served from the local cache only while the organization's shared
+     * epoch still stands. A bump on any replica — here simulated by the mock
+     * Redis answering a newer epoch without a local invalidation — drops the
+     * entry everywhere on the next create.
      */
-    it('re-resolves a tag on every call so the second caller sees a rebind', async () => {
+    it('serves a second tag resolution within the epoch from the local cache', async () => {
+      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
+
+      const first = await service.resolve(organization, 'quay.io/acme/app:v1')
+      const second = await service.resolve(organization, 'quay.io/acme/app:v1')
+
+      expect(first).toEqual({ ref: `quay.io/acme/app@${DIGEST}`, isOrgOwned: true, imageId: 'img-1' })
+      expect(second).toEqual(first)
+      expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+    })
+
+    it('re-resolves a tag when the shared epoch moves and replaces the stale entry', async () => {
       const { repository, createQueryBuilder } = makeRepository(undefined)
       const builder = repository.createQueryBuilder('version')
       const OLD = `sha256:${'b'.repeat(64)}`
@@ -342,20 +380,75 @@ describe('ImageResolverService', () => {
         .mockReset()
         .mockResolvedValueOnce({ digest: OLD, imageId: 'img-old' })
         .mockResolvedValueOnce({ digest: NEW, imageId: 'img-new' })
-      const service = new ImageResolverService(repository, noLogins)
+      const redis = makeRedis()
+      let epoch = '0'
+      redis.get.mockImplementation(async () => epoch)
+      const service = new ImageResolverService(repository, noLogins, redis)
+
+      expect((await service.resolve(organization, 'quay.io/acme/app:v1')).ref).toBe(`quay.io/acme/app@${OLD}`)
+
+      // Another replica's write bumped the epoch; this instance's local entry
+      // still holds the old answer.
+      epoch = '1'
+      expect((await service.resolve(organization, 'quay.io/acme/app:v1')).ref).toBe(`quay.io/acme/app@${NEW}`)
+      // One grab plus one query per resolve: the bump forced the re-resolve.
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+
+      // The replacement is the entry the new epoch serves.
+      expect((await service.resolve(organization, 'quay.io/acme/app:v1')).ref).toBe(`quay.io/acme/app@${NEW}`)
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
+    it('degrades to local-only invalidation when the epoch read fails', async () => {
+      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      const redis = makeRedis()
+      redis.get.mockRejectedValue(new Error('Redis unavailable'))
+      const service = new ImageResolverService(repository, noLogins, redis)
 
       const first = await service.resolve(organization, 'quay.io/acme/app:v1')
       const second = await service.resolve(organization, 'quay.io/acme/app:v1')
+      expect(second).toEqual(first)
+      expect(createQueryBuilder).toHaveBeenCalledTimes(1)
 
-      expect(first.ref).toBe(`quay.io/acme/app@${OLD}`)
-      expect(second.ref).toBe(`quay.io/acme/app@${NEW}`)
-      // One query per resolve: the first answer was never cached.
-      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+      // With Redis down the local generation still gates the cache: the write
+      // invalidation forces a re-resolve instead of leaving the stale entry.
+      service.invalidateOrganization('org-1')
+      await service.resolve(organization, 'quay.io/acme/app:v1')
+      expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+    })
+
+    it('reads no shared epoch on the digest path', async () => {
+      const { repository } = makeRepository({ imageId: 'img-1' })
+      const redis = makeRedis()
+      const service = new ImageResolverService(repository, noLogins, redis)
+      const digestRef = `quay.io/acme/app@${DIGEST}`
+
+      await service.resolve(organization, digestRef)
+      await service.resolve(organization, digestRef)
+
+      expect(redis.get).not.toHaveBeenCalled()
     })
 
     /**
      * A miss means "not pulled yet". Caching it would turn the next create
      * after the first pull into a miss too, so misses always re-query.
+     */
+    it('does not cache a tag miss', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
+
+      const miss = await service.resolve(organization, 'quay.io/acme/app:v1')
+      const again = await service.resolve(organization, 'quay.io/acme/app:v1')
+
+      expect(miss).toEqual({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
+      expect(again).toEqual(miss)
+      expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+    })
+
+    /**
+     * A digest lookup answers an immutable row, so a miss means "not pulled
+     * yet". Caching it would turn the next create after the first pull into a
+     * miss too, so misses always re-query.
      */
     it('does not cache a digest miss', async () => {
       const { repository, createQueryBuilder } = makeRepository(undefined)
@@ -365,7 +458,7 @@ describe('ImageResolverService', () => {
         .mockReset()
         .mockResolvedValueOnce(undefined)
         .mockResolvedValueOnce({ imageId: 'img-1' })
-      const service = new ImageResolverService(repository, noLogins)
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
       const digestRef = `quay.io/acme/app@${DIGEST}`
 
       const miss = await service.resolve(organization, digestRef)
@@ -409,7 +502,11 @@ describe('ImageResolverService', () => {
       ),
     }
     const resolverWith = (row: Record<string, string> | undefined) =>
-      new ImageResolverService(makeRepository(row).repository, logins as unknown as RegistryCredentialService)
+      new ImageResolverService(
+        makeRepository(row).repository,
+        logins as unknown as RegistryCredentialService,
+        makeRedis(),
+      )
 
     beforeEach(() => {
       process.env.REGISTRY_PROXY_HOST = PROXY
