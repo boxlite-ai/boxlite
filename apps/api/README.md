@@ -246,15 +246,26 @@ extend transaction scope.
 Committed Box writes also write through a STARTED exec-admission snapshot to
 Redis under `box:exec-snapshot:v1:<boxId>`. The snapshot is an intentionally
 partial projection (id, organizationId, name, runnerId, state, desiredState,
-pending, autoResume, autoStop, updatedAt) guarded by `updatedAt`: an older
-runner callback cannot overwrite newer state, and an equal timestamp keeps the
-non-ready projection. If the Redis pipeline fails, the snapshot key is deleted
-so admission falls back to the database (fail-closed).
+pending, autoResume, autoStop, updatedAt). Because `updatedAt` mixes PG and
+pod clocks across write paths, the guard is directional: only a not-ready to
+ready flip is timestamp-gated (an older or equal-timestamp ready write is
+rejected), while STOP, pending and destroy write-throughs always land —
+over-suppressing a snapshot is safe because admission falls back to the
+authoritative PostgreSQL lookup. Checkpoint and checkpoint-job paths pass an
+explicit projection; they never invalidate through a full `Box` entity. If
+the Redis pipeline fails, the snapshot key is deleted so admission falls back
+to the database (fail-closed).
 
 `POST` exec admits STARTED Boxes from one Redis GET through
 `BoxService.findStartedExecAdmissionById` and falls back to the full
-`findOneByIdOrName` lookup on a miss or an invalid snapshot. Callers that need
-the complete entity keep using `findOneByIdOrName`.
+`findOneByIdOrName` lookup on a miss or an invalid snapshot. A validated
+snapshot hit also skips the auto-resume re-read (`ensureReady`): the request
+still runs the suspended-organization gate, and the admission check runs
+before forwarding. Callers that need the complete entity keep using
+`findOneByIdOrName`. Set `BOX_EXEC_SNAPSHOT_READ_ENABLED=false` to disable
+snapshot reads — every exec admission then goes through the full lookup,
+which keeps admission authoritative while a write-through rollout is
+incomplete (old pods do not delete snapshot keys on STOP/DELETE).
 
 Run `make test:apps:api TEST_FILES='box-lookup-cache|checkpoint\.service|box\.service'`
 to exercise the write-through, the read guard and the admission lookup.
@@ -2574,7 +2585,7 @@ Timing boundaries matter:
 - HTTP `proxyReq` and WS `proxyReqWs` inject W3C `traceparent` from their captured operation contexts. Event callbacks retain those contexts explicitly instead of depending on a later `context.active()`. Span attributes include `box_id` and `execution_id` where known; these identifiers never become histogram labels. No output/data frame creates a span, metric, or additional log.
 - `box.state_wait_dto` remains a child of `box.state_wait` when a Redis message or timeout invokes the waiter callback.
 - `audit_pending_lease_complete_duration` includes an in-flight renewal wait and the terminal audit write.
-- `box_job_status_update_duration` ends after the status update schedules asynchronous completion handling; use the completion histograms for that later work. A batched terminal status flush restores each updated Job's saved W3C `traceContext` around its own completion handler, so Jobs for different Boxes do not share the flush callback's trace. A missing or invalid saved context starts an independent root; batching still uses one conditional PostgreSQL update and retains the existing per-Job error handling.
+- `box_job_status_update_duration` ends after the status update schedules asynchronous completion handling; use the completion histograms for that later work. A batched terminal status flush restores each updated Job's saved W3C `traceContext` around its own completion handler, so Jobs for different Boxes do not share the flush callback's trace. A missing or invalid saved context starts an independent root; batching still uses one conditional PostgreSQL update per flush (at most `JOB_STATUS_BATCH_MAX_SIZE` updates, sliced so a slow flush cannot grow the statement) and retains the existing per-Job error handling. Duplicate status updates for one Job share the flushed row and all settle; differing transitions flush sequentially in arrival order. With `JOB_STATUS_BATCH_FLUSH_ENABLED=false` each update runs its own statement outside the shared queue.
 - `box_state_notification_publish_duration` records when the Redis publish Promise settles, although the notification handler does not await it.
 - `secret_store_auth_duration` applies only to Google identity acquisition, not a configured development token. Secret Server spans retain operation status but suppress raw exception messages and stack traces.
 - `filestore_lookup_duration` covers the actual Filestore lookup, rather than a cache hit.

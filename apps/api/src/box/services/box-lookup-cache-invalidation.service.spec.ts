@@ -4,7 +4,7 @@
  */
 
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
-import { boxLookupCacheKeyById, boxLookupCacheKeyByName } from '../utils/box-lookup-cache.util'
+import { boxLookupCacheKeyByAuthToken, boxLookupCacheKeyById, boxLookupCacheKeyByName } from '../utils/box-lookup-cache.util'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 
@@ -46,7 +46,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     expect(pipeline.eval).toHaveBeenCalledTimes(1)
     const [script, keyCount, key, raw, ttl] = pipeline.eval.mock.calls[0]
     expect(script).toContain('existing.updatedAt > incoming.updatedAt')
-    expect(script).toContain('not existingReady and incomingReady')
+    expect(script).toContain('not existingReady')
     expect(keyCount).toBe(1)
     expect(key).toBe('box:exec-snapshot:v1:box-1')
     expect(JSON.parse(raw)).toEqual(snapshot())
@@ -58,6 +58,26 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
         boxLookupCacheKeyByName({ organizationId: 'org-1', returnDestroyed: false, boxName: 'my-box' }),
       ]),
     )
+  })
+
+  it('invalidates only the authToken lookup key through invalidateAuthToken', async () => {
+    const { service, pipeline, remove } = makeSnapshotService()
+
+    service.invalidateAuthToken('token-1')
+
+    expect(pipeline.eval).not.toHaveBeenCalled()
+    expect(remove).toHaveBeenCalledWith([boxLookupCacheKeyByAuthToken({ authToken: 'token-1' })])
+  })
+
+  it('logs a fallback DEL failure instead of swallowing it', async () => {
+    const { service, pipeline, del } = makeSnapshotService()
+    pipeline.exec.mockRejectedValue(new Error('Redis unavailable'))
+    del.mockRejectedValue(new Error('connection gone'))
+    const warn = jest.spyOn((service as unknown as { logger: { warn: jest.Mock } }).logger, 'warn')
+
+    await service.invalidate({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Fallback DEL of exec admission snapshot'))
   })
 
   it.each(['rejected', 'command-error'])('deletes an old snapshot on pipeline %s', async (failure) => {

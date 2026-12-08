@@ -53,7 +53,22 @@ describe('CheckpointService cache projection', () => {
 
     await service.create('org-1', 'box-1')
 
-    expect(cache.invalidate).toHaveBeenCalledWith(box)
+    expect(cache.invalidate).toHaveBeenCalledTimes(1)
+    expect(cache.invalidate).toHaveBeenCalledWith({
+      id: box.id,
+      organizationId: box.organizationId,
+      name: box.name,
+      runnerId: box.runnerId,
+      state: box.state,
+      desiredState: box.desiredState,
+      pending: true,
+      autoResume: box.autoResume,
+      autoStop: box.autoStop,
+      updatedAt: expect.any(Date),
+    })
+    // The snapshot must land before the runner is notified: a notification
+    // failure must not leave the committed pending state unwritten.
+    expect(cache.invalidate.mock.invocationCallOrder[0]).toBeLessThan(jobs.notifyRunner.mock.invocationCallOrder[0])
     expect(box.pending).toBe(true)
   })
 })

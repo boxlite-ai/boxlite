@@ -29,6 +29,7 @@ import {
 } from 'typeorm'
 import { BoxPublicStatus, publicBoxStatus } from '../utils/box-public-status'
 import { reportedBoxState } from '../utils/box-state.util'
+import { boxExecSnapshotConfig } from '../../config/configuration'
 import { Box } from '../entities/box.entity'
 import { persistWithGeneratedBoxName } from '../utils/box-name-generator'
 import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
@@ -990,6 +991,7 @@ export class BoxService {
   // complete entity must keep using findOneByIdOrName instead.
   @WithInstrumentation('box.exec_snapshot_lookup')
   async findStartedExecAdmissionById(boxId: string, organizationId: string): Promise<Box | null> {
+    if (!boxExecSnapshotConfig().readEnabled) return null
     const snapshot = await this.boxLookupCacheInvalidationService.getStartedExecSnapshot(boxId, organizationId)
     if (!snapshot) return null
     return this.boxRepository.manager.create(Box, { ...snapshot, updatedAt: new Date(snapshot.updatedAt) })

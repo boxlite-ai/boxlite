@@ -172,11 +172,25 @@ export class CheckpointService {
         sourceBox = box
         return checkpoint
       })
-      await this.jobs.notifyRunner(checkpoint.sourceRunnerId, checkpoint.exportJobId!)
       if (sourceBox) {
+        // Invalidate before notifying the runner: the checkpoint job may
+        // complete before notifyRunner settles, and a notification failure
+        // must not leave the committed pending:true projection unwritten.
         sourceBox.pending = true
-        this.cache.invalidate(sourceBox)
+        await this.cache.invalidate({
+          id: sourceBox.id,
+          organizationId: sourceBox.organizationId,
+          name: sourceBox.name,
+          runnerId: sourceBox.runnerId,
+          state: sourceBox.state,
+          desiredState: sourceBox.desiredState,
+          pending: true,
+          autoResume: sourceBox.autoResume,
+          autoStop: sourceBox.autoStop,
+          updatedAt: new Date(),
+        })
       }
+      await this.jobs.notifyRunner(checkpoint.sourceRunnerId, checkpoint.exportJobId!)
       return checkpoint
     } catch (error) {
       if (error?.code === '23505' && error.constraint === 'checkpoint_org_name_key')

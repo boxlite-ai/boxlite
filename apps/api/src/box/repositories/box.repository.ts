@@ -161,7 +161,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       Object.assign(box, update)
       return box
     })
-    this.invalidateLookupCacheOnUpdate(updated, updated)
+    await this.invalidateLookupCacheOnUpdate(updated, updated)
     return updated
   }
 
@@ -339,8 +339,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       }
     })
 
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
     this.emitUpdateEvents(box, previousBox)
-    this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)
 
     return box
@@ -481,8 +481,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       await manager.query('DELETE FROM secret_credential WHERE box_id = $1', [box.id])
       return { box, previous }
     })
+    await this.invalidateLookupCacheOnUpdate(changed.box, changed.previous)
     this.emitUpdateEvents(changed.box, changed.previous)
-    this.invalidateLookupCacheOnUpdate(changed.box, changed.previous)
     await this.afterBoxWrite(changed.box, changed.previous)
     return changed.box
   }
@@ -553,8 +553,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     if (destroyed.length !== 1) throw new BoxConflictError()
     box.runnerId = destroyed[0].runnerId
 
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
     this.emitUpdateEvents(box, previousBox)
-    this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)
     return box
   }
@@ -622,8 +622,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       return [box, previousBox] as const
     })
 
+    await this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)
     this.emitUpdateEvents(updatedBox, previousBox)
-    this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)
     await this.afterBoxWrite(updatedBox, previousBox)
     return updatedBox
   }
@@ -670,7 +670,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         return updated
       })
       if (updated) {
-        this.invalidateLookupCacheOnUpdate(updated, {
+        await this.invalidateLookupCacheOnUpdate(updated, {
           organizationId: updated.organizationId,
           name: updated.name,
           authToken: updated.authToken,
@@ -1058,9 +1058,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
     try {
       if (updatedBox.authToken !== previousBox.authToken) {
-        this.boxLookupCacheInvalidationService.invalidate({
-          authToken: updatedBox.authToken,
-        })
+        this.boxLookupCacheInvalidationService.invalidateAuthToken(updatedBox.authToken)
       }
     } catch (error) {
       this.logger.warn(

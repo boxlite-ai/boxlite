@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
+import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
@@ -28,7 +28,7 @@ const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 const DEFAULT_STALE_TIMEOUT_MINUTES = 10
 const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
-const JOB_STATUS_BATCH_MAX_SIZE = 32
+export const JOB_STATUS_BATCH_MAX_SIZE = 32
 
 type RunnerStatusUpdate = {
   jobId: string
@@ -43,10 +43,14 @@ type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
   reject: (error: unknown) => void
 }
 
+function sameRunnerStatusPayload(a: RunnerStatusUpdate, b: RunnerStatusUpdate): boolean {
+  return a.status === b.status && a.errorMessage === b.errorMessage && a.resultMetadata === b.resultMetadata
+}
+
 @Injectable()
-export class JobService {
+export class JobService implements OnModuleDestroy {
   private readonly logger = new Logger(JobService.name)
-  private readonly pendingRunnerStatusUpdates = new Map<string, PendingRunnerStatusUpdate>()
+  private readonly pendingRunnerStatusUpdates = new Map<string, PendingRunnerStatusUpdate[]>()
   private runnerStatusFlush?: Promise<void>
   private runnerStatusTimer?: NodeJS.Timeout
   private readonly batchFlushEnabled = jobStatusFlushConfig().batchEnabled
@@ -342,32 +346,54 @@ export class JobService {
    */
   @WithInstrumentation('box.job_status_update')
   async updateRunnerJobStatus(
-    jobId: string,
+    rawJobId: string,
     runnerId: string,
     status: JobStatus,
     errorMessage?: string,
     resultMetadata?: string,
   ): Promise<Job> {
-    if (!isUUID(jobId)) {
-      throw new NotFoundException(`Job with ID ${jobId} not found`)
+    if (!isUUID(rawJobId)) {
+      throw new NotFoundException(`Job with ID ${rawJobId} not found`)
     }
-    return new Promise<Job>((resolve, reject) => {
-      this.pendingRunnerStatusUpdates.set(jobId, {
-        jobId,
-        runnerId,
-        status,
-        errorMessage,
-        resultMetadata,
-        resolve,
-        reject,
+    // PostgreSQL stores canonical lowercase UUIDs; normalizing keeps the
+    // pending map, the batch input and the RETURNING matches in one casing.
+    const jobId = rawJobId.toLowerCase()
+    // PostgreSQL jsonb rejects NUL code points, and one invalid value would
+    // fail the whole batch statement, so strip them on entry.
+    const update: RunnerStatusUpdate = {
+      jobId,
+      runnerId,
+      status,
+      errorMessage: errorMessage?.replace(/\0/g, ''),
+      resultMetadata: resultMetadata?.replace(/\0/g, ''),
+    }
+
+    if (!this.batchFlushEnabled) {
+      // Kill switch: bypass the shared queue and single-flight gate entirely
+      // so concurrent updates keep their own statements and failure isolation.
+      return new Promise<Job>((resolve, reject) => {
+        const waiter: PendingRunnerStatusUpdate = { ...update, resolve, reject }
+        this.flushRunnerStatusUpdateBatch([update], [waiter]).catch(reject)
       })
-      this.scheduleRunnerStatusFlush(
-        this.batchFlushEnabled
-          ? this.pendingRunnerStatusUpdates.size >= JOB_STATUS_BATCH_MAX_SIZE
-            ? 0
-            : JOB_STATUS_BATCH_MAX_WAIT_MS
-          : 0,
-      )
+    }
+
+    return new Promise<Job>((resolve, reject) => {
+      const waiters = this.pendingRunnerStatusUpdates.get(jobId) ?? []
+      waiters.push({ ...update, resolve, reject })
+      this.pendingRunnerStatusUpdates.set(jobId, waiters)
+
+      // Statement size is one row per job, so the distinct-job count is the
+      // cap that matters; a slow flush keeps the remainder queued and the
+      // flush slice bounds every statement.
+      if (this.pendingRunnerStatusUpdates.size >= JOB_STATUS_BATCH_MAX_SIZE && !this.runnerStatusFlush) {
+        if (this.runnerStatusTimer) {
+          clearTimeout(this.runnerStatusTimer)
+          this.runnerStatusTimer = undefined
+        }
+        this.scheduleRunnerStatusFlush(0)
+        return
+      }
+      this.scheduleRunnerStatusFlush(JOB_STATUS_BATCH_MAX_WAIT_MS)
     })
   }
 
@@ -385,11 +411,44 @@ export class JobService {
     this.runnerStatusTimer.unref()
   }
 
+  onModuleDestroy(): void {
+    if (this.runnerStatusTimer) {
+      clearTimeout(this.runnerStatusTimer)
+      this.runnerStatusTimer = undefined
+    }
+  }
+
+  // One statement carries at most one row per job: identical-payload retries of
+  // the same job join that row's waiters, while later transitions stay queued
+  // so sequential transitions apply in order across flushes.
+  private takeRunnerStatusBatch(): { rows: RunnerStatusUpdate[]; waiters: PendingRunnerStatusUpdate[] } {
+    const rows: RunnerStatusUpdate[] = []
+    const waiters: PendingRunnerStatusUpdate[] = []
+    for (const [jobId, queued] of this.pendingRunnerStatusUpdates) {
+      if (rows.length >= JOB_STATUS_BATCH_MAX_SIZE) break
+      const [lead, ...rest] = queued
+      const joined = [lead, ...rest.filter((w) => sameRunnerStatusPayload(w, lead))]
+      const remaining = rest.filter((w) => !sameRunnerStatusPayload(w, lead))
+      if (remaining.length > 0) this.pendingRunnerStatusUpdates.set(jobId, remaining)
+      else this.pendingRunnerStatusUpdates.delete(jobId)
+      rows.push(lead)
+      waiters.push(...joined)
+    }
+    return { rows, waiters }
+  }
+
   private async flushRunnerStatusUpdates(): Promise<void> {
-    const pending = [...this.pendingRunnerStatusUpdates.values()]
-    this.pendingRunnerStatusUpdates.clear()
+    const batch = this.takeRunnerStatusBatch()
+    if (batch.rows.length === 0) return
+    await this.flushRunnerStatusUpdateBatch(batch.rows, batch.waiters)
+  }
+
+  private async flushRunnerStatusUpdateBatch(
+    rows: RunnerStatusUpdate[],
+    waiters: PendingRunnerStatusUpdate[],
+  ): Promise<void> {
     const now = new Date()
-    const input = pending.map(({ jobId, runnerId, status, errorMessage, resultMetadata }) => ({
+    const input = rows.map(({ jobId, runnerId, status, errorMessage, resultMetadata }) => ({
       jobId,
       runnerId,
       status,
@@ -397,9 +456,9 @@ export class JobService {
       resultMetadata: resultMetadata || null,
       now,
     }))
-    let rows: Job[]
+    let updatedRows: Job[]
     try {
-      ;[rows] = (await this.jobRepository.query(
+      ;[updatedRows] = (await this.jobRepository.query(
         `WITH input AS (
            SELECT * FROM jsonb_to_recordset($1::jsonb)
              AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, now timestamptz)
@@ -442,42 +501,59 @@ export class JobService {
         [JSON.stringify(input)],
       )) as [Job[], number]
     } catch (error) {
-      for (const update of pending) update.reject(error)
-      throw error
+      for (const waiter of waiters) waiter.reject(error)
+      return
     }
 
     const updatedById = new Map(
-      rows.map((row) => {
+      updatedRows.map((row) => {
         const job = Object.assign(Object.create(Job.prototype) as Job, row)
         return [job.id, job] as const
       }),
     )
-    for (const update of pending) {
-      const updatedJob = updatedById.get(update.jobId)
-      if (!updatedJob) {
-        try {
-          const job = await this.jobRepository.findOneBy({ id: update.jobId })
-          if (!job || job.runnerId !== update.runnerId) {
-            throw new NotFoundException(`Job with ID ${update.jobId} not found`)
-          }
-          throw new ConflictException(
-            `Invalid job status transition from ${job.status} to ${update.status} for job ${update.jobId}`,
-          )
-        } catch (error) {
-          update.reject(error)
-        }
+    const leadStatusById = new Map(rows.map((row) => [row.jobId, row.status]))
+    for (const waiter of waiters) {
+      const updatedJob = updatedById.get(waiter.jobId)
+      if (updatedJob) {
+        this.logger.debug(`Updated job ${waiter.jobId} status to ${waiter.status}`)
+        waiter.resolve(updatedJob)
+      }
+    }
+    for (const [jobId, updatedJob] of updatedById) {
+      const status = leadStatusById.get(jobId)
+      if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
+      const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})
+      otelContext.with(jobContext, () => {
+        this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
+          this.logger.error(`Error handling job completion for job ${jobId}:`, error)
+        })
+      })
+    }
+
+    // Rows the statement did not touch: classify every unmatched job with one
+    // read so a slow lookup cannot hold back the already-resolved callers.
+    const unmatched = waiters.filter((waiter) => !updatedById.has(waiter.jobId))
+    if (unmatched.length === 0) return
+    const missingIds = [...new Set(unmatched.map((waiter) => waiter.jobId))]
+    let storedById: Map<string, Job>
+    try {
+      const stored = missingIds.length > 0 ? await this.jobRepository.findBy({ id: In(missingIds) }) : []
+      storedById = new Map(stored.map((job) => [job.id, job]))
+    } catch (error) {
+      for (const waiter of unmatched) waiter.reject(error)
+      return
+    }
+    for (const waiter of unmatched) {
+      const job = storedById.get(waiter.jobId)
+      if (!job || job.runnerId !== waiter.runnerId) {
+        waiter.reject(new NotFoundException(`Job with ID ${waiter.jobId} not found`))
         continue
       }
-      this.logger.debug(`Updated job ${update.jobId} status to ${update.status}`)
-      update.resolve(updatedJob)
-      if (update.status === JobStatus.COMPLETED || update.status === JobStatus.FAILED) {
-        const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})
-        otelContext.with(jobContext, () => {
-          this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
-            this.logger.error(`Error handling job completion for job ${update.jobId}:`, error)
-          })
-        })
-      }
+      waiter.reject(
+        new ConflictException(
+          `Invalid job status transition from ${job.status} to ${waiter.status} for job ${waiter.jobId}`,
+        ),
+      )
     }
   }
 

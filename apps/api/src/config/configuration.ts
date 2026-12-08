@@ -458,6 +458,21 @@ export function jobStatusFlushConfig(env: NodeJS.ProcessEnv = process.env) {
   }
 }
 
+/**
+ * Read-side toggle for the exec admission snapshots. Reads default to on; only
+ * an explicit `BOX_EXEC_SNAPSHOT_READ_ENABLED=false` disables them, which sends
+ * every exec admission back through the full PostgreSQL lookup. Useful to keep
+ * admission authoritative while a write-through rollout is incomplete.
+ *
+ * Exported so its rule can be tested directly rather than through an import
+ * whose side effect is reading the process environment.
+ */
+export function boxExecSnapshotConfig(env: NodeJS.ProcessEnv = process.env) {
+  return {
+    readEnabled: env.BOX_EXEC_SNAPSHOT_READ_ENABLED?.trim().toLowerCase() !== 'false',
+  }
+}
+
 export const DEFAULT_PLATFORM_SUBDOMAIN_MIN_LENGTH = 5
 /** A DNS label is at most 63 octets (RFC 1035 §2.3.4). */
 export const DNS_LABEL_MAX_LENGTH = 63

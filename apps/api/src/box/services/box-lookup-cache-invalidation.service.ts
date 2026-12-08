@@ -25,30 +25,30 @@ export type ExecAdmissionSnapshot = Pick<
   'id' | 'organizationId' | 'name' | 'runnerId' | 'state' | 'desiredState' | 'pending' | 'autoResume' | 'autoStop'
 > & { updatedAt: number }
 
-type InvalidateBoxLookupCacheArgs =
-  | (Omit<ExecAdmissionSnapshot, 'updatedAt'> & {
-      updatedAt: Date
-      previousOrganizationId?: string | null
-      previousName?: string | null
-    })
-  | {
-      authToken: string
-    }
+type InvalidateBoxLookupCacheArgs = Omit<ExecAdmissionSnapshot, 'updatedAt'> & {
+  updatedAt: Date
+  previousOrganizationId?: string | null
+  previousName?: string | null
+}
 
-// Optimistic create→exec cache. Committed writes replace the projection;
-// updatedAt prevents an older callback from overwriting newer state, and an
-// equal timestamp conservatively favors the non-ready projection.
+// Optimistic create→exec cache. Committed writes replace the projection. Only a
+// not-ready→ready flip is timestamp-gated: over-admitting a box that is no
+// longer ready is the dangerous direction, while dropping a STOP/pending
+// write-through because of clock skew between writer paths would leave a stale
+// ready snapshot admitting exec for the whole TTL. So less-ready incoming
+// always lands (admission then falls back to the authoritative PostgreSQL
+// lookup) and ready→ready keeps the newest runner projection.
 const WRITE_EXEC_SNAPSHOT = `
 local incoming = cjson.decode(ARGV[1])
 local current = redis.call('GET', KEYS[1])
 if current then
   local ok, existing = pcall(cjson.decode, current)
-  if ok and type(existing.updatedAt) == 'number' then
-    if existing.updatedAt > incoming.updatedAt then return 0 end
-    if existing.updatedAt == incoming.updatedAt then
-      local existingReady = existing.state == 'started' and existing.desiredState == 'started' and existing.pending == false
-      local incomingReady = incoming.state == 'started' and incoming.desiredState == 'started' and incoming.pending == false
-      if not existingReady and incomingReady then return 0 end
+  if ok and type(existing.updatedAt) == 'number' and type(incoming.updatedAt) == 'number' then
+    local existingReady = existing.state == 'started' and existing.desiredState == 'started' and existing.pending == false
+    local incomingReady = incoming.state == 'started' and incoming.desiredState == 'started' and incoming.pending == false
+    if incomingReady then
+      if existing.updatedAt > incoming.updatedAt then return 0 end
+      if existing.updatedAt == incoming.updatedAt and not existingReady then return 0 end
     end
   end
 end
@@ -91,20 +91,23 @@ export class BoxLookupCacheInvalidationService {
     }
   }
 
-  async invalidate(args: InvalidateBoxLookupCacheArgs): Promise<void> {
+  invalidateAuthToken(authToken: string): void {
     const cache = this.dataSource.queryResultCache
     if (!cache) return
 
-    if ('authToken' in args) {
-      return cache
-        .remove([boxLookupCacheKeyByAuthToken({ authToken: args.authToken })])
-        .then(() => this.logger.debug(`Invalidated box lookup cache for authToken ${args.authToken}`))
-        .catch((error) =>
-          this.logger.warn(
-            `Failed to invalidate box lookup cache for authToken ${args.authToken}: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        )
-    }
+    cache
+      .remove([boxLookupCacheKeyByAuthToken({ authToken })])
+      .then(() => this.logger.debug(`Invalidated box lookup cache for authToken ${authToken}`))
+      .catch((error) =>
+        this.logger.warn(
+          `Failed to invalidate box lookup cache for authToken ${authToken}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+  }
+
+  async invalidate(args: InvalidateBoxLookupCacheArgs): Promise<void> {
+    const cache = this.dataSource.queryResultCache
+    if (!cache) return
 
     const organizationIds = Array.from(
       new Set(
@@ -141,19 +144,19 @@ export class BoxLookupCacheInvalidationService {
 
     if (cacheIds.length === 0) return
 
-    const snapshot: ExecAdmissionSnapshot = {
-      id: args.id,
-      organizationId: args.organizationId,
-      name: args.name,
-      runnerId: args.runnerId,
-      state: args.state,
-      desiredState: args.desiredState,
-      pending: args.pending,
-      autoResume: args.autoResume,
-      autoStop: args.autoStop,
-      updatedAt: args.updatedAt.getTime(),
-    }
     try {
+      const snapshot: ExecAdmissionSnapshot = {
+        id: args.id,
+        organizationId: args.organizationId,
+        name: args.name,
+        runnerId: args.runnerId,
+        state: args.state,
+        desiredState: args.desiredState,
+        pending: args.pending,
+        autoResume: args.autoResume,
+        autoStop: args.autoStop,
+        updatedAt: args.updatedAt.getTime(),
+      }
       const pipeline = this.redis.pipeline()
       pipeline.eval(
         WRITE_EXEC_SNAPSHOT,
@@ -167,7 +170,13 @@ export class BoxLookupCacheInvalidationService {
         if (error) throw error
       }
     } catch (error) {
-      await this.redis.del(`box:exec-snapshot:v1:${args.id}`).catch(() => undefined)
+      await this.redis
+        .del(`box:exec-snapshot:v1:${args.id}`)
+        .catch((delError) =>
+          this.logger.warn(
+            `Fallback DEL of exec admission snapshot for ${args.id} failed: ${delError instanceof Error ? delError.message : String(delError)}`,
+          ),
+        )
       this.logger.warn(
         `Failed to write through exec admission snapshot for ${args.id}: ${error instanceof Error ? error.message : String(error)}`,
       )

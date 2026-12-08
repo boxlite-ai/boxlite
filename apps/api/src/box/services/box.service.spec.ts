@@ -2065,6 +2065,26 @@ describe('BoxService started exec admission snapshot', () => {
     expect(box).toMatchObject({ id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
   })
 
+  it('skips snapshot reads when BOX_EXEC_SNAPSHOT_READ_ENABLED is false', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const getStartedExecSnapshot = jest.fn()
+    const create = jest.fn()
+    Object.assign(service as any, {
+      boxLookupCacheInvalidationService: { getStartedExecSnapshot },
+      boxRepository: { manager: { create } },
+    })
+
+    process.env.BOX_EXEC_SNAPSHOT_READ_ENABLED = 'false'
+    try {
+      await expect(service.findStartedExecAdmissionById('box-1', 'org-1')).resolves.toBeNull()
+    } finally {
+      delete process.env.BOX_EXEC_SNAPSHOT_READ_ENABLED
+    }
+
+    expect(getStartedExecSnapshot).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+  })
+
   it('returns null for a cache miss without touching TypeORM', async () => {
     const service = Object.create(BoxService.prototype) as BoxService
     const create = jest.fn()

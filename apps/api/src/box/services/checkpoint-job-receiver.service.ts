@@ -47,6 +47,7 @@ export class CheckpointJobReceiver {
       return
     }
     let source: Box | null = null
+    let boxPendingCleared = false
     let queuedUpload: Job | null = null
     const ready = await this.dataSource.transaction(async (manager) => {
       // The persisted job is authoritative. A delayed caller must not replace
@@ -81,7 +82,11 @@ export class CheckpointJobReceiver {
               source.state === checkpoint.sourceState && String(source.desiredState) === String(checkpoint.sourceState)
             checkpointState.activeJobId = null
             await manager.save(BoxCheckpointState, checkpointState)
-            if (unchanged) await manager.update(Box, { id: source.id }, { pending: false })
+            if (unchanged) {
+              await manager.update(Box, { id: source.id }, { pending: false })
+              source.pending = false
+              boxPendingCleared = true
+            }
           }
         }
       } else if (job.resourceType !== ResourceType.CHECKPOINT || job.resourceId !== checkpoint.id) return
@@ -140,7 +145,22 @@ export class CheckpointJobReceiver {
         this.logger.warn(`Failed to notify runner about checkpoint upload ${queuedUpload.id}: ${error.message}`)
       }
     }
-    if (source) this.cache.invalidate(source)
+    // Only the committed pending:false write must reach the snapshot; an
+    // unchanged Box row is already represented by whoever wrote it last.
+    if (source && boxPendingCleared) {
+      await this.cache.invalidate({
+        id: source.id,
+        organizationId: source.organizationId,
+        name: source.name,
+        runnerId: source.runnerId,
+        state: source.state,
+        desiredState: source.desiredState,
+        pending: false,
+        autoResume: source.autoResume,
+        autoStop: source.autoStop,
+        updatedAt: new Date(),
+      })
+    }
   }
 
   // Only committed job receipts supply both the occurrence time and a replay-stable identity.
@@ -247,7 +267,18 @@ export class CheckpointJobReceiver {
       recordBoxJobOutcome('box.create', changed.outcome, changed.box, changed.job)
       if (changed.outcome === JobStatus.COMPLETED)
         this.recordCheckpointUse(changed.job, changed.box.organizationId, changed.box.id, 'box_restored')
-      this.cache.invalidate(changed.box)
+      await this.cache.invalidate({
+        id: changed.box.id,
+        organizationId: changed.box.organizationId,
+        name: changed.box.name,
+        runnerId: changed.box.runnerId,
+        state: changed.box.state,
+        desiredState: changed.box.desiredState,
+        pending: changed.box.pending,
+        autoResume: changed.box.autoResume,
+        autoStop: changed.box.autoStop,
+        updatedAt: new Date(),
+      })
       if (changed.previousState !== changed.box.state)
         this.events?.emit(
           BoxEvents.STATE_UPDATED,

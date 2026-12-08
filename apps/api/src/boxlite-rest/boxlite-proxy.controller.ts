@@ -48,6 +48,7 @@ import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { reportedBoxState } from '../box/utils/box-state.util'
 import { Box } from '../box/entities/box.entity'
 import { Runner } from '../box/entities/runner.entity'
+import { OrganizationService } from '../organization/services/organization.service'
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { RunnerProxyAgents } from './runner-proxy-agents'
@@ -285,6 +286,7 @@ export class BoxliteProxyController {
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
     private readonly proxyAgents: RunnerProxyAgents,
+    private readonly organizationService: OrganizationService,
   ) {}
 
   @All(':boxId/exec')
@@ -742,11 +744,18 @@ export class BoxliteProxyController {
       transfer?: boolean
     },
   ) {
-    const box =
-      opts?.operation === 'box.exec'
-        ? ((await this.boxService.findStartedExecAdmissionById(boxId, authContext.organizationId)) ??
-          (await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)))
-        : await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    let fromExecSnapshot = false
+    const box = await (async (): Promise<Box | null> => {
+      if (opts?.operation !== 'box.exec') return this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+      // Admission hot path: a validated STARTED snapshot answers with one Redis
+      // GET; a miss or an invalid snapshot falls back to the full lookup.
+      const snapshot = await this.boxService.findStartedExecAdmissionById(boxId, authContext.organizationId)
+      if (snapshot) {
+        fromExecSnapshot = true
+        return snapshot
+      }
+      return this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    })()
     if (!box) {
       throw new NotFoundException(`Box ${boxId} not found`)
     }
@@ -792,7 +801,15 @@ export class BoxliteProxyController {
     }
 
     if (policy.autoResume && box.autoResume) {
-      await this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+      if (fromExecSnapshot) {
+        // The snapshot is re-validated on read (org, runner, STARTED/STARTED,
+        // not pending), so there is nothing to start and no state-change lock
+        // to join. Only the suspended gate from ensureStartedForProxy still
+        // applies; the admission check already ran above.
+        this.organizationService.assertOrganizationIsNotSuspended(authContext.organization)
+      } else {
+        await this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+      }
     }
 
     const runner = await this.runnerService.findOne(box.runnerId)

@@ -46,6 +46,7 @@ function makeHarness() {
     findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
   }
   const autoResume = { ensureReady: jest.fn().mockResolvedValue(undefined) }
+  const organizationService = { assertOrganizationIsNotSuspended: jest.fn() }
   const tunnelService = {
     prepare: jest.fn().mockResolvedValue({ isPublic: true, token: null }),
     revoke: jest.fn().mockResolvedValue(undefined),
@@ -57,8 +58,9 @@ function makeHarness() {
     autoResume as never,
     tunnelService as never,
     proxyAgents as never,
+    organizationService as never,
   )
-  return { controller, boxService, runnerService, autoResume, tunnelService, proxyHandler, proxyAgents }
+  return { controller, boxService, runnerService, autoResume, organizationService, tunnelService, proxyHandler, proxyAgents }
 }
 
 describe('BoxliteProxyController', () => {
@@ -159,7 +161,7 @@ describe('BoxliteProxyController', () => {
   it('uses a started exec snapshot without the full Box lookup', async () => {
     const proxyHandler = jest.fn()
     jest.mocked(createProxyMiddleware).mockReturnValue(proxyHandler as never)
-    const { controller, boxService } = makeHarness()
+    const { controller, boxService, autoResume, organizationService } = makeHarness()
     boxService.findStartedExecAdmissionById.mockResolvedValue({
       id: 'snapshot-box',
       organizationId: 'org-1',
@@ -179,9 +181,48 @@ describe('BoxliteProxyController', () => {
 
     expect(boxService.findStartedExecAdmissionById).toHaveBeenCalledWith('snapshot-box', 'org-1')
     expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()
+    // A validated snapshot has nothing to start or wait for: skip the state
+    // change lock and the fresh re-read, keep only the suspended gate.
+    expect(autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(organizationService.assertOrganizationIsNotSuspended).toHaveBeenCalledWith(activeAuth.organization)
     const proxyOptions = jest.mocked(createProxyMiddleware).mock.calls[0][0]
     const pathRewrite = proxyOptions.pathRewrite as (path: string, req: unknown) => string
     expect(pathRewrite('/ignored', req)).toBe('/v1/boxes/snapshot-box/exec')
+  })
+
+  it('still gates a snapshot-hit exec on a suspended organization', async () => {
+    const { controller, boxService, organizationService, proxyHandler } = makeHarness()
+    organizationService.assertOrganizationIsNotSuspended.mockImplementation(() => {
+      throw new ForbiddenException('Organization is suspended')
+    })
+    boxService.findStartedExecAdmissionById.mockResolvedValue({
+      id: 'snapshot-box',
+      organizationId: 'org-1',
+      name: 'my-box',
+      runnerId: 'runner-1',
+      state: 'started',
+      desiredState: 'started',
+      pending: false,
+      autoResume: true,
+      autoStop: 0,
+      updatedAt: Date.now(),
+    })
+
+    await expect(
+      controller.proxyExec(activeAuth as never, 'snapshot-box', { method: 'POST' } as never, new EventEmitter() as never, jest.fn()),
+    ).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN })
+
+    expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
+  it('keeps the auto-resume path for a snapshot miss even on an autoResume box', async () => {
+    const { controller, boxService, autoResume } = makeHarness()
+    boxService.findStartedExecAdmissionById.mockResolvedValue(null)
+
+    await controller.proxyExec(activeAuth as never, 'public-box', { method: 'POST' } as never, new EventEmitter() as never, jest.fn())
+
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('public-box', 'org-1')
+    expect(autoResume.ensureReady).toHaveBeenCalled()
   })
 
   it('marks an admission refusal before auto-resume and dispatch as no-effect', async () => {
