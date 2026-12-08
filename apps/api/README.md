@@ -148,7 +148,9 @@ keyed by key hash, so a runner polling or reporting repeatedly does not re-read 
 key on every request; a cached context is returned before the user-key lookup and is
 never shared across strategy instances. Revoking or rotating a runner key therefore
 takes up to 60 seconds to reach a process that already cached it, and each API
-instance holds its own copy. `ENABLE_RUNNER_AUTH_CACHE=false` bypasses that LRU
+instance holds its own copy. `GET /runners/me` reads the runner row uncached and
+rejects a key that no longer matches, so a key rotated in place never reaches the
+previous key's holder through that window. `ENABLE_RUNNER_AUTH_CACHE=false` bypasses that LRU
 without a redeploy.
 
 `isNestedVirtualizationEnabled` keeps the policy in a 1,000-entry in-process LRU for

@@ -240,6 +240,14 @@ export class RunnerService {
     return RunnerFullDto.fromRunner(runner, region?.regionType)
   }
 
+  /** The row as stored now, for a caller that compares credentials instead of trusting a cached copy. */
+  async findOneFullUncachedOrFail(id: string): Promise<RunnerFullDto> {
+    const runner = await this.findOneUncachedOrFail(id)
+    const region = await this.regionService.findOne(runner.region)
+
+    return RunnerFullDto.fromRunner(runner, region?.regionType)
+  }
+
   async findOneByDomain(domain: string): Promise<Runner | null> {
     return this.runnerRepository.findOneBy({ domain })
   }
