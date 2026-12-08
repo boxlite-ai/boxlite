@@ -52,20 +52,20 @@ function AccountPreference({
   const [optedInAt, setOptedInAt] = useState<string>()
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
-  const writing = useRef(false)
+  const pendingChoice = useRef<boolean | undefined>(undefined)
   const accountQueryKey = ['product-analytics', sub] as const
   const queryKey = [...accountQueryKey, organizationId] as const
   const query = useQuery({
     queryKey,
     queryFn: async ({ signal }): Promise<ConsolePreference> => {
-      const savingAtStart = writing.current
+      const optInPendingAtStart = pendingChoice.current === true
       const http = api.axiosInstance
       const { data } = await http.get<ConsolePreference>(
         '/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent',
         { signal },
       )
-      // A current scoped read replaces the local opt-in once the write has settled.
-      if (!savingAtStart && !writing.current && !signal.aborted) setOptedInAt(undefined)
+      // A read overlapping an opt-in may still reflect the preference before the grant.
+      if (!optInPendingAtStart && pendingChoice.current !== true && !signal.aborted) setOptedInAt(undefined)
       return data
     },
     retry: false,
@@ -81,8 +81,8 @@ function AccountPreference({
   }, [api, sub, allowed, query.isError])
 
   const save = async (next: boolean) => {
-    if (writing.current) return
-    writing.current = true
+    if (pendingChoice.current !== undefined) return
+    pendingChoice.current = next
     setSaving(true)
     setSaveError(null)
     if (next) setOptedInAt(new Date().toISOString())
@@ -110,7 +110,7 @@ function AccountPreference({
       setSaveError('Could not confirm your preference. Check your connection and try again.')
     } finally {
       setSaving(false)
-      writing.current = false
+      pendingChoice.current = undefined
     }
   }
   return (

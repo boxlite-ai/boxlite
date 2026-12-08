@@ -160,6 +160,26 @@ it.each([true, false])('stops local reporting after a scoped denial with persona
   expect(http.post).toHaveBeenCalledTimes(1)
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe(String(allowed))
 })
+it('keeps reporting off when a fresh denial arrives during a failed withdrawal', async () => {
+  await mount()
+  await click('Product analytics', 'switch')
+  await click('Private project name')
+  expect(http.post).toHaveBeenCalledTimes(1)
+
+  const withdrawal = Promise.withResolvers<never>()
+  http.put.mockReturnValueOnce(withdrawal.promise)
+  await click('Product analytics', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
+  http.get.mockResolvedValueOnce({ data: { allowed: true, enabledFrom: null } })
+  await act(async () => {
+    await client.invalidateQueries()
+    await pause()
+  })
+  await act(async () => withdrawal.reject(new Error('network unavailable')))
+  await click('Open private box', 'link')
+
+  expect(http.post).toHaveBeenCalledTimes(1)
+})
 it('keeps analytics off if a user continues without granting consent', async () => {
   await mount()
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
