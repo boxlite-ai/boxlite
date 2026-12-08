@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::stream::BoxStream;
 use parking_lot::RwLock;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +28,9 @@ use crate::event_listener::EventListener;
 #[cfg(target_os = "linux")]
 use crate::fs::BindMountHandle;
 use crate::litebox::copy::CopyOptions;
-use crate::litebox::{BoxConnection, BoxTunnel, SshConfig, SshStatus, TunnelOptions};
+use crate::litebox::{
+    BoxConnection, BoxTunnel, SshConfig, SshStatus, SshUsageBatch, TunnelOptions,
+};
 use crate::lock::{LockGuard, Locker};
 use crate::metrics::{BoxMetrics, BoxMetricsStorage};
 use crate::net::NetworkBackend;
@@ -1929,11 +1932,13 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         BoxImpl::ssh_status(self).await
     }
 
-    async fn ssh_watch_usage(&self) -> BoxliteResult<crate::SshUsageStream> {
+    async fn ssh_watch_usage(
+        &self,
+    ) -> BoxliteResult<BoxStream<'static, BoxliteResult<SshUsageBatch>>> {
         BoxImpl::ssh_watch_usage(self).await
     }
 
-    async fn ssh_take_usage(&self) -> BoxliteResult<crate::SshUsageBatch> {
+    async fn ssh_take_usage(&self) -> BoxliteResult<SshUsageBatch> {
         BoxImpl::ssh_take_usage(self).await
     }
 

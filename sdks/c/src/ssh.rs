@@ -9,7 +9,8 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::raw::c_int;
 
-use boxlite::{SshConfig, SshStatus};
+use boxlite::{BoxliteResult, SshConfig, SshStatus, SshUsageBatch};
+use futures::stream::BoxStream;
 
 use crate::CBoxHandle;
 use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
@@ -22,15 +23,17 @@ use crate::event_queue::{
 /// handler: serde's message can quote the caller's key material.
 const INVALID_CONFIG: &str = "invalid SSH configuration";
 
+type UsageStream = BoxStream<'static, BoxliteResult<SshUsageBatch>>;
+
 // The Go reader issues one next call at a time and drops the reader on cancellation.
 // A pending next owns the stream mutex until its batch has been delivered or aborted.
 pub struct RunnerSshUsageReader {
-    stream: std::sync::Arc<tokio::sync::Mutex<boxlite::SshUsageStream>>,
+    stream: std::sync::Arc<tokio::sync::Mutex<UsageStream>>,
     pending: Option<tokio::task::AbortHandle>,
 }
 
 impl RunnerSshUsageReader {
-    pub(crate) fn new(stream: boxlite::SshUsageStream) -> Self {
+    pub(crate) fn new(stream: UsageStream) -> Self {
         Self {
             stream: std::sync::Arc::new(tokio::sync::Mutex::new(stream)),
             pending: None,
@@ -140,9 +143,7 @@ fn submit_usage_batch(
     handle: &CBoxHandle,
     cb: crate::event_queue::CBoxSshUsageFn,
     user_data: usize,
-    read: impl std::future::Future<Output = boxlite::BoxliteResult<boxlite::SshUsageBatch>>
-    + Send
-    + 'static,
+    read: impl std::future::Future<Output = BoxliteResult<SshUsageBatch>> + Send + 'static,
 ) -> tokio::task::AbortHandle {
     let queue = handle.queue.clone();
     handle

@@ -1333,6 +1333,9 @@ Upgrade all Runners and matching native libraries before enabling fractional cre
 SSH usage collection is disabled by default. Set `BOXLITE_SSH_USAGE_ENABLED=true` to enable
 collection and reporting at Runner startup. The setting applies only to usage telemetry.
 
+The Go adapter is built with the `boxlite_runner` tag. Its private C reader calls
+the hidden Rust method `SshHandle::runner_watch_usage()` and receives a stream of `SshUsageBatch` values.
+
 BoxSync supplies its initial local inventory and subsequent successful snapshots. Runner opens one gRPC subscription per running Cloud box, using its public name for reporting. Repeated snapshots reuse the stream while the native ID, PID and start time match.
 
 The guest first sends buffered authentications and then wakes the stream when new evidence arrives. For example, with 64 idle boxes, 64 subscriptions wait without timed SSH reads. Guest memory holds up to 128 pending events; overflow, contention, a disconnected drain or guest exit can lose evidence.

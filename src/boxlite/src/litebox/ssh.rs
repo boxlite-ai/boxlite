@@ -3,6 +3,7 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use boxlite_shared::{self as proto, BoxliteError, BoxliteResult, constants::ssh::DRAIN_TIMEOUT};
+use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 use super::box_impl::BoxImpl;
@@ -24,9 +25,6 @@ pub struct SshUsageEvent {
     pub id: String,
     pub occurred_at_ms: u64,
 }
-
-#[doc(hidden)]
-pub type SshUsageStream = futures::stream::BoxStream<'static, BoxliteResult<SshUsageBatch>>;
 
 impl TryFrom<proto::SshUsageResponse> for SshUsageBatch {
     type Error = BoxliteError;
@@ -186,7 +184,9 @@ impl SshHandle {
 
     /// Receive accepted authentications from the current guest until shutdown.
     #[doc(hidden)]
-    pub async fn runner_watch_usage(&self) -> BoxliteResult<SshUsageStream> {
+    pub async fn runner_watch_usage(
+        &self,
+    ) -> BoxliteResult<BoxStream<'static, BoxliteResult<SshUsageBatch>>> {
         self.backend.ssh_watch_usage().await
     }
 
@@ -221,7 +221,9 @@ impl SshHandle {
 
 /// Local SSH control policy; `BoxBackend` forwards to these verbatim.
 impl BoxImpl {
-    pub(crate) async fn ssh_watch_usage(&self) -> BoxliteResult<SshUsageStream> {
+    pub(crate) async fn ssh_watch_usage(
+        &self,
+    ) -> BoxliteResult<BoxStream<'static, BoxliteResult<SshUsageBatch>>> {
         use futures::StreamExt;
 
         let stopped = || BoxliteError::Stopped("SSH usage: guest is not running".into());
