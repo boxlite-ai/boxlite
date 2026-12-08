@@ -131,6 +131,7 @@ describe('create box instrumentation contracts', () => {
   it('records create orchestration, event and runner dispatch stages', async () => {
     const createContext = {
       organizationService: { isNestedVirtualizationEnabled: async () => false },
+      organizationBoxLimits: { resolve: async () => ({}) },
       getValidatedOrDefaultRegion: async () => {
         throw new Error('stop after admission starts')
       },
