@@ -157,9 +157,20 @@ the lifecycle lock. The last SDK owner can release the runtime home during
 this wait. Once admitted, the watcher checks the persisted PID and box start
 time before recording the guest exit code.
 
-A temporary persistence failure
-keeps the exit pending with exponential backoff, from 100 ms up to 30 seconds.
-Each attempt checks the run again. Shutdown cancels pending waits and retries.
+The watcher writes the terminal state through a short-lived SQLite connection
+with a zero busy timeout. While another writer holds a transaction, metadata
+queries can read the last committed state and shutdown can release the runtime home.
+
+A temporary write failure keeps the exit pending with exponential backoff from
+100 ms up to 30 seconds. Each attempt checks the run again. Shutdown cancels pending retries.
+
+```text
+Another SQLite connection holds a write transaction when the shim exits.
+Watcher attempts UPDATE → SQLITE_BUSY → releases lifecycle lock and backs off
+  ├─ list_info() while writer holds transaction → reads committed Running
+  ├─ writer rolls back → watcher rechecks run → commits Stopped and guest exit code
+  └─ shutdown during backoff → retry cancelled → last SDK owner drops → home lock released
+```
 
 An explicit `stop()` cancels in-flight SDK operations at teardown entry.
 It releases the exit watcher after committing the terminal state, so a cancelled

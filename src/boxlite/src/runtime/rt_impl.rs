@@ -315,10 +315,11 @@ impl RuntimeImpl {
         // that per-box removal never saw).
         crate::net::socket_path::BoxSockets::sweep_stale();
 
-        let db = Database::open(&layout.db_dir().join("boxlite.db")).map_err(|e| {
+        let db_path = layout.db_path();
+        let db = Database::open(&db_path).map_err(|e| {
             BoxliteError::Storage(format!(
                 "Failed to initialize database at {}: {}",
-                layout.db_dir().join("boxlite.db").display(),
+                db_path.display(),
                 e
             ))
         })?;

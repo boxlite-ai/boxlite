@@ -1000,7 +1000,15 @@ impl BoxImpl {
                 // Box was persisted - sync to DB
                 // Note: If the box was already removed (e.g., by cleanup after init failure),
                 // this will return NotFound. We ignore that error since the box is already gone.
-                match self.runtime.box_manager.save_box(&self.config.id, &state) {
+                let result = match reason {
+                    StopReason::Requested => self.runtime.box_manager.save_box(self.id(), &state),
+                    StopReason::Exited { .. } => crate::db::BoxStore::try_write_exit(
+                        &self.runtime.layout.db_path(),
+                        self.id().as_str(),
+                        &state,
+                    ),
+                };
+                match result {
                     Ok(()) => {}
                     Err(BoxliteError::NotFound(_)) => {
                         tracing::debug!(

@@ -288,3 +288,68 @@ async fn recovered_exit_does_not_wait_for_a_reused_pid() {
     drop(replacement.stdin.take());
     assert!(replacement.wait().await.unwrap().success());
 }
+
+// Wait for the watcher to reach the exit write. The temporary facade is either
+// writing the candidate state or has been dropped after SQLITE_BUSY.
+async fn contend_exit_write(
+    runtime: &SharedRuntimeImpl,
+    id: &BoxID,
+    child: tokio::process::Child,
+) -> rusqlite::Connection {
+    let writer = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let scanned = runtime.sync_state.read().unwrap().active_boxes_by_id[id].clone();
+    drop(child);
+    wait_until(|| {
+        let sync = runtime.sync_state.read().unwrap();
+        sync.active_boxes_by_id.get(id).is_some_and(|weak| {
+            !weak.ptr_eq(&scanned)
+                && weak
+                    .upgrade()
+                    .is_none_or(|bx| bx.state.try_read().is_none())
+        })
+    })
+    .await;
+    writer
+}
+
+#[tokio::test]
+async fn recovered_exit_sqlite_contention_allows_queries_and_retries() {
+    let (runtime, _, _home, id, child) = recover_detached();
+    let writer = contend_exit_write(&runtime, &id, child).await;
+    let query = tokio::time::timeout(Duration::from_secs(2), runtime.list_info()).await;
+    writer.execute_batch("ROLLBACK").unwrap();
+    let row = query
+        .expect("metadata queries must finish while another writer holds the transaction")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        (row.id, row.status, row.exit_code),
+        (id.clone(), BoxStatus::Running, None)
+    );
+    wait_until(|| runtime.box_manager.update_box(&id).unwrap().status == BoxStatus::Stopped).await;
+    assert_eq!(runtime.list_info().await.unwrap()[0].exit_code, Some(7));
+}
+
+#[tokio::test]
+async fn recovered_exit_sqlite_contention_releases_home_on_shutdown() {
+    let (runtime, _, home, id, child) = recover_detached();
+    let writer = contend_exit_write(&runtime, &id, child).await;
+    let sdk = crate::runtime::BoxliteRuntime::from_local(LocalRuntime(runtime));
+    sdk.shutdown(Some(1)).await.unwrap();
+    drop(sdk);
+    // Opening a whole runtime may need to write during startup. Probe its
+    // actual home lock independently of the transaction held by this test.
+    let released = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(lock) = crate::runtime::lock::RuntimeLock::acquire(home.path()) {
+                break lock;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    writer.execute_batch("ROLLBACK").unwrap();
+    released.expect("shutdown and last SDK drop must release the home while SQLite stays locked");
+}
