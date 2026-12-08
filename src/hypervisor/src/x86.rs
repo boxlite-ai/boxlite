@@ -58,6 +58,19 @@ pub struct X86BootRegisters {
     pub idt_limit: u16,
 }
 
+/// Adjusts how a paused x86 VM snapshot is restored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86RestoreOptions {
+    /// Pass `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK`, advancing the restored
+    /// guest clock by the host wall-clock time elapsed since the snapshot.
+    ///
+    /// Defaults to `false`, which restores the saved clock unchanged and keeps
+    /// the guest monotonic clock from jumping after an offline pause. Enabling
+    /// this requires the snapshot to record `KVM_CLOCK_REALTIME` and the host
+    /// to advertise it through `KVM_CAP_ADJUST_CLOCK`.
+    pub clock_realtime: bool,
+}
+
 /// Boot configuration and paused platform-state transfer for an x86 VM.
 pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
     /// Captures VM-global state and starts a snapshot round with all vCPUs and
@@ -74,6 +87,7 @@ pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
 
     /// Restores the VM clock offset after RAM is mapped and before any
     /// [`X86Vcpu::restore_state`] call on the identically configured destination.
+    /// Uses the default [`X86RestoreOptions`], which excludes snapshot downtime.
     /// Discard the destination after any ioctl error: writes are not transactional.
     #[cfg(target_os = "linux")]
     fn restore_before_vcpus(&self, _state: &X86VmState) -> Result<()> {
@@ -81,6 +95,28 @@ pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
             "restore",
             std::io::Error::new(std::io::ErrorKind::Unsupported, "unsupported backend"),
         ))
+    }
+
+    /// Restores the VM clock offset with explicit [`X86RestoreOptions`].
+    ///
+    /// Backends that cannot honor [`X86RestoreOptions::clock_realtime`] report
+    /// Unsupported instead of silently restoring the default clock.
+    #[cfg(target_os = "linux")]
+    fn restore_before_vcpus_with_options(
+        &self,
+        state: &X86VmState,
+        options: X86RestoreOptions,
+    ) -> Result<()> {
+        if options.clock_realtime {
+            return Err(crate::Error::vm_state(
+                "restore",
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "backend cannot restore with clock_realtime",
+                ),
+            ));
+        }
+        self.restore_before_vcpus(state)
     }
 
     /// Restores PIC0, PIC1, IOAPIC and PIT2 after every vCPU has completed
@@ -163,8 +199,9 @@ pub struct X86VmState {
     #[serde(with = "exact_abi_option_serde")]
     pub pit: Option<kvm_bindings::kvm_pit_state2>,
     /// Full GET_CLOCK image: guest nanoseconds (from which SET_CLOCK rebuilds
-    /// the offset), flags, realtime and host TSC correlation. Restore excludes
-    /// snapshot downtime by passing zero flags to SET_CLOCK.
+    /// the offset), flags, realtime and host TSC correlation. The default
+    /// restore passes zero flags to SET_CLOCK and excludes snapshot downtime;
+    /// [`X86RestoreOptions::clock_realtime`] opts into adding it.
     #[serde(with = "exact_abi_serde")]
     pub clock: kvm_bindings::kvm_clock_data,
 }

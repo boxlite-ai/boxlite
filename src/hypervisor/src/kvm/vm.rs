@@ -57,6 +57,31 @@ fn xsave2_size(fd: &VmFd) -> io::Result<usize> {
     parse_xsave2_size(ret, io::Error::last_os_error())
 }
 
+/// Checks that both the snapshot and the host can restore with
+/// `KVM_CLOCK_REALTIME`. `host_mask` is the result of
+/// `KVM_CHECK_EXTENSION(KVM_CAP_ADJUST_CLOCK)`; a negative value is an ioctl
+/// error and a zero realtime bit means the host kernel does not support it.
+fn validate_clock_realtime(snapshot_flags: u32, host_mask: i32) -> io::Result<()> {
+    if snapshot_flags & kvm_bindings::KVM_CLOCK_REALTIME == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot clock state has no KVM_CLOCK_REALTIME; retake it on a host that records realtime",
+        ));
+    }
+    if host_mask < 0 {
+        return Err(io::Error::other(format!(
+            "KVM_CHECK_EXTENSION(KVM_CAP_ADJUST_CLOCK) failed with {host_mask}"
+        )));
+    }
+    if host_mask & kvm_bindings::KVM_CLOCK_REALTIME as i32 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host KVM does not support KVM_CLOCK_REALTIME",
+        ));
+    }
+    Ok(())
+}
+
 /// A checked KVM system handle and the supported CPUID for a prospective VM.
 #[derive(Debug)]
 pub struct PreparedKvm {
@@ -220,11 +245,38 @@ impl KvmVm {
     }
 
     /// Sets the VM clock offset after RAM mapping, before restoring any vCPU.
+    /// Restores the saved clock without adding the time the VM was stopped.
     pub fn restore_before_vcpus(&self, state: &crate::X86VmState) -> Result<()> {
-        // Zero flags exclude suspend time and are accepted by older kernels.
+        self.restore_before_vcpus_with_options(state, crate::X86RestoreOptions::default())
+    }
+
+    /// Sets the VM clock after restoring RAM but before restoring any vCPU.
+    ///
+    /// When `clock_realtime` is enabled, KVM adjusts the restored VM clock
+    /// to account for the time the VM was stopped. This uses the downtime
+    /// saved in `state.clock.realtime`.
+    ///
+    /// The snapshot must include `KVM_CLOCK_REALTIME`, and the host's KVM
+    /// must support this feature through `KVM_CAP_ADJUST_CLOCK`.
+    pub fn restore_before_vcpus_with_options(
+        &self,
+        state: &crate::X86VmState,
+        options: crate::X86RestoreOptions,
+    ) -> Result<()> {
+        let flags = if options.clock_realtime {
+            validate_clock_realtime(
+                state.clock.flags,
+                self.fd.check_extension_int(Cap::AdjustClock),
+            )
+            .map_err(|source| Error::vm_state("restore", source))?;
+            kvm_bindings::KVM_CLOCK_REALTIME
+        } else {
+            // Zero flags exclude suspend time and are accepted by older kernels.
+            0
+        };
         self.fd
             .set_clock(&kvm_clock_data {
-                flags: 0,
+                flags,
                 ..state.clock
             })
             .map_err(|source| Error::vm_state("restore", source.into()))?;
@@ -392,6 +444,14 @@ impl crate::X86Vm for KvmVm {
 
     fn restore_before_vcpus(&self, state: &crate::X86VmState) -> Result<()> {
         Self::restore_before_vcpus(self, state)
+    }
+
+    fn restore_before_vcpus_with_options(
+        &self,
+        state: &crate::X86VmState,
+        options: crate::X86RestoreOptions,
+    ) -> Result<()> {
+        Self::restore_before_vcpus_with_options(self, state, options)
     }
 
     fn restore_after_vcpus(&self, state: &crate::X86VmState) -> Result<()> {
@@ -1483,6 +1543,133 @@ mod tests {
         assert!(
             actual_clock.clock - state.clock.clock
                 < started.elapsed().as_nanos() as u64 + 1_000_000_000
+        );
+    }
+
+    fn snapshot_with_realtime(downtime_ns: u64) -> crate::X86VmState {
+        let mut state = KvmVm::new().unwrap().save_state().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        state.clock.flags |= kvm_bindings::KVM_CLOCK_REALTIME;
+        state.clock.realtime = now - downtime_ns;
+        state
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+    fn restore_with_clock_realtime_advances_the_clock_by_downtime() {
+        const DOWNTIME: u64 = 60 * 1_000_000_000;
+        let state = snapshot_with_realtime(DOWNTIME);
+        let destination = KvmVm::new().unwrap();
+        let host_mask = destination.fd.check_extension_int(Cap::AdjustClock);
+        assert!(
+            host_mask >= 0,
+            "KVM_CHECK_EXTENSION(KVM_CAP_ADJUST_CLOCK) failed: {host_mask}"
+        );
+        // The snapshot always carries the flag, so only host support is in question.
+        if host_mask & kvm_bindings::KVM_CLOCK_REALTIME as i32 == 0 {
+            let error = destination
+                .restore_before_vcpus_with_options(
+                    &state,
+                    crate::X86RestoreOptions {
+                        clock_realtime: true,
+                    },
+                )
+                .unwrap_err();
+            let Error::VmState { source, .. } = error else {
+                panic!("unexpected error: {error:?}");
+            };
+            assert_eq!(source.kind(), io::ErrorKind::Unsupported);
+            eprintln!("skipping clock realtime restore: host KVM lacks KVM_CLOCK_REALTIME");
+            return;
+        }
+        let started = Instant::now();
+        destination
+            .restore_before_vcpus_with_options(
+                &state,
+                crate::X86RestoreOptions {
+                    clock_realtime: true,
+                },
+            )
+            .unwrap();
+        let advanced = destination
+            .fd
+            .get_clock()
+            .unwrap()
+            .clock
+            .saturating_sub(state.clock.clock);
+        assert!(
+            advanced >= DOWNTIME,
+            "clock advanced {advanced} ns, expected at least {DOWNTIME}"
+        );
+        assert!(
+            advanced < DOWNTIME + started.elapsed().as_nanos() as u64 + 1_000_000_000,
+            "clock advanced {advanced} ns, expected close to {DOWNTIME}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+    fn restore_without_clock_realtime_ignores_the_saved_downtime() {
+        const DOWNTIME: u64 = 60 * 1_000_000_000;
+        let state = snapshot_with_realtime(DOWNTIME);
+        let destination = KvmVm::new().unwrap();
+        let started = Instant::now();
+        destination.restore_before_vcpus(&state).unwrap();
+        let advanced = destination
+            .fd
+            .get_clock()
+            .unwrap()
+            .clock
+            .saturating_sub(state.clock.clock);
+        assert!(
+            advanced < started.elapsed().as_nanos() as u64 + 1_000_000_000,
+            "default restore advanced the clock by {advanced} ns"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+    fn restore_with_clock_realtime_requires_the_saved_flag() {
+        let mut state = KvmVm::new().unwrap().save_state().unwrap();
+        state.clock.flags &= !kvm_bindings::KVM_CLOCK_REALTIME;
+        let error = KvmVm::new()
+            .unwrap()
+            .restore_before_vcpus_with_options(
+                &state,
+                crate::X86RestoreOptions {
+                    clock_realtime: true,
+                },
+            )
+            .unwrap_err();
+        let Error::VmState {
+            operation: "restore",
+            source,
+        } = error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::InvalidInput);
+        assert!(source.to_string().contains("KVM_CLOCK_REALTIME"));
+    }
+
+    #[test]
+    fn clock_realtime_validation_distinguishes_snapshot_and_host_support() {
+        let realtime = kvm_bindings::KVM_CLOCK_REALTIME;
+        assert!(validate_clock_realtime(realtime, 0xe).is_ok());
+        assert_eq!(
+            validate_clock_realtime(0, 0xe).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_clock_realtime(realtime, 0).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            validate_clock_realtime(realtime, -1).unwrap_err().kind(),
+            io::ErrorKind::Other
         );
     }
 

@@ -108,7 +108,15 @@ Restore into an identically configured VM with fresh, never-entered vCPUs.
 
 1. Register restored guest RAM with `Vm::map_memory`.
 2. Call `X86Vm::restore_before_vcpus` to set the guest clock in nanoseconds.
-   KVM receives `flags: 0` for kernel compatibility and to exclude snapshot downtime.
+   By default, KVM receives `flags: 0` to maintain kernel compatibility
+   and exclude the time the VM was stopped.
+   When `clock_realtime: true` is enabled in `X86RestoreOptions`,
+   KVM advances the restored clock to account for the time the VM was stopped.
+   This option requires both the snapshot and the host to support
+   `KVM_CLOCK_REALTIME`. BoxLite checks both before restoring the clock
+   and returns a clear error if either check fails.
+   The saved clock is still used as the TSC restore reference, ensuring
+   that the guest TSC and kvmclock advance together during the downtime.
 3. Create the vCPUs and call `X86Vcpu::restore_state` on each owning thread.
    The restored clock anchors the pvclock epoch that KVM writes into guest RAM.
 4. Call `X86Vm::restore_after_vcpus` after all vCPUs are restored. It validates

@@ -26,7 +26,9 @@ pub use arm64::{Arm64BootRegisters, Arm64Vcpu, CpuOnResult};
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
-pub use x86::{X86BootRegisters, X86CpuidEntry, X86Msr, X86Segment, X86Vcpu, X86Vm};
+pub use x86::{
+    X86BootRegisters, X86CpuidEntry, X86Msr, X86RestoreOptions, X86Segment, X86Vcpu, X86Vm,
+};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use x86::{X86IrqchipState, X86VcpuState, X86VmState};
 
