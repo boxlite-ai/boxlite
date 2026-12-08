@@ -708,9 +708,15 @@ let info = mounts
     .await?;
 assert_eq!(info.managed_volume.as_deref(), Some(volume.id.as_str()));
 assert_eq!(info.state, MountState::Mounted);
+// A `sub_path` directory must already exist: create this one through the
+// whole-volume mount before removing it.
+let mut mkdir = litebox
+    .run(boxlite::BoxCommand::new("mkdir").arg("-p").arg("/data/team/backend"))
+    .await?;
+mkdir.wait().await?;
 mounts.remove("/data").await?;
 
-// One directory of the volume, which must already exist.
+// One directory of the volume.
 let info = mounts
     .add(MountOptions {
         source: "".into(),

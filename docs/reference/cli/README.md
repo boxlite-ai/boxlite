@@ -1286,13 +1286,16 @@ boxlite mount rm mybox --box-path /work
 name. Both sources together, or neither, fail during argument parsing.
 `--sub-path SUB_PATH` mounts one directory of `--volume` instead of the whole
 volume. It needs `--volume`, so `--source` with `--sub-path` fails during
-argument parsing. The directory must exist, be relative, and contain neither
-`..` nor a symbolic link; a missing directory fails with `NotFound` and any
-other refused `sub_path` with `InvalidArgument`. A volume mounts at one target
-of a Box: a second mount of it fails with `InvalidState` until the first is
-removed, so mount one of its directories in place of the whole-volume mount:
+argument parsing. The directory must be relative and contain neither `..` nor a
+symbolic link; a malformed one fails with `InvalidArgument`. A missing directory
+fails with `NotFound`, a symbolic link or a non-directory component with
+`InvalidArgument`, and any other filesystem error, such as an unreadable
+directory, with `Storage`. A volume mounts at one target of a Box: a second
+mount of it fails with `InvalidState` until the first is removed, so mount one
+of its directories in place of the whole-volume mount:
 
 ```bash
+boxlite exec mybox -- mkdir -p /data/team/backend
 boxlite mount rm mybox --box-path /data
 boxlite mount add mybox --volume data --sub-path team/backend --target /backend
 ```
