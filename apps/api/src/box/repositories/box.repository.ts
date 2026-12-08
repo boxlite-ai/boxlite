@@ -209,23 +209,31 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     to: BoxCreationAdmission,
     reason?: string,
   ): Promise<Box> {
-    const [rows] = (await this.manager.query(
-      `UPDATE box
-       SET "creationAdmission" = $3,
-           "creationAdmissionReason" = $4,
-           "creationAdmissionUpdatedAt" = now()
-       WHERE id = $1 AND "creationAdmission" = $2
-       RETURNING *`,
-      [id, from, to, reason ?? null],
-    )) as [Record<string, unknown>[], number]
-    if (rows.length !== 1) throw new BoxConflictError()
-    const box = this.manager.create(Box, rows[0])
-    this.boxLookupCacheInvalidationService.invalidate({
-      id: box.id,
-      organizationId: box.organizationId,
-      name: box.name,
+    // The admission writes share the box row with runner callbacks and other
+    // pessimistic writers; a bounded lock wait keeps a stuck transaction from
+    // pinning a pooled connection on this hot path (see the file-head note on
+    // lock timeouts). set_config only spans one connection, so the UPDATE
+    // runs inside the same transaction.
+    return this.manager.transaction(async (manager) => {
+      await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${CREATION_ADMISSION_LOCK_TIMEOUT_MS}ms`])
+      const [rows] = (await manager.query(
+        `UPDATE box
+         SET "creationAdmission" = $3,
+             "creationAdmissionReason" = $4,
+             "creationAdmissionUpdatedAt" = now()
+         WHERE id = $1 AND "creationAdmission" = $2
+         RETURNING *`,
+        [id, from, to, reason ?? null],
+      )) as [Record<string, unknown>[], number]
+      if (rows.length !== 1) throw new BoxConflictError()
+      const box = manager.create(Box, rows[0])
+      this.boxLookupCacheInvalidationService.invalidate({
+        id: box.id,
+        organizationId: box.organizationId,
+        name: box.name,
+      })
+      return box
     })
-    return box
   }
 
   @WithInstrumentation('box.repository_insert')

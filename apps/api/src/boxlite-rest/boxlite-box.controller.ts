@@ -24,6 +24,7 @@ import {
   Optional,
   ForbiddenException,
   HttpException,
+  RequestTimeoutException,
 } from '@nestjs/common'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
@@ -187,9 +188,7 @@ export class BoxliteBoxController {
       void maxCreatedBoxes.catch(() => undefined)
 
       let box = await this.boxService.create(createBoxDto, organization, ctx, {
-        ...(speculativeWork
-          ? { speculativeAdmission: speculativeWork }
-          : { maxCreatedBoxesPromise: maxCreatedBoxes }),
+        ...(speculativeWork ? { speculativeAdmission: speculativeWork } : { maxCreatedBoxesPromise: maxCreatedBoxes }),
         createdBy: authContext.userId,
         onStarted: request?.[ON_BOX_STARTED],
       })
@@ -198,13 +197,26 @@ export class BoxliteBoxController {
 
       if (speculativeWork) {
         const abort = new AbortController()
-        const admission = this.speculativeAdmission!.finalize(box, speculativeWork, {
-          cpu: box.cpu,
-          mem: box.memory,
-          disk: box.disk,
-        }, abort.signal).catch(async (error) => {
+        const admission = this.speculativeAdmission!.finalize(
+          box,
+          speculativeWork,
+          {
+            cpu: box.cpu,
+            mem: box.memory,
+            disk: box.disk,
+          },
+          abort.signal,
+        ).catch(async (error) => {
+          // A startup failure aborts finalize mid-flight, so the rejection can
+          // surface as the waiter's AbortError instead of the cause; keep the
+          // persisted admission reason meaningful either way.
+          const reason =
+            (error as Error | undefined)?.name === 'AbortError' ? 'startup failed before admission completed' : error
+          await this.speculativeAdmission!.reject(box, reason)
+          // Aborting only after reject commits lets Promise.all settle with
+          // the admission error the caller can act on, rather than racing the
+          // waiter's abort.
           abort.abort()
-          await this.speculativeAdmission!.reject(box, error)
           throw error
         })
         const started =
@@ -223,7 +235,11 @@ export class BoxliteBoxController {
                 abort.signal,
               )
         const observedStartup = started.catch((error) => {
-          abort.abort()
+          // A wait timeout is not a startup failure: the box keeps starting
+          // (its image pull outlives the request), so admission stays free to
+          // commit — or expire — behind the failed request. Only a settled
+          // startup failure aborts subsequent admission writes.
+          if (!(error instanceof RequestTimeoutException)) abort.abort()
           throw error
         })
         const [, startedBox] = await Promise.all([admission, observedStartup])

@@ -117,7 +117,7 @@ import {
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
-import { assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
+import { assertWithinKernelLimits, assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
@@ -400,10 +400,15 @@ export class BoxService {
       const disk = createBoxDto.disk ?? DEFAULT_BOX_DISK
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
       // Reject over-limit requests at the boundary (the "security option"
-      // per-box ceilings) rather than persisting out-of-range values.
+      // per-box ceilings) rather than persisting out-of-range values. The
+      // speculative path enforces the kernel ceilings here — constants, no
+      // Commerce read — and leaves the org ceilings to the admission
+      // finalization, which runs after dispatch by design.
       if (!speculative) {
         if (limitsResult.status === 'rejected') throw limitsResult.reason
         assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value as PerBoxLimits)
+      } else {
+        assertWithinKernelLimits(cpu)
       }
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 

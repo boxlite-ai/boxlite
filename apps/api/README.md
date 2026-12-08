@@ -1903,8 +1903,10 @@ REJECTED. Rejection persists before quota release and compensation scheduling.
 
 Compensation coalesces per-Box work, with at most 16 active and 128 queued cleanups
 per API process. PG remains the recovery source after queue overflow or process
-exit. An unfinished CREATE/DESTROY Job blocks cleanup; a settled ERROR with no active Job
-does not remain stranded merely because `pending=true`. A leased ten-second worker
+exit. Any in-flight lifecycle Job blocks cleanup — create, start, checkpoint
+restore, stop, destroy. A rejected Box with no such Job is destroyed whatever its
+state: an intermediate state without a Job is an orphaned dispatch, not work in
+progress. A leased ten-second worker
 expires five-minute-old pending admissions, retries rejected work, and reports the
 true rejected backlog and oldest age. Permanent Runner loss still has no cleanup
 latency guarantee; this mechanism does not claim Runner-local self-destruction.

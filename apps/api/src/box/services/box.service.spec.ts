@@ -11,6 +11,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
+import { PerBoxResourceLimitExceededError } from './per-box-limits'
 import { BoxEvents } from '../constants/box-events.constants'
 import Redis from 'ioredis'
 import { Repository } from 'typeorm'
@@ -554,6 +555,27 @@ describe('BoxService inbound defaults', () => {
       expect.objectContaining({ creationAdmission: 'pending' }),
       undefined,
     )
+  })
+
+  it('rejects a speculative create past the kernel cpu limit before persisting', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise<any>(() => undefined),
+      done: jest.fn(),
+    }
+
+    // The Commerce-resolved ceilings stay in finalize, but the guest kernel
+    // limit is a constant: it must deny the request before anything persists.
+    await expect(
+      service.create(
+        { name: 'speculative-box', cpu: 999, image: 'quay.io/acme/app:v1' } as any,
+        { id: 'org-1' } as any,
+        Context.user(),
+        { speculativeAdmission: work },
+      ),
+    ).rejects.toBeInstanceOf(PerBoxResourceLimitExceededError)
+    expect(boxRepository.insert).not.toHaveBeenCalled()
   })
 
   it('starts nested-policy, region and per-box-limit reads together', async () => {

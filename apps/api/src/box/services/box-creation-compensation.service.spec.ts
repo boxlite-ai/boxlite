@@ -65,6 +65,42 @@ describe('BoxCreationCompensationService', () => {
     expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.DESTROYED, expect.anything())
   })
 
+  it('destroys a rejected Box stranded in an intermediate state with no lifecycle job', async () => {
+    // The dispatch never landed (process exit between persist and dispatch):
+    // no job will ever settle, so waiting on the state would strand the row.
+    const { service, boxRepository, eventEmitter, jobs } = makeService(box(BoxState.UNKNOWN, true))
+    jobs.exists.mockResolvedValue(false)
+
+    await service.request('box-1')
+
+    expect(boxRepository.updateWhere).toHaveBeenCalled()
+    expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.DESTROYED, expect.anything())
+  })
+
+  it('does not destroy a rejected Box whose checkpoint restore job is still in flight', async () => {
+    // Any in-flight lifecycle job owns the transition — including the
+    // IMPORT_CHECKPOINT job a checkpoint restore runs under.
+    const { service, boxRepository, eventEmitter, jobs } = makeService(box(BoxState.RESTORING, true))
+    jobs.exists.mockResolvedValue(true)
+
+    await service.request('box-1')
+
+    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+    expect(eventEmitter.emit).not.toHaveBeenCalled()
+  })
+
+  it('skips the periodic scan while both creation switches are off', async () => {
+    const { service, boxRepository, lock, quota } = makeService()
+    const configService = { get: jest.fn(() => false) }
+    ;(service as any).configService = configService
+    ;(quota as any).enabled = false
+
+    await service.reconcile()
+
+    expect(lock.acquireLease).not.toHaveBeenCalled()
+    expect(boxRepository.findExpiredPendingAdmission).not.toHaveBeenCalled()
+  })
+
   it('reuses the existing destroy lifecycle after CREATE settles', async () => {
     const { service, boxRepository, eventEmitter } = makeService()
 

@@ -106,7 +106,16 @@ export class JobStateHandlerService {
     let needsCompensation = false
 
     try {
-      const box = await this.boxRepository.findOne({ where: { id: boxId } })
+      let box: Box | null
+      try {
+        box = await this.boxRepository.findOne({ where: { id: boxId } })
+      } catch (error) {
+        // The job is terminal and will never call back again, so a failed
+        // read must keep the compensation trigger alive; the compensation's
+        // REJECTED gate filters boxes that were never rejected.
+        needsCompensation = true
+        throw error
+      }
       if (!box) {
         this.logger.warn(`Box ${boxId} not found for CREATE_BOX job ${job.id}`)
         return

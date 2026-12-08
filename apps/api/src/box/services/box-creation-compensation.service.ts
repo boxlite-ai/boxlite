@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { In } from 'typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -6,15 +6,18 @@ import { metrics } from '@opentelemetry/api'
 import { BoxRepository } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
-import { BoxState } from '../enums/box-state.enum'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { RedisLockProvider, withRedisLockLease } from '../common/redis-lock.provider'
 import { Job } from '../entities/job.entity'
 import { JobStatus } from '../enums/job-status.enum'
 import { ResourceType } from '../enums/resource-type.enum'
-import { JobType } from '../enums/job-type.enum'
+import { TypedConfigService } from '../../config/typed-config.service'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
+
+/** Row-lock wait budget for the compensation destroy, mirroring the
+ * repository's own per-statement lock_timeout discipline. */
+const COMPENSATION_LOCK_TIMEOUT_MS = 5000
 
 @Injectable()
 export class BoxCreationCompensationService {
@@ -32,6 +35,7 @@ export class BoxCreationCompensationService {
     private readonly eventEmitter: EventEmitter2,
     private readonly redisLockProvider: RedisLockProvider,
     private readonly creationQuota: BoxCreationQuotaService,
+    @Optional() private readonly configService?: TypedConfigService,
   ) {}
 
   request(boxId: string): Promise<void> {
@@ -75,25 +79,32 @@ export class BoxCreationCompensationService {
       where: {
         resourceType: ResourceType.BOX,
         resourceId: box.id,
-        type: In([JobType.CREATE_BOX, JobType.DESTROY_BOX]),
         status: In([JobStatus.PENDING, JobStatus.IN_PROGRESS]),
       },
     })
-    // An active lifecycle job owns the transition. Once no such job exists,
-    // pending=true alone must not strand a rejected ERROR Box forever.
+    // Any in-flight lifecycle job owns the box's transition — create, start,
+    // checkpoint restore, stop, destroy — so compensation waits for it to
+    // settle. With no job at all, an intermediate state is an orphaned
+    // transition (dispatch lost to a process exit or a failed dispatch): the
+    // rejection stands and the box must be destroyed rather than waited on.
     if (activeJob) return
-    if ([BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING, BoxState.RESTORING].includes(box.state)) return
-    if (![BoxState.STARTED, BoxState.STOPPED, BoxState.ERROR, BoxState.ARCHIVED].includes(box.state)) return
 
     const updated = await this.boxRepository.updateWhere(box.id, {
       updateData: Box.getSoftDeleteUpdate(box),
       whereCondition: { pending: box.pending, state: box.state },
+      lockTimeoutMs: COMPENSATION_LOCK_TIMEOUT_MS,
     })
     this.eventEmitter.emit(BoxEvents.DESTROYED, new BoxDestroyedEvent(updated))
   }
 
   @Cron(CronExpression.EVERY_10_SECONDS, { name: 'box-creation-compensation', waitForCompletion: true })
   async reconcile(): Promise<void> {
+    // The rollout contract drains pending/rejected work before the switches
+    // are turned off, so with both off there is nothing this worker may act on.
+    if (this.configService) {
+      const speculativeEnabled = this.configService.get('boxCreationSpeculativeCreate.enabled') === true
+      if (!speculativeEnabled && !this.creationQuota.enabled) return
+    }
     const lease = await this.redisLockProvider.acquireLease('box-creation-compensation', 60)
     if (!lease) return
     await withRedisLockLease(lease, async (signal) => {

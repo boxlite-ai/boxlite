@@ -45,3 +45,18 @@ export function assertWithinPerBoxLimits(cpu: number, memoryGb: number, diskGb: 
     throw new PerBoxResourceLimitExceededError(`Requested resources exceed per-box limits: ${violations.join('; ')}`)
   }
 }
+
+/**
+ * The kernel share of the per-box ceilings. These hold without the org's
+ * Commerce-resolved limits, so the speculative path can enforce them ahead of
+ * persistence without waiting for that resolution — the org ceilings stay in
+ * the admission finalization.
+ */
+export function assertWithinKernelLimits(cpu: number): void {
+  if (cpu > MAX_CPU_PER_BOX) {
+    throw new PerBoxResourceLimitExceededError(
+      `Requested resources exceed per-box limits: cpu ${cpu} exceeds the guest kernel limit of ${MAX_CPU_PER_BOX}`,
+    )
+  }
+  assertCpuAllocation(cpu)
+}

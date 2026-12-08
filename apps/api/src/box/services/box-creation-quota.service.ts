@@ -9,7 +9,7 @@ import { Injectable, Logger } from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { Redis } from 'ioredis'
-import { DataSource, EntityManager, In, Not } from 'typeorm'
+import { DataSource, EntityManager, In, MoreThan, Not } from 'typeorm'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
@@ -271,16 +271,27 @@ export class BoxCreationQuotaService {
     signal?.throwIfAborted()
     const startedAt = Date.now()
     const boxRepository = this.dataSource.getRepository(Box)
-    const activeBoxes = await boxRepository.find({
-      where: {
-        organizationId,
-        state: Not(In(BOX_CREATION_LIMIT_EXCLUDED_STATES)),
-        creationAdmission: BoxCreationAdmission.ADMITTED,
-      },
-      select: { id: true },
-      order: { id: 'ASC' },
-    })
-    const activeIds = new Set(activeBoxes.map((box) => box.id))
+    // Keyset pagination keeps a huge organization from materializing its
+    // whole active-box id list in one unbounded query.
+    const activeIds = new Set<string>()
+    let afterId: string | undefined
+    for (;;) {
+      signal?.throwIfAborted()
+      const page = await boxRepository.find({
+        where: {
+          organizationId,
+          state: Not(In(BOX_CREATION_LIMIT_EXCLUDED_STATES)),
+          creationAdmission: BoxCreationAdmission.ADMITTED,
+          ...(afterId ? { id: MoreThan(afterId) } : {}),
+        },
+        select: { id: true },
+        order: { id: 'ASC' },
+        take: RECONCILE_BATCH_SIZE,
+      })
+      for (const box of page) activeIds.add(box.id)
+      if (page.length < RECONCILE_BATCH_SIZE) break
+      afterId = page[page.length - 1].id
+    }
     const ids = Array.from(activeIds)
     for (let offset = 0; offset < ids.length; offset += RECONCILE_BATCH_SIZE) {
       const batch = ids.slice(offset, offset + RECONCILE_BATCH_SIZE)
@@ -405,9 +416,7 @@ export class BoxCreationQuotaService {
     // Another replica owns the repair. Keep scheduled dirty work for the next
     // pass; initialization callers still recheck admission after this attempt.
     if (!lease) return false
-    await withRedisLockLease(lease, (signal) =>
-      this.reconcileOrganization(organizationId, signal, lease.fencingToken),
-    )
+    await withRedisLockLease(lease, (signal) => this.reconcileOrganization(organizationId, signal, lease.fencingToken))
     return true
   }
 

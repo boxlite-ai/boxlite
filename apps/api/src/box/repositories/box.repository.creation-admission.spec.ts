@@ -6,8 +6,12 @@ describe('BoxRepository creation admission', () => {
     const query = jest.fn().mockResolvedValue([rows, rows.length])
     const repository = Object.create(BoxRepository.prototype) as BoxRepository
     const create = jest.fn((_entity, value) => value)
+    const manager: Record<string, any> = { query, create }
+    // set_config and the UPDATE must share one transaction/connection for the
+    // lock_timeout to apply; the production code wraps them in one.
+    manager.transaction = (callback: (transactionalManager: any) => unknown) => callback(manager)
     Object.assign(repository as any, {
-      repository: { manager: { query, create } },
+      repository: { manager },
       boxLookupCacheInvalidationService: { invalidate: jest.fn() },
     })
     return { repository, query }
@@ -19,7 +23,10 @@ describe('BoxRepository creation admission', () => {
     const updated = await repository.transitionCreationAdmission('box-1', 'pending' as any, 'admitted' as any)
 
     expect(updated).toMatchObject({ id: 'box-1', creationAdmission: 'admitted' })
-    const [sql, parameters] = query.mock.calls[0]
+    const [lockSql, lockParameters] = query.mock.calls[0]
+    expect(lockSql).toContain('set_config')
+    expect(lockParameters).toEqual(['5000ms'])
+    const [sql, parameters] = query.mock.calls[1]
     expect(sql).toContain('WHERE id = $1 AND "creationAdmission" = $2')
     expect(sql).not.toContain('"state" =')
     expect(parameters).toEqual(['box-1', 'pending', 'admitted', null])

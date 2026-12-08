@@ -4,6 +4,7 @@
  */
 
 import { BoxliteBoxController } from './boxlite-box.controller'
+import { RequestTimeoutException } from '@nestjs/common'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.error'
 import { Context } from '../common/context/context'
@@ -144,9 +145,42 @@ describe('BoxliteBoxController creation limit', () => {
 
     await expect(
       controller.createBox(authContext as never, { image: 'boxlite/base' } as never, Context.user()),
-    ).rejects.toBeInstanceOf(Error)
+    ).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
     expect(speculativeAdmission.reject).toHaveBeenCalledWith(creatingBox, failure)
     expect(boxStateWaiter.waitForStarted.mock.calls[0][4].aborted).toBe(true)
+  })
+
+  it('lets deferred admission commit behind a startup wait timeout', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    let admissionSignal: AbortSignal | undefined
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn((_box, _work, _requested, signal) => {
+        admissionSignal = signal
+        return new Promise(() => undefined)
+      }),
+      reject: jest.fn(),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
+    boxStateWaiter.waitForStarted.mockRejectedValue(
+      new RequestTimeoutException('Timed out waiting for box box-1 to reach STARTED'),
+    )
+
+    // The wait timing out is an observation failure, not a startup failure:
+    // the box keeps starting, so the request fails but admission stays free
+    // to commit (or expire) on its own.
+    await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBeInstanceOf(
+      RequestTimeoutException,
+    )
+    expect(admissionSignal?.aborted).toBe(false)
+    expect(speculativeAdmission.reject).not.toHaveBeenCalled()
+    expect(work.done).toHaveBeenCalledTimes(1)
   })
 
   it('aborts deferred admission and releases capacity when startup fails', async () => {
