@@ -1274,8 +1274,8 @@ Back actions. Check card status, Explore with BoxLite and Start quickstart also 
 The organization ID is the `organization` group. Selecting **Product analytics** starts Console submission
 for new clicks and pageviews in the current scope. Pageviews from before the selection are excluded.
 
-Saving the selection updates the personal preference without an additional GET. A failed opt-in clears
-the local selection, and a fresh scoped consent response takes precedence once the opt-in write has settled.
+Saving the selection updates the personal preference without an additional GET.
+A fresh scoped consent response takes precedence once the opt-in write has settled.
 The API checks the saved user and creator grants against each event's original timestamp before delivery.
 
 ### Signup attribution

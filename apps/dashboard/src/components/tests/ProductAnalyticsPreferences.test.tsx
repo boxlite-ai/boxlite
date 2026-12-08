@@ -7,7 +7,7 @@ import { MemoryRouter, Link } from 'react-router-dom'
 import { getByRole, queryByRole } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProductAnalyticsProvider, ProductAnalyticsSettings } from '../ProductAnalyticsPreferences'
-import { captureSignupEntry } from '@/lib/signup-attribution'
+import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
 import { recordConsoleOnboardingStep, recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
@@ -89,6 +89,7 @@ afterEach(async () => {
   client.clear()
   host.remove()
   localStorage.clear()
+  clearSignupSource()
 })
 it('starts off, ignores the old browser choice, and sends only subsequent sanitized activity', async () => {
   localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: true }))
@@ -123,7 +124,7 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(4)
 })
-it('tracks navigation during a pending opt-in without replaying the open page and stops on failure', async () => {
+it('keeps reporting after a failed opt-in without replaying the open page', async () => {
   await mount()
   const grant = Promise.withResolvers<never>()
   http.put.mockReturnValueOnce(grant.promise)
@@ -139,8 +140,8 @@ it('tracks navigation during a pending opt-in without replaying the open page an
 
   await act(async () => grant.reject(new Error('network unavailable')))
   await click('Private project name')
-  expect(http.post).toHaveBeenCalledTimes(2)
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
+  expect(http.post).toHaveBeenCalledTimes(3)
+  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
 })
 it.each([true, false])('stops local reporting after a scoped denial with personal consent %s', async (allowed) => {
   await mount()
@@ -339,9 +340,11 @@ it('sends a pending signup source only after the Settings grant is saved', async
   http.put.mockRejectedValueOnce(new Error('offline'))
   await click('Product analytics', 'switch')
   expect(claims()).toHaveLength(0)
-  await click('Product analytics', 'switch')
+  await click('Retry save')
   expect(claims()).toHaveLength(1)
   expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: true, version: 1 })
+  expect(http.get).toHaveBeenCalledTimes(1)
 })
 
 it('sends one onboarding event per tagged Quickstart interaction', async () => {
