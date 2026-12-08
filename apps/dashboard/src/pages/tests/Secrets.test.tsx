@@ -162,6 +162,30 @@ describe('organization secrets', () => {
     click(button('Create secret'))
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })
+  it.each(['test2 ', ' test2', 'two words', 'tab\tname', 'name\u200b', 'api.key', '密钥', 'x'.repeat(65)])(
+    'blocks the invalid secret name %j before posting',
+    async (name) => {
+      session.read = false
+      respond = () => reply(201, { id: original.id })
+      render()
+      fillSecret()
+      input('Name', name)
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByLabelText('Name').matches(':invalid')).toBe(true)
+    },
+  )
+  it.each(['0', 'GitHub_key-2'.padEnd(64, 'x')])('posts the allowed secret name %j verbatim', async (name) => {
+    session.read = false
+    respond = () => reply(201, { id: original.id, name })
+    render()
+    fillSecret()
+    input('Name', name)
+    submit()
+    await screen.findByText('Secret created.')
+    expect(requests).toHaveLength(1)
+    expect(JSON.parse(requests[0].data).name).toBe(name)
+  })
   it.each([
     [400, /check the secret fields/i],
     [403, /permission to perform/i],

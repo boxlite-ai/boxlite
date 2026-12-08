@@ -53,8 +53,11 @@ export function CreateSecretDialog({ onClose, onCreate, busy, error }: Props) {
           <form id="create-secret" className="grid gap-4" onSubmit={submit} autoComplete="off">
             <label>
               Name
-              <Input name="name" required />
+              <Input name="name" required pattern="[A-Za-z0-9_\-]{1,64}" aria-describedby="secret-name-hint" />
             </label>
+            <small id="secret-name-hint" className="-mt-3 text-muted-foreground">
+              Use 1–64 characters (A–Z, a–z, 0–9, - or _).
+            </small>
             <label>
               Secret value
               <Input type="password" name="value" autoComplete="new-password" required />

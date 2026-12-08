@@ -1789,8 +1789,11 @@ Open **Infrastructure → Secrets** to manage credentials for the selected organ
 Members with `read:secrets` can page through names and allowed hosts. Expand a row for
 its immutable ID, request header templates and guest placeholder.
 
-With `write:secrets`, choose **Create secret**, enter the value in the masked field
-and supply at least one host and one header. For example, a template of
+With `write:secrets`, choose **Create secret**. Give it a name of 1–64 ASCII
+letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
+asks you to correct spaces anywhere in the name before submitting.
+
+Enter the value in the masked field and supply at least one host and one header. For example, a template of
 `Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
 Each template takes one literal `{value}`.
 
