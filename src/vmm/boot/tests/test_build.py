@@ -97,7 +97,7 @@ class BootBuildContract(unittest.TestCase):
         self.env = {"PATH": str(self.bin), "TMPDIR": str(self.tmp), "BOOT_TEST_FIXTURE": str(self.fixture)}
 
     def run_build(self, *args, mode="", expected=0):
-        result = subprocess.run(["/bin/bash", str(self.script), "--jobs", "2", *args], cwd=self.repo,
+        result = subprocess.run(["bash", str(self.script), "--jobs", "2", *args], cwd=self.repo,
                                 env={**self.env, "BOOT_TEST_MODE": mode}, text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
