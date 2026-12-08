@@ -65,6 +65,7 @@ func NewApiServer(config ApiServerConfig) *ApiServer {
 		enableTLS:            config.EnableTLS,
 		logRequests:          config.LogRequests,
 		directCreateExecutor: config.DirectCreateExecutor,
+		listening:            make(chan struct{}),
 	}
 }
 
@@ -79,6 +80,14 @@ type ApiServer struct {
 	router               *gin.Engine
 	logRequests          bool
 	directCreateExecutor controllers.DirectCreateExecutor
+	listening            chan struct{}
+}
+
+// Ready closes when the HTTP listener is bound. The poller waits on it before
+// its startup IN_PROGRESS replay so a direct dispatch accepted during startup
+// registers in the shared job dedupe cache before the replay can see the job.
+func (a *ApiServer) Ready() <-chan struct{} {
+	return a.listening
 }
 
 func (a *ApiServer) Start(ctx context.Context) error {
@@ -180,6 +189,8 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Bound before Serve: everything after this point is reachable from clients.
+	close(a.listening)
 
 	errChan := make(chan error)
 	go func() {

@@ -1007,11 +1007,14 @@ callback was confirmed does nothing; if confirmation failed, it retries only the
 status/result/error callback. Entries do not retain the job or its secret payload. A full
 cache with no evictable completed entry rejects new direct work with 503. This is
 process-local duplicate suppression, not persistent execution storage: after a restart the
-existing `IN_PROGRESS` ListJobs replay and runtime GetOrCreate remain the recovery mechanism,
-and the PENDING poller and startup replay still enter through the ordinary Executor path.
-Once shutdown has begun the route answers 503 without registering the job, because the
-HTTP listener outlives the poller's intake and a direct request must not start native work
-while the runtime is going down.
+existing `IN_PROGRESS` ListJobs replay and runtime GetOrCreate remain the recovery
+mechanism, and the PENDING poller still enters through the ordinary Executor path. The
+startup replay registers through the same cache, and the HTTP listener binds before the
+replay begins, so a dispatch the intake accepted during startup is never re-executed or
+secret-killed by the replay; a replayed job the intake never saw runs through the ordinary
+Executor path. Once shutdown has begun the route answers 503 without registering the job,
+because the HTTP listener outlives the poller's intake and a direct request must not start
+native work while the runtime is going down.
 
 #### Secret credentials on CREATE_BOX
 

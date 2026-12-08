@@ -314,7 +314,12 @@ import { BoxEvents } from '../constants/box-events.constants'
     try {
       const address = server.address() as AddressInfo
       const lpush = jest.fn()
-      const jobs = new JobService(db.getRepository(Job), { lpush } as any, {} as any)
+      const jobs = new JobService(
+        db.getRepository(Job),
+        {} as any,
+        { lpush } as any,
+        { handleJobCompletion: jest.fn().mockResolvedValue(undefined) } as any,
+      )
       const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
       Object.assign(adapter, {
         config: {
@@ -356,7 +361,12 @@ import { BoxEvents } from '../constants/box-events.constants'
   })
 
   async function directAdapter(port: number, lpush: jest.Mock) {
-    const jobs = new JobService(db.getRepository(Job), { lpush } as any, {} as any)
+    const jobs = new JobService(
+      db.getRepository(Job),
+      {} as any,
+      { lpush } as any,
+      { handleJobCompletion: jest.fn().mockResolvedValue(undefined) } as any,
+    )
     const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
     Object.assign(adapter, {
       config: { get: (key: string) => key === 'runnerDirectCreate.enabled' },
@@ -386,11 +396,29 @@ import { BoxEvents } from '../constants/box-events.constants'
     }
   }
 
-  it('fails a rejected direct job at once so the Box slot is released when the Runner answers 503', async () => {
+  it('returns a direct job to PENDING for the long-poll chain when the Runner answers 503', async () => {
     await withRunnerServer(
       (_request, response) => response.writeHead(503).end(),
       async (adapter, lpush) => {
-        await expect(adapter.createBox(box, 'base')).rejects.toThrow('Direct CREATE_BOX dispatch failed')
+        // The Runner refuses new work without registering the job, so the create
+        // resolves and the long-poll chain takes the job over.
+        await expect(adapter.createBox(box, 'base')).resolves.toBeUndefined()
+
+        expect(await db.getRepository(Job).findOneByOrFail({ resourceId: box.id })).toEqual(
+          expect.objectContaining({ status: JobStatus.PENDING, startedAt: null }),
+        )
+        expect(lpush).toHaveBeenCalledTimes(1)
+      },
+    )
+  })
+
+  it('fails a genuinely rejected direct job at once so the Box slot is released', async () => {
+    await withRunnerServer(
+      (_request, response) => response.writeHead(500).end(),
+      async (adapter, lpush) => {
+        const error = await adapter.createBox(box, 'base').catch((e: unknown) => e)
+        // The error reaches the tenant-visible box error reason: no internal ids.
+        expect((error as Error).message).toBe('Direct CREATE_BOX dispatch rejected by the runner')
 
         // The Runner answered, so it provably did not accept the job: normal completion
         // handling fails it immediately instead of leaving it to the stale-job sweep.
@@ -399,7 +427,7 @@ import { BoxEvents } from '../constants/box-events.constants'
             status: JobStatus.FAILED,
             startedAt: expect.any(Date),
             completedAt: expect.any(Date),
-            errorMessage: 'Runner returned HTTP 503',
+            errorMessage: 'Runner returned HTTP 500',
           }),
         )
         expect(await db.getRepository(Job).count()).toBe(1)
@@ -414,7 +442,7 @@ import { BoxEvents } from '../constants/box-events.constants'
     await withRunnerServer(
       (request) => request.socket.destroy(),
       async (adapter, lpush) => {
-        await expect(adapter.createBox(box, 'base')).rejects.toThrow('Direct CREATE_BOX dispatch failed')
+        await expect(adapter.createBox(box, 'base')).resolves.toBeUndefined()
 
         expect(await db.getRepository(Job).findOneByOrFail({ resourceId: box.id })).toEqual(
           expect.objectContaining({ status: JobStatus.IN_PROGRESS, startedAt: expect.any(Date), completedAt: null }),

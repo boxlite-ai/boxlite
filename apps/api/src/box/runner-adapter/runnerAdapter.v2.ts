@@ -27,25 +27,37 @@ import { RunnerState } from '../enums/runner-state.enum'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 /**
- * Connection-establishment failures: the HTTP exchange never started, so the runner
- * provably holds no state for the job and the long-poll chain can take it over safely.
- * Response-phase failures (ECONNABORTED request timeout, ECONNRESET) stay ambiguous —
- * the runner may already be executing, and the polled path does not deduplicate by job
- * ID, so requeueing them could start the work twice.
+ * Failures that provably never reached a direct-create intake that accepted the
+ * job: the HTTP exchange never started (connection refused/unresolvable/
+ * unroutable, failed TLS handshake or certificate verification), or the runner
+ * answered 404 or 503 — the intake answers 404 only when the route does not
+ * exist and 503 only when it refuses new work (stopping, capacity), so no
+ * intake registered the job. In all of these the long-poll chain can take the
+ * job over safely. Response-phase failures (ECONNABORTED request timeout,
+ * ECONNRESET) and gateway 502/504 stay ambiguous — the runner may already be
+ * executing, and the polled path does not deduplicate by job ID, so
+ * requeueing them could start the work twice.
  */
-const DIRECT_CREATE_UNREACHABLE_CODES = new Set([
+const DIRECT_CREATE_FALLBACK_CODES = new Set([
   'ECONNREFUSED',
   'ENOTFOUND',
   'EAI_AGAIN',
   'EHOSTUNREACH',
   'ENETUNREACH',
   'EPROTO',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
 ])
+
+const DIRECT_CREATE_FALLBACK_STATUSES = new Set([404, 503])
 
 type DirectCreateDispatchOutcome =
   | { kind: 'accepted' }
   | { kind: 'rejected'; message: string; cause: unknown }
-  | { kind: 'unreachable'; code: string; message: string; cause: unknown }
+  | { kind: 'fallback'; code: string; message: string; cause: unknown }
   | { kind: 'unknown'; cause: unknown }
 
 /**
@@ -224,19 +236,23 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   }
 
   /**
-   * Posts a fresh CREATE_BOX to the runner. A rejection the runner answered — a status
-   * other than 202 — fails the job through normal completion handling, which frees the
-   * box's incomplete-job slot at once. A connection that could never be established is
-   * a network failure the runner provably saw nothing of: the job falls back to the
-   * long-poll chain with a warn log. A timeout or reset after the request left this
-   * process is ambiguous — the runner may already be executing, and the polled path
-   * does not deduplicate by job ID — so the job stays IN_PROGRESS for the stale-job
-   * sweep or runner recovery.
+   * Posts a fresh CREATE_BOX to the runner. A rejection the runner answered — a
+   * status other than 202, 404, and 503 — fails the job through normal completion
+   * handling, which frees the box's incomplete-job slot at once; the error thrown to
+   * the caller carries no internal identifiers because the box error reason is
+   * tenant-visible. A fallback failure — the connection never established, a failed
+   * TLS handshake or certificate verification, or the runner answering 404 or 503 —
+   * provably left no intake behind: the job returns to PENDING for the long-poll
+   * chain. A timeout, reset, or gateway 502/504 after the request left this process
+   * is ambiguous — the runner may already be executing, and the polled path does not
+   * deduplicate by job ID — so the job stays IN_PROGRESS for the stale-job sweep or
+   * runner recovery and this method resolves without failing the Box, which then
+   * advances to CREATING and converges through the callback or the sweep.
    */
   private async dispatchDirectCreate(job: Job): Promise<void> {
     const outcome = await this.postDirectCreate(job)
     if (outcome.kind === 'accepted') return
-    if (outcome.kind === 'unreachable') {
+    if (outcome.kind === 'fallback') {
       const requeued = await this.jobService
         .requeueDirectCreateJob(job.id, this.runner.id)
         .catch((error) => {
@@ -248,14 +264,24 @@ export class RunnerAdapterV2 implements RunnerAdapter {
               code: outcome.code,
               err: error,
             },
-            `Could not requeue the unreachable job ${job.id}`,
+            `Could not requeue the job ${job.id}`,
           )
           return false
         })
       if (!requeued) {
-        throw new Error(`Direct CREATE_BOX dispatch failed for job ${job.id} on runner ${this.runner.id}`, {
-          cause: outcome.cause,
-        })
+        // The job left IN_PROGRESS underneath us — a terminal transition already
+        // ran, or the sweep owns it now. Do not fail the Box this create is
+        // about to advance to CREATING.
+        this.logger.warn(
+          {
+            event: 'box.direct_create_fallback',
+            jobId: job.id,
+            runnerId: this.runner.id,
+            code: outcome.code,
+          },
+          `Direct CREATE_BOX ${job.id} could not return to PENDING; leaving it to the callback or sweep`,
+        )
+        return
       }
       this.logger.warn(
         {
@@ -264,19 +290,40 @@ export class RunnerAdapterV2 implements RunnerAdapter {
           runnerId: this.runner.id,
           code: outcome.code,
         },
-        `Direct CREATE_BOX unreachable; job ${job.id} fell back to the long-poll chain`,
+        `Direct CREATE_BOX dispatch fell back to the long-poll chain for job ${job.id}`,
       )
-      await this.jobService.notifyRunner(job.runnerId, job.id)
+      // The PENDING row alone is enough: the next poll claims it from the
+      // database even without the Redis wake-up.
+      await this.jobService.notifyRunner(job.runnerId, job.id).catch((error) => {
+        this.logger.warn(
+          {
+            event: 'box.direct_create_fallback',
+            jobId: job.id,
+            runnerId: this.runner.id,
+            err: error,
+          },
+          `Could not notify the runner about the requeued job ${job.id}`,
+        )
+      })
       return
     }
     if (outcome.kind === 'rejected') {
       await this.jobService
         .updateJobStatus(job.id, JobStatus.FAILED, outcome.message)
         .catch((error) => this.logger.warn(`Could not fail the unaccepted job ${job.id}: ${error}`))
+      throw new Error('Direct CREATE_BOX dispatch rejected by the runner', { cause: outcome.cause })
     }
-    throw new Error(`Direct CREATE_BOX dispatch failed for job ${job.id} on runner ${this.runner.id}`, {
-      cause: outcome.cause,
-    })
+    // Ambiguous outcome: the runner may already be executing the job, so it
+    // must stay IN_PROGRESS and neither the job nor the Box is failed here.
+    this.logger.warn(
+      {
+        event: 'box.direct_create_unknown',
+        jobId: job.id,
+        runnerId: this.runner.id,
+        err: outcome.cause,
+      },
+      `Direct CREATE_BOX dispatch outcome unknown; job ${job.id} stays IN_PROGRESS for the sweep or callback`,
+    )
   }
 
   private async postDirectCreate(job: Job): Promise<DirectCreateDispatchOutcome> {
@@ -290,20 +337,38 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         },
       )
       if (response.status === 202) return { kind: 'accepted' }
-      const message = `Runner returned HTTP ${response.status}`
-      return { kind: 'rejected', message, cause: new Error(message) }
+      return this.httpOutcome(response.status)
     } catch (error) {
       if (axios.isAxiosError(error) && error.response !== undefined) {
-        const message = `Runner returned HTTP ${error.response.status}`
-        return { kind: 'rejected', message, cause: error }
+        return this.httpOutcome(error.response.status, error)
       }
       const code = axios.isAxiosError(error) ? (error.code ?? '') : ''
-      if (DIRECT_CREATE_UNREACHABLE_CODES.has(code)) {
+      if (DIRECT_CREATE_FALLBACK_CODES.has(code)) {
         const message = `Runner unreachable (${code})`
-        return { kind: 'unreachable', code, message, cause: error }
+        return { kind: 'fallback', code, message, cause: error }
       }
       return { kind: 'unknown', cause: error }
     }
+  }
+
+  /**
+   * Classifies an answered status. The direct-create intake never leaves work
+   * behind when it answers 404 (route missing, e.g. a rolled-back binary) or 503
+   * (stopping, capacity), so those fall back to the long-poll chain. A 502 or
+   * 504 can only come from a proxy answering while the runner is already
+   * executing, so it stays ambiguous. Every other status is a rejection the
+   * runner itself produced.
+   */
+  private httpOutcome(status: number, cause?: unknown): DirectCreateDispatchOutcome {
+    if (DIRECT_CREATE_FALLBACK_STATUSES.has(status)) {
+      const message = `Runner answered HTTP ${status}`
+      return { kind: 'fallback', code: `HTTP_${status}`, message, cause: cause ?? new Error(message) }
+    }
+    if (status === 502 || status === 504) {
+      return { kind: 'unknown', cause: cause ?? new Error(`Gateway answered HTTP ${status}`) }
+    }
+    const message = `Runner returned HTTP ${status}`
+    return { kind: 'rejected', message, cause: cause ?? new Error(message) }
   }
 
   @WithInstrumentation('box.runner_create_dispatch')

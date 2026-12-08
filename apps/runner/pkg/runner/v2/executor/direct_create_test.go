@@ -301,3 +301,68 @@ func TestDirectCreateRefusesNewWorkOnceShutdownHasBegun(t *testing.T) {
 		t.Fatalf("a refused dispatch still reported: %#v", h.reported)
 	}
 }
+
+func TestDirectCreateStartupReplaySkipsAJobTheIntakeAccepted(t *testing.T) {
+	h := newHarness(t, nil)
+	backend := &directCreateBackend{fakeBackend: h.backend, started: make(chan struct{}), release: make(chan struct{})}
+	h.executor.backend = backend
+	job := directCreateJob()
+
+	// The intake accepts the job before the startup replay lists it.
+	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-backend.started:
+	case <-time.After(time.Second):
+		t.Fatal("CREATE_BOX did not start")
+	}
+
+	// The replay shares the dedupe cache: a job the intake accepted must not
+	// run a second native Create or re-report while it is still running.
+	h.executor.Recover(context.Background(), job)
+	close(backend.release)
+	waitDirectReports(t, h, 1)
+	time.Sleep(30 * time.Millisecond)
+
+	if got := backend.calls.Load(); got != 1 {
+		t.Fatalf("native Create calls after replay = %d, want 1", got)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.reported) != 1 {
+		t.Fatalf("callbacks after replay of a running job = %d, want 1", len(h.reported))
+	}
+}
+
+func TestDirectCreateIntakeSkipsAJobTheStartupReplayRegistered(t *testing.T) {
+	h := newHarness(t, nil)
+	backend := &directCreateBackend{fakeBackend: h.backend, started: make(chan struct{}), release: make(chan struct{})}
+	h.executor.backend = backend
+	job := directCreateJob()
+
+	// The replay registers the job first (it was listed as IN_PROGRESS at
+	// startup), and a duplicate dispatch must not execute it again.
+	h.executor.Recover(context.Background(), job)
+	select {
+	case <-backend.started:
+	case <-time.After(time.Second):
+		t.Fatal("CREATE_BOX did not start from the replay")
+	}
+
+	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	close(backend.release)
+	waitDirectReports(t, h, 1)
+	time.Sleep(30 * time.Millisecond)
+
+	if got := backend.calls.Load(); got != 1 {
+		t.Fatalf("native Create calls after duplicate dispatch = %d, want 1", got)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.reported) != 1 {
+		t.Fatalf("callbacks after duplicate dispatch = %d, want 1", len(h.reported))
+	}
+}

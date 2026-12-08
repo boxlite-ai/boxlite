@@ -153,9 +153,29 @@ func (e *Executor) retryDirectReport(ctx context.Context, job *apiclient.Job, en
 type startupRecoveryKey struct{}
 
 // Recover executes a job listed as in progress on runner startup.
-// The job may have run before the previous process exited.
+// The job may have run before the previous process exited, or it may be a
+// direct dispatch the previous process accepted mid-flight. The replay
+// registers through the same dedupe cache as the HTTP intake, so a job the
+// intake already accepted (or reported) executes — and reports — exactly
+// once; a cache at capacity falls back to the ordinary path rather than
+// strand a mid-flight job.
 func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
-	e.Execute(context.WithValue(ctx, startupRecoveryKey{}, true), job)
+	ctx = context.WithValue(ctx, startupRecoveryKey{}, true)
+	cache := e.directJobCache()
+	entry, isNew, err := cache.register(job.GetId())
+	if err != nil {
+		e.log.WarnContext(ctx, "Startup replay could not register in the direct cache", "job_id", job.GetId(), "error", err)
+		go e.execute(ctx, job, nil)
+		return
+	}
+	if !isNew {
+		done, result, reported := cache.snapshot(entry)
+		if done && !reported {
+			go e.retryDirectReport(ctx, job, entry, result)
+		}
+		return
+	}
+	go e.execute(ctx, job, entry)
 }
 
 // Execute processes a job and updates its status.

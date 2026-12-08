@@ -134,19 +134,49 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(jobRepository.findOne).not.toHaveBeenCalled()
   })
 
-  it('keeps the accepted IN_PROGRESS job untouched when direct dispatch fails', async () => {
+  it.each([
+    ['the runner answers 503 while refusing new work', { status: 503 }, 'HTTP_503'],
+    ['a proxy answers 404 for the rolled-back route', { status: 404 }, 'HTTP_404'],
+  ])('returns the accepted job to PENDING when %s', async (_label, response, code) => {
+    const { adapter, jobService } = makeAdapter()
+    await initDirectRunner(adapter)
+    post.mockResolvedValue({ status: response.status })
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+
+    await adapter.createBox({ id: 'box-1' } as any, 'alpine')
+
+    // The intake provably registered nothing, so the long-poll chain takes over.
+    expect(jobService.requeueDirectCreateJob).toHaveBeenCalledWith(jobId, 'runner-1')
+    expect(jobService.notifyRunner).toHaveBeenCalledWith('runner-1', jobId)
+    expect(jobService.updateJobStatus).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'box.direct_create_fallback',
+        jobId,
+        runnerId: 'runner-1',
+        code,
+      }),
+      expect.stringContaining('long-poll'),
+    )
+    warn.mockRestore()
+  })
+
+  it('keeps the accepted IN_PROGRESS job untouched when the dispatch outcome stays unknown', async () => {
     const { adapter, job, jobService } = makeAdapter()
     await initDirectRunner(adapter)
-    post.mockRejectedValue(Object.assign(new Error('runner unavailable'), { response: { status: 503 } }))
-
-    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
-      `Direct CREATE_BOX dispatch failed for job ${jobId}`,
+    post.mockRejectedValue(
+      Object.assign(new Error('socket hang up after the request was sent'), { isAxiosError: true, code: 'ECONNRESET' }),
     )
+
+    // The request left this process: the runner may already be executing, so the
+    // Box advances to CREATING and the callback or the sweep converges the job.
+    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).resolves.toBeUndefined()
 
     expect(job.status).toBe(JobStatus.IN_PROGRESS)
     expect(jobService.notifyRunner).not.toHaveBeenCalled()
     expect(jobService.updateJobStatus).not.toHaveBeenCalled()
     expect(jobService.updateRunnerJobStatus).not.toHaveBeenCalled()
+    expect(jobService.requeueDirectCreateJob).not.toHaveBeenCalled()
     expect(jobService.createJob).toHaveBeenCalledTimes(1)
   })
 
@@ -208,14 +238,17 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(post).toHaveBeenCalledTimes(1)
   })
 
-  it('fails the dispatch when the runner answers with a status other than 202', async () => {
+  it('fails the dispatch with a sanitized error when the runner answers with a rejection', async () => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
     post.mockResolvedValue({ status: 200 })
 
     const error = (await adapter.createBox({ id: 'box-1' } as any, 'alpine').catch((e: unknown) => e)) as Error
 
-    expect(error.message).toBe(`Direct CREATE_BOX dispatch failed for job ${jobId} on runner runner-1`)
+    // The error reaches the tenant-visible box error reason, so it carries no
+    // internal identifiers; the cause keeps the details for the server logs.
+    expect(error.message).toBe('Direct CREATE_BOX dispatch rejected by the runner')
+    expect(error.message).not.toContain(jobId)
     expect((error.cause as Error).message).toBe('Runner returned HTTP 200')
     // The runner answered, so it provably did not accept the job: fail it at once.
     expect(jobService.updateJobStatus).toHaveBeenCalledWith(jobId, JobStatus.FAILED, 'Runner returned HTTP 200')
@@ -223,13 +256,22 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
 
   it.each([
     [
-      'HTTP 503',
-      Object.assign(new Error('Request failed with status code 503'), {
+      'HTTP 500',
+      Object.assign(new Error('Request failed with status code 500'), {
         isAxiosError: true,
         code: 'ERR_BAD_RESPONSE',
-        response: { status: 503 },
+        response: { status: 500 },
       }),
-      /HTTP 503/,
+      /HTTP 500/,
+    ],
+    [
+      'HTTP 401',
+      Object.assign(new Error('Request failed with status code 401'), {
+        isAxiosError: true,
+        code: 'ERR_BAD_REQUEST',
+        response: { status: 401 },
+      }),
+      /HTTP 401/,
     ],
   ])('fails the unaccepted job through completion handling on %s', async (_label, failure, expected) => {
     const { adapter, jobService } = makeAdapter()
@@ -237,7 +279,7 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     post.mockRejectedValue(failure)
 
     await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
-      `Direct CREATE_BOX dispatch failed for job ${jobId}`,
+      'Direct CREATE_BOX dispatch rejected by the runner',
     )
 
     expect(jobService.updateJobStatus).toHaveBeenCalledTimes(1)
@@ -245,6 +287,33 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(jobService.updateJobStatus.mock.calls[0][1]).toBe(JobStatus.FAILED)
     expect(jobService.updateJobStatus.mock.calls[0][2]).toMatch(expected)
     expect(jobService.notifyRunner).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a gateway 502 answered while the runner executes', { status: 502 }],
+    ['a gateway 504 answered while the runner executes', { status: 504 }],
+  ])('keeps the job in progress when %s', async (_label, response) => {
+    const { adapter, jobService } = makeAdapter()
+    await initDirectRunner(adapter)
+    post.mockResolvedValue({ status: response.status })
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+
+    // The proxy may answer after the runner accepted: the outcome is ambiguous,
+    // so the job stays IN_PROGRESS instead of being failed or requeued.
+    await adapter.createBox({ id: 'box-1' } as any, 'alpine')
+
+    expect(jobService.updateJobStatus).not.toHaveBeenCalled()
+    expect(jobService.requeueDirectCreateJob).not.toHaveBeenCalled()
+    expect(jobService.notifyRunner).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'box.direct_create_unknown',
+        jobId,
+        runnerId: 'runner-1',
+      }),
+      expect.stringContaining('IN_PROGRESS'),
+    )
+    warn.mockRestore()
   })
 
   it.each([
@@ -256,9 +325,7 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     // The request left this process before the answer arrived: the runner may be executing.
     post.mockRejectedValue(Object.assign(new Error(`${code} after the request was sent`), { isAxiosError: true, code }))
 
-    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
-      `Direct CREATE_BOX dispatch failed for job ${jobId}`,
-    )
+    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).resolves.toBeUndefined()
 
     expect(jobService.updateJobStatus).not.toHaveBeenCalled()
     expect(jobService.updateRunnerJobStatus).not.toHaveBeenCalled()
@@ -271,6 +338,11 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     ['an unresolvable runner host', 'ENOTFOUND'],
     ['an unroutable runner host', 'EHOSTUNREACH'],
     ['a failed TLS handshake', 'EPROTO'],
+    ['an expired runner certificate', 'CERT_HAS_EXPIRED'],
+    ['a self-signed runner certificate', 'DEPTH_ZERO_SELF_SIGNED_CERT'],
+    ['an untrusted certificate chain', 'SELF_SIGNED_CERT_IN_CHAIN'],
+    ['an unverifiable certificate', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'],
+    ['a certificate hostname mismatch', 'ERR_TLS_CERT_ALTNAME_INVALID'],
   ])('falls back to the long-poll chain when the connection cannot be established on %s', async (_label, code) => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
@@ -295,23 +367,33 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     warn.mockRestore()
   })
 
-  it('fails the create when the requeue loses the job to another transition', async () => {
+  it('resolves when the requeue loses the job to another transition', async () => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
     post.mockRejectedValue(
       Object.assign(new Error('connect ECONNREFUSED'), { isAxiosError: true, code: 'ECONNREFUSED' }),
     )
     jobService.requeueDirectCreateJob.mockResolvedValue(false)
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
 
-    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
-      `Direct CREATE_BOX dispatch failed for job ${jobId}`,
-    )
+    // The job left IN_PROGRESS underneath us, so a terminal transition or the
+    // sweep owns it; the Box still advances to CREATING.
+    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).resolves.toBeUndefined()
 
     expect(jobService.notifyRunner).not.toHaveBeenCalled()
     expect(jobService.updateJobStatus).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'box.direct_create_fallback',
+        jobId,
+        runnerId: 'runner-1',
+      }),
+      expect.stringContaining('could not return to PENDING'),
+    )
+    warn.mockRestore()
   })
 
-  it('fails the create when the requeue itself fails', async () => {
+  it('resolves when the requeue itself fails', async () => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
     post.mockRejectedValue(
@@ -320,9 +402,7 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     jobService.requeueDirectCreateJob.mockRejectedValue(new Error('database unavailable'))
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
 
-    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
-      `Direct CREATE_BOX dispatch failed for job ${jobId}`,
-    )
+    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).resolves.toBeUndefined()
 
     expect(warn).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -336,14 +416,39 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     warn.mockRestore()
   })
 
-  it('still reports the dispatch failure when the job cannot be failed', async () => {
+  it('resolves through the notify failure after a successful requeue', async () => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
-    post.mockResolvedValue({ status: 503 })
+    post.mockRejectedValue(
+      Object.assign(new Error('connect ECONNREFUSED'), { isAxiosError: true, code: 'ECONNREFUSED' }),
+    )
+    jobService.notifyRunner.mockRejectedValue(new Error('redis unavailable'))
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+
+    // The PENDING row alone lets the next poll claim the job from the database.
+    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).resolves.toBeUndefined()
+
+    expect(jobService.requeueDirectCreateJob).toHaveBeenCalledWith(jobId, 'runner-1')
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'box.direct_create_fallback',
+        jobId,
+        runnerId: 'runner-1',
+        err: expect.any(Error),
+      }),
+      expect.stringContaining('Could not notify'),
+    )
+    warn.mockRestore()
+  })
+
+  it('still reports the dispatch rejection when the job cannot be failed', async () => {
+    const { adapter, jobService } = makeAdapter()
+    await initDirectRunner(adapter)
+    post.mockResolvedValue({ status: 500 })
     jobService.updateJobStatus.mockRejectedValue(new Error('database unavailable'))
 
     await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
-      `Direct CREATE_BOX dispatch failed for job ${jobId}`,
+      'Direct CREATE_BOX dispatch rejected by the runner',
     )
   })
 

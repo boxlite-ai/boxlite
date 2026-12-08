@@ -1981,21 +1981,24 @@ registers the job ID and starts it in the background before answering 202. Every
 job type, checkpoint recovery, unsupported runners, and the disabled configuration keep
 `PENDING` insertion, Redis notification and long-poll claiming.
 
-The direct POST is not retried by the API. A rejection the runner answered — a status
-other than 202 — fails the job through the normal completion path, which frees the box's
-incomplete-job slot at once so the create can be retried. A connection that can never be
-established — refused, unresolvable, unroutable, or a failed TLS handshake — is a network
-failure the runner provably saw nothing of: the job returns to `PENDING` with a warn log
+The direct POST is not retried by the API. A rejection the runner itself answered — a
+status other than 202, 404, and 503 — fails the job through the normal completion path,
+which frees the box's incomplete-job slot at once so the create can be retried; the error
+that reaches the tenant-visible box error reason carries no internal identifiers. A
+failure that provably left no intake behind — a connection that was never established
+(refused, unresolvable, unroutable, failed TLS handshake or certificate verification), or
+the runner answering 404 (route missing, e.g. a rolled-back binary) or 503 (stopping, or
+direct-create capacity full) — returns the job to `PENDING` with a warn log
 (`box.direct_create_fallback`) and the normal Redis notification, so the long-poll chain
-takes it over when the runner is reachable again. A timeout or reset after the request
-left the API is ambiguous: the runner may already be executing, so the job is left
-`IN_PROGRESS` for the stale-job sweep or runner recovery rather than risk a second native
-Create. A running runner deduplicates repeats by job ID and re-sends only an
-unconfirmed terminal callback without repeating native Create; that cache is
-process-local and bounded, and a runner restart falls back to the existing `IN_PROGRESS`
-replay. A runner that has already begun shutting down answers 503 and never starts the
-work, so the dispatch fails like any other rejection instead of racing the runtime
-shutdown. Turning the switch off affects only new jobs. The job completes through the same
+takes it over. A timeout, reset, or gateway 502/504 after the request left the API is
+ambiguous: the runner may already be executing, so the job is left `IN_PROGRESS` for the
+stale-job sweep or runner recovery rather than risk a second native Create, and the Box
+simply advances to `CREATING` and converges through the callback or the sweep — the
+create call does not fail the Box. A running runner deduplicates repeats by job ID and
+re-sends only an unconfirmed terminal callback without repeating native Create; that
+cache is process-local and bounded, and the startup `IN_PROGRESS` replay registers
+through the same cache, so a restart can never re-execute a job the intake accepted.
+Turning the switch off affects only new jobs. The job completes through the same
 callback as polled work, so completion handling and recovery are unchanged.
 
 ## Box creation and readiness
