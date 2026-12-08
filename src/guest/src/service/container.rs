@@ -3,7 +3,9 @@
 //!
 //! Handles OCI container lifecycle (Init RPC).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::service::server::GuestServer;
 use crate::storage::aggregate_root;
@@ -21,11 +23,77 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
 use crate::container::{
-    validate_mount_override, CapabilitySet, Container, ContainerCgroup, ContainerDevices,
-    MountOverride, UserMount,
+    cleanup_bundle_directory, validate_mount_override, CapabilitySet, Container, ContainerCgroup,
+    ContainerDevices, MountOverride, UserMount,
 };
 use crate::layout::GuestLayout;
 use crate::storage::block_device::BlockDeviceMount;
+
+/// Exclusive reservation for an in-flight `Container.Init` attempt.
+///
+/// Acquired before `prepare_rootfs` so sequential or concurrent duplicate
+/// `Init` calls cannot mount over or tear down an existing container's bundle.
+/// Dropping without calling [`Self::commit`] cleans up any bundle prepared by
+/// this attempt (detaching its rootfs mount first) and releases the ID.
+struct ContainerInitReservation {
+    initializing: Arc<std::sync::Mutex<HashSet<String>>>,
+    container_id: String,
+    bundle_to_cleanup: Option<PathBuf>,
+    committed: bool,
+}
+
+impl ContainerInitReservation {
+    /// Record the bundle directory owned by this attempt so failure or
+    /// cancellation cleans it up before releasing the container ID.
+    fn arm_bundle_cleanup(&mut self, bundle_path: PathBuf) {
+        self.bundle_to_cleanup = Some(bundle_path);
+    }
+
+    /// Hand bundle cleanup ownership to a constructed [`Container`] whose
+    /// `Drop` handles both runner removal and bundle cleanup.
+    fn disarm_bundle_cleanup(&mut self) {
+        self.bundle_to_cleanup = None;
+    }
+
+    /// Publish the initialized container and release the in-flight marker
+    /// atomically under the container registry lock.
+    async fn commit(
+        mut self,
+        containers: &tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Container>>>>,
+        container: Container,
+    ) {
+        let mut containers = containers.lock().await;
+        containers.insert(
+            self.container_id.clone(),
+            Arc::new(tokio::sync::Mutex::new(container)),
+        );
+        let mut initializing = self
+            .initializing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        initializing.remove(&self.container_id);
+        self.bundle_to_cleanup = None;
+        self.committed = true;
+    }
+}
+
+impl Drop for ContainerInitReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // Clean up this attempt's own bundle while the ID is still reserved so
+        // no retry can race with unmount/removal.
+        if let Some(bundle_path) = self.bundle_to_cleanup.take() {
+            cleanup_bundle_directory(&bundle_path);
+        }
+        let mut initializing = self
+            .initializing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        initializing.remove(&self.container_id);
+    }
+}
 
 fn internal_init_error(reason: impl Into<String>) -> ContainerInitError {
     ContainerInitError {
@@ -494,15 +562,30 @@ impl ContainerService for GuestServer {
         // Compute rootfs paths from container_id
         // Shared rootfs: /run/boxlite/shared/containers/{cid}/rootfs
         // Bundle rootfs: /run/boxlite/containers/{cid}/rootfs (OCI bundle)
+        let bundle_dir = self.layout.container_bundle_dir(&container_id);
         let shared_rootfs = self.layout.shared().container(&container_id).rootfs_dir();
-        let bundle_rootfs = self
-            .layout
-            .container_bundle_dir(&container_id)
-            .join("rootfs");
+        let bundle_rootfs = bundle_dir.join("rootfs");
 
         let rootfs_init = init_req
             .rootfs
             .ok_or_else(|| Status::invalid_argument("Missing rootfs in Container.Init request"))?;
+
+        // Reserve the container ID before prepare_rootfs creates or mounts the
+        // bundle, so duplicate or concurrent Init calls never touch an existing
+        // container's bundle or detach its rootfs on failure.
+        let mut init_guard = match self.reserve_container_init(&container_id).await {
+            Ok(guard) => guard,
+            Err(reason) => {
+                error!("{reason}");
+                return Ok(Response::new(ContainerInitResponse {
+                    result: Some(container_init_response::Result::Error(internal_init_error(
+                        reason,
+                    ))),
+                }));
+            }
+        };
+        init_guard.arm_bundle_cleanup(bundle_dir);
+
         let rootfs = match prepare_rootfs(
             &rootfs_init,
             &container_id,
@@ -695,6 +778,9 @@ impl ContainerService for GuestServer {
         drop(resolved_mounts);
         match container_result {
             Ok(mut container) => {
+                // Container now owns runner entry and bundle cleanup on drop.
+                init_guard.disarm_bundle_cleanup();
+
                 // Init is created, not yet running — Init never runs it; the
                 // host calls Container.Start for that. That its pid and stdio
                 // exist already is what lets the session below be registered
@@ -891,11 +977,9 @@ impl ContainerService for GuestServer {
                     }
                 };
 
-                // Store container in registry
-                self.containers.lock().await.insert(
-                    container_id.clone(),
-                    std::sync::Arc::new(tokio::sync::Mutex::new(container)),
-                );
+                // Store container in registry and release the in-flight marker
+                // atomically so no duplicate Init can observe a gap.
+                init_guard.commit(&self.containers, container).await;
 
                 // The Shutdown RPC reads this slot to write the exit record
                 // itself before answering the host — the reaper's action may
@@ -1148,6 +1232,33 @@ impl ContainerService for GuestServer {
 }
 
 impl GuestServer {
+    /// Reserve a container ID before `prepare_rootfs` performs any filesystem
+    /// or mount side effects. Rejects both already-registered and in-flight IDs.
+    async fn reserve_container_init(
+        &self,
+        container_id: &str,
+    ) -> Result<ContainerInitReservation, String> {
+        let containers = self.containers.lock().await;
+        if containers.contains_key(container_id) {
+            return Err(format!("Container {container_id} already exists"));
+        }
+        let mut initializing = self
+            .initializing_containers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !initializing.insert(container_id.to_string()) {
+            return Err(format!(
+                "Container {container_id} is already being initialized"
+            ));
+        }
+        Ok(ContainerInitReservation {
+            initializing: Arc::clone(&self.initializing_containers),
+            container_id: container_id.to_string(),
+            bundle_to_cleanup: None,
+            committed: false,
+        })
+    }
+
     /// Run a created container's init process. Reached only via the
     /// `Container.Start` RPC — `Container.Init` creates the container and stops.
     ///
@@ -1447,6 +1558,233 @@ mod tests {
         assert_eq!(
             container.attacher().read().await.unrecorded(),
             &[PathBuf::from("/tmp")]
+        );
+    }
+
+    fn init_request_for_test(
+        container_id: &str,
+        strategy: Option<rootfs_init::Strategy>,
+    ) -> ContainerInitRequest {
+        ContainerInitRequest {
+            container_id: container_id.to_string(),
+            execution_id: container_id.to_string(),
+            container_config: Some(boxlite_shared::ContainerConfig {
+                entrypoint: vec!["/bin/sh".to_string()],
+                env: Vec::new(),
+                workdir: "/".to_string(),
+                user: String::new(),
+                tty: false,
+                advanced: Some(boxlite_shared::ContainerAdvancedOptions {
+                    capabilities: None,
+                    linux: None,
+                    mount: Some(boxlite_shared::MountOptions {
+                        source: "/sys".to_string(),
+                        destination: "/sys".to_string(),
+                        options: vec![
+                            "rbind".to_string(),
+                            "nosuid".to_string(),
+                            "noexec".to_string(),
+                            "nodev".to_string(),
+                        ],
+                    }),
+                }),
+            }),
+            rootfs: Some(RootfsInit { strategy }),
+            mounts: Vec::new(),
+            ca_certs: Vec::new(),
+            devices: Vec::new(),
+            resources: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_init_rejects_before_prepare_rootfs_and_preserves_existing_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = GuestLayout::with_base(root.path());
+        let server = GuestServer::new(layout.clone());
+        server.init_state.lock().await.initialized = true;
+
+        let cid = "dup-box";
+        let bundle_dir = layout.container_bundle_dir(cid);
+        let passwd = bundle_dir.join("rootfs/etc/passwd");
+        std::fs::create_dir_all(passwd.parent().unwrap()).unwrap();
+        std::fs::write(&passwd, b"app:x:1000:1000::/home/app:/bin/sh\n").unwrap();
+
+        let existing = Container::for_unit_test(cid, layout.base().to_path_buf(), bundle_dir);
+        server
+            .containers
+            .lock()
+            .await
+            .insert(cid.to_string(), Arc::new(tokio::sync::Mutex::new(existing)));
+
+        // Overlay strategy creates diff_dir at the very start of prepare_rootfs;
+        // duplicate Init must reject before reaching prepare_rootfs at all.
+        let req = init_request_for_test(
+            cid,
+            Some(rootfs_init::Strategy::Overlay(
+                boxlite_shared::OverlayRootfs {
+                    layer_names: vec!["layer0".to_string()],
+                    copy_layers: false,
+                },
+            )),
+        );
+        let response = ContainerService::init(&server, Request::new(req))
+            .await
+            .expect("duplicate Init returns a ContainerInitResponse error")
+            .into_inner();
+        let Some(container_init_response::Result::Error(err)) = response.result else {
+            panic!("expected duplicate Init to return an error");
+        };
+        assert!(
+            err.reason.contains("already exists"),
+            "expected duplicate rejection, got: {}",
+            err.reason
+        );
+        assert!(
+            !layout.shared().container(cid).diff_dir().exists(),
+            "prepare_rootfs must not run for a duplicate container ID"
+        );
+        assert_eq!(
+            std::fs::read(&passwd).unwrap(),
+            b"app:x:1000:1000::/home/app:/bin/sh\n",
+            "existing container's bundle rootfs/etc/passwd must stay intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicate_init_rejects_in_flight_id_without_touching_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = GuestLayout::with_base(root.path());
+        let server = GuestServer::new(layout.clone());
+        server.init_state.lock().await.initialized = true;
+
+        let cid = "in-flight-box";
+        let bundle_dir = layout.container_bundle_dir(cid);
+        let passwd = bundle_dir.join("rootfs/etc/passwd");
+        std::fs::create_dir_all(passwd.parent().unwrap()).unwrap();
+        std::fs::write(&passwd, b"app:x:1000:1000::/home/app:/bin/sh\n").unwrap();
+
+        let _in_flight = server.reserve_container_init(cid).await.unwrap();
+
+        let req = init_request_for_test(
+            cid,
+            Some(rootfs_init::Strategy::Merged(
+                boxlite_shared::MergedRootfs {},
+            )),
+        );
+        let response = ContainerService::init(&server, Request::new(req))
+            .await
+            .expect("concurrent duplicate Init returns a ContainerInitResponse error")
+            .into_inner();
+        let Some(container_init_response::Result::Error(err)) = response.result else {
+            panic!("expected concurrent duplicate Init to return an error");
+        };
+        assert!(
+            err.reason.contains("already being initialized"),
+            "expected in-flight duplicate rejection, got: {}",
+            err.reason
+        );
+        assert_eq!(
+            std::fs::read(&passwd).unwrap(),
+            b"app:x:1000:1000::/home/app:/bin/sh\n",
+            "in-flight container bundle must stay intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_init_reservation_cleans_own_bundle_and_allows_retry() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let layout = GuestLayout::with_base(root.path());
+        let server = GuestServer::new(layout.clone());
+
+        let cid = "retry-box";
+        let shared_rootfs = layout.shared().container(cid).rootfs_dir();
+        std::fs::create_dir_all(&shared_rootfs).unwrap();
+        let shared_marker = shared_rootfs.join("keep.txt");
+        std::fs::write(&shared_marker, b"keep").unwrap();
+
+        let bundle_dir = layout.container_bundle_dir(cid);
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        symlink(&shared_rootfs, bundle_dir.join("rootfs")).unwrap();
+
+        {
+            let mut guard = server.reserve_container_init(cid).await.unwrap();
+            guard.arm_bundle_cleanup(bundle_dir.clone());
+            // Dropped without commit: simulates a failed Init attempt.
+        }
+
+        assert!(
+            !bundle_dir.exists(),
+            "failed attempt must clean up its own bundle directory"
+        );
+        assert_eq!(
+            std::fs::read(&shared_marker).unwrap(),
+            b"keep",
+            "bundle cleanup must preserve shared rootfs target"
+        );
+
+        // Reservation must be released so a retry can reserve the same ID.
+        let retry_guard = server
+            .reserve_container_init(cid)
+            .await
+            .expect("failed attempt must release reservation for retry");
+        let container = Container::for_unit_test(cid, layout.base().to_path_buf(), bundle_dir);
+        retry_guard.commit(&server.containers, container).await;
+
+        assert!(
+            !server.initializing_containers.lock().unwrap().contains(cid),
+            "committed reservation must clear in-flight tracking"
+        );
+        let duplicate = server
+            .reserve_container_init(cid)
+            .await
+            .err()
+            .expect("committed container must block subsequent reservations");
+        assert!(duplicate.contains("already exists"), "{duplicate}");
+    }
+
+    #[tokio::test]
+    async fn failed_prepare_rootfs_cleans_partial_bundle_and_releases_reservation() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let layout = GuestLayout::with_base(root.path());
+        let server = GuestServer::new(layout.clone());
+        server.init_state.lock().await.initialized = true;
+
+        let cid = "partial-fail-box";
+        let shared_rootfs = layout.shared().container(cid).rootfs_dir();
+        std::fs::create_dir_all(&shared_rootfs).unwrap();
+        let shared_marker = shared_rootfs.join("keep.txt");
+        std::fs::write(&shared_marker, b"keep").unwrap();
+
+        let bundle_dir = layout.container_bundle_dir(cid);
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        symlink(&shared_rootfs, bundle_dir.join("rootfs")).unwrap();
+
+        let req = init_request_for_test(cid, None);
+        let response = ContainerService::init(&server, Request::new(req))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            response.result,
+            Some(container_init_response::Result::Error(_))
+        ));
+        assert!(
+            !bundle_dir.exists(),
+            "failed Init must clean up its own bundle directory"
+        );
+        assert_eq!(
+            std::fs::read(&shared_marker).unwrap(),
+            b"keep",
+            "bundle cleanup must not delete the shared rootfs target"
+        );
+        assert!(
+            !server.initializing_containers.lock().unwrap().contains(cid),
+            "failed Init must release its reservation"
         );
     }
 }

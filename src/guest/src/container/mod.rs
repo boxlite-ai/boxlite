@@ -91,6 +91,8 @@ pub(crate) use mount_override::validate_mount_override;
 #[cfg(target_os = "linux")]
 pub use spec::{ContainerCgroup, ContainerDevices, MountOverride, UserMount};
 #[cfg(target_os = "linux")]
+pub(crate) use start::cleanup_bundle_directory;
+#[cfg(target_os = "linux")]
 pub(crate) use zygote::CommandRejection;
 
 use boxlite_shared::errors::BoxliteError;

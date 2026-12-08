@@ -59,7 +59,7 @@ struct CloneArgs {
 fn unsupported(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+        Some(libc::E2BIG | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
     )
 }
 
@@ -70,19 +70,50 @@ impl CloneSupport {
         cgroup: Option<&Cgroup>,
         want_pidfd: bool,
     ) -> io::Result<(i32, Option<OwnedFd>)> {
+        let cgroup_fd = cgroup.map(|group| group.fd.as_raw_fd());
+        self.raw_clone_with(
+            flags,
+            cgroup_fd,
+            want_pidfd,
+            |args| {
+                let pid = unsafe {
+                    libc::syscall(libc::SYS_clone3, args, std::mem::size_of::<CloneArgs>())
+                };
+                if pid < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(pid as i32)
+                }
+            },
+            |legacy_flags| {
+                let pid = unsafe {
+                    libc::syscall(libc::SYS_clone, legacy_flags as libc::c_ulong, 0, 0, 0, 0)
+                };
+                if pid < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(pid as i32)
+                }
+            },
+        )
+    }
+
+    fn raw_clone_with(
+        &mut self,
+        flags: u64,
+        cgroup_fd: Option<i32>,
+        want_pidfd: bool,
+        mut call_clone3: impl FnMut(&CloneArgs) -> io::Result<i32>,
+        mut call_legacy_clone: impl FnMut(u64) -> io::Result<i32>,
+    ) -> io::Result<(i32, Option<OwnedFd>)> {
         let mut with_pidfd = want_pidfd && !self.no_pidfd;
-        let mut into_cgroup = cgroup.is_some() && !self.no_into_cgroup;
+        let mut into_cgroup = cgroup_fd.is_some() && !self.no_into_cgroup;
         loop {
             // Linux inherits the zygote's SIGCHLD disposition for reporting
             // child exit to its parent with CLONE_PARENT. clone3 requires the
             // supplied exit_signal field to be zero for this combination.
             if self.no_clone3 {
-                let pid =
-                    unsafe { libc::syscall(libc::SYS_clone, flags as libc::c_ulong, 0, 0, 0, 0) };
-                if pid < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                return Ok((pid as i32, None));
+                return call_legacy_clone(flags).map(|pid| (pid, None));
             }
             let mut pidfd = -1i32;
             let args = CloneArgs {
@@ -99,37 +130,38 @@ impl CloneSupport {
                     0
                 },
                 cgroup: if into_cgroup {
-                    cgroup.unwrap().fd.as_raw_fd() as u64
+                    cgroup_fd.unwrap() as u64
                 } else {
                     0
                 },
                 ..Default::default()
             };
-            let pid =
-                unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of::<CloneArgs>()) };
-            if pid >= 0 {
-                if !into_cgroup && cgroup.is_some() {
-                    self.no_into_cgroup = true;
+            match call_clone3(&args) {
+                Ok(pid) => {
+                    if !into_cgroup && cgroup_fd.is_some() {
+                        self.no_into_cgroup = true;
+                    }
+                    if want_pidfd && !with_pidfd {
+                        self.no_pidfd = true;
+                    }
+                    return Ok((
+                        pid,
+                        (pidfd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(pidfd) }),
+                    ));
                 }
-                if want_pidfd && !with_pidfd {
-                    self.no_pidfd = true;
+                Err(error) => {
+                    if error.raw_os_error() == Some(libc::ENOSYS) {
+                        self.no_clone3 = true;
+                        self.no_into_cgroup = true;
+                        self.no_pidfd = true;
+                    } else if unsupported(&error) && into_cgroup {
+                        into_cgroup = false;
+                    } else if unsupported(&error) && with_pidfd {
+                        with_pidfd = false;
+                    } else {
+                        return Err(error);
+                    }
                 }
-                return Ok((
-                    pid as i32,
-                    (pidfd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(pidfd) }),
-                ));
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ENOSYS) {
-                self.no_clone3 = true;
-                self.no_into_cgroup = true;
-                self.no_pidfd = true;
-            } else if unsupported(&error) && into_cgroup {
-                into_cgroup = false;
-            } else if unsupported(&error) && with_pidfd {
-                with_pidfd = false;
-            } else {
-                return Err(error);
             }
         }
     }
@@ -261,5 +293,81 @@ mod tests {
         std::panic::set_hook(saved);
         let (pid, _) = result.unwrap();
         assert_eq!(waitpid(pid, None).unwrap(), WaitStatus::Exited(pid, 101));
+    }
+
+    #[test]
+    fn unsupported_recognizes_e2big_and_legacy_fallback_errnos() {
+        for errno in [libc::E2BIG, libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+            assert!(
+                unsupported(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} should trigger clone3 fallback"
+            );
+        }
+        for errno in [libc::EPERM, libc::ENOMEM, libc::EAGAIN] {
+            assert!(
+                !unsupported(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} should not be treated as unsupported"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_clone_retries_without_into_cgroup_on_e2big() {
+        let mut support = CloneSupport::default();
+        let mut seen = Vec::new();
+        let (pid, pidfd) = support
+            .raw_clone_with(
+                libc::CLONE_PARENT as u64,
+                Some(7),
+                true,
+                |args| {
+                    seen.push((args.flags, args.cgroup));
+                    if args.cgroup != 0 {
+                        // Linux 5.3-5.6 kernels return E2BIG when clone3 is called
+                        // with a non-zero cgroup field beyond their clone_args size.
+                        Err(io::Error::from_raw_os_error(libc::E2BIG))
+                    } else {
+                        Ok(42)
+                    }
+                },
+                |_| panic!("legacy clone must not be used when clone3 succeeds without cgroup"),
+            )
+            .expect("E2BIG on CLONE_INTO_CGROUP should fall back to zero cgroup field");
+
+        assert_eq!(pid, 42);
+        assert!(pidfd.is_none());
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0].0 & CLONE_INTO_CGROUP, 0);
+        assert_eq!(seen[0].1, 7);
+        assert_eq!(seen[1].0 & CLONE_INTO_CGROUP, 0);
+        assert_ne!(seen[1].0 & (libc::CLONE_PIDFD as u64), 0);
+        assert_eq!(seen[1].1, 0);
+        assert!(support.no_into_cgroup);
+        assert!(!support.no_pidfd);
+        assert!(!support.no_clone3);
+    }
+
+    #[test]
+    fn raw_clone_does_not_retry_non_unsupported_errors() {
+        let mut support = CloneSupport::default();
+        let mut calls = 0;
+        let error = support
+            .raw_clone_with(
+                libc::CLONE_PARENT as u64,
+                Some(7),
+                true,
+                |_| {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                },
+                |_| panic!("legacy clone must not be used on EPERM"),
+            )
+            .unwrap_err();
+
+        assert_eq!(calls, 1);
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        assert!(!support.no_into_cgroup);
+        assert!(!support.no_pidfd);
+        assert!(!support.no_clone3);
     }
 }
