@@ -47,12 +47,16 @@ describe('database pool sizing', () => {
     return require('./configuration').configuration.database.pool
   }
 
-  it('keeps a warm floor with an explicit ceiling when only the floor is configured', () => {
-    expect(pool({ DB_POOL_MIN: '5' })).toMatchObject({ max: 10, min: 5, idleTimeoutMillis: 30_000 })
+  it('stays conservative when nothing is configured: no floor, pg-default ceiling', () => {
+    expect(pool({})).toMatchObject({ max: 10, min: 0, idleTimeoutMillis: 30_000 })
   })
 
-  it('raises the ceiling to hold the default floor when nothing is configured', () => {
-    expect(pool({})).toMatchObject({ max: 20, min: 20, idleTimeoutMillis: 30_000 })
+  it('raises the ceiling to hold an explicitly configured floor', () => {
+    expect(pool({ DB_POOL_MIN: '20' })).toMatchObject({ max: 20, min: 20, idleTimeoutMillis: 30_000 })
+  })
+
+  it('keeps the pg-default ceiling for a partial floor', () => {
+    expect(pool({ DB_POOL_MIN: '5' })).toMatchObject({ max: 10, min: 5, idleTimeoutMillis: 30_000 })
   })
 
   it('clamps the floor to an explicitly lower ceiling', () => {

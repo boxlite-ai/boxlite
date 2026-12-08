@@ -66,10 +66,11 @@ function optionalCount(value: string | undefined, name: string, minimum: number)
 
 function databasePool(): { max: number; min: number; idleTimeoutMillis: number } {
   const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
-  const min = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 20
-  // pg's own default ceiling is 10; an unset DB_POOL_MAX still has to hold the
-  // configured floor, so derive the ceiling from the floor instead of leaving
-  // min greater than max to pg.
+  // The floor stays 0 unless a deployment opts in: stages on small tiers
+  // (a 25-50 connection default) cannot afford an accidental 20-connection
+  // floor, and pg's own ceiling default is 10. Sized stages raise both knobs
+  // through their stage store (for example DB_POOL_MIN=20, DB_POOL_MAX=25).
+  const min = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 0
   const effectiveMax = max ?? Math.max(10, min)
   const idleTimeoutMillis = optionalCount(process.env.DB_POOL_IDLE_TIMEOUT_MS, 'DB_POOL_IDLE_TIMEOUT_MS', 0) ?? 30_000
   // The idle timeout parks clients on a setTimeout, and Node clamps delays
