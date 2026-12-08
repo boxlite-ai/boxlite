@@ -25,7 +25,11 @@ import { useOrganizationPlanQuery } from './useOrganizationPlanQuery'
 import { useOrganizationWalletQuery } from './useOrganizationWalletQuery'
 import { useUsageFundingSeriesQuery } from './useUsageFundingSeriesQuery'
 import { useOrganizationConcurrencyQuery } from './useOrganizationConcurrencyQuery'
-import { GetOrganizationUsageConcurrencyGranularityEnum } from '@boxlite-ai/api-client'
+import { useOrganizationBoxUsageQuery } from './useOrganizationBoxUsageQuery'
+import {
+  GetOrganizationBoxUsageGranularityEnum,
+  GetOrganizationUsageConcurrencyGranularityEnum,
+} from '@boxlite-ai/api-client'
 
 function useSelectedOrgBillingScope() {
   const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
@@ -150,4 +154,9 @@ export function useOwnerConcurrencyQuery(
     to,
     enabled: scope.enabled && enabled,
   })
+}
+
+export function useOwnerBoxUsageQuery(granularity: GetOrganizationBoxUsageGranularityEnum, from: Date, to: Date) {
+  const scope = useSelectedOrgBillingScope()
+  return useOrganizationBoxUsageQuery({ ...scope, granularity, from, to })
 }

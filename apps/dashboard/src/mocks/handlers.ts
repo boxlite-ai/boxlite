@@ -14,6 +14,7 @@ import { tunnelHandlers } from './tunnel-handlers'
 import { ciHandlers } from './ci-handlers'
 import { resourceStateHandlers } from './resource-state-handlers'
 import { cloudAppHandlers } from './cloud-app-handlers'
+import { usageHandlers } from './usage-handlers'
 import {
   OrganizationEmail,
   OrganizationPlan,
@@ -149,6 +150,7 @@ export const handlers = [
   ...resourceStateHandlers(API_URL),
   ...ciHandlers(newUserPreview),
   ...cloudAppHandlers(),
+  ...usageHandlers(API_URL),
   ...sshHandlers,
   ...tunnelHandlers,
   ...domainHandlers(),
