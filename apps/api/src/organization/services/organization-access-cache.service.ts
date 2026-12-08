@@ -41,18 +41,18 @@ export type OrganizationMembershipReference = {
   userId: string
 }
 
-// Redis keys are exact while a client may spell an organization uuid hyphenated,
-// bare or in any case, so every spelling of an identifier from a URL must share
-// the entry its canonical form fills and invalidates. Only well-formed alternate
-// spellings (balanced braces, a `urn:uuid:` prefix) are normalized; anything else
-// keeps its own key and fails in the loader, as it did before the cache existed.
-// Every reader and writer of `organization:<id>` goes through here.
-const UUID_HEX = /^[0-9a-f]{32}$/
+// Redis keys are exact while a client may spell an organization uuid in any form
+// PostgreSQL accepts: 32 hex digits, case-insensitive, with an optional single hyphen
+// after every group of four except the last, optionally wrapped in balanced braces.
+// Whitespace, a `urn:uuid:` prefix and hyphens anywhere else are rejected by
+// PostgreSQL (22P02), so they keep their own key and fail in the loader instead of
+// being served from the canonical entry. Every reader and writer of
+// `organization:<id>` goes through here.
+const PG_UUID = /^(?:\{[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}\}|[0-9a-f]{4}(?:-?[0-9a-f]{4}){7})$/
 export function canonicalOrganizationId(organizationId: string): string {
   const spelled = organizationId.toLowerCase()
-  const braced = spelled.startsWith('{') && spelled.endsWith('}') ? spelled.slice(1, -1) : spelled
-  const hex = braced.replace(/^urn:uuid:/, '').replace(/-/g, '')
-  if (!UUID_HEX.test(hex)) return spelled
+  if (!PG_UUID.test(spelled)) return spelled
+  const hex = spelled.replace(/[{}-]/g, '')
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 

@@ -189,23 +189,46 @@ describe('OrganizationAccessCache degraded Redis', () => {
     ])
   })
 
-  it('keeps a malformed spelling off the canonical entry', async () => {
+  it('shares the entry across every spelling PostgreSQL accepts', async () => {
     const redis = new FakeRedis()
     const cache = new OrganizationAccessCache(redis as any)
     const loader = jest.fn().mockResolvedValue(org('0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f'))
 
-    await cache.getOrganization('0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f', loader)
-    // An unbalanced brace or a leading space is not a spelling of the uuid; neither
-    // may be served from the warm canonical entry.
-    await cache.getOrganization('{0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f', loader)
-    await cache.getOrganization(' 0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f', loader)
+    // A single hyphen may follow any group of four except the last, in any case, bare or braced.
+    await cache.getOrganization('0f0f-0f0f0f0f-0f0f-0f0f-0f0f0f0f0f0f', loader)
+    await cache.getOrganization('0f0f0f0f-0f0f-0f0f0f0f-0f0f0f0f0f0f', loader)
+    await cache.getOrganization('{0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0F}', loader)
+    await cache.getOrganization('0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f', loader)
 
-    expect(loader).toHaveBeenCalledTimes(3)
-    expect([...redis.values.keys()]).toEqual([
-      'organization:0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f',
-      'organization:{0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f',
-      'organization: 0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f',
-    ])
+    expect(loader).toHaveBeenCalledTimes(1)
+    expect([...redis.values.keys()]).toEqual(['organization:0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f'])
+  })
+
+  it('keeps a spelling PostgreSQL rejects off the canonical entry', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest.fn().mockResolvedValue(org('0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f'))
+    const uuid = '0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f'
+    // Each of these is refused by PostgreSQL with 22P02, so none may be served from
+    // the warm canonical entry and then forwarded downstream as a bad identifier.
+    const rejected = [
+      `urn:uuid:${uuid}`,
+      `{urn:uuid:${uuid}}`,
+      `{${uuid}`,
+      `${uuid}}`,
+      `-${uuid}`,
+      `${uuid}-`,
+      `0f0f0f0f--0f0f-0f0f-0f0f-0f0f0f0f0f0f`,
+      `0f0f0-f0f-0f0f-0f0f-0f0f0f0f0f0f`,
+      ` ${uuid}`,
+      `${uuid} `,
+    ]
+
+    await cache.getOrganization(uuid, loader)
+    for (const spelling of rejected) await cache.getOrganization(spelling, loader)
+
+    expect(loader).toHaveBeenCalledTimes(1 + rejected.length)
+    expect([...redis.values.keys()]).toEqual([`organization:${uuid}`, ...rejected.map((s) => `organization:${s}`)])
   })
 
   it('keys memberships by the exact user id, which PostgreSQL compares case-sensitively', async () => {
