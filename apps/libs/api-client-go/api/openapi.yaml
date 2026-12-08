@@ -4628,10 +4628,23 @@ components:
       required:
       - executionId
       type: object
+    AttachError:
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+      required:
+      - code
+      - message
+      type: object
     AttachTicket:
       example:
         ticket: ticket
         expiresIn: 30
+        attachError:
+          code: insufficient_balance
+          message: Insufficient balance. Top up your organization to continue.
       properties:
         ticket:
           description: "Single-use credential for the attach WebSocket, sent as its\
@@ -4641,6 +4654,13 @@ components:
           description: Seconds until the ticket expires
           example: 30
           type: number
+        attachError:
+          allOf:
+          - $ref: "#/components/schemas/AttachError"
+          description: Current reason an attach handshake would be refused
+          example:
+            code: insufficient_balance
+            message: Insufficient balance. Top up your organization to continue.
       required:
       - expiresIn
       - ticket

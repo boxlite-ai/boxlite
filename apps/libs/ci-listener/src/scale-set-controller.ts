@@ -713,6 +713,7 @@ export class ScaleSetController {
                     const slots = await this.retrySlots(start.id, assigned, charged)
                     if (slots.available < charged || !(await permitChargedRetry(charged, slots.activity))) return []
                   }
+                  if (!this.host.creationReady(lane.label)) return []
                   const accepted = await start.session.acquire(ids, signal)
                   log.emit({ event: 'ci-scale-set-acquired', attempted: ids.length, accepted: accepted.length })
                   return accepted

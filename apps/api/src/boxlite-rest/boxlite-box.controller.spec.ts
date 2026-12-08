@@ -5,6 +5,7 @@
  */
 
 import 'reflect-metadata'
+import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
 import { BadRequestException, CallHandler, ExecutionContext, ValidationPipe } from '@nestjs/common'
 import { PIPES_METADATA } from '@nestjs/common/constants'
 import { Reflector } from '@nestjs/core'
@@ -194,9 +195,55 @@ describe('BoxliteBoxController permissions', () => {
 // GHSA-2qqv-7cwv-mj8h / POL-845: attaching a managed volume is authorized on
 // the caller's volume permissions, independently of WRITE_BOXES. A box-capable
 // key must not reach a volume through box creation.
-describe('BoxliteBoxController volume attachment authorization', () => {
+describe('Box volume attachment permission guard', () => {
   const { READ_VOLUMES, WRITE_VOLUMES, WRITE_BOXES } = OrganizationResourcePermission
+  const owner = { role: 'user', organizationUser: { role: 'owner' } }
+  const key = (permissions: OrganizationResourcePermission[]) => ({ ...owner, apiKey: { permissions } })
+  const member = (permissions?: OrganizationResourcePermission[]) => ({
+    role: 'user',
+    organizationUser: { role: 'member', assignedRoles: permissions && [{ permissions }] },
+  })
+  function check(user: unknown, volumes?: unknown[], mounts?: unknown[]) {
+    const request = { user, body: { volumes, mounts } }
+    return new BoxVolumeAttachmentGuard().canActivate({
+      switchToHttp: () => ({ getRequest: () => request }),
+    } as ExecutionContext)
+  }
 
+  it.each([
+    ['Box-only key', key([WRITE_BOXES])],
+    ['read-only volume key', key([WRITE_BOXES, READ_VOLUMES])],
+    ['write-only volume key', key([WRITE_BOXES, WRITE_VOLUMES])],
+    ['member without volume permissions', member([WRITE_BOXES])],
+    ['member without assigned roles', member()],
+  ])('refuses attachment for a %s', (_role, user) => {
+    expect(() => check(user, [{ managed_volume: 'volume' }])).toThrow(
+      'Attaching a volume requires: read:volumes, write:volumes',
+    )
+  })
+
+  it.each([
+    ['key with both volume permissions', key([READ_VOLUMES, WRITE_VOLUMES])],
+    ['member with both volume permissions', member([READ_VOLUMES, WRITE_VOLUMES])],
+    ['interactive owner', owner],
+    ['system admin', { role: 'admin' }],
+  ])('allows attachment for a %s', (_role, user) => {
+    expect(check(user, [{ managed_volume: 'volume' }])).toBe(true)
+  })
+
+  it('applies volume attachment permissions to typed mounts', () => {
+    const mounts = [{ type: 'volume', source: 'volume', target: '/data' }]
+    expect(() => check(key([WRITE_BOXES]), undefined, mounts)).toThrow('Attaching a volume requires')
+    expect(check(key([READ_VOLUMES, WRITE_VOLUMES]), undefined, mounts)).toBe(true)
+  })
+
+  it('allows a Box-only key to create without a volume', () => {
+    expect(check(key([WRITE_BOXES]))).toBe(true)
+  })
+})
+
+describe('BoxliteBoxController volume mount options', () => {
+  const { READ_VOLUMES, WRITE_VOLUMES, WRITE_BOXES } = OrganizationResourcePermission
   function makeController(config?: ConfigService) {
     const boxService = {
       create: jest.fn().mockResolvedValue({ id: 'box-1', state: 'started' }),
@@ -226,20 +273,6 @@ describe('BoxliteBoxController volume attachment authorization', () => {
       apiKey: { permissions },
     } as any
   }
-
-  // A non-owner member with no API key is caught by neither bypass, so it is
-  // bounded by the permissions its assigned roles carry, resolved exactly as the
-  // guard resolves them (assignedRoles.flatMap, a missing list treated as none).
-  function memberContext(assignedRoles: Array<{ permissions: OrganizationResourcePermission[] }> | undefined) {
-    return {
-      role: 'user',
-      organization: { id: 'org-1' },
-      organizationId: 'org-1',
-      organizationUser: { role: 'member', assignedRoles },
-    } as any
-  }
-
-  const dtoWithVolume = { image: 'alpine:latest', volumes: [{ managed_volume: 'vol_1', guest_path: '/data' }] } as any
 
   it('rejects read-only managed volumes until the rollout flag is enabled', async () => {
     const { controller, boxService } = makeController()
@@ -277,95 +310,6 @@ describe('BoxliteBoxController volume attachment authorization', () => {
 
     await controller.createBox(keyContext([WRITE_BOXES, READ_VOLUMES, WRITE_VOLUMES]), dto, Context.user())
     expect(boxService.create).toHaveBeenCalledTimes(1)
-  })
-
-  it('refuses a WRITE_BOXES-only key that attaches a volume', async () => {
-    const { controller, boxService } = makeController()
-
-    await expect(controller.createBox(keyContext([WRITE_BOXES]), dtoWithVolume, Context.user())).rejects.toThrow(
-      /Attaching a volume requires/,
-    )
-    expect(boxService.create).not.toHaveBeenCalled()
-  })
-
-  it('refuses a key holding only one of the two volume permissions', async () => {
-    const { controller, boxService } = makeController()
-
-    await expect(
-      controller.createBox(keyContext([WRITE_BOXES, READ_VOLUMES]), dtoWithVolume, Context.user()),
-    ).rejects.toThrow(/write:volumes/)
-    expect(boxService.create).not.toHaveBeenCalled()
-  })
-
-  it('refuses a key missing only read:volumes', async () => {
-    const { controller, boxService } = makeController()
-
-    await expect(
-      controller.createBox(keyContext([WRITE_BOXES, WRITE_VOLUMES]), dtoWithVolume, Context.user()),
-    ).rejects.toThrow(/read:volumes/)
-    expect(boxService.create).not.toHaveBeenCalled()
-  })
-
-  it('allows a key holding both volume permissions', async () => {
-    const { controller, boxService } = makeController()
-
-    await controller.createBox(keyContext([WRITE_BOXES, READ_VOLUMES, WRITE_VOLUMES]), dtoWithVolume, Context.user())
-
-    expect(boxService.create).toHaveBeenCalledTimes(1)
-  })
-
-  it('does not gate a volume-free create on volume permissions', async () => {
-    const { controller, boxService } = makeController()
-
-    await controller.createBox(keyContext([WRITE_BOXES]), { image: 'alpine:latest' } as any, Context.user())
-
-    expect(boxService.create).toHaveBeenCalledTimes(1)
-  })
-
-  it('exempts a system admin and an interactive owner without a key', async () => {
-    const { controller, boxService } = makeController()
-    const admin = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
-    const owner = {
-      role: 'user',
-      organization: { id: 'org-1' },
-      organizationId: 'org-1',
-      organizationUser: { role: 'owner', assignedRoles: [] },
-    } as any
-
-    await controller.createBox(admin, dtoWithVolume, Context.user())
-    await controller.createBox(owner, dtoWithVolume, Context.user())
-
-    expect(boxService.create).toHaveBeenCalledTimes(2)
-  })
-
-  it('allows a member whose assigned roles grant both volume permissions', async () => {
-    const { controller, boxService } = makeController()
-
-    await controller.createBox(
-      memberContext([{ permissions: [READ_VOLUMES, WRITE_VOLUMES] }]),
-      dtoWithVolume,
-      Context.user(),
-    )
-
-    expect(boxService.create).toHaveBeenCalledTimes(1)
-  })
-
-  it('refuses a member whose assigned roles lack the volume permissions', async () => {
-    const { controller, boxService } = makeController()
-
-    await expect(
-      controller.createBox(memberContext([{ permissions: [WRITE_BOXES] }]), dtoWithVolume, Context.user()),
-    ).rejects.toThrow(/Attaching a volume requires/)
-    expect(boxService.create).not.toHaveBeenCalled()
-  })
-
-  it('refuses a member that carries no assigned roles', async () => {
-    const { controller, boxService } = makeController()
-
-    await expect(controller.createBox(memberContext(undefined), dtoWithVolume, Context.user())).rejects.toThrow(
-      /Attaching a volume requires/,
-    )
-    expect(boxService.create).not.toHaveBeenCalled()
   })
 })
 

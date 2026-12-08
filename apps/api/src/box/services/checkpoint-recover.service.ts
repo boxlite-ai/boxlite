@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { billingAdmission } from './billing-admission'
 import { BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { randomUUID } from 'node:crypto'
@@ -50,11 +51,12 @@ export class CheckpointRecoverService {
     organization: Organization,
     checkpointKey: string,
     name: string | undefined,
-    maxCreatedBoxes: number | undefined,
+    creationLimit: number | undefined | (() => Promise<number | undefined>),
   ): Promise<Box> {
     if (name !== undefined && (!name || name.length > 128 || name.includes('\0')))
       throw new BadRequestException('Invalid box name')
     const selected = await this.admit(organization, checkpointKey)
+    const maxCreatedBoxes = typeof creationLimit === 'function' ? await creationLimit() : creationLimit
     const runner = await this.runners.getRandomAvailableRunner({
       regions: [selected.environment.region],
       boxClass: selected.environment.class,
@@ -74,6 +76,7 @@ export class CheckpointRecoverService {
       box.name = candidate
       let checkpoint: Checkpoint
       let job: Job
+      billingAdmission.assertAllowed(organization.id)
       const created = await this.boxes.insert(
         box,
         maxCreatedBoxes,

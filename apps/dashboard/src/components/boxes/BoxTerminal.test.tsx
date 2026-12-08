@@ -7,6 +7,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BoxliteError } from '@/api/errors'
 import { BoxTerminal } from './BoxTerminal'
 
 const mocks = vi.hoisted(() => ({
@@ -289,6 +290,32 @@ describe('BoxTerminal', () => {
     await settle()
     act(() => open().onclose?.())
     expect(container.textContent).toContain('Connection lost')
+    expect(mocks.api.killTerminalExec).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['exec', 'upgrade'])('shows the server balance message on %s refusal', async (phase) => {
+    const error = BoxliteError.fromString('Server balance reason', { statusCode: 403, code: 'insufficient_balance' })
+    if (phase === 'exec') mocks.api.startTerminalExec.mockRejectedValue(error)
+    render()
+    await settle()
+    if (phase === 'upgrade') {
+      mocks.api.terminalAttachUrl.mockRejectedValue(error)
+      act(() => FakeSocket.instances[0].onerror?.())
+      await settle()
+    }
+    expect(container.textContent).toContain('Server balance reason')
+  })
+
+  it('explains an open session closed for insufficient balance', async () => {
+    render()
+    await settle()
+    const socket = open()
+    mocks.api.terminalAttachUrl.mockRejectedValue(
+      BoxliteError.fromString('Server balance reason', { statusCode: 403, code: 'insufficient_balance' }),
+    )
+    act(() => socket.onclose?.())
+    await settle()
+    expect(container.textContent).toContain('Server balance reason')
     expect(mocks.api.killTerminalExec).toHaveBeenCalledTimes(1)
   })
 

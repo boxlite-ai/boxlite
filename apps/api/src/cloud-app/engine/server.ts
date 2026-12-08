@@ -1,3 +1,4 @@
+import { balanceError, isBalanceError } from './billing'
 import { principalStorage, type PlatformPrincipal } from './platform-principal'
 import { randomBytes } from 'node:crypto'
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
@@ -56,6 +57,7 @@ export function createServer(ctx: Ctx): Hono {
 
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(err.toBody(), err.status as 400)
+    if (isBalanceError(err)) return c.json(balanceError().toBody(), 403)
     const platform = err as Error & { getStatus?: () => number; getResponse?: () => unknown }
     if (typeof platform.getStatus === 'function') {
       const status = platform.getStatus()

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { isInsufficientBalance } from '@/api/errors'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { ArrowDown, Maximize2, Minimize2, RefreshCw, Trash2 } from '@/components/ui/icon'
@@ -15,9 +16,10 @@ import '@xterm/xterm/css/xterm.css'
 import { useEffect, useRef, useState } from 'react'
 import { decodeAttachFrame } from './attachFrame'
 
-type Status = 'connecting' | 'open' | 'exited' | 'failed' | 'lost' | 'timed-out'
+type Status = 'connecting' | 'open' | 'exited' | 'failed' | 'lost' | 'timed-out' | 'insufficient-balance'
 
-const STATUS_LINE: Record<Status, string> = {
+// The insufficient-balance line is the server's message.
+const STATUS_LINE: Record<Exclude<Status, 'insufficient-balance'>, string> = {
   connecting: 'Connecting…',
   open: 'Connected',
   exited: 'Session ended',
@@ -46,6 +48,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
   const refitRef = useRef<(() => void) | null>(null)
   const fontSizeRef = useRef(13)
   const [status, setStatus] = useState<Status>('connecting')
+  const [balanceMessage, setBalanceMessage] = useState('')
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
@@ -135,6 +138,10 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
       releaseShell()
     }
     const connectionTimer = setTimeout(() => finish('timed-out'), 30_000)
+    const showBalance = (error: Error) => {
+      setBalanceMessage(error.message)
+      setStatus('insufficient-balance')
+    }
 
     void (async () => {
       try {
@@ -166,10 +173,23 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
         }
         // A socket closed by cleanup reports late, after the next attempt
         // has started; its close is not that attempt's failure.
-        socket.onclose = () => finish(opened ? 'lost' : 'failed')
-        socket.onerror = () => finish('failed')
-      } catch {
-        finish('failed')
+        const ended = (next: 'failed' | 'lost') => {
+          if (stopped || !execId) return
+          // Browser WebSockets hide why a handshake failed or an open session closed.
+          // A fresh ticket reports the current admission reason.
+          const hint = api.terminalAttachUrl(organizationId, boxId, execId)
+          finish(next)
+          void hint.catch((error) => {
+            if (!disposed && isInsufficientBalance(error)) showBalance(error)
+          })
+        }
+        socket.onclose = () => ended(opened ? 'lost' : 'failed')
+        socket.onerror = () => ended('failed')
+      } catch (error) {
+        if (isInsufficientBalance(error)) {
+          finish('insufficient-balance')
+          showBalance(error)
+        } else finish('failed')
       }
     })()
 
@@ -243,7 +263,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
             aria-hidden="true"
             className={cn('size-1.5 shrink-0', status === 'open' ? 'bg-success' : 'bg-muted-foreground')}
           />
-          <span>{STATUS_LINE[status]}</span>
+          <span>{status === 'insufficient-balance' ? balanceMessage : STATUS_LINE[status]}</span>
           {maximized && <span className="ml-2 text-muted-foreground">Ctrl+Shift+F6: toolbar</span>}
         </div>
         <div role="group" aria-label="Terminal controls" className="flex flex-wrap items-center gap-1">

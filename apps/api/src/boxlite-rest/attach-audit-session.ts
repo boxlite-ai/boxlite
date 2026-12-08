@@ -76,6 +76,13 @@ export class AttachAuditSession {
     return session
   }
 
+  disconnect(): void {
+    const { upstream, request, client } = this
+    upstream?.destroy()
+    request?.destroy()
+    client?.destroy()
+  }
+
   bind(request: ClientRequest): void {
     if (this.closed) {
       request.destroy()

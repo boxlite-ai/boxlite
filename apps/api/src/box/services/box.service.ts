@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { billingAdmission } from './billing-admission'
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
 import {
@@ -151,6 +152,8 @@ const DEFAULT_BOX_GPU = 0
 const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 
 export type BoxCreationOptions = {
+  /** Cloud Apps can finish a deployment whose old Box is already being deleted. */
+  checkBillingAdmission?: () => void
   onStarted?: () => void
   maxCreatedBoxes?: number
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
@@ -349,6 +352,9 @@ export class BoxService {
     ctx: Context,
     options: BoxCreationOptions = {},
   ): Promise<BoxDto> {
+    const checkBillingAdmission =
+      options.checkBillingAdmission ?? (() => billingAdmission.assertAllowed(organization.id))
+    checkBillingAdmission()
     // Authentication caches organizations; admission must use the current policy.
     const nestedVirtualizationEnabled = await this.organizationService.isNestedVirtualizationEnabled(organization.id)
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
@@ -460,6 +466,7 @@ export class BoxService {
           })
 
           if (warmPoolBox) {
+            checkBillingAdmission()
             return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, options)
           }
         }
@@ -527,6 +534,7 @@ export class BoxService {
       // may reach insertion, transactional callbacks, or creation events.
       const inline = secrets.filter((secret) => !secret.secretId)
       if (this.secretServerClient.enabled) this.secretServerClient.validateInline(inline)
+      checkBillingAdmission()
       const claim =
         inline.length && this.secretServerClient.enabled
           ? await reserveBoxSecretTransfer(this.boxRepository.manager, organization.id, box.id)
@@ -562,6 +570,7 @@ export class BoxService {
       // cold-pull window without a box to show for it.
       let coldPullTicket: ColdPullTicket | undefined
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
+        if (!claim) checkBillingAdmission()
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
           initialize
@@ -1162,7 +1171,7 @@ export class BoxService {
     boxIdOrName: string,
     organization: Organization,
     ctx: Context,
-    options?: { idOnly?: boolean },
+    options?: { idOnly?: boolean; checkBillingAdmission?: () => void },
   ): Promise<Box> {
     const box = options?.idOnly
       ? await this.findOne(boxIdOrName)
@@ -1200,6 +1209,8 @@ export class BoxService {
       authToken: nanoid(32).toLocaleLowerCase(),
     }
 
+    if (options?.checkBillingAdmission) options.checkBillingAdmission()
+    else billingAdmission.assertAllowed(box.organizationId)
     const updatedBox = await this.boxRepository.updateWhere(box.id, {
       updateData,
       whereCondition: { pending: false, state: box.state },
@@ -1220,7 +1231,12 @@ export class BoxService {
    * database errors propagate; AutoResume must never proxy before readiness.
    */
   @WithInstrumentation('box.proxy_start')
-  async ensureStartedForProxy(boxIdOrName: string, organization: Organization, admit?: ProxyAdmission): Promise<Box> {
+  async ensureStartedForProxy(
+    boxIdOrName: string,
+    organization: Organization,
+    admit?: ProxyAdmission,
+    activeReplacement = false,
+  ): Promise<Box> {
     this.organizationService.assertOrganizationIsNotSuspended(organization)
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
 
@@ -1231,6 +1247,7 @@ export class BoxService {
       return box
     }
 
+    if (!activeReplacement) billingAdmission.assertAllowed(box.organizationId)
     const updated = await this.boxRepository.conditionalStartForProxy(box.id, organization.id)
     if (!updated) {
       return this.findOneByIdOrName(box.id, organization.id)
@@ -1289,6 +1306,7 @@ export class BoxService {
 
   async recover(boxIdOrName: string, organization: Organization, ctx: Context): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
+    billingAdmission.assertAllowed(box.organizationId)
 
     if (box.state !== BoxState.ERROR) {
       throw new BadRequestError('Box must be in error state to recover')

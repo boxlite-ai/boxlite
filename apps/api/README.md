@@ -323,6 +323,12 @@ commits before the Dashboard submits a claim.
 
 ## Background lifecycle requests
 
+The [billing admission snapshot](../../docs/contributing/architecture/platform/api.md#organization-billing-admission)
+supplies both the process-local admission set and each collection's stop batch.
+The collector and stop worker hold separate Redis leases. A new collection
+replaces the stop batch even if admission membership is unchanged. Only rows
+confirmed negative in that collection authorize new stops.
+
 Automated stop requests use `BoxService.stop` with a platform operation context.
 A stable `started` Box moves to `pending=true`, `desiredState=stopped`, and emits
 the normal Stop event. The existing manager and Runner complete the transition.
@@ -352,6 +358,67 @@ connections drain, so a long request cannot keep a worker submitting new stops.
 Cancellation does not undo an accepted Stop intent. Integration tests check
 persisted intent and lifecycle events; physical Runner shutdown requires
 end-to-end verification.
+
+The shutdown tests start collection and sweeping explicitly while the HTTP
+adapter holds the drain open. A separate integration test runs the real
+scheduler and checks that it submits Stop intents for running Boxes.
+
+Run `make test:apps:api TEST_FILES='box-billing-state|billing-snapshots|redis-lock.provider'`
+with the test PostgreSQL and Redis settings to exercise publication, fencing,
+HTTP deadlines, stop dispatch and shutdown.
+
+### Billing snapshot load and partial-stack verification
+
+A local run on December 6, 2026 used two Nest API processes and a separate
+Nest process serving the Commerce controller.
+PostgreSQL held 100 synthetic wallet organizations in connection-local tables
+created from the Commerce table definitions. The fixture included negative,
+zero and positive balances and 49 remaining subscription lots, 25 expired.
+Both API processes used the same isolated Redis keyspace. A blocked stop
+callback held the sweep lease while collection and distribution continued.
+
+| Measurement | Result |
+| --- | ---: |
+| Sequential authenticated aggregate requests | 100 |
+| Organizations per response | 100 |
+| JSON response size | 10,561 bytes |
+| HTTP p99, including body transfer | 4.50 ms |
+| PostgreSQL query and mapping p99 | 3.11 ms |
+| HTTP timeouts | 0 |
+| Margin to the 10-second deadline at HTTP p99 | 9,995.50 ms |
+
+The request test measured elapsed milliseconds from acknowledged Redis
+publication to each API's in-memory update. It held the stop callback for
+185 seconds.
+
+| Wallet transition | API 1 | API 2 |
+| --- | ---: | ---: |
+| Nonnegative to negative | 4,962 | 4,962 |
+| Negative through ERROR and absence to zero | 4,933 | 4,936 |
+| Zero to negative | 4,930 | 4,935 |
+| Negative to positive | 4,848 | 4,853 |
+
+Both processes retained the same blocked version during the ERROR and
+missing-row collections. The other organization stayed allowed. Across six
+collections, the interval from HTTP completion to the next request ranged
+from 30,002 to 30,080 ms.
+
+A stable-version run recorded API check completions 4,986–5,013 ms apart.
+
+For both organizations, the harness sent `POST /api/v1/boxes` to each Nest
+listener. Both APIs returned 403 for the restricted organization and 201 for
+the other. The denied responses carried `insufficient_balance`. Fresh requests
+returned the same statuses after the single-organization ERROR and again after
+the wallet row was absent. After either zero or positive recovery, both APIs
+returned 201 for both organizations.
+
+The benchmark exercised the production Commerce aggregate query, controller
+and service authentication with the three wallet tables at this fixture size.
+The Box request test used the production Box controller and organization
+permission guard with fixture tenant identities, membership, quota and Box
+creation. The separate lifecycle integration suite
+verifies persisted stop intents. Physical Runner execution remains outside
+this test.
 
 Use `make coverage:api TEST_FILES='<spec pattern>'` for focused coverage checks.
 This selects test files while retaining the configured coverage sources and exclusions.
