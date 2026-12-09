@@ -92,7 +92,7 @@ impl From<RunError> for BuildResult {
     }
 }
 
-pub(super) fn validate_id(id: &str) -> io::Result<()> {
+pub(crate) fn validate_id(id: &str) -> io::Result<()> {
     if id.is_empty()
         || id == "."
         || id == ".."

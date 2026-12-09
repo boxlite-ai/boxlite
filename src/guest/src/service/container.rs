@@ -23,8 +23,8 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
 use crate::container::{
-    cleanup_bundle_directory, validate_mount_override, CapabilitySet, Container, ContainerCgroup,
-    ContainerDevices, MountOverride, UserMount,
+    cleanup_bundle_directory, validate_container_id, validate_mount_override, CapabilitySet,
+    Container, ContainerCgroup, ContainerDevices, MountOverride, UserMount,
 };
 use crate::layout::GuestLayout;
 use crate::storage::block_device::BlockDeviceMount;
@@ -477,6 +477,8 @@ impl ContainerService for GuestServer {
                 ))),
             }));
         }
+        validate_container_id(&container_id)
+            .map_err(|e| BoxliteError::InvalidArgument(e.to_string()).into_validation_status())?;
 
         // Session id to register the init process under, assigned by the host
         // (= container_id). The guest does not derive it: whoever names the
@@ -1238,6 +1240,7 @@ impl GuestServer {
         &self,
         container_id: &str,
     ) -> Result<ContainerInitReservation, String> {
+        validate_container_id(container_id).map_err(|e| e.to_string())?;
         let containers = self.containers.lock().await;
         if containers.contains_key(container_id) {
             return Err(format!("Container {container_id} already exists"));
@@ -1786,5 +1789,61 @@ mod tests {
             !server.initializing_containers.lock().unwrap().contains(cid),
             "failed Init must release its reservation"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_container_id_rejects_before_arming_cleanup_and_preserves_other_bundles() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = GuestLayout::with_base(root.path());
+        let server = GuestServer::new(layout.clone());
+        server.init_state.lock().await.initialized = true;
+
+        let other_bundle = layout.container_bundle_dir("other-box");
+        let other_passwd = other_bundle.join("rootfs/etc/passwd");
+        std::fs::create_dir_all(other_passwd.parent().unwrap()).unwrap();
+        std::fs::write(&other_passwd, b"app:x:1000:1000::/home/app:/bin/sh\n").unwrap();
+
+        for invalid_id in [".", "..", "a/b", "../other-box"] {
+            let req = init_request_for_test(invalid_id, None);
+            let result = ContainerService::init(&server, Request::new(req)).await;
+            assert_eq!(
+                std::fs::read(&other_passwd).unwrap(),
+                b"app:x:1000:1000::/home/app:/bin/sh\n",
+                "invalid container_id {invalid_id:?} must not delete other containers' bundles"
+            );
+            let status =
+                result.expect_err(&format!("invalid container_id {invalid_id:?} must fail"));
+            assert_eq!(status.code(), Code::InvalidArgument, "{invalid_id:?}");
+            assert!(
+                server.initializing_containers.lock().unwrap().is_empty(),
+                "invalid container_id {invalid_id:?} must not reserve an ID"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_single_component_container_ids_reserve_and_invalid_ids_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let server = GuestServer::new(GuestLayout::with_base(root.path()));
+
+        for valid_id in ["box-1", "c_1.2+3", "01JXYZ_test.box"] {
+            let guard = server
+                .reserve_container_init(valid_id)
+                .await
+                .unwrap_or_else(|e| panic!("valid container_id {valid_id:?} should reserve: {e}"));
+            drop(guard);
+        }
+
+        for invalid_id in ["", ".", "..", "a/b", "../escape"] {
+            let err = server
+                .reserve_container_init(invalid_id)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("invalid container_id {invalid_id:?} must be rejected"));
+            assert!(
+                err.contains("invalid container ID"),
+                "{invalid_id:?}: {err}"
+            );
+        }
     }
 }
