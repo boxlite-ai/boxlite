@@ -124,6 +124,31 @@ const cliHarness = (t) => {
   }
 }
 
+test('release Slack links to the created draft or the run that verified or rejected the version', t => {
+  const cli = cliHarness(t)
+  const runUrl = 'https://github.com/' + repo + '/actions/runs/10'
+  const draftUrl = 'https://github.com/' + repo + '/releases/tag/untagged-example'
+  for (const [command, headline, button, url] of [
+    ['draft-created', tag + ' tag pushed · draft release created', 'View draft release', draftUrl],
+    ['started', tag + ' version verified · mbuild-release started', 'View run', runUrl],
+    ['version-failed', 'Release PR version check failed', 'View run logs', runUrl],
+    ['report', tag + ': Version check — failure', 'View run logs', runUrl],
+  ]) {
+    const result = cli(command, { DRAFT_URL: draftUrl,
+      RELEASE_RESULTS: JSON.stringify({ resolve: { result: 'failure', outputs: { version_failed: 'true' } } }),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const [notification] = result.requests.filter(r => r.url === webhook)
+    assert.equal(notification.body.text, headline)
+    const action = notification.body.blocks.at(-1).elements[0]
+    assert.equal(action.text.text, button)
+    assert.equal(action.url, url)
+  }
+  assert.equal(cli('started', { SLACK_WEBHOOK_URL: '' }).requests.length, 0)
+  assert.notEqual(cli('started', { SLACK_TEST_STATUS: '500' }).status, 0)
+  assert.notEqual(cli('draft-created', { DRAFT_URL: 'https://example.org' }).status, 0)
+})
+
 test('deployment CLI identifies the sender, approval batch and current run', (t) => {
   const cli = cliHarness(t)
   const env = {

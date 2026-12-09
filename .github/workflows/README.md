@@ -62,8 +62,8 @@ RELEASE VERSION PULL REQUEST            release-dependency-audit (title-selected
 
 BUILD + CACHE (weekly)                  build-runtime
 
-PRODUCT RELEASE (version PR merged)     start-product-release → tag merged commit → dispatch mbuild-release
-                                        mbuild-release creates or selects the draft for the tag
+PRODUCT RELEASE (version PR merged)     start-product-release → tag merged commit → create draft → notify #release → dispatch mbuild-release
+                                        mbuild-release → verify version → notify #release with run link
                                         ├─ build-runtime · build-wheels · build-node · build-c
                                         │                                              ├─ build-go
                                         │                                              └─ build-runner-binary
@@ -120,7 +120,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
-| `start-product-release.yml` | merged PR to main | — | Tags the verified version at the merged commit and dispatches product publication. |
+| `start-product-release.yml` | merged PR to main | — | Tags the verified merge commit, creates the GitHub draft, notifies #release and dispatches publication. |
 | `mbuild-release.yml` | dispatch | — | Owns product builds, GHCR publication, dev acceptance, draft attachment, package publication and approved prod deployment. Also dispatches individual component builds and publications. |
 | `e2e-local.yml` | push, `pull_request_target`, dispatch | — | VM-based tests on a self-hosted GCP VM runner. Needs `/dev/kvm`; PRs need the `e2e-local` label |
 | `build-box-images.yml` | PR, push, dispatch | — | Builds changed flavors for both arches; shared inputs and manual runs build every flavor |
@@ -569,7 +569,7 @@ Repository secrets, in Settings → Secrets and variables → Actions:
 
 - `CARGO_REGISTRY_TOKEN` — crates.io, for the Rust crates
 - `GH_APP_PRIVATE_KEY` — GitHub App key that registers the self-hosted E2E runner
-- `SLACK_WEBHOOK_URL` — optional #release webhook for release and prod approvals, deployment outcomes and release E2E reports
+- `SLACK_WEBHOOK_URL` — optional #release webhook for draft creation, release startup, version errors, release and prod approvals, deployment outcomes and release E2E reports
 - `SLACK_DEV_DEPLOYMENT_WEBHOOK_URL` — optional #dev_deployment webhook for standalone dev approvals and dev/stage deployment outcomes. An empty secret skips that channel.
 
 The top-level PyPI and npm jobs use trusted publishing. Configure each registry to authorize `mbuild-release.yml` for the packages it publishes.

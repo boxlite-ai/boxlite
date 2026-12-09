@@ -139,22 +139,25 @@ export class ReleasePipeline {
   }
 }
 
-const runButton = (repo, runId, label) => ({
+const linkButton = (url, label) => ({
   type: 'actions',
   elements: [
     {
       type: 'button',
       style: 'primary',
       text: { type: 'plain_text', text: label },
-      url: 'https://github.com/' + repository(repo) + '/actions/runs/' + id(Number(runId)),
+      url,
     },
   ],
 })
 
+const runButton = (repo, runId, label) =>
+  linkButton('https://github.com/' + repository(repo) + '/actions/runs/' + id(Number(runId)), label)
+
 export const releaseReport = ({ repo, tag, runId, results }) => {
   const release = VERSION.test(tag) ? tag : '(invalid release tag)'
   const rows = [
-    ['Release ref', results.resolve?.result],
+    [results.resolve?.outputs?.version_failed === 'true' ? 'Version check' : 'Release ref', results.resolve?.result],
     ...Object.entries(results)
       .filter(([job]) => job.startsWith('build-') || job.startsWith('package-'))
       .map(([job, outcome]) => [job, outcome.result]),
@@ -265,6 +268,26 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       })
       if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, report.summary)
       await sendRunSlack(report)
+    } else if (['draft-created', 'version-failed', 'started'].includes(process.argv[2])) {
+      const { TAG, DRAFT_URL, GITHUB_RUN_ID, GITHUB_REPOSITORY } = process.env
+      const notice = process.argv[2]
+      let title = 'Release PR version check failed'
+      let actions = runButton(GITHUB_REPOSITORY, GITHUB_RUN_ID, 'View run logs')
+      if (notice === 'draft-created') {
+        if (!VERSION.test(TAG) || !DRAFT_URL?.startsWith('https://github.com/' + repository(GITHUB_REPOSITORY) + '/releases/')) {
+          throw new Error('Expected the created GitHub release URL and a stable tag')
+        }
+        title = TAG + ' tag pushed · draft release created'
+        actions = linkButton(DRAFT_URL, 'View draft release')
+      } else if (notice === 'started') {
+        if (!VERSION.test(TAG)) throw new Error('Expected a verified release tag')
+        title = TAG + ' version verified · mbuild-release started'
+        actions = runButton(GITHUB_REPOSITORY, GITHUB_RUN_ID, 'View run')
+      }
+      await sendRunSlack({
+        environment: 'release', phase: title,
+        payload: { text: title, blocks: [{ type: 'header', text: { type: 'plain_text', text: title } }, actions] },
+      })
     } else if (process.argv[2] === 'result') {
       const {
         DEPLOY_ENVIRONMENT: environment,
@@ -329,7 +352,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         tag: process.env.TAG,
         token: process.env.GH_TOKEN,
       }).waitForAssets()
-    } else throw new Error('Expected assets, approval, result or report')
+    } else throw new Error('Unknown release pipeline command')
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Release pipeline failed')
     process.exitCode = 1

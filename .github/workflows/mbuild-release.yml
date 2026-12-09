@@ -46,6 +46,7 @@ jobs:
       contents: write
       actions: read
     outputs:
+      version_failed: ${{ steps.version.outcome == 'failure' || steps.ref.outcome == 'failure' || steps.workspace_version.outcome == 'failure' }}
       build_plan: ${{ steps.retry.outputs.plan }}
       other_draft_units: ${{ steps.retry.outputs.other_units }}
       sha: ${{ steps.ref.outputs.sha }}
@@ -133,6 +134,25 @@ jobs:
           ref: ${{ steps.version.outputs.ref }}
           branch: ${{ github.ref_name }}
 
+      - name: Verify the tag matches the workspace version
+        id: workspace_version
+        if: steps.selection.outputs.mode != 'build'
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          set -euo pipefail
+          version=$(git show "$SHA:Cargo.toml" | awk -F '"' '/^\[workspace\.package\]$/ {workspace=1; next} /^\[/ {workspace=0} workspace && /^version = "/ {print $2}')
+          [[ "$TAG" == "v$version" ]] || { echo 'Tag differs from workspace version' >&2; exit 1; }
+
+      - name: Notify release Slack that version checks passed
+        if: steps.workspace_version.outcome == 'success'
+        continue-on-error: true
+        env:
+          TAG: ${{ inputs.tag }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: node apps/infra/scripts/release-pipeline.mjs started
+
       - name: Create or select the release draft
         id: draft
         if: ${{ !inputs['build-only'] }}
@@ -142,8 +162,6 @@ jobs:
           SHA: ${{ steps.ref.outputs.sha }}
         run: |
           set -euo pipefail
-          version=$(git show "$SHA:Cargo.toml" | awk -F '"' '/^\[workspace\.package\]$/ {workspace=1; next} /^\[/ {workspace=0} workspace && /^version = "/ {print $2}')
-          [[ "$TAG" == "v$version" ]] || { echo 'Tag differs from workspace version' >&2; exit 1; }
           if [[ "$COMMAND" != publish ]]; then
             release=$(gh release view "$TAG" --json databaseId,isDraft)
             if [[ "$COMMAND" == repair-* ]]; then
@@ -1269,7 +1287,7 @@ jobs:
   report:
     name: Report release failure
     needs: [resolve, build-runtime, build-runtime-other, build-wheels, build-wheels-other, build-node, build-node-other, build-c, build-c-other, build-go, build-go-other, build-runner-binary, package-runtime, package-node, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
-    if: ${{ always() && !inputs['build-only'] && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    if: ${{ always() && (!inputs['build-only'] || needs.resolve.outputs.version_failed == 'true') && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       contents: read
       actions: read

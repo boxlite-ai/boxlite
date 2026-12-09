@@ -4,16 +4,22 @@ Merge the version PR to build a draft release, test its files on dev and publish
 
 ## Release runbook
 
-Merge a PR titled `chore(release): bump version to X.Y.Z` into `main`. **Start product release** compares the full title suffix with the stable workspace version in the merged commit’s `Cargo.toml`. It creates `vX.Y.Z` at that commit and dispatches `mbuild-release` on `main` with the tag.
+Merge a PR titled `chore(release): bump version to X.Y.Z` into `main`. **Start product release** compares the full title suffix with the stable workspace version in the merged commit’s `Cargo.toml`. It creates `vX.Y.Z` at that commit and opens a GitHub Release draft with generated notes.
 
-An existing tag stops automatic dispatch. After an interrupted run, verify that the tag points to the PR’s merge result and look for the matching `publish vX.Y.Z` in the [release runs](https://github.com/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml). Use the following manual dispatch only if the tag matches and the release run is missing.
+The merger posts the tag and draft link to `#release`, then dispatches `mbuild-release` on `main` with the tag. Automatic and manual full releases for the same tag share one queue.
+
+An existing tag stops automatic dispatch. After an interrupted run, verify the tag points to the PR’s merge commit and inspect the Release for that tag. Then look for the matching `publish vX.Y.Z` in the [release runs](https://github.com/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml).
+
+Use the following manual dispatch only if the tag matches, the Release is unpublished and the release run is missing. The publisher can create a missing draft or reuse an existing one.
 
 ```bash
 TAG=v0.15.0
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"
 ```
 
-The run creates the draft or selects the existing draft for that tag. Configure the package trusted publisher for PyPI and each npm package with `mbuild-release.yml` as the workflow filename. The prod GitHub Environment needs required reviewers.
+After checking the tag, its commit on main and the Cargo workspace version, `mbuild-release` posts a **View run** button to `#release`. A version check failure in either workflow stops publication and sends a link to its logs. Slack delivery failures leave the release jobs free to continue.
+
+Configure the package trusted publisher for PyPI and each npm package with `mbuild-release.yml` as the workflow filename. The prod GitHub Environment needs required reviewers.
 
 ### What runs
 

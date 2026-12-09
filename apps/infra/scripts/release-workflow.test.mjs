@@ -46,6 +46,29 @@ test('each component can reach the draft before dev acceptance; the manifest wai
   assert.ok(release.jobs.finalize.needs.includes('attach'))
 })
 
+test('the publisher checks the tagged workspace before the startup notice and reports failed checks', () => {
+  const { steps, outputs } = release.jobs.resolve
+  const check = steps.findIndex(step => step.id === 'workspace_version')
+  const notice = steps[check + 1]
+  assert.ok(steps.findIndex(step => step.id === 'ref') < check)
+  assert.equal(notice.run, 'node apps/infra/scripts/release-pipeline.mjs started')
+  assert.equal(notice.if, "steps.workspace_version.outcome == 'success'")
+  assert.equal(notice.env.SLACK_WEBHOOK_URL, '${{ secrets.SLACK_WEBHOOK_URL }}')
+  assert.equal(notice['continue-on-error'], true)
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workspace, encoding: 'utf8' }).trim()
+  const version = execFileSync('git', ['show', sha + ':Cargo.toml'], { cwd: workspace, encoding: 'utf8' })
+    .match(/\[workspace\.package\][^[]*?^version = "([^"]+)"/m)[1]
+  for (const [tag, expected] of [['v' + version, 0], ['v' + version + '-wrong', 1]]) {
+    const result = spawnSync('bash', ['-c', steps[check].run], { cwd: workspace, env: { ...process.env, SHA: sha, TAG: tag } })
+    assert.equal(result.status, expected)
+  }
+  const failed = new Function('steps', 'return ' + expression(outputs.version_failed))
+  for (const failing of ['version', 'ref', 'workspace_version', undefined]) {
+    const results = Object.fromEntries(['version', 'ref', 'workspace_version'].map(id => [id, { outcome: id === failing ? 'failure' : 'success' }]))
+    assert.equal(failed(results), Boolean(failing))
+  }
+})
+
 test('release dev approval uses only the release webhook', () => {
   const inputs = { stage: 'dev', apply: true, release_sha: 'a'.repeat(40) }
   const notices = rollout.jobs.resolve.steps.filter((s) => s.run?.endsWith('release-pipeline.mjs approval'))
