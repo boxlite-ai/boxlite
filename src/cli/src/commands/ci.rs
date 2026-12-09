@@ -207,11 +207,12 @@ async fn cancel_attempt(
 }
 
 fn endpoint(options: &BoxliteRestOptions) -> anyhow::Result<Url> {
-    Ok(context_base(options)?.join("ci/connect")?)
+    let base = context_base(options)?;
+    validate_ci_url(&base)?;
+    Ok(base.join("ci/connect")?)
 }
 
-fn context_base(options: &BoxliteRestOptions) -> anyhow::Result<Url> {
-    let mut base = Url::parse(&options.url).context("Invalid context URL")?;
+fn validate_ci_url(base: &Url) -> anyhow::Result<()> {
     let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if (base.scheme() != "https" && !(base.scheme() == "http" && local))
         || !base.username().is_empty()
@@ -221,6 +222,11 @@ fn context_base(options: &BoxliteRestOptions) -> anyhow::Result<Url> {
     {
         bail!("CI requires HTTPS (or HTTP loopback) without URL credentials or query");
     }
+    Ok(())
+}
+
+fn context_base(options: &BoxliteRestOptions) -> anyhow::Result<Url> {
+    let mut base = Url::parse(&options.url).context("Invalid context URL")?;
     let path = base.path().trim_end_matches('/').to_owned();
     base.set_path(&path);
     {
