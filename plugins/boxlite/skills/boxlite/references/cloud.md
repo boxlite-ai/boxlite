@@ -43,7 +43,7 @@ Use the BoxLite tools from the current session. Replace `SELECTED_CONNECTION` wi
 Claude applies its current permission mode and rules to the requested operation, connection, Box and paths.
 Configure tool rules on these two transfer tools. An authorized directory transfer covers its contents.
 
-After authorization, the plugin runs Python for local archive I/O and calls the selected connection's `uploadFiles` or `downloadFiles` directly.
+After authorization, the plugin runs Python for local archive I/O and calls the selected connection's chunked upload operations (`write_api_endpoint` with legacy `uploadFiles` fallback) or `downloadFiles` directly.
 Claude receives a short receipt. Claude Code can retain large downloads in its private session storage.
 
 The worker accepts a saved result only when it can identify a single matching download on this connection in the current session during the call. If the transfer tools or selected connection are unavailable, report that to the user.
@@ -65,8 +65,8 @@ A successful transfer returns a receipt with `status: completed`. The Codex comm
 Upload requires the server's `HTTP 204` acknowledgment; an empty or unexpected tool result leaves completion unknown.
 It does not download files again or compute a checksum.
 
-Codex uploads stream the tar archive in up to 1 MiB chunks (`createFileUpload`, `appendFileUploadChunk`, `completeFileUpload` via `write_api_endpoint`), lifting the 8 MiB upload limit.
-If `createFileUpload` is unavailable on an older server (`501`, `file_upload_chunks_unavailable`, or unknown operation), Codex falls back to `uploadFiles` (with the 8 MiB tar limit).
+Both Claude Code and Codex uploads stream the tar archive in up to 1 MiB chunks (`createFileUpload`, `appendFileUploadChunk`, `completeFileUpload` via `write_api_endpoint`), lifting the 8 MiB upload limit.
+If `createFileUpload` is unavailable on an older server (`501`, `file_upload_chunks_unavailable`, or unknown operation), the helper falls back to `uploadFiles` (with the 8 MiB tar limit).
 Failures before `completeFileUpload` attempt to cancel the upload session (`cancelFileUpload`); failures in `completeFileUpload` do not cancel or retry and leave completion unknown.
 
 For HTTP 403, check the selected connection's permissions. BoxLite Cloud requires `write:boxes` for both uploads and downloads.
@@ -77,7 +77,7 @@ The helper never retries, changes credentials or leaves a transfer-ticket cache;
 
 Uploads include the selected directory’s contents, including hidden files. Symbolic links travel as links, preserving their target text.
 
-Legacy `uploadFiles` uploads (including Claude Code) stop before calling `uploadFiles` if the tar archive would exceed 8 MiB, including headers and padding. This limit applies before Base64 encoding.
+Legacy `uploadFiles` fallback uploads stop before calling `uploadFiles` if the tar archive would exceed 8 MiB, including headers and padding. This limit applies before Base64 encoding.
 
 Downloads preserve GNU sparse files from the Box. The helper writes the stored data ranges and recreates holes without imposing a limit on the file's logical size.
 

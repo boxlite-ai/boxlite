@@ -931,6 +931,87 @@ class FileTransferTests(unittest.TestCase):
             decoded = transfer_archive.Archive.decode(out_tar.read_bytes())
             self.assertEqual(decoded.files[large.name], expected_bytes)
 
+    def test_archive_worker_check_source_and_pack_chunks(self):
+        worker = [sys.executable, str(SCRIPTS / 'archive_worker.py')]
+        single = self.root / 'single.bin'
+        single.write_bytes(b'worker-chunk-data-' * 1000)
+
+        for target in (self.source, single):
+            checked = subprocess.run(worker + ['check-source', str(target)], capture_output=True, text=True)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertEqual(checked.stdout, '')
+
+            expected = transfer_archive.Archive.snapshot(target).encode()
+            packed = subprocess.run(worker + ['pack-chunks', str(target), '4096'], capture_output=True, text=True)
+            self.assertEqual(packed.returncode, 0, packed.stderr)
+            self.assertTrue(packed.stdout.endswith('\n'))
+            lines = packed.stdout.splitlines()
+            self.assertGreater(len(lines), 1)
+            reassembled = bytearray()
+            for index, line in enumerate(lines):
+                len_str, encoded = line.split(' ')
+                byte_len = int(len_str)
+                raw = base64.b64decode(encoded, validate=True)
+                self.assertEqual(len(raw), byte_len)
+                if index < len(lines) - 1:
+                    self.assertEqual(byte_len, 4096)
+                else:
+                    self.assertTrue(0 < byte_len <= 4096)
+                reassembled.extend(raw)
+            self.assertEqual(bytes(reassembled), expected)
+
+        # check-source must validate without reading regular file payloads.
+        with patch.object(os, 'read', side_effect=AssertionError('check-source must not read file contents')):
+            archive_worker.main('check-source', str(single))
+
+        # pack-chunks lifts the 8 MiB single-request cap.
+        large = self.root / 'over-8mib.bin'
+        with large.open('wb') as stream:
+            stream.write(b'HEAD' * 1024)
+            stream.seek(9 * 1024 * 1024)
+            stream.write(b'TAIL' * 31)
+        large_run = subprocess.run(
+            worker + ['pack-chunks', str(large), str(transfer_archive.DEFAULT_CHUNK_SIZE)],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(large_run.returncode, 0, large_run.stderr)
+        large_lines = large_run.stdout.splitlines()
+        self.assertGreaterEqual(len(large_lines), 9)
+        large_tar = bytearray()
+        for line in large_lines:
+            len_str, encoded = line.split(' ')
+            raw = base64.b64decode(encoded, validate=True)
+            self.assertEqual(len(raw), int(len_str))
+            large_tar.extend(raw)
+        decoded = transfer_archive.Archive.decode(bytes(large_tar))
+        self.assertEqual(decoded.files[large.name], large.read_bytes())
+
+        # Invalid source paths, special files, and bad pack-chunks arguments exit with code 2.
+        fifo = self.root / 'worker.fifo'
+        os.mkfifo(fifo)
+        for bad_args in (
+            ['check-source', str(self.root / 'missing')],
+            ['check-source', str(fifo)],
+            ['check-source', 'relative/path'],
+            ['check-source', str(single), 'extra'],
+            ['pack-chunks', str(single)],
+            ['pack-chunks', str(single), '0'],
+            ['pack-chunks', str(single), '-1'],
+            ['pack-chunks', str(single), 'not-a-number'],
+            ['pack-chunks', str(single), '1024', 'extra'],
+        ):
+            with self.subTest(bad_args=bad_args):
+                failed = subprocess.run(worker + bad_args, capture_output=True, text=True)
+                self.assertEqual(failed.returncode, 2)
+                self.assertTrue(failed.stderr.strip())
+
+    def test_claude_chunked_upload_streaming_fallback_and_errors(self):
+        node = shutil.which('node')
+        if not node or int(subprocess.check_output([node, '-p', 'process.versions.node.split(".")[0]'])) < 18:
+            self.skipTest('Claude mod fixture requires Node.js 18+')
+        fixture = Path(__file__).parent / 'fixtures/claude_chunked_upload.mjs'
+        subprocess.run([node, str(fixture)], check=True, timeout=30)
+
 
 if __name__ == '__main__':
     unittest.main()
