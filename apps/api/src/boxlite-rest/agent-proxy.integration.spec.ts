@@ -10,7 +10,6 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { ExecutionContext, INestApplication, UnauthorizedException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
-import { OpenFeature, TypedInMemoryProvider } from '@openfeature/server-sdk'
 import { AUDIT_CONTEXT_KEY } from '../audit/decorators/audit.decorator'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
@@ -56,12 +55,6 @@ describe('hosted Agent proxy', () => {
   const lookup = jest.fn()
   const resume = jest.fn()
   const activity = jest.fn().mockResolvedValue(undefined)
-  const setFlag = (enabled: boolean) =>
-    OpenFeature.setProviderAndWait(
-      new TypedInMemoryProvider({
-        agent_api: { variants: { enabled }, defaultVariant: 'enabled', disabled: false },
-      }),
-    )
 
   beforeAll(async () => {
     runner = createServer(async (req, res) => {
@@ -114,8 +107,7 @@ describe('hosted Agent proxy', () => {
     await app.listen(0, '127.0.0.1')
     base = (await app.getUrl()) + '/api/v1/default/boxes/my-box/agents'
   })
-  beforeEach(async () => {
-    await setFlag(true)
+  beforeEach(() => {
     runnerToken = randomUUID()
     calls = 0
     activity.mockClear()
@@ -128,7 +120,6 @@ describe('hosted Agent proxy', () => {
     await app?.close()
     runner?.closeAllConnections()
     if (runner?.listening) await new Promise<void>((resolve) => runner.close(() => resolve()))
-    await OpenFeature.clearProviders()
   })
 
   it('keeps event streams off the connection pool used for Agent control requests', async () => {
@@ -188,9 +179,6 @@ describe('hosted Agent proxy', () => {
     expect(lookup).toHaveBeenCalledWith('my-box', 'org')
     expect(calls).toBe(1)
     expect(activity).toHaveBeenCalledWith('real-box', expect.any(Date))
-    await setFlag(false)
-    expect((await fetch(base + suffix, { method })).status).toBe(404)
-    expect(calls).toBe(1)
   })
 
   it.each(['', '/a/turns'])('refreshes Box activity on each page of agents%s', async (collection) => {
@@ -269,7 +257,7 @@ describe('hosted Agent proxy', () => {
     }
   })
 
-  it('gates reads by permission, flag and Box readiness before dispatch', async () => {
+  it('gates reads by permission and Box readiness before dispatch', async () => {
     const anonymous = await fetch(base + '/a', { headers: { 'x-anonymous': 'yes' } })
     expect(anonymous.status).toBe(401)
     expect(await anonymous.json()).toMatchObject({ error: { code: 'unauthenticated' } })

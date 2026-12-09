@@ -15,11 +15,8 @@ operation availability.
 
 ### Hosted API
 
-The hosted API exposes twelve Agent operations to organizations with the
-`agent_api` feature flag (off by default). Enable this boolean flag for the test
-organization in the hosted API's PostHog project. The API evaluates it with
-the authenticated user ID and the `organization` group set to the organization ID.
-Each operation requires `write:boxes`.
+The hosted API exposes twelve Agent operations. Each operation requires
+`write:boxes` and access to the Box in the caller's organization.
 Cloud JSON requests have a 100 KB limit.
 
 Fetching each list page refreshes the Box's activity timestamp. Discovery,

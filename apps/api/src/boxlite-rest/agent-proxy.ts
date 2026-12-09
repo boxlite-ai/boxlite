@@ -2,13 +2,11 @@
 
 import type { Agent } from 'node:http'
 import { applyDecorators, Delete, Get, Post, type RawBodyRequest } from '@nestjs/common'
-import { RequireFlagsEnabled } from '@openfeature/nestjs-sdk'
 import type { NextFunction, Request, Response } from 'express'
 import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
 import { Audit } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
-import { FeatureFlags } from '../common/constants/feature-flags'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 
@@ -17,7 +15,6 @@ export function AgentRoute(route: typeof Get | typeof Post | typeof Delete, suff
   return applyDecorators(
     route(path),
     RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES]),
-    RequireFlagsEnabled({ flags: [{ flagKey: FeatureFlags.AGENT_API, defaultValue: false }] }),
     ...(action
       ? [
           Audit({

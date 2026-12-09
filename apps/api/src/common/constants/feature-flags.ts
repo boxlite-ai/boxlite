@@ -5,6 +5,5 @@
  */
 
 export const FeatureFlags = {
-  AGENT_API: 'agent_api',
   ORGANIZATION_INFRASTRUCTURE: 'organization_infrastructure',
 } as const

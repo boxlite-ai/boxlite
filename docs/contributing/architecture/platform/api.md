@@ -959,8 +959,8 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 </details>
 
 The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
-use the same Box lookup and runner credentials. Each requires `write:boxes`
-and the `agent_api` feature flag. MCP clients can call 11 operations with an API key.
+use the same Box lookup and runner credentials. Each requires `write:boxes`.
+MCP clients can call 11 operations with an API key.
 To subscribe to events, use the REST SSE route `GET /api/v1/{prefix}/boxes/{box_id}/agents/{agent_id}/events`.
 
 The events route streams directly from the runner. Agent POST routes accept one
