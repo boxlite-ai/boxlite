@@ -200,6 +200,36 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 	return ids, nil
 }
 
+// CancelMigration persists the operation fence before its caller removes the
+// deterministic candidate. A newer journal retains its published identity.
+func (l *TargetLease) CancelMigration(req RestoreRequest) error {
+	if err := req.validate(); err != nil {
+		return err
+	}
+	if req.Target != l.target || req.Mode != "create" || req.OperationID != req.Archive.CheckpointID {
+		return fmt.Errorf("invalid migration cancellation")
+	}
+	record, err := l.read()
+	if err != nil {
+		return err
+	}
+	if record != nil && (record.Retired || record.Request.Sequence > req.Sequence) {
+		return nil
+	}
+	if record != nil && record.Request.Sequence == req.Sequence && record.Request.OperationID != req.OperationID {
+		return fmt.Errorf("conflicting migration sequence")
+	}
+	if record != nil && record.Request.OperationID == req.OperationID {
+		record.Stage = "invalidated"
+		return l.write(*record)
+	}
+	fence := restoreRecord{Version: 1, Request: req, Stage: "invalidated"}
+	if record != nil {
+		fence.PublishedID = record.PublishedID
+	}
+	return l.write(fence)
+}
+
 func (l *TargetLease) ClearPublished() error {
 	record, err := l.read()
 	if err != nil || record == nil || record.PublishedID == "" {

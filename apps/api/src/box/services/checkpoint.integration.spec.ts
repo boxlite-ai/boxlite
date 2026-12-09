@@ -1073,6 +1073,27 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     expect(destroy.run).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), expect.anything())
   })
 
+  it.each([BoxState.ERROR, BoxState.DESTROYED])('retains a %s Box until drain cleanup finishes', async (state) => {
+    const box = await source('migration-cleanup')
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
+    const migrations = dataSource.getRepository(BoxMigration)
+    await migrations.insert({
+      boxId: box.id,
+      sourceRunnerId: box.runnerId,
+      state: BoxMigrationState.PENDING_ROLLBACK,
+      updatedAt: box.updatedAt,
+    })
+    await boxes.update(box.id, { state, desiredState: BoxDesiredState.DESTROYED, runnerId: null, updatedAt: old })
+    const service = lifecycleService()
+    const clean = () => (state === BoxState.ERROR ? service.cleanupStaleErrorBoxes() : service.cleanupDestroyedBoxes())
+    await clean()
+    expect(await boxes.existsBy({ id: box.id })).toBe(true)
+    expect(await migrations.existsBy({ boxId: box.id })).toBe(true)
+    await migrations.update(box.id, { state: BoxMigrationState.COMPLETED })
+    await clean()
+    expect(await boxes.existsBy({ id: box.id })).toBe(false)
+  })
+
   it('retains cancelled checkpoint targets until native destruction is confirmed', async () => {
     const checkpoint = await readyCheckpoint()
     const target = await recovery.createBox(organization, checkpoint.id, 'delete-retained', undefined)

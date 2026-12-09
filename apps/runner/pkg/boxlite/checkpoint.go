@@ -47,6 +47,52 @@ func (c *Client) RetireCheckpointTarget(ctx context.Context, target string) erro
 	return lease.Retire()
 }
 
+func (c *Client) CancelMigration(ctx context.Context, req checkpoint.RestoreRequest) error {
+	lease, err := c.checkpointOperations().Lock(ctx, req.Target)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	if err := lease.CancelMigration(req); err != nil {
+		return err
+	}
+	return c.removeMigrationDisk(ctx, lease, req.Target, "checkpoint-"+req.OperationID)
+}
+
+func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {
+	lease, err := c.checkpointOperations().Lock(ctx, target)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	return c.removeMigrationDisk(ctx, lease, target, nativeID)
+}
+
+// Resolve the operation's native name directly. Logical target lookup may
+// already point to a newer disk by the time a cleanup job is redelivered.
+func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, identity string) error {
+	info, err := c.runtime.GetInfo(ctx, identity)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	mapped, err := c.nativeBoxID(target)
+	if err != nil {
+		return err
+	}
+	if mapped == info.ID {
+		if err := lease.Invalidate(); err != nil {
+			return err
+		}
+		if err := lease.ClearPublished(); err != nil {
+			return err
+		}
+	}
+	return (nativeCheckpointRecovery{client: c, target: target}).Remove(ctx, info.ID)
+}
+
 // This adapter is invoked with the logical target lease already held. Calling
 // public Client lifecycle methods here would acquire that lease recursively.
 type nativeCheckpointRecovery struct {

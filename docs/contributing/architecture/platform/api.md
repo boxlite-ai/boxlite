@@ -1600,6 +1600,38 @@ attach ticket; output printed before the attach is
 replayed from the runner's 256 KiB per-stream backlog. A wait that runs out returns
 `complete: false` with the output so far.
 
+### Drain a runner
+
+A system administrator can call `PATCH /api/admin/runners/{id}/draining` with
+`{"draining": true}`. Scheduling stops assigning new Boxes to that Runner.
+`GET /api/admin/runners/{id}/draining` returns its drain flag and the state or
+blocking reason for each assigned Box and outstanding migration.
+
+An idle stopped Box keeps its public ID and organization. The source captures
+a disk archive under `CHECKPOINT_ARCHIVE_PREFIX`. A compatible v2 Runner in
+the same region verifies the archive and restores it under that ID.
+
+The API
+changes ownership after validating the target receipt and the source Box stamp.
+
+Running Boxes wait for their normal stop. Volumes, secrets, unavailable storage
+and a missing target leave the Box on its source.
+
+This internal transfer works
+with the tenant checkpoint endpoint disabled and consumes no checkpoint quota.
+
+Set `draining` to `false` to cancel. An import already dispatched can commit
+after cancellation. If it fails, the API rolls back the candidate.
+
+Starting or deleting the source Box before cutover causes
+rollback. The source remains assigned until commit and remains available for
+cleanup until its captured disk and archive have been reclaimed.
+
+Before switching protocol versions, cancel active drains, let all migration
+jobs and cleanup finish, and stop old migration workers. The schema migration
+checks for outstanding work in either direction. Configure a shared
+`gs://bucket/prefix/` and grant both Runners access to its migration objects.
+
 ## Runner API
 
 **Service:** `apps/runner` · **Base path:** `/` · **Port:** `3003` in

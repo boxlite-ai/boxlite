@@ -46,7 +46,7 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
-	result := checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: pinned}
+	result := checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: pinned, SourceNativeID: info.ID}
 	if options.IncludeMemory {
 		result.MemorySizeBytes, err = readExportedCheckpointMemorySizeBytes(destDir, archive)
 		if err != nil {
@@ -88,13 +88,9 @@ func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string
 	return archivePath, nil
 }
 
-// ImportBox restores an archive as a stopped box named after the control
-// plane's box id, which is how every other runner call addresses it.
-//
-// An IMPORT_BOX job can be redelivered — the runner can restart between the
-// import finishing and the job being marked COMPLETED — and importing twice
-// would leave a second box holding the same disk. A box that is already present
-// therefore satisfies the job.
+// ImportBox opens an archive under its native name. A caller requesting an
+// existing name gets the existing Box. Migration uses RestoreCheckpoint to
+// validate operation ownership before publishing a candidate.
 func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error {
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
 	if err != nil {

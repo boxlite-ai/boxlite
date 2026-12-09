@@ -502,3 +502,41 @@ func TestCheckpointRestoreCreateAndInputBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationRollbackFencesDelayedCreateBeforeItReachesTheRunner(t *testing.T) {
+	restorer, req, native, _ := recoveryHarness(t)
+	native.current = nil
+	req.Mode = "create"
+	req.OperationID = req.Archive.CheckpointID
+	lease, err := restorer.Operations.Lock(t.Context(), req.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = lease.CancelMigration(req)
+	lease.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restorer.Restore(t.Context(), req, uuid.NewString()); err == nil || native.imports != 0 {
+		t.Fatalf("cancelled import reached runtime: %v", err)
+	}
+	next := req
+	next.Sequence++
+	next.OperationID = uuid.NewString()
+	result, err := restorer.Restore(t.Context(), next, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err = restorer.Operations.Lock(t.Context(), req.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = lease.CancelMigration(req)
+	lease.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := restorer.Operations.Resolve(req.Target); err != nil || got != result.NativeID {
+		t.Fatalf("late rollback unbound newer disk: %s %v", got, err)
+	}
+}

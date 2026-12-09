@@ -58,9 +58,13 @@ import type { CpuIncidentListDto } from '../models';
 // @ts-ignore
 import type { CreateRunnerResponse } from '../models';
 // @ts-ignore
+import type { DrainStatusDto } from '../models';
+// @ts-ignore
 import type { MemoryIncidentListDto } from '../models';
 // @ts-ignore
 import type { OrganizationAppHostingPermissionsDto } from '../models';
+// @ts-ignore
+import type { UpdateDrainDto } from '../models';
 /**
  * AdminApi - axios parameter creator
  */
@@ -459,6 +463,46 @@ export const AdminApiAxiosParamCreator = function (configuration?: Configuration
             // verify required parameter 'id' is not null or undefined
             assertParamExists('adminGetRunnerById', 'id', id)
             const localVarPath = `/admin/runners/{id}`
+                .replace('{id}', encodeURIComponent(String(id)));
+            // use dummy base URL string because the URL constructor only accepts absolute URLs.
+            const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
+            let baseOptions;
+            if (configuration) {
+                baseOptions = configuration.baseOptions;
+            }
+
+            const localVarRequestOptions = { method: 'GET', ...baseOptions, ...options};
+            const localVarHeaderParameter = {} as any;
+            const localVarQueryParameter = {} as any;
+
+            // authentication bearer required
+            // http bearer authentication required
+            await setBearerAuthToObject(localVarHeaderParameter, configuration)
+
+            // authentication oauth2 required
+
+            localVarHeaderParameter['Accept'] = 'application/json';
+
+            setSearchParams(localVarUrlObj, localVarQueryParameter);
+            let headersFromBaseOptions = baseOptions && baseOptions.headers ? baseOptions.headers : {};
+            localVarRequestOptions.headers = {...localVarHeaderParameter, ...headersFromBaseOptions, ...options.headers};
+
+            return {
+                url: toPathString(localVarUrlObj),
+                options: localVarRequestOptions,
+            };
+        },
+        /**
+         *
+         * @summary Get drain progress and blocked boxes
+         * @param {string} id
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminGetRunnerDrain: async (id: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+            // verify required parameter 'id' is not null or undefined
+            assertParamExists('adminGetRunnerDrain', 'id', id)
+            const localVarPath = `/admin/runners/{id}/draining`
                 .replace('{id}', encodeURIComponent(String(id)));
             // use dummy base URL string because the URL constructor only accepts absolute URLs.
             const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
@@ -1097,6 +1141,50 @@ export const AdminApiAxiosParamCreator = function (configuration?: Configuration
             };
         },
         /**
+         *
+         * @summary Start or cancel a runner drain
+         * @param {string} id
+         * @param {UpdateDrainDto} updateDrainDto
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminUpdateRunnerDrain: async (id: string, updateDrainDto: UpdateDrainDto, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+            // verify required parameter 'id' is not null or undefined
+            assertParamExists('adminUpdateRunnerDrain', 'id', id)
+            // verify required parameter 'updateDrainDto' is not null or undefined
+            assertParamExists('adminUpdateRunnerDrain', 'updateDrainDto', updateDrainDto)
+            const localVarPath = `/admin/runners/{id}/draining`
+                .replace('{id}', encodeURIComponent(String(id)));
+            // use dummy base URL string because the URL constructor only accepts absolute URLs.
+            const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
+            let baseOptions;
+            if (configuration) {
+                baseOptions = configuration.baseOptions;
+            }
+
+            const localVarRequestOptions = { method: 'PATCH', ...baseOptions, ...options};
+            const localVarHeaderParameter = {} as any;
+            const localVarQueryParameter = {} as any;
+
+            // authentication bearer required
+            // http bearer authentication required
+            await setBearerAuthToObject(localVarHeaderParameter, configuration)
+
+            // authentication oauth2 required
+
+            localVarHeaderParameter['Content-Type'] = 'application/json';
+
+            setSearchParams(localVarUrlObj, localVarQueryParameter);
+            let headersFromBaseOptions = baseOptions && baseOptions.headers ? baseOptions.headers : {};
+            localVarRequestOptions.headers = {...localVarHeaderParameter, ...headersFromBaseOptions, ...options.headers};
+            localVarRequestOptions.data = serializeDataIfNeeded(updateDrainDto, localVarRequestOptions, configuration)
+
+            return {
+                url: toPathString(localVarUrlObj),
+                options: localVarRequestOptions,
+            };
+        },
+        /**
          * 
          * @summary Update runner scheduling status
          * @param {string} id 
@@ -1280,6 +1368,19 @@ export const AdminApiFp = function(configuration?: Configuration) {
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
         },
         /**
+         *
+         * @summary Get drain progress and blocked boxes
+         * @param {string} id
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        async adminGetRunnerDrain(id: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<DrainStatusDto>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.adminGetRunnerDrain(id, options);
+            const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
+            const localVarOperationServerBasePath = operationServerMap['AdminApi.adminGetRunnerDrain']?.[localVarOperationServerIndex]?.url;
+            return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
+        },
+        /**
          * 
          * @summary List boxes with placement and health
          * @param {string} [cursor] Opaque cursor returned by the previous page
@@ -1451,6 +1552,20 @@ export const AdminApiFp = function(configuration?: Configuration) {
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
         },
         /**
+         *
+         * @summary Start or cancel a runner drain
+         * @param {string} id
+         * @param {UpdateDrainDto} updateDrainDto
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        async adminUpdateRunnerDrain(id: string, updateDrainDto: UpdateDrainDto, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<void>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.adminUpdateRunnerDrain(id, updateDrainDto, options);
+            const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
+            const localVarOperationServerBasePath = operationServerMap['AdminApi.adminUpdateRunnerDrain']?.[localVarOperationServerIndex]?.url;
+            return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
+        },
+        /**
          * 
          * @summary Update runner scheduling status
          * @param {string} id 
@@ -1576,6 +1691,16 @@ export const AdminApiFactory = function (configuration?: Configuration, basePath
          */
         adminGetRunnerById(id: string, options?: RawAxiosRequestConfig): AxiosPromise<AdminRunner> {
             return localVarFp.adminGetRunnerById(id, options).then((request) => request(axios, basePath));
+        },
+        /**
+         *
+         * @summary Get drain progress and blocked boxes
+         * @param {string} id
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminGetRunnerDrain(id: string, options?: RawAxiosRequestConfig): AxiosPromise<DrainStatusDto> {
+            return localVarFp.adminGetRunnerDrain(id, options).then((request) => request(axios, basePath));
         },
         /**
          * 
@@ -1716,6 +1841,17 @@ export const AdminApiFactory = function (configuration?: Configuration, basePath
             return localVarFp.adminSetOrganizationNestedVirtualization(organizationId, adminSetOrganizationNestedVirtualizationRequest, options).then((request) => request(axios, basePath));
         },
         /**
+         *
+         * @summary Start or cancel a runner drain
+         * @param {string} id
+         * @param {UpdateDrainDto} updateDrainDto
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminUpdateRunnerDrain(id: string, updateDrainDto: UpdateDrainDto, options?: RawAxiosRequestConfig): AxiosPromise<void> {
+            return localVarFp.adminUpdateRunnerDrain(id, updateDrainDto, options).then((request) => request(axios, basePath));
+        },
+        /**
          * 
          * @summary Update runner scheduling status
          * @param {string} id 
@@ -1845,6 +1981,17 @@ export class AdminApi extends BaseAPI {
      */
     public adminGetRunnerById(id: string, options?: RawAxiosRequestConfig) {
         return AdminApiFp(this.configuration).adminGetRunnerById(id, options).then((request) => request(this.axios, this.basePath));
+    }
+
+    /**
+     *
+     * @summary Get drain progress and blocked boxes
+     * @param {string} id
+     * @param {*} [options] Override http request option.
+     * @throws {RequiredError}
+     */
+    public adminGetRunnerDrain(id: string, options?: RawAxiosRequestConfig) {
+        return AdminApiFp(this.configuration).adminGetRunnerDrain(id, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**
@@ -1994,6 +2141,18 @@ export class AdminApi extends BaseAPI {
      */
     public adminSetOrganizationNestedVirtualization(organizationId: string, adminSetOrganizationNestedVirtualizationRequest: AdminSetOrganizationNestedVirtualizationRequest, options?: RawAxiosRequestConfig) {
         return AdminApiFp(this.configuration).adminSetOrganizationNestedVirtualization(organizationId, adminSetOrganizationNestedVirtualizationRequest, options).then((request) => request(this.axios, this.basePath));
+    }
+
+    /**
+     *
+     * @summary Start or cancel a runner drain
+     * @param {string} id
+     * @param {UpdateDrainDto} updateDrainDto
+     * @param {*} [options] Override http request option.
+     * @throws {RequiredError}
+     */
+    public adminUpdateRunnerDrain(id: string, updateDrainDto: UpdateDrainDto, options?: RawAxiosRequestConfig) {
+        return AdminApiFp(this.configuration).adminUpdateRunnerDrain(id, updateDrainDto, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**

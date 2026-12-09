@@ -45,6 +45,10 @@ describe('BoxRepository.markParkedBoxesForExport', () => {
     insertBuilders = 0
 
     const entityManager = {
+      query: async () => {
+        insertBuilders++
+        return insertedRows
+      },
       createQueryBuilder: () => queryBuilderStub(() => insertBuilders++),
       // The insert's conflict guard names the table it upserts into, which the
       // manager carries the entity metadata for. What that name produces is the

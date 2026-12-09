@@ -30,14 +30,10 @@ import (
 )
 
 type ExecutorConfig struct {
-	Backend   backend.BoxBackend
-	Collector *metrics.Collector
-	Logger    *slog.Logger
-	// ArchiveStore and MigrateWorkDir are only needed for box migration. A
-	// runner deployed without object-store credentials leaves ArchiveStore nil
-	// and fails migration jobs explicitly instead of failing to start.
+	Backend           backend.BoxBackend
+	Collector         *metrics.Collector
+	Logger            *slog.Logger
 	ArchiveStore      storage.ArchiveStore
-	MigrateWorkDir    string
 	CheckpointWorkDir string
 }
 
@@ -49,7 +45,6 @@ type Executor struct {
 	backend           backend.BoxBackend
 	collector         *metrics.Collector
 	archiveStore      storage.ArchiveStore
-	migrateWorkDir    string
 	checkpointWorkDir string
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
@@ -99,7 +94,6 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		backend:           cfg.Backend,
 		collector:         cfg.Collector,
 		archiveStore:      cfg.ArchiveStore,
-		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
 		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
 	}, nil

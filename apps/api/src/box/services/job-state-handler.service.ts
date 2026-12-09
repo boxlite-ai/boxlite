@@ -57,10 +57,8 @@ export class JobStateHandlerService {
       return
     }
 
-    // A migration job carries its own lock — taken by the loop that submitted
-    // it, released by the receiver below — and never the box's state-change
-    // lock. Handing it to the tail of this method would delete a lock a
-    // concurrent start or stop of the same box is holding.
+    // Migration jobs use the BACKUP slot. The BOX state-change lock may
+    // belong to a concurrent start or stop and must stay with its owner.
     if (isMigrationJobType(job.type)) {
       await this.boxMigrationJobReceiver.handleJobCompletion(job)
       return

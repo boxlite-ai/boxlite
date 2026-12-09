@@ -56,6 +56,18 @@ function claimPendingJobs(service: JobService, runnerId: string, limit: number, 
 }
 
 describe('JobService.claimPendingJobs', () => {
+  it.each([
+    JobType.EXPORT_BOX,
+    JobType.IMPORT_BOX,
+    JobType.DISCARD_EXPORTED_BOX,
+    JobType.ROLLBACK_IMPORT_BOX,
+    JobType.ROLLBACK_EXPORT_BOX,
+  ])('only hands %s to a polling binary that supports the migration protocol', async (type) => {
+    const job = Object.assign(makePendingJob('move'), { type, resourceType: ResourceType.BACKUP })
+    const { service } = makeService([job], () => true)
+    expect(await claimPendingJobs(service, 'runner-1', 1)).toHaveLength(0)
+    expect(await claimPendingJobs(service, 'runner-1', 1, ['checkpoint-migration'])).toHaveLength(1)
+  })
   it('does not reconstruct a returned database row through the entity constructor', async () => {
     const jobs = [makePendingJob('job-1')]
     const { service, jobRepository } = makeService(jobs, () => true)

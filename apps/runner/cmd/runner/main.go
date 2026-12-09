@@ -253,7 +253,6 @@ func run() int {
 			Backend:           boxBackend,
 			Collector:         metricsCollector,
 			ArchiveStore:      archiveStore(cfg, logger),
-			MigrateWorkDir:    migrationWorkDir(cfg, boxliteClient.HomeDir()),
 			CheckpointWorkDir: filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
 		})
 		if err != nil {
@@ -425,13 +424,4 @@ func s3ArchiveStore(cfg *config.Config, logger *slog.Logger) storage.ArchiveStor
 	}
 
 	return store
-}
-
-// migrationWorkDir resolves where a migration archive is staged: an explicit
-// setting wins, otherwise the migrate directory under the BoxLite home.
-func migrationWorkDir(cfg *config.Config, boxliteHome string) string {
-	if cfg.MigrateWorkDir != "" {
-		return cfg.MigrateWorkDir
-	}
-	return filepath.Join(boxliteHome, "migrate")
 }

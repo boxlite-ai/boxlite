@@ -65,7 +65,6 @@ type Config struct {
 	RegistryProxyHost                  string        `envconfig:"REGISTRY_PROXY_HOST"`
 	RegistryProxyUsername              string        `envconfig:"REGISTRY_PROXY_USERNAME"`
 	RegistryProxyPassword              string        `envconfig:"REGISTRY_PROXY_PASSWORD"`
-	MigrateWorkDir                     string        `envconfig:"MIGRATE_WORK_DIR"`
 	// Data disk identity injected by infra on GCP hosts (hyperdisk LLD §4.2).
 	// When all three are set, the healthcheck reports them as a dataDiskRef;
 	// if any is missing, the ref is omitted entirely.

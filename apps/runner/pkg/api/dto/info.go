@@ -15,7 +15,7 @@ const (
 // upgrade already advertises them — and a rolled-back binary stops advertising
 // on its first poll and heartbeat alike.
 func CompiledCapabilities() []string {
-	return []string{"filestore", VolumeMountOptionsCapability, SyncExecCapability}
+	return []string{"filestore", VolumeMountOptionsCapability, SyncExecCapability, "checkpoint-migration"}
 }
 
 type RunnerMetrics struct {
