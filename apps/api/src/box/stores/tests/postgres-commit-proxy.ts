@@ -4,10 +4,13 @@ import { connect, createServer, Server, Socket } from 'node:net'
 export class PostgresCommitProxy {
   private readonly server: Server
   private readonly sockets = new Set<Socket>()
+  private readonly stalled = new Set<() => void>()
   private fault?: 'before' | 'after'
+  private stall?: 'COMMIT' | 'ROLLBACK'
   rejectConnections = false
   rejectAfterCut = false
   cuts = 0
+  stalls = 0
 
   constructor(host: string, port: number) {
     this.server = createServer((client) => {
@@ -21,6 +24,7 @@ export class PostgresCommitProxy {
         client.destroy()
         upstream.destroy()
       }
+      client.once('close', () => this.stalled.delete(close))
       client.on('error', close)
       upstream.on('error', close)
       client.on('end', () => upstream.end())
@@ -38,6 +42,12 @@ export class PostgresCommitProxy {
           if (front.length < length) return
           const frame = front.subarray(0, length)
           front = front.subarray(length)
+          if (!startup && frame[0] === 81 && this.stall && frame.subarray(5).toString() === `${this.stall}\0`) {
+            this.stall = undefined
+            this.stalls++
+            this.stalled.add(close)
+            return
+          }
           if (!startup && frame[0] === 81 && frame.subarray(5).toString() === 'COMMIT\0' && this.fault) {
             const fault = this.fault
             this.fault = undefined
@@ -75,6 +85,16 @@ export class PostgresCommitProxy {
 
   arm(fault: 'before' | 'after') {
     this.fault = fault
+  }
+
+  stallNext(command: 'COMMIT' | 'ROLLBACK') {
+    this.stall = command
+  }
+
+  closeStalls() {
+    this.stall = undefined
+    for (const close of this.stalled) close()
+    this.stalled.clear()
   }
 
   async stop(): Promise<void> {

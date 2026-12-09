@@ -22,7 +22,7 @@ type snapshotSource func() *outboundSnapshot
 func (p *outboundPolicyController) compile(policy outboundPolicy, revision string) (*outboundSnapshot, error) {
 	policy.AllowNet = append([]string{}, policy.AllowNet...)
 	filter := NewAllowNetFilter(policy.AllowNet, p.config.GatewayIP, p.guestIP)
-	dialer, err := newEgressDialer(filter, p.config.Subnet)
+	dialer, err := p.newDialer(filter)
 	if err != nil {
 		return nil, err
 	}

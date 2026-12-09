@@ -95,9 +95,9 @@ impl Database {
         &self,
         flags: OpenFlags,
         busy_timeout: Duration,
-    ) -> BoxliteResult<Connection> {
-        let conn = db_err!(Connection::open_with_flags(self.path.as_path(), flags))?;
-        db_err!(conn.busy_timeout(busy_timeout))?;
+    ) -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(self.path.as_path(), flags)?;
+        conn.busy_timeout(busy_timeout)?;
         Ok(conn)
     }
 

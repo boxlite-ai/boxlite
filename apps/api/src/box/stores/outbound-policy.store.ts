@@ -16,7 +16,10 @@ import {
 
 /** COMMIT may have succeeded; callers must inspect a new primary transaction before recovery. */
 export class OutboundCommitUnknown extends Error {
-  constructor(cause: unknown) {
+  constructor(
+    cause: unknown,
+    readonly confirmedBox?: Box,
+  ) {
     super('Outbound transaction commit was not acknowledged', { cause })
   }
 }
@@ -97,73 +100,146 @@ export function persistedOutbound(box: Box): OutboundSnapshot {
   return result
 }
 
-export type LockedOutboundBox = {
+type OutboundBox = {
   box: Box
   manager: EntityManager
+}
+
+export type LockedOutboundBox = OutboundBox & {
   write(control: OutboundControlRecord, confirmed?: OutboundSnapshot): Promise<void>
+}
+
+type PgSession = { end(): Promise<void>; connection: { stream: { destroy(): void } } }
+
+const OUTBOUND_DB_DEADLINE_MS = 6000
+
+function databaseDeadline<T>(operation: (signal: AbortSignal) => Promise<T>, discard: () => void): Promise<T> {
+  const deadline = new AbortController()
+  let timer: ReturnType<typeof setTimeout>
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new ServiceUnavailableException('Outbound database operation timed out; application is uncertain')
+      deadline.abort(error)
+      discard()
+      reject(error)
+    }, OUTBOUND_DB_DEADLINE_MS)
+  })
+  return Promise.race([operation(deadline.signal), expired]).finally(() => clearTimeout(timer))
 }
 
 /** All callbacks use a primary connection; a failed transaction is released before another operation starts. */
 export class OutboundPolicyStore {
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    private readonly invalidateLookup?: (box: Box) => void,
+  ) {}
 
-  async locked<T>(
-    id: string,
-    organizationId: string,
-    operation: (locked: LockedOutboundBox) => Promise<T>,
-  ): Promise<T> {
+  async read<T>(id: string, organizationId: string, operation: (entry: OutboundBox) => Promise<T>): Promise<T> {
     const runner = this.dataSource.createQueryRunner('master')
-    let committing = false
     try {
       await runner.connect()
-      await runner.startTransaction()
-      await runner.query("SET LOCAL lock_timeout = '5s'")
-      const box = await this.find(runner.manager, id, organizationId)
-      const result = await operation({
-        box,
-        manager: runner.manager,
-        write: async (control, confirmed) => {
-          outboundRecord({ outboundControl: control } as Box)
-          if (
-            confirmed &&
-            (!validOutboundSnapshot(confirmed) || control.revision !== confirmed.revision || control.pending)
-          ) {
-            throw new ServiceUnavailableException('Invalid confirmed outbound transaction')
-          }
-          const update = {
-            outboundControl: control,
-            ...(confirmed
-              ? {
-                  outboundEnabled: confirmed.policy.mode === 'enabled',
-                  outboundAllowNet: confirmed.policy.allow_net.length ? confirmed.policy.allow_net : null,
-                }
-              : {}),
-          }
-          const result = await runner.manager.update(Box, { id, organizationId }, update)
-          if (result.affected !== 1) throw new NotFoundException('Box not found')
-          Object.assign(box, update)
-        },
-      })
-      committing = true
-      await runner.commitTransaction()
-      return result
-    } catch (cause) {
-      // ROLLBACK only releases this transaction; it cannot prove a preceding COMMIT failed.
-      if (runner.isTransactionActive) await runner.rollbackTransaction().catch(() => undefined)
-      if (committing) throw new OutboundCommitUnknown(cause)
-      throw cause
+      const box = await this.find(runner.manager, id, organizationId, false)
+      return await operation({ box, manager: runner.manager })
     } finally {
       await runner.release()
     }
   }
 
-  private async find(manager: EntityManager, id: string, organizationId: string): Promise<Box> {
-    const box = await manager
+  locked<T>(
+    id: string,
+    organizationId: string,
+    operation: (locked: LockedOutboundBox) => Promise<T>,
+    recovery?: { invalidateAfterRead?: Box },
+  ): Promise<T> {
+    const runner = this.dataSource.createQueryRunner('master')
+    let session: PgSession | undefined
+    let discarded = false
+    const discard = () => {
+      if (!session || discarded) return
+      discarded = true
+      void session.end().catch(() => undefined)
+      session.connection.stream.destroy()
+    }
+    const transact = async (signal?: AbortSignal) => {
+      let committing = false
+      let confirmedBox: Box | undefined
+      let rechecked = false
+      try {
+        session = await runner.connect()
+        signal?.throwIfAborted()
+        await runner.startTransaction()
+        signal?.throwIfAborted()
+        await runner.query("SET LOCAL lock_timeout = '5s'")
+        signal?.throwIfAborted()
+        const box = await this.find(runner.manager, id, organizationId, true)
+        signal?.throwIfAborted()
+        rechecked = true
+        const result = await operation({
+          box,
+          manager: runner.manager,
+          write: async (control, confirmed) => {
+            signal?.throwIfAborted()
+            outboundRecord({ outboundControl: control } as Box)
+            if (
+              confirmed &&
+              (!validOutboundSnapshot(confirmed) || control.revision !== confirmed.revision || control.pending)
+            ) {
+              throw new ServiceUnavailableException('Invalid confirmed outbound transaction')
+            }
+            const update = {
+              outboundControl: control,
+              ...(confirmed
+                ? {
+                    outboundEnabled: confirmed.policy.mode === 'enabled',
+                    outboundAllowNet: confirmed.policy.allow_net.length ? confirmed.policy.allow_net : null,
+                  }
+                : {}),
+            }
+            const written = await runner.manager.update(Box, { id, organizationId }, update)
+            if (written.affected !== 1) throw new NotFoundException('Box not found')
+            Object.assign(box, update)
+            if (confirmed) confirmedBox = box
+          },
+        })
+        signal?.throwIfAborted()
+        committing = true
+        await databaseDeadline(() => runner.commitTransaction(), discard)
+        signal?.throwIfAborted()
+        return result
+      } catch (cause) {
+        // ROLLBACK cannot prove that a preceding COMMIT failed.
+        let failure = cause
+        if (runner.isTransactionActive && !discarded) {
+          try {
+            await databaseDeadline(() => runner.rollbackTransaction(), discard)
+          } catch (cleanup) {
+            discard()
+            if (cleanup instanceof ServiceUnavailableException) failure = cleanup
+          }
+        }
+        if (committing) throw new OutboundCommitUnknown(failure, confirmedBox)
+        throw failure
+      } finally {
+        try {
+          await runner.release()
+        } finally {
+          if (committing && confirmedBox) this.invalidateLookup?.(confirmedBox)
+          if (rechecked && recovery?.invalidateAfterRead) {
+            this.invalidateLookup?.(recovery.invalidateAfterRead)
+          }
+        }
+      }
+    }
+    return recovery ? databaseDeadline(transact, discard) : transact()
+  }
+
+  private async find(manager: EntityManager, id: string, organizationId: string, lock: boolean): Promise<Box> {
+    const query = manager
       .createQueryBuilder(Box, 'box')
       .addSelect('box.outboundControl')
       .where('box.id = :id AND box.organizationId = :organizationId', { id, organizationId })
-      .setLock('pessimistic_write')
-      .getOne()
+    if (lock) query.setLock('pessimistic_write')
+    const box = await query.getOne()
     if (!box) throw new NotFoundException('Box not found')
     persistedOutbound(box)
     return box

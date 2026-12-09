@@ -1,5 +1,6 @@
-import { BadRequestException, ConflictException } from '@nestjs/common'
+import { BadRequestException, ConflictException, ServiceUnavailableException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { MAX_OUTBOUND_ATTEMPTS, outboundAttempts, OutboundPending } from '../entities/outbound-control-record'
@@ -32,6 +33,8 @@ type Attempt = {
   restorationPolicy?: OutboundPolicy
 }
 type Reservation = { attempt: Attempt } | { completed: Box }
+
+const RESERVATION_STATUS_RECHECK_MS = 250
 
 function samePending(left: OutboundPending | undefined, right: OutboundPending): boolean {
   return (
@@ -83,13 +86,10 @@ export class OutboundPolicyCoordinator {
   ): Promise<Box> {
     const candidate: OutboundSnapshot = { revision: randomUUID(), policy: structuredClone(policy) }
     if (!validOutboundSnapshot(candidate)) throw new BadRequestException('Invalid outbound policy')
-    const reservation = await this.reserve(id, organizationId, async (locked) => {
-      requireRunning(locked.box)
+    const reservation = await this.reserveObserved(id, organizationId, async (locked, runtime) => {
       let previous = persistedOutbound(locked.box)
       const record = outboundRecord(locked.box)
       let handoff = record.handoffRunnerId
-      const control = await this.control(locked.box, locked.manager)
-      const runtime = await control.status()
       if (runtime.recovery && !runtime.boot_id)
         throw new ConflictException('Runner has no current outbound boot identity')
       let previousAttempts = outboundAttempts(record)
@@ -216,43 +216,48 @@ export class OutboundPolicyCoordinator {
     } catch (cause) {
       if (!attempt.confirmed) throw cause
       // A missing COMMIT reply is not evidence that the candidate failed to persist.
-      const recovery = await this.reserve(id, organizationId, async (locked) => {
-        const persisted = persistedOutbound(locked.box)
-        const current = outboundRecord(locked.box)
-        if (!current.pending && sameOutboundSnapshot(persisted, attempt.pending.candidate))
-          return { completed: locked.box }
-        if (!samePending(current.pending, attempt.pending) || !sameOutboundSnapshot(persisted, attempt.previous)) {
-          throw new ConflictException('Outbound recovery lost ownership; application is uncertain')
-        }
-        requireRunning(locked.box)
-        if (locked.box.runnerId !== attempt.pending.runnerId)
-          throw new ConflictException('Outbound recovery runner changed')
-        if (!attempt.restorationPolicy) throw cause
-        const restoration: OutboundPending = {
-          expected: attempt.pending.candidate.revision,
-          candidate: { revision: randomUUID(), policy: attempt.restorationPolicy },
-          runnerId: locked.box.runnerId,
-          ...(attempt.pending.bootId ? { bootId: attempt.pending.bootId } : {}),
-        }
-        if (!validOutboundSnapshot(restoration.candidate)) throw cause
-        const earlier = outboundAttempts(current)
-        const needsOverflow = earlier.length === MAX_OUTBOUND_ATTEMPTS
-        if (current.version === 2 || earlier.length > MAX_OUTBOUND_ATTEMPTS) throw cause
-        if (needsOverflow && !this.restorationOverflowEnabled) throw cause
-        const status = await this.control(locked.box, locked.manager)
-          .then((control) => control.status())
-          .catch(() => null)
-        if (!status || status.boot_id !== attempt.pending.bootId || !completed(status, attempt.pending.candidate)) {
-          throw new ConflictException('Runner cannot confirm the outbound candidate; application is uncertain')
-        }
-        await locked.write({
-          ...current,
-          version: needsOverflow ? 2 : 1,
-          pending: restoration,
-          earlier,
-        })
-        return { attempt: { pending: restoration, previous: persisted, confirmed: false, restoring: true } }
-      })
+      const recovery = await this.reserve(
+        id,
+        organizationId,
+        async (locked) => {
+          const persisted = persistedOutbound(locked.box)
+          const current = outboundRecord(locked.box)
+          if (!current.pending && sameOutboundSnapshot(persisted, attempt.pending.candidate))
+            return { completed: locked.box }
+          if (!samePending(current.pending, attempt.pending) || !sameOutboundSnapshot(persisted, attempt.previous)) {
+            throw new ConflictException('Outbound recovery lost ownership; application is uncertain')
+          }
+          requireRunning(locked.box)
+          if (locked.box.runnerId !== attempt.pending.runnerId)
+            throw new ConflictException('Outbound recovery runner changed')
+          if (!attempt.restorationPolicy) throw cause
+          const restoration: OutboundPending = {
+            expected: attempt.pending.candidate.revision,
+            candidate: { revision: randomUUID(), policy: attempt.restorationPolicy },
+            runnerId: locked.box.runnerId,
+            ...(attempt.pending.bootId ? { bootId: attempt.pending.bootId } : {}),
+          }
+          if (!validOutboundSnapshot(restoration.candidate)) throw cause
+          const earlier = outboundAttempts(current)
+          const needsOverflow = earlier.length === MAX_OUTBOUND_ATTEMPTS
+          if (current.version === 2 || earlier.length > MAX_OUTBOUND_ATTEMPTS) throw cause
+          if (needsOverflow && !this.restorationOverflowEnabled) throw cause
+          const status = await this.control(locked.box, locked.manager)
+            .then((control) => control.status())
+            .catch(() => null)
+          if (!status || status.boot_id !== attempt.pending.bootId || !completed(status, attempt.pending.candidate)) {
+            throw new ConflictException('Runner cannot confirm the outbound candidate; application is uncertain')
+          }
+          await locked.write({
+            ...current,
+            version: needsOverflow ? 2 : 1,
+            pending: restoration,
+            earlier,
+          })
+          return { attempt: { pending: restoration, previous: persisted, confirmed: false, restoring: true } }
+        },
+        { invalidateAfterRead: cause instanceof OutboundCommitUnknown ? cause.confirmedBox : undefined },
+      )
       if ('completed' in recovery) {
         if (!reconciling || sameOutboundPolicy(attempt.pending.candidate.policy, policy)) {
           return recovery.completed
@@ -279,6 +284,7 @@ export class OutboundPolicyCoordinator {
             box.runnerId === restoration.pending.runnerId &&
             !outboundRecord(box).pending &&
             sameOutboundSnapshot(persistedOutbound(box), restoration.pending.candidate),
+          { invalidateAfterRead: cause instanceof OutboundCommitUnknown ? cause.confirmedBox : undefined },
         )
         .catch(() => false)
       if (!published) {
@@ -287,28 +293,83 @@ export class OutboundPolicyCoordinator {
     }
   }
 
+  private async reserveObserved(
+    id: string,
+    organizationId: string,
+    prepare: (locked: LockedOutboundBox, runtime: OutboundStatus) => Promise<Reservation>,
+  ): Promise<Reservation> {
+    const changed = new ConflictException('Box changed during outbound readback; retry the complete update')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const observed = await this.store.read(id, organizationId, async ({ box, manager }) => {
+        requireRunning(box)
+        return { box, control: await this.control(box, manager) }
+      })
+      const initialStatus = await observed.control.status()
+      try {
+        return await this.reserve(id, organizationId, async (locked) => {
+          requireRunning(locked.box)
+          const record = outboundRecord(locked.box)
+          if (
+            locked.box.runnerId !== observed.box.runnerId ||
+            !sameOutboundSnapshot(persistedOutbound(locked.box), persistedOutbound(observed.box)) ||
+            !isDeepStrictEqual(record, outboundRecord(observed.box))
+          ) {
+            throw changed
+          }
+
+          // Only current Runner evidence can settle or discard journal entries.
+          const runtime =
+            record.pending || record.handoffRunnerId
+              ? await this.control(locked.box, locked.manager)
+                  .then((control) => control.status(RESERVATION_STATUS_RECHECK_MS))
+                  .catch((cause) => {
+                    throw new ServiceUnavailableException('Runner outbound readback failed; application is uncertain', {
+                      cause,
+                    })
+                  })
+              : initialStatus
+          return prepare(locked, runtime)
+        })
+      } catch (cause) {
+        if (cause !== changed || attempt === 1) throw cause
+      }
+    }
+    throw changed
+  }
+
   private async reserve(
     id: string,
     organizationId: string,
     prepare: (locked: LockedOutboundBox) => Promise<Reservation>,
+    recovery?: { invalidateAfterRead?: Box },
   ): Promise<Reservation> {
     let prepared: Reservation | undefined
     try {
-      return await this.store.locked(id, organizationId, async (locked) => {
-        prepared = await prepare(locked)
-        return prepared
-      })
+      return await this.store.locked(
+        id,
+        organizationId,
+        async (locked) => {
+          prepared = await prepare(locked)
+          return prepared
+        },
+        recovery,
+      )
     } catch (cause) {
       if (!(cause instanceof OutboundCommitUnknown) || !prepared || !('attempt' in prepared)) throw cause
       const pending = prepared.attempt.pending
       const reservation = prepared
       // This second transaction sends nothing; absent or superseded intent cannot authorize dispatch.
-      return this.store.locked(id, organizationId, async ({ box }) => {
-        if (!samePending(outboundRecord(box).pending, pending) || box.runnerId !== pending.runnerId) {
-          throw new ConflictException('Outbound reservation was not confirmed; retry the complete update')
-        }
-        return reservation
-      })
+      return this.store.locked(
+        id,
+        organizationId,
+        async ({ box }) => {
+          if (!samePending(outboundRecord(box).pending, pending) || box.runnerId !== pending.runnerId) {
+            throw new ConflictException('Outbound reservation was not confirmed; retry the complete update')
+          }
+          return reservation
+        },
+        { invalidateAfterRead: cause.confirmedBox },
+      )
     }
   }
 

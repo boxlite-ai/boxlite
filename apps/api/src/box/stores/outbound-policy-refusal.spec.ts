@@ -10,7 +10,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { OutboundControl, OutboundSnapshot } from '../runner-adapter/outbound-control'
 import { OutboundPolicyCoordinator } from '../services/outbound-policy.coordinator'
-import { LockedOutboundBox, OutboundPolicyStore, outboundRecord } from './outbound-policy.store'
+import { OutboundPolicyStore, outboundRecord } from './outbound-policy.store'
 
 const policy = { mode: 'enabled' as const, allow_net: [] }
 const initial = { revision: 'initial', policy }
@@ -25,21 +25,26 @@ const reserved: OutboundControlRecord = { version: 1, revision: 'initial', pendi
 function memoryStore(record: OutboundControlRecord, rejectDisabled = false) {
   let saved = structuredClone(record)
   let persisted = initial as OutboundSnapshot
-  const locked = async <T>(_id: string, _org: string, run: (box: LockedOutboundBox) => Promise<T>): Promise<T> => {
-    const box = {
+  const entry = () => ({
+    box: {
       id: 'box',
       state: BoxState.STARTED,
       desiredState: BoxDesiredState.STARTED,
       runnerId: 'runner',
-      outboundControl: saved,
+      outboundControl: structuredClone(saved),
       outboundEnabled: persisted.policy.mode === 'enabled',
       outboundAllowNet: persisted.policy.allow_net,
-    } as Box
+    } as Box,
+    manager: {} as EntityManager,
+  })
+  const read: OutboundPolicyStore['read'] = async (_id, _org, run) => run(entry())
+  const locked: OutboundPolicyStore['locked'] = async (_id, _org, run) => {
+    const { box, manager } = entry()
     let next = saved
     let nextPolicy = persisted
     const result = await run({
       box,
-      manager: {} as EntityManager,
+      manager,
       write: async (record, confirmed) => {
         if (rejectDisabled && confirmed?.policy.mode === 'disabled') throw new Error('refused publication')
         outboundRecord({ outboundControl: record } as Box)
@@ -52,7 +57,7 @@ function memoryStore(record: OutboundControlRecord, rejectDisabled = false) {
     persisted = nextPolicy
     return result
   }
-  return { store: { locked } as OutboundPolicyStore, saved: () => saved, persisted: () => persisted }
+  return { store: { read, locked } as OutboundPolicyStore, saved: () => saved, persisted: () => persisted }
 }
 
 it.each(['earlier policy confirmed', 'refused candidate live', 'readback unavailable', 'no live observation'] as const)(
@@ -113,7 +118,6 @@ it.each(['confirmed predecessor', 'unobserved predecessor', 'unidentified boot',
     }))
     const { store, saved, persisted } = memoryStore({ ...reserved, earlier }, true)
     let live: OutboundSnapshot = initial
-    let statusReads = 0
     const boot = evidence === 'unidentified boot' ? undefined : 'boot'
     const writes: { expected: string; candidate: OutboundSnapshot; record: OutboundControlRecord }[] = []
     const apply = async (expected: string, candidate: OutboundSnapshot) => {
@@ -124,7 +128,11 @@ it.each(['confirmed predecessor', 'unobserved predecessor', 'unidentified boot',
     }
     const adapter: OutboundControl = {
       status: async () => {
-        if (++statusReads === 2 && evidence === 'unobserved predecessor') {
+        if (
+          evidence === 'unobserved predecessor' &&
+          live.revision === initial.revision &&
+          saved().pending?.candidate.policy.mode === 'disabled'
+        ) {
           return { persisted: live, observed: null, application_state: 'uncertain', boot_id: boot, recovery: true }
         }
         return {

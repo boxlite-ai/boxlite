@@ -1098,6 +1098,7 @@ async fn outbound_revision_old_backend_compatibility_cannot_downgrade_versioned_
             Some(&OutboundControl::settled(OutboundRevision::initial())),
             None,
         )
+        .await
         .unwrap();
     assert!(matches!(
         bx.update_outbound(OutboundNetworkConfig::default()).await,
@@ -1394,6 +1395,145 @@ async fn outbound_revision_on_an_adopted_handle_avoids_guest_attachment_and_shar
     assert!(!adopted.live.initialized());
     assert_eq!(adopted.outbound_snapshot().await.unwrap(), candidate);
     assert_eq!(backend.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn outbound_revision_retries_busy_reservation_without_blocking_readback() {
+    let (fixture, backend) = fixture(Reply::HeldStatus).await;
+    let bx = &fixture.box_impl;
+    let db = database(bx);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    tokio::time::pause();
+
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let update = bx.replace_outbound_snapshot(replacement("initial", candidate.clone()));
+    tokio::pin!(update);
+    tokio::select! {
+        _ = backend.entered.notified() => {}
+        result = &mut update => panic!("update finished before reading backend state: {result:?}"),
+    }
+    *backend.reply.lock().unwrap() = Reply::Ack;
+    backend.release.add_permits(1);
+    let before_release = futures::poll!(&mut update);
+    assert!(
+        before_release.is_pending(),
+        "busy reservation: {before_release:?}"
+    );
+    assert!(backend.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        bx.outbound_status()
+            .await
+            .unwrap()
+            .persisted
+            .revision
+            .as_str(),
+        "initial"
+    );
+
+    db.execute_batch("ROLLBACK").unwrap();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(update.await.unwrap(), OutboundReplaceOutcome::Applied);
+    assert_eq!(bx.persisted_outbound().await.unwrap(), candidate);
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn outbound_revision_retries_busy_confirmation_without_redispatch() {
+    let (fixture, backend) = fixture(Reply::AppliedThenHeld).await;
+    let bx = &fixture.box_impl;
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let update = bx.replace_outbound_snapshot(replacement("initial", candidate.clone()));
+    tokio::pin!(update);
+    tokio::select! {
+        _ = backend.entered.notified() => {}
+        result = &mut update => panic!("update finished before acknowledgement: {result:?}"),
+    }
+    tokio::time::pause();
+    let db = database(bx);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    backend.release.add_permits(1);
+
+    let before_release = futures::poll!(&mut update);
+    assert!(
+        before_release.is_pending(),
+        "busy confirmation: {before_release:?}"
+    );
+    assert_eq!(
+        bx.persisted_outbound().await.unwrap().revision.as_str(),
+        "initial"
+    );
+    assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
+
+    db.execute_batch("ROLLBACK").unwrap();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(update.await.unwrap(), OutboundReplaceOutcome::Applied);
+    assert_eq!(bx.persisted_outbound().await.unwrap(), candidate);
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn outbound_revision_cancels_busy_write_without_late_persistence() {
+    for acknowledged in [false, true] {
+        let (fixture, backend) = fixture(if acknowledged {
+            Reply::AppliedThenHeld
+        } else {
+            Reply::HeldStatus
+        })
+        .await;
+        let bx = &fixture.box_impl;
+        let db = database(bx);
+        let candidate = snapshot("rev-b", NetworkMode::Disabled);
+        tokio::time::pause();
+        {
+            let update = bx.replace_outbound_snapshot(replacement("initial", candidate.clone()));
+            tokio::pin!(update);
+            tokio::select! {
+                _ = backend.entered.notified() => {}
+                result = &mut update => panic!("update finished before reaching the busy write: {result:?}"),
+            }
+            if !acknowledged {
+                *backend.reply.lock().unwrap() = Reply::Ack;
+            }
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            backend.release.add_permits(1);
+            assert!(futures::poll!(&mut update).is_pending());
+        }
+        db.execute_batch("ROLLBACK").unwrap();
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert_eq!(
+            bx.persisted_outbound().await.unwrap().revision.as_str(),
+            "initial"
+        );
+        let pending = control(bx).and_then(|control| control.pending);
+        assert_eq!(
+            pending.map(|attempt| attempt.candidate),
+            acknowledged.then_some(candidate)
+        );
+        assert_eq!(
+            backend.calls.lock().unwrap().len(),
+            usize::from(acknowledged)
+        );
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn outbound_revision_leaves_legacy_busy_write_synchronous() {
+    let (fixture, backend) = fixture(Reply::Unsupported).await;
+    let bx = &fixture.box_impl;
+    let db = database(bx);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    tokio::time::pause();
+
+    let start = tokio::time::Instant::now();
+    let result = bx
+        .update_outbound(snapshot("unused", NetworkMode::Disabled).policy)
+        .await;
+    assert!(matches!(result, Err(BoxliteError::Database(_))));
+    assert_eq!(tokio::time::Instant::now(), start);
+    assert_eq!(backend.legacy_calls.load(Ordering::SeqCst), 2);
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(control(bx).is_none());
 }
 
 #[tokio::test]

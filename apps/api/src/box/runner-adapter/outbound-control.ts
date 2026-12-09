@@ -15,7 +15,7 @@ export type OutboundStatus = {
 }
 
 export interface OutboundControl {
-  status(): Promise<OutboundStatus>
+  status(timeoutMs?: number): Promise<OutboundStatus>
   replace(expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'>
   recover(bootId: string, expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'>
 }
@@ -82,8 +82,8 @@ export class RunnerOutboundControl implements OutboundControl {
     this.url = `${endpoint.replace(/\/$/, '')}/v1/boxes/${encodeURIComponent(boxId)}/network/outbound`
   }
 
-  async status(): Promise<OutboundStatus> {
-    const { response, body } = await this.request('/status', 'GET')
+  async status(timeoutMs?: number): Promise<OutboundStatus> {
+    const { response, body } = await this.request('/status', 'GET', {}, timeoutMs)
     this.checkResponse(response, body)
     if (!record(body) || !Array.isArray(body.capabilities) || !body.capabilities.includes('revision-v1')) {
       throw new ServiceUnavailableException('Runner lacks revision-v1 outbound status')
@@ -178,9 +178,14 @@ export class RunnerOutboundControl implements OutboundControl {
     throw new ServiceUnavailableException('Runner did not confirm revisioned outbound control')
   }
 
-  private async request(path: string, method: string, init: { headers?: Record<string, string>; body?: string } = {}) {
+  private async request(
+    path: string,
+    method: string,
+    init: { headers?: Record<string, string>; body?: string } = {},
+    timeoutMs = 10000,
+  ) {
     const controller = new AbortController()
-    const deadline = setTimeout(() => controller.abort(), 10000)
+    const deadline = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetch(this.url + path, {
         method,

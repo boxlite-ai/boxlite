@@ -129,13 +129,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     policy: OutboundPolicy,
     control: (box: Box, manager: EntityManager) => Promise<OutboundControl>,
   ): Promise<Box> {
-    const updated = await new OutboundPolicyCoordinator(new OutboundPolicyStore(this.dataSource), control).replace(
-      id,
-      organizationId,
-      policy,
-    )
-    this.invalidateLookupCacheOnUpdate(updated, updated)
-    return updated
+    const store = new OutboundPolicyStore(this.dataSource, (box) => this.invalidateLookupCacheOnUpdate(box, box))
+    return new OutboundPolicyCoordinator(store, control).replace(id, organizationId, policy)
   }
 
   constructor(

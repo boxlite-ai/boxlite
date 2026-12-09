@@ -29,6 +29,7 @@ import { Runner } from '../entities/runner.entity'
 import { RunnerOutboundControl, OutboundSnapshot } from '../runner-adapter/outbound-control'
 import { OutboundPolicyCoordinator } from '../services/outbound-policy.coordinator'
 import { BoxRepository } from '../repositories/box.repository'
+import { BoxLookupCacheInvalidationService } from '../services/box-lookup-cache-invalidation.service'
 import { BoxMigrationJobReceiver } from '../services/box-migration-job-receiver.service'
 import { BoxService } from '../services/box.service'
 import { RunnerService } from '../services/runner.service'
@@ -40,6 +41,7 @@ import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
 import { BoxRequestReplayService } from '../../boxlite-rest/box-request-replay.service'
 import { RequestReplayInterceptor } from '../../boxlite-rest/request-replay.interceptor'
 import { AllExceptionsFilter } from '../../filters/all-exceptions.filter'
+import { boxLookupCacheKeyById } from '../utils/box-lookup-cache.util'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schema = `outbound_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -59,6 +61,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   let live: OutboundSnapshot
   let writes: { expected: string; candidate: OutboundSnapshot }[]
   let beforeCompare: () => void
+  let beforeStatus: () => Promise<void>
   let onApply: (next: OutboundSnapshot) => Promise<void>
   let acknowledge: (next: OutboundSnapshot, response: ServerResponse) => void
   let runtimePhase: 'confirmed' | 'pending' | 'uncertain'
@@ -136,6 +139,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     runtimeBoot = undefined
     recoveryDispatches = []
     beforeCompare = () => undefined
+    beforeStatus = async () => undefined
     onApply = async () => undefined
     runtimePhase = 'confirmed'
     acknowledge = (next, response) => {
@@ -146,6 +150,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       void (async () => {
         expect(request.headers.authorization).toBe('Bearer synthetic-secret')
         if (request.method === 'GET' && request.url.endsWith('/status')) {
+          await beforeStatus()
           response.end(
             JSON.stringify({
               persisted: live,
@@ -201,6 +206,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   afterEach(async () => {
     proxy.rejectConnections = false
     proxy.rejectAfterCut = false
+    proxy.closeStalls()
     http.closeAllConnections()
     await new Promise<void>((resolve) => http.close(() => resolve()))
     jest.restoreAllMocks()
@@ -303,6 +309,149 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(writes).toHaveLength(1)
     expect(persistedOutbound(result)).toEqual(live)
     expect(persistedOutbound(await readBox())).toEqual(live)
+  })
+
+  it('invalidates cached lookups for a reconciliation even when the next write fails', async () => {
+    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const repository = new BoxRepository(transport, { emit: jest.fn() } as never, cache as never)
+    await store.locked(box.id, org, ({ write }) => write(reserved))
+    live = candidate
+    onApply = async () => {
+      throw new Error('Fixture refused successor')
+    }
+
+    await expect(repository.replaceOutbound(box.id, org, { mode: 'enabled', allow_net: [] }, control)).rejects.toThrow()
+
+    expect(persistedOutbound(await readBox())).toEqual(candidate)
+    expect(cache.invalidate).toHaveBeenCalledWith(expect.objectContaining({ id: box.id, organizationId: org }))
+  })
+
+  it.each(['before', 'after'] as const)('invalidates lookup again after resolving a %s-COMMIT cut', async (cut) => {
+    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const repository = new BoxRepository(transport, { emit: jest.fn() } as never, cache as never)
+    onApply = async () => proxy.arm(cut)
+
+    const update = repository.replaceOutbound(box.id, org, candidate.policy, control)
+    if (cut === 'before') await expect(update).rejects.toBeInstanceOf(OutboundCommitUnknown)
+    else await expect(update).resolves.toMatchObject({ outboundEnabled: false })
+
+    expect(writes).toHaveLength(1)
+    expect(persistedOutbound(await readBox()).revision).toBe(cut === 'before' ? 'initial' : live.revision)
+    expect(cache.invalidate).toHaveBeenCalledTimes(2)
+  })
+
+  it('evicts again after a resolved readback even when its COMMIT stalls', async () => {
+    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const repository = new BoxRepository(transport, { emit: jest.fn() } as never, cache as never)
+    const recovery = transport.createQueryRunner('master')
+    const commit = recovery.commitTransaction.bind(recovery)
+    const release = recovery.release.bind(recovery)
+    const stalls = proxy.stalls
+    let markReleased: () => void
+    const released = new Promise<void>((resolve) => {
+      markReleased = resolve
+    })
+    jest.spyOn(recovery, 'commitTransaction').mockImplementationOnce(async () => {
+      proxy.stallNext('COMMIT')
+      await commit()
+    })
+    jest.spyOn(recovery, 'release').mockImplementationOnce(async () => {
+      await release()
+      markReleased()
+    })
+    onApply = async () => {
+      proxy.arm('after')
+      jest.spyOn(transport, 'createQueryRunner').mockReturnValueOnce(recovery)
+    }
+
+    const result = repository.replaceOutbound(box.id, org, candidate.policy, control).catch((error) => error)
+    const timer = new AbortController()
+    try {
+      const outcome = await Promise.race([result, delay(8000, null, { signal: timer.signal })])
+      proxy.closeStalls()
+      await released
+      await result
+
+      expect(proxy.stalls).toBe(stalls + 1)
+      expect(writes).toHaveLength(1)
+      expect(persistedOutbound(await readBox())).toEqual(live)
+      expect(cache.invalidate).toHaveBeenCalledTimes(2)
+      expect(outcome).toMatchObject({ status: 503 })
+    } finally {
+      timer.abort()
+    }
+  }, 15000)
+
+  it('leaves the row unlocked during initial status and rejects an intervening stop', async () => {
+    let release: () => void
+    let entered: () => void
+    const holdStatus = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const statusRequested = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    beforeStatus = async () => {
+      entered()
+      await holdStatus
+    }
+    const result = coordinator.replace(box.id, org, candidate.policy).catch((error) => error)
+    try {
+      await statusRequested
+      await primary.transaction(async (manager) => {
+        await manager.query("SET LOCAL lock_timeout = '500ms'")
+        await manager.update(Box, box.id, { desiredState: BoxDesiredState.STOPPED })
+      })
+    } finally {
+      release()
+      await result
+    }
+    expect(await result).toMatchObject({ status: 409 })
+    expect(writes).toHaveLength(0)
+    expect(outboundRecord(await readBox()).pending).toBeUndefined()
+  })
+
+  it('retries a changed reservation observation only once', async () => {
+    let observations = 0
+    beforeStatus = async () => {
+      observations++
+      await primary.transaction(async (manager) => {
+        await manager.query("SET LOCAL lock_timeout = '500ms'")
+        await manager.update(Box, box.id, {
+          outboundControl: { version: 1, revision: 'initial', handoffRunnerId: randomUUID() },
+        })
+      })
+    }
+
+    await expect(coordinator.replace(box.id, org, candidate.policy)).rejects.toMatchObject({ status: 409 })
+    expect(observations).toBe(2)
+    expect(writes).toHaveLength(0)
+    expect(outboundRecord(await readBox()).pending).toBeUndefined()
+  })
+
+  it('retains the reservation when the guarded status read stalls', async () => {
+    await store.locked(box.id, org, ({ write }) => write(reserved))
+    live = candidate
+    let observations = 0
+    let release: () => void
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    beforeStatus = async () => {
+      if (++observations === 2) await blocked
+    }
+
+    const result = coordinator.replace(box.id, org, candidate.policy).catch((error) => error)
+    const timer = new AbortController()
+    try {
+      expect(await Promise.race([result, delay(1000, null, { signal: timer.signal })])).toMatchObject({ status: 503 })
+      expect(writes).toHaveLength(0)
+      expect(outboundRecord(await readBox())).toEqual(reserved)
+    } finally {
+      timer.abort()
+      release()
+      await result
+    }
   })
 
   it('looks up the Runner through the Box transaction with a one-connection pool', async () => {
@@ -749,6 +898,54 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   }
 
   const itWithRedis = process.env.REDIS_HOST ? it : it.skip
+  itWithRedis('reads the reconciled policy after invalidating a primed Redis lookup', async () => {
+    const cached = await new DataSource({
+      ...transport.options,
+      cache: {
+        type: 'ioredis',
+        options: {
+          host: process.env.REDIS_HOST,
+          port: Number(process.env.REDIS_PORT || 6379),
+          username: process.env.REDIS_USERNAME || undefined,
+          password: process.env.REDIS_PASSWORD || undefined,
+        },
+      },
+    }).initialize()
+    const key = boxLookupCacheKeyById({ id: box.id, organizationId: org })
+    try {
+      const repository = new BoxRepository(
+        cached,
+        { emit: jest.fn() } as never,
+        new BoxLookupCacheInvalidationService(cached),
+      )
+      const lookup = () =>
+        repository.findOne({
+          where: { id: box.id, organizationId: org },
+          cache: { id: key, milliseconds: 10_000 },
+        })
+
+      expect((await lookup())?.outboundEnabled).toBe(true)
+      await store.locked(box.id, org, ({ write }) => write(reserved))
+      live = candidate
+      onApply = async () => {
+        throw new Error('Fixture refused successor')
+      }
+      await expect(
+        repository.replaceOutbound(box.id, org, { mode: 'enabled', allow_net: [] }, control),
+      ).rejects.toThrow()
+      const deadline = Date.now() + 1000
+      let current = await lookup()
+      while (current?.outboundEnabled && Date.now() < deadline) {
+        await delay(10)
+        current = await lookup()
+      }
+      expect(current?.outboundEnabled).toBe(false)
+    } finally {
+      await cached.queryResultCache?.remove([key])
+      await cached.destroy()
+    }
+  })
+
   itWithRedis('fences a lost hosted reply and applies a fresh key through the durable coordinator', async () => {
     const redis = new Redis({
       host: process.env.REDIS_HOST,
@@ -1147,6 +1344,76 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(recoveryDispatches).toEqual([runtimeBoot, runtimeBoot])
     expect(persistedOutbound(await readBox())).toEqual(restored.candidate)
   })
+
+  it.each(['COMMIT', 'ROLLBACK'] as const)(
+    'returns uncertainty when the original %s stalls',
+    async (command) => {
+      const verify = async () => {
+        const stalls = proxy.stalls
+        onApply = async () => proxy.stallNext(command)
+        const response = coordinator.replace(box.id, org, candidate.policy).catch((error) => error)
+        const timer = new AbortController()
+        try {
+          const outcome = await Promise.race([response, delay(8000, null, { signal: timer.signal })])
+          if (command === 'COMMIT') expect(outcome).toBeInstanceOf(OutboundCommitUnknown)
+          else expect(outcome).toMatchObject({ status: 503 })
+          expect(proxy.stalls).toBe(stalls + 1)
+          expect(writes).toHaveLength(1)
+          expect(outboundRecord(await readBox()).pending?.candidate).toEqual(live)
+          expect(persistedOutbound(await readBox()).revision).toBe('initial')
+        } finally {
+          timer.abort()
+          proxy.closeStalls()
+          await response
+        }
+      }
+
+      if (command === 'ROLLBACK') await refuseDisabledPublication(verify)
+      else await verify()
+    },
+    15000,
+  )
+
+  it('releases a late database connection without executing recovery SQL', async () => {
+    const late = transport.createQueryRunner('master')
+    const connect = late.connect.bind(late)
+    const release = late.release.bind(late)
+    const query = jest.spyOn(late, 'query')
+    let allowConnection: () => void
+    let markReleased: () => void
+    const blocked = new Promise<void>((resolve) => {
+      allowConnection = resolve
+    })
+    const released = new Promise<void>((resolve) => {
+      markReleased = resolve
+    })
+    jest.spyOn(late, 'connect').mockImplementationOnce(async () => {
+      await blocked
+      return connect()
+    })
+    jest.spyOn(late, 'release').mockImplementationOnce(async () => {
+      await release()
+      markReleased()
+    })
+    onApply = async () => {
+      proxy.arm('before')
+      jest.spyOn(transport, 'createQueryRunner').mockReturnValueOnce(late)
+    }
+
+    const outcome = coordinator.replace(box.id, org, candidate.policy).catch((error) => error)
+    const timer = new AbortController()
+    try {
+      expect(await Promise.race([outcome, delay(8000, null, { signal: timer.signal })])).toMatchObject({ status: 503 })
+    } finally {
+      timer.abort()
+      allowConnection()
+      await outcome
+      await released
+    }
+    expect(query).not.toHaveBeenCalled()
+    expect(writes).toHaveLength(1)
+    expect(outboundRecord(await readBox()).pending?.candidate).toEqual(live)
+  }, 15000)
 
   it('restores a confirmed non-initial predecessor on a revision-only Runner', async () => {
     const predecessor = { revision: 'installed-a', policy: { mode: 'enabled' as const, allow_net: ['example.com'] } }

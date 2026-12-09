@@ -401,12 +401,12 @@ impl BoxImpl {
                 .attempts()
                 .any(|attempt| attempt.expected == observed.snapshot.revision)
         {
-            self.confirm_outbound(&observed.snapshot)?;
+            self.confirm_outbound(&observed.snapshot).await?;
             previous = observed.snapshot.clone();
             control = OutboundControl::settled(previous.revision.clone());
             stored = Some(control.clone());
         } else if stored.as_ref().is_some_and(|old| old != &control) {
-            self.save_outbound_attempts(Some(&control))?;
+            self.save_outbound_attempts(Some(&control)).await?;
             stored = Some(control.clone());
         }
 
@@ -507,7 +507,7 @@ impl BoxImpl {
                 ));
             }
             control.reserve(&replacement, process, false);
-            self.save_outbound_attempts(Some(&control))?;
+            self.save_outbound_attempts(Some(&control)).await?;
             replacement
         };
         let applied = replacement.candidate();
@@ -515,7 +515,7 @@ impl BoxImpl {
         match result {
             Ok(OutboundReplaceOutcome::PreconditionFailed) | Err(BoxliteError::Unsupported(_)) => {
                 if retry.is_none() {
-                    self.save_outbound_attempts(stored.as_ref())?;
+                    self.save_outbound_attempts(stored.as_ref()).await?;
                 }
                 return result;
             }
@@ -533,7 +533,7 @@ impl BoxImpl {
             entered.notify_one();
             std::future::pending::<()>().await;
         }
-        if let Err(error) = self.confirm_outbound(applied) {
+        if let Err(error) = self.confirm_outbound(applied).await {
             if !can_restore_locally {
                 return Err(BoxliteError::InvalidState(format!(
                     "outbound persistence failed ({error}); application is uncertain"
@@ -582,7 +582,7 @@ impl BoxImpl {
                 },
             )?;
             control.reserve(&replacement, process, true);
-            self.save_outbound_attempts(Some(control))?;
+            self.save_outbound_attempts(Some(control)).await?;
             replacement
         };
         let result = backend.replace_outbound_snapshot(&replacement).await;
@@ -593,7 +593,7 @@ impl BoxImpl {
             )
         {
             control.retain_attempts(|attempt| attempt.candidate != *replacement.candidate());
-            self.save_outbound_attempts(Some(control))?;
+            self.save_outbound_attempts(Some(control)).await?;
         }
         let current = backend.outbound_snapshot().await?;
         if current.snapshot != *replacement.candidate() {
@@ -602,23 +602,23 @@ impl BoxImpl {
             )));
         }
         control.retain_reachable(&current.snapshot.revision);
-        self.save_outbound_attempts(Some(control))?;
+        self.save_outbound_attempts(Some(control)).await?;
         Ok(current)
     }
 
-    fn save_outbound_attempts(&self, control: Option<&OutboundControl>) -> BoxliteResult<()> {
+    async fn save_outbound_attempts(&self, control: Option<&OutboundControl>) -> BoxliteResult<()> {
         self.runtime
             .box_manager
             .save_outbound_control(&self.config.id, control, None)
+            .await
     }
 
-    fn confirm_outbound(&self, snapshot: &OutboundSnapshot) -> BoxliteResult<()> {
+    async fn confirm_outbound(&self, snapshot: &OutboundSnapshot) -> BoxliteResult<()> {
         let control = OutboundControl::settled(snapshot.revision.clone());
-        self.runtime.box_manager.save_outbound_control(
-            &self.config.id,
-            Some(&control),
-            Some(&snapshot.policy),
-        )?;
+        self.runtime
+            .box_manager
+            .save_outbound_control(&self.config.id, Some(&control), Some(&snapshot.policy))
+            .await?;
         self.state.write().outbound_policy = Some(snapshot.policy.clone());
         Ok(())
     }
@@ -646,7 +646,7 @@ impl BoxImpl {
         control.retain_reachable(&candidate.revision);
         let applied_control = control.clone();
         control.reserve(&restoration, process, false);
-        if let Err(error) = self.save_outbound_attempts(Some(&control)) {
+        if let Err(error) = self.save_outbound_attempts(Some(&control)).await {
             return Err(BoxliteError::InvalidState(format!(
                 "outbound persistence failed ({persistence_error}); restoration intent could not be saved ({error}); application is uncertain"
             )));
@@ -656,7 +656,7 @@ impl BoxImpl {
             &result,
             Ok(OutboundReplaceOutcome::PreconditionFailed) | Err(BoxliteError::Unsupported(_))
         ) {
-            self.save_outbound_attempts(Some(&applied_control))?;
+            self.save_outbound_attempts(Some(&applied_control)).await?;
         }
         let restored = matches!(result, Ok(OutboundReplaceOutcome::Applied))
             || result.is_err() && read_confirmed_candidate(backend, &previous).await.is_ok();
@@ -665,7 +665,7 @@ impl BoxImpl {
                 "outbound persistence failed ({persistence_error}); conditional restoration could not be confirmed ({result:?}); application is uncertain"
             )));
         }
-        if let Err(error) = self.confirm_outbound(&previous) {
+        if let Err(error) = self.confirm_outbound(&previous).await {
             return Err(BoxliteError::InvalidState(format!(
                 "outbound persistence failed ({persistence_error}); restoration persistence failed ({error}); application is uncertain"
             )));
