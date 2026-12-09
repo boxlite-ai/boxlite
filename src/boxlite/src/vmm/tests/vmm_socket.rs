@@ -817,3 +817,118 @@ async fn an_http_client_reports_uncertainty_with_a_framed_shim() {
             && message.contains("matching versions")
     ));
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn http_memory_reaches_the_handler_and_rejects_invalid_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| match op {
+        ControlOp::Memory {
+            target_mib: Some(512),
+        } => Ok(ControlReply::MemoryTargetPublished),
+        ControlOp::Memory { target_mib: None } => Ok(ControlReply::Memory(MemoryObservation {
+            requested_mib: 512,
+            plugged_mib: 256,
+            mapped_mib: 256,
+            retained_empty_mib: 128,
+        })),
+        _ => Err(ControlError::InvalidInput("unexpected op".into())),
+    })
+    .unwrap();
+
+    let set_reply = raw_http(&path, "POST", MEMORY_PATH, br#"{"target_mib":512}"#);
+    assert!(set_reply.starts_with("HTTP/1.1 200 "), "{set_reply}");
+    assert!(
+        set_reply.ends_with(r#"{"Ok":"memory_target_published"}"#),
+        "{set_reply}"
+    );
+
+    let status_reply = raw_http(&path, "POST", MEMORY_PATH, br#"{"target_mib":null}"#);
+    assert!(status_reply.starts_with("HTTP/1.1 200 "), "{status_reply}");
+    assert!(
+        status_reply.contains(r#""requested_mib":512"#)
+            && status_reply.contains(r#""retained_empty_mib":128"#),
+        "{status_reply}"
+    );
+
+    let bad_field = raw_http(
+        &path,
+        "POST",
+        MEMORY_PATH,
+        br#"{"target_mib":512,"extra":1}"#,
+    );
+    assert!(bad_field.contains("invalid_input"), "{bad_field}");
+
+    let wrong_route_body = serde_json::to_vec(&ControlOp::Memory {
+        target_mib: Some(128),
+    })
+    .unwrap();
+    let wrong_route = raw_http(&path, "POST", MOUNT_PATH, &wrong_route_body);
+    assert!(
+        wrong_route.contains("expected a mount operation"),
+        "{wrong_route}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn memory_control_client_maps_replies_and_errors() {
+    use boxlite_shared::BoxliteError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    assert!(matches!(
+        memory_control(&path, None).await,
+        Err(BoxliteError::Engine(_))
+    ));
+
+    serve(&path, |op, _| match op {
+        ControlOp::Memory {
+            target_mib: Some(512),
+        } => Ok(ControlReply::MemoryTargetPublished),
+        ControlOp::Memory { target_mib: None } => Ok(ControlReply::Memory(MemoryObservation {
+            requested_mib: 512,
+            plugged_mib: 384,
+            mapped_mib: 384,
+            retained_empty_mib: 0,
+        })),
+        ControlOp::Memory {
+            target_mib: Some(1),
+        } => Err(ControlError::Unsupported("no virtio-mem".into())),
+        ControlOp::Memory {
+            target_mib: Some(2),
+        } => Err(ControlError::InvalidInput("unaligned".into())),
+        ControlOp::Memory {
+            target_mib: Some(_),
+        } => Err(ControlError::Failed("timed out".into())),
+        _ => unreachable!(),
+    })
+    .unwrap();
+
+    assert_eq!(
+        memory_control(&path, Some(512)).await.unwrap(),
+        ControlReply::MemoryTargetPublished
+    );
+    assert_eq!(
+        memory_control(&path, None).await.unwrap(),
+        ControlReply::Memory(MemoryObservation {
+            requested_mib: 512,
+            plugged_mib: 384,
+            mapped_mib: 384,
+            retained_empty_mib: 0,
+        })
+    );
+    assert!(matches!(
+        memory_control(&path, Some(1)).await,
+        Err(BoxliteError::Unsupported(_))
+    ));
+    assert!(matches!(
+        memory_control(&path, Some(2)).await,
+        Err(BoxliteError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        memory_control(&path, Some(3)).await,
+        Err(BoxliteError::Engine(_))
+    ));
+}

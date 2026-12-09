@@ -91,28 +91,11 @@ fn handle_control_op(
                 }
                 _ => ControlError::Failed(error.to_string()),
             }),
-        ControlOp::Memory { target_mib } => {
-            let result = match target_mib {
-                Some(mib) => vm
-                    .set_memory_target_mib(mib, GROW_TIMEOUT)
-                    .map(|()| ControlReply::MemoryTargetPublished),
-                None => vm.memory_status_with_retained_mappings(GROW_TIMEOUT).map(
-                    |(status, retained_empty_mib)| {
-                        ControlReply::Memory(vmm_socket::MemoryObservation {
-                            requested_mib: status.requested_mib,
-                            plugged_mib: status.plugged_mib,
-                            mapped_mib: status.mapped_mib,
-                            retained_empty_mib,
-                        })
-                    },
-                ),
-            };
-            result.map_err(|error| match error.kind() {
-                io::ErrorKind::Unsupported => ControlError::Unsupported(error.to_string()),
-                io::ErrorKind::InvalidInput => ControlError::InvalidInput(error.to_string()),
-                _ => ControlError::Failed(error.to_string()),
-            })
-        }
+        ControlOp::Memory { target_mib } => dispatch_memory_control(
+            target_mib,
+            |mib| vm.set_memory_target_mib(mib, GROW_TIMEOUT),
+            || vm.memory_status_with_retained_mappings(GROW_TIMEOUT),
+        ),
         op => mounts
             .ok_or_else(|| ControlError::Unsupported("guest transport is unavailable".into()))?
             .request(
@@ -122,6 +105,29 @@ fn handle_control_op(
             )
             .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap_or(libc::EIO))),
     }
+}
+
+pub(super) fn dispatch_memory_control(
+    target_mib: Option<u32>,
+    set_target: impl FnOnce(u32) -> io::Result<()>,
+    query_status: impl FnOnce() -> io::Result<(boxlite_vmm::MemoryStatus, u32)>,
+) -> ControlResponse {
+    let result = match target_mib {
+        Some(mib) => set_target(mib).map(|()| ControlReply::MemoryTargetPublished),
+        None => query_status().map(|(status, retained_empty_mib)| {
+            ControlReply::Memory(vmm_socket::MemoryObservation {
+                requested_mib: status.requested_mib,
+                plugged_mib: status.plugged_mib,
+                mapped_mib: status.mapped_mib,
+                retained_empty_mib,
+            })
+        }),
+    };
+    result.map_err(|error| match error.kind() {
+        io::ErrorKind::Unsupported => ControlError::Unsupported(error.to_string()),
+        io::ErrorKind::InvalidInput => ControlError::InvalidInput(error.to_string()),
+        _ => ControlError::Failed(error.to_string()),
+    })
 }
 
 /// Requests the engine cannot serve; any one fails `create` before boot.

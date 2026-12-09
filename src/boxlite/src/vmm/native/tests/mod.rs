@@ -6,7 +6,8 @@ use std::{fs, io, path::PathBuf, time::Duration};
 use boxlite_shared::{BoxTransport, errors::BoxliteError};
 
 use super::engine::{
-    build_cmdline, build_config, map_vmm_error, needs_vsock_bridge, unsupported_requests,
+    build_cmdline, build_config, dispatch_memory_control, map_vmm_error, needs_vsock_bridge,
+    unsupported_requests,
 };
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::jailer::SecurityOptions;
@@ -28,6 +29,71 @@ mod m1_initramfs;
 #[test]
 fn the_public_engine_type_implements_debug() {
     assert_eq!(format!("{:?}", Native), "Native");
+}
+
+#[test]
+fn memory_control_dispatch_maps_replies_and_errors() {
+    use crate::vmm::vmm_socket::{ControlError, ControlReply, MemoryObservation};
+
+    let published = dispatch_memory_control(
+        Some(512),
+        |mib| {
+            assert_eq!(mib, 512);
+            Ok(())
+        },
+        || unreachable!("status query should not run when setting target"),
+    );
+    assert_eq!(published, Ok(ControlReply::MemoryTargetPublished));
+
+    let observed = dispatch_memory_control(
+        None,
+        |_| unreachable!("set_target should not run when querying status"),
+        || {
+            Ok((
+                boxlite_vmm::MemoryStatus {
+                    capacity_mib: 1024,
+                    requested_mib: 512,
+                    plugged_mib: 384,
+                    mapped_mib: 384,
+                },
+                128,
+            ))
+        },
+    );
+    assert_eq!(
+        observed,
+        Ok(ControlReply::Memory(MemoryObservation {
+            requested_mib: 512,
+            plugged_mib: 384,
+            mapped_mib: 384,
+            retained_empty_mib: 128,
+        }))
+    );
+
+    assert_eq!(
+        dispatch_memory_control(
+            Some(128),
+            |_| Err(io::Error::new(io::ErrorKind::Unsupported, "no virtio-mem")),
+            || unreachable!(),
+        ),
+        Err(ControlError::Unsupported("no virtio-mem".into()))
+    );
+    assert_eq!(
+        dispatch_memory_control(
+            Some(128),
+            |_| Err(io::Error::new(io::ErrorKind::InvalidInput, "unaligned")),
+            || unreachable!(),
+        ),
+        Err(ControlError::InvalidInput("unaligned".into()))
+    );
+    assert_eq!(
+        dispatch_memory_control(
+            None,
+            |_| unreachable!(),
+            || Err(io::Error::other("timeout")),
+        ),
+        Err(ControlError::Failed("timeout".into()))
+    );
 }
 
 const CONSOLE_CMDLINE: &str = "console=ttyS0 panic=-1 reboot=k";
@@ -262,6 +328,10 @@ fn shares_network_and_the_agent_bridge_reach_the_vm_config() {
     assert_eq!(network.mac, [0x02, 0, 0, 0, 0, 1]);
     assert_eq!(network.path, PathBuf::from("/sockets/net.sock"));
     assert!(config.virtio_console);
+    assert_eq!(config.hotplug_mib, 0);
+
+    spec.hotplug_mib = 512;
+    assert_eq!(build_config(&spec).unwrap().hotplug_mib, 512);
 
     spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
         path: PathBuf::from("/sockets/net.sock"),
