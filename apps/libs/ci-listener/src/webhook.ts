@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { isJitRunnerName } from './jit-runner-name'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { IngressTransaction, ListenerState } from './state/store'
 import { Json, StateConflict, StateCorrupt } from './state/database'
@@ -97,11 +98,8 @@ export interface VerifiedWebhook {
   event: string
   hint: WakeHint
 }
-const jitRunnerName = (value: unknown): value is string =>
-  typeof value === 'string' && /^ci-jit-[a-f0-9]{32}$/.test(value)
-
 function assignedRun(job: Record<string, unknown>, repository: unknown): VerifiedWebhook['assignedRun'] {
-  if (job.status === 'queued' || !id(job.runner_id) || !id(job.run_id) || !jitRunnerName(job.runner_name))
+  if (job.status === 'queued' || !id(job.runner_id) || !id(job.run_id) || !isJitRunnerName(job.runner_name))
     return undefined
   try {
     const { owner, name } = decodeRepository(repository)
@@ -127,7 +125,7 @@ function jobTiming(job: Record<string, unknown>, observation: JobObservation): V
   const createdAt = job.created_at
   if (!utcTimestamp(createdAt)) return undefined
   if (observation.status === 'queued') return { createdAt, occurredAt: createdAt }
-  if (!observation.runner || !jitRunnerName(job.runner_name)) return undefined
+  if (!observation.runner || !isJitRunnerName(job.runner_name)) return undefined
   const occurredAt = observation.status === 'in_progress' ? job.started_at : job.completed_at
   if (!utcTimestamp(occurredAt) || Date.parse(occurredAt) < Date.parse(createdAt)) return undefined
   try {
