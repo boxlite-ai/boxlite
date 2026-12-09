@@ -327,6 +327,11 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       return
     }
     if (outcome.kind === 'rejected') {
+      // Deliberately failJobWithoutCompletion: the rejection path skips
+      // handleJobCompletion and with it recordBoxJobOutcome, so the box.create
+      // metric records runner-reported outcomes only (single-writer design,
+      // accepted in the #3278 review). The create call surfaces the failure to
+      // the tenant through the Box error the sync loop's catch writes.
       const failed = await this.jobService.failJobWithoutCompletion(job.id, outcome.message).catch((error) => {
         this.logger.warn(`Could not mark the rejected job ${job.id} FAILED: ${error}`)
         return undefined

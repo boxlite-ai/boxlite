@@ -2333,6 +2333,12 @@ that starts while a dispatch is still unresolved — the 10s request timeout plu
 clearing UPDATE, or for good when the API process dies before the dispatch exit or
 that UPDATE fails — never replays that row, which then converges through the
 callback or the sweep.
+The `directDispatching` filter is version-skew sensitive: the replay's listing only
+excludes flagged rows once every API instance runs this version. During a rolling
+deploy, an older API instance still lists direct-dispatched rows to a Runner that
+restarts, so a row whose dispatch has not resolved can re-enter the restarted
+runner's replay. Deploy all API instances first, then roll the Runner restarts, so
+every replay runs against the filtered view.
 Turning the switch off affects only new jobs. The job completes through the same
 callback as polled work, so completion handling and recovery are unchanged.
 

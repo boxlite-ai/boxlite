@@ -589,8 +589,8 @@ after the owning App or environment is purged.
 **Partial indexes:** `(runnerId, state, desiredState)` where `pending = false`
 · `(id)` where `pending = true` · `(id)` where
 `state NOT IN ('destroyed','archived')` · `(creationAdmission,
-creationAdmissionUpdatedAt)` where `creationAdmission <> 'admitted'`, created
-concurrently before speculative creation is enabled.
+creationAdmissionUpdatedAt, id)` where `creationAdmission <> 'admitted' AND
+state <> 'destroyed'`, created concurrently and unconditionally.
 
 **GIN indexes:** `labels` and `volumes`, both `jsonb_path_ops`.
 

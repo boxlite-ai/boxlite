@@ -171,6 +171,11 @@ export class ImageResolverService {
   ): Promise<ResolvedImage> {
     const key = `${organization.id}\n${ref}`
     if (digest) {
+      // Accepted trade-off: digest entries skip the epoch gate the tag path
+      // uses, so once an image is soft-deleted, other copies can still resolve
+      // from this cache for up to the 10s TTL. resolveByDigest filters deleted
+      // rows on the DB read side, so the window only delays the deletion
+      // becoming visible, never resurrects the image after the TTL.
       const cached = this.catalogCache.get(key)
       if (cached) return { ...cached.resolved }
 
