@@ -223,16 +223,27 @@ Component routing handles each selection explicitly and checks exhaustiveness at
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.
 VMs, disks, proxy, database and other shared resources are outside the individual component targets.
 
-On GCP, API-only updates skip runner placement checks. Runner-only and full updates require any pending runner VM or disk operations to be reconciled.
+On GCP, API-only updates use the recorded VM zones to match each Runner policy and skip disk placement checks. Runner-only and full updates require any pending runner VM or disk operations to be reconciled.
 
 The API and Runner keep their existing environment groups and assembly; changing a store value alone does not update a running workload.
 For a configuration-only change, select its component and reuse the deployed artifact ref.
 
-Pulumi still evaluates the full inline program and validates its inputs, using recorded outputs for untargeted dependencies.
+Pulumi evaluates the full inline program and validates its inputs, using recorded outputs for untargeted dependencies.
+For API-only updates, mdeploy reads the installed Runner identity from the stage's OS Config policies when the program starts.
+
+The API image follows the requested ref. A Runner build keeps its recorded GCS commit and bucket read grant.
+A Runner release keeps its recorded version.
+
+If fleet membership, policy identities, or the grant disagree, review and select `api+runner` explicitly.
+The workflow also requires `api+runner` when the selected infrastructure revision predates state-aware Runner selection.
+
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
+
 On GCP, a Runner-only release plan validates the Runner manifest and archive digests and targets the Runner OS policies and artifact access grant.
-It can use a release that predates the Secret Server image. API-only checks the API digest. A full deployment checks all images selected for its stage and cloud before the mstage callback.
+It can use a release that predates the Secret Server image.
+
+API-only checks the API digest. A full deployment checks all images selected for its stage and cloud before the mstage callback.
 
 For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
 On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.

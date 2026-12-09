@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -86,6 +86,36 @@ test('the public workflow forwards every component selection through preview and
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+test('API-only rollback requires a candidate that reads the installed Runner', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'mdeploy-rollback-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const infra = fileURLToPath(new URL('../../', import.meta.url))
+  const source = join(directory, 'mdeploy/src')
+  mkdirSync(source, { recursive: true })
+  symlinkSync(join(infra, 'node_modules'), join(directory, 'node_modules'))
+  symlinkSync(join(infra, 'mdeploy/src/run.ts'), join(source, 'run.ts'))
+  writeFileSync(join(directory, 'package.json'), '{"type":"module"}')
+  const module = new URL('../src/components.ts', import.meta.url).href
+  const exports = join(source, 'components.ts')
+  writeFileSync(exports, `export { deploymentComponents } from ${JSON.stringify(module)}`)
+
+  const gate = (load(rawWorkflow) as any).jobs.plan.steps.find((s: any) => s.name === 'Check component deployment support')
+  const preflight = (components: string) => spawnSync('bash', ['-c', gate.run], {
+    cwd: directory, encoding: 'utf8',
+    env: { ...process.env, COMPONENTS: components, STAGE: 'dev2', KIND: 'artifact-registry', APPLY: 'false',
+      MSTAGE_CONFIG: join(infra, '.mstage.config.example.json'), MSTAGE_ENV_CONFIG: ENV_CONFIG,
+      GITHUB_WORKSPACE: join(infra, '../..') },
+  })
+  const rollback = preflight('api')
+  assert.notEqual(rollback.status, 0, 'pre-fix candidate accepted for API-only deployment')
+  assert.match(rollback.stderr, /use --components api\+runner/)
+  const runner = preflight('runner')
+  assert.equal(runner.status, 0, runner.stderr)
+  writeFileSync(exports, `export * from ${JSON.stringify(module)}`)
+  const current = preflight('api')
+  assert.equal(current.status, 0, current.stderr)
 })
 
 test('component-specific artifact and cloud checks stay aligned with the public selection', () => {

@@ -1,6 +1,7 @@
 import type { Cloud } from 'mstage/config'
 import type { Intent } from './deploy.ts'
 import { runnerFleetFrom } from './stack-env.ts'
+import { runnerSelectorFromIdentity, type RunnerBinarySelector } from '../stack/runner-binary.ts'
 import { runnerPolicyBatches } from '../stack/runners.ts'
 import { runnerLabelValue } from '../stack/providers/gcp/runners.ts'
 
@@ -34,6 +35,7 @@ export type DeployedResource = {
   inputs?: {
     zone?: string
     location?: string
+    description?: string
     labels?: Record<string, string>
     instanceFilter?: {
       all?: boolean
@@ -42,6 +44,13 @@ export type DeployedResource = {
       inventories?: unknown[]
     }
   }
+}
+
+type ScopedStage = {
+  app: string
+  stage: string
+  resources: DeployedResource[]
+  environment: NodeJS.ProcessEnv
 }
 
 const API = 'gcp:cloudrunv2/service:Service'
@@ -56,13 +65,7 @@ export const componentTargets = ({
   stage,
   resources,
   environment,
-}: {
-  components: Exclude<Components, 'api+runner'>
-  app: string
-  stage: string
-  resources: DeployedResource[]
-  environment: NodeJS.ProcessEnv
-}): string[] => {
+}: ScopedStage & { components: Exclude<Components, 'api+runner'> }): string[] => {
   const prefix = `urn:pulumi:${stage}::${app}::`
   const existing = (type: string, name: string) =>
     resources.find(
@@ -127,4 +130,28 @@ export const componentTargets = ({
       throw new Error(`Unsupported deployment component: ${unsupported}`)
     }
   }
+}
+
+/** API rollouts must declare the artifact grant used by the installed Runner fleet. */
+export function installedRunnerSelector(input: ScopedStage): RunnerBinarySelector {
+  const { app, stage, resources } = input
+  const prefix = `urn:pulumi:${stage}::${app}::`
+  const targets = componentTargets({ ...input, components: 'runner' })
+  const policyUrn = `${prefix}${POLICY}::RunnerBinary`
+  const recordedPolicies = resources.filter(({ urn, type, delete: removed }) =>
+    !removed && type === POLICY && (urn === policyUrn || urn === policyUrn + 'Fleet' || urn.startsWith(policyUrn + 'Fleet-')),
+  )
+  const policyTargets = targets.filter(urn => urn.startsWith(`${prefix}${POLICY}::`))
+  const consistentPolicies = recordedPolicies.length === policyTargets.length &&
+    policyTargets.every(urn => recordedPolicies.some(policy => policy.urn === urn))
+  const descriptions = new Set(recordedPolicies.map(policy => policy.inputs?.description))
+  const [description] = descriptions
+  const identity = typeof description === 'string' && /^BoxLite runner binary (\S+)$/.exec(description)?.[1]
+  const selector = identity && runnerSelectorFromIdentity(identity)
+  const grantUrn = `${prefix}gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead`
+  const hasGrant = resources.some(resource => !resource.delete && resource.urn === grantUrn)
+  if (!consistentPolicies || descriptions.size !== 1 || !selector || hasGrant !== (selector.kind === 'build')) {
+    throw new Error('Cannot establish the installed Runner artifact and its read grant; use --components api+runner')
+  }
+  return selector
 }
