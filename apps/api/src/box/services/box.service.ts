@@ -40,6 +40,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
+import { noEffect } from '../../common/replay-no-effect'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/checkpoint-deletion'
@@ -778,10 +779,11 @@ export class BoxService {
   }
 
   /** Tenant-facing reads and mutations must never reach a Box that has not
-   * cleared commercial admission; the data plane refuses the same rows. */
+   * cleared commercial admission; the data plane refuses the same rows. The
+   * refusal precedes every effect, so a keyed request may retry it. */
   assertCommerciallyAdmitted(box: Pick<Box, 'creationAdmission'>): void {
     if (!isBoxCommerciallyAdmitted(box)) {
-      throw new ConflictException('Box is not commercially admitted')
+      throw noEffect(new ConflictException('Box is not commercially admitted'))
     }
   }
 

@@ -750,8 +750,10 @@ export class BoxliteProxyController {
     if (!box) {
       throw new NotFoundException(`Box ${boxId} not found`)
     }
+    // Before resume or dispatch: the refusal is no effect, so a keyed request
+    // can retry once the Box is admitted.
     if (!isBoxCommerciallyAdmitted(box)) {
-      throw new ConflictException(`Box ${boxId} has not completed commercial admission`)
+      throw noEffect(new ConflictException(`Box ${boxId} has not completed commercial admission`))
     }
 
     req[AUDIT_TARGET_ID] = box.id

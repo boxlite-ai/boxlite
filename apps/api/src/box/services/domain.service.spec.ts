@@ -14,6 +14,7 @@ import {
 } from '../errors/domain.error'
 import { DomainService } from './domain.service'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { hasNoEffect } from '../../common/replay-no-effect'
 
 const ORG = '00000000-0000-4000-8000-000000000001'
 const OTHER_ORG = '00000000-0000-4000-8000-000000000002'
@@ -231,9 +232,12 @@ describe('DomainService.bind', () => {
       Promise.resolve(entity === Box ? Object.assign(pending, lookup.where) : null),
     )
 
-    await expect(service.bind(pending, 3000, 'demo1.app.boxlite.test')).rejects.toMatchObject({ status: 409 })
+    const refusal = await service.bind(pending, 3000, 'demo1.app.boxlite.test').catch((error: Error) => error)
+    expect(refusal).toMatchObject({ status: 409 })
     // Refused before any domain row is touched.
     expect(query.mock.calls.some(([sql]) => sql.startsWith('UPDATE'))).toBe(false)
+    // The keyed PUT route may retry once the Box is admitted.
+    expect(hasNoEffect(refusal)).toBe(true)
   })
 
   it('updates only an owned full hostname, without inserting or applying claim rules', async () => {

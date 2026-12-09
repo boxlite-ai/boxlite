@@ -15,6 +15,7 @@ import { Domain, DomainTarget } from '../entities/domain.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
+import { noEffect } from '../../common/replay-no-effect'
 import { CUSTOM_DOMAIN_READY_SQL } from './custom-domain-policy'
 import { CustomDomainSubscriptionService, requireDomainSubscription } from './custom-domain-subscription.service'
 import {
@@ -216,7 +217,7 @@ export class DomainService {
       // tenant everywhere else; binding a domain to it would route data-plane
       // traffic to a Box the tenant cannot use.
       if (!isBoxCommerciallyAdmitted(current)) {
-        throw new ConflictException('Box is not commercially admitted')
+        throw noEffect(new ConflictException('Box is not commercially admitted'))
       }
       await this.assertManagedDomain(manager, current.organizationId, hostname)
       await this.assertReachableFromPlatformProxy(current)

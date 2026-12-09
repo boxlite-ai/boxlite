@@ -14,6 +14,8 @@ import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.erro
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { Box } from '../entities/box.entity'
+import { hasNoEffect } from '../../common/replay-no-effect'
 import { PerBoxResourceLimitExceededError } from './per-box-limits'
 import { BoxEvents } from '../constants/box-events.constants'
 import Redis from 'ioredis'
@@ -2358,5 +2360,30 @@ describe('BoxService volume reference resolution', () => {
         volumes: [{ volumeId: 'vol-uuid-2', mountPath: '/data' }],
       }),
     )
+  })
+})
+
+describe('BoxService.assertCommerciallyAdmitted', () => {
+  it('refuses an unadmitted Box before any effect and lets a keyed request retry', () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+
+    const refusal = (() => {
+      try {
+        service.assertCommerciallyAdmitted({ creationAdmission: BoxCreationAdmission.PENDING })
+      } catch (error) {
+        return error as Error
+      }
+      return undefined
+    })()
+
+    expect(refusal).toMatchObject({ status: 409 })
+    expect(hasNoEffect(refusal)).toBe(true)
+  })
+
+  it('accepts an admitted Box and a row from before admission tracking', () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+
+    expect(() => service.assertCommerciallyAdmitted({ creationAdmission: BoxCreationAdmission.ADMITTED })).not.toThrow()
+    expect(() => service.assertCommerciallyAdmitted({} as Pick<Box, 'creationAdmission'>)).not.toThrow()
   })
 })
