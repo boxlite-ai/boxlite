@@ -544,10 +544,14 @@ network problem.
 
 #### Exec lifecycle logs
 
-Every exec started through `POST /exec` leaves one line when the runner
+Every async exec started through `POST /exec` leaves one line when the runner
 accepts it and one when it ends. A start the handler refuses leaves one line
 saying why. With the attach lines above, a query can count per `execId` how
 many execs reached a terminal state.
+
+A request with `sync: true` bypasses `ExecManager` and leaves neither line.
+It leaves a refusal line only when its body fails to decode, which is checked
+before the sync and async paths split.
 
 | Line | Level | When |
 | --- | --- | --- |
@@ -561,13 +565,14 @@ unbounded). `finished` carries `boxId`, `execId`, `exitCode` and
 
 - `termination`: who ended the exec when the runner did. `client_kill` is
   `DELETE /executions/{id}`; `reaper` is a signal or kill from the cleanup
-  loop. It is absent when the process exited on its own. The first cause
-  wins: a client kill that the cleanup loop finishes stays a `client_kill`.
+  loop. It is absent when the process exited on its own and when a client
+  signal sent through `POST /signal` ended it. The first cause wins: a client
+  kill that the cleanup loop finishes stays a `client_kill`.
   A reattach drops a pending `reaper` signal with the escalation clock it
   resets, so a signal the process ignored is not held against it.
 - `error`: `Wait` failed, for example because the box stopped.
-- `recovered=true`: the exec was found after a restart, so it has no
-  `durationMs`.
+- `recovered=true`: the runner process did not start the exec; the manager
+  found it on the box, so it has no `durationMs`.
 
 `boxlite exec start refused` carries `boxId`, `stage`, `status` and a fixed
 `reason` per the table below. It carries no error text at any status: a start
