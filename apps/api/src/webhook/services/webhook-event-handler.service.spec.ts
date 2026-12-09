@@ -13,8 +13,19 @@ describe('WebhookEventHandlerService commercial admission', () => {
 
   it('withholds a pending create webhook', async () => {
     const { service, webhooks } = makeService()
+    // A complete event: without the admission guard the webhook would go out,
+    // so the guard is what keeps sendWebhook uncalled.
+    const event = {
+      box: {
+        id: 'box-1',
+        organizationId: 'org-1',
+        creationAdmission: BoxCreationAdmission.PENDING,
+        state: 'started',
+        createdAt: new Date('2026-12-05T00:00:00Z'),
+      },
+    }
 
-    await service.handleBoxCreated({ box: { creationAdmission: BoxCreationAdmission.PENDING } } as never)
+    await service.handleBoxCreated(event as never)
 
     expect(webhooks.sendWebhook).not.toHaveBeenCalled()
   })

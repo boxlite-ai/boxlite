@@ -23,7 +23,11 @@ function makeService() {
     getRepository: jest.fn(),
   }
   const config = { get: jest.fn(() => true) }
-  const lease = { signal: new AbortController().signal, release: jest.fn().mockResolvedValue(undefined) }
+  const lease = {
+    signal: new AbortController().signal,
+    fencingToken: 'fence-1',
+    release: jest.fn().mockResolvedValue(undefined),
+  }
   const locks = { acquireLease: jest.fn().mockResolvedValue(lease) }
   const service = new BoxCreationQuotaService(redis as never, dataSource as never, config as never, locks as never)
   return { service, redis, dataSource, entityManager, config, locks, lease }
@@ -86,7 +90,7 @@ describe('BoxCreationQuotaService', () => {
 
     await service.run(organizationId, 'box-1', 10, persist)
 
-    expect(reconcile).toHaveBeenCalledWith(organizationId, expect.any(AbortSignal), undefined)
+    expect(reconcile).toHaveBeenCalledWith(organizationId, expect.any(AbortSignal), 'fence-1')
     expect(persist).toHaveBeenCalledTimes(1)
   })
 

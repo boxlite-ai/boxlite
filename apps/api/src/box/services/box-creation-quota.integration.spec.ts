@@ -319,6 +319,9 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
       updateData: { organizationId, name: 'claimed-warm' },
       entity: warm,
     })
+    // The repository tracks asynchronously. The same call awaited here makes
+    // sure the dirty mark is set before the scheduled pass snapshots it.
+    await quota.trackCommitted(organizationId, warm.id)
     await quota.reconcileDirty()
 
     await expectRedisCount(organizationId, 1)
@@ -326,7 +329,11 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
   }, 20_000)
 
   it('tracks an unlimited create through best-effort reconciliation', async () => {
-    await repository.insert(newBox('unlimited'))
+    const created = newBox('unlimited')
+    await repository.insert(created)
+    // The repository tracks asynchronously. The same call awaited here makes
+    // sure the dirty mark is set before the scheduled pass snapshots it.
+    await quota.trackCommitted(organizationId, created.id)
     await quota.reconcileDirty()
 
     await expectRedisCount(organizationId, 1)
