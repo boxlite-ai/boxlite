@@ -51,6 +51,13 @@ import { OtelConfigDto } from '../dto/otel-config.dto'
 import { boxLookupCacheKeyByAuthToken } from '../../box/utils/box-lookup-cache.util'
 import { BoxRepository } from '../../box/repositories/box.repository'
 import { Domain } from '../../box/entities/domain.entity'
+import {
+  canonicalOrganizationId,
+  invalidateMembershipAccessCache,
+  invalidateOrganizationAccessCache,
+} from './organization-access-cache.service'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 
 @Injectable()
 export class OrganizationService implements OnModuleInit, TrackableJobExecutions, OnApplicationShutdown {
@@ -61,6 +68,8 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   private readonly logger = new Logger(OrganizationService.name)
   @InjectRedis() private readonly redis: Redis
   private defaultBoxLimitedNetworkEgress: boolean
+  private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 60_000)
+  private readonly nestedVirtualizationSingleflight = new Singleflight()
 
   constructor(
     @InjectRepository(Organization)
@@ -98,7 +107,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       createOrganizationDto,
       createdBy,
       creatorEmailVerified,
-      defaultForCreator,
+      { defaultForCreator },
     )
   }
 
@@ -141,9 +150,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       return org.appHostingPermissions
     })
     // Access decisions read Postgres. A cache eviction failure cannot undo the committed change.
-    await this.redis
-      .del(`organization:${id}`)
-      .catch((error) => this.logger.warn('Could not evict organization cache', error))
+    await invalidateOrganizationAccessCache(this.redis, id)
     return { before, after }
   }
 
@@ -152,9 +159,37 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     if (!result.affected) {
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
+    this.nestedVirtualizationCache.delete(canonicalOrganizationId(organizationId))
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
+  /** Admission-time read: bounded by the 60-second cache, shared across concurrent creates. */
+  @WithInstrumentation('organization.nested_virtualization')
   async isNestedVirtualizationEnabled(organizationId: string): Promise<boolean> {
+    const cacheEnabled = this.configService.get('apiModuleCache.enabled') === true
+    const cached = cacheEnabled
+      ? this.nestedVirtualizationCache.get(canonicalOrganizationId(organizationId))
+      : undefined
+    if (cached !== undefined) return cached
+
+    return this.nestedVirtualizationSingleflight.run(organizationId, () =>
+      this.readNestedVirtualization(organizationId, cacheEnabled),
+    )
+  }
+
+  /**
+   * Dispatch-time read: always the current row, never the process cache. Disabling
+   * an organization must take effect on the next create dispatch on every replica,
+   * because a nested Box is never downgraded afterwards. Concurrent dispatches for
+   * one organization still share a single query.
+   */
+  readNestedVirtualizationPolicy(organizationId: string): Promise<boolean> {
+    return this.nestedVirtualizationSingleflight.run(`${organizationId}:policy`, () =>
+      this.readNestedVirtualization(organizationId, false),
+    )
+  }
+
+  private async readNestedVirtualization(organizationId: string, cacheEnabled: boolean): Promise<boolean> {
     const organization = await this.organizationRepository.findOne({
       where: { id: organizationId },
       select: { id: true, nestedVirtualizationEnabled: true },
@@ -163,7 +198,9 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     if (!organization) {
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
-    return organization.nestedVirtualizationEnabled === true
+    const enabled = organization.nestedVirtualizationEnabled === true
+    if (cacheEnabled) this.nestedVirtualizationCache.set(canonicalOrganizationId(organizationId), enabled)
+    return enabled
   }
 
   async findByIds(organizationIds: string[]): Promise<Organization[]> {
@@ -234,7 +271,8 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
 
-    return this.removeWithEntityManager(this.organizationRepository.manager, organization)
+    await this.removeWithEntityManager(this.organizationRepository.manager, organization)
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
   async updateName(organizationId: string, name: string): Promise<Organization> {
@@ -249,6 +287,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     }
 
     const saved = await this.organizationRepository.save({ id: organizationId, name: trimmedName })
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
     return Object.assign(organization, saved)
   }
 
@@ -271,6 +310,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       suspendedAt: new Date(),
       ...(suspensionCleanupGracePeriodHours ? { suspensionCleanupGracePeriodHours } : {}),
     })
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
   /**
@@ -301,6 +341,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       suspendedUntil: null,
       suspendedAt: null,
     })
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
   async updateBoxDefaultLimitedNetworkEgress(
@@ -315,6 +356,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       id: organizationId,
       boxLimitedNetworkEgress: boxDefaultLimitedNetworkEgress,
     })
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
   /**
@@ -335,6 +377,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
 
     await this.validateOrganizationDefaultRegion(defaultRegionId)
     await this.organizationRepository.save({ id: organizationId, defaultRegionId })
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
   async updateExperimentalConfig(
@@ -369,6 +412,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       id: organizationId,
       _experimentalConfig: organization._experimentalConfig,
     })
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
   async getOtelConfigByBoxAuthToken(boxAuthToken: string): Promise<OtelConfigDto | null> {
@@ -436,8 +480,11 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     createOrganizationDto: CreateOrganizationInternalDto,
     createdBy: string,
     creatorEmailVerified: boolean,
-    defaultForCreator = false,
-    boxLimitedNetworkEgress: boolean = this.defaultBoxLimitedNetworkEgress,
+    {
+      defaultForCreator,
+      boxLimitedNetworkEgress = this.defaultBoxLimitedNetworkEgress,
+      referredByOrganizationId = null,
+    }: { defaultForCreator: boolean; boxLimitedNetworkEgress?: boolean; referredByOrganizationId?: string | null },
   ): Promise<Organization> {
     if (defaultForCreator) {
       const count = await entityManager.count(OrganizationUser, {
@@ -463,6 +510,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
 
     organization.name = createOrganizationDto.name
     organization.createdBy = createdBy
+    organization.referredByOrganizationId = referredByOrganizationId
 
     if (!creatorEmailVerified && !this.configService.get('skipUserEmailVerification')) {
       organization.suspended = true
@@ -535,7 +583,10 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     })
   }
 
-  private async unsuspendDefaultForUserWithEntityManager(entityManager: EntityManager, userId: string): Promise<void> {
+  private async unsuspendDefaultForUserWithEntityManager(
+    entityManager: EntityManager,
+    userId: string,
+  ): Promise<Organization | null> {
     const organization = await this.findDefaultForUserWithEntityManager(entityManager, userId)
 
     // Email verification owns only the suspension it created. Billing, abuse,
@@ -545,7 +596,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       !organization.suspended ||
       organization.suspensionReason !== OrganizationService.EMAIL_VERIFICATION_SUSPENSION_REASON
     ) {
-      return
+      return null
     }
 
     await entityManager.save(Organization, {
@@ -555,6 +606,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       suspensionReason: null,
       suspendedUntil: null,
     })
+    return organization
   }
 
   private async findDefaultForUserWithEntityManager(
@@ -660,8 +712,11 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       },
       payload.user.id,
       payload.user.role === SystemRole.ADMIN ? true : payload.user.emailVerified,
-      true,
-      payload.user.role === SystemRole.ADMIN ? false : undefined,
+      {
+        defaultForCreator: true,
+        boxLimitedNetworkEgress: payload.user.role === SystemRole.ADMIN ? false : undefined,
+        referredByOrganizationId: payload.referredByOrganizationId,
+      },
     )
   }
 
@@ -670,7 +725,10 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   })
   @TrackJobExecution()
   async handleUserEmailVerifiedEvent(payload: UserEmailVerifiedEvent): Promise<void> {
-    await this.unsuspendDefaultForUserWithEntityManager(payload.entityManager, payload.userId)
+    const organization = await this.unsuspendDefaultForUserWithEntityManager(payload.entityManager, payload.userId)
+    if (organization) {
+      payload.afterCommit(() => invalidateOrganizationAccessCache(this.redis, organization.id))
+    }
   }
 
   @OnAsyncEvent({
@@ -691,6 +749,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
 
     if (membersCount <= 1) {
       await this.removeWithEntityManager(payload.entityManager, organization, true)
+      payload.afterCommit(() => invalidateOrganizationAccessCache(this.redis, organization.id))
       return
     }
 
@@ -728,6 +787,9 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
         if (fallbackOwner) {
           fallbackOwner.role = OrganizationMemberRole.OWNER
           await payload.entityManager.save(fallbackOwner)
+          payload.afterCommit(() =>
+            invalidateMembershipAccessCache(this.redis, fallbackOwner.organizationId, fallbackOwner.userId),
+          )
         }
       }
     }

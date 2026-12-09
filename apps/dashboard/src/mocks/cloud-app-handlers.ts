@@ -126,7 +126,7 @@ export function cloudAppHandlers() {
     label: provider === 'github' ? 'GitHub' : 'Google',
     status: 'ready',
     declared: false,
-    redirectUri: `https://api.example.test/internal/apps/auth/callback/${provider}`,
+    redirectUri: `https://api.example.test/api/apps/auth/callback/${provider}`,
     keys: 'shared',
     clientId: null,
     managedAvailable: true,

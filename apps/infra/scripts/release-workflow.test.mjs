@@ -284,7 +284,7 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
       const result = spawnSync('bash', ['-c', guard.run], { env, encoding: 'utf8' })
       assert.equal(result.status === 0, expected === 0, 'receipt ' + JSON.stringify(changed) + ' ' + result.stderr)
     }
-    const waived = { ...accepted, ...JSON.parse(env.PINS), status: 'waived', approval: { reviewer: 'operator', reason: 'known failure', evidence_id: '34' } }
+    const waived = { ...accepted, ...JSON.parse(env.PINS), status: 'waived', approval: { reviewer: 'operator', reason: 'known failure', evidence_id: '34', review_id: 'DR_34' } }
     for (const [changes, allowed] of [[{}, true], [{ status: 'passed' }, false], [{ approval: {} }, false], [{ images: {} }, false], [{ runner: {} }, false]]) {
       writeFileSync(env.RECEIPT, JSON.stringify({ ...waived, ...changes }))
       const result = spawnSync('bash', ['-c', guard.run], { env: { ...env, E2E_WAIVED: 'true' } })

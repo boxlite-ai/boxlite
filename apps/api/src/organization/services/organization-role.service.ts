@@ -4,15 +4,40 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import Redis from 'ioredis'
 import { InjectRepository } from '@nestjs/typeorm'
 import { In, Repository } from 'typeorm'
 import { CreateOrganizationRoleDto } from '../dto/create-organization-role.dto'
 import { UpdateOrganizationRoleDto } from '../dto/update-organization-role.dto'
 import { OrganizationRole } from '../entities/organization-role.entity'
+import { invalidateMembershipAccessCaches, OrganizationMembershipReference } from './organization-access-cache.service'
+
+// Thrown inside the delete transaction so the assignment rows it already removed are
+// rolled back and the whole delete is retried.
+class AssignmentLanded extends Error {}
+
+// The two foreign keys that reference organization_role(id), both ON DELETE NO ACTION.
+const ROLE_ASSIGNMENT_FOREIGN_KEYS = new Set([
+  'organization_role_assignment_roleId_fk',
+  'organization_role_assignment_invitation_roleId_fk',
+])
+
+/**
+ * An assignment inserted while the role delete was running: its transaction held the
+ * role's key share, so the delete waited for it and then removed the role without
+ * re-evaluating the conditional, and the foreign key fired once the insert committed.
+ */
+function isConcurrentAssignment(error: unknown): boolean {
+  const driverError = (error as { driverError?: { code?: string; constraint?: string } })?.driverError
+  return driverError?.code === '23503' && ROLE_ASSIGNMENT_FOREIGN_KEYS.has(driverError.constraint ?? '')
+}
 
 @Injectable()
 export class OrganizationRoleService {
+  @InjectRedis() private readonly redis: Redis
+
   constructor(
     @InjectRepository(OrganizationRole)
     private readonly organizationRoleRepository: Repository<OrganizationRole>,
@@ -65,6 +90,7 @@ export class OrganizationRoleService {
         { id: roleId, organizationId },
         { id: roleId, isGlobal: true },
       ],
+      relations: { users: true },
     })
 
     if (!role) {
@@ -79,7 +105,13 @@ export class OrganizationRoleService {
     role.description = updateOrganizationRoleDto.description
     role.permissions = updateOrganizationRoleDto.permissions
 
-    return this.organizationRoleRepository.save(role)
+    // `save()` reconciles a loaded `users` array against organization_role_assignment,
+    // undoing every assignment change made since the read above; only scalar columns
+    // may reach it. The array just names the memberships whose cached roles change.
+    const { users, ...scalars } = role
+    const saved = await this.organizationRoleRepository.save(scalars as OrganizationRole)
+    await invalidateMembershipAccessCaches(this.redis, users ?? [])
+    return saved
   }
 
   async delete(organizationId: string, roleId: string): Promise<void> {
@@ -102,6 +134,50 @@ export class OrganizationRoleService {
       throw new ForbiddenException('Global roles cannot be deleted')
     }
 
-    await this.organizationRoleRepository.remove(role)
+    await invalidateMembershipAccessCaches(this.redis, await this.deleteAssignmentsThenRole(role.id))
+  }
+
+  /**
+   * Removes the role's assignments and then the role itself in one transaction and
+   * returns the memberships that lost the role, so their caches drop with it. The
+   * role delete is conditional on no assignment remaining, and an assignment that
+   * lands while the delete runs is rolled back and retried so it is removed and
+   * reported as well: one committed between the two statements leaves the conditional
+   * at zero rows, and one still uncommitted at that point makes the role's foreign key
+   * fire once it commits, because the delete waits on its key share and does not
+   * re-evaluate the conditional. No lock is taken on the role row, so a concurrent
+   * updateAccess, whose insert takes the role's key share, cannot deadlock with this;
+   * an insert that arrives after the role row is deleted fails its own foreign key.
+   */
+  private async deleteAssignmentsThenRole(roleId: string): Promise<OrganizationMembershipReference[]> {
+    for (let attempt = 0; ; attempt++) {
+      const revoked = await this.organizationRoleRepository.manager
+        .transaction(async (manager) => {
+          // A DELETE ... RETURNING comes back from the driver as [rows, rowCount].
+          const [memberships] = (await manager.query(
+            `DELETE FROM organization_role_assignment WHERE "roleId" = $1 RETURNING "organizationId", "userId"`,
+            [roleId],
+          )) as [OrganizationMembershipReference[], number]
+          await manager.query(`DELETE FROM organization_role_assignment_invitation WHERE "roleId" = $1`, [roleId])
+          const [gone] = (await manager.query(
+            `DELETE FROM organization_role
+           WHERE id = $1
+             AND NOT EXISTS (SELECT 1 FROM organization_role_assignment WHERE "roleId" = $1)
+             AND NOT EXISTS (SELECT 1 FROM organization_role_assignment_invitation WHERE "roleId" = $1)
+           RETURNING id`,
+            [roleId],
+          )) as [Array<{ id: string }>, number]
+          if (gone.length === 0) throw new AssignmentLanded()
+          return memberships
+        })
+        .catch((error: unknown) => {
+          if (error instanceof AssignmentLanded || isConcurrentAssignment(error)) return null
+          throw error
+        })
+      if (revoked) return revoked
+      // A concurrent delete already removed the role and invalidated its memberships.
+      if (!(await this.organizationRoleRepository.existsBy({ id: roleId }))) return []
+      if (attempt >= 2) throw new ConflictException('The role is being assigned; retry the delete')
+    }
   }
 }

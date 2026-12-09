@@ -7,11 +7,11 @@ import { MemoryRouter, Link } from 'react-router-dom'
 import { getByRole, queryByRole } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProductAnalyticsProvider, ProductAnalyticsSettings } from '../ProductAnalyticsPreferences'
-import { captureSignupEntry } from '@/lib/signup-attribution'
+import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
 import { recordConsoleOnboardingStep, recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
-import { validOnboardingInteraction } from '../../../../shared/console-analytics'
+import { validOnboardingInteraction, type AnalyticsPreference } from '../../../../shared/console-analytics'
 import { RoutePath } from '@/enums/RoutePath'
 
 const http = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
@@ -89,10 +89,13 @@ afterEach(async () => {
   client.clear()
   host.remove()
   localStorage.clear()
+  clearSignupSource()
 })
 it('starts off, ignores the old browser choice, and sends only subsequent sanitized activity', async () => {
   localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: true }))
   await mount()
+  const grant = Promise.withResolvers<{ data: AnalyticsPreference }>()
+  http.put.mockReturnValueOnce(grant.promise)
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
   await click('Private project name')
   await click('Product analytics', 'switch')
@@ -117,10 +120,50 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   expect(JSON.stringify(events)).not.toMatch(
     /raw-query|private-box-id|private-referrer|Private project name|terminal content/,
   )
+  await act(async () => grant.resolve({ data: { allowed: true, version: 1, decidedAt: new Date().toISOString() } }))
+  await act(pause)
+  expect(http.get).toHaveBeenCalledTimes(1)
   await click('Product analytics', 'switch')
   expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(4)
+})
+it('stops reporting when scoped consent is denied despite a personal grant', async () => {
+  await mount()
+  await click('Product analytics', 'switch')
+  await click('Private project name')
+  expect(http.post).toHaveBeenCalledTimes(1)
+
+  http.get.mockResolvedValueOnce({ data: { allowed: true, enabledFrom: null } })
+  await act(async () => {
+    await client.invalidateQueries()
+    await pause()
+  })
+  await click('Open private box', 'link')
+
+  expect(http.get).toHaveBeenCalledTimes(2)
+  expect(http.post).toHaveBeenCalledTimes(1)
+  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
+})
+it('keeps reporting off when a fresh denial arrives during a failed withdrawal', async () => {
+  await mount()
+  await click('Product analytics', 'switch')
+  await click('Private project name')
+  expect(http.post).toHaveBeenCalledTimes(1)
+
+  const withdrawal = Promise.withResolvers<never>()
+  http.put.mockReturnValueOnce(withdrawal.promise)
+  await click('Product analytics', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
+  http.get.mockResolvedValueOnce({ data: { allowed: true, enabledFrom: null } })
+  await act(async () => {
+    await client.invalidateQueries()
+    await pause()
+  })
+  await act(async () => withdrawal.reject(new Error('network unavailable')))
+  await click('Open private box', 'link')
+
+  expect(http.post).toHaveBeenCalledTimes(1)
 })
 it('keeps analytics off if a user continues without granting consent', async () => {
   await mount()
@@ -281,6 +324,7 @@ it('sends a pending signup source only after the Settings grant is saved', async
   http.put.mockRejectedValueOnce(new Error('offline'))
   await click('Product analytics', 'switch')
   expect(claims()).toHaveLength(0)
+  await click('Refresh')
   await click('Product analytics', 'switch')
   expect(claims()).toHaveLength(1)
   expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })

@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { actionSteps } from './workflow-source.ts'
 import { fileURLToPath } from 'node:url'
 import * as commandSdk from '@pulumi/command'
 import * as gcpSdk from '@pulumi/gcp'
@@ -319,8 +324,10 @@ test('AWS adapter refuses a scoped request before identity resolution or SST spa
 
 for (const [label, components, images, runner, error] of [
   ['old manifest, Runner only', 'runner', oldImages, runnerPins, undefined],
-  ['old manifest, full deployment', 'api+runner', oldImages, runnerPins, undefined],
+  ['old manifest, full deployment', 'api+runner', oldImages, runnerPins, /missing a digest for secret-server/],
   ['old manifest, API only', 'api', oldImages, runnerPins, undefined],
+  ['API-only apply with a single image digest', 'api', { api: oldImages.api }, runnerPins, undefined],
+  ['missing API digest', 'api', { proxy: oldImages.proxy }, runnerPins, /missing a digest for api/],
   ['complete manifest, full deployment', 'api+runner', allImages, runnerPins, undefined],
   [
     'invalid Runner manifest digest',
@@ -337,9 +344,20 @@ for (const [label, components, images, runner, error] of [
     /Invalid release candidate pins for Runner/,
   ],
 ] as const) {
-  test(`GCP release preview: ${label}`, async (t) => {
-    const tag = 'v1.2.3'
-    const sha = 'a'.repeat(40)
+  const intent = label === 'API-only apply with a single image digest' ? 'deploy' : 'diff'
+  test(`GCP release ${intent}: ${label}`, async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'gcp-stage-release-'))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const stages = JSON.parse(readFileSync(environment.MSTAGE_CONFIG, 'utf8')).stages
+    const stageConfig = join(directory, 'stage.json')
+    writeFileSync(stageConfig, JSON.stringify({ stages: { dev2: stages.dev2, stage: { ...stages.dev2, scan: { blockOn: 'DISABLED' } } } }))
+    const stageScope = components === 'runner' ? scope : { ...scope, stage: 'stage' }
+    const tag = 'v0.16.1'
+    const sha = '350284f44153084ff7ac10f55f04fe442140ce78'
+    const pins = label === 'old manifest, API only' && process.env.MDEPLOY_TEST_RELEASE
+      ? JSON.parse(readFileSync(process.env.MDEPLOY_TEST_RELEASE, 'utf8')) : { tag, sha, images, runner }
+    assert.equal(pins.tag, tag)
+    assert.equal(pins.sha, sha)
     const required = Object.entries(config.envSelectGroup).flatMap(([group, keys]) =>
       keys.filter((key) => !config.envOptional[group]?.includes(key)),
     )
@@ -354,7 +372,7 @@ for (const [label, components, images, runner, error] of [
       ),
       BOXLITE_IMAGE_TAG: `${tag}-${sha}`,
       VERSION: tag,
-      BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag, sha, images, runner }),
+      BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins),
       STACK_DOMAIN: 'dev.example.test',
       PROXY_DOMAIN: 'proxy.dev.example.test',
     }
@@ -363,7 +381,7 @@ for (const [label, components, images, runner, error] of [
       MSTAGE_CONFIG: process.env.MSTAGE_CONFIG,
       BOXLITE_RELEASE_DIGESTS: process.env.BOXLITE_RELEASE_DIGESTS,
     }
-    process.env.MSTAGE_CONFIG = environment.MSTAGE_CONFIG
+    process.env.MSTAGE_CONFIG = stageConfig
     process.env.BOXLITE_RELEASE_DIGESTS = JSON.stringify({ tag, sha, images: oldImages, runner: runnerPins })
     t.after(() => {
       for (const [key, value] of Object.entries(previous)) {
@@ -372,7 +390,31 @@ for (const [label, components, images, runner, error] of [
       }
     })
 
-    const resources = [...runnerState(1), ...apiState()]
+    let importedAddress: string | undefined
+    if (components === 'api' && !error) {
+      // Exercise the workflow's import shell and real mbuild CLI with fake registry and Docker commands.
+      const bin = join(directory, 'bin')
+      mkdirSync(bin)
+      const result = JSON.stringify([{ version: pins.images.api, tags: [pins.images.api.replace(':', '-')] }])
+      writeFileSync(join(bin, 'gcloud'), '#!/bin/bash\ncase "$*" in *"repositories describe"*) echo True;; *"--format=json"*) cat "$RUNNER_TEMP/images";; esac\n', { mode: 0o755 })
+      writeFileSync(join(directory, 'images'), '[]')
+      writeFileSync(join(bin, 'docker'), '#!/bin/bash\nif [[ "$1" == buildx ]]; then printf "%s\\n" "$@" > "$RUNNER_TEMP/copy-args"; cp "$RUNNER_TEMP/copied" "$RUNNER_TEMP/images"; fi\n', { mode: 0o755 })
+      writeFileSync(join(directory, 'copied'), result)
+      const importer = actionSteps('mdeploy').find(step => step.name === 'Import release images from GHCR')
+      const stdout = execFileSync('bash', ['-c', importer.run], { cwd, encoding: 'utf8', env: {
+        ...process.env, PATH: bin + ':' + process.env.PATH, RUNNER_TEMP: directory, SHA: sha, VERSION: tag,
+        STAGE: 'stage', COMPONENTS: components, GHCR_REPOSITORY: 'boxlite-ai/boxlite',
+        BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins), GHCR_USERNAME: 'test', GHCR_TOKEN: 'fixture',
+      } })
+      const imported = stdout.split('\n').filter(line => /^\S+=\S+$/.test(line))
+      assert.equal(imported.length, 1, stdout)
+      assert.match(imported[0]!, /^api=/)
+      const copied = readFileSync(join(directory, 'copy-args'), 'utf8').trimEnd().split('\n')
+      assert.equal(copied.at(-1), 'ghcr.io/boxlite-ai/boxlite/api@' + pins.images.api)
+      assert.equal(copied[copied.indexOf('--tag') + 1], imported[0]!.slice(4))
+      importedAddress = imported[0]!.slice(4).replace(':' + pins.images.api.replace(':', '-'), '@' + pins.images.api)
+    }
+    const resources = [...runnerState(1), ...apiState()].map(r => ({ ...r, urn: r.urn.replace('urn:pulumi:dev2:', 'urn:pulumi:' + stageScope.stage + ':') }))
     const logs: string[] = []
     const programWith = (options: ProgramInput) =>
       gcpProgram({
@@ -387,29 +429,29 @@ for (const [label, components, images, runner, error] of [
         }),
         deployStackWith: ({ providers, inputs }) => {
           const addresses = unwrap(providers.images({ tag: inputs.tag }))
-          assert.deepEqual(inputs.runnerBinary.release?.pins, { ...runnerPins, sha })
-          if (components !== 'runner') {
-            assert.deepEqual(Object.keys(addresses).sort(), Object.keys(oldImages).sort())
-            for (const [artifact, digest] of Object.entries(oldImages))
+          assert.deepEqual(inputs.runnerBinary.release?.pins, { ...pins.runner, sha })
+          if (components === 'api') {
+            assert.equal(addresses.api, importedAddress)
+            assert.ok(addresses['secret-server'], 'the inline program still declares untargeted services')
+          } else if (components === 'api+runner') {
+            for (const [artifact, digest] of Object.entries(allImages))
               assert.ok(addresses[artifact].endsWith('@' + digest))
           }
           return {} as StackOutputs
         },
       })
     const result = await pulumiDeploy({
-      intent: 'diff',
+      intent,
       components,
       config,
-      scope,
+      scope: stageScope,
       identity,
       stageEnvironment,
       state: { bucket: 'test-state' },
       log: (line) => logs.push(line),
       programWith,
-      createStackWith: async ({ program }) => ({
-        exportStack: async () => ({ deployment: { resources } }),
-        setAllConfig: async () => {},
-        preview: async (options) => {
+      createStackWith: async ({ program }) => {
+        const execute = async (options: { target?: string[]; targetDependents?: boolean }) => {
           if (components === 'runner') {
             const policies = resources.filter((r) => r.type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')
             assert.deepEqual(options.target, [
@@ -417,13 +459,22 @@ for (const [label, components, images, runner, error] of [
               prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*',
             ])
             assert.equal(options.targetDependents, false)
-          } else if (components === 'api+runner') assert.equal(options.target, undefined)
+          } else if (components === 'api') {
+            assert.deepEqual(options.target, componentTargets({ components, app, stage: 'stage', resources, environment: {} }))
+            assert.equal(options.targetDependents, false)
+          } else assert.equal(options.target, undefined)
           await program()
-        },
-        up: async () => assert.fail('apply'),
-        destroy: async () => assert.fail('destroy'),
-        refresh: async () => assert.fail('refresh'),
-      }),
+        }
+        const unexpected = async () => assert.fail('unexpected engine operation')
+        return {
+          exportStack: async () => ({ deployment: { resources } }),
+          setAllConfig: async () => {},
+          preview: intent === 'diff' ? execute : unexpected,
+          up: intent === 'deploy' ? execute : unexpected,
+          destroy: unexpected,
+          refresh: unexpected,
+        }
+      },
     })
     assert.equal(result, error ? 1 : 0, logs.join('\n'))
     if (error) assert.match(logs.join('\n'), error)

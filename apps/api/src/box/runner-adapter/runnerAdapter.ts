@@ -36,6 +36,9 @@ export interface RunnerInfo {
   metrics?: RunnerMetrics
   appVersion?: string
   supportsPrivileged?: boolean
+  capabilities?: string[]
+  /** False means the source report is stale/unknown; absence means an explicit list. */
+  capabilitiesKnown?: boolean
 }
 
 export interface StartBoxResponse {

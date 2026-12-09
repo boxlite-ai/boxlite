@@ -2,18 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Queue facade tests: dense validation, notification drain, deferred
-//! completion and the snapshot stubs.
+//! completion, and snapshot save/restore.
 
 use std::sync::Arc;
 
-use virtio_queue::{Queue, QueueT, desc::split::Descriptor};
+use virtio_queue::{Queue, QueueState, QueueT, desc::split::Descriptor};
 use vm_memory::{Address, Bytes, GuestAddress};
 
 use crate::{
     memory::GuestMemoryMmap,
     virtio::{
         DeviceError, SnapshotError,
-        queue::{Completion, QueueError, VIRTIO_F_EVENT_IDX, VIRTIO_F_INDIRECT_DESC, VirtQueues},
+        queue::{
+            Completion, QueueError, QueueSnapshot, VIRTIO_F_EVENT_IDX, VIRTIO_F_INDIRECT_DESC,
+            VirtQueues,
+        },
     },
 };
 
@@ -804,31 +807,306 @@ fn queue_errors_name_their_cause() {
 }
 
 #[test]
-fn restore_reports_snapshots_unsupported() {
-    let memory = memory();
-    let state = prepared(ready_queue(), false, false, &memory)
-        .state(0)
+fn save_and_restore_roundtrip_preserves_wraparound_and_mixed_queues() {
+    for event_idx in [false, true] {
+        let memory = memory();
+        let mut q0 = ready_queue();
+        q0.set_next_avail(u16::MAX);
+        q0.set_next_used(u16::MAX - 1);
+        let q1 = Queue::new(SIZE).unwrap();
+
+        let queues = VirtQueues::prepare(
+            vec![q0, q1],
+            &[SIZE, SIZE],
+            event_idx,
+            false,
+            Arc::clone(&memory).into(),
+        )
         .unwrap();
+
+        let saved = queues.save().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].next_avail, u16::MAX);
+        assert_eq!(saved[0].next_used, u16::MAX - 1);
+        assert!(saved[0].ready);
+        assert!(!saved[1].ready);
+
+        // Roundtrip through QueueSnapshot + postcard.
+        let snapshots: Vec<QueueSnapshot> = saved.iter().copied().map(Into::into).collect();
+        let encoded = postcard::to_allocvec(&snapshots).unwrap();
+        let decoded: Vec<QueueSnapshot> = postcard::from_bytes(&encoded).unwrap();
+        let restored_states: Vec<QueueState> = decoded.into_iter().map(Into::into).collect();
+        assert_eq!(restored_states, saved);
+
+        let mut restored = VirtQueues::restore(
+            &restored_states,
+            &[SIZE, SIZE],
+            event_idx,
+            false,
+            Arc::clone(&memory).into(),
+        )
+        .unwrap();
+        assert_eq!(restored.len(), 2);
+        assert!(restored.is_ready(0));
+        assert!(!restored.is_ready(1));
+        assert_eq!(restored.state(0), Some(saved[0]));
+        assert_eq!(restored.state(1), Some(saved[1]));
+
+        // Drain two chains across the u16::MAX -> 0 wraparound boundary.
+        write_u16(&memory, GuestAddress(AVAIL + 2), u16::MAX);
+        write_u16(&memory, GuestAddress(USED + 2), u16::MAX - 1);
+        write_u16(
+            &memory,
+            GuestAddress(AVAIL + 4 + 2 * u64::from(SIZE)),
+            u16::MAX,
+        );
+        write_desc(&memory, 0, DATA, 4, 0, 0);
+        write_desc(&memory, 1, DATA + 16, 8, 0, 0);
+        add_chain(&memory, 0);
+        add_chain(&memory, 1);
+
+        let notified = restored
+            .drain(0, |chain| {
+                Ok(Completion::Used(
+                    chain.map(|descriptor| descriptor.len()).sum(),
+                ))
+            })
+            .unwrap();
+        assert!(notified);
+        assert_eq!(used_idx(&memory), 0);
+        assert_eq!(used_entry(&memory, (u16::MAX - 1) % SIZE), (0, 4));
+        assert_eq!(used_entry(&memory, u16::MAX % SIZE), (1, 8));
+        let after = restored.state(0).unwrap();
+        assert_eq!(after.next_avail, 1);
+        assert_eq!(after.next_used, 0);
+    }
+}
+
+#[test]
+fn restore_preserves_indirect_flag_for_drain() {
+    for indirect in [false, true] {
+        let memory = memory();
+        let queues = prepared(ready_queue(), false, indirect, &memory);
+        let saved = queues.save().unwrap();
+        let mut restored =
+            VirtQueues::restore(&saved, &[SIZE], false, indirect, Arc::clone(&memory).into())
+                .unwrap();
+
+        memory
+            .write_obj(Descriptor::new(DATA, 4, 0, 0), GuestAddress(INDIRECT))
+            .unwrap();
+        write_desc(&memory, 0, INDIRECT, 16, INDIRECT_FLAG, 0);
+        add_chain(&memory, 0);
+
+        let result = restored.drain(0, |chain| {
+            Ok(Completion::Used(
+                chain.map(|descriptor| descriptor.len()).sum(),
+            ))
+        });
+        if indirect {
+            assert_eq!(result, Ok(true));
+            assert_eq!(used_entry(&memory, 0), (0, 4));
+        } else {
+            assert_eq!(result, Err(DeviceError::NeedsReset("indirect descriptor")));
+            assert_eq!(used_idx(&memory), 0);
+        }
+    }
+}
+
+#[test]
+fn restored_queues_observe_guest_memory_hotplug_changes() {
+    let base = memory();
+    let view = crate::memory::GuestMemoryView::from(Arc::clone(&base));
+    let queues =
+        VirtQueues::prepare(vec![ready_queue()], &[SIZE], false, false, view.clone()).unwrap();
+    let saved = queues.save().unwrap();
+    let mut restored = VirtQueues::restore(&saved, &[SIZE], false, false, view.clone()).unwrap();
+
+    let grown = Arc::new(base.insert_region(hotplug_region()).unwrap());
+    grown.write_slice(b"plug", GuestAddress(HOTPLUG)).unwrap();
+    view.lock().unwrap().replace(GuestMemoryMmap::clone(&grown));
+
     assert_eq!(
-        VirtQueues::restore(&[state], &[SIZE], false, false, Arc::clone(&memory).into()).err(),
-        Some(SnapshotError::Unsupported)
+        drain_hotplug_read(&mut restored, &base).unwrap(),
+        Ok(*b"plug")
     );
+    assert_eq!(used_idx(&base), 1);
+
+    let (shrunk, _removed) = grown.remove_region(GuestAddress(HOTPLUG), 0x1000).unwrap();
+    view.lock().unwrap().replace(shrunk);
+
+    write_desc(&base, 1, HOTPLUG, 4, 0, 0);
+    add_chain(&base, 1);
+    let mut read_ok = false;
+    let err = restored.drain(0, |chain| {
+        let mut bytes = [0; 4];
+        if chain
+            .memory()
+            .read_slice(&mut bytes, GuestAddress(HOTPLUG))
+            .is_ok()
+        {
+            read_ok = true;
+            Ok(Completion::Used(0))
+        } else {
+            Err(DeviceError::NeedsReset("unmapped descriptor"))
+        }
+    });
+    assert!(!read_ok);
+    assert_eq!(err, Err(DeviceError::NeedsReset("unmapped descriptor")));
+}
+
+#[test]
+fn save_rejects_outstanding_deferred_chains() {
+    let memory = memory();
+    let mut queues = VirtQueues::prepare(
+        vec![ready_queue(), ready_queue_at(DESC2, AVAIL2, USED2)],
+        &[SIZE, SIZE],
+        false,
+        false,
+        Arc::clone(&memory).into(),
+    )
+    .unwrap();
+
+    write_desc_at(&memory, DESC2, 0, DATA, 4, 0, 0);
+    write_desc_at(&memory, DESC2, 1, DATA, 4, 0, 0);
+    add_chain_at(&memory, AVAIL2, 0);
+    add_chain_at(&memory, AVAIL2, 1);
+    assert!(!queues.drain(1, |_| Ok(Completion::Deferred)).unwrap());
+
     assert_eq!(
-        VirtQueues::restore(&[], &[SIZE], false, false, Arc::clone(&memory).into()).err(),
-        Some(SnapshotError::Unsupported)
+        queues.save().err(),
+        Some(SnapshotError::DeferredChains { queue: 1, count: 2 })
     );
 }
 
 #[test]
-fn save_reports_snapshots_unsupported() {
+fn restore_rejects_count_max_size_and_event_idx_mismatches() {
     let memory = memory();
-    let mut queues = prepared(ready_queue(), false, false, &memory);
-    assert_eq!(queues.save().err(), Some(SnapshotError::Unsupported));
+    let state = prepared(ready_queue(), false, false, &memory)
+        .save()
+        .unwrap();
 
-    write_desc(&memory, 0, DATA, 4, 0, 0);
-    add_chain(&memory, 0);
-    assert!(!queues.drain(0, |_| Ok(Completion::Deferred)).unwrap());
-    assert_eq!(queues.save().err(), Some(SnapshotError::Unsupported));
+    assert_eq!(
+        VirtQueues::restore(&[], &[SIZE], false, false, Arc::clone(&memory).into()).err(),
+        Some(SnapshotError::InvalidState("virtio queue count mismatch"))
+    );
+    assert_eq!(
+        VirtQueues::restore(
+            &state,
+            &[SIZE * 2],
+            false,
+            false,
+            Arc::clone(&memory).into()
+        )
+        .err(),
+        Some(SnapshotError::InvalidState(
+            "virtio queue max_size mismatch"
+        ))
+    );
+    assert_eq!(
+        VirtQueues::restore(&state, &[SIZE], true, false, Arc::clone(&memory).into()).err(),
+        Some(SnapshotError::InvalidState(
+            "virtio queue event_idx mismatch"
+        ))
+    );
+}
+
+#[test]
+fn restore_rejects_invalid_queue_state_geometry_and_alignment() {
+    let memory = memory();
+    let base = prepared(ready_queue(), false, false, &memory)
+        .save()
+        .unwrap()[0];
+
+    let invalid_cases = [
+        QueueState { size: 0, ..base },
+        QueueState { size: 6, ..base },
+        QueueState {
+            size: SIZE * 2,
+            ..base
+        },
+        QueueState {
+            desc_table: DESC + 8,
+            ..base
+        },
+        QueueState {
+            avail_ring: AVAIL + 1,
+            ..base
+        },
+        QueueState {
+            used_ring: USED + 2,
+            ..base
+        },
+    ];
+
+    for bad in invalid_cases {
+        assert_eq!(
+            VirtQueues::restore(&[bad], &[SIZE], false, false, Arc::clone(&memory).into()).err(),
+            Some(SnapshotError::InvalidState("invalid virtio queue state")),
+            "expected invalid state for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn restore_rejects_zero_avail_ring_out_of_bounds_memory_and_nonzero_unready() {
+    let memory = memory();
+    let base = prepared(ready_queue(), false, false, &memory)
+        .save()
+        .unwrap()[0];
+
+    let zero_avail = QueueState {
+        avail_ring: 0,
+        ..base
+    };
+    assert_eq!(
+        VirtQueues::restore(
+            &[zero_avail],
+            &[SIZE],
+            false,
+            false,
+            Arc::clone(&memory).into()
+        )
+        .err(),
+        Some(SnapshotError::InvalidState(
+            "virtio queue avail_ring is zero"
+        ))
+    );
+
+    let oob_used = QueueState {
+        used_ring: 0x1_0000,
+        ..base
+    };
+    assert_eq!(
+        VirtQueues::restore(
+            &[oob_used],
+            &[SIZE],
+            false,
+            false,
+            Arc::clone(&memory).into()
+        )
+        .err(),
+        Some(SnapshotError::Memory)
+    );
+
+    let unready_base = Queue::new(SIZE).unwrap().state();
+    for bad in [
+        QueueState {
+            next_avail: 1,
+            ..unready_base
+        },
+        QueueState {
+            next_used: 1,
+            ..unready_base
+        },
+    ] {
+        assert_eq!(
+            VirtQueues::restore(&[bad], &[SIZE], false, false, Arc::clone(&memory).into()).err(),
+            Some(SnapshotError::InvalidState(
+                "unready queue has nonzero ring indices"
+            ))
+        );
+    }
 }
 
 /// The reporting device must be able to reject report ranges that overlap the

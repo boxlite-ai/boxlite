@@ -18,7 +18,6 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { kernelDeployment } from '../stack/runner-kernel.ts'
-import { CLOUD_OPENCODE, RUNNER_OPENCODE_CACHE } from '../stack/runner-opencode.ts'
 import {
   renderHostConvergence,
   renderPolicyScripts,
@@ -481,7 +480,7 @@ exec '${cp}' "$@"
 })
 
 for (const enabled of [true, false]) {
-  test(`updates install the kernel and OpenCode on an active ${enabled ? 'enabled' : 'disabled'} runner`, (t) => {
+  test(`AWS update and GCP policy install a changed kernel on an active ${enabled ? 'enabled' : 'disabled'} runner`, (t) => {
     const f = fixture(t)
     if (!enabled) writeFileSync(join(f.root, 'disabled'), '')
     for (const name of ['local-bin/boxlite-runner', 'units/boxlite-runner.service']) {
@@ -503,35 +502,14 @@ for (const enabled of [true, false]) {
         source: 'release' as const,
       },
     }
-    const cli = Buffer.from('OpenCode fixture')
-    const archive = join(f.root, 'download-opencode-linux-x64.tar.gz')
-    const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
-    writeFileSync(join(f.root, 'opencode'), cli)
-    execFileSync('tar', ['-czf', archive, '-C', f.root, 'opencode'])
-    const archiveDigest = digest(readFileSync(archive))
-    const run = (script: string) =>
-      f.run(
-        script
-          .replaceAll(CLOUD_OPENCODE.archiveSha256, archiveDigest)
-          .replaceAll(CLOUD_OPENCODE.executableSha256, digest(cli))
-          .replaceAll('$(uname -m)', 'x86_64'),
-      )
     const policy = renderPolicyScripts(target)
-    assert.equal(run(policy.validate).status, 101, 'same binary must not hide a missing kernel')
-    const result = run(renderUpgradePayload(target))
+    assert.equal(f.run(policy.validate).status, 101, 'same binary must not hide a missing kernel')
+    const result = f.run(renderUpgradePayload(target))
     assert.equal(result.status, 0, result.stderr)
     assert.deepEqual(readFileSync(f.path), f.payload)
-    const binary = join(RUNNER_OPENCODE_CACHE.replace('/opt/boxlite', join(f.root, 'opt')), 'current/opencode')
-    assert.deepEqual(readFileSync(binary), cli)
-    assert.equal(run(policy.validate).status, 100)
-    rmSync(binary)
-    assert.equal(run(policy.validate).status, 101, 'same Runner and kernel must still detect OpenCode drift')
-    const restarts = (f.events().match(/^restart /gm) ?? []).length
-    assert.equal(run(policy.enforce).status, 100)
-    assert.deepEqual(readFileSync(binary), cli)
-    assert.equal((f.events().match(/^restart /gm) ?? []).length, restarts)
+    assert.equal(f.run(policy.validate).status, 100)
     rmSync(f.path)
-    const enforced = run(policy.enforce)
+    const enforced = f.run(policy.enforce)
     assert.equal(enforced.status, 100, enforced.stderr)
     assert.deepEqual(readFileSync(f.path), f.payload)
   })

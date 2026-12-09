@@ -9,11 +9,16 @@ import { BadRequestException, Injectable, Logger, OnModuleDestroy, RequestTimeou
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { BoxDto } from '../dto/box.dto'
+import { Box } from '../entities/box.entity'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxService } from './box.service'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { context } from '@opentelemetry/api'
+
+type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
 
 @Injectable()
 export class BoxStateWaiterService implements OnModuleDestroy {
@@ -31,6 +36,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     if (this.redisSubscriber) await this.redisSubscriber.quit()
   }
 
+  @WithInstrumentation('box.state_subscription')
   private ensureSubscribed(): Promise<void> {
     if (this.subscription) return this.subscription
     this.redisSubscriber = this.redis.duplicate()
@@ -58,29 +64,36 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     organizationId: string,
     timeoutSeconds: number,
     onStarted?: () => void,
+    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted)
+    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox)
   }
 
   waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
     return this.waitForState(boxId, organizationId, BoxState.STOPPED, timeoutSeconds)
   }
 
+  @WithInstrumentation('box.state_wait')
   private async waitForState(
     boxId: string,
     organizationId: string,
     targetState: BoxState,
     timeoutSeconds: number,
     onReached?: () => void,
+    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
-    const current = await this.boxService.findOneByIdOrName(boxId, organizationId)
+    const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))
     if (current.state === targetState) {
       onReached?.()
-      return this.boxService.toBoxDto(current)
+      // A snapshot skips the pre-subscription read; one that already sits at the
+      // target re-reads for the complete representation.
+      const box: Box = initialBox ? await this.boxService.findOneByIdOrName(boxId, organizationId) : (current as Box)
+      return this.toBoxDto(box)
     }
     await this.ensureSubscribed()
     this.assertNotFailed(current.id, current.state, current.errorReason)
 
+    const waitContext = context.active()
     return new Promise<BoxDto>((resolve, reject) => {
       let finished = false
       let timeout: NodeJS.Timeout
@@ -97,7 +110,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         cleanup()
         try {
           onReached?.()
-          resolve(await this.boxService.toBoxDto(eventBox))
+          resolve(await context.with(waitContext, () => this.toBoxDto(eventBox)))
         } catch (error) {
           reject(error)
         }
@@ -138,9 +151,17 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         // `.catch` as well as `.then`: this is the last thing that can settle
         // the wait, so anything that escapes here leaves the caller's request
         // hanging until it gives up rather than failing it.
-        void this.timedOut(boxId, organizationId, targetState).then(fail).catch(fail)
+        void context
+          .with(waitContext, () => this.timedOut(boxId, organizationId, targetState))
+          .then(fail)
+          .catch(fail)
       }, timeoutSeconds * 1000)
     })
+  }
+
+  @WithInstrumentation('box.state_wait_dto')
+  private async toBoxDto(box: BoxStateUpdatedEvent['box']): Promise<BoxDto> {
+    return this.boxService.toBoxDto(box)
   }
 
   /**
@@ -164,7 +185,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
     try {
       const box = await this.boxService.findOneByIdOrName(boxId, organizationId)
-      const { progress } = await this.boxService.toBoxDto(box)
+      const { progress } = await this.toBoxDto(box)
       if (progress) {
         return new BoxPreparingImageTimeoutError(message, progress, boxId)
       }

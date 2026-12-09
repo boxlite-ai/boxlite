@@ -25,15 +25,6 @@ export enum OrganizationResourcePermission {
   WRITE_VOLUMES = 'write:volumes',
   DELETE_VOLUMES = 'delete:volumes',
 
-  // regions
-  WRITE_REGIONS = 'write:regions',
-  DELETE_REGIONS = 'delete:regions',
-
-  // runners
-  READ_RUNNERS = 'read:runners',
-  WRITE_RUNNERS = 'write:runners',
-  DELETE_RUNNERS = 'delete:runners',
-
   // audit
   READ_AUDIT_LOGS = 'read:audit_logs',
 
@@ -59,6 +50,18 @@ export enum OrganizationResourcePermission {
   DELETE_APPS = 'delete:apps',
   WRITE_SECRETS = 'write:secrets',
   READ_SECRETS = 'read:secrets',
+}
+
+const currentPermissions = new Set<string>(Object.values(OrganizationResourcePermission))
+
+export function isCurrentResourcePermission(value: string): value is OrganizationResourcePermission {
+  return currentPermissions.has(value)
+}
+
+// During a rolling deployment the database can still contain older enum labels.
+export const resourcePermissionColumnTransformer = {
+  from: (permissions: string[] | null) => permissions?.filter(isCurrentResourcePermission) ?? permissions,
+  to: (permissions: OrganizationResourcePermission[]) => permissions,
 }
 
 export const APP_HOSTING_PERMISSIONS = [

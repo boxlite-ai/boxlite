@@ -32,7 +32,7 @@
 import { RUNNER_ENV_FILE, runnerApiUrl } from './runner-boot.ts'
 import { enrolledInstanceEnvironment, SECRET_FETCH_INSTANCE_ID } from './runner-enrollment.ts'
 import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
-import { openCodeDeployment } from './runner-opencode.ts'
+import { checkRunnerOpenCode } from './runner-opencode.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -439,7 +439,7 @@ if [ -z "$CURRENT" ]; then
   fi
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
-if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches && runner_opencode_matches' : ''}; then
+if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches' : ''}; then
   ${target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
      ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
      [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
@@ -525,7 +525,7 @@ ${runnerInstallLock}
 ${preamble(target)}${guards(target, 'exit 0')}${swapSequence(target)}
 )
 ${kernelDeployment(target.kernel, target.port).enforce}
-${openCodeDeployment().enforce}`
+${checkRunnerOpenCode}`
 }
 
 /**
@@ -552,7 +552,7 @@ const SHEBANG = '#!/bin/bash\n'
 export const renderPolicyScripts = (target: UpgradeTarget): UpgradePolicyScripts => {
   assertUpgradeTarget(target)
   return {
-    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${openCodeDeployment().setup}${guards(target, 'exit 100', true)}echo "Runner binary, kernel or OpenCode cache needs updating"
+    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', true)}echo "runner binary or kernel needs updating"
 exit 101
 `,
     /*
@@ -871,7 +871,7 @@ converge_unit_environment
   return `${preamble(target)}${binary}upgrade_binary
 ${environment}
 ${kernelDeployment(target.kernel, target.port).enforce}
-${openCodeDeployment().enforce}`
+${checkRunnerOpenCode}`
 }
 
 /**

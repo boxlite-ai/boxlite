@@ -50,7 +50,6 @@ import { Job } from './entities/job.entity'
 import { BoxLookupCacheInvalidationService } from './services/box-lookup-cache-invalidation.service'
 import { TypedConfigService } from '../config/typed-config.service'
 import { BoxAccessGuard } from './guards/box-access.guard'
-import { RunnerAccessGuard } from './guards/runner-access.guard'
 import { RegionRunnerAccessGuard } from './guards/region-runner-access.guard'
 import { RegionBoxAccessGuard } from './guards/region-box-access.guard'
 import { ProxyGuard } from './guards/proxy.guard'
@@ -173,7 +172,6 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     RunnerDiskExpansionService,
     GcpDiskClient,
     BoxAccessGuard,
-    RunnerAccessGuard,
     RegionRunnerAccessGuard,
     RegionBoxAccessGuard,
     ProxyGuard,

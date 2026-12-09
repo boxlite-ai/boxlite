@@ -1460,7 +1460,7 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   assert.equal(identity.env.BOXLITE_E2E_READONLY_PROFILE, 'p2_readonly')
   assert.equal(identity.env.BOXLITE_E2E_FOREIGN_PROFILE, 'p1')
   assert.equal(identity.env.BOXLITE_E2E_REQUIRE_IDENTITIES, '1')
-  assertShellLine(identity.run, /make test:rest:e2e.*FILTER=preview_private_identity_permissions/)
+  assertShellLine(identity.run, /make test:rest:e2e.*FILTER='preview_private_identity_permissions or named_secret_cloud'/)
   assertShellLine(identity.run, /unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX/)
   assert.equal(
     identity['continue-on-error'],
@@ -1483,7 +1483,7 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   )
   const main = steps.find((step: any) => step.name === 'Run E2E suite')
   assert.equal(main.env.BOXLITE_E2E_PROFILE, 'p1')
-  assertShellLine(main.run, /not preview_private_identity_permissions/)
+  assertShellLine(main.run, /not \(preview_private_identity_permissions or named_secret_cloud\)/)
   assertShellLine(main.run, /-m smoke/)
   assert.ok(steps.indexOf(identity) < steps.indexOf(main))
   const upload = steps.find((step: any) => step.name === 'Upload pytest junit XML')
@@ -1878,7 +1878,7 @@ test('every workflow that selects a deployment Environment does so from an allow
  * `runner-update.ts`), and pinning the set is what makes a sixth one a reviewed
  * addition rather than one that appeared.
  */
-const SESSION_CHECKING = /npm run (?:--silent )?(?:mstage login|mdeploy|runner:build|runner:promote|runner:update)\b/
+const SESSION_CHECKING = /(?:npm run (?:--silent )?(?:mstage login|mdeploy|runner:build|runner:promote|runner:update)\b|verified-mdeploy\.mjs)/
 
 test('every workflow and composite session-checking step receives its caller token', () => {
   const workflowDirectory = join(REPO_ROOT, '.github/workflows')
@@ -1912,7 +1912,7 @@ test('every workflow and composite session-checking step receives its caller tok
   }
   // Plan read; grouped image check; Runner check/build; two apply callers;
   // and the reusable image wrapper's session check.
-  assert.equal(checked, 9, `expected every session-checking step swept, saw ${checked}`)
+  assert.equal(checked, 11, `expected every session-checking step swept, saw ${checked}`)
 })
 
 test('API publishing builds once and promotes that exact image without rebuilding', () => {

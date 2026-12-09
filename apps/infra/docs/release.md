@@ -4,7 +4,7 @@ Start `mbuild-release` on `main` to build a draft release, test its files on dev
 
 ## Release runbook
 
-Merge the version bump and tag its commit on `main`. The tag must match the stable workspace version in `Cargo.toml`.
+Prod checks that the stable tag's commit is reachable from `main`. Merge the version bump and tag its commit on `main`. The tag must match the stable workspace version in `Cargo.toml`.
 
 ```bash
 TAG=v0.15.0
@@ -20,7 +20,7 @@ The run creates the draft or selects the existing draft for that tag. Configure 
 | Build | Runtime and CLI, wheels, npm packages and C SDK archives build in parallel and enter Actions Artifacts. Go tests and the Linux Runner build link the C archives from this run. |
 | Fill the draft | Each completed Runtime, wheels, Node, C or Runner component uploads its verified assets to the draft. The complete distribution job checks all asset digests and writes `release-candidate.json` last. |
 | Prepare dev | `mbuild publish` pushes the declared images to GHCR. The Runner job uploads the original tarball as an OCI layer. Once the GHCR producers and Linux x64 Runtime, C, wheel and Node jobs finish, dev preparation verifies the image and Runner digests, saves the deployment candidate and requests approval. A failed prerequisite stops dev before it acquires the stage lock. |
-| Dev approval and E2E | Approve the dev Environment in the run. The cloud suite reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
+| Dev approval and E2E | Approve the dev Environment in the run. The cloud suite starts once the release plan succeeds and records a successful dev apply for the current attempt. It reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
 | Publish | A passing dev E2E or a recorded [waiver](#review-a-failed-dev-e2e) opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
@@ -30,17 +30,43 @@ The C SDK and Runner workflows each load CI configuration and validate the build
 
 The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous pulls from hosts. First boot and in-place upgrade verify the OCI manifest against the release tag, source commit and archive digest before extracting the binary. Dev and prod receive those pins from the candidate. A version-only manual rollout reads the same pins from the published `release-candidate.json`.
 
+### Prepare the environment for preview or apply
+
+Both entry points prepare the selected GitHub Environment while holding the stage lock. A preview can write the approved mstage configuration. Confirm a protected stage before requesting preview or apply.
+
+For a commit or PR, the selected image and Runner builds must succeed before the final deployment job requests Environment approval. That job prepares mstage after approval. If a build fails or the final approval is rejected or cancelled, the callback never starts.
+
+A stable tag checks the release manifest against the images selected for the stage, cloud and component scope before calling Backoffice. The same protected job imports those images and deploys with the workflow commit’s CLI.
+
+For a GCP single-component request, the workflow checks the resolved CLI with the requested component and preview/apply flags before the callback. The check stops before cloud target creation.
+
+Set the Actions variable `BACKOFFICE_ADMIN_API_URL` on each deployment GitHub Environment to its Backoffice console’s HTTPS admin API base, including `/api/admin`. The callback appends `/v1/environment/release`. If the variable is missing or invalid, the job skips token issuance, sends the usual Slack advisory and continues with latest.
+
+The callback job name records the stage, canonical selector and pinned infrastructure SHA. It uses the workflow checkout to obtain a stage-scoped OIDC token and sends an empty POST to Backoffice. An independent deployment selects the most recently approved exact-name application in that stage. A Backoffice dispatch can acknowledge its prepared version with `already_set`.
+
+The deploy process reads the receipt’s `mstageVersion` once. It verifies the candidate’s declared digest and selects the deploy and service groups from that same in-memory snapshot. A concurrent change to latest cannot change those inputs.
+
+A request timeout before a status arrives, a timeout reading a success receipt, or HTTP 504 permits up to three retries with the same bearer. Once a terminal error status such as 404 or 409 arrives, a stalled error body only omits the optional Backoffice error code. A terminal callback failure sends one Slack advisory with the HTTP status when available, identifies an uncertain write, and continues with latest.
+
+An unreadable pinned version or latest-only tool also sends one advisory and reads latest once. A digest mismatch, missing required group value or unreadable latest blocks the engine. Slack delivery failure does not block deployment.
+
 ### Review a failed dev E2E
 
 During a full release on `main`, all three dev test lanes must produce JUnit results. If a test fails, the release webhook sends **View failed E2E logs** and **Review E2E waiver** to Release Slack. A deployment failure, missing client, missing report, pytest setup error or cancellation stops the release.
 
 1. Inspect the failed attempt, then open **Review deployments → release-e2e-override** in the same run.
-2. To proceed, enter `waive <evidence-ID> <reason>` in the review comment and approve. Copy the evidence ID from Slack or the run summary, for example `waive 809 known failure tracked in #123`. Rejecting the request blocks automatic publication and prod.
-3. The workflow records the GitHub reviewer and reason against the tested artifacts, then starts publication and requests the separate prod approval. The prod webhook reports **dev E2E failed · waived**.
+2. Check the tag, commit, attempt, failure evidence and E2E logs in the run summary. Enter the reason in the review comment and approve. Publication resumes and production still requires its own Environment approval.
+3. The release summary records **dev E2E 失败，已人工豁免 (dev E2E failed, manually waived)**. The acceptance receipt retains the candidate ID and digest, tag, SHA, attempt, failed artifact ID, GitHub review ID, reviewer and reason.
 
-The waiver Environment requires reviewers, allows the `main` branch only, and has no cloud credentials. The dev deployment lock is free while reviewers decide. To retest, cancel the waiting run and choose **Re-run all jobs** so the same attempt deploys and tests the candidate.
+Before the protected job becomes eligible, its prerequisite binds the run and attempt to the candidate and immutable evidence artifact. It records every existing waiver review ID. After approval the job verifies the same binding and requires exactly one new approved review by a user configured as a required reviewer, with a nonblank reason. Rejection, ambiguity or incomplete GitHub history blocks the release.
 
-A new failure artifact needs its own approval. Standalone E2E runs keep their normal failure behavior.
+Use **Re-run all jobs** to retest. Each attempt requires fresh deployment, evidence and approval even when the tag, SHA and reason are identical. The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
+
+### Release workflow verification
+
+The [read-only Actions check](https://github.com/boxlite-ai/boxlite/actions/runs/47512699539) retrieved three distinct waiver review IDs from the historical release run using the same token permissions as the waiver jobs. The cross-attempt regression reuses the tag and SHA and requires a new approval for the second evidence artifact.
+
+Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests and two skips. Local HTTP tests verify the callback bytes and retry count. All 12 snapshot tests also passed against the `v0.16.1` deployment code with a simulated cloud store and Pulumi engine. The same workflow arguments exercised the full preview and apply paths on the historical `v0.13.1` checkout. The snapshot tests check that a receipt for V2 still supplies V2 to preview and apply after latest advances to V3, and that an invalid digest results in zero Pulumi calls.
 
 ### Retries
 

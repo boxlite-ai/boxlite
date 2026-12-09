@@ -75,7 +75,7 @@ export const UsersApiAxiosParamCreator = function (configuration?: Configuration
             };
         },
         /**
-         * 
+         * Pass X-BoxLite-Referral-Code in options.headers for a referred sign-up.
          * @summary Get authenticated user
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
@@ -327,7 +327,7 @@ export const UsersApiFp = function(configuration?: Configuration) {
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
         },
         /**
-         * 
+         * Pass X-BoxLite-Referral-Code in options.headers for a referred sign-up.
          * @summary Get authenticated user
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
@@ -422,7 +422,7 @@ export const UsersApiFactory = function (configuration?: Configuration, basePath
             return localVarFp.createUser(createUser, options).then((request) => request(axios, basePath));
         },
         /**
-         * 
+         * Pass X-BoxLite-Referral-Code in options.headers for a referred sign-up.
          * @summary Get authenticated user
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
@@ -498,7 +498,7 @@ export class UsersApi extends BaseAPI {
     }
 
     /**
-     * 
+     * Pass X-BoxLite-Referral-Code in options.headers for a referred sign-up.
      * @summary Get authenticated user
      * @param {*} [options] Override http request option.
      * @throws {RequiredError}

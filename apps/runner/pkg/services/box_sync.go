@@ -27,16 +27,18 @@ type boxStateReader interface {
 }
 
 type BoxSyncServiceConfig struct {
-	Logger   *slog.Logger
-	Boxlite  *blclient.Client
-	Interval time.Duration
+	ObserveInventory func([]sdkboxlite.BoxInfo)
+	Logger           *slog.Logger
+	Boxlite          *blclient.Client
+	Interval         time.Duration
 }
 
 type BoxSyncService struct {
-	log      *slog.Logger
-	boxlite  boxStateReader
-	interval time.Duration
-	client   *apiclient.APIClient
+	observeInventory func([]sdkboxlite.BoxInfo)
+	log              *slog.Logger
+	boxlite          boxStateReader
+	interval         time.Duration
+	client           *apiclient.APIClient
 }
 
 // localContainerState pairs a box's local runtime state with its durable
@@ -51,9 +53,10 @@ type localContainerState struct {
 
 func NewBoxSyncService(config BoxSyncServiceConfig) *BoxSyncService {
 	return &BoxSyncService{
-		log:      config.Logger.With(slog.String("component", "box_sync_service")),
-		boxlite:  config.Boxlite,
-		interval: config.Interval,
+		observeInventory: config.ObserveInventory,
+		log:              config.Logger.With(slog.String("component", "box_sync_service")),
+		boxlite:          config.Boxlite,
+		interval:         config.Interval,
 	}
 }
 
@@ -61,6 +64,10 @@ func (s *BoxSyncService) GetLocalContainerStates(ctx context.Context) (map[strin
 	boxes, err := s.boxlite.ListInfo(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list boxes: %w", err)
+	}
+
+	if s.observeInventory != nil {
+		s.observeInventory(boxes)
 	}
 
 	boxStates := make(map[string]localContainerState, len(boxes))

@@ -143,6 +143,10 @@ impl FilesystemLayout {
         self.home_dir.join(dirs::DB_DIR)
     }
 
+    pub(crate) fn db_path(&self) -> PathBuf {
+        self.db_dir().join("boxlite.db")
+    }
+
     pub fn images_dir(&self) -> PathBuf {
         self.home_dir.join(dirs::IMAGES_DIR)
     }

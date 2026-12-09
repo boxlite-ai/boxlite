@@ -6,12 +6,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 
 use crate::litebox::copy::CopyOptions;
 use crate::litebox::snapshot_mgr::SnapshotInfo;
 use crate::litebox::{
     AttachOptions, BoxCommand, BoxTunnel, Execution, LiteBox, MountInfo, MountOptions, SshConfig,
-    SshStatus, SyncExecResult,
+    SshStatus, SshUsageBatch, SyncExecResult,
 };
 use crate::metrics::{BoxMetrics, RuntimeMetrics};
 use crate::runtime::options::{
@@ -230,7 +231,15 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
     /// Read the guest's SSH state without starting the box.
     async fn ssh_status(&self) -> BoxliteResult<SshStatus>;
 
-    async fn ssh_take_usage(&self) -> BoxliteResult<crate::SshUsageBatch> {
+    async fn ssh_watch_usage(
+        &self,
+    ) -> BoxliteResult<BoxStream<'static, BoxliteResult<SshUsageBatch>>> {
+        Err(BoxliteError::Unsupported(
+            "SSH usage requires a local runtime".into(),
+        ))
+    }
+
+    async fn ssh_take_usage(&self) -> BoxliteResult<SshUsageBatch> {
         Err(BoxliteError::Unsupported(
             "SSH usage requires a local runtime".into(),
         ))

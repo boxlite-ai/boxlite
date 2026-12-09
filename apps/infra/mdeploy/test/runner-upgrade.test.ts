@@ -441,7 +441,7 @@ test('the policy scripts answer in the exit codes the agent grades them by', () 
 
   // Both guards report "nothing to do", and the mismatch path is the only 101.
   assert.equal(validate.match(/^\s*exit 100$/gm)?.length, 2, 'validate must answer 100 on both guards')
-  assert.match(validate, /echo "Runner binary, kernel or OpenCode cache needs updating"\nexit 101\n$/, 'validate must end by asking for enforcement')
+  assert.match(validate, /echo "runner binary or kernel needs updating"\nexit 101\n$/, 'validate must end by asking for enforcement')
 
   // The work, graded the other way round.
   assert.match(enforce, /then exit 100; fi/, 'enforce must turn a clean run into 100')

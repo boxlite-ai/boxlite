@@ -75,7 +75,7 @@ function detail(url: string | null = null): AppDetail {
           label: 'GitHub',
           status: 'ready',
           declared: true,
-          redirectUri: 'https://api.example.test/auth/callback/github',
+          redirectUri: 'https://api.example.test/api/apps/auth/callback/github',
           keys: 'shared',
           clientId: null,
           managedAvailable: true,

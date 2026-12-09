@@ -21,11 +21,13 @@ import {
   Res,
   Req,
   BadRequestException,
+  Optional,
   ForbiddenException,
   HttpException,
 } from '@nestjs/common'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
+import { ConfigService } from '@nestjs/config'
 import { Request, Response } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import {
@@ -60,6 +62,7 @@ import { noEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
 import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
+import { WithInstrumentation } from '../common/decorators/otel.decorator'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -95,6 +98,7 @@ export class BoxliteBoxController {
     private readonly commerceBoxLimitService: CommerceBoxLimitService,
     private readonly checkpointRecoverService: CheckpointRecoverService,
     private readonly boxUsageService: BoxUsageService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   @Post()
@@ -136,6 +140,7 @@ export class BoxliteBoxController {
       }),
     },
   })
+  @WithInstrumentation('box.create_http')
   async createBox(
     @AuthContext() authContext: OrganizationAuthContext,
     @Body() dto: CreateBoxDto,
@@ -145,22 +150,47 @@ export class BoxliteBoxController {
     if (dto.checkpoint_id !== undefined) {
       return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
     }
-    if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
+
+    const readOnlyRequested =
+      dto.volumes?.some((volume) => volume.read_only === true) || dto.mounts?.some((mount) => mount.read_only === true)
+    if (readOnlyRequested && this.config?.get('volume.readOnlyEnabled') !== true) {
+      throw new BadRequestException(
+        'VOLUME_READ_ONLY_DISABLED: read-only managed volumes are not enabled for this deployment',
+      )
+    }
+    if (dto.mounts?.length && this.config?.get('volume.typedMountsEnabled') !== true) {
+      throw new BadRequestException('VOLUME_MOUNT_OPTIONS_DISABLED: typed mounts are not enabled for this deployment')
+    }
+
+    // Attaching a volume grants the box access to its data, so it is authorized
+    // independently of WRITE_BOXES: the caller must hold the volume permissions
+    // too. WRITE_BOXES alone must not reach another key's volumes.
+    if (dto.volumes?.length) {
+      this.assertCanAttachVolumes(authContext)
+    }
+    if (dto.mounts?.length) {
+      this.assertCanAttachVolumes(authContext)
+    }
     const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
-    const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+    const maxCreatedBoxes = this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+    void maxCreatedBoxes.catch(() => undefined)
 
     let boxId: string | undefined
     try {
       let box = await this.boxService.create(createBoxDto, organization, ctx, {
-        maxCreatedBoxes,
+        maxCreatedBoxesPromise: maxCreatedBoxes,
         createdBy: authContext.userId,
         onStarted: request?.[ON_BOX_STARTED],
       })
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
       if (box.state !== BoxState.STARTED) {
-        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED])
+        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
+          id: box.id,
+          state: box.state,
+          errorReason: box.errorReason,
+        })
       }
       return boxToBoxResponse(box)
     } catch (error) {
@@ -229,7 +259,13 @@ export class BoxliteBoxController {
     if (request) request[AUDIT_TARGET_ID] = box.id
     try {
       return boxToBoxResponse(
-        await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED]),
+        await this.boxStateWaiter.waitForStarted(
+          box.id,
+          authContext.organizationId,
+          30,
+          request?.[ON_BOX_STARTED],
+          box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+        ),
       )
     } catch (error) {
       // Admission already created this identity. Clients must query it after

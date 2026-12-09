@@ -73,6 +73,15 @@ test('runner configuration accepts an optional data disk while preserving requir
   assert.throws(() => parse({ runners: { ...valid.runners, dataDiskSize: 2048 } }), /does not take dataDiskSize/)
 })
 
+test('runner configuration accepts exact image IDs and rejects moving references', () => {
+  for (const hostImage of ['ami-0ab12345678901234', 'projects/images/global/images/runner-opencode-2-2-2']) {
+    assert.equal(parse({ runners: { ...valid.runners, hostImage } }).runners.hostImage, hostImage)
+  }
+  for (const hostImage of ['latest', 'projects/images/global/images/family/runner', 'https://example.invalid/image']) {
+    assert.throws(() => parse({ runners: { ...valid.runners, hostImage } }), /hostImage must match/)
+  }
+})
+
 test('the defaults have to be complete, because nothing else supplies them', () => {
   // A stage says only what differs, so a gap there is the point. A gap in the
   // defaults is a value nothing supplies, and the resource would be created

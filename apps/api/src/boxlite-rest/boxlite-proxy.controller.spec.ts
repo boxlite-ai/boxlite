@@ -49,13 +49,15 @@ function makeHarness() {
     prepare: jest.fn().mockResolvedValue({ isPublic: true, token: null }),
     revoke: jest.fn().mockResolvedValue(undefined),
   }
+  const proxyAgents = { forTarget: jest.fn(() => ({})), forTransfer: jest.fn(() => ({})) }
   const controller = new BoxliteProxyController(
     boxService as never,
     runnerService as never,
     autoResume as never,
     tunnelService as never,
+    proxyAgents as never,
   )
-  return { controller, boxService, autoResume, tunnelService, proxyHandler }
+  return { controller, boxService, runnerService, autoResume, tunnelService, proxyHandler, proxyAgents }
 }
 
 describe('BoxliteProxyController', () => {
@@ -202,6 +204,15 @@ describe('BoxliteProxyController', () => {
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
+  it('routes file transfers through their own pool and keeps exec on the management pool', async () => {
+    const { controller, proxyAgents } = makeHarness()
+    await controller.proxyFiles(activeAuth as never, 'public-box', { url: '/files' } as never, {} as never, jest.fn())
+    await controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn())
+
+    expect(proxyAgents.forTransfer).toHaveBeenCalledTimes(1)
+    expect(proxyAgents.forTarget).toHaveBeenCalledTimes(1)
+  })
+
   it.each([false, true])('isolates file and exec timeouts (file routed first: %s)', async (fileFirst) => {
     const { controller } = makeHarness()
     const file = { url: '/files' }
@@ -223,7 +234,7 @@ describe('BoxliteProxyController', () => {
       await router(request as never, undefined, options)
     }
     expect(fileOptions.proxyTimeout).toBe(0)
-    expect(execOptions.proxyTimeout).toBe(300000)
+    expect(execOptions.proxyTimeout).toBe(360000)
   })
 
   it('returns the public endpoint for JSON tunnel requests', async () => {
@@ -519,6 +530,64 @@ describe('BoxliteProxyController', () => {
     jest.advanceTimersByTime(900_000)
     expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
   })
+
+  it.each([['filestore'], null, undefined])(
+    'rejects sync exec when runner capabilities are %j',
+    async (capabilities) => {
+      const { controller, runnerService, proxyHandler } = makeHarness()
+      runnerService.findOne.mockResolvedValue({
+        apiUrl: 'http://runner.local',
+        apiKey: 'runner-key',
+        capabilities,
+      })
+
+      await expect(
+        controller.proxyExec(
+          activeAuth as never,
+          'mybox',
+          { method: 'POST', body: { sync: true } } as never,
+          new EventEmitter() as never,
+          jest.fn(),
+        ),
+      ).rejects.toMatchObject({ status: 400, response: expect.objectContaining({ code: 'unsupported' }) })
+      expect(proxyHandler).not.toHaveBeenCalled()
+    },
+  )
+
+  it('forwards sync exec when runner advertises sync-exec capability', async () => {
+    const { controller, runnerService, proxyHandler } = makeHarness()
+    runnerService.findOne.mockResolvedValue({
+      apiUrl: 'http://runner.local',
+      apiKey: 'runner-key',
+      capabilities: ['filestore', 'sync-exec'],
+    })
+    const req = { url: '/api/v1/boxes/public-box/exec', method: 'POST', body: { sync: true } }
+    const res = new EventEmitter()
+    const next = jest.fn()
+
+    await controller.proxyExec(activeAuth as never, 'public-box', req as never, res as never, next)
+
+    expect(proxyHandler).toHaveBeenCalledWith(req, res, next)
+  })
+
+  it.each([undefined, {}, { sync: false }])(
+    'forwards async exec (%j) even when runner lacks sync-exec capability',
+    async (body) => {
+      const { controller, runnerService, proxyHandler } = makeHarness()
+      runnerService.findOne.mockResolvedValue({
+        apiUrl: 'http://runner.local',
+        apiKey: 'runner-key',
+        capabilities: ['filestore'],
+      })
+      const req = { url: '/api/v1/boxes/public-box/exec', method: 'POST', body }
+      const res = new EventEmitter()
+      const next = jest.fn()
+
+      await controller.proxyExec(activeAuth as never, 'public-box', req as never, res as never, next)
+
+      expect(proxyHandler).toHaveBeenCalledWith(req, res, next)
+    },
+  )
 })
 
 describe('BoxliteProxyController business events', () => {
@@ -596,6 +665,18 @@ describe('BoxliteProxyController business events', () => {
     res.emit('finish')
 
     expect(events[1]).toEqual(['box.exec exception', expect.objectContaining({ 'exception.type': 'http_502' })])
+  })
+
+  it('records a sync exec timeout (408) as an exception', async () => {
+    const { controller } = harness()
+    const res = response()
+
+    await controller.proxyExec(activeAuth as never, 'public-box', request('POST', '/exec'), res as never, jest.fn())
+    res.statusCode = 408
+    res.emit('finish')
+
+    expect(events.map(([message]) => message)).toEqual(['box.exec requested', 'box.exec exception'])
+    expect(events[1][1]).toEqual(expect.objectContaining({ 'exception.type': 'http_408' }))
   })
 
   it.each(

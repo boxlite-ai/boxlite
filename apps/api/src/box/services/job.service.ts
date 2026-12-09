@@ -8,6 +8,7 @@ import { ConflictException, Injectable, Logger, NotFoundException, ServiceUnavai
 import { JobConflictError } from '../errors/job-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
+import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
@@ -15,9 +16,12 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
+import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { propagation, context as otelContext } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { isUUID } from 'class-validator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
@@ -30,6 +34,8 @@ export class JobService {
   constructor(
     @InjectRepository(Job)
     private readonly jobRepository: Repository<Job>,
+    @InjectRepository(Box)
+    private readonly boxRepository: Repository<Box>,
     @InjectRedis() private readonly redis: Redis,
     private readonly jobStateHandlerService: JobStateHandlerService,
   ) {}
@@ -40,6 +46,7 @@ export class JobService {
    * With null, insertion commits before this method notifies the runner.
    * @template T The JobType enum value - ensures compile-time type safety for resourceType and payload
    */
+  @WithInstrumentation('box.job_create')
   async createJob<T extends JobType>(
     manager: EntityManager | null,
     type: T,
@@ -108,20 +115,32 @@ export class JobService {
 
   /** Best-effort wake-up for a committed job; polling recovers missed notifications. */
   async notifyRunner(runnerId: string, jobId: string): Promise<void> {
-    try {
-      await this.redis.lpush(runnerJobQueueKey(runnerId), jobId)
-      this.logger.debug(`Notified runner ${runnerId} about job ${jobId} via Redis`)
-    } catch (error) {
-      this.logger.warn(`Failed to notify runner ${runnerId} via Redis: ${error.message}`)
-      // Job is still in DB, runner will pick it up via fallback polling
-    }
+    const attributes = { component: JobService.name, method: 'notifyRunner' }
+    const timed = startTimedOperation('box.job_notify', attributes, attributes)
+    return otelContext.with(timed.ctx, async () => {
+      try {
+        await this.redis.lpush(runnerJobQueueKey(runnerId), jobId)
+        timed.finish()
+        this.logger.debug(`Notified runner ${runnerId} about job ${jobId} via Redis`)
+      } catch (error) {
+        timed.finish('error', error)
+        this.logger.warn(`Failed to notify runner ${runnerId} via Redis: ${error.message}`)
+        // Job is still in DB, runner will pick it up via fallback polling
+      }
+    })
   }
 
   async findOne(jobId: string): Promise<Job | null> {
     return this.jobRepository.findOneBy({ id: jobId })
   }
 
-  async pollJobs(runnerId: string, limit = 10, timeoutSeconds = 30, abortSignal?: AbortSignal): Promise<JobDto[]> {
+  async pollJobs(
+    runnerId: string,
+    limit = 10,
+    timeoutSeconds = 30,
+    abortSignal?: AbortSignal,
+    declaredCapabilities: string[] = [],
+  ): Promise<JobDto[]> {
     const queueKey = runnerJobQueueKey(runnerId)
     const maxTimeout = Math.min(timeoutSeconds, 60) // Max 60 seconds
 
@@ -133,7 +152,7 @@ export class JobService {
 
     // STEP 1: Atomically claim pending jobs from database
     // This prevents duplicates by updating status to IN_PROGRESS
-    let claimedJobs = await this.claimPendingJobs(runnerId, limit)
+    let claimedJobs = await this.claimPendingJobs(runnerId, limit, declaredCapabilities)
 
     if (claimedJobs.length > 0) {
       // Clear any stale job IDs from Redis queue
@@ -197,7 +216,7 @@ export class JobService {
         }
 
         // Atomically claim jobs from database
-        claimedJobs = await this.claimPendingJobs(runnerId, limit)
+        claimedJobs = await this.claimPendingJobs(runnerId, limit, declaredCapabilities)
 
         if (claimedJobs.length > 0) {
           this.logger.debug(`Claimed ${claimedJobs.length} jobs after Redis notification for runner ${runnerId}`)
@@ -226,7 +245,7 @@ export class JobService {
 
     // STEP 3: Final fallback - check database again
     // This handles race conditions and Redis failures
-    claimedJobs = await this.claimPendingJobs(runnerId, limit)
+    claimedJobs = await this.claimPendingJobs(runnerId, limit, declaredCapabilities)
 
     if (claimedJobs.length > 0) {
       this.logger.debug(`Claimed ${claimedJobs.length} pending jobs in fallback for runner ${runnerId}`)
@@ -235,6 +254,7 @@ export class JobService {
     return claimedJobs
   }
 
+  @WithInstrumentation('box.job_status_update')
   async updateJobStatus(
     jobId: string,
     status: JobStatus,
@@ -283,6 +303,85 @@ export class JobService {
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
     // Handle job completion for v2 runners - update box, artifact, or backup state.
+    if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
+      // Fire and forget - don't block the response
+      this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
+        this.logger.error(`Error handling job completion for job ${jobId}:`, error)
+      })
+    }
+
+    return updatedJob
+  }
+
+  /**
+   * Runner-scoped status update in one statement: the runner identity is part of
+   * the WHERE clause, so a runner can only touch its own jobs and the read that
+   * JobAccessGuard used to make is folded into the write.
+   */
+  @WithInstrumentation('box.job_status_update')
+  async updateRunnerJobStatus(
+    jobId: string,
+    runnerId: string,
+    status: JobStatus,
+    errorMessage?: string,
+    resultMetadata?: string,
+  ): Promise<Job> {
+    if (!isUUID(jobId)) {
+      throw new NotFoundException(`Job with ID ${jobId} not found`)
+    }
+
+    const now = new Date()
+    const [rows] = (await this.jobRepository.query(
+      `UPDATE job AS j
+       SET status=$3,
+           "errorMessage"=COALESCE($4, "errorMessage"),
+           "resultMetadata"=COALESCE($5, "resultMetadata"),
+           "startedAt"=CASE
+             WHEN $3='IN_PROGRESS' AND "startedAt" IS NULL THEN $6
+             ELSE "startedAt"
+           END,
+           "completedAt"=CASE
+             WHEN $3 IN ('COMPLETED', 'FAILED')
+               THEN COALESCE(j."completedAt", GREATEST($6, COALESCE(j."startedAt", $6)))
+             ELSE "completedAt"
+           END,
+           payload=CASE
+             WHEN $3 IN ('COMPLETED', 'FAILED') AND j.type='CREATE_BOX'
+               THEN CASE WHEN pg_input_is_valid(j.payload, 'jsonb')
+                 THEN CASE WHEN jsonb_typeof(j.payload::jsonb)='object'
+                   THEN CASE WHEN (j.payload::jsonb->'secretCredential') NOT IN (
+                     'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
+                   )
+                   THEN (j.payload::jsonb - 'secretCredential')::text
+                   ELSE j.payload END
+                 ELSE j.payload END
+               ELSE j.payload END
+             ELSE j.payload
+           END,
+           "updatedAt"=$6,
+           version=j.version+1
+       WHERE j.id=$1
+         AND "runnerId"=$2
+         AND (
+           j.status=$3
+           OR (j.status='PENDING' AND $3 IN ('IN_PROGRESS', 'FAILED'))
+           OR (j.status='IN_PROGRESS' AND $3 IN ('COMPLETED', 'FAILED'))
+         )
+       RETURNING j.*`,
+      [jobId, runnerId, status, errorMessage || null, resultMetadata || null, now],
+    )) as [Job[], number]
+
+    if (rows.length === 0) {
+      const job = await this.jobRepository.findOneBy({ id: jobId })
+      if (!job || job.runnerId !== runnerId) {
+        throw new NotFoundException(`Job with ID ${jobId} not found`)
+      }
+      throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
+    }
+
+    const updatedJob = Object.assign(Object.create(Job.prototype) as Job, rows[0])
+    this.logger.debug(`Updated job ${jobId} status to ${status}`)
+
     if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
@@ -452,9 +551,13 @@ export class JobService {
    * Atomically claim pending jobs by updating their status to IN_PROGRESS
    * This prevents duplicate processing of the same job
    */
-  private async claimPendingJobs(runnerId: string, limit: number): Promise<JobDto[]> {
-    // Find pending jobs
-    const jobs = await this.jobRepository.find({
+  private async claimPendingJobs(runnerId: string, limit: number, declaredCapabilities: string[] = []): Promise<JobDto[]> {
+    // Find pending jobs. Mount-options eligibility is applied BEFORE the
+    // limit window: gated jobs must not occupy the head of the queue and
+    // starve the ordinary jobs queued behind them — a poll that cannot claim
+    // the gated head would otherwise re-select the same gated window on
+    // every tick and return nothing while eligible work waits.
+    const pending = await this.jobRepository.find({
       where: {
         runnerId,
         status: JobStatus.PENDING,
@@ -462,10 +565,32 @@ export class JobService {
       order: {
         createdAt: 'ASC',
       },
-      take: limit,
     })
 
-    if (jobs.length === 0) {
+    if (pending.length === 0) {
+      return []
+    }
+
+    // A runner id survives binary rollbacks, so the stored healthcheck report
+    // can still advertise a capability the polling binary no longer has — the
+    // report freshness window cannot tell which binary is on the other end of
+    // the poll. Jobs that demand mount options therefore only go to a poll
+    // that itself declares the capability; the rest stay pending for a binary
+    // that can honor them.
+    const gatedBoxIds = await this.boxIdsRequiringVolumeMountOptions(pending)
+    const declaresMountOptions = declaredCapabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)
+    const eligibleJobs = pending.filter(
+      (job) => job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions,
+    )
+    if (eligibleJobs.length < pending.length) {
+      this.logger.warn(
+        `Runner ${runnerId} polled without ${VOLUME_MOUNT_OPTIONS_CAPABILITY}; ${
+          pending.length - eligibleJobs.length
+        } mount-options job(s) stay pending`,
+      )
+    }
+    const claimableJobs = eligibleJobs.slice(0, limit)
+    if (claimableJobs.length === 0) {
       return []
     }
 
@@ -475,7 +600,7 @@ export class JobService {
     // so a concurrent poll may still win a subset of these candidates.
     const claim = await this.jobRepository.update(
       {
-        id: In(jobs.map((job) => job.id)),
+        id: In(claimableJobs.map((job) => job.id)),
         status: JobStatus.PENDING,
       },
       {
@@ -488,7 +613,7 @@ export class JobService {
     const claimedIds = new Set((claim.raw as Array<Pick<Job, 'id'>>).map((row) => row.id))
     const claimedJobs: JobDto[] = []
 
-    for (const job of jobs) {
+    for (const job of claimableJobs) {
       if (!claimedIds.has(job.id)) {
         this.logger.debug(`Job ${job.id} was already claimed by a concurrent poll`)
         continue
@@ -505,5 +630,21 @@ export class JobService {
     }
 
     return claimedJobs
+  }
+
+  private async boxIdsRequiringVolumeMountOptions(jobs: Job[]): Promise<Set<string>> {
+    const boxIds = jobs.filter((job) => job.resourceType === ResourceType.BOX).map((job) => job.resourceId)
+    if (boxIds.length === 0) {
+      return new Set()
+    }
+    // `Box.requiresVolumeMountOptions` is a transient create-time marker with
+    // no column: a where-clause on it throws EntityPropertyNotFoundError in
+    // TypeORM. Classify from the persisted volumes instead — the same
+    // read-only rule start placement uses.
+    const boxes = await this.boxRepository.find({
+      where: { id: In(boxIds) },
+      select: ['id', 'volumes'],
+    })
+    return new Set(boxes.filter((box) => requiresVolumeMountOptions(box.volumes)).map((box) => box.id))
   }
 }

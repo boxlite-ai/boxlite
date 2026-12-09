@@ -57,6 +57,8 @@ const registrationCodes = [
   'turnstile_unavailable',
   'registration_rate_limited',
   'registration_rate_limit_unavailable',
+  'invalid_referral_code',
+  'referral_unavailable',
 ]
 
 export class RegistrationError extends BoxliteError {

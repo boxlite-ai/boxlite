@@ -266,6 +266,9 @@ export const gcpRunnerProvider =
     dependsOn: any[]
   }): RunnerProvider =>
   (request: RunnerRequest): Runners => {
+    if (request.hostImage && !request.hostImage.startsWith('projects/')) {
+      throw new Error('GCP Runner hostImage must be a full image resource name')
+    }
     const labels = request.fleet.map(({ slot }) => runnerLabelValue(slot.controlPlaneRunnerName))
     if (new Set(labels).size !== labels.length) {
       throw new Error(
@@ -280,8 +283,8 @@ export const gcpRunnerProvider =
       installVolumeMount: `# gcsfuse, which is what mounts a box volume here.
 curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
 echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt gcsfuse-noble main" > /etc/apt/sources.list.d/gcsfuse.list
-apt-get update
-apt-get install -y gcsfuse`,
+apt_with_lock_retry update
+apt_with_lock_retry install -y gcsfuse`,
       /*
        * What `scripts/deploy/gcp/setup-kvm.sh` does, made part of the boot.
        *
@@ -544,7 +547,7 @@ udevadm trigger --name-match=kvm || true`,
           // Explicitly, or the device is absent on a machine that can host it.
           advancedMachineFeatures: { enableNestedVirtualization: request.nestedVirtualization },
           bootDisk: {
-            initializeParams: { image: IMAGE, size: request.rootDiskGb, type: DISK_TYPE },
+            initializeParams: { image: request.hostImage ?? IMAGE, size: request.rootDiskGb, type: DISK_TYPE },
           },
           // Attached at create only: see `ignoreChanges` below.
           attachedDisks: [{ source: dataDisk.id, deviceName: DATA_DISK_DEVICE }],
@@ -649,6 +652,7 @@ udevadm trigger --name-match=kvm || true`,
           create: REGISTER_RUNNERS_COMMAND,
           update: REGISTER_RUNNERS_COMMAND,
           environment: {
+            REGISTRATION_CLOUD: 'gcp',
             API_URL: request.apiUrl,
             // Sealed in state rather than handed over plain. `local.Command`
             // marks nothing on this resource secret, so an admin-scoped

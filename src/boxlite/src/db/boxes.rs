@@ -148,6 +148,22 @@ impl BoxStore {
         Self::write_state(&self.db.conn(), box_id, state, None)
     }
 
+    /// The exit watcher retries after releasing lifecycle admission. A busy
+    /// writer must therefore yield here without holding the SDK connection.
+    pub(crate) fn try_write_exit(
+        db_path: &std::path::Path,
+        box_id: &str,
+        state: &BoxState,
+    ) -> BoxliteResult<()> {
+        let conn = db_err!(rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        ))?;
+        db_err!(conn.busy_timeout(std::time::Duration::ZERO))?;
+        db_err!(conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?;
+        Self::write_state(&conn, box_id, state, None)
+    }
+
     /// Write the lifecycle state, keeping what the row holds besides it: the
     /// runtime overrides, and the directory mounts unless `mounts` replaces
     /// them. A handle that read an older state cannot replace them with its

@@ -509,7 +509,7 @@ async function main(command) {
     assert.equal(acceptance.status, process.env.E2E_WAIVED === 'true' ? 'waived' : 'passed')
     const pins = JSON.parse(process.env.DEPLOYMENT_PINS)
     if (acceptance.status === 'waived') {
-      assert.ok(acceptance.approval?.reviewer && acceptance.approval.reason)
+      assert.ok(acceptance.approval?.review_id && acceptance.approval.reviewer && acceptance.approval.reason)
       assert.match(acceptance.approval.evidence_id, /^[1-9]\d*$/)
       assert.deepEqual(acceptance.images, pins.images)
       assert.deepEqual(acceptance.runner, pins.runner)

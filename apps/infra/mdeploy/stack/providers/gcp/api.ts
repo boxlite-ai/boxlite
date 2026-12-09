@@ -665,7 +665,19 @@ export const gcpApiProvider =
             ...container,
             resources: { ...container.resources, cpuIdle: false },
             envs: containerEnvironment({
-              values: { ...request.environment, CLOUD_APP_PROCESS_ROLE: 'worker', RUN_MIGRATIONS: 'false' },
+              // The worker inherits the API's environment wholesale, stage
+              // config included. It polls lazily, so the API's retained
+              // 20-connection floor would double steady-state pool usage
+              // against the same database (40 connections per Api+worker
+              // pair) and exhaust small Cloud SQL tiers on boot; force the
+              // floor off rather than trusting every stage to unset
+              // DB_POOL_MIN for this service.
+              values: {
+                ...request.environment,
+                CLOUD_APP_PROCESS_ROLE: 'worker',
+                RUN_MIGRATIONS: 'false',
+                DB_POOL_MIN: '0',
+              },
               addresses,
             }),
           })),
@@ -695,6 +707,19 @@ export const gcpApiProvider =
           action: 'deny(403)',
           match: {
             expr: { expression: "request.path.urlDecode().lower().matches('^(?:/api)?/internal(?:/|$)')" },
+          },
+        },
+        {
+          priority: 110,
+          action: 'throttle',
+          match: {
+            expr: { expression: "request.path.urlDecode().lower().matches('^(?:/api)?/apps/auth(?:/|$)')" },
+          },
+          rateLimitOptions: {
+            conformAction: 'allow',
+            enforceOnKey: 'IP',
+            exceedAction: 'deny(429)',
+            rateLimitThreshold: { count: 120, intervalSec: 60 },
           },
         },
         {

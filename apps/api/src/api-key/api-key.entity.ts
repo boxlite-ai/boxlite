@@ -5,7 +5,10 @@
  */
 
 import { Column, Entity, Index, PrimaryColumn } from 'typeorm'
-import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
+import {
+  OrganizationResourcePermission,
+  resourcePermissionColumnTransformer,
+} from '../organization/enums/organization-resource-permission.enum'
 
 @Entity()
 @Index('api_key_org_user_idx', ['organizationId', 'userId'])
@@ -37,6 +40,7 @@ export class ApiKey {
   @Column({
     type: 'enum',
     enum: OrganizationResourcePermission,
+    transformer: resourcePermissionColumnTransformer,
     array: true,
   })
   permissions: OrganizationResourcePermission[]

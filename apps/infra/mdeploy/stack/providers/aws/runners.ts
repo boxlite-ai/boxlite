@@ -123,6 +123,9 @@ export const awsRunnerProvider =
     dependsOn: any[]
   }): RunnerProvider =>
   (request: RunnerRequest): Runners => {
+    if (request.hostImage && !request.hostImage.startsWith('ami-')) {
+      throw new Error('AWS Runner hostImage must be an AMI ID')
+    }
     if (request.dataDiskGb !== undefined) {
       throw new Error('AWS runners do not support dataDiskGb; configure rootDiskGb instead')
     }
@@ -191,14 +194,14 @@ export const awsRunnerProvider =
 
     const profile = new aws.iam.InstanceProfile('RunnerProfile', { role: role.name })
 
-    const ami = aws.ec2.getAmiOutput({
+    const ami = request.hostImage ?? aws.ec2.getAmiOutput({
       mostRecent: true,
       owners: [UBUNTU_OWNER],
       filters: [
         { name: 'name', values: [UBUNTU_NAME] },
         { name: 'architecture', values: ['x86_64'] },
       ],
-    })
+    }).id
 
     const platform: BootPlatform = {
       // IMDSv2, which the instance below requires. A v1 read would fail here
@@ -234,7 +237,7 @@ rm -rf /tmp/awscliv2.zip /tmp/aws`,
         new aws.ec2.Instance(
           slot.resourceName,
           {
-            ami: ami.id,
+            ami,
             instanceType: request.machineTypes?.[request.size] ?? INSTANCE[request.size],
             // Public subnet, and the security group the network arranged is
             // what makes the address egress-only.
@@ -418,6 +421,7 @@ rm -rf /tmp/awscliv2.zip /tmp/aws`,
           create: REGISTER_RUNNERS_COMMAND,
           update: REGISTER_RUNNERS_COMMAND,
           environment: {
+            REGISTRATION_CLOUD: 'aws',
             API_URL: request.apiUrl,
             // Sealed in state rather than handed over plain. `local.Command`
             // marks nothing on this resource secret, so an admin-scoped
