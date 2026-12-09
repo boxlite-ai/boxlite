@@ -810,12 +810,16 @@ mod tests {
     async fn memory_observation_rejects_a_live_unix_transport() {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("guest.sock");
-        let server = GuestServer::new(GuestLayout::with_base(root.path()));
-        let task = tokio::spawn(server.run(format!("unix://{}", socket.display()), None));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = std::sync::Arc::new(GuestServer::new(GuestLayout::with_base(root.path())));
+        assert!(!server.host_vsock);
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(boxlite_shared::GuestServer::from_arc(server))
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+                .await
+        });
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-            while !socket.exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
             let channel = tonic::transport::Endpoint::from_static("http://[::1]:50051")
                 .connect_with_connector(tower::service_fn(move |_| {
                     let socket = socket.clone();
