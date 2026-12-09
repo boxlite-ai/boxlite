@@ -1,18 +1,21 @@
 use std::sync::Arc;
 
 use crate::agents::PyAgents;
+use crate::copy_stream::{PyCopyInWriter, PyCopyOutStream};
 use crate::exec::{PyExecution, PySyncExecResult};
 use crate::executions::PyExecutions;
 use crate::info::PyBoxInfo;
 use crate::metrics::PyBoxMetrics;
 use crate::mounts::PyMountHandle;
 use crate::network::PyNetworkHandle;
+use crate::options::PyCopyOptions;
 use crate::snapshot_options::{PyCloneOptions, PyExportOptions};
 use crate::snapshots::PySnapshotHandle;
 use crate::ssh::PySshHandle;
 use crate::util::map_err;
 use boxlite::{BoxCommand, CloneOptions, ExportOptions, LiteBox};
 use pyo3::prelude::*;
+use pyo3_async_runtimes::tokio::future_into_py;
 
 #[pyclass(name = "Box")]
 pub(crate) struct PyBox {
@@ -282,6 +285,38 @@ impl PyBox {
                 .await
                 .map_err(map_err)?;
             Ok(())
+        })
+    }
+
+    #[pyo3(signature = (container_dest, options=None))]
+    fn open_copy_in<'a>(
+        &self,
+        py: Python<'a>,
+        container_dest: String,
+        options: Option<PyCopyOptions>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let handle = Arc::clone(&self.handle);
+        let opts = options.map(Into::into).unwrap_or_default();
+        future_into_py(py, async move {
+            Ok(PyCopyInWriter::open(handle, container_dest, opts))
+        })
+    }
+
+    #[pyo3(signature = (container_src, options=None))]
+    fn copy_out_stream<'a>(
+        &self,
+        py: Python<'a>,
+        container_src: String,
+        options: Option<PyCopyOptions>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let handle = Arc::clone(&self.handle);
+        let opts = options.map(Into::into).unwrap_or_default();
+        future_into_py(py, async move {
+            let stream = handle
+                .copy_out_stream(&container_src, opts)
+                .await
+                .map_err(map_err)?;
+            Ok(PyCopyOutStream::new(stream))
         })
     }
 
