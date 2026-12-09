@@ -180,6 +180,23 @@ describe('SpeculativeCreateAdmissionService', () => {
     expect(repository.transitionCreationAdmission).not.toHaveBeenCalled()
   })
 
+  it('detaches the abort listener when the Commerce reads reject first', async () => {
+    const { service, quota } = makeService()
+    const controller = new AbortController()
+    const removeEventListener = jest.spyOn(controller.signal, 'removeEventListener')
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.reject(new Error('commerce unavailable')),
+      done: jest.fn(),
+    }
+
+    await expect(
+      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 }, controller.signal),
+    ).rejects.toThrow('commerce unavailable')
+    expect(removeEventListener).toHaveBeenCalledWith('abort', expect.any(Function))
+    expect(quota.reserveExisting).not.toHaveBeenCalled()
+  })
+
   it('removes the no-effect replay marker from a post-dispatch quota rejection', async () => {
     const { service, quota, work } = makeService()
     quota.reserveExisting.mockRejectedValue(new BoxCreationLimitExceededError(3, 3))

@@ -98,17 +98,7 @@ export class SpeculativeCreateAdmissionService {
       // promises are already marked handled in start(), and this keeps the
       // aggregate itself from reporting its own late rejection.
       reads.catch(() => undefined)
-      let onAbort!: () => void
-      const [maxCreatedBoxes, limits] = await (signal
-        ? Promise.race([
-            reads,
-            new Promise<never>((_, reject) => {
-              onAbort = () => reject(signal.reason)
-              signal.addEventListener('abort', onAbort, { once: true })
-            }),
-          ])
-        : reads)
-      signal?.removeEventListener('abort', onAbort)
+      const [maxCreatedBoxes, limits] = await this.raceAbort(signal, reads)
       // A startup failure may settle while slow Commerce work is in flight.
       // Never reserve or commit admission after that failure is observed.
       signal?.throwIfAborted()
@@ -162,6 +152,24 @@ export class SpeculativeCreateAdmissionService {
 
     await this.creationQuota.releaseExisting(box.organizationId, box.id)
     void this.compensation.request(box.id)
+  }
+
+  // The work settles on its own, or rejects as soon as the signal aborts; the
+  // listener is detached on either exit.
+  private async raceAbort<T>(signal: AbortSignal | undefined, work: Promise<T>): Promise<T> {
+    if (!signal) return work
+    let onAbort!: () => void
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          onAbort = () => reject(signal.reason)
+          signal.addEventListener('abort', onAbort, { once: true })
+        }),
+      ])
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
   }
 
   private async acquireInflight(organizationId: string, token: string): Promise<void> {
