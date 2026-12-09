@@ -165,6 +165,8 @@ databaseSuite('aggressive pool warmup on PostgreSQL', () => {
       await warmup.warmAtBoot()
       expect(poolOf(db).totalCount).toBe(SIZE)
 
+      // The interval starts when the boot fill ends; jump past it.
+      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000)
       proxy.blackhole()
       await warmup.tick()
       expect(poolOf(db).totalCount).toBe(0)
