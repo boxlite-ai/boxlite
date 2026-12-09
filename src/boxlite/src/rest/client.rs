@@ -803,6 +803,14 @@ impl ApiClient {
         Ok(self.get_config().await?.capabilities.unwrap_or_default())
     }
 
+    pub(crate) async fn file_upload_chunks_enabled(&self) -> BoxliteResult<bool> {
+        match self.capabilities().await {
+            Ok(caps) => Ok(caps.file_upload_chunks_enabled.unwrap_or(false)),
+            Err(BoxliteError::NotFound(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn require_snapshots_enabled(&self) -> BoxliteResult<()> {
         let capabilities = self.capabilities().await?;
         ensure_capability("snapshots", capabilities.snapshots_enabled)

@@ -82,44 +82,20 @@ impl RestBox {
         Ok(info)
     }
 
-    fn validate_upload(opts: &CopyOptions) -> BoxliteResult<()> {
-        // Older runners ignore overwrite=false. Until server support can be
-        // established reliably, retain the SDK's safe refusal before sending
-        // data; blindly forwarding false could silently replace remote files.
-        if !opts.overwrite {
-            return Err(BoxliteError::Unsupported(
-                "copy_into with overwrite=false is not supported over the REST backend; \
-                 remote overwrite protection cannot be confirmed. \
-                 Use the local backend for protected copies."
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-
     async fn upload_stream(
         &self,
         stream: boxlite_shared::BoxByteStream,
         container_dst: &str,
+        overwrite: bool,
     ) -> BoxliteResult<()> {
-        let body = reqwest::Body::wrap_stream(stream.map(|r| r.map(bytes::Bytes::from)));
-        let encoded_dst = urlencoding::encode(container_dst);
-        let path = format!("/boxes/{}/files?path={}", self.box_id_str(), encoded_dst);
-        let resp = self
-            .client
-            .authorized_request(Method::PUT, &path)
-            .await?
-            .header("Content-Type", "application/x-tar")
-            .body(body)
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(map_http_body(status, &text));
-        }
-        Ok(())
+        super::file_upload::upload_stream(
+            &self.client,
+            self.box_id_str(),
+            stream,
+            container_dst,
+            overwrite,
+        )
+        .await
     }
 
     async fn download_stream(&self, container_src: &str) -> BoxliteResult<TarDownload> {
@@ -575,8 +551,6 @@ impl BoxBackend for RestBox {
         container_dst: &str,
         opts: CopyOptions,
     ) -> BoxliteResult<()> {
-        Self::validate_upload(&opts)?;
-
         // Stream a tar of the host source straight into the request body.
         let tar = boxlite_shared::tar::pack_stream(
             host_src.to_path_buf(),
@@ -587,7 +561,7 @@ impl BoxBackend for RestBox {
         )
         .await?;
 
-        self.upload_stream(tar, container_dst).await
+        self.upload_stream(tar, container_dst, opts.overwrite).await
     }
 
     async fn copy_out(
@@ -629,8 +603,8 @@ impl BoxBackend for RestBox {
         container_dst: String,
         opts: CopyOptions,
     ) -> BoxliteResult<()> {
-        Self::validate_upload(&opts)?;
-        self.upload_stream(stream, &container_dst).await
+        self.upload_stream(stream, &container_dst, opts.overwrite)
+            .await
     }
 
     async fn copy_out_stream(
@@ -4113,7 +4087,8 @@ mod tests {
             while !head.ends_with(b"\r\n\r\n") {
                 head.push(stream.read_u8().await.unwrap());
             }
-            let content_length = String::from_utf8_lossy(&head)
+            let head_str = String::from_utf8_lossy(&head);
+            let content_length = head_str
                 .to_lowercase()
                 .lines()
                 .find_map(|line| {
@@ -4124,14 +4099,15 @@ mod tests {
             let mut body = vec![0u8; content_length];
             stream.read_exact(&mut body).await.unwrap();
 
-            let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\n\
-                 Content-Type: application/json\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\r\n{}",
-                REFUSAL.len(),
-                REFUSAL
-            );
+            let resp = if head_str.starts_with("GET /v1/config ") {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            } else {
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    REFUSAL.len(),
+                    REFUSAL
+                )
+            };
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.shutdown().await;
         }
@@ -4151,7 +4127,7 @@ mod tests {
     async fn a_refused_copy_keeps_the_servers_error_class() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(serve_refusal_envelope(listener, 2));
+        let server = tokio::spawn(serve_refusal_envelope(listener, 3));
 
         let bx = rest_box_for(port, "box1");
         let tmp = tempfile::tempdir().unwrap();

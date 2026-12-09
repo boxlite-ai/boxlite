@@ -117,8 +117,12 @@ late metadata update onto its own replacement; uploads keep earlier writes after
 a conflict. Request paths follow image directory symlinks such as
 `/lib -> /usr/lib`.
 
-REST runtimes refuse copy-in with `overwrite=false` when runner support cannot
-be established. This prevents older runners from silently replacing files.
+REST runtimes negotiate chunked upload sessions via `/v1/config`
+(`file_upload_chunks_enabled`). When supported, host-to-box uploads stream in
+server-sized chunks and forward `overwrite=false`; when the capability is
+absent or the server returns `501`, `overwrite=true` falls back to
+`PUT /files` while `overwrite=false` is refused as unsupported so older runners
+never silently replace files.
 REST copy-out currently extracts with overwrite enabled and does not enforce
 `CopyOptions::no_overwrite()`.
 
