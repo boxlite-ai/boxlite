@@ -163,6 +163,7 @@ export class CheckpointJobReceiver {
         pending: false,
         autoResume: source.autoResume,
         autoStop: source.autoStop,
+        creationAdmission: source.creationAdmission,
         updatedAt: source.updatedAt,
       })
     }
@@ -320,6 +321,7 @@ export class CheckpointJobReceiver {
         pending: changed.box.pending,
         autoResume: changed.box.autoResume,
         autoStop: changed.box.autoStop,
+        creationAdmission: changed.box.creationAdmission,
         updatedAt: changed.box.updatedAt,
       })
       if (changed.previousState !== changed.box.state)

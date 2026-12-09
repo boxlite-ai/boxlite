@@ -1477,6 +1477,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         pending: updatedBox.pending,
         autoResume: updatedBox.autoResume,
         autoStop: updatedBox.autoStop,
+        creationAdmission: updatedBox.creationAdmission,
         updatedAt: updatedBox.updatedAt,
       })
     } catch (error) {

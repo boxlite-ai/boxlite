@@ -253,6 +253,7 @@ export class BoxMigrationJobReceiver {
         pending: moved.pending,
         autoResume: moved.autoResume,
         autoStop: moved.autoStop,
+        creationAdmission: moved.creationAdmission,
         updatedAt: moved.updatedAt,
       })
     }

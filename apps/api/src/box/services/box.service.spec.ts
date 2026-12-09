@@ -2540,6 +2540,7 @@ describe('BoxService started exec admission snapshot', () => {
       pending: false,
       autoResume: true,
       autoStop: 0,
+      creationAdmission: BoxCreationAdmission.ADMITTED,
       updatedAt: Date.parse('2026-12-05T00:00:00Z'),
     }
     const create = jest.fn((_entity, raw) => raw)

@@ -14,6 +14,7 @@ import {
 } from '../utils/box-lookup-cache.util'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
 describe('BoxLookupCacheInvalidationService exec snapshots', () => {
   const snapshot = (overrides: Record<string, unknown> = {}) => ({
@@ -26,6 +27,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     pending: false,
     autoResume: true,
     autoStop: 0,
+    creationAdmission: BoxCreationAdmission.ADMITTED,
     updatedAt: Date.parse('2026-12-05T00:00:00Z'),
     ...overrides,
   })
@@ -110,6 +112,42 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     get.mockResolvedValue(JSON.stringify(snapshot()))
 
     await expect(service.getStartedExecSnapshot('box-1', 'org-1')).resolves.toEqual(snapshot())
+  })
+
+  it.each([
+    ['a pending admission', BoxCreationAdmission.PENDING],
+    ['a rejected admission', BoxCreationAdmission.REJECTED],
+  ])('falls back for %s', async (_name, admission) => {
+    const { service, get } = makeSnapshotService()
+    get.mockResolvedValue(JSON.stringify(snapshot({ creationAdmission: admission })))
+
+    await expect(service.getStartedExecSnapshot('box-1', 'org-1')).resolves.toBeNull()
+  })
+
+  // A legacy snapshot carries no admission value at all (pre-admission
+  // writers) and must keep passing; only an explicit non-admitted value gates.
+  it('passes a snapshot without the admission field through as legacy', async () => {
+    const { service, get } = makeSnapshotService()
+    const legacy = snapshot()
+    delete (legacy as Record<string, unknown>).creationAdmission
+    get.mockResolvedValue(JSON.stringify(legacy))
+
+    await expect(service.getStartedExecSnapshot('box-1', 'org-1')).resolves.toEqual(legacy)
+  })
+
+  it('gates a pending snapshot it wrote through itself', async () => {
+    const { service, pipeline, get } = makeSnapshotService()
+    await service.invalidateAndWait({
+      ...snapshot({ creationAdmission: BoxCreationAdmission.PENDING }),
+      updatedAt: new Date(snapshot().updatedAt),
+    })
+
+    expect(pipeline.eval).toHaveBeenCalledTimes(1)
+    const raw = pipeline.eval.mock.calls[0][4] as string
+    expect(JSON.parse(raw)).toMatchObject({ creationAdmission: BoxCreationAdmission.PENDING })
+    get.mockResolvedValue(raw)
+
+    await expect(service.getStartedExecSnapshot('box-1', 'org-1')).resolves.toBeNull()
   })
 
   it.each([

@@ -210,6 +210,7 @@ export class CheckpointService {
           pending: true,
           autoResume: sourceBox.autoResume,
           autoStop: sourceBox.autoStop,
+          creationAdmission: sourceBox.creationAdmission,
           // The DB-monotonic stamp returned by the committed update: the
           // snapshot guard orders write-throughs by it.
           updatedAt: sourceBox.updatedAt,

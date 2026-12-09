@@ -20,10 +20,20 @@ import {
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
 export type ExecAdmissionSnapshot = Pick<
   Box,
-  'id' | 'organizationId' | 'name' | 'runnerId' | 'state' | 'desiredState' | 'pending' | 'autoResume' | 'autoStop'
+  | 'id'
+  | 'organizationId'
+  | 'name'
+  | 'runnerId'
+  | 'state'
+  | 'desiredState'
+  | 'pending'
+  | 'autoResume'
+  | 'autoStop'
+  | 'creationAdmission'
 > & { updatedAt: number }
 
 type InvalidateBoxLookupCacheArgs =
@@ -44,6 +54,11 @@ type InvalidateBoxLookupCacheArgs =
       pending?: boolean
       autoResume?: boolean
       autoStop?: number
+      // Commercial admission as of the caller's committed write. Snapshots
+      // without it (legacy writers mid-rollout) keep reading as admitted via
+      // the box-admission.util.ts convention; an explicit pending/rejected
+      // value is rejected on read.
+      creationAdmission?: BoxCreationAdmission
       updatedAt?: Date
     }
   | {
@@ -117,6 +132,10 @@ export class BoxLookupCacheInvalidationService {
         snapshot.pending !== false ||
         typeof snapshot.autoResume !== 'boolean' ||
         typeof snapshot.autoStop !== 'number' ||
+        // Snapshots written before the admission field existed read as admitted
+        // (the box-admission.util.ts legacy-undefined convention); a snapshot
+        // stamped pending/rejected by its own committed write never serves exec.
+        (snapshot.creationAdmission !== undefined && snapshot.creationAdmission !== BoxCreationAdmission.ADMITTED) ||
         !Number.isFinite(snapshot.updatedAt)
       ) {
         return null
@@ -182,6 +201,7 @@ export class BoxLookupCacheInvalidationService {
           pending: args.pending!,
           autoResume: args.autoResume!,
           autoStop: args.autoStop!,
+          creationAdmission: args.creationAdmission!,
           updatedAt: args.updatedAt.getTime(),
         }
         const pipeline = this.redis.pipeline()
