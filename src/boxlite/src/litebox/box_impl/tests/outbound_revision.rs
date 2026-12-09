@@ -551,7 +551,7 @@ async fn outbound_revision_cannot_restore_unrepresentable_predecessor() {
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let candidate = snapshot("rev-b", NetworkMode::Disabled);
     let error = bx
-        .replace_outbound_control(candidate.clone(), None)
+        .replace_outbound_control(candidate.clone(), OutboundWrite::Complete)
         .await
         .unwrap_err();
 
