@@ -38,25 +38,25 @@ type coldStore interface {
 	fetch(context.Context, sdk.RunnerCacheMember, string) error
 }
 
-type runnerGCS struct{ image *storage.ImageColdStore }
+type gcsColdBackend struct{ store *storage.GCSColdStore }
 
-func (g runnerGCS) protect(ctx context.Context, m sdk.RunnerCacheMember) (sdk.RunnerRecoveryRef, error) {
+func (g gcsColdBackend) protect(ctx context.Context, m sdk.RunnerCacheMember) (sdk.RunnerRecoveryRef, error) {
 	if m.Source != nil && m.Source.ArchiveSHA != nil {
-		return *m.Source, g.image.GCS.RetainCheckpoint(ctx, m.Source.URI, m.Source.Generation, *m.Source.ArchiveSHA)
+		return *m.Source, g.store.RetainCheckpoint(ctx, m.Source.URI, m.Source.Generation, *m.Source.ArchiveSHA)
 	}
 	if !strings.HasPrefix(m.Scope, "image:") {
 		return sdk.RunnerRecoveryRef{}, fmt.Errorf("missing protected source for checkpoint member")
 	}
-	uri, generation, err := g.image.PutImage(ctx, scopeHash(m.Scope), m.Digest, m.Path)
+	uri, generation, err := g.store.PutImage(ctx, scopeHash(m.Scope), m.Digest, m.Path)
 	return sdk.RunnerRecoveryRef{URI: uri, Generation: generation, Scope: m.Scope, Digest: m.Digest}, err
 }
 
-func (g runnerGCS) fetch(ctx context.Context, m sdk.RunnerCacheMember, path string) error {
+func (g gcsColdBackend) fetch(ctx context.Context, m sdk.RunnerCacheMember, path string) error {
 	r := m.Recovery
 	if r.ArchiveSHA != nil {
-		return g.image.GCS.FetchCheckpoint(ctx, r.URI, r.Generation, *r.ArchiveSHA, path)
+		return g.store.FetchCheckpoint(ctx, r.URI, r.Generation, *r.ArchiveSHA, path)
 	}
-	return g.image.GetImage(ctx, r.URI, r.Generation, scopeHash(m.Scope), m.Digest, path)
+	return g.store.FetchImage(ctx, r.URI, r.Generation, scopeHash(m.Scope), m.Digest, path)
 }
 
 func scopeHash(scope string) string {
@@ -447,11 +447,11 @@ func (c *Client) StartCacheTier(ctx context.Context, prefix string, high, low ui
 		if low == 0 || low >= high || high > 100 {
 			return nil, fmt.Errorf("immutable cache needs 0 < low < high <= 100 watermarks")
 		}
-		store, err := storage.NewImageColdStore(prefix)
+		store, err := storage.NewGCSColdStore(prefix)
 		if err != nil {
 			return nil, err
 		}
-		remote = runnerGCS{store}
+		remote = gcsColdBackend{store: store}
 	}
 	worker, cancel := context.WithCancel(ctx)
 	tier, err := openTier(worker, c.runtime, remote, filepath.Join(c.homeDir, "work", "immutable-cache"), c.logger)

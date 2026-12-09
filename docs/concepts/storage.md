@@ -45,7 +45,10 @@ A start, offline export, or guest operation that wakes a stopped Box prepares it
 
 At the high watermark it considers the oldest eligible files first and checks filesystem usage after each candidate. It stops at the low watermark or reports insufficient reclaimable data.
 
-The Runner creates GCS image objects under the configured prefix by repository scope and SHA-256, with a temporary hold. Checkpoints use the generation observed by the original archive reader. Before reclaiming a checkpoint disk, the Runner checks the archive checksum and protects that generation with a conditional metadata update.
+The Runner uses [GCSColdStore](../../apps/runner/pkg/storage/gcs_cold_store.go) for both disk types.
+It creates image objects under the configured prefix by repository scope and SHA-256, with a temporary hold.
+
+Checkpoints use the generation observed by the original archive reader. Before reclaiming a checkpoint disk, the Runner checks the archive checksum and protects that generation with a conditional metadata update.
 
 The API records the generation selected for checkpoint deletion in PostgreSQL before touching GCS. A restarted delete uses that same generation.
 

@@ -25,18 +25,18 @@ import (
 	"testing"
 )
 
-func TestImmutableCacheRejectsInvalidPrefixes(t *testing.T) {
+func TestGCSColdStoreRejectsInvalidImagePrefixes(t *testing.T) {
 	for _, prefix := range []string{"http://bucket/cache", "gs:///cache", "gs://bucket/../cache", "gs://user@bucket/cache", "gs://bucket/cache?token=1"} {
-		if _, err := NewImageColdStore(prefix); err == nil {
+		if _, err := NewGCSColdStore(prefix); err == nil {
 			t.Errorf("accepted prefix %q", prefix)
 		}
 	}
-	if _, err := NewImageColdStore("gs://bucket/cache"); err != nil {
+	if _, err := NewGCSColdStore("gs://bucket/cache"); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestCheckpointColdHoldSurvivesMetadataConflictAndRejectsOtherGenerations(t *testing.T) {
+func TestGCSColdStoreCheckpointHoldSurvivesMetadataConflictAndRejectsOtherGenerations(t *testing.T) {
 	archive := []byte("original checkpoint archive")
 	checksum := sha256.Sum256(archive)
 	sha := hex.EncodeToString(checksum[:])
@@ -90,7 +90,7 @@ func TestCheckpointColdHoldSurvivesMetadataConflictAndRejectsOtherGenerations(t 
 	}))
 	defer server.Close()
 	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
-	store := &GCSArchiveStore{}
+	store := &GCSColdStore{}
 	ctx := t.Context()
 	uri := "gs://bucket/capture"
 	if err := store.RetainCheckpoint(ctx, uri, 41, sha); err != nil {
@@ -111,7 +111,7 @@ func TestCheckpointColdHoldSurvivesMetadataConflictAndRejectsOtherGenerations(t 
 	}
 }
 
-func TestCheckpointColdStoreLeavesForeignHoldWithItsOwner(t *testing.T) {
+func TestGCSColdStoreCheckpointLeavesForeignHoldWithItsOwner(t *testing.T) {
 	archive := []byte("original immutable bytes")
 	sum := sha256.Sum256(archive)
 	var patches atomic.Int32
@@ -131,14 +131,14 @@ func TestCheckpointColdStoreLeavesForeignHoldWithItsOwner(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
-	store := &GCSArchiveStore{}
+	store := &GCSColdStore{}
 	err := store.RetainCheckpoint(t.Context(), "gs://bucket/original", 41, hex.EncodeToString(sum[:]))
 	if err == nil || patches.Load() != 0 {
 		t.Fatalf("foreign hold must stay untouched: patches=%d err=%v", patches.Load(), err)
 	}
 }
 
-func TestImageColdStorePinsGenerationAndValidatesExistingBytes(t *testing.T) {
+func TestGCSColdStoreImagePinsGenerationAndValidatesExistingBytes(t *testing.T) {
 	actual := []byte("materialized disk")
 	sum := sha256.Sum256(actual)
 	digest := hex.EncodeToString(sum[:])
@@ -220,7 +220,7 @@ func TestImageColdStorePinsGenerationAndValidatesExistingBytes(t *testing.T) {
 	defer server.Close()
 	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
 	ctx := t.Context()
-	store := ImageColdStore{GCS: &GCSArchiveStore{}, Prefix: "gs://bucket/cache"}
+	store := GCSColdStore{imagePrefix: "gs://bucket/cache"}
 	src := filepath.Join(t.TempDir(), "disk")
 	if err := os.WriteFile(src, actual, 0600); err != nil {
 		t.Fatal(err)
@@ -236,14 +236,14 @@ func TestImageColdStorePinsGenerationAndValidatesExistingBytes(t *testing.T) {
 	if err = os.WriteFile(dst, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = store.GetImage(ctx, uri, g, scope, digest, dst); err != nil {
+	if err = store.FetchImage(ctx, uri, g, scope, digest, dst); err != nil {
 		t.Fatal(err)
 	}
 	restored, err := os.ReadFile(dst)
 	if err != nil || !bytes.Equal(restored, actual) {
 		t.Fatalf("restored %q: %v", restored, err)
 	}
-	if err = store.GetImage(ctx, uri, 42, scope, digest, dst); err == nil {
+	if err = store.FetchImage(ctx, uri, 42, scope, digest, dst); err == nil {
 		t.Fatal("substituted a different generation")
 	}
 	mu.Lock()

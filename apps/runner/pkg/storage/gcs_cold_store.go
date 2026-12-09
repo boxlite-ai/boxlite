@@ -19,14 +19,14 @@ import (
 	"google.golang.org/api/googleapi"
 )
 
-// ImageColdStore owns one configured object prefix. A cold reference always
-// names the generation whose bytes were verified and placed under a hold.
-type ImageColdStore struct {
-	GCS    *GCSArchiveStore
-	Prefix string
+// GCSColdStore protects and restores image disks and checkpoint archives by generation.
+// Images use the configured prefix. Checkpoints retain their original archive URI.
+type GCSColdStore struct {
+	objects     GCSArchiveStore
+	imagePrefix string
 }
 
-func NewImageColdStore(prefix string) (*ImageColdStore, error) {
+func NewGCSColdStore(prefix string) (*GCSColdStore, error) {
 	parsed, err := url.Parse(prefix)
 	if err != nil || parsed.Scheme != "gs" || parsed.Host == "" || parsed.User != nil || parsed.Host != parsed.Hostname() || parsed.RawQuery != "" || parsed.Fragment != "" || strings.ContainsAny(prefix, "?#\\\\") || strings.TrimSpace(prefix) != prefix {
 		return nil, fmt.Errorf("invalid GCS immutable image prefix")
@@ -36,29 +36,29 @@ func NewImageColdStore(prefix string) (*ImageColdStore, error) {
 			return nil, fmt.Errorf("invalid GCS prefix path")
 		}
 	}
-	return &ImageColdStore{GCS: &GCSArchiveStore{}, Prefix: strings.TrimRight(prefix, "/")}, nil
+	return &GCSColdStore{imagePrefix: strings.TrimRight(prefix, "/")}, nil
 }
 
-func (s *ImageColdStore) location(scope, digest string) (string, error) {
+func (s *GCSColdStore) imageLocation(scope, digest string) (string, error) {
 	for _, key := range []string{scope, digest} {
 		bytes, err := hex.DecodeString(key)
 		if err != nil || len(bytes) != sha256.Size || hex.EncodeToString(bytes) != key {
 			return "", fmt.Errorf("invalid immutable image key")
 		}
 	}
-	prefix := strings.TrimRight(s.Prefix, "/")
+	prefix := strings.TrimRight(s.imagePrefix, "/")
 	if _, _, err := parseGCSURI(prefix + "/images"); err != nil {
 		return "", err
 	}
 	return prefix + "/images/" + scope + "/" + digest, nil
 }
 
-func (s *ImageColdStore) PutImage(ctx context.Context, scope, digest, path string) (string, int64, error) {
-	uri, err := s.location(scope, digest)
+func (s *GCSColdStore) PutImage(ctx context.Context, scope, digest, path string) (string, int64, error) {
+	uri, err := s.imageLocation(scope, digest)
 	if err != nil {
 		return "", 0, err
 	}
-	object, err := s.GCS.object(ctx, uri)
+	object, err := s.objects.object(ctx, uri)
 	if err != nil {
 		return "", 0, err
 	}
@@ -116,17 +116,17 @@ func (s *ImageColdStore) PutImage(ctx context.Context, scope, digest, path strin
 	return uri, attrs.Generation, nil
 }
 
-// GetImage restores a pinned generation into a private, caller-owned staging file.
-func (s *ImageColdStore) GetImage(ctx context.Context, uri string, generation int64, scope, digest, path string) error {
+// FetchImage restores a pinned generation into a private, caller-owned staging file.
+func (s *GCSColdStore) FetchImage(ctx context.Context, uri string, generation int64, scope, digest, path string) error {
 	// The configured namespace bounds the Runner's access even on cache recovery.
-	expected, err := s.location(scope, digest)
+	expected, err := s.imageLocation(scope, digest)
 	if err != nil {
 		return err
 	}
 	if generation <= 0 || uri != expected {
 		return fmt.Errorf("invalid immutable image generation or object location")
 	}
-	object, err := s.GCS.object(ctx, uri)
+	object, err := s.objects.object(ctx, uri)
 	if err != nil {
 		return err
 	}
@@ -139,11 +139,11 @@ func (s *ImageColdStore) GetImage(ctx context.Context, uri string, generation in
 }
 
 // RetainCheckpoint protects the exact archive that supplied the verified import.
-func (s *GCSArchiveStore) RetainCheckpoint(ctx context.Context, uri string, generation int64, sha string) error {
+func (s *GCSColdStore) RetainCheckpoint(ctx context.Context, uri string, generation int64, sha string) error {
 	if generation <= 0 {
 		return fmt.Errorf("missing checkpoint generation")
 	}
-	obj, err := s.object(ctx, uri)
+	obj, err := s.objects.object(ctx, uri)
 	if err != nil {
 		return err
 	}
@@ -188,11 +188,11 @@ func (s *GCSArchiveStore) RetainCheckpoint(ctx context.Context, uri string, gene
 	return fmt.Errorf("GCS checkpoint metadata changed during cold registration")
 }
 
-func (s *GCSArchiveStore) FetchCheckpoint(ctx context.Context, uri string, generation int64, sha, path string) error {
+func (s *GCSColdStore) FetchCheckpoint(ctx context.Context, uri string, generation int64, sha, path string) error {
 	if generation <= 0 {
 		return fmt.Errorf("missing checkpoint generation")
 	}
-	obj, err := s.object(ctx, uri)
+	obj, err := s.objects.object(ctx, uri)
 	if err != nil {
 		return err
 	}
