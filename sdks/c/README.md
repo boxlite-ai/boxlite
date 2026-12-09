@@ -842,6 +842,29 @@ entries; do not free them individually. These functions release local SDK
 resources and leave domain bindings intact. Use `boxlite_domain_unbind()` to
 stop routing a domain.
 
+#### Streaming File Uploads
+
+```c
+// Check whether the live guest supports cancellable chunked uploads without starting a box
+BoxliteErrorCode boxlite_require_chunked_upload_guest(
+    CBoxHandle* handle,
+    CBoxCopyCb cb,
+    void* user_data,
+    CBoxliteError* out_error
+);
+
+// Cancel an in-flight copy-in stream and wake any writer blocked on backpressure
+void boxlite_copy_in_cancel(const CBoxCopyInStream* stream);
+```
+
+`boxlite_require_chunked_upload_guest()` pings the live guest and verifies both
+guest version `>= 0.14.0` and `safe_chunked_upload_cancellation`. It only
+supports a running local box (a non-running box returns `InvalidState`; a REST
+runtime returns `Unsupported` without issuing a request). `boxlite_copy_in_cancel()`
+is safe to call concurrently with `boxlite_copy_in_write()`, `boxlite_copy_in_close()`,
+or `boxlite_copy_in_abort()`; free the stream with `boxlite_copy_in_free()` only
+after those calls and `boxlite_copy_in_cancel()` have all returned.
+
 #### Discovery & Introspection
 
 ```c

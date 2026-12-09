@@ -91,6 +91,13 @@ impl GuestInterface {
         ))
     }
 
+    pub async fn require_chunked_upload_guest(&mut self) -> BoxliteResult<()> {
+        let mut request = tonic::Request::new(PingRequest {});
+        request.set_timeout(std::time::Duration::from_secs(5));
+        let response = self.client.ping(request).await?.into_inner();
+        ensure_chunked_upload_guest(&response)
+    }
+
     /// Fail before initialization if the guest cannot record the mounts the
     /// container runtime makes for declared directories. A directory added at
     /// runtime needs its record, or an online removal could not select it.
@@ -174,6 +181,17 @@ impl GuestInterface {
 /// A guest agent version as `(major, minor, patch)`.
 pub type GuestVersion = (u32, u32, u32);
 
+fn ensure_chunked_upload_guest(response: &boxlite_shared::PingResponse) -> BoxliteResult<()> {
+    ensure_guest_version(&response.version, (0, 14, 0))?;
+    if !response.safe_chunked_upload_cancellation {
+        return Err(BoxliteError::Unsupported(
+            "guest does not support cancellable chunked file uploads; recreate the box with the current runtime"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Parse the `major.minor.patch` core of a guest version.
 ///
 /// Any pre-release or build suffix is ignored, so a `0.9.8-rc1` guest counts
@@ -208,6 +226,27 @@ mod tests {
     use super::*;
 
     const MINIMUM: GuestVersion = (0, 9, 8);
+
+    #[test]
+    fn chunked_upload_guest_requires_streaming_version_and_cancellation() {
+        for (version, cancellation, supported) in [
+            ("0.13.9", true, false),
+            ("0.14.0", false, false),
+            ("0.14.0", true, true),
+        ] {
+            let response = boxlite_shared::PingResponse {
+                version: version.into(),
+                safe_chunked_upload_cancellation: cancellation,
+                ..Default::default()
+            };
+            let result = ensure_chunked_upload_guest(&response);
+            if supported {
+                assert!(result.is_ok(), "unexpected result: {result:?}");
+            } else {
+                assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
+            }
+        }
+    }
 
     #[test]
     fn aggregate_mount_identity_survives_proto_conversion() {
