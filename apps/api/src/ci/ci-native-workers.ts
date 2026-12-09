@@ -17,6 +17,7 @@ import {
   ExecutionScope,
   ListenerState,
   scopeKey,
+  VerifiedWebhook,
   WorkerExecutor,
   WorkerLaunch,
   validateWorkerResources,
@@ -32,7 +33,7 @@ import { CommerceBoxLimitService } from '../boxlite-rest/commerce-box-limit.serv
 import { boxToBoxResponse } from '../boxlite-rest/mappers/box-to-box.mapper'
 import { Context } from '../common/context/context'
 import { PlatformReason } from '../common/context/platform-reason.enum'
-import { CiNativeState } from './ci-native-state'
+import { CiNativeAuthority, CiNativeState } from './ci-native-state'
 import { uploadJitFile } from './ci-runner-files'
 type Effect = 'box-create' | 'box-stop' | 'box-remove' | 'jit-deliver'
 const CREATION_RECOVERY_DELAY_MS = 5 * 60 * 1000
@@ -62,40 +63,74 @@ export class CiNativeWorkers {
     if (!this.store.app) return { items: [], total: 0, page, totalPages: 0 }
     const { rows, total } = await this.store.transaction(async (tx, state) => {
       await this.store.root(state)
-      // Drive from the listener ledger instead of probing every organization
-      // box: the box-native primary-key range in ci_listener_state is one
-      // row per CI box, so the old per-row EXISTS anti-join collapses into a
-      // small id set, and count(*) OVER() folds the former second aggregate
-      // query into this single statement.
+      // Read the CI ledger once for the page and its total. Keep one row per Box.
       const orgBoxes = `WITH org_boxes AS MATERIALIZED (
-        SELECT ledger.payload->>'box' AS id
+        SELECT DISTINCT ON (ledger.payload->>'box')
+          ledger.payload->>'box' AS id, ledger.payload->'githubRun' AS "githubRun"
         FROM ci_listener_state ledger JOIN ci_listener_state scope
           ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
         WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.schema_version=1
           AND scope.record_key LIKE 'scope/%'
-          AND scope.payload->'scope'->>'organization'=$5::uuid::text)`
-      const matchingBoxes = `FROM box b
-        WHERE b."organizationId"=$2 AND b.state<>$3 AND b.id IN (SELECT id FROM org_boxes)
-        AND strpos(lower(b.name),lower($4))>0`
-      // $2 is the Box organization (uuid column); $5 rebinds the same value for
-      // the ledger's text comparison. One shared parameter would let PostgreSQL
-      // infer a single type for both contexts and fail one of them, and a bare
-      // text bind would lose the uuid normalization an uppercase X-Organization
-      // header needs to match the lowercased ledger records.
-      const parameters = [this.store.namespace, organization, BoxState.DESTROYED, name?.trim() ?? '', organization]
-      const rows = await tx.query(
-        `${orgBoxes} SELECT b.*, (count(*) OVER ())::int AS total ${matchingBoxes}
-        ORDER BY b."createdAt" DESC,b.id DESC LIMIT $6 OFFSET $7`,
+          AND scope.payload->'scope'->>'organization'=$2::uuid::text)`
+      const matchingBoxes = `FROM org_boxes worker JOIN box b ON b.id=worker.id
+        WHERE b."organizationId"=$2::uuid AND b.state<>$3 AND strpos(lower(b.name),lower($4))>0`
+      const parameters = [this.store.namespace, organization, BoxState.DESTROYED, name?.trim() ?? '']
+      const rows: (Box & {
+        githubRun: { repository: string; id: number } | null
+        total: number
+      })[] = await tx.query(
+        `${orgBoxes} SELECT b.*, worker."githubRun", (count(*) OVER ())::int AS total ${matchingBoxes}
+        ORDER BY b."createdAt" DESC,b.id DESC LIMIT $5 OFFSET $6`,
         [...parameters, limit, (page - 1) * limit],
       )
-      if (rows.length > 0) return { rows, total: rows[0].total as number }
-      // An empty page 1 proves the set empty at this snapshot; only a
-      // past-the-end page needs the one-query count of the same small set.
-      if (page === 1) return { rows, total: 0 }
-      const [count] = await tx.query(`${orgBoxes} SELECT count(*)::int AS total ${matchingBoxes}`, parameters)
-      return { rows, total: count.total as number }
+      let total = rows[0]?.total ?? 0
+      if (!rows.length && page > 1) {
+        const [count] = await tx.query(`${orgBoxes} SELECT count(*)::int AS total ${matchingBoxes}`, parameters)
+        total = count.total
+      }
+      return { rows, total }
     })
-    return { items: await this.boxes.toBoxDtos(rows), total, page, totalPages: Math.ceil(total / limit) }
+    const items = (await this.boxes.toBoxDtos(rows)).map((box, index) =>
+      Object.assign(box, { githubRun: rows[index].githubRun }),
+    )
+    return { items, total, page, totalPages: Math.ceil(total / limit) }
+  }
+  async recordRun(tx: EntityManager, binding: CiNativeAuthority, notification: VerifiedWebhook): Promise<void> {
+    const run = notification.assignedRun
+    if (!run) return
+    const worker = run.runnerName.slice('ci-jit-'.length)
+    // GitHub can give the capacity trigger's job to a different runner.
+    await tx.query(
+      `UPDATE ci_listener_state ledger SET
+        payload=jsonb_set(ledger.payload,'{githubRun}',$1::jsonb),
+        record_version=gen_random_uuid(), updated_at=clock_timestamp()
+      FROM ci_listener_state allocation JOIN ci_listener_state scope
+        ON scope.namespace=allocation.namespace AND scope.record_key=allocation.payload->>'scope'
+      WHERE ledger.namespace=$2 AND allocation.namespace=ledger.namespace
+        AND ledger.record_key=$3 AND allocation.record_key=$4
+        AND ledger.payload->>'scope'=scope.record_key AND ledger.payload->>'box'=allocation.payload#>>'{box,id}'
+        AND allocation.payload->>'name'=$5 AND allocation.payload#>>'{runner,id}'=$6
+        AND scope.payload#>>'{scope,binding}'=$7 AND scope.payload#>>'{scope,generation}'=$8
+        AND scope.payload#>>'{scope,organization}'=$9 AND scope.payload->>'application'=$10
+        AND scope.payload#>>'{scope,installation,id}'=$11
+        AND (scope.payload#>>'{scope,runners,repository,id}'=$12
+          OR scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array($12::bigint))
+        AND NOT ledger.payload ? 'githubRun'`,
+      [
+        JSON.stringify({ repository: run.repository, id: run.runId }),
+        this.store.namespace,
+        'box-native/' + worker,
+        'worker/' + worker,
+        run.runnerName,
+        String(run.runnerId),
+        binding.binding,
+        String(binding.generation),
+        binding.organization,
+        notification.application,
+        String(binding.installation.id),
+        String(notification.hint.repositoryId),
+      ],
+    )
   }
   open(
     original: ExecutionScope,

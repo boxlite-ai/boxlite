@@ -2,6 +2,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { IngressTransaction, ListenerState } from './state/store'
 import { Json, StateConflict, StateCorrupt } from './state/database'
+import { decodeRepository } from './jobs'
 import { parseResourceLabels } from './resource-labels'
 import { JobIdentityConflict, JobObservation, jobObservationChanges, JobRejection } from './job-observation'
 
@@ -86,6 +87,7 @@ export function ciWakeHint(event: string, value: unknown): WakeHint | null {
   return { installationId: body.installation.id, accountId: body.installation.account.id, repositoryId: 0, job: null }
 }
 export interface VerifiedWebhook {
+  assignedRun?: { runnerName: string; runnerId: number; repository: string; runId: number }
   jobTiming?: { createdAt: string; occurredAt: string }
   observation?: JobObservation
   /** Trusted host provenance; verifyWebhook never reads this field from the body. */
@@ -95,6 +97,26 @@ export interface VerifiedWebhook {
   event: string
   hint: WakeHint
 }
+const jitRunnerName = (value: unknown): value is string =>
+  typeof value === 'string' && /^ci-jit-[a-f0-9]{32}$/.test(value)
+
+function assignedRun(job: Record<string, unknown>, repository: unknown): VerifiedWebhook['assignedRun'] {
+  if (job.status === 'queued' || !id(job.runner_id) || !id(job.run_id) || !jitRunnerName(job.runner_name))
+    return undefined
+  try {
+    const { owner, name } = decodeRepository(repository)
+    return {
+      runnerName: job.runner_name,
+      runnerId: job.runner_id,
+      repository: `${owner.login}/${name}`,
+      runId: job.run_id,
+    }
+  } catch {
+    // Display metadata is optional on an otherwise valid scheduling notification.
+    return undefined
+  }
+}
+
 const utcTimestamp = (value: unknown): value is string =>
   typeof value === 'string' &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) &&
@@ -105,8 +127,7 @@ function jobTiming(job: Record<string, unknown>, observation: JobObservation): V
   const createdAt = job.created_at
   if (!utcTimestamp(createdAt)) return undefined
   if (observation.status === 'queued') return { createdAt, occurredAt: createdAt }
-  if (!observation.runner || typeof job.runner_name !== 'string' || !/^ci-jit-[a-f0-9]{32}$/.test(job.runner_name))
-    return undefined
+  if (!observation.runner || !jitRunnerName(job.runner_name)) return undefined
   const occurredAt = observation.status === 'in_progress' ? job.started_at : job.completed_at
   if (!utcTimestamp(occurredAt) || Date.parse(occurredAt) < Date.parse(createdAt)) return undefined
   try {
@@ -147,13 +168,13 @@ export function verifyWebhook(
   }
   if (event !== 'workflow_job') return verified
   // ciWakeHint validated the signed workflow job before this projection.
-  const job = (value as { workflow_job: Record<string, unknown> }).workflow_job
+  const { workflow_job: job, repository } = value as { workflow_job: Record<string, unknown>; repository: unknown }
   const observation: JobObservation = {
     status: job.status as JobObservation['status'],
     labels: job.labels as string[],
     runner: (job.runner_id as number | undefined) || null,
   }
-  return { ...verified, observation, jobTiming: jobTiming(job, observation) }
+  return { ...verified, observation, jobTiming: jobTiming(job, observation), assignedRun: assignedRun(job, repository) }
 }
 
 async function retryStateConflict<T>(operation: () => Promise<T>): Promise<T> {

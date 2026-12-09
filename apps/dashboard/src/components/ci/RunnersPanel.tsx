@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { ArrowUpRight } from '@/components/ui/icon'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 import { useEffect, useState } from 'react'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -102,7 +103,7 @@ export function RunnersPanel() {
             </colgroup>
             <thead className="border-b border-border">
               <tr>
-                {['Name', 'Box ID', 'Image', 'CPU', 'Memory', 'Disk', 'Status', 'Created'].map((title) => (
+                {['Name', 'Box ID', 'GitHub Run', 'CPU', 'Memory', 'Disk', 'Status', 'Created'].map((title) => (
                   <th key={title}>{title}</th>
                 ))}
               </tr>
@@ -130,9 +131,25 @@ export function RunnersPanel() {
                     </span>
                   </td>
                   <td className="font-mono text-muted-foreground">
-                    <span className="block truncate" title={box.image}>
-                      {box.image || '—'}
-                    </span>
+                    {box.githubRun ? (
+                      <a
+                        className="group inline-flex max-w-full items-center gap-1 rounded-sm hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+                        href={`https://github.com/${box.githubRun.repository}/actions/runs/${box.githubRun.id}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`${box.githubRun.repository}:${box.githubRun.id}`}
+                      >
+                        <span className="min-w-0 truncate text-foreground">
+                          {box.githubRun.repository}:{box.githubRun.id}
+                        </span>
+                        <ArrowUpRight
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-muted-foreground group-hover:text-foreground"
+                        />
+                      </a>
+                    ) : (
+                      '—'
+                    )}
                   </td>
                   <td className="whitespace-nowrap font-mono text-muted-foreground">{box.cpu ?? '—'} vCPU</td>
                   <td className="whitespace-nowrap font-mono text-muted-foreground">{box.memory ?? '—'} GiB</td>
