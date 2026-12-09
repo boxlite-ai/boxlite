@@ -150,6 +150,36 @@ describe('SpeculativeCreateAdmissionService', () => {
     expect(repository.transitionCreationAdmission).not.toHaveBeenCalled()
   })
 
+  it('rejects promptly on abort without waiting for slow Commerce reads', async () => {
+    const { service, quota, repository } = makeService()
+    const controller = new AbortController()
+    // Neither read ever settles: a startup failure must not wait on Commerce.
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise<any>(() => undefined),
+      done: jest.fn(),
+    }
+    const finalizing = service.finalize(
+      { id: 'box-1', organizationId: 'org-1' },
+      work,
+      { cpu: 1, mem: 1, disk: 1 },
+      controller.signal,
+    )
+    controller.abort(new Error('startup failed'))
+
+    await expect(
+      Promise.race([
+        finalizing.then(
+          () => 'resolved',
+          (error) => (error as Error).message,
+        ),
+        new Promise((resolve) => setTimeout(() => resolve('timed out waiting for Commerce'), 250)),
+      ]),
+    ).resolves.toBe('startup failed')
+    expect(quota.reserveExisting).not.toHaveBeenCalled()
+    expect(repository.transitionCreationAdmission).not.toHaveBeenCalled()
+  })
+
   it('removes the no-effect replay marker from a post-dispatch quota rejection', async () => {
     const { service, quota, work } = makeService()
     quota.reserveExisting.mockRejectedValue(new BoxCreationLimitExceededError(3, 3))

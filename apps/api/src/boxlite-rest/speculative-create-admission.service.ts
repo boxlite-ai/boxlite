@@ -89,7 +89,26 @@ export class SpeculativeCreateAdmissionService {
     let transitionStarted = false
     try {
       signal?.throwIfAborted()
-      const [maxCreatedBoxes, limits] = await Promise.all([work.maxCreatedBoxes, work.resourceLimits])
+      // A fast startup failure aborts this signal while the Commerce reads are
+      // still in flight; observe the abort as soon as it fires instead of
+      // after the reads settle, so a slow Commerce round-trip does not hold
+      // the rejection (and its reject() record) hostage.
+      const reads = Promise.all([work.maxCreatedBoxes, work.resourceLimits])
+      // The abort path may abandon this aggregate mid-flight; the underlying
+      // promises are already marked handled in start(), and this keeps the
+      // aggregate itself from reporting its own late rejection.
+      reads.catch(() => undefined)
+      let onAbort!: () => void
+      const [maxCreatedBoxes, limits] = await (signal
+        ? Promise.race([
+            reads,
+            new Promise<never>((_, reject) => {
+              onAbort = () => reject(signal.reason)
+              signal.addEventListener('abort', onAbort, { once: true })
+            }),
+          ])
+        : reads)
+      signal?.removeEventListener('abort', onAbort)
       // A startup failure may settle while slow Commerce work is in flight.
       // Never reserve or commit admission after that failure is observed.
       signal?.throwIfAborted()

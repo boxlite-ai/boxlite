@@ -386,6 +386,11 @@ export class BoxliteWsProxyService {
       )
       if (socket.destroyed) return
       if (!isBoxCommerciallyAdmitted(box)) {
+        // Every sibling early-return finishes its spans; leaving them open
+        // here would strand the trace with an unended lookup.
+        const error = new Error('box not commercially admitted')
+        lookup.finish('error', error)
+        root.finish('error', error)
         respondAndClose(socket, 409, 'Conflict')
         return
       }
