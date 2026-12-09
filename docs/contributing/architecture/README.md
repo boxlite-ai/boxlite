@@ -354,7 +354,11 @@ re-verify `exists()`, and lookup errors are never cached (evicting any stale ent
 ### Jailer (security isolation)
 
 Defense-in-depth sandbox around the shim process. The layers, platforms, and configuration are
-described in [Security](../../concepts/security.md).
+described in [Security](../../concepts/security.md). On Linux 5.7+ (`x86_64`/`aarch64`),
+`ShimSpawner` spawns the shim via a no-fork `clone3(CLONE_VM | CLONE_VFORK | CLONE_INTO_CGROUP)`
+path with atomic cgroup v2 placement and pre-`execve` setup; see the
+[Jailer threat model](../../../src/boxlite/src/jailer/README.md#no-fork-linux-spawn-and-atomic-cgroup-placement)
+for fallback conditions and contracts.
 
 On Linux, `bwrap` user-namespace capability probing (`src/boxlite/src/jailer/bwrap.rs`) uses a
 double-checked lock to singleflight concurrent cold starts, caching only successful probes so
