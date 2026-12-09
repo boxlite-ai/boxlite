@@ -245,6 +245,7 @@ export const gcpRunnerProvider =
     project,
     zone: stageZone,
     runnerZones,
+    legacyFleetZone,
     placement,
     artifactsBucket,
     volumePrefix,
@@ -256,6 +257,7 @@ export const gcpRunnerProvider =
     /** A zone. An instance is zonal even where its subnet is not. */
     zone: string
     runnerZones?: ReadonlyMap<string, string>
+    legacyFleetZone?: string
     placement: Extract<Placement, { cloud: 'gcp' }>
     /** Where a build-mode binary is staged. Read-only, and only under `runner/`. */
     artifactsBucket: string
@@ -865,6 +867,7 @@ udevadm trigger --name-match=kvm || true`,
           skipAwaitRollout: false,
         },
         {
+          aliases: batch.zone === legacyFleetZone && batch.resourceName !== 'RunnerBinary' ? [{ name: 'RunnerBinaryFleet' }] : [],
           // Scoped updates skip the VM resources, so artifact access is also a direct prerequisite.
           dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
           customTimeouts: { create: '40m', update: '40m' },

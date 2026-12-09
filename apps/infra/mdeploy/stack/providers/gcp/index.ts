@@ -61,6 +61,7 @@ export const gcpStackProviders = ({
   appShort,
   zone: declaredZone = null,
   runnerZones = new Map<string, string>(),
+  legacyFleetZone,
   domain,
   dashboardDomain = null,
   zoneId,
@@ -87,6 +88,7 @@ export const gcpStackProviders = ({
   /** The zone machines are created in, or null for the region's first. */
   zone?: string | null
   runnerZones?: Map<string, string>
+  legacyFleetZone?: string
   /** The stage's own domain. `api.<domain>` is where the control plane answers. */
   domain: string
   /** Where the dashboard is served, or null for the stage domain itself. */
@@ -250,6 +252,7 @@ export const gcpStackProviders = ({
     runners: ({ network, adminApiKey, regionId, dependsOn }) =>
       gcpRunnerProvider({
         runnerZones,
+        legacyFleetZone,
         project,
         zone,
         placement: placement(network, 'runner'),

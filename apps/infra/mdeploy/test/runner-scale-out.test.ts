@@ -294,7 +294,7 @@ exec bash ./start`
       )
       assert.deepEqual(canary.args.rollout, { disruptionBudget: { fixed: 1 }, minWaitDuration: '300s' })
       assert.equal(canary.args.skipAwaitRollout, false)
-      const fleet = resources.get('RunnerBinaryFleet')
+      const fleet = resources.get('RunnerBinaryFleet-us-east5-a')
       if (count === 1) {
         assert.equal(fleet, undefined)
         continue
@@ -331,7 +331,7 @@ exec bash ./start`
           hosts: [...resources.entries()]
             .filter(([name]) => /^Runner(?:-runner-\d+)?$/.test(name))
             .map(([, entry]) => entry.args),
-          policies: ['RunnerBinary', 'RunnerBinaryFleet'].flatMap((name) =>
+          policies: ['RunnerBinary', 'RunnerBinaryFleet-us-east5-a'].flatMap((name) =>
             resources.has(name) ? [resources.get(name)!.args] : [],
           ),
         })

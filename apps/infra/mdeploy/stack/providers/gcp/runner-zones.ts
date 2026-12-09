@@ -35,3 +35,16 @@ export function runnerZonesFromState({ app, stage, region, fleet, defaultZone, r
   }
   return zones
 }
+
+/** Only the zone recorded for the former fleet assignment may adopt its URN. */
+export function legacyFleetZoneFromState(app: string, stage: string, resources: readonly DeployedResource[]) {
+  const urn = `urn:pulumi:${stage}::${app}::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::RunnerBinaryFleet`
+  const legacy = resources.find(resource => resource.urn === urn && !resource.delete)
+  if (!legacy) return undefined
+  const zone = legacy.inputs?.location
+  if (!zone) throw new Error(`Missing recorded location for ${urn}`)
+  if (resources.some(resource => resource.urn === `${urn}-${zone}` && !resource.delete)) {
+    throw new Error(`Conflicting fleet assignment identities in ${zone}`)
+  }
+  return zone
+}

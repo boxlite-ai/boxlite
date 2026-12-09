@@ -13,7 +13,7 @@ import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
 import { componentTargets, deploymentComponents, type DeployedResource } from '../src/components.ts'
 import { runnerFleetFrom } from '../src/stack-env.ts'
-import { runnerZonesFromState } from '../stack/providers/gcp/runner-zones.ts'
+import { legacyFleetZoneFromState, runnerZonesFromState } from '../stack/providers/gcp/runner-zones.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { awsImages, gcpImages } from '../stack/image.ts'
@@ -55,7 +55,7 @@ const unwrap = (input: any): any =>
         : input
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
-const runnerState = (count: number, build = false, runnerZones?: Map<string, string>) => {
+const runnerState = (count: number, build = false, runnerZones?: Map<string, string>, prior: DeployedResource[] = []) => {
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
     new Proxy(function () {}, {
@@ -88,6 +88,7 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
   gcpRunnerProvider({
     project: scope.project!,
     runnerZones,
+    legacyFleetZone: legacyFleetZoneFromState(app, stage, prior),
     zone: scope.zone ?? `${scope.region}-a`,
     artifactsBucket: 'test-artifacts',
     volumePrefix: 'test-volume',
@@ -665,4 +666,47 @@ test('full GCP previews read runner placement from a valid stack export', async 
     assert.deepEqual(observed, expected)
     if (error) assert.match(logs.join('\n'), error)
   }
+})
+
+test('a surviving fleet zone keeps its policy URN when the first fleet zone disappears', () => {
+  const a = 'us-east5-a'
+  const b = 'us-east5-b'
+  const policies = (secondZone: string) => runnerState(3, false, new Map([
+    ['Runner', b], ['Runner-runner-2', secondZone], ['Runner-runner-3', b],
+  ])).filter(resource => resource.type.endsWith(':OsPolicyAssignment') && resource.inputs?.location === b)
+  const before = policies(a).find(resource => resource.name !== 'RunnerBinary')!
+  const after = policies(b).find(resource => resource.name !== 'RunnerBinary')!
+  assert.equal(after.urn, before.urn)
+  assert.equal(after.name, 'RunnerBinaryFleet-' + b)
+  assert.deepEqual(after.inputs!.instanceFilter!.inclusionLabels!.map(entry => entry.labels['boxlite-runner']), [
+    'runner-2', 'runner-3',
+  ])
+})
+
+test('the legacy fleet name follows its recorded location for one full migration', () => {
+  const a = 'us-east5-a'
+  const b = 'us-east5-b'
+  const zones = new Map([['Runner', a], ['Runner-runner-2', b], ['Runner-runner-3', a]])
+  const policy = (resources: ReturnType<typeof runnerState>, zone: string) =>
+    resources.find(resource => resource.name === 'RunnerBinaryFleet-' + zone)!
+  const fresh = runnerState(3, false, zones)
+  const original = policy(fresh, a)
+  const old = { ...original, urn: original.urn.slice(0, -('-' + a).length) }
+  const checkpoint = fresh.map(resource => resource === original ? old : resource)
+  const migrated = runnerState(3, false, zones, checkpoint)
+  assert.deepEqual(policy(migrated, a).options.aliases, [{ name: 'RunnerBinaryFleet' }])
+  assert.deepEqual(policy(migrated, b).options.aliases, [])
+  assert.deepEqual(migrated.find(resource => resource.name === 'RunnerBinary')!.options.aliases, [])
+  assert.deepEqual(policy(migrated, a).inputs, original.inputs)
+  assert.equal(policy(migrated, a).inputs!.location, a)
+
+  const repeated = runnerState(3, false, zones, migrated)
+  assert.deepEqual(policy(repeated, a).options.aliases, [])
+  const withoutA = runnerState(2, false, zones, checkpoint)
+  assert.equal(policy(withoutA, a), undefined)
+  assert.deepEqual(policy(withoutA, b).options.aliases, [])
+  assert.equal(policy(withoutA, b).urn, policy(fresh, b).urn)
+  assert.throws(() => legacyFleetZoneFromState(app, stage, [...fresh, old]), /Conflicting fleet assignment/)
+  assert.throws(() => legacyFleetZoneFromState(app, stage, [{ ...old, inputs: {} }]), /Missing recorded location/)
+  assert.equal(legacyFleetZoneFromState(app, stage, [{ ...old, delete: true }]), undefined)
 })

@@ -42,9 +42,13 @@ mdeploy groups OS Config assignments by rollout order and zone:
 | Assignment | Hosts | Rollout |
 | --- | --- | --- |
 | `<app>-<stage>-runner-binary` | First runner | One host, 300-second observation window |
-| `<app>-<stage>-runner-binary-fleet` | Remaining runners in the second runner’s zone | 100% parallel, no additional observation window |
+| `<app>-<stage>-runner-binary-fleet` | Remaining runners in each zone | 100% parallel, no additional observation window |
 
-Each additional fleet zone has its own assignment with the same fleet name in that location.
+Each fleet zone has its own assignment with Pulumi logical name `RunnerBinaryFleet-<zone>`.
+Run a full `api+runner` deployment to migrate stacks with the old `RunnerBinaryFleet` name.
+The assignment in its recorded zone adopts that name as an alias, preserving its GCP identity.
+
+If a zone has no remaining fleet runners, its assignment is removed. Other zones keep their logical names.
 Pulumi waits for the canary and then each fleet assignment in order.
 
 A single-runner stage has only the first assignment. For four runners, the configured observation time

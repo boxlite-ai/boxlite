@@ -161,8 +161,8 @@ export const runnerNamePrefix = ({ app, stage }: { app: string; stage: string })
 /**
  * The OS policy assignments used by both mdeploy and runner:update.
  *
- * Keep the original name for the first host; the remaining hosts have a
- * zonal fleet assignments so only the canary pays the observation window.
+ * The first host is the canary. Fleet assignments are identified by zone,
+ * independently of rollout order and membership.
  */
 export const runnerPolicyBatches = <T>(
   { app, stage }: { app: string; stage: string },
@@ -190,13 +190,11 @@ export const runnerPolicyBatches = <T>(
       if (members) members.push(host)
       else groups.set(zone, [host])
     }
-    return Array.from(groups, ([zone, hosts], index) => ({
+    return Array.from(groups, ([zone, hosts]) => ({
       ...batch,
       zone,
       hosts,
-      // Retain the original assignment for the first fleet slot's zone.
-      resourceName: index ? `${batch.resourceName}-${zone}` : batch.resourceName,
-      // OS Config scopes the physical assignment name by its location.
+      resourceName: batch.resourceName === 'RunnerBinaryFleet' ? `RunnerBinaryFleet-${zone}` : batch.resourceName,
     }))
   })
 

@@ -262,11 +262,12 @@ export const gcpProgram =
       staging: { cloud: 'gcp', bucket: artifactsBucket },
     })
 
-    const { runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
-    const runnerZones = components === 'api' ? undefined : runnerZonesFromState({
+    const { legacyFleetZoneFromState, runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
+    const resources = components === 'api' ? undefined : await readResources()
+    const runnerZones = resources && runnerZonesFromState({
       app, stage, region, fleet: stackEnvironment.runnerFleet,
       defaultZone: config.runners.runnerZone ?? zoneIn(region, zone),
-      resources: await readResources(),
+      resources,
     })
     const outputs = deployStack({
       providers: gcpStackProviders({
@@ -280,6 +281,7 @@ export const gcpProgram =
         // 30 characters and `mstage.env.json` is where that abbreviation lives.
         appShort: stageConfig.appShort,
         runnerZones,
+        legacyFleetZone: resources && legacyFleetZoneFromState(app, stage, resources),
         zone,
         domain: stackEnvironment.domain,
         dashboardDomain: stackEnvironment.dashboardDomain,
