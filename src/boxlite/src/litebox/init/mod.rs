@@ -368,7 +368,7 @@ impl BoxBuilder {
         let declared =
             if status != BoxStatus::Running && config.engine_kind == crate::vmm::VmmKind::Native {
                 let declared = runtime.box_manager.store().mounts(config.id.as_str())?;
-                declared.apply_to_boot(&mut config.options);
+                declared.apply_to_boot(&mut config.options)?;
                 Some(declared)
             } else {
                 None
