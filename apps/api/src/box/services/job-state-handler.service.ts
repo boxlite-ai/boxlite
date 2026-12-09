@@ -6,6 +6,8 @@
 
 import { Injectable, Logger, Optional } from '@nestjs/common'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxCreationCompensationService } from './box-creation-compensation.service'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { Job } from '../entities/job.entity'
@@ -40,6 +42,7 @@ export class JobStateHandlerService {
     private readonly imagePullFailureService: ImagePullFailureService,
     private readonly checkpointJobReceiver: CheckpointJobReceiver,
     @Optional() private readonly imageResolver?: ImageResolverService,
+    @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
   ) {}
 
   /**
@@ -114,6 +117,7 @@ export class JobStateHandlerService {
   private async handleCreateBoxJobCompletion(job: Job): Promise<boolean> {
     const boxId = job.resourceId
     if (!boxId) return false
+    let needsCompensation = false
 
     // Set once the row write lands, so an effect that throws after it does not
     // turn an applied completion into "nothing to release".
@@ -129,9 +133,14 @@ export class JobStateHandlerService {
         this.logger.debug(`CREATE_BOX job ${job.id} completed successfully, marking box ${boxId} as STARTED`)
         const box = await this.completeCreateBoxJob(boxId, updateData)
         if (!box) {
+          // The cold path read the box (or not) without writing it; the
+          // compensation's REJECTED gate filters boxes that were never
+          // rejected, so arm the trigger and let the gate decide.
+          needsCompensation = true
           return await this.handleUnmatchedCreateBoxCompletion(job, updateData)
         }
         applied = true
+        needsCompensation = box.creationAdmission !== BoxCreationAdmission.ADMITTED
 
         if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
           recordBoxJobOutcome('box.create', job.status, box, job)
@@ -139,12 +148,22 @@ export class JobStateHandlerService {
         return true
       }
 
-      const box = await this.boxRepository.findOne({ where: { id: boxId } })
+      let box: Box | null
+      try {
+        box = await this.boxRepository.findOne({ where: { id: boxId } })
+      } catch (error) {
+        // The job is terminal and will never call back again, so a failed
+        // read must keep the compensation trigger alive; the compensation's
+        // REJECTED gate filters boxes that were never rejected.
+        needsCompensation = true
+        throw error
+      }
       if (!box) {
         this.logger.warn(`Box ${boxId} not found for CREATE_BOX job ${job.id}`)
         return false
       }
 
+      needsCompensation = box.creationAdmission !== BoxCreationAdmission.ADMITTED
       if (box.desiredState !== BoxDesiredState.STARTED) {
         this.logger.error(
           `Box ${boxId} is not in desired state STARTED for CREATE_BOX job ${job.id}. Desired state: ${box.desiredState}`,
@@ -177,6 +196,12 @@ export class JobStateHandlerService {
     } catch (error) {
       this.logger.error(`Error handling CREATE_BOX job completion for box ${boxId}:`, error)
       return applied
+    } finally {
+      if (needsCompensation) {
+        void this.creationCompensation
+          ?.onCreateSettled(boxId)
+          .catch((error) => this.logger.error(`Failed to schedule rejected Box ${boxId} cleanup: ${error}`))
+      }
     }
   }
 

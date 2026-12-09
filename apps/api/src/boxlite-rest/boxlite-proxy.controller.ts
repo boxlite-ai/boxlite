@@ -48,6 +48,7 @@ import { RunnerService } from '../box/services/runner.service'
 import { AUTO_RESUMABLE_STATES, BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { isBoxCommerciallyAdmitted } from '../box/utils/box-admission.util'
 import { reportedBoxState } from '../box/utils/box-state.util'
 import { Box } from '../box/entities/box.entity'
 import { Runner } from '../box/entities/runner.entity'
@@ -642,6 +643,9 @@ export class BoxliteProxyController {
   }
 
   private async openTunnel(box: Box, boxId: string, port: number, organizationId: string, options: PrepareTunnelDto) {
+    if (!isBoxCommerciallyAdmitted(box)) {
+      throw new ConflictException(`Box ${boxId} has not completed commercial admission`)
+    }
     // Tunnel URLs expose the box to the public internet, so only a box with
     // inbound access enabled can use one. Any other box is reached through
     // the authenticated API.
@@ -769,6 +773,11 @@ export class BoxliteProxyController {
     })()
     if (!box) {
       throw new NotFoundException(`Box ${boxId} not found`)
+    }
+    // Before resume or dispatch: the refusal is no effect, so a keyed request
+    // can retry once the Box is admitted.
+    if (!isBoxCommerciallyAdmitted(box)) {
+      throw noEffect(new ConflictException(`Box ${boxId} has not completed commercial admission`))
     }
 
     req[AUDIT_TARGET_ID] = box.id

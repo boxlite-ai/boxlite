@@ -12,7 +12,9 @@ import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { OnEvent } from '@nestjs/event-emitter'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
+import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxState } from '../../box/enums/box-state.enum'
+import { isBoxCommerciallyAdmitted } from '../../box/utils/box-admission.util'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxEvents } from './../../box/constants/box-events.constants'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -127,6 +129,36 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     )
   }
 
+  @OnEvent(BoxEvents.ADMITTED)
+  @TrackJobExecution()
+  async handleBoxAdmitted(event: BoxCreatedEvent) {
+    // Billing opens when the Box is commercially admitted, not when it reaches
+    // STARTED: speculative creates dispatch before admission, so a fast start
+    // (or a warm-pool claim) lands while `creationAdmission` is still pending.
+    if (event.box.state !== BoxState.STARTED) return
+    const lease = await this.waitForLock(event.box.id)
+    await this.withLease(
+      lease,
+      async (signal) => {
+        signal.throwIfAborted()
+        // The event carries the snapshot taken at commit time; a fast STOP or
+        // DELETE can land before this handler runs, so bill from the live row.
+        const box = await this.boxRepository.findOne({ where: { id: event.box.id } })
+        signal.throwIfAborted()
+        // A destroy requested between the ADMITTED commit and this handler
+        // must not reopen compute billing: a late ADMITTED cannot resurrect a
+        // period the stop already decided against.
+        if (!box || box.state !== BoxState.STARTED || box.desiredState === BoxDesiredState.DESTROYED) return
+        // The STARTED handler can open this transition's period first, when its
+        // live re-read sees the admission commit. That period is the billing
+        // this handler would open, so the insert yields to it.
+        await this.openUsagePeriodUnlessOpen(box)
+        signal.throwIfAborted()
+      },
+      `box ${event.box.id}`,
+    )
+  }
+
   @OnEvent(BoxEvents.STATE_UPDATED)
   @TrackJobExecution()
   async handleBoxStateUpdate(event: BoxStateUpdatedEvent) {
@@ -140,11 +172,33 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
         signal.throwIfAborted()
         switch (event.newState) {
           case BoxState.STARTED: {
+            // A speculative Box can reach STARTED while finalize is still
+            // committing ADMITTED, and the job completion then emits this event
+            // carrying a snapshot that still says pending. Re-read the live row
+            // under the lock on that branch alone — the common admitted
+            // snapshot bills straight from the event.
+            let box = event.box
+            if (!isBoxCommerciallyAdmitted(box)) {
+              const live = await this.boxRepository.findOne({ where: { id: event.box.id } })
+              signal.throwIfAborted()
+              // The live row answers for a Box that moved on while this event
+              // waited for the lock: still pending bills once ADMITTED lands,
+              // and a Box that stopped or is being destroyed starts no period.
+              if (
+                !live ||
+                !isBoxCommerciallyAdmitted(live) ||
+                live.state !== BoxState.STARTED ||
+                live.desiredState === BoxDesiredState.DESTROYED
+              ) {
+                return
+              }
+              box = live
+            }
             await this.boxUsagePeriodRepository.manager.transaction(async (transactionalEntityManager) => {
               const transitionAt = new Date()
               await this.closeUsagePeriod(event.box.id, transactionalEntityManager, transitionAt)
               signal.throwIfAborted()
-              await this.openUsagePeriodFor(event.box, event.newState, transactionalEntityManager, transitionAt)
+              await this.openUsagePeriodFor(box, event.newState, transactionalEntityManager, transitionAt)
               signal.throwIfAborted()
             })
             break
@@ -201,12 +255,38 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     await this.createUsagePeriod(box, expected, entityManager, startAt)
   }
 
+  // Billing opens with a single insert and the one-open-period index is the
+  // arbiter: a period the STARTED handler already opened makes this one a
+  // no-op, so no read precedes the insert.
+  private async openUsagePeriodUnlessOpen(box: Box): Promise<void> {
+    const expected = expectedOpenPeriod({ ...box, state: BoxState.STARTED })
+    if (expected === null) {
+      return
+    }
+    await this.boxUsagePeriodRepository
+      .createQueryBuilder()
+      .insert()
+      .into(BoxUsagePeriod)
+      .values(this.newUsagePeriod(box, expected))
+      .onConflict('("boxId") WHERE "endAt" IS NULL DO NOTHING')
+      .execute()
+  }
+
   private async createUsagePeriod(
     box: Pick<Box, 'id' | 'organizationId' | 'region'>,
     shape: UsagePeriodShape,
     entityManager?: EntityManager,
     startAt = new Date(),
   ) {
+    const usagePeriod = this.newUsagePeriod(box, shape, startAt)
+    await (entityManager ? entityManager.save(usagePeriod) : this.boxUsagePeriodRepository.save(usagePeriod))
+  }
+
+  private newUsagePeriod(
+    box: Pick<Box, 'id' | 'organizationId' | 'region'>,
+    shape: UsagePeriodShape,
+    startAt = new Date(),
+  ): BoxUsagePeriod {
     const usagePeriod = new BoxUsagePeriod()
     usagePeriod.boxId = box.id
     usagePeriod.startAt = startAt
@@ -218,7 +298,7 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     usagePeriod.organizationId = box.organizationId
     usagePeriod.region = box.region
 
-    await (entityManager ? entityManager.save(usagePeriod) : this.boxUsagePeriodRepository.save(usagePeriod))
+    return usagePeriod
   }
 
   private async closeUsagePeriod(boxId: string, entityManager?: EntityManager, endAt = new Date()) {
@@ -288,6 +368,14 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
                 })
                 boxSignal.throwIfAborted()
                 if (!currentUsagePeriod) {
+                  return
+                }
+
+                // An unadmitted Box bills nothing: its stray period is voided
+                // outright, because a closed row would be archived and exported
+                // while the drift pass only ever sees it while still open.
+                if (box && !isBoxCommerciallyAdmitted(box)) {
+                  await transactionalEntityManager.remove(currentUsagePeriod)
                   return
                 }
 
@@ -403,12 +491,17 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
         // exclude it.
         .andWhere('b.pending = false')
         .andWhere('b."updatedAt" < :graceCutoff', { graceCutoff })
+        // Unadmitted Boxes bill nothing; they are only scanned when a stray
+        // period is still open, so the reconcile pass closes it instead of
+        // leaving billable rows behind.
+        .andWhere(`(b."creationAdmission" = 'admitted' OR p.id IS NOT NULL)`)
         .andWhere('b.state IN (:...trackedStates)', {
           trackedStates: [...BOX_STATES_WITH_OPEN_PERIOD, ...BOX_STATES_WITHOUT_OPEN_PERIOD],
         })
         .andWhere(
           `(
-           (b.state IN (:...withStates) AND (
+           (b."creationAdmission" <> 'admitted' AND p.id IS NOT NULL)
+        OR (b.state IN (:...withStates) AND (
                 p.id IS NULL
              OR p.disk <> b.disk
              -- the ledger stores organizationId as text, the box table as uuid
@@ -465,6 +558,17 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
           if (!open) {
             return
           }
+          // A period on an unadmitted Box must never reach the export outbox:
+          // closing still archives and enqueues it, so void the rows instead.
+          // A deleted row (physically cleaned up) cannot answer for itself —
+          // its open period only exists because the box was admitted when it
+          // opened, so it closes and exports as an ordinary orphan.
+          if (box && !isBoxCommerciallyAdmitted(box)) {
+            await this.boxUsagePeriodRepository.delete({ boxId: candidate.box_id })
+            signal.throwIfAborted()
+            this.recordDrift('void-unadmitted', candidate.box_id)
+            return
+          }
           await this.closeUsagePeriod(candidate.box_id)
           signal.throwIfAborted()
           this.recordDrift('orphan', candidate.box_id)
@@ -499,7 +603,7 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     })
   }
 
-  private recordDrift(kind: 'missing' | 'orphan' | 'stale_shape', boxId: string): void {
+  private recordDrift(kind: 'missing' | 'orphan' | 'stale_shape' | 'void-unadmitted', boxId: string): void {
     getDriftCounter().add(1, { kind })
     this.logger.warn(`Repaired ${kind} usage period drift for box ${boxId}`)
   }

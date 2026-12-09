@@ -123,10 +123,11 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(updated.getResultMetadata()).toEqual({ exitCode: 0 })
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [sql, params] = jobRepository.query.mock.calls[0]
-    expect(sql).toContain('WITH previous AS')
+    expect(sql).toContain('WITH input AS')
     // The pre-update status is read under the row lock and the UPDATE joins it,
     // so overlapping terminal callbacks serialize and judge the transition
     // against the committed status instead of their own snapshot.
+    expect(sql).toContain('previous AS (')
     expect(sql).toContain('FOR UPDATE')
     expect(sql).toContain('UPDATE job AS j')
     expect(sql).toContain('j."runnerId"=v."runnerId"')
@@ -167,7 +168,8 @@ describe('JobService.updateRunnerJobStatus', () => {
 
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [sql] = jobRepository.query.mock.calls[0]
-    expect(sql).toContain('WITH previous AS')
+    expect(sql).toContain('WITH input AS')
+    expect(sql).toContain('previous AS (')
     expect(sql).toContain('FOR UPDATE')
     expect(sql).toContain('AS "previousStatus"')
     expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()

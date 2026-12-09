@@ -11,9 +11,14 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
+import { BoxConflictError } from '../errors/box-conflict.error'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { Box } from '../entities/box.entity'
+import { hasNoEffect } from '../../common/replay-no-effect'
+import { PerBoxResourceLimitExceededError } from './per-box-limits'
 import { BoxEvents } from '../constants/box-events.constants'
 import Redis from 'ioredis'
-import { Box } from '../entities/box.entity'
 import { Repository } from 'typeorm'
 import { Image } from '../../image/entities/image.entity'
 import { ImageVersion } from '../../image/entities/image-version.entity'
@@ -555,6 +560,8 @@ describe('BoxService inbound defaults', () => {
   function makeCreateService(overrides: Record<string, unknown> = {}) {
     const boxRepository = {
       insert: jest.fn(async (box: any) => box),
+      update: jest.fn(async (_id: string, _params: any) => ({ id: _id })),
+      updateWhere: jest.fn(async (id: string, params: any) => ({ id, ...params?.updateData })),
       manager: {
         query: jest.fn(async (_sql, [_organizationId, environmentId]) =>
           environmentId === 'missing' ? [] : [{ id: environmentId === 'other-app' ? 'app-b' : 'app-a' }],
@@ -580,7 +587,7 @@ describe('BoxService inbound defaults', () => {
       warmPoolService,
       runnerService,
       boxRepository,
-      eventEmitter: { emitAsync: jest.fn().mockResolvedValue(undefined) },
+      eventEmitter: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue(undefined) },
       toBoxDto: jest.fn((box) => box),
       imageAdmissionService: {
         assert: jest.fn().mockResolvedValue(undefined),
@@ -605,6 +612,181 @@ describe('BoxService inbound defaults', () => {
     })
     return { service, boxRepository, runnerService, warmPoolService }
   }
+
+  it('defers commercial reads and persists speculative creation as pending admission', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const organizationBoxLimits = (service as any).organizationBoxLimits
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise<any>(() => undefined),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn(),
+    }
+
+    await service.create(
+      { name: 'speculative-box', image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+      { speculativeAdmission: work },
+    )
+
+    expect(organizationBoxLimits.resolve).not.toHaveBeenCalled()
+    expect(work.persistedAdmission).toBe(BoxCreationAdmission.PENDING)
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ creationAdmission: 'pending' }),
+      undefined,
+    )
+  })
+
+  it('rejects a speculative create past the kernel cpu limit before persisting', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise<any>(() => undefined),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn(),
+    }
+
+    // The Commerce-resolved ceilings stay in finalize, but the guest kernel
+    // limit is a constant: it must deny the request before anything persists.
+    await expect(
+      service.create(
+        { name: 'speculative-box', cpu: 999, image: 'quay.io/acme/app:v1' } as any,
+        { id: 'org-1' } as any,
+        Context.user(),
+        { speculativeAdmission: work },
+      ),
+    ).rejects.toBeInstanceOf(PerBoxResourceLimitExceededError)
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+  })
+
+  it('rejects a speculative create past the platform memory and disk limits before persisting', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise<any>(() => undefined),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn(),
+    }
+
+    for (const absurd of [
+      { name: 'speculative-mem', memory: 999999, disk: undefined },
+      { name: 'speculative-disk', memory: undefined, disk: 999999 },
+    ]) {
+      await expect(
+        service.create(
+          { name: absurd.name, memory: absurd.memory, disk: absurd.disk, image: 'quay.io/acme/app:v1' } as any,
+          { id: 'org-1' } as any,
+          Context.user(),
+          { speculativeAdmission: work },
+        ),
+      ).rejects.toBeInstanceOf(PerBoxResourceLimitExceededError)
+      expect(boxRepository.insert).not.toHaveBeenCalled()
+    }
+  })
+
+  it('rejects a speculative warm-pool claim past quota before mutating the shared box', async () => {
+    const poolBox = {
+      id: 'pool-1',
+      runnerId: 'runner-1',
+      cpu: 2,
+      mem: 4,
+      disk: 10,
+      state: BoxState.STARTED,
+      organizationId: 'warm-pool-org',
+    }
+    const { service, warmPoolService, boxRepository } = makeCreateService({
+      creationQuota: {
+        enabled: true,
+        reserveExisting: jest.fn().mockRejectedValue(new BoxCreationLimitExceededError(4, 3)),
+        releaseExisting: jest.fn().mockResolvedValue(undefined),
+      },
+      runnerService: {
+        getRandomAvailableRunner: jest
+          .fn()
+          .mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY }),
+      },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+    })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue(poolBox)
+
+    // A warm-pool Box is already STARTED: waiting for the in-flight Commerce
+    // read costs no startup overlap, and it keeps an over-quota tenant from
+    // draining the shared pool one claim at a time.
+    await expect(
+      service.create({ image: 'quay.io/acme/app:v1' } as any, { id: 'org-1' } as any, Context.user(), {
+        speculativeAdmission: {
+          maxCreatedBoxes: Promise.resolve(3),
+          resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+          done: jest.fn(),
+        },
+      }),
+    ).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
+    // The claim never reached the pool box's reassignment write.
+    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+  })
+
+  it('persists a speculative warm-pool claim as admitted without a deferred finalize', async () => {
+    const poolBox = {
+      id: 'pool-1',
+      runnerId: 'runner-1',
+      cpu: 2,
+      mem: 4,
+      disk: 10,
+      state: BoxState.STARTED,
+      organizationId: 'warm-pool-org',
+    }
+    const quotaStub = {
+      enabled: true,
+      reserveExisting: jest.fn().mockResolvedValue(undefined),
+      releaseExisting: jest.fn().mockResolvedValue(undefined),
+      trackCommitted: jest.fn().mockResolvedValue(undefined),
+    }
+    const { service, warmPoolService, boxRepository } = makeCreateService({
+      creationQuota: quotaStub,
+      runnerService: {
+        getRandomAvailableRunner: jest
+          .fn()
+          .mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY }),
+      },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      boxLookupCacheInvalidationService: { invalidate: jest.fn(), invalidateOrgId: jest.fn() },
+    })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue(poolBox)
+
+    const workSpec = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+      persistedAdmission: BoxCreationAdmission.ADMITTED,
+      done: jest.fn(),
+    }
+    await service.create({ image: 'quay.io/acme/app:v1' } as any, { id: 'org-1' } as any, Context.user(), {
+      speculativeAdmission: workSpec,
+    })
+
+    // The reservation happens once, at claim time; the claim persists as
+    // already ADMITTED (the pool Box is STARTED — there is no startup race),
+    // guarded on the row still being pool stock.
+    expect(quotaStub.reserveExisting).toHaveBeenCalledTimes(1)
+    expect(quotaStub.releaseExisting).not.toHaveBeenCalled()
+    expect(boxRepository.update).toHaveBeenCalledWith(
+      'pool-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({
+          creationAdmission: BoxCreationAdmission.ADMITTED,
+          organizationId: 'org-1',
+        }),
+        whereOrganizationId: expect.any(String),
+      }),
+    )
+    expect(workSpec.persistedAdmission).toBe(BoxCreationAdmission.ADMITTED)
+  })
 
   it('starts nested-policy, region and per-box-limit reads together', async () => {
     let resolveNested!: (value: boolean) => void
@@ -1944,12 +2126,203 @@ describe('BoxService inbound defaults', () => {
 
     expect(update).toHaveBeenCalledWith(
       'warm-box',
-      expect.objectContaining({ updateData: expect.objectContaining({ inboundEnabled: expected }) }),
+      expect.objectContaining({
+        updateData: expect.objectContaining({ inboundEnabled: expected }),
+        // The claim pins pool identity regardless of what a (possibly
+        // re-read) row says — a tombstoned pool box must never be claimed.
+        whereLifecycle: { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false },
+        whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+      }),
     )
     expect((service as any).toBoxDto).toHaveBeenCalledWith(warmPoolBox, {
       lastActivityAt: warmPoolBox.updatedAt,
       preparingImage: false,
     })
+  })
+
+  it('pins pool identity on the generated-name fallback that re-reads the row', async () => {
+    // The generated-name path omits `entity` so each attempt re-reads the row;
+    // the CAS expectation must therefore come from the pool identity, not from
+    // whatever the re-read found — a tombstoned row would otherwise pin its
+    // own pending/destroyed values and be claimed.
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box' } as any
+    const update = jest.fn().mockResolvedValue(warmPoolBox)
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      boxRepository: { update },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+    })
+
+    await (service as any).assignWarmPoolBox(warmPoolBox, { inboundEnabled: true }, { id: 'org-1' }, {}, {})
+
+    expect(update).toHaveBeenCalledWith('warm-box', expect.not.objectContaining({ entity: expect.anything() }))
+    expect(update).toHaveBeenCalledWith(
+      'warm-box',
+      expect.objectContaining({
+        whereLifecycle: { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false },
+      }),
+    )
+  })
+
+  it('releases the quota reservation when the claim loses the row to another claimant', async () => {
+    // A CAS loss leaves the row to another claim, but the reservation in OUR
+    // quota hash is still ours: same-organization concurrent claims conflict
+    // at reserveExisting before any row claim, and another organization's
+    // winner reserves in its own hash. Skipping the release would 429 real
+    // creates for the whole reservation grace window.
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
+    const releaseExisting = jest.fn().mockResolvedValue(undefined)
+    const update = jest.fn().mockRejectedValue(new BoxConflictError())
+    const logger = { warn: jest.fn() }
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      logger,
+      boxRepository: { update },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+      creationQuota: { enabled: true, reserveExisting: jest.fn().mockResolvedValue(undefined), releaseExisting },
+    })
+
+    await expect(
+      (service as any).assignWarmPoolBox(
+        warmPoolBox,
+        { name: 'assigned-box' },
+        { id: 'org-1' },
+        {},
+        {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            done: jest.fn(),
+          },
+        },
+      ),
+    ).rejects.toBeInstanceOf(BoxConflictError)
+    expect(releaseExisting).toHaveBeenCalledWith('org-1', 'warm-box')
+    // A lost CAS proves the rollback, so it is not reported as an unknown outcome.
+    expect(logger.warn).not.toHaveBeenCalled()
+  })
+
+  it('leaves no quota reservation behind when the lifecycle policy refuses the request', async () => {
+    // autoStop passes the DTO's non-negative check but not the 60-second floor,
+    // and nothing about the interval requires a fresh Box, so the warm pool
+    // serves the request. A refusal on the way to the claim must leave the
+    // organization's quota as it found it: a reservation nobody releases pins
+    // a slot for the whole reservation grace window.
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
+    const reserved: string[] = []
+    const creationQuota = {
+      enabled: true,
+      reserveExisting: jest.fn(async (_organizationId: string, boxId: string) => {
+        reserved.push(boxId)
+      }),
+      releaseExisting: jest.fn(async (_organizationId: string, boxId: string) => {
+        reserved.splice(reserved.indexOf(boxId), 1)
+      }),
+    }
+    const update = jest.fn()
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      boxRepository: { update },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+      creationQuota,
+    })
+
+    await expect(
+      (service as any).assignWarmPoolBox(
+        warmPoolBox,
+        { name: 'assigned-box', autoStop: 1 },
+        { id: 'org-1' },
+        {},
+        {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            done: jest.fn(),
+          },
+        },
+      ),
+    ).rejects.toBeInstanceOf(BadRequestError)
+    expect(reserved).toEqual([])
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('releases the reservation and reports a claim failure that does not prove a rollback', async () => {
+    // A lost CAS proves the claim transaction rolled back. Any other failure
+    // may be a connection lost after COMMIT, so the claim can have committed:
+    // the release then under-counts the organization until reconciliation
+    // re-adds the Box. That trade is reported so its real frequency shows up.
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
+    const releaseExisting = jest.fn().mockResolvedValue(undefined)
+    const lostAcknowledgement = Object.assign(new Error('connection terminated'), { name: 'ConnectionError' })
+    const update = jest.fn().mockRejectedValue(lostAcknowledgement)
+    const logger = { warn: jest.fn() }
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      logger,
+      boxRepository: { update },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+      creationQuota: { enabled: true, reserveExisting: jest.fn().mockResolvedValue(undefined), releaseExisting },
+    })
+
+    await expect(
+      (service as any).assignWarmPoolBox(
+        warmPoolBox,
+        { name: 'assigned-box' },
+        { id: 'org-1' },
+        {},
+        {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            done: jest.fn(),
+          },
+        },
+      ),
+    ).rejects.toBe(lostAcknowledgement)
+    expect(releaseExisting).toHaveBeenCalledWith('org-1', 'warm-box')
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    expect(logger.warn.mock.calls[0][0]).toContain('warm-box')
+    expect(logger.warn.mock.calls[0][0]).toContain('ConnectionError: connection terminated')
+  })
+
+  it('refuses a malformed pick before any quota reservation is made', async () => {
+    const warmPoolBox = { id: 'warm-box', name: 'warm-box' } as any
+    const reserveExisting = jest.fn().mockResolvedValue(undefined)
+    const releaseExisting = jest.fn().mockResolvedValue(undefined)
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      boxRepository: { update: jest.fn() },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+      creationQuota: { enabled: true, reserveExisting, releaseExisting },
+    })
+
+    await expect(
+      (service as any).assignWarmPoolBox(
+        warmPoolBox,
+        { name: 'assigned-box' },
+        { id: 'org-1' },
+        {},
+        {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            done: jest.fn(),
+          },
+        },
+      ),
+    ).rejects.toThrow('Runner not found for warm pool box')
+    expect(reserveExisting).not.toHaveBeenCalled()
+    expect(releaseExisting).not.toHaveBeenCalled()
   })
 })
 
@@ -2044,7 +2417,7 @@ describe('BoxService volume reference resolution', () => {
           .mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY }),
       },
       boxRepository,
-      eventEmitter: { emitAsync: jest.fn().mockResolvedValue(undefined) },
+      eventEmitter: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue(undefined) },
       toBoxDto: jest.fn((box) => box),
       imageAdmissionService: {
         assert: jest.fn().mockResolvedValue(undefined),
@@ -2214,5 +2587,30 @@ describe('BoxService started exec admission snapshot', () => {
 
     await expect(service.findStartedExecAdmissionById('box-1', 'org-1')).resolves.toBeNull()
     expect(create).not.toHaveBeenCalled()
+  })
+})
+
+describe('BoxService.assertCommerciallyAdmitted', () => {
+  it('refuses an unadmitted Box before any effect and lets a keyed request retry', () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+
+    const refusal = (() => {
+      try {
+        service.assertCommerciallyAdmitted({ creationAdmission: BoxCreationAdmission.PENDING })
+      } catch (error) {
+        return error as Error
+      }
+      return undefined
+    })()
+
+    expect(refusal).toMatchObject({ status: 409 })
+    expect(hasNoEffect(refusal)).toBe(true)
+  })
+
+  it('accepts an admitted Box and a row from before admission tracking', () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+
+    expect(() => service.assertCommerciallyAdmitted({ creationAdmission: BoxCreationAdmission.ADMITTED })).not.toThrow()
+    expect(() => service.assertCommerciallyAdmitted({} as Pick<Box, 'creationAdmission'>)).not.toThrow()
   })
 })

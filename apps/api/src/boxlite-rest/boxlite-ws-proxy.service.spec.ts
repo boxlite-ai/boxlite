@@ -11,6 +11,9 @@ import type { IncomingMessage } from 'http'
 import { EventEmitter, once } from 'node:events'
 import { createServer, request } from 'node:http'
 import { connect, createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net'
+import { context, SpanStatusCode, trace } from '@opentelemetry/api'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
@@ -73,9 +76,19 @@ function fakeSocket() {
   return socket
 }
 
+// The proxy's spans go through the global OTel API, so a spec-local provider
+// captures them for the early-return assertions below.
+const spanExporter = new InMemorySpanExporter()
+
 describe('BoxliteWsProxyService', () => {
+  beforeAll(() => {
+    trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] }))
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager())
+  })
+
   beforeEach(() => {
     jest.clearAllMocks()
+    spanExporter.reset()
   })
 
   function authRequest(token: string, url = '/api/v1/org-1/boxes/public-box/executions/exec-1/attach') {
@@ -242,6 +255,46 @@ describe('BoxliteWsProxyService', () => {
     } finally {
       billingAdmission.replace([])
     }
+  })
+
+  it.each(['pending', 'rejected'])('refuses a %s Box before WebSocket runner effects', async (creationAdmission) => {
+    const harness = buildAuthHarness()
+    harness.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'user-1',
+      expiresAt: null,
+      permissions: [OrganizationResourcePermission.WRITE_BOXES],
+    })
+    harness.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
+    harness.boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-uuid',
+      runnerId: 'runner-1',
+      autoResume: true,
+      creationAdmission,
+    })
+    const socket = fakeSocket()
+    const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
+
+    await (harness.service as unknown as BoxliteWsProxyService).upgrade(
+      authRequest('blk_live_test'),
+      socket as never,
+      Buffer.alloc(0),
+    )
+
+    expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('409 Conflict'))
+    expect(harness.autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(harness.audit.createLog).not.toHaveBeenCalled()
+    expect(proxyHandler.upgrade).not.toHaveBeenCalled()
+    // The refusal ends its spans with the actual cause, ahead of the socket
+    // close handler's generic "closed during handshake" fallback.
+    const finished = spanExporter.getFinishedSpans()
+    expect(finished.map((span) => span.name)).toEqual(expect.arrayContaining(['box.exec.ws_lookup', 'box.exec.ws']))
+    const lookup = finished.find((span) => span.name === 'box.exec.ws_lookup')
+    expect(lookup?.status.code).toBe(SpanStatusCode.ERROR)
+    expect(lookup?.status.message).toBe('box not commercially admitted')
+    const root = finished.find((span) => span.name === 'box.exec.ws')
+    expect(root?.status.code).toBe(SpanStatusCode.ERROR)
+    expect(root?.status.message).toBe('box not commercially admitted')
   })
 
   it('does not upgrade the websocket when strict AutoResume fails', async () => {

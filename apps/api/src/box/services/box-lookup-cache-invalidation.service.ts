@@ -129,7 +129,7 @@ export class BoxLookupCacheInvalidationService {
 
   invalidateAuthToken(authToken: string): void {
     const tokenKey = boxLookupCacheKeyByAuthToken({ authToken })
-    this.remove(
+    void this.remove(
       [tokenKey],
       'Invalidated box lookup cache for an auth token',
       'Failed to invalidate box lookup cache for an auth token',
@@ -137,14 +137,20 @@ export class BoxLookupCacheInvalidationService {
     )
   }
 
-  async invalidate(args: InvalidateBoxLookupCacheArgs): Promise<void> {
+  invalidate(args: InvalidateBoxLookupCacheArgs): void {
+    void this.invalidateAndWait(args)
+  }
+
+  /** Awaitable invalidation for paths where a stale entry defeats a caller's
+   * next lookup (admission commits, ownership changes). */
+  async invalidateAndWait(args: InvalidateBoxLookupCacheArgs): Promise<void> {
     if (!this.dataSource.queryResultCache) return
 
     // Token-only invalidation has no box id to log, and the token itself never
     // belongs in a log line.
     if (!('id' in args)) {
       const tokenKey = boxLookupCacheKeyByAuthToken({ authToken: args.authToken })
-      this.remove(
+      await this.remove(
         [tokenKey],
         'Invalidated box lookup cache for an auth token',
         'Failed to invalidate box lookup cache for an auth token',
@@ -209,7 +215,7 @@ export class BoxLookupCacheInvalidationService {
       }
     }
 
-    this.remove(
+    await this.remove(
       cacheIds,
       `Invalidated box lookup cache for ${args.id}`,
       `Failed to invalidate box lookup cache for ${args.id}`,
@@ -236,7 +242,7 @@ export class BoxLookupCacheInvalidationService {
 
     cacheIds.push(boxOrgIdCacheKeyById({ id: args.id }))
     for (const boxName of this.names(args)) cacheIds.push(boxOrgIdCacheKeyByName({ boxName }))
-    this.remove(
+    void this.remove(
       cacheIds,
       `Invalidated box orgId cache for ${args.id}`,
       `Failed to invalidate box orgId cache for ${args.id}`,
@@ -276,7 +282,12 @@ export class BoxLookupCacheInvalidationService {
     return Array.from(new Set([args.name, args.previousName].filter((name): name is string => Boolean(name?.trim()))))
   }
 
-  private remove(cacheIds: string[], successMessage: string, failureMessage: string, secretKeys: string[] = []): void {
+  private remove(
+    cacheIds: string[],
+    successMessage: string,
+    failureMessage: string,
+    secretKeys: string[] = [],
+  ): Promise<void> {
     // One DEL per key through a pipeline: a multi-key DEL cannot name keys in
     // different slots on Redis Cluster, and a pipeline keeps the whole batch at
     // one round trip.
@@ -289,7 +300,7 @@ export class BoxLookupCacheInvalidationService {
     // command-level failure — a replica's READONLY, a NOPERM — rides the
     // tuples while the promise itself succeeds, and would otherwise log as a
     // success.
-    pipeline
+    return pipeline
       .exec()
       .then((results) => {
         const failedKeys: string[] = []

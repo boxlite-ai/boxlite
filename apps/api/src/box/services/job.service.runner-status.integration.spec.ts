@@ -236,13 +236,14 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     )
   })
 
-  // Two overlapping terminal callbacks both dispatch the completion handler:
-  // the first applies the Box effect; the second serializes at `previous`'s
-  // FOR UPDATE, reads the first one's committed status back (EvalPlanQual
-  // re-evaluates the row), and re-runs the handler — whose conditional writes
-  // no-op against the already-applied row. That second run is what retries a
-  // first attempt whose effect write failed. Both calls return the row.
-  it('lets both racing callbacks dispatch; the second application is an idempotent no-op', async () => {
+  // Two overlapping terminal callbacks queue into one batch: identical
+  // duplicates coalesce into a single statement, so the row takes exactly one
+  // IN_PROGRESS→COMPLETED transition — `previous` reads IN_PROGRESS under the
+  // row lock — and the handler dispatches once. Both calls still return the
+  // row (their 200). A redelivery that lands as its own statement after the
+  // first commits is what re-runs the handler for at-least-once CREATE_BOX
+  // COMPLETED; the idempotent-redelivery test above covers that path.
+  it('lets both racing callbacks return the committed row; the coalesced transition dispatches once', async () => {
     const job = await insertJob(JobStatus.IN_PROGRESS)
 
     const [first, second] = await Promise.all([
@@ -254,7 +255,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(second).toBeInstanceOf(Job)
     expect(first.status).toBe(JobStatus.COMPLETED)
     expect(second.status).toBe(JobStatus.COMPLETED)
-    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
       expect.objectContaining({ id: job.id, status: JobStatus.COMPLETED }),
     )

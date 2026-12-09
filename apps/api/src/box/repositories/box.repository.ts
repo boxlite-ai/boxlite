@@ -6,7 +6,7 @@
 
 import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, Not } from 'typeorm'
+import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -37,6 +37,8 @@ import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import type { BoxCreationQuotaService } from '../services/box-creation-quota.service'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
 // SQLSTATE lock_not_available — a statement waited longer than lock_timeout to
 // acquire a lock.
@@ -179,8 +181,138 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     eventEmitter: EventEmitter2,
     private readonly boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
     @Optional() private readonly configService?: TypedConfigService,
+    private readonly creationQuota?: BoxCreationQuotaService,
   ) {
     super(dataSource, eventEmitter, Box)
+  }
+
+  /**
+   * Rejected Boxes due for compensation, oldest first, with the cursor the
+   * caller must pass back to page past this one. `after` rotates the scan: a
+   * page of rows that cannot be cleaned yet (runner outage) must not hide
+   * newer rows behind the fixed oldest-first window, so the caller advances
+   * the cursor and wraps back to the head when a page comes up short.
+   *
+   * The cursor carries the raw PostgreSQL timestamp, not a hydrated `Date`:
+   * hydration truncates microseconds, and binding that truncated value back
+   * as `afterUpdatedAt` re-includes the rows the page just returned whenever
+   * they share one millisecond — the scan then repeats the same page forever
+   * and starves everything behind it.
+   */
+  async findRejectedForCompensation(
+    limit = 100,
+    after?: { updatedAtMicros: string; id: string },
+  ): Promise<{ boxes: Box[]; cursor?: { updatedAtMicros: string; id: string } }> {
+    const queryBuilder = this.repository
+      .createQueryBuilder('box')
+      .where('box.creationAdmission = :admission', { admission: BoxCreationAdmission.REJECTED })
+      .andWhere('box.state != :destroyed', { destroyed: BoxState.DESTROYED })
+    if (after) {
+      queryBuilder.andWhere('(box."creationAdmissionUpdatedAt", box.id) > (:afterUpdatedAt::timestamptz, :afterId)', {
+        afterUpdatedAt: after.updatedAtMicros,
+        afterId: after.id,
+      })
+    }
+    const { entities, raw } = await queryBuilder
+      .addSelect(
+        // UTC ISO-8601 with all six fractional digits: the exact ordering key
+        // PostgreSQL used for this page, no JS rounding.
+        `to_char(box."creationAdmissionUpdatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+        'cursor_updated_at',
+      )
+      .orderBy('box."creationAdmissionUpdatedAt"', 'ASC')
+      .addOrderBy('box.id', 'ASC')
+      .take(limit)
+      .getRawAndEntities<{ cursor_updated_at: string | null }>()
+    const lastRaw = raw[raw.length - 1]
+    const cursor =
+      lastRaw?.cursor_updated_at && entities.length > 0
+        ? { updatedAtMicros: lastRaw.cursor_updated_at, id: entities[entities.length - 1].id }
+        : undefined
+    return { boxes: entities, cursor }
+  }
+
+  async countRejectedForCompensation(): Promise<number> {
+    return this.repository.count({
+      where: { creationAdmission: BoxCreationAdmission.REJECTED, state: Not(BoxState.DESTROYED) },
+    })
+  }
+
+  async findExpiredPendingAdmission(olderThan: Date, limit = 100): Promise<Box[]> {
+    return this.repository.find({
+      where: {
+        creationAdmission: BoxCreationAdmission.PENDING,
+        creationAdmissionUpdatedAt: LessThan(olderThan),
+        state: Not(BoxState.DESTROYED),
+      },
+      order: { creationAdmissionUpdatedAt: 'ASC' },
+      take: limit,
+    })
+  }
+
+  async transitionCreationAdmission(
+    id: string,
+    from: BoxCreationAdmission,
+    to: BoxCreationAdmission,
+    reason?: string,
+  ): Promise<Box> {
+    // The admission writes share the box row with runner callbacks and other
+    // pessimistic writers; a bounded lock wait keeps a stuck transaction from
+    // pinning a pooled connection on this hot path (see the file-head note on
+    // lock timeouts). set_config only spans one connection, so the UPDATE
+    // runs inside the same transaction. The ADMITTED commit additionally
+    // refuses Boxes a concurrent delete or failure already moved past
+    // recovery — quota must not be granted to a Box that can no longer serve.
+    const admittedGuard =
+      to === BoxCreationAdmission.ADMITTED
+        ? `AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')
+           AND "desiredState" <> 'destroyed'`
+        : ''
+    const box = await this.manager.transaction(async (manager) => {
+      await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${CREATION_ADMISSION_LOCK_TIMEOUT_MS}ms`])
+      const [rows] = (await manager.query(
+        `UPDATE box
+         SET "creationAdmission" = $3,
+             "creationAdmissionReason" = $4,
+             "creationAdmissionUpdatedAt" = now()
+         WHERE id = $1 AND "creationAdmission" = $2 ${admittedGuard}
+         RETURNING *`,
+        [id, from, to, reason ?? null],
+      )) as [Record<string, unknown>[], number]
+      if (rows.length !== 1) throw new BoxConflictError()
+      // RETURNING exposes database column names; TypeORM maps property names,
+      // so snake_case columns (memory_mib, app_id, environment_id) would be
+      // dropped from the entity and downstream consumers — the ADMITTED
+      // event's usage opening in particular — would bill a fallback value.
+      const row = rows[0] as Record<string, unknown>
+      const snakeToCamel: Record<string, string> = {
+        memory_mib: 'memoryMib',
+        app_id: 'appId',
+        environment_id: 'environmentId',
+      }
+      for (const [snake, camel] of Object.entries(snakeToCamel)) {
+        if (snake in row) {
+          row[camel] = row[snake]
+          delete row[snake]
+        }
+      }
+      return manager.create(Box, row)
+    })
+    // Invalidate after COMMIT and await it: a delete issued inside the
+    // transaction can be repopulated by a concurrent read that cannot yet see
+    // the commit, and a fire-and-forget delete can land after the 201 reaches
+    // the client — either way the caller's first lookup 409s on a stale
+    // pending row. A missed invalidation expires with the cache TTL.
+    try {
+      await this.boxLookupCacheInvalidationService.invalidateAndWait({
+        id: box.id,
+        organizationId: box.organizationId,
+        name: box.name,
+      })
+    } catch (error) {
+      this.logger.warn(`Failed to invalidate box lookup cache after admission transition: ${error}`)
+    }
+    return box
   }
 
   @WithInstrumentation('box.repository_insert')
@@ -207,6 +339,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const combinedInsert = onPersist === undefined && initialize === undefined && afterInsert === undefined
     await this.withCreationAdmission(
       box.organizationId,
+      box.id,
       maxCreatedBoxes,
       async (entityManager) => {
         // Provisioning work and ownership must commit with the new Box. Run
@@ -226,6 +359,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       combinedInsert,
       combinedInsert && !this.requiresRegistryCredentialLock(box),
     )
+    if (
+      maxCreatedBoxes === undefined &&
+      box.creationAdmission === BoxCreationAdmission.ADMITTED &&
+      this.creationQuota?.enabled
+    ) {
+      void this.creationQuota.trackCommitted(box.organizationId, box.id)
+    }
 
     this.invalidateLookupCacheOnInsert(box)
     await this.afterBoxWrite(box)
@@ -297,15 +437,35 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    */
   async update(
     id: string,
-    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number },
+    params: {
+      updateData: Partial<Box>
+      entity?: Box
+      maxCreatedBoxes?: number
+      whereOrganizationId?: string
+      /** Overrides the lifecycle columns the optimistic guard pins. The warm-
+       * pool claim needs this because the fallback re-reads the row per
+       * attempt: a row tombstoned by cleanup between the pick and the claim
+       * would otherwise pin its own pending/destroyed values and be claimed
+       * anyway. */
+      whereLifecycle?: { state: BoxState; desiredState: BoxDesiredState; pending: boolean }
+    },
     raw?: false,
   ): Promise<Box>
   async update(
     id: string,
-    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number },
+    params: {
+      updateData: Partial<Box>
+      entity?: Box
+      maxCreatedBoxes?: number
+      /** Claims must only take a Box that is still pool stock: the optimistic
+       * guard pins the row to the unassigned organization instead of whatever
+       * the (possibly re-read) row currently says. */
+      whereOrganizationId?: string
+      whereLifecycle?: { state: BoxState; desiredState: BoxDesiredState; pending: boolean }
+    },
     raw = false,
   ): Promise<Box | void> {
-    const { updateData, entity, maxCreatedBoxes } = params
+    const { updateData, entity, maxCreatedBoxes, whereOrganizationId, whereLifecycle } = params
 
     if (raw) {
       // Even bookkeeping writes must not regress the row's updatedAt below the
@@ -335,12 +495,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const activityChanged =
       (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
       ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
-    if (maxCreatedBoxes === undefined && activityChanged) {
-      // No admission budget and an activity change to record: fold the box
-      // write and the last-activity upsert into one CTE roundtrip.
+    const hasWhereOverrides = whereOrganizationId !== undefined || whereLifecycle !== undefined
+    if (maxCreatedBoxes === undefined && !hasWhereOverrides && activityChanged) {
+      // No admission budget, no pinned-lifecycle overrides, and an activity
+      // change to record: fold the box write and the last-activity upsert into
+      // one CTE roundtrip.
       await this.updateWithLastActivity(previousBox, { ...updateData, ...invariantChanges }, box)
     } else {
-      await this.withCreationAdmission(box.organizationId, maxCreatedBoxes, async (entityManager) => {
+      await this.withCreationAdmission(box.organizationId, box.id, maxCreatedBoxes, async (entityManager) => {
         const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
         for (const key of Object.keys(setValues)) {
           if (setValues[key] === undefined) delete setValues[key]
@@ -351,10 +513,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
           .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
           .where({
             id: previousBox.id,
-            state: previousBox.state,
-            desiredState: previousBox.desiredState,
-            pending: previousBox.pending,
-            organizationId: previousBox.organizationId,
+            state: whereLifecycle?.state ?? previousBox.state,
+            desiredState: whereLifecycle?.desiredState ?? previousBox.desiredState,
+            pending: whereLifecycle?.pending ?? previousBox.pending,
+            organizationId: whereOrganizationId ?? previousBox.organizationId,
           })
           .returning(EXEC_SNAPSHOT_PROJECTION)
           .execute()
@@ -372,6 +534,15 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         }
       })
     }
+    if (
+      maxCreatedBoxes === undefined &&
+      previousBox.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION &&
+      previousBox.organizationId !== box.organizationId &&
+      box.creationAdmission === BoxCreationAdmission.ADMITTED &&
+      this.creationQuota?.enabled
+    ) {
+      void this.creationQuota.trackCommitted(box.organizationId, box.id)
+    }
 
     await this.invalidateLookupCacheOnUpdate(box, previousBox)
     this.emitUpdateEvents(box, previousBox)
@@ -382,6 +553,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
   private async withCreationAdmission(
     organizationId: string,
+    boxId: string,
     maxCreatedBoxes: number | undefined,
     persist: (entityManager: EntityManager) => Promise<void>,
     singleInsertWithoutCallbacks = false,
@@ -389,6 +561,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   ): Promise<void> {
     if (maxCreatedBoxes === undefined) {
       return withoutTransaction ? persist(this.dataSource.manager) : this.dataSource.transaction(persist)
+    }
+    if (this.creationQuota?.enabled) {
+      return this.creationQuota.run(organizationId, boxId, maxCreatedBoxes, persist)
     }
 
     const budget = { remainingMs: CREATION_ADMISSION_LOCK_TIMEOUT_MS }
@@ -430,7 +605,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
   private countForCreationAdmission(manager: EntityManager, organizationId: string): Promise<number> {
     // A separate READ COMMITTED statement sees commits made before lock grant.
-    return manager.count(Box, { where: { organizationId, state: Not(In(BOX_CREATION_LIMIT_EXCLUDED_STATES)) } })
+    // Only admitted Boxes consume quota: stranded pending/rejected rows left by
+    // a rollback must not permanently consume an organization's PG quota after
+    // the legacy path takes over.
+    return manager.count(Box, {
+      where: {
+        organizationId,
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+        state: Not(In(BOX_CREATION_LIMIT_EXCLUDED_STATES)),
+      },
+    })
   }
 
   private hasParallelCreationHeadroom(count: number, max: number): boolean {
@@ -1281,7 +1465,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   ): Promise<void> {
     let invalidated = Promise.resolve()
     try {
-      invalidated = this.boxLookupCacheInvalidationService.invalidate({
+      invalidated = this.boxLookupCacheInvalidationService.invalidateAndWait({
         id: updatedBox.id,
         organizationId: updatedBox.organizationId,
         previousOrganizationId: previousBox.organizationId,

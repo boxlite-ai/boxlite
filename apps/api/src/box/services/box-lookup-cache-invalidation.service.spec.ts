@@ -49,7 +49,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
 
   it('writes the exec snapshot through and invalidates the lookup cache ids', async () => {
     const { service, pipeline } = makeSnapshotService()
-    await service.invalidate({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
+    await service.invalidateAndWait({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
 
     expect(pipeline.eval).toHaveBeenCalledTimes(1)
     const [script, keyCount, key, wmKey, raw, ttl, wmTtl] = pipeline.eval.mock.calls[0]
@@ -65,7 +65,8 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     expect(JSON.parse(raw)).toEqual(snapshot())
     expect(ttl).toBe(10_000)
     expect(wmTtl).toBe(3_600_000)
-    expect(pipeline.exec).toHaveBeenCalledTimes(1)
+    // One exec for the snapshot script pipeline, one for the key-DEL pipeline.
+    expect(pipeline.exec).toHaveBeenCalledTimes(2)
     expect(pipeline.del).toHaveBeenCalledWith(
       `typeorm:${boxLookupCacheKeyById({ organizationId: 'org-1', returnDestroyed: false, id: 'box-1' })}`,
     )
@@ -89,7 +90,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     del.mockRejectedValue(new Error('connection gone'))
     const warn = jest.spyOn((service as unknown as { logger: { warn: jest.Mock } }).logger, 'warn')
 
-    await service.invalidate({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
+    await service.invalidateAndWait({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
 
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('Fallback DEL of exec admission snapshot'))
   })
@@ -99,7 +100,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     if (failure === 'rejected') pipeline.exec.mockRejectedValue(new Error('Redis unavailable'))
     else pipeline.exec.mockResolvedValue([[new Error('invalid script'), null]])
 
-    await service.invalidate({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
+    await service.invalidateAndWait({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
 
     expect(del).toHaveBeenCalledWith('box:exec-snapshot:v1:box-1')
   })

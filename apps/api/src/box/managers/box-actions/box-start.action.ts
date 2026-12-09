@@ -8,6 +8,7 @@ import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { BoxRepository } from '../../repositories/box.repository'
 import { Box } from '../../entities/box.entity'
 import { BoxState } from '../../enums/box-state.enum'
+import { BoxCreationAdmission } from '../../enums/box-creation-admission.enum'
 import { Runner } from '../../entities/runner.entity'
 import { DONT_SYNC_AGAIN, BoxAction, SYNC_AGAIN, SyncState } from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
@@ -52,6 +53,12 @@ export class BoxStartAction extends BoxAction {
   @WithMetric('box.start_action')
   @WithSpan()
   async run(box: Box, lockCode: LockCode): Promise<SyncState> {
+    // A commercially rejected Box is compensation's teardown target: whatever
+    // its recorded desired state says, it must never be driven to STARTED.
+    if (box.creationAdmission === BoxCreationAdmission.REJECTED) {
+      this.logger.warn(`Refusing to start commercially rejected Box ${box.id}`)
+      return DONT_SYNC_AGAIN
+    }
     switch (box.state) {
       case BoxState.UNKNOWN: {
         return this.handleRunnerBoxUnknownStateOnDesiredStateStart(box, lockCode)

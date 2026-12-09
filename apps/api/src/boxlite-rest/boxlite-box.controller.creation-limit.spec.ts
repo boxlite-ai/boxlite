@@ -4,9 +4,14 @@
  */
 
 import { BoxliteBoxController } from './boxlite-box.controller'
+import { ConflictException, RequestTimeoutException } from '@nestjs/common'
 import { BoxState } from '../box/enums/box-state.enum'
+import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.error'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxService } from '../box/services/box.service'
 import { Context } from '../common/context/context'
+import { BoxReadinessError } from '../box/errors/box-readiness.error'
 
 const organization = { id: '11111111-1111-4111-8111-111111111111' }
 const authContext = { organization, organizationId: organization.id, userId: 'authenticated-user' }
@@ -15,19 +20,23 @@ const startedBox = {
   organizationId: organization.id,
   name: 'box-1',
   state: BoxState.STARTED,
+  creationAdmission: BoxCreationAdmission.ADMITTED,
   image: 'boxlite/base',
   cpu: 1,
   memory: 1,
   labels: {},
 }
 
-function makeController() {
+function makeController(speculativeAdmission?: any) {
   const boxService = {
     create: jest.fn().mockResolvedValue(startedBox),
     findOneByIdOrName: jest.fn().mockResolvedValue(startedBox),
     start: jest.fn().mockResolvedValue(startedBox),
     stop: jest.fn().mockResolvedValue({ id: 'box-1' }),
     toBoxDto: jest.fn().mockResolvedValue(startedBox),
+    // The real method: a pure creationAdmission check, so the stub needs no
+    // behavior of its own and the 409 below is the gate's actual contract.
+    assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
   }
   const boxStateWaiter = { waitForStarted: jest.fn() }
   const commerceBoxLimitService = { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(3) }
@@ -37,6 +46,8 @@ function makeController() {
     commerceBoxLimitService as never,
     {} as never,
     {} as never,
+    { get: () => false } as never,
+    speculativeAdmission,
   )
   return { controller, boxService, boxStateWaiter, commerceBoxLimitService }
 }
@@ -67,6 +78,24 @@ describe('BoxliteBoxController creation limit', () => {
     expect(commerceBoxLimitService.resolveMaxCreatedBoxes).toHaveBeenCalledTimes(1)
   })
 
+  it('refuses the in-progress fast path for a box that has not cleared admission', async () => {
+    const { controller, boxService, boxStateWaiter } = makeController()
+    // A freshly persisted speculative Box sits in exactly the states the fast
+    // path waits on — waiting would serve it (201) before admission resolved.
+    boxService.findOneByIdOrName.mockResolvedValue({
+      ...startedBox,
+      state: BoxState.STARTING,
+      desiredState: BoxDesiredState.STARTED,
+      creationAdmission: BoxCreationAdmission.PENDING,
+    })
+
+    await expect(controller.startBox(authContext as never, 'box-1', Context.user())).rejects.toBeInstanceOf(
+      ConflictException,
+    )
+    expect(boxStateWaiter.waitForStarted).not.toHaveBeenCalled()
+    expect(boxService.start).not.toHaveBeenCalled()
+  })
+
   it('does not persist or wait for startup when Commerce admission fails', async () => {
     const { controller, boxService, boxStateWaiter, commerceBoxLimitService } = makeController()
     commerceBoxLimitService.resolveMaxCreatedBoxes.mockRejectedValue(new Error('commerce unavailable'))
@@ -82,6 +111,186 @@ describe('BoxliteBoxController creation limit', () => {
     )
     expect(boxService.create).toHaveBeenCalledTimes(1)
     expect(boxStateWaiter.waitForStarted).not.toHaveBeenCalled()
+  })
+
+  it('dispatches speculative creation before commercial admission finishes', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    let admit!: (value: unknown) => void
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn().mockReturnValue(new Promise((resolve) => (admit = resolve))),
+      reject: jest.fn(),
+    }
+    const { controller, boxService } = makeController(speculativeAdmission)
+    let settled = false
+
+    const response = controller.createBox(authContext as never, { image: 'boxlite/base' } as never, Context.user())
+    void response.finally(() => {
+      settled = true
+    })
+    await new Promise(setImmediate)
+
+    expect(boxService.create).toHaveBeenCalledWith(
+      expect.anything(),
+      organization,
+      expect.anything(),
+      expect.objectContaining({ speculativeAdmission: work }),
+    )
+    expect(speculativeAdmission.finalize).toHaveBeenCalled()
+    expect(settled).toBe(false)
+    admit(startedBox)
+    await expect(response).resolves.toMatchObject({ box_id: 'box-1' })
+  })
+
+  it('aborts startup waiting and compensates when deferred quota rejects', async () => {
+    const creatingBox = { ...startedBox, state: BoxState.CREATING, disk: 1 }
+    const failure = new BoxCreationLimitExceededError(4, 3)
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn().mockRejectedValue(failure),
+      reject: jest.fn().mockResolvedValue(undefined),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue(creatingBox)
+    boxStateWaiter.waitForStarted.mockImplementation(async (_id, _org, _timeout, _onStarted, _snapshot, signal) => {
+      await new Promise((_, reject) =>
+        signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), {
+          once: true,
+        }),
+      )
+    })
+
+    await expect(
+      controller.createBox(authContext as never, { image: 'boxlite/base' } as never, Context.user()),
+    ).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
+    expect(speculativeAdmission.reject).toHaveBeenCalledWith(creatingBox, failure)
+    // The speculative wait gets the same create snapshot as the plain path, so
+    // the abort signal follows it instead of occupying its slot.
+    const [, , , , snapshot, signal] = boxStateWaiter.waitForStarted.mock.calls[0]
+    expect(snapshot).toEqual({ id: creatingBox.id, state: BoxState.CREATING, errorReason: undefined })
+    expect(signal.aborted).toBe(true)
+  })
+
+  it('skips deferred admission for a warm-pool claim persisted as admitted', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.ADMITTED,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn(),
+      reject: jest.fn(),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue({ ...startedBox, creationAdmission: BoxCreationAdmission.ADMITTED })
+
+    // The pool Box is already STARTED and was admitted at claim time; there
+    // is no startup race left to overlap, so finalize must not run again.
+    const response = await controller.createBox(
+      authContext as never,
+      { image: 'boxlite/base' } as never,
+      Context.user(),
+    )
+    expect(response).toMatchObject({ box_id: 'box-1' })
+    expect(speculativeAdmission.finalize).not.toHaveBeenCalled()
+    expect(speculativeAdmission.reject).not.toHaveBeenCalled()
+    expect(boxStateWaiter.waitForStarted).not.toHaveBeenCalled()
+    expect(work.done).toHaveBeenCalledTimes(1)
+  })
+
+  it('lets deferred admission commit behind a startup wait timeout', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    let admissionSignal: AbortSignal | undefined
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn((_box, _work, _requested, signal) => {
+        admissionSignal = signal
+        return new Promise(() => undefined)
+      }),
+      reject: jest.fn(),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
+    boxStateWaiter.waitForStarted.mockRejectedValue(
+      new RequestTimeoutException('Timed out waiting for box box-1 to reach STARTED'),
+    )
+
+    // The wait timing out is an observation failure, not a startup failure:
+    // the box keeps starting, so the request fails but admission stays free
+    // to commit (or expire) on its own.
+    await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBeInstanceOf(
+      RequestTimeoutException,
+    )
+    expect(admissionSignal?.aborted).toBe(false)
+    expect(speculativeAdmission.reject).not.toHaveBeenCalled()
+    // The token releases when the deferred admission settles, not when this
+    // request returns; finalize is still in flight here.
+    expect(work.done).not.toHaveBeenCalled()
+  })
+
+  it('aborts deferred admission and releases capacity when startup fails', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    let admissionSignal: AbortSignal | undefined
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn((_box, _work, _requested, signal) => {
+        admissionSignal = signal
+        return new Promise((_resolve, reject) =>
+          signal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('Box state wait aborted'), { name: 'AbortError' })),
+            { once: true },
+          ),
+        )
+      }),
+      reject: jest.fn(),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
+    // The real waiter's settled startup failure is a BoxReadinessError; the
+    // controller aborts finalize on exactly that class.
+    boxStateWaiter.waitForStarted.mockRejectedValue(
+      new BoxReadinessError({
+        message: 'Box state transition failed',
+        code: 'BOX_STATE_TRANSITION_FAILED',
+        boxId: 'box-1',
+      }),
+    )
+
+    await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBeInstanceOf(
+      BoxReadinessError,
+    )
+    expect(admissionSignal?.aborted).toBe(true)
+    // The token releases when the aborted finalize settles.
+    expect(work.done).toHaveBeenCalledTimes(1)
   })
 
   it('does not wait for startup when the repository rejects at the limit', async () => {

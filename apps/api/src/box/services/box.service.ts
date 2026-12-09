@@ -39,6 +39,11 @@ import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
+import { BoxConflictError } from '../errors/box-conflict.error'
+import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
+import { noEffect } from '../../common/replay-no-effect'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/checkpoint-deletion'
@@ -46,7 +51,6 @@ import { GetRunnerParams, RunnerService } from './runner.service'
 import { BoxExitCodeService } from './box-exit-code.service'
 import { BoxError } from '../../exceptions/box-error.exception'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
-import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { ImageAdmissionService, type ColdPullTicket } from '../../image/services/image-admission.service'
@@ -120,7 +124,8 @@ import { Singleflight } from '../../common/utils/singleflight.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
-import { assertWithinPerBoxLimits } from './per-box-limits'
+import { BoxCreationQuotaService } from './box-creation-quota.service'
+import { assertWithinKernelLimits, assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
@@ -154,6 +159,16 @@ const DEFAULT_BOX_GPU = 0
 // Leave room inside the proxy's two-second delivery timeout.
 const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 
+export type SpeculativeAdmissionWork = {
+  maxCreatedBoxes: Promise<number | undefined>
+  resourceLimits: Promise<PerBoxLimits>
+  /** What the caller persisted this create as: fresh speculative boxes stay
+   * PENDING until finalize commits, while warm-pool claims commit as already
+   * ADMITTED (a STARTED pool box has no startup race to overlap). */
+  persistedAdmission?: BoxCreationAdmission
+  done: () => Promise<void>
+}
+
 export type BoxCreationOptions = {
   /** Cloud Apps can finish a deployment whose old Box is already being deleted. */
   checkBillingAdmission?: () => void
@@ -161,6 +176,7 @@ export type BoxCreationOptions = {
   maxCreatedBoxes?: number
   /** Kicked off by the caller so admission resolves alongside the other create reads. */
   maxCreatedBoxesPromise?: Promise<number | undefined>
+  speculativeAdmission?: SpeculativeAdmissionWork
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
@@ -262,6 +278,7 @@ export class BoxService {
     private readonly organizationBoxLimits: OrganizationBoxLimitsService,
     private readonly secretServerClient: SecretServerClient,
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
+    private readonly creationQuota?: BoxCreationQuotaService,
   ) {}
 
   protected getLockKey(id: string): string {
@@ -364,11 +381,16 @@ export class BoxService {
       options.checkBillingAdmission ?? (() => billingAdmission.assertAllowed(organization.id))
     checkBillingAdmission()
     // Admission's Commerce plan read is the slowest leg; the caller starts it
-    // so all four independent reads below resolve concurrently.
-    const admissionPromise = Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
+    // so all four independent reads below resolve concurrently. The
+    // speculative path carries the plan and per-box limits reads inside its
+    // admission work instead, also started by the caller before dispatch.
+    const speculative = options.speculativeAdmission !== undefined
+    const admissionPromise = speculative
+      ? Promise.resolve(undefined)
+      : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
-    const limitsPromise = this.organizationBoxLimits.resolve(organization)
+    const limitsPromise = speculative ? Promise.resolve(null) : this.organizationBoxLimits.resolve(organization)
     const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
       nestedPromise,
@@ -388,6 +410,7 @@ export class BoxService {
     }
     if (regionResult.status === 'rejected') throw regionResult.reason
     const region = regionResult.value
+    const resolvedOptions = { ...options, maxCreatedBoxes }
 
     try {
       const boxClass = this.getValidatedOrDefaultClass(createBoxDto.class)
@@ -398,9 +421,16 @@ export class BoxService {
       const disk = createBoxDto.disk ?? DEFAULT_BOX_DISK
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
       // Reject over-limit requests at the boundary (the "security option"
-      // per-box ceilings) rather than persisting out-of-range values.
-      if (limitsResult.status === 'rejected') throw limitsResult.reason
-      assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value)
+      // per-box ceilings) rather than persisting out-of-range values. The
+      // speculative path enforces the kernel and platform ceilings here —
+      // constants, no Commerce read — and leaves the org ceilings to the
+      // admission finalization, which runs after dispatch by design.
+      if (!speculative) {
+        if (limitsResult.status === 'rejected') throw limitsResult.reason
+        assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value as PerBoxLimits)
+      } else {
+        assertWithinKernelLimits(cpu, mem, disk)
+      }
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
       const entries = createBoxDto.secrets ?? []
@@ -490,10 +520,7 @@ export class BoxService {
 
           if (warmPoolBox) {
             checkBillingAdmission()
-            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, {
-              ...options,
-              maxCreatedBoxes,
-            })
+            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, resolvedOptions)
           }
         }
       }
@@ -555,6 +582,12 @@ export class BoxService {
       box.requiresVolumeMountOptions = createBoxDto.typedMountsRequested
 
       box.pending = true
+      box.creationAdmission = speculative ? BoxCreationAdmission.PENDING : BoxCreationAdmission.ADMITTED
+      box.creationAdmissionUpdatedAt = new Date()
+      // Tell the controller what this create persisted as: fresh speculative
+      // boxes stay PENDING until the deferred admission finalizes, while the
+      // warm-pool claim below commits as already ADMITTED.
+      if (speculative) options.speculativeAdmission!.persistedAdmission = BoxCreationAdmission.PENDING
 
       // Complete local validation before transferring values. Only references
       // may reach insertion, transactional callbacks, or creation events.
@@ -585,25 +618,18 @@ export class BoxService {
       // @Unique(['organizationId', 'name']) constraint. Only the insert retries:
       // the chosen runner is still fine, it was the name that collided.
       //
-      // The cold-pull budget is spent in here, once a runner is chosen and just
-      // before the insert: it has no way to give a slot back, so a create its
-      // own input or placement refuses must not spend one. Only the box limit
-      // and a name collision, which the insert itself settles, come after it.
-      // The limit is one of those, so a create it refuses hands its unit back
-      // — with the ticket the spend returned, so the refund can only touch
-      // the window that was actually charged. The replay layer marks the
-      // rejection retryable, and retries must not drain the organization's
-      // cold-pull window without a box to show for it.
+      // Spend the cold-pull budget only after placement and refund only a
+      // synchronous quota rejection with the ticket returned by that spend.
       let coldPullTicket: ColdPullTicket | undefined
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
         checkBillingAdmission()
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
           initialize
-            ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist, initialize)
+            ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, options.onPersist, initialize)
             : options.onPersist
-              ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist)
-              : this.boxRepository.insert(box, maxCreatedBoxes)
+              ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, options.onPersist)
+              : this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes)
         return createBoxDto.name
           ? insert()
           : persistWithGeneratedBoxName(box.id, (name) => {
@@ -645,8 +671,31 @@ export class BoxService {
     createBoxDto: CreateBoxDto,
     organization: Organization,
     ctx: Context,
-    { maxCreatedBoxes, onStarted }: BoxCreationOptions,
+    options: BoxCreationOptions,
   ): Promise<BoxDto> {
+    const { maxCreatedBoxes, onStarted } = options
+    const speculative = options.speculativeAdmission !== undefined
+    // A warm-pool Box is already STARTED, so speculative admission gains no
+    // startup overlap and must not route through PENDING -> finalize: the
+    // quota reservation refuses a second claim on the same id, which would
+    // 409 the request and destroy a healthy pool Box. Resolve the in-flight
+    // Commerce reads and reserve quota for this Box id before the claim
+    // mutates the shared pool row, then persist it as already ADMITTED — the
+    // repository's warm-pool hook converts the reservation on commit.
+    if (!warmPoolBox.runnerId) {
+      // Pure check on the picked entity; before the reservation below so a
+      // malformed pick cannot orphan its own quota reservation for a minute.
+      throw new BoxError('Runner not found for warm pool box')
+    }
+    let reservedLimit: number | undefined
+    if (speculative) {
+      const [limit, limits] = await Promise.all([
+        options.speculativeAdmission!.maxCreatedBoxes,
+        options.speculativeAdmission!.resourceLimits,
+      ])
+      assertWithinPerBoxLimits(warmPoolBox.cpu, warmPoolBox.mem, warmPoolBox.disk, limits)
+      reservedLimit = limit
+    }
     const now = new Date()
     const updateData: Partial<Box> = {
       // POL-205: same default as the fresh-box path — see the comment there.
@@ -654,6 +703,7 @@ export class BoxService {
       labels: createBoxDto.labels || {},
       organizationId: organization.id,
       createdAt: now,
+      ...(speculative ? { creationAdmission: BoxCreationAdmission.ADMITTED, creationAdmissionUpdatedAt: now } : {}),
     }
 
     const lifecyclePolicy = this.resolveLifecyclePolicy({
@@ -673,27 +723,71 @@ export class BoxService {
       updateData.outboundAllowNet = this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet)
     }
 
-    if (!warmPoolBox.runnerId) {
-      throw new BoxError('Runner not found for warm pool box')
+    // Pool identity the claim's optimistic guard pins regardless of what the
+    // (possibly re-read) row currently says: cleanup tombstones a pool Box in
+    // place — pending=true, desiredState=destroyed, state left standing — so
+    // pinning the re-read row's own values would happily claim a tombstone.
+    const poolLifecycle = { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false }
+    // Reserve as the last step before the claim, after every check that can
+    // refuse the request: a refusal raised between the reservation and the
+    // claim would pin a slot for the reservation grace window. No release
+    // when the reservation itself fails: a limit rejection already restored
+    // the count inside ACQUIRE, and a same-id conflict means another claim
+    // owns the reservation — releasing it would break that claim.
+    if (reservedLimit !== undefined) {
+      await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, reservedLimit)
     }
-
-    // Resolve the name at persist time. A caller-provided name updates in one
-    // shot (reusing the pre-fetched entity). A generated default falls back to
-    // "{name}-{boxId}" on collision and omits `entity` so each attempt re-reads
-    // the row — reusing the mutated entity would corrupt the optimistic-update
-    // guard.
-    const updatedBox = createBoxDto.name
-      ? await this.boxRepository.update(warmPoolBox.id, {
-          updateData: { ...updateData, name: createBoxDto.name },
-          entity: warmPoolBox,
-          maxCreatedBoxes,
-        })
-      : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
-          this.boxRepository.update(warmPoolBox.id, {
-            updateData: { ...updateData, name },
+    let updatedBox: Box
+    try {
+      // Resolve the name at persist time. A caller-provided name updates in one
+      // shot (reusing the pre-fetched entity). A generated default falls back to
+      // "{name}-{boxId}" on collision and omits `entity` so each attempt re-reads
+      // the row — reusing the mutated entity would corrupt the optimistic-update
+      // guard.
+      updatedBox = createBoxDto.name
+        ? await this.boxRepository.update(warmPoolBox.id, {
+            updateData: { ...updateData, name: createBoxDto.name },
+            entity: warmPoolBox,
             maxCreatedBoxes,
-          }),
-        )
+            whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+            whereLifecycle: poolLifecycle,
+          })
+        : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
+            this.boxRepository.update(warmPoolBox.id, {
+              updateData: { ...updateData, name },
+              maxCreatedBoxes,
+              whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+              whereLifecycle: poolLifecycle,
+            }),
+          )
+    } catch (error) {
+      // The reservation in our quota hash is still exclusively ours: a
+      // same-organization concurrent claim conflicts at reserveExisting before
+      // any row claim, and a different organization's winner reserves in its
+      // own hash — leaving the reservation behind would 429 real creates.
+      //
+      // A lost CAS proves the claim transaction rolled back. Any other
+      // failure does not: a connection lost after COMMIT was sent leaves the
+      // outcome unknown, and a claim that did commit is then under-counted by
+      // one slot until the next per-minute reconciliation re-adds the Box from
+      // PostgreSQL. That is the chosen trade: keeping the reservation would
+      // hold the slot for the five-minute reservation grace whenever the claim
+      // did roll back, refusing this organization's creates for that long.
+      if (reservedLimit !== undefined) {
+        if (!(error instanceof BoxConflictError)) {
+          this.logger.warn(
+            `Releasing the quota reservation of warm-pool Box ${warmPoolBox.id} after a claim failure that does not prove a rollback; reconciliation corrects the count if the claim committed: ${
+              error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+            }`,
+          )
+        }
+        await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
+      }
+      throw error
+    }
+    // The claim committed: the repository hook converted the reservation, so
+    // the deferred admission in the controller must not run for this box.
+    if (speculative) options.speculativeAdmission!.persistedAdmission = BoxCreationAdmission.ADMITTED
 
     // Defensive invalidation of orgId cache since the box moved from unassigned to a real organization
     this.boxLookupCacheInvalidationService.invalidateOrgId({
@@ -714,6 +808,15 @@ export class BoxService {
     return this.toBoxDto(updatedBox, { lastActivityAt: updatedBox.updatedAt, preparingImage: false })
   }
 
+  /** Tenant-facing reads and mutations must never reach a Box that has not
+   * cleared commercial admission; the data plane refuses the same rows. The
+   * refusal precedes every effect, so a keyed request may retry it. */
+  assertCommerciallyAdmitted(box: Pick<Box, 'creationAdmission'>): void {
+    if (!isBoxCommerciallyAdmitted(box)) {
+      throw noEffect(new ConflictException('Box is not commercially admitted'))
+    }
+  }
+
   /** Return at most pageSize + 1 visible matches after an immutable ID, before enrichment. */
   async findInventory(
     organizationId: string,
@@ -727,7 +830,13 @@ export class BoxService {
         if (state === BoxState.DESTROYED || (state === BoxState.ERROR && desiredState === BoxDesiredState.DESTROYED))
           continue
         if (query.status && publicBoxStatus(reportedBoxState({ state, desiredState })) !== query.status) continue
-        where.push({ organizationId, state, desiredState, ...(query.after ? { id: MoreThan(query.after) } : {}) })
+        where.push({
+          organizationId,
+          creationAdmission: BoxCreationAdmission.ADMITTED,
+          state,
+          desiredState,
+          ...(query.after ? { id: MoreThan(query.after) } : {}),
+        })
       }
     }
     if (!where.length) return []
@@ -809,6 +918,10 @@ export class BoxService {
 
     const baseFindOptions: FindOptionsWhere<Box> = {
       organizationId,
+      // Tenant listings never expose Boxes that have not cleared commercial
+      // admission; internal reads (waiters, compensation, runners) use their
+      // own queries.
+      creationAdmission: BoxCreationAdmission.ADMITTED,
       ...(labels ? { labels: JsonContains(labels) } : {}),
       ...(regionIds ? { region: In(regionIds) } : {}),
     }
@@ -1240,6 +1353,7 @@ export class BoxService {
       ? await this.findOne(boxIdOrName)
       : await this.findOneByIdOrName(boxIdOrName, organization.id)
     if (box.organizationId !== organization.id) throw new NotFoundException('Box not found')
+    this.assertCommerciallyAdmitted(box)
 
     const region = await this.regionService.findOne(box.region)
     if (!region) {
@@ -1335,6 +1449,7 @@ export class BoxService {
   ): Promise<Box> {
     const box = await this.lifecycleBox(boxIdOrName, organizationId, lookup, ctx.lockTimeoutMs)
 
+    this.assertCommerciallyAdmitted(box)
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
@@ -1370,6 +1485,7 @@ export class BoxService {
   async recover(boxIdOrName: string, organization: Organization, ctx: Context): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
     billingAdmission.assertAllowed(box.organizationId)
+    this.assertCommerciallyAdmitted(box)
 
     if (box.state !== BoxState.ERROR) {
       throw new BadRequestError('Box must be in error state to recover')
@@ -1443,6 +1559,7 @@ export class BoxService {
 
   async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    this.assertCommerciallyAdmitted(box)
 
     const updateData: Partial<Box> = {
       inboundEnabled,
@@ -1712,6 +1829,7 @@ export class BoxService {
     }
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    this.assertCommerciallyAdmitted(box)
     const resolved = { ...policy, allow_net: allowNet }
     return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
       const runner = await this.runnerService.findOne(locked.runnerId)
