@@ -9,6 +9,7 @@ import { BoxEvents } from '../../box/constants/box-events.constants'
 import { Box } from '../../box/entities/box.entity'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxState } from '../../box/enums/box-state.enum'
+import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
@@ -67,6 +68,7 @@ const makeService = (stored: BoxUsagePeriod[] = []) => {
     ),
     find: jest.fn().mockResolvedValue([]),
     save: jest.fn().mockImplementation(async (period) => period),
+    createQueryBuilder: jest.fn(),
     manager: {
       transaction: jest.fn(async (callback) => callback(transactionalEntityManager)),
     },
@@ -356,6 +358,47 @@ describe('UsageService.handleBoxDesiredStateUpdate', () => {
     )
 
     expect(lease.release).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('UsageService.handleBoxAdmitted', () => {
+  const admittedStarted = () => ({ ...box, state: BoxState.STARTED, creationAdmission: 'admitted' }) as Box
+  // The chain the service builds for its single billing statement.
+  const insertChain = () => ({
+    insert: jest.fn().mockReturnThis(),
+    into: jest.fn().mockReturnThis(),
+    values: jest.fn().mockReturnThis(),
+    onConflict: jest.fn().mockReturnThis(),
+    execute: jest.fn().mockResolvedValue(undefined),
+  })
+
+  it('opens billing with one insert that yields to a period the STARTED handler already opened', async () => {
+    const { service, boxRepository, usagePeriodRepository } = makeService()
+    const chain = insertChain()
+    boxRepository.findOne.mockResolvedValue(admittedStarted())
+    usagePeriodRepository.createQueryBuilder.mockReturnValue(chain)
+
+    await service.handleBoxAdmitted(new BoxCreatedEvent(admittedStarted()))
+
+    expect(chain.into).toHaveBeenCalledWith(BoxUsagePeriod)
+    expect(chain.values).toHaveBeenCalledWith(expect.objectContaining({ boxId: box.id, endAt: null, cpu: box.cpu }))
+    expect(chain.onConflict).toHaveBeenCalledWith('("boxId") WHERE "endAt" IS NULL DO NOTHING')
+    expect(chain.execute).toHaveBeenCalledTimes(1)
+    // No read precedes the insert and no transaction wraps it, so the handler
+    // issues the one statement it always did.
+    expect(usagePeriodRepository.findOne).not.toHaveBeenCalled()
+    expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+    expect(usagePeriodRepository.manager.transaction).not.toHaveBeenCalled()
+  })
+
+  it('leaves billing untouched while the Box is not started', async () => {
+    const { service, redisLockProvider, boxRepository, usagePeriodRepository } = makeService()
+
+    await service.handleBoxAdmitted(new BoxCreatedEvent({ ...box, state: BoxState.CREATING } as Box))
+
+    expect(redisLockProvider.waitForLease).not.toHaveBeenCalled()
+    expect(boxRepository.findOne).not.toHaveBeenCalled()
+    expect(usagePeriodRepository.createQueryBuilder).not.toHaveBeenCalled()
   })
 })
 

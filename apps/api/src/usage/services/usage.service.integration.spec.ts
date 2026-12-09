@@ -535,26 +535,55 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
     expect(open[0].cpu).toBe(live.cpu)
   })
 
-  it('keeps billing open when the admitted event lands behind the STARTED handler', async () => {
+  it.each([
+    ['stopped', BoxState.STOPPED, 'stopped'],
+    ['destroyed', BoxState.DESTROYED, 'destroyed'],
+  ] as const)(
+    'does not reopen billing for a Box that was %s before a delayed STARTED event',
+    async (_name, state, desiredState) => {
+      // The job completion emitted STARTED with a pending snapshot; finalize then
+      // committed ADMITTED and the Box stopped or was destroyed before this
+      // handler acquired the lock. The live row no longer runs, and a period
+      // opened here would bill compute until the reconcile pass closes it.
+      await insertBox({ id: 'usage-moved', state, desiredState })
+      const live = await dataSource.getRepository(Box).findOneByOrFail({ id: 'usage-moved' })
+      const staleSnapshot = { ...live, creationAdmission: 'pending' } as Box
+
+      await serviceForPersistedBox().handleBoxStateUpdate(
+        new BoxStateUpdatedEvent(staleSnapshot, BoxState.CREATING, BoxState.STARTED),
+      )
+
+      expect(await periods.count({ where: { boxId: 'usage-moved' } })).toBe(0)
+    },
+  )
+
+  it('keeps the period the STARTED handler opened when the admitted event lands behind it', async () => {
     // The STARTED handler re-reads the live row and opens billing; the ADMITTED
-    // event for the same transition is delivered after it and must leave one
-    // open period instead of tripping the one-open-period index.
+    // event for the same transition is delivered after it. Its insert yields to
+    // the period already open, which is the billing it would have opened.
     await insertBox({ id: 'usage-admit', state: BoxState.STARTED, creationAdmission: 'admitted' })
     const live = await dataSource.getRepository(Box).findOneByOrFail({ id: 'usage-admit' })
     const staleSnapshot = { ...live, creationAdmission: 'pending' } as Box
     const service = serviceForPersistedBox()
 
     await service.handleBoxStateUpdate(new BoxStateUpdatedEvent(staleSnapshot, BoxState.CREATING, BoxState.STARTED))
+    const [openedByStarted] = await periods.find({ where: { boxId: 'usage-admit' } })
     await service.handleBoxAdmitted(new BoxCreatedEvent(live))
 
-    const [closed, reopened] = await periods.find({
-      where: { boxId: 'usage-admit' },
-      order: { startAt: 'ASC' },
-    })
-    // no gap and no overlap across the hand-off
-    expect(closed.endAt).not.toBeNull()
-    expect(reopened.startAt).toEqual(closed.endAt)
-    expect(reopened.endAt).toBeNull()
+    expect(await periods.find({ where: { boxId: 'usage-admit' } })).toEqual([
+      expect.objectContaining({ id: openedByStarted.id, endAt: null }),
+    ])
+  })
+
+  it('opens billing when the admitted event arrives with no period open', async () => {
+    await insertBox({ id: 'usage-admit', state: BoxState.STARTED, creationAdmission: 'admitted' })
+    const live = await dataSource.getRepository(Box).findOneByOrFail({ id: 'usage-admit' })
+
+    await serviceForPersistedBox().handleBoxAdmitted(new BoxCreatedEvent(live))
+
+    const open = await periods.find({ where: { boxId: 'usage-admit', endAt: IsNull() } })
+    expect(open).toHaveLength(1)
+    expect(open[0].cpu).toBe(live.cpu)
   })
 
   it('closes a stray period whose box row was deleted outright', async () => {

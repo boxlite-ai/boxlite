@@ -140,16 +140,10 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
         // period the stop already decided against.
         if (!box || box.state !== BoxState.STARTED || box.desiredState === BoxDesiredState.DESTROYED) return
         // The STARTED handler can open this transition's period first, when its
-        // live re-read sees the admission commit. Close before opening, in one
-        // transaction, so the hand-off neither gaps nor reaches the
-        // one-open-period index.
-        await this.boxUsagePeriodRepository.manager.transaction(async (transactionalEntityManager) => {
-          const transitionAt = new Date()
-          await this.closeUsagePeriod(box.id, transactionalEntityManager, transitionAt)
-          signal.throwIfAborted()
-          await this.openUsagePeriodFor(box, BoxState.STARTED, transactionalEntityManager, transitionAt)
-          signal.throwIfAborted()
-        })
+        // live re-read sees the admission commit. That period is the billing
+        // this handler would open, so the insert yields to it.
+        await this.openUsagePeriodUnlessOpen(box)
+        signal.throwIfAborted()
       },
       `box ${event.box.id}`,
     )
@@ -173,8 +167,20 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
             // snapshot bills straight from the event.
             let box = event.box
             if (!isBoxCommerciallyAdmitted(box)) {
-              box = (await this.boxRepository.findOne({ where: { id: event.box.id } })) ?? box
+              const live = await this.boxRepository.findOne({ where: { id: event.box.id } })
               signal.throwIfAborted()
+              // The live row answers for a Box that moved on while this event
+              // waited for the lock: still pending bills once ADMITTED lands,
+              // and a Box that stopped or is being destroyed starts no period.
+              if (
+                !live ||
+                !isBoxCommerciallyAdmitted(live) ||
+                live.state !== BoxState.STARTED ||
+                live.desiredState === BoxDesiredState.DESTROYED
+              ) {
+                return
+              }
+              box = live
             }
             await this.boxUsagePeriodRepository.manager.transaction(async (transactionalEntityManager) => {
               const transitionAt = new Date()
@@ -237,12 +243,38 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     await this.createUsagePeriod(box, expected, entityManager, startAt)
   }
 
+  // Billing opens with a single insert and the one-open-period index is the
+  // arbiter: a period the STARTED handler already opened makes this one a
+  // no-op, so no read precedes the insert.
+  private async openUsagePeriodUnlessOpen(box: Box): Promise<void> {
+    const expected = expectedOpenPeriod({ ...box, state: BoxState.STARTED })
+    if (expected === null) {
+      return
+    }
+    await this.boxUsagePeriodRepository
+      .createQueryBuilder()
+      .insert()
+      .into(BoxUsagePeriod)
+      .values(this.newUsagePeriod(box, expected))
+      .onConflict('("boxId") WHERE "endAt" IS NULL DO NOTHING')
+      .execute()
+  }
+
   private async createUsagePeriod(
     box: Pick<Box, 'id' | 'organizationId' | 'region'>,
     shape: UsagePeriodShape,
     entityManager?: EntityManager,
     startAt = new Date(),
   ) {
+    const usagePeriod = this.newUsagePeriod(box, shape, startAt)
+    await (entityManager ? entityManager.save(usagePeriod) : this.boxUsagePeriodRepository.save(usagePeriod))
+  }
+
+  private newUsagePeriod(
+    box: Pick<Box, 'id' | 'organizationId' | 'region'>,
+    shape: UsagePeriodShape,
+    startAt = new Date(),
+  ): BoxUsagePeriod {
     const usagePeriod = new BoxUsagePeriod()
     usagePeriod.boxId = box.id
     usagePeriod.startAt = startAt
@@ -254,7 +286,7 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     usagePeriod.organizationId = box.organizationId
     usagePeriod.region = box.region
 
-    await (entityManager ? entityManager.save(usagePeriod) : this.boxUsagePeriodRepository.save(usagePeriod))
+    return usagePeriod
   }
 
   private async closeUsagePeriod(boxId: string, entityManager?: EntityManager, endAt = new Date()) {
