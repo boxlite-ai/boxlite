@@ -6,7 +6,20 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::Path;
 use tokio::process::Command;
+
+fn isolated_cli(home: &Path) -> std::process::Command {
+    let mut cli = std::process::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
+    cli.env_clear()
+        .current_dir(home)
+        .env("HOME", home)
+        .env("BOXLITE_API_KEY", "fixture-key");
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cli.env("LLVM_PROFILE_FILE", profile);
+    }
+    cli
+}
 
 #[rstest::rstest]
 #[case::empty_prefix("", Some(""), "/v1/ci/runners")]
@@ -27,10 +40,7 @@ async fn ci_list_routes_to_context(
     let url = format!("http://{}{base_path}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
-    let mut cli = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
-    cli.env_clear()
-        .env("HOME", home.path())
-        .env("BOXLITE_API_KEY", "fixture-key");
+    let mut cli = Command::from(isolated_cli(home.path()));
     if let Some(prefix) = prefix {
         cli.args(["--url", &url, "--path-prefix", prefix]);
     } else {
@@ -48,11 +58,8 @@ async fn ci_list_routes_to_context(
 #[test]
 fn ci_list_rejects_plaintext_remote_environment_url() {
     let home = tempfile::tempdir().unwrap();
-    assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
-        .env_clear()
-        .env("HOME", home.path())
+    assert_cmd::Command::from_std(isolated_cli(home.path()))
         .env("BOXLITE_API_URL", "http://ci.invalid/v1/team")
-        .env("BOXLITE_API_KEY", "fixture-key")
         .env("HTTP_PROXY", "http://127.0.0.1:0")
         .args(["ci", "list"])
         .assert()
@@ -68,15 +75,17 @@ async fn ci_list_uses_the_context_inventory_for_table_and_structured_output() {
                 return Err(StatusCode::FORBIDDEN);
             }
             let page = query["page"].parse::<u32>().unwrap();
-            let items = match (page, query["limit"].as_str()) {
-                (1, "25") => vec![
+            let ready = json!({"name":"ci-jit-ready","id":"box2","state":"started","createdAt":"2026-11-02T01:02:03Z","githubRun":null});
+            let (items, total_pages) = match (page, query["limit"].as_str()) {
+                (1, "25") => (vec![
                     json!({"name":"ci-jit-running","id":"box1","state":"started","createdAt":"2026-11-01T01:02:03Z","githubRun":{"repository":"octo/project","id":48278807173_u64}}),
-                    json!({"name":"ci-jit-ready","id":"box2","state":"started","createdAt":"2026-11-02T01:02:03Z","githubRun":null}),
-                ],
-                (2, "2") => vec![],
+                    ready,
+                ], 1),
+                (2, "1") => (vec![ready], 2),
+                (2, "2") => (vec![], 1),
                 _ => return Err(StatusCode::BAD_REQUEST),
             };
-            Ok(Json(json!({"page":page, "totalPages":1, "total":2, "items":items})))
+            Ok(Json(json!({"page":page, "totalPages":total_pages, "total":2, "items":items})))
         },
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -108,6 +117,17 @@ async fn ci_list_uses_the_context_inventory_for_table_and_structured_output() {
     ] {
         assert!(table.contains(expected), "{table}");
     }
+    let second = cli()
+        .args(["--page", "2", "--limit", "1"])
+        .output()
+        .await
+        .unwrap();
+    let second = String::from_utf8(second.stdout).unwrap();
+    assert!(
+        second.contains("ci-jit-ready") && !second.contains("ci-jit-running"),
+        "{second}"
+    );
+    assert!(second.contains("Page 2 of 2 (2 runners)"), "{second}");
     let output = cli().args(["--format", "json"]).output().await.unwrap();
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["items"][0]["githubRun"]["id"], 48278807173_u64);
