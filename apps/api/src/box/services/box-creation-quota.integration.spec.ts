@@ -27,6 +27,12 @@ const describeIfServices = process.env.DB_HOST && process.env.REDIS_HOST ? descr
 const schemaName = `redis_box_quota_${process.pid}_${randomUUID().replaceAll('-', '')}`
 const organizationId = randomUUID()
 const otherOrganizationId = randomUUID()
+// The scheduled reconciliation scans `box:quota:{*}:ready` across the whole
+// logical database it is connected to, and repairs every ready organization it
+// finds against this schema: a key prefix cannot isolate the suite, because the
+// pattern is not prefixed. A dedicated database keeps a local API on database 0
+// and its quota entries out of that scan.
+const redisDatabase = 15
 
 function keys(organizationId: string) {
   const prefix = `box:quota:{${encodeURIComponent(organizationId)}}`
@@ -81,12 +87,16 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
       port: Number(process.env.REDIS_PORT || 6379),
       username: process.env.REDIS_USERNAME || undefined,
       password: process.env.REDIS_PASSWORD || undefined,
+      db: redisDatabase,
       lazyConnect: true,
       connectTimeout: 2_000,
       maxRetriesPerRequest: 1,
       retryStrategy: null,
     })
     await redis.connect()
+    // A run that died mid-suite leaves ready markers behind, and each one is
+    // repaired by the scheduled pass.
+    await redis.flushdb()
     const config = {
       get: jest.fn((key: string) => {
         if (key === 'boxCreationQuota.redisEnabled') return true
@@ -275,7 +285,12 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
 
   it('keeps concurrent replica reconciliation idempotent', async () => {
     await boxes.insert(Array.from({ length: 5 }, (_, index) => newBox(`replica-${index}`)))
-    const otherReplica = new BoxCreationQuotaService(redis, dataSource, { get: () => true } as never, new RedisLockProvider(redis))
+    const otherReplica = new BoxCreationQuotaService(
+      redis,
+      dataSource,
+      { get: () => true } as never,
+      new RedisLockProvider(redis),
+    )
 
     await Promise.all([quota.reconcileOrganization(organizationId), otherReplica.reconcileOrganization(organizationId)])
 
@@ -342,9 +357,9 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     const successor = await locks.acquireLease(key, 60)
     expect(successor).not.toBeNull()
     try {
-      await expect(
-        quota.reconcileOrganization(organizationId, undefined, first!.fencingToken),
-      ).rejects.toBeInstanceOf(LockOwnershipLostError)
+      await expect(quota.reconcileOrganization(organizationId, undefined, first!.fencingToken)).rejects.toBeInstanceOf(
+        LockOwnershipLostError,
+      )
     } finally {
       await first?.release()
       await successor?.release()
