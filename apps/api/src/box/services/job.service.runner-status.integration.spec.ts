@@ -117,9 +117,13 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(updated.createdAt).toBeInstanceOf(Date)
     expect(updated.updatedAt).toBeInstanceOf(Date)
     expect(updated.getResultMetadata()).toBeNull()
-    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(
-      newStatus === JobStatus.COMPLETED || newStatus === JobStatus.FAILED ? 1 : 0,
-    )
+    // A transition into a terminal status dispatches the completion handler
+    // once. A CREATE_BOX COMPLETED redelivery dispatches again — its
+    // conditional effect writes make the replay a no-op or a retry — while a
+    // FAILED redelivery does not: its ERROR write is unconditional.
+    const terminal = newStatus === JobStatus.COMPLETED || newStatus === JobStatus.FAILED
+    const dispatches = terminal && (currentStatus !== newStatus || newStatus === JobStatus.COMPLETED)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(dispatches ? 1 : 0)
   })
 
   it.each([
@@ -175,7 +179,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
   })
 
   it.each([JobStatus.COMPLETED, JobStatus.FAILED])(
-    'keeps the first completedAt and invokes completion handling on every %s retry',
+    'keeps the row bookkeeping on an idempotent %s redelivery',
     async (status) => {
       const job = await insertJob(JobStatus.IN_PROGRESS, null, {
         errorMessage: 'original error',
@@ -186,6 +190,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
       await new Promise((resolve) => setTimeout(resolve, 5))
       const retry = await updateRunnerJobStatus(service, job.id, runnerId, status, 'new error', '{"new":true}')
 
+      // The COALESCE bookkeeping still applies to the retry.
       expect(first.errorMessage).toBe('original error')
       expect(first.getResultMetadata()).toEqual({ old: true })
       expect(retry.errorMessage).toBe('new error')
@@ -193,10 +198,68 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
       expect(retry.completedAt).toBeInstanceOf(Date)
       expect(retry.completedAt).toEqual(first.completedAt)
       expect(retry.version).toBe(3)
-      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
-      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenNthCalledWith(2, retry)
+      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ id: job.id, status, errorMessage: 'original error' }),
+      )
     },
   )
+
+  // A COMPLETED redelivery re-runs the completion handler — whose Box writes
+  // are conditional and no-op once applied — so a first attempt that failed
+  // mid-effects is retried here.
+  it('re-dispatches completion handling on an idempotent COMPLETED redelivery so failed effects are retried', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS)
+
+    await updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED)
+
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
+  })
+
+  // A FAILED redelivery is not a transition. The FAILED handler's ERROR write
+  // is unconditional, so replaying it would overwrite a box that had since
+  // been recovered or re-created under another job; the first delivery
+  // already applied it.
+  it('does not re-dispatch completion handling on an idempotent FAILED redelivery', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS)
+
+    await updateRunnerJobStatus(service, job.id, runnerId, JobStatus.FAILED)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await updateRunnerJobStatus(service, job.id, runnerId, JobStatus.FAILED)
+
+    expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.FAILED)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: job.id, status: JobStatus.FAILED }),
+    )
+  })
+
+  // Two overlapping terminal callbacks both dispatch the completion handler:
+  // the first applies the Box effect; the second serializes at `previous`'s
+  // FOR UPDATE, reads the first one's committed status back (EvalPlanQual
+  // re-evaluates the row), and re-runs the handler — whose conditional writes
+  // no-op against the already-applied row. That second run is what retries a
+  // first attempt whose effect write failed. Both calls return the row.
+  it('lets both racing callbacks dispatch; the second application is an idempotent no-op', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS)
+
+    const [first, second] = await Promise.all([
+      updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED),
+      updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED),
+    ])
+
+    expect(first).toBeInstanceOf(Job)
+    expect(second).toBeInstanceOf(Job)
+    expect(first.status).toBe(JobStatus.COMPLETED)
+    expect(second.status).toBe(JobStatus.COMPLETED)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: job.id, status: JobStatus.COMPLETED }),
+    )
+    expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.COMPLETED)
+  })
 
   // `startedAt` can come from another API instance whose clock is ahead, and the admin
   // overview subtracts the two directly: completedAt must not precede it.

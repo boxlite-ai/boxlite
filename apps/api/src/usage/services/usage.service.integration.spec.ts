@@ -30,6 +30,7 @@ import { AddNestedVirtualizationAllowlist1793870400000 } from '../../migrations/
 import { FractionalBoxCpus1794405600000 } from '../../migrations/pre-deploy/1794405600000-fractional-box-cpus-migration'
 import { AddBoxMemoryMib1794484800000 } from '../../migrations/pre-deploy/1794484800000-add-box-memory-mib-migration'
 import { AddAppBoxOwnership1794500000000 } from '../../migrations/pre-deploy/1794500000000-add-app-box-ownership-migration'
+import { AddBoxRunnerReported1796688000000 } from '../../migrations/pre-deploy/1796688000000-add-box-runner-reported-migration'
 import { BoxService } from '../../box/services/box.service'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.entity'
@@ -289,6 +290,8 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
         await new FractionalBoxCpus1794405600000().up(queryRunner)
         await new AddBoxMemoryMib1794484800000().up(queryRunner)
         await new AddAppBoxOwnership1794500000000().up(queryRunner)
+        // Adds `box.runnerReported`, which the Box entity SELECTs.
+        await new AddBoxRunnerReported1796688000000().up(queryRunner)
         await queryRunner.commitTransaction()
       } catch (error) {
         await queryRunner.rollbackTransaction()

@@ -333,6 +333,11 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
    * Loop to handle SYNC_AGAIN without releasing the lock or re-fetching.
    * The box entity is mutated in-place by repository.update() on each iteration,
    * and the lock guarantees no concurrent modification.
+   *
+   * A committed event snapshot seeds the loop, but the lock only serializes
+   * actors — it does not keep the snapshot current. Before the first dispatch
+   * the live row is re-read, so a snapshot that waited out a process pause
+   * cannot act on state another replica already superseded.
    */
   async syncInstanceState(
     boxId: string,
@@ -353,7 +358,8 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     }
 
     try {
-      const { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
+      let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
+      let snapshotUnvalidated = committed !== undefined
 
       // Checkpoint import commits its configuration before ordinary lifecycle
       // reconciliation may start or stop the replacement.
@@ -372,6 +378,18 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           this.logger.warn(`Box ${boxId} is already in the desired state ${box.desiredState}, skipping sync`)
           // Break sync loop if box is already in the desired state.
           break
+        }
+
+        if (snapshotUnvalidated) {
+          snapshotUnvalidated = false
+          const live = await this.boxRepository.findWithCheckpointState(boxId)
+
+          // Checkpoint import commits its configuration before ordinary lifecycle
+          // reconciliation may start or stop the replacement.
+          if (live.checkpointState?.activeJobId) return
+
+          box = live.box
+          continue
         }
 
         // Rely on the box action to return SYNC_AGAIN or DONT_SYNC_AGAIN to continue/break the sync loop.
@@ -403,7 +421,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             break
           }
 
-          const { recoverable, errorReason } = sanitizeBoxError(error)
+          const { recoverable, errorReason, runnerReported } = sanitizeBoxError(error)
           this.logger.error(
             {
               event: 'box.sync.failed',
@@ -419,7 +437,16 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             // A runner that pulls while it answers the call, rather than in a
             // job, reports a failed pull here.
             errorReason: await this.imagePullFailureService.reasonFor(box, errorReason),
-            recoverable,
+            // A failure the runner reported keeps the runner's own claim about
+            // recoverability. A failure this control plane hit while
+            // reconciling — the transport or store error answering the runner —
+            // is no runner's claim, so it records the control-plane words:
+            // `recoverable` false with `runnerReported` false. A CREATE_BOX job
+            // that still finishes outlives such a row — the completion cold
+            // path identifies it by `runnerReported` false, not by
+            // `recoverable`.
+            recoverable: runnerReported ? recoverable : false,
+            runnerReported,
           }
 
           try {
@@ -495,6 +522,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @WithMetric('box.created_event')
   @WithSpan()
   private async handleBoxCreatedEvent(event: BoxCreatedEvent) {
-    await this.syncInstanceState(event.box.id)
+    const committed = event.committedState
+      ? { box: event.box, checkpointState: event.committedState.checkpointState }
+      : undefined
+    await this.syncInstanceState(event.box.id, undefined, committed)
   }
 }

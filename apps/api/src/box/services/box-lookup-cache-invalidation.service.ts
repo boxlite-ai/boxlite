@@ -26,11 +26,29 @@ export type ExecAdmissionSnapshot = Pick<
   'id' | 'organizationId' | 'name' | 'runnerId' | 'state' | 'desiredState' | 'pending' | 'autoResume' | 'autoStop'
 > & { updatedAt: number }
 
-type InvalidateBoxLookupCacheArgs = Omit<ExecAdmissionSnapshot, 'updatedAt'> & {
-  updatedAt: Date
-  previousOrganizationId?: string | null
-  previousName?: string | null
-}
+type InvalidateBoxLookupCacheArgs =
+  | {
+      id: string
+      organizationId: string
+      name: string
+      authToken?: string
+      previousOrganizationId?: string | null
+      previousName?: string | null
+      // When the caller holds the committed exec projection, these fields ride
+      // along and the invalidation also writes the optimistic exec-admission
+      // snapshot; callers that only hold an identity pass without them and the
+      // write-through is skipped.
+      runnerId?: string
+      state?: BoxState
+      desiredState?: BoxDesiredState
+      pending?: boolean
+      autoResume?: boolean
+      autoStop?: number
+      updatedAt?: Date
+    }
+  | {
+      authToken: string
+    }
 
 // Optimistic create→exec cache. Committed writes replace the projection and
 // carry the strictly-increasing DB-side `updatedAt` (see
@@ -110,109 +128,93 @@ export class BoxLookupCacheInvalidationService {
   }
 
   invalidateAuthToken(authToken: string): void {
-    const cache = this.dataSource.queryResultCache
-    if (!cache) return
-
-    cache
-      .remove([boxLookupCacheKeyByAuthToken({ authToken })])
-      .then(() => this.logger.debug(`Invalidated box lookup cache for authToken ${authToken}`))
-      .catch((error) =>
-        this.logger.warn(
-          `Failed to invalidate box lookup cache for authToken ${authToken}: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      )
+    const tokenKey = boxLookupCacheKeyByAuthToken({ authToken })
+    this.remove(
+      [tokenKey],
+      'Invalidated box lookup cache for an auth token',
+      'Failed to invalidate box lookup cache for an auth token',
+      [`typeorm:${tokenKey}`],
+    )
   }
 
   async invalidate(args: InvalidateBoxLookupCacheArgs): Promise<void> {
-    const cache = this.dataSource.queryResultCache
-    if (!cache) return
+    if (!this.dataSource.queryResultCache) return
 
-    const organizationIds = Array.from(
-      new Set(
-        [args.organizationId, args.previousOrganizationId].filter((id): id is string =>
-          Boolean(id && id.trim().length > 0),
-        ),
-      ),
-    )
-    const names = Array.from(
-      new Set([args.name, args.previousName].filter((n): n is string => Boolean(n && n.trim().length > 0))),
-    )
-
-    const cacheIds: string[] = []
-    for (const organizationId of organizationIds) {
-      for (const returnDestroyed of [false, true]) {
-        cacheIds.push(
-          boxLookupCacheKeyById({
-            organizationId,
-            returnDestroyed,
-            id: args.id,
-          }),
-        )
-        for (const boxName of names) {
-          cacheIds.push(
-            boxLookupCacheKeyByName({
-              organizationId,
-              returnDestroyed,
-              boxName,
-            }),
-          )
-        }
-      }
+    // Token-only invalidation has no box id to log, and the token itself never
+    // belongs in a log line.
+    if (!('id' in args)) {
+      const tokenKey = boxLookupCacheKeyByAuthToken({ authToken: args.authToken })
+      this.remove(
+        [tokenKey],
+        'Invalidated box lookup cache for an auth token',
+        'Failed to invalidate box lookup cache for an auth token',
+        [`typeorm:${tokenKey}`],
+      )
+      return
     }
 
+    const cacheIds = this.boxCacheIds(args)
+    // A full box (checkpoint transitions hand the entity over) always carries
+    // its authToken, so the token key rides the same DEL as the lookup keys —
+    // and it is declared secret so a failure line counts it without naming
+    // the token.
+    const tokenKey = args.authToken ? boxLookupCacheKeyByAuthToken({ authToken: args.authToken }) : undefined
+    if (tokenKey) cacheIds.push(tokenKey)
     if (cacheIds.length === 0) return
 
-    try {
-      const snapshot: ExecAdmissionSnapshot = {
-        id: args.id,
-        organizationId: args.organizationId,
-        name: args.name,
-        runnerId: args.runnerId,
-        state: args.state,
-        desiredState: args.desiredState,
-        pending: args.pending,
-        autoResume: args.autoResume,
-        autoStop: args.autoStop,
-        updatedAt: args.updatedAt.getTime(),
-      }
-      const pipeline = this.redis.pipeline()
-      pipeline.eval(
-        WRITE_EXEC_SNAPSHOT,
-        2,
-        `box:exec-snapshot:v1:${args.id}`,
-        `box:exec-snapshot-wm:v1:${args.id}`,
-        JSON.stringify(snapshot),
-        BOX_LOOKUP_CACHE_TTL_MS,
-        SNAPSHOT_WATERMARK_TTL_MS,
-      )
-      const results = await pipeline.exec()
-      for (const [error] of results ?? []) {
-        if (error) throw error
-      }
-    } catch (error) {
-      // The watermark key is intentionally preserved here: it is the ordering
-      // fence that outlives the projection, and deleting it would let a
-      // delayed stale write-through pass unchecked.
-      await this.redis
-        .del(`box:exec-snapshot:v1:${args.id}`)
-        .catch((delError) =>
-          this.logger.warn(
-            `Fallback DEL of exec admission snapshot for ${args.id} failed: ${delError instanceof Error ? delError.message : String(delError)}`,
-          ),
+    // Only a caller holding the committed projection can write the snapshot
+    // through; identity-only invalidations carry no stamp to fence with.
+    if (args.updatedAt !== undefined) {
+      try {
+        const snapshot: ExecAdmissionSnapshot = {
+          id: args.id,
+          organizationId: args.organizationId,
+          name: args.name,
+          runnerId: args.runnerId!,
+          state: args.state!,
+          desiredState: args.desiredState!,
+          pending: args.pending!,
+          autoResume: args.autoResume!,
+          autoStop: args.autoStop!,
+          updatedAt: args.updatedAt.getTime(),
+        }
+        const pipeline = this.redis.pipeline()
+        pipeline.eval(
+          WRITE_EXEC_SNAPSHOT,
+          2,
+          `box:exec-snapshot:v1:${args.id}`,
+          `box:exec-snapshot-wm:v1:${args.id}`,
+          JSON.stringify(snapshot),
+          BOX_LOOKUP_CACHE_TTL_MS,
+          SNAPSHOT_WATERMARK_TTL_MS,
         )
-      this.logger.warn(
-        `Failed to write through exec admission snapshot for ${args.id}: ${error instanceof Error ? error.message : String(error)}`,
-      )
+        const results = await pipeline.exec()
+        for (const [error] of results ?? []) {
+          if (error) throw error
+        }
+      } catch (error) {
+        // The watermark key is intentionally preserved here: it is the ordering
+        // fence that outlives the projection, and deleting it would let a
+        // delayed stale write-through pass unchecked.
+        await this.redis
+          .del(`box:exec-snapshot:v1:${args.id}`)
+          .catch((delError) =>
+            this.logger.warn(
+              `Fallback DEL of exec admission snapshot for ${args.id} failed: ${delError instanceof Error ? delError.message : String(delError)}`,
+            ),
+          )
+        this.logger.warn(
+          `Failed to write through exec admission snapshot for ${args.id}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
     }
 
-    return cache
-      .remove(cacheIds)
-      .then(() => this.logger.debug(`Invalidated box lookup cache for ${args.id}`))
-      .catch((error) =>
-        this.logger.warn(
-          `Failed to invalidate box lookup cache for ${args.id}: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      )
+    this.remove(
+      cacheIds,
+      `Invalidated box lookup cache for ${args.id}`,
+      `Failed to invalidate box lookup cache for ${args.id}`,
+      tokenKey ? [`typeorm:${tokenKey}`] : [],
+    )
   }
 
   invalidateOrgId(args: {
@@ -222,53 +224,91 @@ export class BoxLookupCacheInvalidationService {
     previousOrganizationId?: string | null
     previousName?: string | null
   }): void {
-    const cache = this.dataSource.queryResultCache
-    if (!cache) {
-      return
+    if (!this.dataSource.queryResultCache) return
+
+    const cacheIds: string[] = []
+    for (const organizationId of this.organizationIds(args)) {
+      cacheIds.push(boxOrgIdCacheKeyById({ organizationId, id: args.id }))
+      for (const boxName of this.names(args)) {
+        cacheIds.push(boxOrgIdCacheKeyByName({ organizationId, boxName }))
+      }
     }
 
-    const organizationIds = Array.from(
+    cacheIds.push(boxOrgIdCacheKeyById({ id: args.id }))
+    for (const boxName of this.names(args)) cacheIds.push(boxOrgIdCacheKeyByName({ boxName }))
+    this.remove(
+      cacheIds,
+      `Invalidated box orgId cache for ${args.id}`,
+      `Failed to invalidate box orgId cache for ${args.id}`,
+    )
+  }
+
+  private boxCacheIds(args: {
+    id: string
+    organizationId: string
+    name: string
+    previousOrganizationId?: string | null
+    previousName?: string | null
+  }): string[] {
+    const cacheIds: string[] = []
+    for (const organizationId of [...this.organizationIds(args), undefined]) {
+      for (const returnDestroyed of [false, true]) {
+        cacheIds.push(boxLookupCacheKeyById({ organizationId, returnDestroyed, id: args.id }))
+        for (const boxName of this.names(args)) {
+          cacheIds.push(boxLookupCacheKeyByName({ organizationId, returnDestroyed, boxName }))
+        }
+      }
+    }
+    return cacheIds
+  }
+
+  private organizationIds(args: { organizationId: string; previousOrganizationId?: string | null }): string[] {
+    return Array.from(
       new Set(
         [args.organizationId, args.previousOrganizationId].filter((id): id is string =>
           Boolean(id && id.trim().length > 0),
         ),
       ),
     )
-    const names = Array.from(
-      new Set([args.name, args.previousName].filter((n): n is string => Boolean(n && n.trim().length > 0))),
-    )
+  }
 
-    const cacheIds: string[] = []
-    for (const organizationId of organizationIds) {
-      cacheIds.push(
-        boxOrgIdCacheKeyById({
-          organizationId,
-          id: args.id,
-        }),
-      )
-      for (const boxName of names) {
-        cacheIds.push(
-          boxOrgIdCacheKeyByName({
-            organizationId,
-            boxName,
-          }),
-        )
-      }
+  private names(args: { name: string; previousName?: string | null }): string[] {
+    return Array.from(new Set([args.name, args.previousName].filter((name): name is string => Boolean(name?.trim()))))
+  }
+
+  private remove(cacheIds: string[], successMessage: string, failureMessage: string, secretKeys: string[] = []): void {
+    // One DEL per key through a pipeline: a multi-key DEL cannot name keys in
+    // different slots on Redis Cluster, and a pipeline keeps the whole batch at
+    // one round trip.
+    const keys = cacheIds.map((cacheId) => `typeorm:${cacheId}`)
+    const pipeline = this.redis.pipeline()
+    for (const key of keys) {
+      pipeline.del(key)
     }
-
-    // Also invalidate the "no org" variants (when organizationId was not provided to getOrganizationId)
-    cacheIds.push(boxOrgIdCacheKeyById({ id: args.id }))
-    for (const boxName of names) {
-      cacheIds.push(boxOrgIdCacheKeyByName({ boxName }))
-    }
-
-    cache
-      .remove(cacheIds)
-      .then(() => this.logger.debug(`Invalidated box orgId cache for ${args.id}`))
+    // exec() resolves with one [error, result] tuple per command, so a
+    // command-level failure — a replica's READONLY, a NOPERM — rides the
+    // tuples while the promise itself succeeds, and would otherwise log as a
+    // success.
+    pipeline
+      .exec()
+      .then((results) => {
+        const failedKeys: string[] = []
+        keys.forEach((key, index) => {
+          const [error] = results?.[index] ?? [null]
+          if (error) failedKeys.push(key)
+        })
+        if (failedKeys.length === 0) {
+          this.logger.debug(successMessage)
+          return
+        }
+        // The token itself never belongs in a log line: a key derived from an
+        // auth token is counted among the failures, not named.
+        const namedKeys = failedKeys.filter((key) => !secretKeys.includes(key))
+        const failedList = namedKeys.length > 0 ? ` (${namedKeys.join(', ')})` : ''
+        this.logger.warn(`${failureMessage}: ${failedKeys.length} of ${keys.length} del commands failed${failedList}`)
+      })
       .catch((error) =>
-        this.logger.warn(
-          `Failed to invalidate box orgId cache for ${args.id}: ${error instanceof Error ? error.message : String(error)}`,
-        ),
+        this.logger.warn(`${failureMessage}: ${error instanceof Error ? error.message : String(error)}`),
       )
   }
 }

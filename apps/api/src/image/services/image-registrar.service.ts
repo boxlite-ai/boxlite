@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable } from '@nestjs/common'
+import { Injectable, Optional } from '@nestjs/common'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { DataSource, EntityManager, IsNull } from 'typeorm'
 import { Image } from '../entities/image.entity'
@@ -12,6 +12,7 @@ import { ImageAliasEvent } from '../entities/image-alias-event.entity'
 import { ImageVersion } from '../entities/image-version.entity'
 import { ImageSourceKind } from '../enums/image-source-kind.enum'
 import { CuratedImagePinService } from './curated-image-pin.service'
+import { ImageResolverService } from './image-resolver.service'
 import { IMPLICIT_TAG, isSha256Digest, parseImageRef, upstreamRefOf } from '../utils/image-ref.util'
 
 /** What a runner reported about the image a box actually booted from. */
@@ -61,6 +62,7 @@ export class ImageRegistrarService {
   constructor(
     @InjectDataSource() private readonly dataSource: DataSource,
     private readonly curatedImagePins: CuratedImagePinService,
+    @Optional() private readonly imageResolver?: ImageResolverService,
   ) {}
 
   /**
@@ -102,7 +104,7 @@ export class ImageRegistrarService {
     const { host, repository, tag, digest } = parseImageRef(imageRef)
     const name = `${host}/${repository}`
 
-    await this.dataSource.transaction(async (manager) => {
+    const catalogChanged = await this.dataSource.transaction(async (manager) => {
       await this.assertRoomForImage(manager, organizationId, name)
 
       // `lastUsedAt` is what eviction and the usage view read, so the update
@@ -130,7 +132,7 @@ export class ImageRegistrarService {
 
       // The same upsert shape as the image's: a build already recorded keeps
       // everything it was recorded with, and only when it was last used moves.
-      await manager
+      const versionUpsert = await manager
         .createQueryBuilder()
         .insert()
         .into(ImageVersion)
@@ -144,6 +146,9 @@ export class ImageRegistrarService {
           lastUsedAt: new Date(),
         })
         .orUpdate(['lastUsedAt'], ['imageId', 'digest'])
+        // Only a real insert or a new alias invalidates resolution caches;
+        // repeated boots of an existing image must not flush them.
+        .returning('id, (xmax = 0) AS "inserted"')
         .execute()
 
       // A ref the caller already pinned names no tag to record — it is the
@@ -153,7 +158,7 @@ export class ImageRegistrarService {
       // resolver looks it up by or the reference never pins.
       const recordedTag = tag ?? IMPLICIT_TAG
       if (digest) {
-        return
+        return versionUpsert.raw?.[0]?.inserted === true
       }
 
       const version = await manager
@@ -163,7 +168,7 @@ export class ImageRegistrarService {
         .andWhere('version.digest = :digest', { digest: reported.digest })
         .getRawOne<{ id: string }>()
       if (!version) {
-        return
+        return versionUpsert.raw?.[0]?.inserted === true
       }
 
       // A registry pull seeds a catalog alias only while that name is absent.
@@ -178,7 +183,7 @@ export class ImageRegistrarService {
         .returning(['id'])
         .execute()
       if (recorded.raw.length === 0) {
-        return
+        return versionUpsert.raw?.[0]?.inserted === true
       }
       // The alias's first event. No actor: a registry pull recorded it.
       await manager.insert(ImageAliasEvent, {
@@ -188,7 +193,9 @@ export class ImageRegistrarService {
         toVersionId: version.id,
         actorId: null,
       })
+      return true
     })
+    if (catalogChanged) this.imageResolver?.invalidateOrganization(organizationId)
   }
 
   /**

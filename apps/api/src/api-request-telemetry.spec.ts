@@ -41,6 +41,7 @@ import {
   withResponseInstrumentation,
 } from './common/decorators/otel.decorator'
 import { otelSdk } from './tracing'
+import { captureNodeRequestTiming, captureRequestTiming } from './common/utils/request-timing.util'
 
 class RequestController {
   @WithInstrumentation('box.create_http')
@@ -114,6 +115,7 @@ describe('API request telemetry', () => {
     const express = require('express')
     const app = express()
     const controller = new RequestController()
+    app.use(captureRequestTiming)
     app.use(withRequestInstrumentation)
     app.use((req: any, _res: any, next: () => void) => {
       const authentication = startTimedOperation('auth.api_key_validate')
@@ -138,6 +140,7 @@ describe('API request telemetry', () => {
       if (!res.destroyed) res.json({ ok: true })
     })
     server = http.createServer(app)
+    captureNodeRequestTiming(server)
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     port = server.address().port
   })
@@ -255,6 +258,38 @@ describe('API request telemetry', () => {
 
     expect(finishedSpans().filter((span) => span.name === name)).toHaveLength(1)
     expect(serverSpans()).toHaveLength(1)
+  })
+
+  it.each(['/api/v1/boxes', '/api/v1/public-box/exec'])(
+    'records Node ingress before the route for %s',
+    async (path) => {
+      await request(path, { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' })
+
+      const root = serverSpans()[0]
+      const preRoute = finishedSpans().find((span) => span.name === 'http.request_pre_route')
+      expect(preRoute).toBeDefined()
+      expect(preRoute?.spanContext().traceId).toBe(root.spanContext().traceId)
+      expect(preRoute?.kind).toBe(SpanKind.INTERNAL)
+      expect(preRoute?.endTime[0]).toBeLessThanOrEqual(root.startTime[0])
+      expect(root.attributes['http.request.pre_route.duration_ms']).toEqual(expect.any(Number))
+    },
+  )
+
+  it('records pre-route duration with low-cardinality request attributes', async () => {
+    await request('/api/v1/metrics', { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' })
+
+    const metrics = await histogramMetrics('http.server.pre_route.duration')
+    const points = metrics
+      .flatMap((metric) => metric.dataPoints)
+      .filter((point) => point.attributes['http.route'] === '/api/v1/metrics')
+    expect(points).toHaveLength(1)
+    expect(points[0].attributes).toMatchObject({
+      'http.request.method': 'POST',
+      'http.response.status_code': 201,
+      'http.route': '/api/v1/metrics',
+    })
+    expect(points[0].attributes).not.toHaveProperty('box_id')
+    expect(points[0].attributes).not.toHaveProperty('execution_id')
   })
 
   it('records the standard server duration with low-cardinality request attributes', async () => {

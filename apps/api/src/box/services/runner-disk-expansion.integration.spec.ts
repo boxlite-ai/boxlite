@@ -115,6 +115,7 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
       configServiceWith(expansion),
       dataSource,
       new EventEmitter2(),
+      runnerService,
     )
   }
 
@@ -187,7 +188,6 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
     resizeDisk = jest.fn(async () => ({ operation: 'op-integration' }))
     getDisk = jest.fn(async () => ({}))
 
-    service = makeService()
     runnerService = new RunnerService(
       runners,
       {} as never,
@@ -199,6 +199,7 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
       dataSource,
       redis,
     )
+    service = makeService()
   })
 
   // Rounds sweep every READY runner in the table, so leftover fixtures would

@@ -34,7 +34,7 @@ import { registryProxyHost } from '../../registry/utils/registry-proxy.util'
 import { matchingCredential } from '../../registry/utils/matching-credential'
 import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
-import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -332,40 +332,46 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     box.assertValid()
     const invariantChanges = box.enforceInvariants()
 
-    await this.withCreationAdmission(box.organizationId, maxCreatedBoxes, async (entityManager) => {
-      const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
-      for (const key of Object.keys(setValues)) {
-        if (setValues[key] === undefined) delete setValues[key]
-      }
-      const result = await entityManager
-        .createQueryBuilder()
-        .update(Box)
-        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
-        .where({
-          id: previousBox.id,
-          state: previousBox.state,
-          desiredState: previousBox.desiredState,
-          pending: previousBox.pending,
-          organizationId: previousBox.organizationId,
-        })
-        .returning(EXEC_SNAPSHOT_PROJECTION)
-        .execute()
-      if (!result.affected) {
-        throw new BoxConflictError()
-      }
-      // Hydrate from the RETURNING row: a concurrent optimistic update may
-      // have committed between the pre-read and this statement, so the row as
-      // of this write is the authoritative projection for the write-through.
-      const stampedRow = result.raw?.[0] as Partial<Box> | undefined
-      if (stampedRow) Object.assign(box, stampedRow)
+    const activityChanged =
+      (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
+      ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+    if (maxCreatedBoxes === undefined && activityChanged) {
+      // No admission budget and an activity change to record: fold the box
+      // write and the last-activity upsert into one CTE roundtrip.
+      await this.updateWithLastActivity(previousBox, { ...updateData, ...invariantChanges }, box)
+    } else {
+      await this.withCreationAdmission(box.organizationId, maxCreatedBoxes, async (entityManager) => {
+        const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
+        for (const key of Object.keys(setValues)) {
+          if (setValues[key] === undefined) delete setValues[key]
+        }
+        const result = await entityManager
+          .createQueryBuilder()
+          .update(Box)
+          .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+          .where({
+            id: previousBox.id,
+            state: previousBox.state,
+            desiredState: previousBox.desiredState,
+            pending: previousBox.pending,
+            organizationId: previousBox.organizationId,
+          })
+          .returning(EXEC_SNAPSHOT_PROJECTION)
+          .execute()
+        if (!result.affected) {
+          throw new BoxConflictError()
+        }
+        // Hydrate from the RETURNING row: a concurrent optimistic update may
+        // have committed between the pre-read and this statement, so the row as
+        // of this write is the authoritative projection for the write-through.
+        const stampedRow = result.raw?.[0] as Partial<Box> | undefined
+        if (stampedRow) Object.assign(box, stampedRow)
 
-      if (
-        (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-        ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
-      ) {
-        await this.upsertLastActivity(entityManager, id, box.updatedAt)
-      }
-    })
+        if (activityChanged) {
+          await this.upsertLastActivity(entityManager, id, box.updatedAt)
+        }
+      })
+    }
 
     await this.invalidateLookupCacheOnUpdate(box, previousBox)
     this.emitUpdateEvents(box, previousBox)
@@ -861,6 +867,181 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .execute()
 
     return (claimed.raw as Array<{ boxId: string }>).length
+  }
+
+  async completeCreateBox(boxId: string, updateData: Partial<Box>): Promise<Box | null> {
+    const update = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      .set({ ...updateData, pending: false })
+      .where({ id: boxId, desiredState: BoxDesiredState.STARTED, pending: true })
+      .andWhere('state IN (:...states)', {
+        states: [BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING],
+      })
+      .andWhere('EXISTS (SELECT 1 FROM previous_box WHERE previous_box.id = "box"."id")')
+      .returning('*')
+    const [updateStatement, parameters] = update.getQueryAndParameters()
+    const previousIdParameter = parameters.length + 1
+    // RETURNING * answers in database column names; app_id, environment_id and
+    // memory_mib are the columns this table renames away from its property
+    // names, so they travel under their column keys.
+    const rows: Array<
+      Partial<Box> & {
+        previousState: BoxState
+        app_id?: string | null
+        environment_id?: string | null
+        memory_mib?: number | null
+      }
+    > = await this.manager.query(
+      `WITH previous_box AS (
+         SELECT id, state FROM box WHERE id = $${previousIdParameter} FOR UPDATE
+       ), updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT updated_box.*, previous_box.state AS "previousState"
+       FROM updated_box JOIN previous_box ON previous_box.id = updated_box.id`,
+      [...parameters, boxId],
+    )
+    if (rows.length === 0) return null
+
+    // create() maps by property name, so the renamed columns are handed over
+    // explicitly before both snapshots — passing the raw row on would leave
+    // appId, environmentId and memoryMib unset.
+    const { previousState, app_id: appId, environment_id: environmentId, memory_mib: memoryMib, ...raw } = rows[0]
+    const returned = { ...raw, appId, environmentId, memoryMib }
+    const box = this.manager.create(Box, returned)
+    const previousBox = this.manager.create(Box, { ...returned, state: previousState, pending: true })
+    this.emitUpdateEvents(box, previousBox)
+    this.invalidateLookupCacheOnUpdate(box, previousBox)
+    await this.afterBoxWrite(box, previousBox)
+    return box
+  }
+
+  /**
+   * Starts a box that a startup timeout marked ERROR while its CREATE_BOX job
+   * went on to finish on the runner.
+   */
+  async recoverFromCreateTimeout(boxId: string, daemonVersion?: string): Promise<Box | null> {
+    return this.recoverErroredCreatedBox(boxId, { errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON }, daemonVersion)
+  }
+
+  /**
+   * Starts a box that a reconciliation pass marked ERROR while its CREATE_BOX
+   * job went on to finish on the runner. The guard is the marker the sync
+   * error write records — the words kept as this control plane's
+   * (`runnerReported` false; a transport or store error answering the runner,
+   * not the runner's own report of a failed create) — so a create the runner
+   * really failed matches nothing and answers null, whatever it claimed.
+   */
+  async recoverFromReconciliationError(boxId: string, daemonVersion?: string): Promise<Box | null> {
+    return this.recoverErroredCreatedBox(boxId, { runnerReported: false }, daemonVersion)
+  }
+
+  /**
+   * One guarded statement behind both rescues: a box that moved on — different
+   * state, desired state, or error guard — matches nothing and answers null
+   * instead of being started from a stale decision. Events, cache invalidation,
+   * and organization activity run exactly as in completeCreateBox, because this
+   * STARTED transition is what opens the box's usage period.
+   */
+  private async recoverErroredCreatedBox(
+    boxId: string,
+    errorGuard: { errorReason?: string; runnerReported?: boolean },
+    daemonVersion?: string,
+  ): Promise<Box | null> {
+    const update = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      .set({
+        state: BoxState.STARTED,
+        errorReason: null,
+        pending: false,
+        // The rescue retires the error markers with the reason: a STARTED row
+        // carries neither a stale recoverability claim nor the control-plane
+        // words the guard matched on.
+        recoverable: false,
+        runnerReported: false,
+        ...(daemonVersion ? { daemonVersion } : {}),
+      })
+      .where({
+        id: boxId,
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        ...errorGuard,
+      })
+      .returning('*')
+    const [updateStatement, parameters] = update.getQueryAndParameters()
+    // RETURNING * answers in database column names, so the renamed columns are
+    // handed over explicitly before both snapshots, as in completeCreateBox.
+    // The guarded UPDATE pins the previous state to ERROR, so no previous_box
+    // CTE is needed to know it.
+    const rows: Array<
+      Partial<Box> & {
+        app_id?: string | null
+        environment_id?: string | null
+        memory_mib?: number | null
+      }
+    > = await this.manager.query(
+      `WITH updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT updated_box.* FROM updated_box`,
+      parameters,
+    )
+    if (rows.length === 0) return null
+
+    const { app_id: appId, environment_id: environmentId, memory_mib: memoryMib, ...raw } = rows[0]
+    const returned = { ...raw, appId, environmentId, memoryMib }
+    const box = this.manager.create(Box, returned)
+    const previousBox = this.manager.create(Box, { ...returned, state: BoxState.ERROR, pending: true })
+    this.emitUpdateEvents(box, previousBox)
+    this.invalidateLookupCacheOnUpdate(box, previousBox)
+    await this.afterBoxWrite(box, previousBox)
+    return box
+  }
+
+  private async updateWithLastActivity(
+    previousBox: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'organizationId'>,
+    updateData: Partial<Box>,
+    box: Box,
+  ): Promise<void> {
+    const setValues: Record<string, unknown> = { ...updateData }
+    for (const key of Object.keys(setValues)) {
+      if (setValues[key] === undefined) delete setValues[key]
+    }
+    const update = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+      .where({
+        id: previousBox.id,
+        state: previousBox.state,
+        desiredState: previousBox.desiredState,
+        pending: previousBox.pending,
+        organizationId: previousBox.organizationId,
+      })
+      .returning(EXEC_SNAPSHOT_PROJECTION)
+    const [updateStatement, parameters] = update.getQueryAndParameters()
+    const rows = (await this.manager.query(
+      `WITH updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT updated_box.* FROM updated_box`,
+      parameters,
+    )) as Array<Partial<Box>>
+    if (rows.length === 0) throw new BoxConflictError()
+    // Same write-through contract as the admission branch: the row as of this
+    // write is the authoritative projection for the caller's in-memory entity.
+    Object.assign(box, rows[0])
   }
 
   /**

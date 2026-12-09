@@ -2044,16 +2044,21 @@ while the initial insert is pending prevents forwarding once that insert returns
 `finish` confirms server-side transmission, not client receipt.
 
 Before forwarding, response-completion audits acquire a five-minute database lease,
-renewed every minute. Active uploads and streaming responses remain pending beyond
-30 minutes. A failed renewal closes the response in synchronous mode; asynchronous mode
-records unknown without destroying the response. A crashed owner's expired lease allows
-the usual age-based reconciliation. Completion stops renewal and conditionally updates only
-the still-pending, unexpired row, so a late response cannot overwrite an unknown result or
-recreate a published record. In synchronous mode, initial audit insertion and lease acquisition
-share one five-second deadline before the handler is called. Pre-handler acquisition failures
-and database timeouts return 503 without invoking the handler; unexpected audit failures return 500. Asynchronous mode enqueues the initial lease renewal with the batched INSERT, so the
-lease becomes effective when that flush lands rather than before the handler runs; asynchronous
-acquisition and result-write failures log their cause and preserve the handler's result.
+renewed every minute. In synchronous mode the pending row's INSERT initializes that
+lease in PostgreSQL, so no separate lease write precedes the handler. Asynchronous
+mode enqueues the initial lease renewal with the batched INSERT, so the lease becomes
+effective when that flush lands rather than before the handler runs. Active uploads and
+streaming responses remain pending beyond 30 minutes. A failed renewal closes the
+response in synchronous mode; asynchronous mode records unknown without destroying the
+response. A crashed owner's expired lease allows the usual age-based reconciliation.
+Completion stops renewal and conditionally updates only the still-pending, unexpired
+row, so a late response cannot overwrite an unknown result or recreate a published
+record. In synchronous mode, initial audit insertion and lease acquisition share one
+five-second deadline before the handler is called. Later renewals and result writes
+each have their own five-second deadline. Pre-handler acquisition failures and database
+timeouts return 503 without invoking the handler; unexpected audit failures return 500.
+Result-write failures log their cause and preserve the handler's result; in
+asynchronous mode so do acquisition failures.
 Deploy the additive lease-column migration before the API; all reconcilers must be
 upgraded before this protection applies. Remove new API writers before rolling back
 the column.
@@ -2114,17 +2119,18 @@ shared HTTP audit deadline: driver cleanup can finish after the caller has timed
 Late acquisitions are released without executing SQL. Time limits bound waiting duration,
 not the number of queued requests under arbitrary load.
 
-For example, 100 synchronous audit requests can reuse a smaller connection pool; requests wait
-for available connections within their deadlines. If initial insertion takes four seconds,
-the response lease has about one second left before forwarding must be refused.
+For example, 100 synchronous audit requests can reuse a smaller connection pool; requests
+wait for available connections within their deadlines. If initial insertion takes four
+seconds, about one second of the shared request deadline remains before forwarding must be
+refused.
 
 ```text
-Synchronous: HTTP request -> audit insert -> initial lease -> handler -> result audit
-                          <--- shared five seconds --->              < five seconds >
-                                expiry -> 503, no handler
+Synchronous:  HTTP request -> audit insert with lease -> handler -> result audit
+                              <--- shared five seconds -->          < five seconds >
+                                     expiry -> 503, no handler
 
-Asynchronous:  HTTP request -> handler -> response
-                    └-> IPC -> resident audit worker -> ordered queue -> PostgreSQL
+Asynchronous: HTTP request -> handler -> response
+                  └-> IPC -> resident audit worker -> ordered queue -> PostgreSQL
 ```
 
 Closed attach sessions remove listeners and socket/request references without waiting
@@ -2265,6 +2271,10 @@ start endpoint retains its existing startup wait; the Listener observes the orig
 ID and registers a JIT runner only after `running`. A lost creation response remains
 an uncertain outcome and must not trigger a blind retry or adoption by name.
 
+Ordinary fresh inserts carry their committed Box and a null checkpoint snapshot into
+CREATED reconciliation, skipping the lifecycle manager's repeated checkpoint read.
+Checkpoint recovery events omit that snapshot and retain the fresh checkpoint-state read.
+
 ### Creation quota index
 
 Limited creates use PostgreSQL transaction locks and count committed Boxes in a
@@ -2320,6 +2330,108 @@ with a different definition.
 
 For online rollback, use TypeORM revert with `--transaction none` when this is
 the latest applied migration. The concurrent drop does not require an API rollback.
+
+### Create and exec metadata I/O and cache consistency
+
+Create and readiness responses reuse the Box's committed `updatedAt` as last
+activity and skip image-preparation reads when create orchestration already knows
+that value. State-notification conversion uses the event's `updatedAt` as well.
+These paths must not add an activity or preparation query back into response DTO
+conversion.
+
+Cold lookups for the same Box, runner, or image share an in-flight read, and a
+read that started before an invalidation cannot repopulate the local cache after
+it. Proxy lifecycle admission and the post-subscription readiness gap check bypass
+cached Box reads. Runner snapshots have a three-second local TTL, and invalidation
+clears the local snapshot plus the shared entries when the version changes.
+`getRunnerApiVersion` keeps a one-hour process-local read-through cache on top of
+the shared one-hour query cache. Author tradeoff: invalidation of that layer is
+per-writer-instance, so a version change written on another replica can stay
+visible to this replica for up to an hour or until its own next cold read —
+accepted because apiVersion is read on hot dispatch paths and almost never
+changes.
+
+Locked Box lookups bypass the shared in-flight read so one lock budget is never
+shared across callers.
+
+Digest catalog lookups have a ten-second local TTL, answered without touching
+shared state. Tag resolutions are cached for the same ten seconds behind a shared
+per-organization Redis epoch (`image:catalog-epoch:${organizationId}`): every
+writer bumps the epoch on invalidation, and a replica serves a tag entry only
+while the epoch it was minted under still stands, so a tag that rebinds upstream
+is picked up by the next create on every replica. The replica also stamps each
+tag entry with its organization's own local generation, so one organization's
+write retires only that organization's warm tag entries instead of every
+organization's. A Redis outage degrades to local-only invalidation
+instead of disabling the cache. Catalog misses are never
+cached, so a miss cannot hide a version row that became READY. Local catalog
+writes and image-related create failures invalidate that organization's entries,
+and an invalidated in-flight read cannot repopulate the cache. Author tradeoff: a
+tag resolution can pin its digest for up to one ten-second window, accepted in
+exchange for one Redis GET replacing the catalog JOIN on most tag creates.
+Registry credential routes
+are coalesced only while concurrent reads are in flight: sequential creates still
+revalidate additions and removals before selecting the runner image reference.
+Commerce box-count, resource-limit, and plan-catalog caches retain bounded
+30-second windows, and a local entry promoted from a shared hit opens a fresh
+30-second window of its own; a plan missing from a cached catalog triggers one
+coalesced catalog refresh before admission falls back to unlimited. Author
+tradeoff: a Commerce-side change can take up to about 60 seconds to reach Box
+admission for a subscription entitlement (shared window plus promoted local
+window), and up to about 120 seconds for a plan-catalog edit — accepted to halve
+the Commerce fetch frequency on warm replicas.
+
+Response-audit INSERT initializes its lease with the PostgreSQL clock, so acquiring
+the response lease does not issue a separate UPDATE. API-key `lastUsedAt` and Box
+activity use bounded process-local pre-throttles before their existing Redis
+coordination; a non-positive throttle TTL disables the pre-throttle entirely, so
+every update buffers remotely. A Box-activity window is armed when the remote
+attempt completes — including when another replica held the throttle lease — and
+concurrent callers coalesce through the process singleflight with an in-loader
+double-check. Author tradeoff: activity is approximate telemetry, and under
+cross-replica lock contention a full local window can suppress a write — accepted
+so a lost lease race does not send every caller back to Redis. Failed writes are not cached locally, and a signaled activity caller
+never shares another request's cancellation boundary. Runner attach reuses only a
+live, non-recovered execution already held by that runner. Missing, completed, or
+recovered executions use the normal box-resolution and attach path; box mismatches
+remain errors.
+
+CREATE completion uses one PostgreSQL statement to lock the eligible Box row,
+update it to `STARTED`, upsert last activity, and return both the new row and
+previous state. Cache invalidation, events, and organization activity run after the
+write. A completion that matches no eligible Box re-reads the row cold: a
+create-timeout `ERROR` box whose job finished late on the runner is recovered
+through the same guarded statement (`recoverFromCreateTimeout`, pinned to the
+`Timeout while creating box` reason), and so is an `ERROR` box that a
+reconciliation pass marked with the control plane's own words while answering
+the runner transiently (`recoverFromReconciliationError`, guarded by the sync
+error write's `runnerReported` false marker), and an already-`STARTED` box
+only gets a missed `daemonVersion` backfilled; destroy intent, stop intent, and
+a box reassigned to another runner keep the plain warn. A failure the runner
+itself reported never recovers: the box row carries the runner's words
+(`runnerReported` true, its own `recoverable` claim verbatim), and no completion
+rewrites a create the runner said failed. TypeORM uses Redis key prefix
+`typeorm:`; direct Box-cache invalidation must preserve that prefix and delete
+every current and previous lookup-key variant, one DEL per key through a
+pipeline so the batch stays Redis-Cluster safe.
+
+A runner status callback dispatches its completion handler once per status
+transition, judged against the row the status update locked. The exception is a
+`CREATE_BOX` `COMPLETED` callback, which dispatches on every delivery: the
+conditional writes above make a repeat a no-op, or the retry that rescues a
+first delivery whose effect write failed. A `CREATE_BOX` `FAILED` callback
+keeps the transition rule because its `ERROR` write guards on desired state
+only, so a repeat would overwrite a box that had since been recovered or
+re-created under another job. Author tradeoff: a `FAILED` delivery whose
+handler throws is not retried, as for every other transition-gated job type.
+The create handler reports whether its delivery wrote the Box row, and only
+such a delivery releases the Box's state-change Redis lock: the create request
+holds no lock across its job, so the lock under that key belongs to whichever
+lifecycle operation holds it now.
+
+Run `make test:apps:api TEST_FILES='box-activity|box.repository.spec|box.service|box-state-waiter|job-state-handler|job.service.runner-status|runner.service|commerce-box-limit|image-|organization-box-limits|ttl-lru-cache'`.
+Set the normal loopback `DB_*` variables to execute the real-PostgreSQL CTE cases;
+without `DB_HOST`, that integration suite skips.
 
 ## Native hosted CI Listener (in development)
 
@@ -2748,7 +2860,7 @@ Timing boundaries matter:
 
 Create entry tracing also covers `auth.api_key_validate`, `auth.organization_access`, `audit.request_prepare`, warm-pool work, `box.repository_insert`, Region lookup, organization nested-virtualization lookup, and Commerce resource-limit resolution. `DatabaseTelemetry` exposes PostgreSQL pool counts as `db_pool_connections_total`, `db_pool_connections_idle`, and `db_pool_requests_waiting`, plus `db_pool_connection_wait_duration` for pool acquisition. TypeORM query-cache reads use `typeorm.query_cache_read` and report `hit`, `miss`, or `stale`; these metrics observe the existing main-branch storage behavior without changing transaction or insert boundaries.
 
-With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creates one HTTP `SERVER` root before body parsing. It extracts Cloud Trace and W3C context, suppresses duplicate automatic incoming/framework spans, and records the standard `http.server.request.duration` histogram in seconds. Pre-header disconnects omit the response status, 4xx responses leave the server span status unset, and 5xx responses record `error.type`. `db.transaction` spans include TypeORM commit or rollback. Redis spans retain only the command name in `db.statement` and classify cache, state-notification, quota/admission, cleanup, and other operations without exporting keys, arguments, or values. Outbound HTTP instrumentation suppresses only ticketed attach upgrades, so single-use MCP attach tickets are not exported; other outbound requests remain traced. WebSocket attach upgrades start a separate `SERVER` root because they bypass HTTP middleware. See [the request telemetry investigation](../../docs/contributing/investigations/2026-12-02-api-request-telemetry.md).
+With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creates one HTTP `SERVER` root before body parsing. It extracts Cloud Trace and W3C context, suppresses duplicate automatic incoming/framework spans, and records the standard `http.server.request.duration` histogram in seconds. Pre-header disconnects omit the response status, 4xx responses leave the server span status unset, and 5xx responses record `error.type`. `db.transaction` spans include TypeORM commit or rollback. Redis spans retain only the command name in `db.statement` and classify cache, state-notification, quota/admission, cleanup, and other operations without exporting keys, arguments, or values. Outbound HTTP instrumentation suppresses only ticketed attach upgrades, so single-use MCP attach tickets are not exported; other outbound requests remain traced. WebSocket attach upgrades start a separate `SERVER` root because they bypass HTTP middleware. A prepend Node HTTP `request` listener captures the earliest application ingress before Express. Each request exports an `http.request_pre_route` span, a `http.request.pre_route.duration_ms` route-span attribute, and the `http.server.pre_route.duration` histogram with the same low-cardinality method/route/status attributes. Joining this span with the Cloud Run request log separates Cloud Run-to-Node waiting, Node-to-route dispatch, and route execution for both create and exec. See [the request telemetry investigation](../../docs/contributing/investigations/2026-12-02-api-request-telemetry.md).
 
 Run `make test:apps:api TEST_FILES='create-box-instrumentation|api-timing-traces|proxy-telemetry|boxlite-proxy.controller|boxlite-ws-proxy.service|database-telemetry|cache-metrics|api-request-telemetry|tracing-startup'` to verify the real in-memory OpenTelemetry histogram contracts, including asynchronous publish, transaction recursion, create/exec parentage, response completion, upstream connection/TTFB/error/timeout, WebSocket denial/handshake/socket termination, trace propagation, client disconnects, database pool/cache/transaction behavior, and HTTP request roots.
 

@@ -3,9 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, InternalServerErrorException } from '@nestjs/common'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import { Injectable, InternalServerErrorException, Logger, Optional } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository } from 'typeorm'
+import { Redis } from 'ioredis'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { assertSupportedImage } from '../../box/constants/curated-images.constant'
 import { Organization } from '../../organization/entities/organization.entity'
 import { RegistryCredentialService } from '../../registry/services/registry-credential.service'
@@ -37,6 +41,24 @@ export type ResolvedImage = {
   imageId?: string
 }
 
+/** A cached resolution, stamped with the epoch whose answer it still is. */
+type CatalogCacheEntry = {
+  resolved: ResolvedImage
+  /** Absent on the immutable digest path; the tag path always stamps one. */
+  epoch?: string
+  /**
+   * The organization's local generation the tag answer was minted under;
+   * absent on the digest path. A failed epoch INCR leaves the shared token
+   * standing while this instance has moved on, so the epoch alone cannot
+   * retire an entry — and because the generation is the organization's own,
+   * one organization's invalidation never retires another's warm answers.
+   */
+  orgGeneration?: number
+}
+
+/** How long a silent Redis may hold the epoch read before the local fallback answers. */
+const CATALOG_EPOCH_READ_TIMEOUT_MS = 1_000
+
 /**
  * Turns what a caller asked for into the ref a runner is given.
  *
@@ -62,11 +84,56 @@ export type ResolvedImage = {
  */
 @Injectable()
 export class ImageResolverService {
+  private readonly logger = new Logger(ImageResolverService.name)
+  // Digest lookups are immutable for as long as a version row exists, so they
+  // are cached locally for ten seconds with no shared-state read on the hit
+  // path. Tag resolutions are cached too — but a tag can rebind, so an entry
+  // is served only while its organization's shared Redis epoch is unchanged;
+  // misses ("not pulled yet") are never cached and re-resolve on every call.
+  // Writes invalidate this instance immediately and bump the shared epoch;
+  // singleflight coalesces cold JOINs for all lookups.
+  private readonly catalogCache = new TtlLruCache<string, CatalogCacheEntry>(10_000, 10_000)
+  private readonly singleflight = new Singleflight()
+  // The digest path keeps a process-global generation: it bounds memory and
+  // prevents any invalidated in-flight read from repopulating a local cache,
+  // and unrelated loads may merely lose one fill. The tag path instead keys
+  // its validity and its singleflight lanes on a per-organization generation,
+  // so one organization's invalidation retires only that organization's warm
+  // tag answers instead of every organization's.
+  private catalogGeneration = 0
+  private readonly orgCatalogGenerations = new Map<string, number>()
+
   constructor(
     @InjectRepository(ImageVersion)
     private readonly versionRepository: Repository<ImageVersion>,
     private readonly registryCredentials: RegistryCredentialService,
+    // Optional so a directly constructed instance (tests, tooling) degrades to
+    // local-only invalidation; every deployment provides the shared client.
+    @Optional() @InjectRedis() private readonly redis?: Redis,
   ) {}
+
+  // The organization's local tag generation on this instance; an entry stamped
+  // under a smaller number is gone.
+  private orgGeneration(organizationId: string): number {
+    return this.orgCatalogGenerations.get(organizationId) ?? 0
+  }
+
+  invalidateOrganization(organizationId: string): void {
+    this.catalogGeneration += 1
+    this.orgCatalogGenerations.set(organizationId, this.orgGeneration(organizationId) + 1)
+    this.catalogCache.deleteWhere((key) => key.startsWith(`${organizationId}\n`))
+    // Cross-replica invalidation is an INCR, not a delete: other replicas read
+    // the epoch per tag resolution and drop entries minted under an older one.
+    // Fire-and-forget — a failed bump is logged and the replicas fall back to
+    // their own ten-second windows rather than failing the write.
+    this.redis
+      ?.incr(`image:catalog-epoch:${organizationId}`)
+      .catch((error) =>
+        this.logger.warn(
+          `Failed to bump the image catalog epoch for ${organizationId}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+  }
 
   @WithInstrumentation('image.resolve')
   async resolve(organization: Organization, image: string | undefined): Promise<ResolvedImage> {
@@ -78,12 +145,12 @@ export class ImageResolverService {
     const { host, repository, tag, digest } = parseImageRef(ref)
     const name = `${host}/${repository}`
 
-    const resolved = digest
-      ? await this.resolveByDigest(organization, name, ref, digest)
-      : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
+    const catalog = this.resolveCatalog(organization, ref, name, digest, tag)
+    const throughProxy = this.resolveCredentialRoute(organization.id, host, repository)
+    const [resolved, useProxy] = await Promise.all([catalog, throughProxy])
 
     assertPinnedOnCatalogHit(resolved)
-    if (!(await this.registryCredentials.routesThroughProxy(organization.id, host, repository))) {
+    if (!useProxy) {
       // Admission asked the same question a moment ago, and a login removed
       // since would make that answer stale: its host admitted for the proxy,
       // then handed to the runner direct. So a direct ref is held to the
@@ -93,6 +160,109 @@ export class ImageResolverService {
     }
     // routesThroughProxy is false without a proxy host, so it is set here.
     return { ...resolved, ref: proxyRefOf(registryProxyHost() as string, organization.id, parseImageRef(resolved.ref)) }
+  }
+
+  private async resolveCatalog(
+    organization: Organization,
+    ref: string,
+    name: string,
+    digest: string | undefined,
+    tag: string | undefined,
+  ): Promise<ResolvedImage> {
+    const key = `${organization.id}\n${ref}`
+    if (digest) {
+      const cached = this.catalogCache.get(key)
+      if (cached) return { ...cached.resolved }
+
+      // The generation is captured before the lane key is built: callers that
+      // arrive after an invalidation must open their own query rather than join
+      // the one in flight from before it, whose stale answer they would then
+      // receive and persist. The fill guard below only protects the cache.
+      const generation = this.catalogGeneration
+      const resolved = await this.singleflight.run(`catalog:${generation}:${key}`, async () => {
+        const resolved = await this.resolveByDigest(organization, name, ref, digest)
+        assertPinnedOnCatalogHit(resolved)
+        // Only a digest lookup that actually resolved is stable for the TTL
+        // window: a miss means "not pulled yet" — the version row can appear
+        // right after — and caching one pins a stale answer onto boxes created
+        // during the window. Digest misses share the singleflight (cold JOINs
+        // coalesce) but are re-resolved on every call.
+        if (resolved.imageId && this.catalogGeneration === generation)
+          this.catalogCache.set(key, { resolved: { ...resolved } })
+        return resolved
+      })
+      return { ...resolved }
+    }
+
+    // The epoch is read per resolution: an entry is served only while it was
+    // minted under the epoch that still stands, so a bump on any replica
+    // drops it everywhere on the next create. When Redis is unreachable the
+    // epoch is null and the organization's local generation takes over exactly
+    // as before — an outage degrades invalidation to local-only instead of
+    // disabling the cache. The epoch is read before the cache check because
+    // serving is gated on it.
+    const epoch = await this.readCatalogEpoch(organization.id)
+    const epochToken = epoch ?? `local:${this.orgGeneration(organization.id)}`
+    const cached = this.catalogCache.get(key)
+    if (cached) {
+      // The generation rides beside the epoch: a failed epoch INCR leaves the
+      // shared token standing while this instance has already invalidated, and
+      // an entry minted before that must not answer again.
+      if (cached.epoch === epochToken && cached.orgGeneration === this.orgGeneration(organization.id))
+        return { ...cached.resolved }
+      this.catalogCache.delete(key)
+    }
+
+    // The generation is captured before the lane key is built: callers that
+    // arrive after an invalidation must open their own query rather than join
+    // the one in flight from before it, whose stale answer they would then
+    // receive and persist. The fill guard below only protects the cache.
+    const orgGeneration = this.orgGeneration(organization.id)
+    const resolved = await this.singleflight.run(`catalog:${epochToken}:${orgGeneration}:${key}`, async () => {
+      const resolved = await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
+      assertPinnedOnCatalogHit(resolved)
+      // Only a tag that actually resolved is cached, and it is stamped with
+      // the epoch and the organization's local generation it answered under:
+      // a miss means "not pulled yet" and stays uncached, and a stamp from a
+      // superseded epoch or generation is dropped on read.
+      if (resolved.imageId && this.orgGeneration(organization.id) === orgGeneration)
+        this.catalogCache.set(key, { resolved: { ...resolved }, epoch: epochToken, orgGeneration })
+      return resolved
+    })
+    return { ...resolved }
+  }
+
+  // The organization's shared catalog epoch, or null when it cannot be read.
+  // A key that was never bumped is epoch "0" — a normal, cacheable epoch.
+  private async readCatalogEpoch(organizationId: string): Promise<string | null> {
+    if (!this.redis) return null
+    // A connected-but-silent Redis never rejects its GET; without a deadline
+    // the read would hang tag resolution — including cache-hit serving, which
+    // reads the epoch first — and with it BoxService.create. Expiry answers
+    // null, the same local-generation fallback an unreachable Redis gets.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return (
+        (await Promise.race([
+          this.redis.get(`image:catalog-epoch:${organizationId}`),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Catalog epoch read timed out')), CATALOG_EPOCH_READ_TIMEOUT_MS)
+          }),
+        ])) ?? '0'
+      )
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async resolveCredentialRoute(organizationId: string, host: string, repository: string): Promise<boolean> {
+    // Coalesce only concurrent reads. Sequential creates revalidate credential
+    // additions and removals before choosing the final runner image reference.
+    return this.singleflight.run(`credential:${organizationId}\n${host}\n${repository}`, () =>
+      this.registryCredentials.routesThroughProxy(organizationId, host, repository),
+    )
   }
 
   /**

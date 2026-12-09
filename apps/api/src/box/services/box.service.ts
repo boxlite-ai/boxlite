@@ -116,6 +116,8 @@ import {
   boxOrgIdCacheKeyByName,
 } from '../utils/box-lookup-cache.util'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
+import { Singleflight } from '../../common/utils/singleflight.util'
+import { copyEntity } from '../../common/utils/entity-copy.util'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
 import { assertWithinPerBoxLimits } from './per-box-limits'
@@ -229,6 +231,9 @@ export function validateSecrets(secrets: BoxSecret[] | undefined): void {
 @Injectable()
 export class BoxService {
   private readonly logger = new Logger(BoxService.name)
+  // Coalesce concurrent misses without adding a result cache. The proxy
+  // lifecycle lock and readiness gap check use PostgreSQL directly.
+  private boxLookupSingleflight?: Singleflight
 
   constructor(
     private readonly boxRepository: BoxRepository,
@@ -615,11 +620,11 @@ export class BoxService {
       recordBoxRequested('box.create', insertedBox, ctx)
 
       this.eventEmitter
-        .emitAsync(BoxEvents.CREATED, new BoxCreatedEvent(insertedBox))
+        .emitAsync(BoxEvents.CREATED, new BoxCreatedEvent(copyEntity(insertedBox), { checkpointState: null }))
         .catch((err) => this.logger.error('Failed to emit BoxCreatedEvent', err))
 
       if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
-      return this.toBoxDto(insertedBox)
+      return this.toBoxDto(insertedBox, { lastActivityAt: insertedBox.updatedAt, preparingImage: false })
     } catch (error) {
       if (error.code === 'BS001') throw new ConflictException('Referenced secret is being deleted or has been deleted')
       if (error.code === '23505') {
@@ -706,7 +711,7 @@ export class BoxService {
       new BoxStateUpdatedEvent(updatedBox, BoxState.STARTED, BoxState.STARTED),
     )
     if (updatedBox.state === BoxState.STARTED) onStarted?.()
-    return this.toBoxDto(updatedBox)
+    return this.toBoxDto(updatedBox, { lastActivityAt: updatedBox.updatedAt, preparingImage: false })
   }
 
   /** Return at most pageSize + 1 visible matches after an immutable ID, before enrichment. */
@@ -1012,11 +1017,34 @@ export class BoxService {
     organizationId?: string,
     returnDestroyed?: boolean,
     lockTimeoutMs?: number,
+    useCache = true,
+  ): Promise<Box> {
+    // A locked lookup runs with cache:false and carries its own lock budget;
+    // coalescing it would hand one read/lock window to every waiter that
+    // arrived while it was in flight, so only identical cacheable reads share
+    // a lane.
+    if (!useCache || lockTimeoutMs !== undefined) {
+      return this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, false)
+    }
+
+    const key = JSON.stringify([boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs])
+    const singleflight = (this.boxLookupSingleflight ??= new Singleflight())
+    const box = await singleflight.run(key, () =>
+      this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, true),
+    )
+    return copyEntity(box)
+  }
+
+  private async loadOneByIdOrName(
+    boxIdOrName: string,
+    organizationId?: string,
+    returnDestroyed?: boolean,
+    lockTimeoutMs?: number,
+    useCache = true,
   ): Promise<Box> {
     const stateFilter = returnDestroyed ? {} : { state: Not(BoxState.DESTROYED) }
     const organizationFilter = organizationId ? { organizationId } : {}
 
-    // Public Box ID is the primary key. Name remains a user-facing fallback within an organization.
     let box = await this.boxRepository.findOne({
       lockTimeoutMs,
       where: {
@@ -1024,10 +1052,12 @@ export class BoxService {
         ...organizationFilter,
         ...stateFilter,
       },
-      cache: {
-        id: boxLookupCacheKeyById({ organizationId, returnDestroyed, id: boxIdOrName }),
-        milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
-      },
+      cache: useCache
+        ? {
+            id: boxLookupCacheKeyById({ organizationId, returnDestroyed, id: boxIdOrName }),
+            milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
+          }
+        : undefined,
     })
 
     if (!box) {
@@ -1038,10 +1068,12 @@ export class BoxService {
           ...organizationFilter,
           ...stateFilter,
         },
-        cache: {
-          id: boxLookupCacheKeyByName({ organizationId, returnDestroyed, boxName: boxIdOrName }),
-          milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
-        },
+        cache: useCache
+          ? {
+              id: boxLookupCacheKeyByName({ organizationId, returnDestroyed, boxName: boxIdOrName }),
+              milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
+            }
+          : undefined,
       })
     }
 
@@ -1269,7 +1301,7 @@ export class BoxService {
     activeReplacement = false,
   ): Promise<Box> {
     this.organizationService.assertOrganizationIsNotSuspended(organization)
-    const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
+    const box = await this.findOneByIdOrName(boxIdOrName, organization.id, undefined, undefined, false)
 
     // Check the freshly read state inside the caller's lifecycle lock.
     admit?.(box, boxIdOrName)
@@ -1281,7 +1313,7 @@ export class BoxService {
     if (!activeReplacement) billingAdmission.assertAllowed(box.organizationId)
     const updated = await this.boxRepository.conditionalStartForProxy(box.id, organization.id)
     if (!updated) {
-      return this.findOneByIdOrName(box.id, organization.id)
+      return this.findOneByIdOrName(box.id, organization.id, undefined, undefined, false)
     }
 
     recordBoxRequested('box.start', updated, Context.platform(PlatformReason.AUTO_RESUME))
@@ -1491,8 +1523,8 @@ export class BoxService {
    * auto-lifecycle paths keep reading it directly, where the distinction
    * between "unknown" and "idle" decides whether a box is stopped.
    */
-  async toBoxDto(box: Box): Promise<BoxDto> {
-    const reads = await this.resolveDtoMetadata(box)
+  async toBoxDto(box: Box, options: { lastActivityAt?: Date; preparingImage?: boolean } = {}): Promise<BoxDto> {
+    const reads = await this.resolveDtoMetadata(box, options.lastActivityAt, options.preparingImage)
     return BoxDto.fromBox(box, reads)
   }
 
@@ -1502,21 +1534,22 @@ export class BoxService {
    * a caller polling a creating box reads it through
    * {@link toBoxDtoWithExitCode}, and that is the caller progress is for.
    */
-  private async resolveDtoMetadata(box: Box): Promise<BoxDtoReads> {
+  private async resolveDtoMetadata(box: Box, activityAt?: Date, preparingImage?: boolean): Promise<BoxDtoReads> {
     const [lastActivityAt, preparing] = await Promise.all([
-      this.boxActivityService.getLastActivityAt(box.id).catch((err) => {
-        this.logger.warn(`Failed to read last activity for box ${box.id}: ${err}`)
-        return null
-      }),
-      // Degrades to absent for the same reason as the activity read: what the
-      // box is waiting on is commentary on the box, and losing it must not turn
-      // a successful create into a failed one.
-      this.imagePreparationService.preparingImage([box]).catch((err) => {
-        this.logger.warn(`Failed to read image preparation for box ${box.id}: ${err}`)
-        return new Set<string>()
-      }),
+      activityAt === undefined
+        ? this.boxActivityService.getLastActivityAt(box.id).catch((err) => {
+            this.logger.warn(`Failed to read last activity for box ${box.id}: ${err}`)
+            return null
+          })
+        : Promise.resolve(activityAt),
+      preparingImage === undefined
+        ? this.imagePreparationService.preparingImage([box]).catch((err) => {
+            this.logger.warn(`Failed to read image preparation for box ${box.id}: ${err}`)
+            return new Set<string>()
+          })
+        : Promise.resolve(new Set<string>()),
     ])
-    return { lastActivityAt, preparingImage: preparing.has(box.id) }
+    return { lastActivityAt, preparingImage: preparingImage ?? preparing.has(box.id) }
   }
 
   /**
@@ -1788,6 +1821,16 @@ export class BoxService {
     const updateData: Partial<Box> = {
       state: newState,
       recoverable: false,
+    }
+
+    // A runner reporting ERROR is the origin of the box's failure, so the row
+    // records the marker on the same write: the create recovery keys on its
+    // false side, and a box that crashed right after start must not be
+    // resurrected by a CREATE_BOX completion arriving late. Other transitions
+    // leave the marker alone — it answers whose words the errorReason carries,
+    // which only an error write changes here.
+    if (newState === BoxState.ERROR) {
+      updateData.runnerReported = true
     }
 
     if (errorReason !== undefined) {

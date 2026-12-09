@@ -1,0 +1,325 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0
+ */
+
+import { RunnerService } from './runner.service'
+
+describe('RunnerService lookup caching', () => {
+  function makeService() {
+    const runner = { id: 'runner-1', apiVersion: '2', state: 'ready' }
+    const runnerRepository = {
+      findOne: jest.fn().mockResolvedValue(runner),
+      findOneOrFail: jest.fn().mockResolvedValue(runner),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+    }
+    const queryCache = { remove: jest.fn().mockResolvedValue(undefined) }
+    const service = new RunnerService(
+      runnerRepository as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { getOrThrow: jest.fn().mockReturnValue(1) } as any,
+      {} as any,
+      {} as any,
+      { queryResultCache: queryCache } as any,
+      {} as any,
+    )
+    return { service, runner, runnerRepository, queryCache }
+  }
+
+  it('coalesces cold reads, reuses the local snapshot and returns independent entities', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    let release!: (value: typeof runner) => void
+    runnerRepository.findOne.mockReturnValue(new Promise((resolve) => (release = resolve)))
+
+    const first = service.findOne('runner-1')
+    const second = service.findOne('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+    release(runner)
+    const [left, right] = await Promise.all([first, second])
+    const third = await service.findOne('runner-1')
+
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(left).toEqual(runner)
+    expect(left).not.toBe(right)
+    expect(third).not.toBe(left)
+  })
+
+  it('revalidates after the three-second local TTL', async () => {
+    const { service, runnerRepository } = makeService()
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      await service.findOne('runner-1')
+      now.mockReturnValue(5_000)
+      await service.findOne('runner-1')
+      expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('serves repeated apiVersion reads from the process-local layer without a repository query', async () => {
+    const { service, runnerRepository } = makeService()
+
+    await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
+    await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
+
+    // The one-hour process-local layer answers the hot path; the shared
+    // query-result cache absorbs the cold read behind it.
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not let an invalidated in-flight apiVersion read repopulate the stale version', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    const releases: Array<(value: typeof runner) => void> = []
+    runnerRepository.findOneOrFail.mockImplementation(
+      () => new Promise<typeof runner>((resolve) => releases.push(resolve)),
+    )
+
+    const staleRead = service.getRunnerApiVersion('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(1)
+
+    // A version-changing writer invalidates while the first read is in
+    // flight; a caller arriving after it must open its own query.
+    service.invalidateRunnerCache('runner-1', true)
+    const freshRead = service.getRunnerApiVersion('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+
+    // The fresh lane completes first and fills the local entry; the stale
+    // lane lands last and must not overwrite it with the old version.
+    releases[1]({ ...runner, apiVersion: '3' })
+    releases[0](runner)
+    await Promise.all([staleRead, freshRead])
+
+    await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('3')
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+  })
+
+  it('still clears the shared apiVersion key only when the update carries a version', async () => {
+    const { service, queryCache } = makeService()
+
+    await (service as any).updateRunner('runner-1', { state: 'ready' })
+    expect(queryCache.remove).toHaveBeenCalledWith(['runner:lookup:by-id:runner-1'])
+
+    await (service as any).updateRunner('runner-1', { apiVersion: '3' })
+    expect(queryCache.remove).toHaveBeenCalledWith(['runner:lookup:by-id:runner-1', 'runner:apiVersion:runner-1'])
+  })
+
+  it('does not let an invalidated in-flight lookup repopulate the stale snapshot', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    const releases: Array<(value: typeof runner) => void> = []
+    runnerRepository.findOne.mockImplementation(() => new Promise<typeof runner>((resolve) => releases.push(resolve)))
+
+    const staleRead = service.findOne('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+
+    // A writer invalidates while the first lookup is still in flight; a caller
+    // arriving after it must open its own query, not join the stale lane.
+    service.invalidateRunnerCache('runner-1')
+    const freshRead = service.findOne('runner-1')
+    await Promise.resolve()
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+
+    // The fresh lane completes first; the stale lane lands last and must not
+    // overwrite the local entry with its pre-invalidation row.
+    releases[1]({ ...runner, state: 'busy' })
+    releases[0](runner)
+    await Promise.all([staleRead, freshRead])
+
+    const after = await service.findOne('runner-1')
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    expect(after?.state).toBe('busy')
+  })
+
+  it('keeps the update alive and logs when the shared cache removal fails', async () => {
+    const { service, queryCache } = makeService()
+    queryCache.remove.mockRejectedValue(new Error('cache backend down'))
+    const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await expect((service as any).updateRunner('runner-1', { state: 'busy' })).resolves.toEqual({ affected: 1 })
+    await Promise.resolve()
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Failed to invalidate runner lookup cache for runner-1'))
+    warn.mockRestore()
+  })
+
+  it('invalidates the local caches even when TypeORM query caching is disabled', async () => {
+    const runner = { id: 'runner-1', apiVersion: '2', state: 'ready' }
+    const runnerRepository = {
+      findOne: jest.fn(async () => ({ ...runner, state: 'busy' })),
+      findOneOrFail: jest.fn(async () => ({ ...runner, state: 'busy' })),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+    }
+    const service = new RunnerService(
+      runnerRepository as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { getOrThrow: jest.fn().mockReturnValue(1) } as any,
+      {} as any,
+      {} as any,
+      {} as any, // no queryResultCache: TypeORM caching disabled
+      {} as any,
+    )
+
+    await service.findOne('runner-1')
+    await (service as any).updateRunner('runner-1', { state: 'busy' })
+
+    const after = await service.findOne('runner-1')
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    expect(after?.state).toBe('busy')
+  })
+
+  it('invalidates through the decommission guard with the same apiVersion rule', async () => {
+    const { service, runnerRepository, queryCache } = makeService()
+    await service.getRunnerApiVersion('runner-1')
+
+    const changed = await (service as any).updateRunnerUnlessDecommissioned('runner-1', { apiVersion: '3' })
+
+    expect(changed).toBe(true)
+    expect(queryCache.remove).toHaveBeenCalledWith(['runner:lookup:by-id:runner-1', 'runner:apiVersion:runner-1'])
+    await service.getRunnerApiVersion('runner-1')
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+  })
+
+  it('invalidates local and shared apiVersion caches when the version changes', async () => {
+    const { service, runnerRepository, queryCache } = makeService()
+    await service.getRunnerApiVersion('runner-1')
+
+    await (service as any).updateRunner('runner-1', { apiVersion: '3' })
+    await service.getRunnerApiVersion('runner-1')
+
+    expect(queryCache.remove).toHaveBeenCalledWith(['runner:lookup:by-id:runner-1', 'runner:apiVersion:runner-1'])
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('RunnerService scheduling status and the local lookup cache', () => {
+  // The transactional findOne serves a fresh snapshot whose scheduling state is
+  // the test's stand-in for database truth, so a stale local cache entry can
+  // only be detected by reading through the transaction instead of the cache.
+  function makeCachingService() {
+    const dbState = { unschedulable: false, draining: false }
+    const makeRunner = () => ({
+      id: 'runner-1',
+      apiVersion: '2',
+      state: 'ready',
+      unschedulable: dbState.unschedulable,
+      draining: dbState.draining,
+    })
+    const runnerRepository = {
+      findOne: jest.fn(async () => makeRunner()),
+      findOneOrFail: jest.fn(async () => makeRunner()),
+      save: jest.fn(async (runner: unknown) => runner),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+    }
+    const queryCache = { remove: jest.fn().mockResolvedValue(undefined) }
+    const entityManager = {
+      delete: jest.fn().mockResolvedValue(undefined),
+      findOne: jest.fn(async () => makeRunner()),
+      save: jest.fn(async (_entity: unknown, runner: unknown) => runner),
+    }
+    const dataSource = {
+      queryResultCache: queryCache,
+      transaction: jest.fn(async (work: (em: typeof entityManager) => Promise<unknown>) => work(entityManager)),
+    }
+    const service = new RunnerService(
+      runnerRepository as any,
+      {} as any,
+      { count: jest.fn().mockResolvedValue(0) } as any,
+      {} as any,
+      { getOrThrow: jest.fn().mockReturnValue(1) } as any,
+      {} as any,
+      { emitAsync: jest.fn().mockResolvedValue(undefined) } as any,
+      dataSource as any,
+      {} as any,
+    )
+    return { service, dbState, runnerRepository, queryCache, entityManager, dataSource }
+  }
+
+  it('writes the fresh transactional row instead of saving a stale local snapshot', async () => {
+    const { service, dbState, entityManager, runnerRepository } = makeCachingService()
+    // The three-second L1 holds a pre-reassignment snapshot; only the database
+    // knows the runner is draining again.
+    ;(service as any).runnerLookupCache.set('runner-1', {
+      id: 'runner-1',
+      apiVersion: '2',
+      state: 'ready',
+      unschedulable: false,
+      draining: false,
+    })
+    dbState.draining = true
+
+    const updated = await service.updateSchedulingStatus('runner-1', true)
+
+    expect(entityManager.findOne).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ where: { id: 'runner-1' }, lock: { mode: 'pessimistic_write' } }),
+    )
+    // The whole entity is saved, so the stale L1 fields would have been written
+    // back over the newer draining flag if the snapshot had come from the cache.
+    expect(entityManager.save).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        unschedulable: true,
+        draining: true,
+      }),
+    )
+    expect(updated.unschedulable).toBe(true)
+    expect(runnerRepository.findOne).not.toHaveBeenCalled()
+    expect(runnerRepository.save).not.toHaveBeenCalled()
+  })
+
+  it('invalidates the local snapshot after the transactional update', async () => {
+    const { service, dbState, runnerRepository } = makeCachingService()
+    ;(service as any).runnerLookupCache.set('runner-1', {
+      id: 'runner-1',
+      apiVersion: '2',
+      state: 'ready',
+      unschedulable: false,
+      draining: false,
+    })
+    dbState.unschedulable = true
+
+    await service.updateSchedulingStatus('runner-1', true)
+
+    const after = await service.findOne('runner-1')
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(after?.unschedulable).toBe(true)
+  })
+
+  it('does not reject remove() with the stale scheduling snapshot after marking the runner unschedulable', async () => {
+    const { service, dbState } = makeCachingService()
+
+    await service.findOne('runner-1')
+    dbState.unschedulable = true
+    await service.updateSchedulingStatus('runner-1', true)
+
+    await expect(service.remove('runner-1')).resolves.toBeUndefined()
+  })
+
+  // The delete precondition must read the database, not the three-second L1:
+  // another replica's unschedulable write within that window is invisible to
+  // the cache, and deleting on the stale answer would break the safety rule.
+  it('reads the delete precondition uncached so a stale entry cannot bypass the 428 guard', async () => {
+    const { service, dbState, runnerRepository } = makeCachingService()
+    ;(service as any).runnerLookupCache.set('runner-1', {
+      id: 'runner-1',
+      apiVersion: '2',
+      state: 'ready',
+      unschedulable: true,
+      draining: false,
+    })
+    dbState.unschedulable = false
+
+    await expect(service.remove('runner-1')).rejects.toMatchObject({
+      status: 428,
+    })
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+  })
+})

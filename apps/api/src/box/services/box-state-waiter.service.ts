@@ -88,7 +88,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // A snapshot skips the pre-subscription read; one that already sits at the
       // target re-reads for the complete representation.
       const box: Box = initialBox ? await this.boxService.findOneByIdOrName(boxId, organizationId) : (current as Box)
-      return this.toBoxDto(box)
+      return this.toBoxDto(box, { lastActivityAt: box.updatedAt })
     }
     await this.ensureSubscribed()
     this.assertNotFailed(current.id, current.state, current.errorReason)
@@ -110,7 +110,13 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         cleanup()
         try {
           onReached?.()
-          resolve(await context.with(waitContext, () => this.toBoxDto(eventBox)))
+          resolve(
+            await context.with(waitContext, () =>
+              this.toBoxDto(eventBox, {
+                lastActivityAt: eventBox.updatedAt ? new Date(eventBox.updatedAt) : undefined,
+              }),
+            ),
+          )
         } catch (error) {
           reject(error)
         }
@@ -140,7 +146,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // Re-read after subscribing so an event between the first read and
       // registration cannot leave this waiter sleeping until timeout.
       this.boxService
-        .findOneByIdOrName(boxId, organizationId)
+        .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
         .then((box) => {
           if (box.state === targetState) return finish(box)
           this.assertNotFailed(box.id, box.state, box.errorReason)
@@ -160,8 +166,8 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   }
 
   @WithInstrumentation('box.state_wait_dto')
-  private async toBoxDto(box: BoxStateUpdatedEvent['box']): Promise<BoxDto> {
-    return this.boxService.toBoxDto(box)
+  private async toBoxDto(box: BoxStateUpdatedEvent['box'], options: { lastActivityAt?: Date } = {}): Promise<BoxDto> {
+    return this.boxService.toBoxDto(box, options)
   }
 
   /**

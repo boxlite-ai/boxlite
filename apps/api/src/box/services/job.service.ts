@@ -349,6 +349,9 @@ export class JobService implements OnModuleDestroy {
     errorMessage?: string,
     resultMetadata?: string,
   ): Promise<Job> {
+    // Captured inside the transaction for the dispatch decision after it
+    // commits: a callback repeating the locked status is a redelivery.
+    let previousStatus: JobStatus | undefined
     const updatedJob = await this.jobRepository.manager.transaction(async (manager) => {
       const job = await manager.findOne(Job, {
         where: { id: jobId },
@@ -362,6 +365,7 @@ export class JobService implements OnModuleDestroy {
         throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
       }
 
+      previousStatus = job.status
       job.status = status
       if (errorMessage) {
         job.errorMessage = errorMessage
@@ -391,7 +395,9 @@ export class JobService implements OnModuleDestroy {
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
     // Handle job completion for v2 runners - update box, artifact, or backup state.
-    if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
+    // A callback repeating the status the job already carries is a redelivery,
+    // not a transition: its completion was handled when the job first reached it.
+    if ((status === JobStatus.COMPLETED || status === JobStatus.FAILED) && previousStatus !== status) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
         this.logger.error(`Error handling job completion for job ${jobId}:`, error)
@@ -607,18 +613,28 @@ export class JobService implements OnModuleDestroy {
       resultMetadata: resultMetadata || null,
       now,
     }))
-    let updatedRows: Job[]
-    // A locked job row blocks this whole statement until the lock frees.
-    // Job-row writers are all short-lived transactions (this flush, the
-    // completion follow-up update, and the single-job internal update), so the
-    // stall is bounded to their duration; if a long-held job-row lock ever
-    // shows up in practice, isolate locked rows with a FOR UPDATE SKIP LOCKED
-    // pre-selection inside a transaction and leave their waiters queued.
+    // The pre-update status rides out of the same statement, and the row lock
+    // travels with it: `previous` locks every job FOR UPDATE (in id order, so
+    // concurrent batches acquire locks deterministically) and the UPDATE joins
+    // it, so the transition is always judged against the locked status. Two
+    // overlapping terminal callbacks serialize at that lock — the second one's
+    // FOR UPDATE read blocks, then returns the first one's committed status
+    // (EvalPlanQual re-evaluates the row), so its `previousStatus` already
+    // equals the retried status — which is how the dispatch gate below tells
+    // the retry from the transition. The row still updates for the retry, so
+    // the runner's callback still succeeds.
+    let updatedRows: Array<Job & { previousStatus: JobStatus }>
     try {
       ;[updatedRows] = (await this.jobRepository.query(
         `WITH input AS (
            SELECT * FROM jsonb_to_recordset($1::jsonb)
              AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, now timestamptz)
+         ), previous AS (
+           SELECT j.id, j.status
+           FROM job AS j
+           JOIN input AS v ON j.id=v."jobId" AND j."runnerId"=v."runnerId"
+           ORDER BY j.id
+           FOR UPDATE
          )
          UPDATE job AS j
          SET status=v.status,
@@ -650,27 +666,29 @@ export class JobService implements OnModuleDestroy {
              "updatedAt"=v.now,
              version=j.version+1
          FROM input AS v
+         JOIN previous AS p ON p.id=v."jobId"
          WHERE j.id=v."jobId"
            AND j."runnerId"=v."runnerId"
            AND (
-             j.status=v.status
-             OR (j.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED'))
-             OR (j.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
+             p.status=v.status
+             OR (p.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED'))
+             OR (p.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
            )
-         RETURNING j.*`,
+         RETURNING j.*, p.status AS "previousStatus"`,
         [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1)))],
-      )) as [Job[], number]
+      )) as [Array<Job & { previousStatus: JobStatus }>, number]
     } catch (error) {
       for (const waiter of waiters) waiter.reject(error)
       return
     }
 
     const updatedById = new Map(
-      updatedRows.map((row) => {
+      updatedRows.map(({ previousStatus: _previousStatus, ...row }) => {
         const job = Object.assign(Object.create(Job.prototype) as Job, row)
         return [job.id, job] as const
       }),
     )
+    const previousStatusById = new Map(updatedRows.map((row) => [row.id, row.previousStatus]))
     const leadStatusById = new Map(rows.map((row) => [row.jobId, row.status]))
     for (const waiter of waiters) {
       const updatedJob = updatedById.get(waiter.jobId)
@@ -682,11 +700,41 @@ export class JobService implements OnModuleDestroy {
         waiter.resolve(updatedJob)
       }
     }
+
+    // A terminal callback dispatches once per transition. The one exception
+    // is a CREATE_BOX COMPLETED callback, which is delivered at-least-once:
+    // its Box effects (the recovery/STARTED write) are conditional writes, so
+    // a redelivery after they landed is a harmless no-op (the CTE whitelist
+    // rejects the already-STARTED row), while a redelivery after a failed
+    // effect write is the retry that un-sticks the box — swallowing it turned
+    // a transient recovery-write failure permanent (the job row was already
+    // COMPLETED, the box stayed ERROR with STARTED intent, sync skips ERROR
+    // rows, and stalled-job recovery only sees IN_PROGRESS jobs, so nothing
+    // ever retried the write).
+    //
+    // CREATE_BOX FAILED stays behind the gate like every other type: its
+    // handler's ERROR write is unconditional — desired state is its only
+    // guard — so a redelivery would overwrite a box that had since been
+    // recovered or re-created under another job. The cost is that a FAILED
+    // delivery whose handler threw is not retried, as for any gated type.
+    //
+    // Design history: an earlier revision gated every type to stop two
+    // CONCURRENT callbacks from double-dispatching. That concurrency concern
+    // is covered by `previous`'s FOR UPDATE — racing callbacks serialize and
+    // the loser re-reads the committed status — but the gate also swallowed
+    // the CREATE_BOX COMPLETED retry, so it was lifted for that case alone.
+    // Widen the at-least-once case only to a handler whose writes are
+    // conditional, and do not gate CREATE_BOX COMPLETED again.
     for (const [jobId, updatedJob] of updatedById) {
       const status = leadStatusById.get(jobId)
       if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
+      const previousStatus = previousStatusById.get(jobId)
+      if (previousStatus === status && !(updatedJob.type === JobType.CREATE_BOX && status === JobStatus.COMPLETED)) {
+        continue
+      }
       const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})
       otelContext.with(jobContext, () => {
+        // Fire and forget - don't block the response
         this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
           this.logger.error(`Error handling job completion for job ${jobId}:`, error)
         })

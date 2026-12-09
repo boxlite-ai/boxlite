@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
 import { BoxState } from '../enums/box-state.enum'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
@@ -17,9 +17,11 @@ import { Box } from '../entities/box.entity'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { ResourceType } from '../enums/resource-type.enum'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
-import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxMigrationJobReceiver, isMigrationJobType } from './box-migration-job-receiver.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
+import { ImageResolverService } from '../../image/services/image-resolver.service'
 import { CheckpointJobReceiver, isCheckpointJobType } from './checkpoint-job-receiver.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -37,6 +39,7 @@ export class JobStateHandlerService {
     private readonly boxMigrationJobReceiver: BoxMigrationJobReceiver,
     private readonly imagePullFailureService: ImagePullFailureService,
     private readonly checkpointJobReceiver: CheckpointJobReceiver,
+    @Optional() private readonly imageResolver?: ImageResolverService,
   ) {}
 
   /**
@@ -68,7 +71,7 @@ export class JobStateHandlerService {
 
     switch (job.type) {
       case JobType.CREATE_BOX:
-        await this.handleCreateBoxJobCompletion(job)
+        if (!(await this.handleCreateBoxJobCompletion(job))) return
         break
       case JobType.START_BOX:
         await this.handleStartBoxJobCompletion(job)
@@ -96,59 +99,191 @@ export class JobStateHandlerService {
     }
   }
 
+  /**
+   * Applies a CREATE_BOX job's terminal status to its box and answers whether
+   * this delivery applied the completion: wrote the STARTED or ERROR row, or
+   * recovered the row into STARTED.
+   *
+   * False means nothing was written — a redelivery whose effects an earlier
+   * delivery landed, or a box that moved on — and the caller then leaves the
+   * state-change lock alone. The create request holds no such lock across its
+   * job, so the lock under that key belongs to whichever lifecycle operation
+   * holds it now, and deleting it would let a second one in.
+   */
   @WithInstrumentation('box.create_job_completion')
-  private async handleCreateBoxJobCompletion(job: Job): Promise<void> {
+  private async handleCreateBoxJobCompletion(job: Job): Promise<boolean> {
     const boxId = job.resourceId
-    if (!boxId) return
+    if (!boxId) return false
 
+    // Set once the row write lands, so an effect that throws after it does not
+    // turn an applied completion into "nothing to release".
+    let applied = false
     try {
+      if (job.status === JobStatus.COMPLETED) {
+        const updateData: Partial<Box> = { state: BoxState.STARTED, errorReason: null }
+        const metadata = job.getResultMetadata()
+        if (metadata?.daemonVersion && typeof metadata.daemonVersion === 'string') {
+          updateData.daemonVersion = metadata.daemonVersion
+        }
+
+        this.logger.debug(`CREATE_BOX job ${job.id} completed successfully, marking box ${boxId} as STARTED`)
+        const box = await this.completeCreateBoxJob(boxId, updateData)
+        if (!box) {
+          return await this.handleUnmatchedCreateBoxCompletion(job, updateData)
+        }
+        applied = true
+
+        if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+          recordBoxJobOutcome('box.create', job.status, box, job)
+        }
+        return true
+      }
+
       const box = await this.boxRepository.findOne({ where: { id: boxId } })
       if (!box) {
         this.logger.warn(`Box ${boxId} not found for CREATE_BOX job ${job.id}`)
-        return
+        return false
       }
 
       if (box.desiredState !== BoxDesiredState.STARTED) {
         this.logger.error(
           `Box ${boxId} is not in desired state STARTED for CREATE_BOX job ${job.id}. Desired state: ${box.desiredState}`,
         )
-        return
+        return false
       }
 
-      const updateData: Partial<Box> = {}
-
-      if (job.status === JobStatus.COMPLETED) {
-        this.logger.debug(`CREATE_BOX job ${job.id} completed successfully, marking box ${boxId} as STARTED`)
-        updateData.state = BoxState.STARTED
-        updateData.errorReason = null
-        const metadata = job.getResultMetadata()
-        if (metadata?.daemonVersion && typeof metadata.daemonVersion === 'string') {
-          updateData.daemonVersion = metadata.daemonVersion
-        }
-      } else if (job.status === JobStatus.FAILED) {
-        this.logger.error(`CREATE_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
-        updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
-        // Creating is where a box first pulls its image.
-        updateData.errorReason =
-          (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to create box'
-        updateData.recoverable = recoverable
+      this.logger.error(`CREATE_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
+      const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
+      const updateData: Partial<Box> = {
+        state: BoxState.ERROR,
+        errorReason: (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to create box',
+        recoverable,
+        // The row says whose words these are, so the completion cold path can
+        // tell a runner-reported failure from a sync error of this control
+        // plane — only the latter ever recovers.
+        runnerReported,
       }
-
       await this.updateCreateBoxJob(boxId, updateData, box)
+      applied = true
+      if (this.imagePullFailureService.isImageRelatedFailure(box, job.errorMessage)) {
+        this.imageResolver?.invalidateOrganization(box.organizationId)
+      }
       // Warm-pool top-up creates stock no one requested; the claim records
       // that box's box.create pair instead (BoxService.assignWarmPoolBox).
       if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, box, job)
       }
+      return true
     } catch (error) {
       this.logger.error(`Error handling CREATE_BOX job completion for box ${boxId}:`, error)
+      return applied
     }
   }
 
   @WithInstrumentation('box.create_job_completion_update')
   private async updateCreateBoxJob(boxId: string, updateData: Partial<Box>, box: Box): Promise<void> {
     await this.boxRepository.update(boxId, { updateData, entity: box })
+  }
+
+  @WithInstrumentation('box.create_job_completion_update')
+  private async completeCreateBoxJob(boxId: string, updateData: Partial<Box>): Promise<Box | null> {
+    return this.boxRepository.completeCreateBox(boxId, updateData)
+  }
+
+  /**
+   * The completion whitelist only matches a pending, pre-STARTED box. A box
+   * that moved on while the runner still held the job needs a second look
+   * before the completion is dropped: three shapes are recoverable, everything
+   * else keeps the plain warn.
+   *
+   * Answers whether a recovery wrote the row. The already-STARTED shape
+   * answers false: another writer completed that box and made the lock
+   * decision for it.
+   */
+  @WithInstrumentation('box.create_job_completion_cold_path')
+  private async handleUnmatchedCreateBoxCompletion(job: Job, updateData: Partial<Box>): Promise<boolean> {
+    const boxId = job.resourceId
+    const box = await this.boxRepository.findOne({ where: { id: boxId }, cache: false })
+    if (!box) {
+      this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
+      return false
+    }
+
+    // A stalled start completed the box before this CREATE_BOX job finished.
+    // The state write already happened, so only the reported metadata may be
+    // missing: backfill it without writing state or reopening the usage period.
+    if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) {
+      if (typeof updateData.daemonVersion === 'string' && box.daemonVersion !== updateData.daemonVersion) {
+        try {
+          await this.boxRepository.update(boxId, {
+            updateData: { daemonVersion: updateData.daemonVersion },
+            entity: box,
+          })
+        } catch (error) {
+          // Another writer moved the row first; its state decision wins.
+          if (!(error instanceof BoxConflictError)) throw error
+        }
+      }
+      if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+        recordBoxJobOutcome('box.create', job.status, box, job)
+      }
+      return false
+    }
+
+    // A startup timeout marked the box ERROR without cancelling its
+    // still-PENDING job, and the runner finished that job late. Recover the row
+    // with completion's statement machinery so the STARTED usage period opens.
+    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
+    if (
+      box.state === BoxState.ERROR &&
+      box.desiredState === BoxDesiredState.STARTED &&
+      box.errorReason === BOX_CREATE_TIMEOUT_ERROR_REASON &&
+      !runnerMismatch
+    ) {
+      const recovered = await this.boxRepository.recoverFromCreateTimeout(
+        boxId,
+        typeof updateData.daemonVersion === 'string' ? updateData.daemonVersion : undefined,
+      )
+      if (!recovered) {
+        this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
+        return false
+      }
+      this.logger.warn(`Recovered box ${boxId} from a create timeout its CREATE_BOX job ${job.id} outlived`)
+      if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+        recordBoxJobOutcome('box.create', job.status, recovered, job)
+      }
+      return true
+    }
+
+    // A reconciliation pass that hit a transient failure answering the runner
+    // marked the box ERROR the same way — without touching its still-PENDING
+    // job — and the runner finished that job late. The sync error write records
+    // those words as its own (`runnerReported` false), so that marker is what
+    // the rescue accepts; a create the runner itself reported failed
+    // (`runnerReported` true, whatever it claimed) keeps the plain warn.
+    if (
+      box.state === BoxState.ERROR &&
+      box.desiredState === BoxDesiredState.STARTED &&
+      box.runnerReported !== true &&
+      !runnerMismatch
+    ) {
+      const recovered = await this.boxRepository.recoverFromReconciliationError(
+        boxId,
+        typeof updateData.daemonVersion === 'string' ? updateData.daemonVersion : undefined,
+      )
+      if (!recovered) {
+        this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
+        return false
+      }
+      this.logger.warn(`Recovered box ${boxId} from a reconciliation error its CREATE_BOX job ${job.id} outlived`)
+      if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+        recordBoxJobOutcome('box.create', job.status, recovered, job)
+      }
+      return true
+    }
+
+    this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
+    return false
   }
 
   private async handleStartBoxJobCompletion(job: Job): Promise<void> {
@@ -182,11 +317,12 @@ export class JobStateHandlerService {
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`START_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
         // A box created without starting pulls nothing until it starts.
         updateData.errorReason =
           (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to start box'
         updateData.recoverable = recoverable
+        updateData.runnerReported = runnerReported
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })
@@ -223,9 +359,10 @@ export class JobStateHandlerService {
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`STOP_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
         updateData.errorReason = errorReason || 'Failed to stop box'
         updateData.recoverable = recoverable
+        updateData.runnerReported = runnerReported
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })
@@ -256,9 +393,10 @@ export class JobStateHandlerService {
         if (box.state === BoxState.DESTROYED) return false
         this.logger.error(`DESTROY_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
         updateData.errorReason = errorReason || 'Failed to destroy box'
         updateData.recoverable = recoverable
+        updateData.runnerReported = runnerReported
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })

@@ -27,6 +27,24 @@ function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => P
 }
 
 describe('BoxStateWaiterService', () => {
+  it('uses a fresh read for the post-subscription gap check', async () => {
+    const { waiter, boxService } = makeWaiter()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 0)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(boxService.findOneByIdOrName.mock.calls[1]).toEqual(['box-1', 'org-1', undefined, undefined, false])
+    await expect(pending).rejects.toThrow()
+  })
+
+  it('keeps the immediate ready path on the initial cached read', async () => {
+    const { waiter, boxService } = makeWaiter(BoxState.STARTED)
+
+    await waiter.waitForStarted('box-1', 'org-1', 5)
+
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName.mock.calls[0][4]).not.toBe(false)
+  })
+
   it('resolves concurrent waiters for the same box from one state event', async () => {
     const { waiter, subscriber } = makeWaiter()
     const first = waiter.waitForStarted('box-1', 'org-1', 5)
@@ -48,7 +66,7 @@ describe('BoxStateWaiterService', () => {
     await new Promise((resolve) => setImmediate(resolve))
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
 
     subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
     await expect(pending).resolves.toEqual({ id: 'box-1', state: BoxState.STARTED })
@@ -69,6 +87,24 @@ describe('BoxStateWaiterService', () => {
     expect(onReached).toHaveBeenCalledTimes(1)
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
     expect(subscriber.subscribe).not.toHaveBeenCalled()
+  })
+
+  it('uses the event updatedAt for the final DTO activity', async () => {
+    const { waiter, subscriber, boxService } = makeWaiter()
+    const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
+    await new Promise((resolve) => setImmediate(resolve))
+    const updatedAt = '2026-12-05T00:00:00.000Z'
+
+    subscriber.emit(
+      'message',
+      BOX_EVENT_CHANNEL,
+      JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED, updatedAt } }),
+    )
+    await waiting
+
+    expect(boxService.toBoxDto).toHaveBeenCalledWith(expect.objectContaining({ id: 'box-1' }), {
+      lastActivityAt: new Date(updatedAt),
+    })
   })
 
   it('returns the failed Box identity and a stable error code', async () => {
@@ -132,6 +168,24 @@ describe('BoxStateWaiterService', () => {
     }
     expect(notify.mock.calls[0][0]).toEqual({ lastActivityAt: 'enriched' })
   })
+
+  it.each([BoxState.DESTROYING, BoxState.DESTROYED])(
+    'loads persisted activity for the %s notification',
+    async (state) => {
+      const box = { id: 'box-1', state, updatedAt: new Date('2026-12-05T00:00:00Z') } as never
+      const boxService = { toBoxDto: jest.fn().mockResolvedValue({ id: 'box-1' }) }
+      const notifications = new NotificationService(
+        { emitBoxStateUpdated: jest.fn() } as never,
+        {} as never,
+        boxService as never,
+        { publish: jest.fn().mockResolvedValue(1) } as never,
+      )
+
+      await notifications.handleBoxStateUpdated({ box, oldState: BoxState.STARTED, newState: state })
+
+      expect(boxService.toBoxDto).toHaveBeenCalledWith(box)
+    },
+  )
 
   it('waits through checkpoint import and the stopped state until the Box starts', async () => {
     const { waiter, subscriber, boxService } = makeWaiter(BoxState.RESTORING)

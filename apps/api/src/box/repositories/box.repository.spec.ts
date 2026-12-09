@@ -11,7 +11,8 @@ import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
-import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { memoryMibOf } from '../utils/memory-allocation'
 
 // A chainable UPDATE query-builder stub whose terminal execute() is supplied
 // per-test. update/set/where/andWhere/returning all return the same builder.
@@ -22,6 +23,7 @@ function makeQueryBuilder(execute: jest.Mock) {
   qb.where = jest.fn(() => qb)
   qb.andWhere = jest.fn(() => qb)
   qb.returning = jest.fn(() => qb)
+  qb.getQueryAndParameters = jest.fn(() => ['UPDATE "box" SET "state" = $1 WHERE "id" = $2', ['started', 'box-1']])
   qb.execute = execute
   return qb
 }
@@ -56,11 +58,10 @@ function makeRepository(
     findOneBy: jest.fn(),
     save: jest.fn().mockResolvedValue(undefined),
     transaction: jest.fn(async (cb: (em: typeof entityManager) => Promise<unknown>) => cb(entityManager)),
+    createQueryBuilder: entityManager.createQueryBuilder,
+    create: entityManager.create,
   }
-  const dataSource = {
-    getRepository: () => ({ manager }),
-    transaction: manager.transaction,
-  } as any
+  const dataSource = { getRepository: () => ({ manager }), manager, transaction: manager.transaction } as any
   const repo = new BoxRepository(dataSource, { emit: jest.fn() } as any, {} as any, configService as any)
   // invalidateLookupCacheOnUpdate touches the real cache service; stub it out —
   // it is incidental to the lock-timeout behavior under test.
@@ -471,6 +472,242 @@ describe('BoxRepository.deleteCheckpointTarget', () => {
     expect(String(setValues.name).match(/DESTROYED_/g)).toHaveLength(1)
     expect(String(box.name)).toMatch(/^DESTROYED_ci-jit-[0-9a-f]{32}_[0-9]+$/)
     void findOne
+  })
+})
+
+describe('BoxRepository.update state activity', () => {
+  it('uses one atomic statement instead of a transaction with separate UPDATE and activity upsert', async () => {
+    const { repo, query, manager } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([{ id: 'box123456789', updatedAt }])
+    const box = Object.assign(new Box('region-1'), {
+      id: 'box123456789',
+      organizationId: 'org-1',
+      state: BoxState.UNKNOWN,
+      desiredState: BoxDesiredState.STARTED,
+      pending: true,
+      createdAt: new Date('2026-12-04T00:00:00Z'),
+      updatedAt: new Date('2026-12-04T00:00:00Z'),
+    })
+
+    await repo.update('box123456789', { updateData: { state: BoxState.CREATING }, entity: box })
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH updated_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box.updatedAt).toEqual(updatedAt)
+  })
+})
+
+describe('BoxRepository.completeCreateBox', () => {
+  it('returns the updated Box and previous state from one statement', async () => {
+    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        createdAt: new Date('2026-12-04T00:00:00Z'),
+        updatedAt,
+        previousState: BoxState.CREATING,
+      },
+    ])
+
+    const box = await repo.completeCreateBox('box123456789', { state: BoxState.STARTED, errorReason: null })
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH previous_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box).toMatchObject({ id: 'box123456789', state: BoxState.STARTED, pending: false, updatedAt })
+    expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.CREATING, pending: true }))
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(
+      box,
+      expect.objectContaining({ state: BoxState.CREATING }),
+    )
+  })
+
+  // RETURNING * answers in database column names, and `create()` maps by
+  // property name — the columns the table renames would otherwise never reach
+  // either snapshot.
+  it('maps the renamed database columns into both returned snapshots', async () => {
+    const { repo, query, create } = makeRepository(jest.fn())
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        app_id: 'app-1',
+        environment_id: 'env-1',
+        memory_mib: 1536,
+        mem: 2,
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        previousState: BoxState.CREATING,
+      },
+    ])
+
+    const box = await repo.completeCreateBox('box123456789', { state: BoxState.STARTED, errorReason: null })
+
+    expect(box).toMatchObject({ appId: 'app-1', environmentId: 'env-1', memoryMib: 1536 })
+    // A 1.5 GiB box must not read as its rounded mem GiB through the DTOs.
+    expect(memoryMibOf(box!)).toBe(1536)
+    expect(create).toHaveBeenNthCalledWith(
+      2,
+      Box,
+      expect.objectContaining({
+        appId: 'app-1',
+        environmentId: 'env-1',
+        memoryMib: 1536,
+        state: BoxState.CREATING,
+        pending: true,
+      }),
+    )
+  })
+})
+
+describe('BoxRepository.recoverFromCreateTimeout', () => {
+  it('recovers with one conditional statement and reports the ERROR previous state', async () => {
+    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        app_id: 'app-1',
+        environment_id: 'env-1',
+        memory_mib: 1536,
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        createdAt: new Date('2026-12-04T00:00:00Z'),
+        updatedAt,
+      },
+    ])
+
+    const box = await repo.recoverFromCreateTimeout('box123456789', '2.4.1')
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH updated_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box).toMatchObject({
+      id: 'box123456789',
+      state: BoxState.STARTED,
+      pending: false,
+      appId: 'app-1',
+      environmentId: 'env-1',
+      memoryMib: 1536,
+      updatedAt,
+    })
+    expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.ERROR, pending: true }))
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(box, expect.objectContaining({ state: BoxState.ERROR }))
+  })
+
+  it('binds the timeout error reason into the conditional update alongside the version', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+    await expect(repo.recoverFromCreateTimeout('box123456789', '2.4.1')).resolves.toBeNull()
+
+    expect(entityManager.createQueryBuilder).toHaveBeenCalled()
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.set).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: BoxState.STARTED,
+        errorReason: null,
+        pending: false,
+        recoverable: false,
+        runnerReported: false,
+        daemonVersion: '2.4.1',
+      }),
+    )
+    expect(qb.where).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      }),
+    )
+  })
+
+  it('omits the daemon version from the SET clause when the job reports none', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+    await repo.recoverFromCreateTimeout('box123456789')
+
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.set).toHaveBeenCalledWith({
+      state: BoxState.STARTED,
+      errorReason: null,
+      pending: false,
+      recoverable: false,
+      runnerReported: false,
+    })
+  })
+})
+
+describe('BoxRepository.recoverFromReconciliationError', () => {
+  it('recovers with one conditional statement and reports the ERROR previous state', async () => {
+    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        createdAt: new Date('2026-12-04T00:00:00Z'),
+        updatedAt,
+      },
+    ])
+
+    const box = await repo.recoverFromReconciliationError('box123456789', '2.4.1')
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH updated_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box).toMatchObject({ id: 'box123456789', state: BoxState.STARTED, pending: false, updatedAt })
+    expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.ERROR, pending: true }))
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(box, expect.objectContaining({ state: BoxState.ERROR }))
+  })
+
+  // The guard is the recovery marker the sync error write records — the words
+  // kept as this control plane's — not an errorReason and not `recoverable`:
+  // a reconciliation failure of the control plane carries no recoverability
+  // claim, while a create the runner reported failed is not rewritable here,
+  // even when the runner claimed its own failure recoverable.
+  it('binds the runner-reported marker into the conditional update alongside the version', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+    await expect(repo.recoverFromReconciliationError('box123456789', '2.4.1')).resolves.toBeNull()
+
+    expect(entityManager.createQueryBuilder).toHaveBeenCalled()
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.set).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: BoxState.STARTED,
+        errorReason: null,
+        pending: false,
+        recoverable: false,
+        runnerReported: false,
+        daemonVersion: '2.4.1',
+      }),
+    )
+    expect(qb.where).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        runnerReported: false,
+      }),
+    )
+    expect(qb.where).not.toHaveBeenCalledWith(expect.objectContaining({ recoverable: expect.anything() }))
+    expect(qb.where).not.toHaveBeenCalledWith(expect.objectContaining({ errorReason: expect.anything() }))
   })
 })
 

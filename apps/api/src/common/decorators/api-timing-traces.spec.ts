@@ -14,6 +14,8 @@ import {
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { EventEmitter } from 'node:events'
 import { Context } from '../context/context'
+import { Singleflight } from '../utils/singleflight.util'
+import { TtlLruCache } from '../utils/ttl-lru-cache.util'
 import { BoxService } from '../../box/services/box.service'
 import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
 import { RunnerService } from '../../box/services/runner.service'
@@ -292,6 +294,7 @@ describe('API timing trace relationships', () => {
       eventEmitter: { emit: jest.fn() },
       findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       findOneByIdOrName: BoxService.prototype.findOneByIdOrName,
+      loadOneByIdOrName: (BoxService.prototype as unknown as { loadOneByIdOrName: () => unknown }).loadOneByIdOrName,
       updateLastActivityAt: BoxService.prototype.updateLastActivityAt,
       ensureStartedForProxy: BoxService.prototype.ensureStartedForProxy,
     }
@@ -304,6 +307,9 @@ describe('API timing trace relationships', () => {
       runnerRepository: {
         findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
       },
+      lookupSingleflight: new Singleflight(),
+      runnerLookupCache: new TtlLruCache<string, { apiUrl: string; apiKey: string }>(10_000, 3_000),
+      runnerApiVersionCache: new TtlLruCache<string, string>(10_000, 60 * 60 * 1000),
     })
     const controller = new BoxliteProxyController(
       boxService as any,

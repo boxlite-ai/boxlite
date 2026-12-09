@@ -127,6 +127,7 @@ describe('BoxService.ensureStartedForProxy', () => {
     await service.ensureStartedForProxy('box-1', activeOrg)
 
     expect(boxRepository.conditionalStartForProxy).toHaveBeenCalledWith('box-1', 'org-1')
+    expect(service.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
     expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.STARTED, expect.anything())
     // Also raise the desired-state event start() raises, so the notification
     // gateway and analytics observe the STOPPED→STARTED flip on autostart too.
@@ -244,6 +245,67 @@ function makeNetworkTunnelService() {
   } as any)
   return service
 }
+
+describe('BoxService uncached runner ownership lookup', () => {
+  it('bypasses the lookup cache while preserving id-first resolution', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const box = { id: 'box-1', runnerId: 'runner-new', state: BoxState.STARTED }
+    const boxRepository = { findOne: jest.fn().mockResolvedValue(box) }
+    Object.assign(service as any, { boxRepository })
+
+    await expect(service.findOneByIdOrName('box-1', undefined, true, undefined, false)).resolves.toBe(box)
+
+    expect(boxRepository.findOne).toHaveBeenCalledWith({
+      lockTimeoutMs: undefined,
+      where: { id: 'box-1' },
+      cache: undefined,
+    })
+  })
+})
+
+describe('BoxService lookup singleflight', () => {
+  it('coalesces cold lookups and returns independent Box entities', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const box = { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
+    let release!: (value: typeof box) => void
+    const boxRepository = { findOne: jest.fn(() => new Promise<typeof box>((resolve) => (release = resolve))) }
+    Object.assign(service as any, { boxRepository })
+
+    const first = service.findOneByIdOrName('box-1')
+    const second = service.findOneByIdOrName('box-1')
+    await Promise.resolve()
+    expect(boxRepository.findOne).toHaveBeenCalledTimes(1)
+    release(box)
+    const [left, right] = await Promise.all([first, second])
+
+    expect(left).toEqual(box)
+    expect(right).toEqual(box)
+    expect(left).not.toBe(right)
+  })
+
+  it('does not coalesce locked lookups into a shared lane', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const box = { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
+    const boxRepository = { findOne: jest.fn().mockResolvedValue(box) }
+    Object.assign(service as any, { boxRepository })
+
+    // Each caller brings its own lock budget, so both reads run straight to the
+    // repository (with cache:false) instead of one caller's in-flight query
+    // answering for the other's lock window.
+    await Promise.all([
+      service.findOneByIdOrName('box-1', undefined, undefined, 500),
+      service.findOneByIdOrName('box-1', undefined, undefined, 750),
+    ])
+
+    expect(boxRepository.findOne).toHaveBeenCalledTimes(2)
+    expect(boxRepository.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ lockTimeoutMs: 500, cache: undefined }),
+    )
+    expect(boxRepository.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ lockTimeoutMs: 750, cache: undefined }),
+    )
+  })
+})
 
 describe('BoxService network tunnel URLs', () => {
   it('creates a case-safe endpoint for an SDK tunnel', async () => {
@@ -451,6 +513,9 @@ describe('BoxService stale runner state reports', () => {
         updateData: expect.objectContaining({ state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
       }),
     )
+    // The marker answers whose words the errorReason carries; a stop report
+    // carries none, so the write leaves it alone rather than clearing it.
+    expect(updateWhere.mock.calls[0][1].updateData).not.toHaveProperty('runnerReported')
   })
 
   /**
@@ -475,6 +540,11 @@ describe('BoxService stale runner state reports', () => {
           state: BoxState.ERROR,
           recoverable: true,
           errorReason: 'runtime failed',
+          // The runner's words are the origin of this failure, so the same
+          // write marks the row: the create recovery keys on the marker's
+          // false side, and a box that crashed right after start must not be
+          // resurrected by a CREATE_BOX completion arriving late.
+          runnerReported: true,
         }),
       }),
     )
@@ -603,6 +673,21 @@ describe('BoxService inbound defaults', () => {
     }
   })
 
+  it('uses a no-external-IO DTO for create orchestration', async () => {
+    const { service } = makeCreateService()
+
+    await service.create(
+      { name: 'lightweight-box', image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+    )
+
+    expect((service as any).toBoxDto).toHaveBeenCalledWith(expect.anything(), {
+      lastActivityAt: undefined,
+      preparingImage: false,
+    })
+  })
+
   it('CI platform ownership forces fresh creation and forwards the transaction callback', async () => {
     const { service, boxRepository, warmPoolService } = makeCreateService({
       imageResolverService: { resolve: jest.fn().mockResolvedValue({ ref: 'ubuntu:22.04', isOrgOwned: false }) },
@@ -717,8 +802,12 @@ describe('BoxService inbound defaults', () => {
         expect(onPersist.mock.calls[0][1].secrets).toEqual(refs)
         expect(f.events.emitAsync).toHaveBeenCalledWith(
           BoxEvents.CREATED,
-          expect.objectContaining({ box: expect.objectContaining({ secrets: refs }) }),
+          expect.objectContaining({
+            box: expect.objectContaining({ secrets: refs }),
+            committedState: { checkpointState: null },
+          }),
         )
+        expect(f.events.emitAsync.mock.calls[0][1].box).not.toBe(onPersist.mock.calls[0][0])
         expect(JSON.stringify(f.events.emitAsync.mock.calls)).not.toMatch(/private-first|private-second|"value"/)
         expect(f.warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
       } finally {
@@ -1857,6 +1946,10 @@ describe('BoxService inbound defaults', () => {
       'warm-box',
       expect.objectContaining({ updateData: expect.objectContaining({ inboundEnabled: expected }) }),
     )
+    expect((service as any).toBoxDto).toHaveBeenCalledWith(warmPoolBox, {
+      lastActivityAt: warmPoolBox.updatedAt,
+      preparingImage: false,
+    })
   })
 })
 

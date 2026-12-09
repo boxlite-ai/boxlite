@@ -120,6 +120,20 @@ describe('UsageService event subscriptions', () => {
 })
 
 describe('UsageService.handleBoxStateUpdate', () => {
+  // Transitions that never change billing (provisioning, resuming from ERROR)
+  // must not touch the lock or the periods at all.
+  it.each([BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING, BoxState.ARCHIVING])(
+    'ignores a transition into %s without acquiring the box lease',
+    async (newState) => {
+      const { service, redisLockProvider, usagePeriodRepository } = makeService()
+
+      await service.handleBoxStateUpdate(event(newState))
+
+      expect(redisLockProvider.waitForLease).not.toHaveBeenCalled()
+      expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+    },
+  )
+
   it('cancels a pending lock wait during application shutdown', async () => {
     const { service, redisLockProvider } = makeService()
     redisLockProvider.waitForLease.mockImplementation(
@@ -129,7 +143,7 @@ describe('UsageService.handleBoxStateUpdate', () => {
         }),
     )
 
-    const handling = service.handleBoxStateUpdate(event(BoxState.STARTING)).catch((error) => error)
+    const handling = service.handleBoxStateUpdate(event(BoxState.STARTED)).catch((error) => error)
     await Promise.resolve()
     await service.onApplicationShutdown()
 
@@ -298,12 +312,13 @@ describe('UsageService.handleBoxStateUpdate', () => {
     expect(open.endAt).toBeInstanceOf(Date)
   })
 
-  it('releases the per-box lock even when the transition is not billable', async () => {
-    const { service, lease } = makeService()
+  it.each([BoxState.CREATING, BoxState.STARTING])('does not acquire the per-box lock for %s', async (state) => {
+    const { service, redisLockProvider, lease } = makeService()
 
-    await service.handleBoxStateUpdate(event(BoxState.STARTING))
+    await service.handleBoxStateUpdate(event(state))
 
-    expect(lease.release).toHaveBeenCalledTimes(1)
+    expect(redisLockProvider.waitForLease).not.toHaveBeenCalled()
+    expect(lease.release).not.toHaveBeenCalled()
   })
 
   it('does not reopen a period after lease ownership is lost while closing it', async () => {

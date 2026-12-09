@@ -11,10 +11,15 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation-limit.error'
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
+import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../common/utils/singleflight.util'
 
 const COMMERCE_REQUEST_TIMEOUT_MS = 2_000
+const CACHE_TIMEOUT_MS = 1_000
 const COMMERCE_BOX_LIMIT_CACHE_KEY_PREFIX = 'commerce:box-limit:v1:'
 const COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS = 30
+const COMMERCE_PLAN_CATALOG_CACHE_TTL_SECONDS = 30
+const COMMERCE_PLAN_CATALOG_CACHE_KEY_PREFIX = 'commerce:plan-catalog:v1:'
 const UNLIMITED_CACHE_VALUE = 'unlimited'
 const LIMIT_CACHE_VALUE_PREFIX = 'limit:'
 
@@ -44,7 +49,16 @@ export class CommerceBoxLimitService {
   private readonly logger = new Logger(CommerceBoxLimitService.name)
   // Coalesces concurrent misses only within this Node process. Redis shares
   // completed resolutions, but does not provide cross-instance singleflight.
-  private readonly inFlightResolutions = new Map<string, Promise<number | undefined>>()
+  private readonly inFlightResolutions = new Singleflight()
+  private readonly inFlightCatalogs = new Singleflight()
+  // Box-count admission is soft quota. Local and shared entries each have a
+  // 30s bound; concurrent cold creates share the same Commerce loader.
+  private readonly localLimits = new TtlLruCache<string, { maxCreatedBoxes: number }>(10_000, 30_000)
+  private readonly localUnlimited = new TtlLruCache<string, true>(10_000, 30_000)
+  // The public catalog is global rather than org-scoped. Plan edits can take
+  // one 30s local or shared cache window to affect admission. Redis failures
+  // fall back to HTTP.
+  private readonly localCatalogs = new TtlLruCache<string, PublicPlan[]>(100, 30_000)
 
   constructor(
     private readonly configService: TypedConfigService,
@@ -64,17 +78,12 @@ export class CommerceBoxLimitService {
 
     const baseUrl = this.normalizeBaseUrl(rawBaseUrl)
     const cacheKey = `${COMMERCE_BOX_LIMIT_CACHE_KEY_PREFIX}${encodeURIComponent(organizationId)}`
-    const inFlightResolution = this.inFlightResolutions.get(cacheKey)
-    if (inFlightResolution) {
-      return inFlightResolution
-    }
+    const local = this.getLocalLimit(organizationId)
+    if (local.hit) return local.maxCreatedBoxes
 
-    const resolution = this.resolveFromCacheOrCommerce(organizationId, cacheKey, baseUrl, token).finally(() => {
-      this.inFlightResolutions.delete(cacheKey)
-    })
-    this.inFlightResolutions.set(cacheKey, resolution)
-
-    return resolution
+    return this.inFlightResolutions.run(cacheKey, () =>
+      this.resolveFromCacheOrCommerce(organizationId, cacheKey, baseUrl, token),
+    )
   }
 
   @WithInstrumentation('commerce.box_limit_resolve')
@@ -86,21 +95,39 @@ export class CommerceBoxLimitService {
   ): Promise<number | undefined> {
     const cachedLimit = await this.getCachedLimit(cacheKey)
     if (cachedLimit.hit) {
+      this.cacheLocalLimit(organizationId, cachedLimit.maxCreatedBoxes)
       return cachedLimit.maxCreatedBoxes
     }
 
     const resolution = await this.fetchMaxCreatedBoxes(organizationId, baseUrl, token)
     if (resolution.isCacheable) {
+      this.cacheLocalLimit(organizationId, resolution.maxCreatedBoxes)
       await this.cacheResolvedLimit(cacheKey, resolution.maxCreatedBoxes)
     }
     return resolution.maxCreatedBoxes
+  }
+
+  private getLocalLimit(organizationId: string): CachedBoxLimit {
+    const limited = this.localLimits.get(organizationId)
+    if (limited) return { hit: true, maxCreatedBoxes: limited.maxCreatedBoxes }
+    return this.localUnlimited.get(organizationId) ? { hit: true, maxCreatedBoxes: undefined } : { hit: false }
+  }
+
+  private cacheLocalLimit(organizationId: string, maxCreatedBoxes: number | undefined): void {
+    if (maxCreatedBoxes === undefined) {
+      this.localLimits.delete(organizationId)
+      this.localUnlimited.set(organizationId, true)
+    } else {
+      this.localUnlimited.delete(organizationId)
+      this.localLimits.set(organizationId, { maxCreatedBoxes })
+    }
   }
 
   @WithInstrumentation('commerce.box_limit_cache_read')
   private async getCachedLimit(cacheKey: string): Promise<CachedBoxLimit> {
     let cached: string | null
     try {
-      cached = await this.redis.get(cacheKey)
+      cached = await this.withCacheTimeout(this.redis.get(cacheKey))
     } catch {
       recordApiModuleCacheAccess('commerce_box_limit', 'miss')
       this.logger.warn(`Failed to read Commerce box limit cache for ${cacheKey}; falling back to Commerce`)
@@ -135,7 +162,7 @@ export class CommerceBoxLimitService {
       maxCreatedBoxes === undefined ? UNLIMITED_CACHE_VALUE : `${LIMIT_CACHE_VALUE_PREFIX}${maxCreatedBoxes}`
 
     try {
-      await this.redis.set(cacheKey, cachedValue, 'EX', COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS)
+      await this.withCacheTimeout(this.redis.set(cacheKey, cachedValue, 'EX', COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS))
     } catch {
       this.logger.warn(`Failed to write Commerce box limit cache for ${cacheKey}`)
     }
@@ -152,10 +179,10 @@ export class CommerceBoxLimitService {
       headers: { authorization: `Bearer ${token}` },
     }
 
-    let responses: [{ data: unknown }, { data: unknown }]
+    let responses: [PublicPlan[], { data: unknown }]
     try {
       responses = await Promise.all([
-        axios.get<unknown>(`${baseUrl}/plan`, requestConfig),
+        this.fetchPlanCatalog(baseUrl, requestConfig),
         axios.get<unknown>(`${baseUrl}/organization/${encodeURIComponent(organizationId)}/plan`, requestConfig),
       ])
     } catch (error) {
@@ -168,13 +195,29 @@ export class CommerceBoxLimitService {
       throw new BoxCreationAdmissionUnavailableError('Commerce plan service is unavailable')
     }
 
-    const [catalogResponse, organizationPlanResponse] = responses
-    const catalog = this.parseCatalog(catalogResponse.data)
+    const [catalog, organizationPlanResponse] = responses
     const organizationPlan = this.parseOrganizationPlan(organizationPlanResponse.data)
-    const selectedPlan =
+    const findPlan = (plans: PublicPlan[]) =>
       !organizationPlan || organizationPlan.entitlements === 'suspended'
-        ? catalog[0]
-        : catalog.find((plan) => plan.id === organizationPlan.planId)
+        ? plans[0]
+        : plans.find((plan) => plan.id === organizationPlan.planId)
+
+    let selectedPlan = findPlan(catalog)
+
+    // A plan missing from a cached catalog only means the cache predates the
+    // plan. One coalesced refresh past every cache layer checks the catalog's
+    // current answer before capping anything; its failure is answered the same
+    // as an absent plan rather than blocking admission.
+    if (organizationPlan && organizationPlan.entitlements !== 'suspended' && !selectedPlan) {
+      try {
+        selectedPlan = findPlan(await this.fetchPlanCatalog(baseUrl, requestConfig, true))
+      } catch {
+        this.logger.warn(
+          `Commerce plan catalog refresh for organization ${organizationId} failed; leaving Box creation unlimited`,
+        )
+        return { maxCreatedBoxes: undefined, isCacheable: false }
+      }
+    }
 
     // A plan absent from the public catalog may be a negotiated subscription;
     // leave it unlimited until Commerce exposes its effective limit.
@@ -185,6 +228,81 @@ export class CommerceBoxLimitService {
       return { maxCreatedBoxes: undefined, isCacheable: false }
     }
     return { maxCreatedBoxes: selectedPlan?.concurrencyLimit ?? undefined, isCacheable: true }
+  }
+
+  // Different organizations can be limited by the same public catalog, so a
+  // cold catalog also has its own singleflight rather than one per org. A
+  // refresh skips the local and shared reads but still writes them; its lane is
+  // separate so it never joins a load that would answer from a cache.
+  private async fetchPlanCatalog(
+    baseUrl: string,
+    requestConfig: { timeout: number; headers: { authorization: string } },
+    refresh = false,
+  ): Promise<PublicPlan[]> {
+    if (!refresh) {
+      const local = this.localCatalogs.get(baseUrl)
+      if (local) return local.map((plan) => ({ ...plan }))
+    }
+
+    const resolution = this.inFlightCatalogs.run(`${refresh ? 'refresh' : 'load'}:${baseUrl}`, () =>
+      this.loadPlanCatalog(baseUrl, requestConfig, refresh),
+    )
+    return (await resolution).map((plan) => ({ ...plan }))
+  }
+
+  private async loadPlanCatalog(
+    baseUrl: string,
+    requestConfig: { timeout: number; headers: { authorization: string } },
+    refresh = false,
+  ): Promise<PublicPlan[]> {
+    const cacheKey = `${COMMERCE_PLAN_CATALOG_CACHE_KEY_PREFIX}${encodeURIComponent(baseUrl)}`
+    if (!refresh) {
+      try {
+        const cached = await this.withCacheTimeout(this.redis.get(cacheKey))
+        if (cached) {
+          const record: unknown = JSON.parse(cached)
+          if (isRecord(record) && typeof record.expiresAt === 'number' && record.expiresAt > Date.now()) {
+            const plans = this.parseCatalog(record.plans)
+            this.localCatalogs.set(baseUrl, plans)
+            return plans
+          }
+        }
+      } catch {
+        this.logger.warn(`Failed to read Commerce plan catalog cache for ${baseUrl}; falling back to Commerce`)
+      }
+    }
+
+    const response = await axios.get<unknown>(`${baseUrl}/plan`, requestConfig)
+    const plans = this.parseCatalog(response.data)
+    this.localCatalogs.set(baseUrl, plans)
+    const record = { plans, expiresAt: Date.now() + COMMERCE_PLAN_CATALOG_CACHE_TTL_SECONDS * 1_000 }
+    try {
+      await this.withCacheTimeout(
+        this.redis.set(cacheKey, JSON.stringify(record), 'EX', COMMERCE_PLAN_CATALOG_CACHE_TTL_SECONDS),
+      )
+    } catch {
+      this.logger.warn(`Failed to write Commerce plan catalog cache for ${baseUrl}`)
+    }
+    return plans
+  }
+
+  /**
+   * A hung Redis operation never settles, so the surrounding catch — and the
+   * singleflight lane sitting on top of it — would wait forever and hold
+   * admission for every concurrent cold organization behind one dead
+   * connection. The deadline turns a hang into an ordinary cache failure: a
+   * read misses into Commerce, a write keeps the already-validated result.
+   */
+  private async withCacheTimeout<T>(operation: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Commerce cache operation timed out')), CACHE_TIMEOUT_MS)
+    })
+    try {
+      return await Promise.race([operation, timeout])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private isTemporarilyUnavailable(error: unknown): boolean {

@@ -46,6 +46,9 @@ import { runnerLookupCacheKeyById, RUNNER_LOOKUP_CACHE_TTL_MS } from '../utils/r
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
+import { Singleflight } from '../../common/utils/singleflight.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { copyEntity } from '../../common/utils/entity-copy.util'
 
 /** Disk usage at or above this percentage is logged as critical pressure. */
 const RUNNER_DISK_CRITICAL_THRESHOLD = 90
@@ -64,6 +67,19 @@ export class RunnerService {
   private readonly logger = new Logger(RunnerService.name)
   private readonly serviceStartTime = new Date()
   private readonly scoreConfig: AvailabilityScoreConfig
+  private readonly lookupSingleflight = new Singleflight()
+  // Local reads avoid Redis round trips while retaining a short bound for
+  // runner health and scheduling fields written by other API instances.
+  private readonly runnerLookupCache = new TtlLruCache<string, Runner>(10_000, 3_000)
+  // apiVersion is read on hot dispatch paths and almost never changes, so it
+  // keeps a one-hour process-local read-through layer on top of the shared
+  // query cache. Invalidating it is per-writer-instance (see
+  // invalidateRunnerCache) — the accepted tradeoff for never paying a shared
+  // read on the hot path.
+  private readonly runnerApiVersionCache = new TtlLruCache<string, string>(10_000, 60 * 60 * 1000)
+  // A global epoch bounds memory and prevents any invalidated in-flight read
+  // from repopulating a local cache. Unrelated loads may merely lose one fill.
+  private runnerLookupGeneration = 0
 
   constructor(
     @InjectRepository(Runner)
@@ -208,13 +224,29 @@ export class RunnerService {
 
   @WithInstrumentation('box.runner_lookup')
   async findOne(id: string): Promise<Runner | null> {
-    return this.runnerRepository.findOne({
-      where: { id },
-      cache: {
-        id: runnerLookupCacheKeyById(id),
-        milliseconds: RUNNER_LOOKUP_CACHE_TTL_MS,
-      },
+    const local = this.runnerLookupCache.get(id)
+    if (local) return copyEntity(local)
+
+    // The generation is captured before the lane key is built: callers that
+    // arrive after an invalidation must open their own query rather than join
+    // the one in flight from before it, whose stale answer they would then
+    // receive and persist. The fill guard below only protects the cache.
+    const generation = this.runnerLookupGeneration
+    const runner = await this.lookupSingleflight.run(`runner:lookup:${generation}:${id}`, async () => {
+      const runner = await this.runnerRepository.findOne({
+        where: { id },
+        cache: {
+          id: runnerLookupCacheKeyById(id),
+          milliseconds: RUNNER_LOOKUP_CACHE_TTL_MS,
+        },
+      })
+      if (runner && this.runnerLookupGeneration === generation) {
+        this.runnerLookupCache.set(id, runner)
+        this.runnerApiVersionCache.set(id, runner.apiVersion)
+      }
+      return runner
     })
+    return runner ? copyEntity(runner) : null
   }
 
   async findOneOrFail(id: string): Promise<Runner> {
@@ -349,10 +381,9 @@ export class RunnerService {
    * @throws {HttpException} If the runner has boxes associated with it.
    */
   async remove(id: string): Promise<void> {
-    const runner = await this.findOne(id)
-    if (!runner) {
-      throw new NotFoundException('Runner not found')
-    }
+    // The unschedulable precondition reads the database, not the L1: a stale
+    // cached snapshot must not be able to pass or bypass the delete guard.
+    const runner = await this.findOneUncachedOrFail(id)
 
     if (!runner.unschedulable) {
       throw new HttpException(
@@ -375,7 +406,7 @@ export class RunnerService {
       await em.delete(Runner, id)
       await this.eventEmitter.emitAsync(RunnerEvents.DELETED, new RunnerDeletedEvent(em, id))
     })
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, true)
   }
 
   async updateRunnerHealth(
@@ -836,9 +867,24 @@ export class RunnerService {
   }
 
   async updateSchedulingStatus(id: string, unschedulable: boolean): Promise<Runner> {
-    const runner = await this.findOneOrFail(id)
-    runner.unschedulable = unschedulable
-    await this.runnerRepository.save(runner)
+    // FOR UPDATE against the L1 snapshot and concurrent replicas: the save
+    // below writes the whole entity, so reading through the three-second cache
+    // could write stale draining/state/health fields back over newer values —
+    // and a deleted row would pass save's existence check and be re-inserted.
+    const runner = await this.dataSource.transaction(async (entityManager) => {
+      const current = await entityManager.findOne(Runner, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+        loadEagerRelations: false,
+      })
+      if (!current) {
+        throw new NotFoundException(`Runner with ID ${id} not found`)
+      }
+      current.unschedulable = unschedulable
+      return entityManager.save(Runner, current)
+    })
+
+    this.invalidateRunnerCache(id)
     return runner
   }
 
@@ -883,16 +929,26 @@ export class RunnerService {
   }
 
   async getRunnerApiVersion(runnerId: string): Promise<string> {
-    const result = await this.runnerRepository.findOneOrFail({
-      select: ['apiVersion'],
-      where: { id: runnerId },
-      cache: {
-        id: `runner:apiVersion:${runnerId}`,
-        milliseconds: 60 * 60 * 1000, // Cache for 1 hour
-      },
-    })
+    // The one-hour process-local layer answers the hot path without a shared
+    // read; a miss falls through to the generation-laned loader, whose fill is
+    // guarded so an invalidated in-flight read cannot repopulate a stale
+    // version.
+    const cached = this.runnerApiVersionCache.get(runnerId)
+    if (cached !== undefined) return cached
 
-    return result.apiVersion
+    const generation = this.runnerLookupGeneration
+    return this.lookupSingleflight.run(`runner:apiVersion:${generation}:${runnerId}`, async () => {
+      const result = await this.runnerRepository.findOneOrFail({
+        select: ['apiVersion'],
+        where: { id: runnerId },
+        cache: {
+          id: `runner:apiVersion:${runnerId}`,
+          milliseconds: 60 * 60 * 1000,
+        },
+      })
+      if (this.runnerLookupGeneration === generation) this.runnerApiVersionCache.set(runnerId, result.apiVersion)
+      return result.apiVersion
+    })
   }
 
   private async updateRunner(
@@ -900,7 +956,7 @@ export class RunnerService {
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
   ): Promise<UpdateResult> {
     const result = await this.runnerRepository.update(id, data)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, 'apiVersion' in data)
     return result
   }
 
@@ -909,18 +965,24 @@ export class RunnerService {
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
   ): Promise<boolean> {
     const result = await this.runnerRepository.update({ id, state: Not(RunnerState.DECOMMISSIONED) }, data)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, 'apiVersion' in data)
     return (result.affected ?? 0) > 0
   }
 
-  private invalidateRunnerCache(runnerId: string): void {
+  // Public so controllers that write runners outside the entity subscriber
+  // (the disk-expansion controller) can clear this instance's snapshot and the
+  // shared query cache without a RunnerService write path of their own.
+  invalidateRunnerCache(runnerId: string, includeApiVersion = false): void {
+    this.runnerLookupGeneration += 1
+    this.runnerLookupCache.delete(runnerId)
+    if (includeApiVersion) this.runnerApiVersionCache.delete(runnerId)
     const cache = this.dataSource.queryResultCache
-    if (!cache) {
-      return
-    }
+    if (!cache) return
 
+    const cacheIds = [runnerLookupCacheKeyById(runnerId)]
+    if (includeApiVersion) cacheIds.push(`runner:apiVersion:${runnerId}`)
     cache
-      .remove([runnerLookupCacheKeyById(runnerId)])
+      .remove(cacheIds)
       .then(() => this.logger.debug(`Invalidated runner lookup cache for ${runnerId}`))
       .catch((error) =>
         this.logger.warn(
