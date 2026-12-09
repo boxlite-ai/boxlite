@@ -60,7 +60,6 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
       entitySkipConstructor: true,
       extra: { options: `-c search_path=${schemaName},public` },
       synchronize: false,
-      extra: { options: `-c search_path=${schemaName},public` },
     }).initialize()
 
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)

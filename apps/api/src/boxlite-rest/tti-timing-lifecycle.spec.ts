@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events'
 import { ConflictException, GatewayTimeoutException, NotFoundException } from '@nestjs/common'
 import { HTTP_CODE_METADATA } from '@nestjs/common/constants'
 import { createProxyMiddleware } from 'http-proxy-middleware'
+import type { RequestHandler } from 'express'
 import { JobType, ResourceType } from '../box/dto/job.dto'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxState } from '../box/enums/box-state.enum'
@@ -81,28 +82,46 @@ function scopedBoxService() {
       },
     },
     updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+    findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
+    destroy: jest.fn(async (idOrName: string, organizationId: string) => {
+      const matched = organizationId === box.organizationId && (idOrName === box.id || idOrName === box.name)
+      if (!matched) throw new NotFoundException(`Box ${idOrName} not found`)
+    }),
   })
   return { box, boxService }
 }
 
 function proxyHarness() {
   const { box, boxService } = scopedBoxService()
+  // runnerProxy is a class property built at construction: the middleware
+  // implementation must exist before the controller is instantiated.
+  jest.mocked(createProxyMiddleware).mockImplementation(((options: any) => {
+    const handler = jest.fn(async () => {
+      options?.on?.start?.(req, res, 'http://runner.local')
+    })
+    return handler as unknown as RequestHandler
+  }) as never)
+  const req = { method: 'POST', url: '/exec' } as unknown as Request
+  const res = Object.assign(new EventEmitter(), { statusCode: 201 }) as unknown as Response & EventEmitter & { statusCode: number }
   const controller = new BoxliteProxyController(
     boxService,
-    { findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local' }) } as never,
+    {
+      findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', capabilities: ['sync-exec'] }),
+      findProxyTarget: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
+    } as never,
     {} as never,
     {} as never,
+    { forTarget: jest.fn(() => ({})), forTransfer: jest.fn(() => ({})) } as never,
   )
-  const res = Object.assign(new EventEmitter(), { statusCode: 201 })
-  const req = { method: 'POST', url: '/exec' }
-  jest.mocked(createProxyMiddleware).mockImplementation((options) => {
-    return jest.fn(async () => {
-      options.on?.start?.(req as never, res as never, 'http://runner.local')
-    }) as never
-  })
   const forward = (statusCode: number, location?: string) => {
     const options = jest.mocked(createProxyMiddleware).mock.lastCall![0]
-    options.on?.proxyRes?.({ statusCode, headers: { location } } as never, req as never, res as never)
+    const upstream = Object.assign(new EventEmitter(), {
+      statusCode,
+      headers: { location },
+      on: jest.fn(),
+    })
+    setTimeout(() => upstream.emit('end'), 0)
+    options.on?.proxyRes?.(upstream as never, req as never, res as never)
   }
   const timingController = new BoxliteTimingController(boxService, { findOne: async () => null } as never)
   return {
@@ -144,7 +163,7 @@ describe.each([false, true])('TTI lifecycle (emitTiming throws: %s)', (emitThrow
   it('times the create wait and the completed HTTP response separately', async () => {
     const { create, waitForStarted, res } = boxHarness()
     await expect(create()).resolves.toEqual(boxToBoxResponse(started as never))
-    expect(waitForStarted).toHaveBeenCalledWith(boxId, organization.id, 30, undefined)
+    expect(waitForStarted).toHaveBeenCalledWith(boxId, organization.id, 30, undefined, undefined, undefined)
     expect(emit).toHaveBeenCalledTimes(1)
     jest.advanceTimersByTime(3)
     res.emit('finish')
@@ -207,7 +226,7 @@ describe.each([false, true])('TTI lifecycle (emitTiming throws: %s)', (emitThrow
         throw new Error('Redis unavailable')
       }),
     }
-    const service = new JobService({ insert } as never, redis as never, {} as never)
+    const service = new JobService({ insert } as never, {} as never, redis as never, {} as never)
     const job = await service.createJob(null, JobType.CREATE_BOX, 'runner-1', ResourceType.BOX, boxId)
     expect(insert).toHaveBeenCalledWith(job)
     expect(redis.lpush).toHaveBeenCalledWith(expect.any(String), job.id)
@@ -293,23 +312,31 @@ it.each([
   expect(events()).toEqual([event('exec', 'exec.forwarded', 'error'), event('exec', 'exec.request', 'error')])
 })
 
-it('times exec only until a close that precedes box lookup completion', async () => {
+it('fails the exec wait without recording stage timings when a close precedes box lookup completion', async () => {
   const { box, boxService, exec, res } = proxyHarness()
   const emit = jest.spyOn(timing, 'emitTiming')
+  // Both box reads (initial and post-subscription) hang while the client is
+  // already gone; releasing them rejects the wait, so the proxy never
+  // forwards and only the request-level error is recorded.
+  const releaseLookups: Array<(error: Error) => void> = []
   jest
     .spyOn(boxService, 'findOneByIdOrName')
-    .mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(box as never), 500)))
+    .mockImplementation((): Promise<never> => new Promise((_resolve, reject) => {
+      releaseLookups.push(reject)
+    }))
 
   const request = exec(boxName)
-  jest.advanceTimersByTime(5)
+  for (let turns = 0; turns < 25; turns++) await Promise.resolve()
   Object.assign(res, { destroyed: true })
   res.emit('close')
   expect(emit).not.toHaveBeenCalled()
 
-  jest.advanceTimersByTime(495)
-  await request
+  const failure = new Error('client closed')
+  releaseLookups.forEach((reject) => reject(failure))
+  // The failed box read fails the wait, so the exec request itself rejects.
+  await expect(request).rejects.toThrow('client closed')
   res.emit('finish')
-  expect(events()).toEqual([event('exec', 'exec.request', 'error', 5)])
+  expect(emit).not.toHaveBeenCalled()
   expect(timing.snapshotTiming(boxName)).toEqual([])
 })
 

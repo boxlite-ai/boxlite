@@ -314,7 +314,7 @@ import { BoxEvents } from '../constants/box-events.constants'
     try {
       const address = server.address() as AddressInfo
       const lpush = jest.fn()
-      const jobs = new JobService(db.getRepository(Job), { lpush } as any, {} as any)
+      const jobs = new JobService(db.getRepository(Job), {} as any, { lpush } as any, {} as any)
       const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
       Object.assign(adapter, {
         config: {
@@ -361,7 +361,7 @@ import { BoxEvents } from '../constants/box-events.constants'
     try {
       const address = server.address() as AddressInfo
       const lpush = jest.fn()
-      const jobs = new JobService(db.getRepository(Job), { lpush } as any, {} as any)
+      const jobs = new JobService(db.getRepository(Job), {} as any, { lpush } as any, {} as any)
       const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
       Object.assign(adapter, {
         config: { get: (key: string) => key === 'runnerDirectCreate.enabled' },

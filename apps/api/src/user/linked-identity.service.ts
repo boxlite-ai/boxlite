@@ -12,7 +12,6 @@ import { apiKeyValidationCacheKey } from '../common/utils/api-key'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
 import { invalidateMembershipAccessCaches } from '../organization/services/organization-access-cache.service'
 import { User } from './user.entity'
-import { invalidateMembershipAccessCaches } from '../organization/services/organization-access-cache.service'
 
 interface Membership {
   organizationId: string

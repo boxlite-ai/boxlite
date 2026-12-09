@@ -220,8 +220,12 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
           desiredState: 'started',
         }),
         updateLastActivityAt: async () => undefined,
+        findStartedExecAdmissionById: async () => null,
       },
-      { findOne: async () => ({ apiUrl: target, apiKey: 'runner-key' }) },
+      {
+        findOne: async () => ({ apiUrl: target, apiKey: 'runner-key' }),
+        findProxyTarget: async () => ({ apiUrl: target, apiKey: 'runner-key' }),
+      },
       {},
       {},
       proxyAgents,
@@ -244,7 +248,10 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
         findOneByIdOrName: async () => ({ id: 'canonical-box', runnerId: 'runner', autoResume: false }),
         updateLastActivityAt: async () => undefined,
       },
-      { findOne: async () => ({ apiUrl: target, apiKey: 'runner-key' }) },
+      {
+        findOne: async () => ({ apiUrl: target, apiKey: 'runner-key' }),
+        findProxyTarget: async () => ({ apiUrl: target, apiKey: 'runner-key' }),
+      },
       {},
       undefined,
       { consume: async () => null },
@@ -259,9 +266,6 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     })
     return wsProxy
   }
-
-    )
-  })
 
   const post = async () => {
     const address = frontend.address() as AddressInfo

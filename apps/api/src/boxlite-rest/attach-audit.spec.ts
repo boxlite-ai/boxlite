@@ -14,7 +14,6 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
 import { AuditService } from '../audit/services/audit.service'
 import { AuditLog } from '../audit/entities/audit-log.entity'
 import { AuditAction } from '../audit/enums/audit-action.enum'
-import { RunnerProxyAgents } from './runner-proxy-agents'
 
 // Keep the installed proxy's actual upgrade and error handling.
 jest.mock('http-proxy-middleware', () =>
@@ -43,7 +42,6 @@ describe('attach audit over real WebSocket connections', () => {
   let refusal: number | 'reset' | 'hold' | undefined
   let authorized: boolean
   let base: string
-  let proxyAgents: RunnerProxyAgents
 
   const snapshot = (row: AuditLog): AuditLog => ({ ...row, metadata: { ...row.metadata } })
   const attached = () => [...rows.values()].filter((row) => row.action === 'attach')

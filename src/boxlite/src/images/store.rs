@@ -274,67 +274,6 @@ impl RegistryClientCache {
     }
 }
 
-struct VerifiedCachedImage {
-    manifest: ImageManifest,
-    /// This index entry must exist for restarts pinned to the build.
-    digest_ref: String,
-}
-
-enum DiskCacheLookup {
-    Hit(ImageManifest),
-    Miss,
-    MissingLayers {
-        missing: Vec<String>,
-        manifest_digest: String,
-        config_digest: String,
-    },
-}
-
-const MAX_REGISTRY_CLIENTS: usize = 32;
-
-type RegistryClientCell = Arc<OnceCell<Arc<oci_client::Client>>>;
-
-struct RegistryClientCache {
-    capacity: usize,
-    entries: Vec<(String, RegistryClientCell)>,
-}
-
-impl RegistryClientCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            entries: Vec::new(),
-        }
-    }
-
-    fn get_or_insert(&mut self, host: &str) -> RegistryClientCell {
-        if let Some(pos) = self.entries.iter().position(|(h, _)| h == host) {
-            let entry = self.entries.remove(pos);
-            let cell = entry.1.clone();
-            self.entries.push(entry);
-            return cell;
-        }
-
-        if self.entries.len() >= self.capacity {
-            self.entries.remove(0);
-        }
-        let cell = Arc::new(OnceCell::new());
-        self.entries.push((host.to_owned(), cell.clone()));
-        cell
-    }
-
-    fn remove_if_uninitialized(&mut self, host: &str, cell: &RegistryClientCell) {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|(h, c)| h == host && Arc::ptr_eq(c, cell))
-            && !cell.initialized()
-        {
-            self.entries.remove(pos);
-        }
-    }
-}
-
 impl ImageStoreInner {
     fn new(images_dir: PathBuf, db: Database) -> BoxliteResult<Self> {
         let storage = Arc::new(ImageStorage::new(images_dir)?);

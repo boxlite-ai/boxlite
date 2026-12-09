@@ -48,7 +48,8 @@ import { BoxError } from '../../exceptions/box-error.exception'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
-import { ImageAdmissionService } from '../../image/services/image-admission.service'
+import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
+import { ImageAdmissionService, type ColdPullTicket } from '../../image/services/image-admission.service'
 import { ImagePreparationService } from '../../image/services/image-preparation.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
@@ -643,6 +644,9 @@ export class BoxService {
       // falling back to "cozy-otter-{boxId}" if it collides with the per-org
       // @Unique(['organizationId', 'name']) constraint. Only the insert retries:
       // the chosen runner is still fine, it was the name that collided.
+      // A quota rejection retryable, and retries must not drain the organization's
+      // cold-pull window without a box to show for it.
+      let coldPullTicket: ColdPullTicket | undefined
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
         checkBillingAdmission()
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
@@ -658,6 +662,11 @@ export class BoxService {
               box.name = name
               return insert()
             })
+      }).catch(async (error: unknown) => {
+        if (error instanceof BoxCreationLimitExceededError && coldPullTicket) {
+          await this.imageAdmissionService.refundColdPullBudget(organization, resolvedImage, coldPullTicket)
+        }
+        throw error
       })
 
       recordBoxRequested('box.create', insertedBox, ctx)

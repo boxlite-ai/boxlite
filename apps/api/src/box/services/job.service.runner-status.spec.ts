@@ -78,6 +78,8 @@ describe('JobService.updateRunnerJobStatus', () => {
     await new Promise(setImmediate)
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
     expect(error).toHaveBeenCalledWith(expect.stringContaining('Error handling job completion'), expect.anything())
+  })
+
   const tracerProvider = new BasicTracerProvider()
 
   beforeAll(() => {

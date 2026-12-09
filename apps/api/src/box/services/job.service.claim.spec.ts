@@ -8,7 +8,7 @@ import { JobController } from '../controllers/job.controller'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { JobService } from './job.service'
-import { MoreThan } from 'typeorm'
+import { In, MoreThan } from 'typeorm'
 
 function makeClaimedRow(id: string): Job {
   return {
@@ -28,11 +28,36 @@ function makeClaimedRow(id: string): Job {
   } as unknown as Job
 }
 
-function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean, mountOptionsBoxIds: string[] = []) {
+function makePendingJob(id: string): Job {
+  return {
+    id,
+    runnerId: 'runner-1',
+    resourceType: ResourceType.BOX,
+    resourceId: `box-${id}`,
+    type: JobType.CREATE_BOX,
+    status: JobStatus.PENDING,
+    startedAt: null,
+    completedAt: null,
+    createdAt: new Date('2026-07-30T04:00:00.000Z'),
+    updatedAt: new Date('2026-07-30T04:00:00.000Z'),
+  } as unknown as Job
+}
+
+function makeService(
+  pendingJobs: Job[],
+  claimMatches: (id: string) => boolean = () => true,
+  mountOptionsBoxIds: string[] = [],
+) {
   const jobRepository = {
-    query: jest.fn().mockResolvedValue(rows),
-    find: jest.fn().mockResolvedValue(rows),
-    update: jest.fn().mockResolvedValue({ raw: rows.map(({ id }) => ({ id })) }),
+    // Emulate the claim CTE: candidates are the caller's ids still PENDING,
+    // and RETURNING reports them already flipped to IN_PROGRESS.
+    query: jest.fn().mockImplementation(async (_sql: string, params: [string[], number, Date]) =>
+      pendingJobs
+        .filter((job) => params[0].includes(job.id))
+        .map((job) => ({ ...job, status: JobStatus.IN_PROGRESS, version: (job.version ?? 0) + 1 })),
+    ),
+    find: jest.fn().mockResolvedValue(pendingJobs),
+    update: jest.fn().mockResolvedValue({ raw: pendingJobs.map(({ id }) => ({ id })) }),
     create: jest.fn((row: Job) => row),
   }
   const boxRepository = {
@@ -49,7 +74,7 @@ function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean, 
 }
 
 // claimPendingJobs is private; poll routing is exercised elsewhere.
-function claimPendingJobs(service: JobService, runnerId: string, limit: number, capabilities: string[] = []) {
+function claimPendingJobs(service: JobService, runnerId: string, limit = 10, capabilities: string[] = []) {
   return (service as any).claimPendingJobs(runnerId, limit, capabilities) as Promise<
     Array<{ id: string; status: JobStatus }>
   >
@@ -69,8 +94,7 @@ describe('JobService.claimPendingJobs', () => {
     expect(sql).toContain("status='PENDING'")
     expect(sql).toContain('version=j.version+1')
     expect(sql).toContain('RETURNING j.*')
-    expect(params).toEqual(['runner-1', 10, expect.any(Date)])
-    expect(jobRepository.find).not.toHaveBeenCalled()
+    expect(params).toEqual([['job-1'], 10, expect.any(Date)])
     expect(jobRepository.update).not.toHaveBeenCalled()
   })
 
@@ -107,12 +131,12 @@ describe('JobService.claimPendingJobs', () => {
     const { service, jobRepository } = makeService([])
 
     await expect(claimPendingJobs(service, 'runner-1', 10)).resolves.toEqual([])
-    expect(jobRepository.query).toHaveBeenCalledTimes(1)
-    expect(jobRepository.find).not.toHaveBeenCalled()
+    expect(jobRepository.find).toHaveBeenCalledTimes(1)
+    expect(jobRepository.query).not.toHaveBeenCalled()
   })
 
   it('propagates a database failure instead of reporting it as a lost race', async () => {
-    const { service, jobRepository } = makeService([])
+    const { service, jobRepository } = makeService([makeClaimedRow('job-1')])
     jobRepository.query.mockRejectedValueOnce(new Error('deadlock detected'))
 
     await expect(claimPendingJobs(service, 'runner-1', 10)).rejects.toThrow('deadlock detected')
@@ -156,11 +180,11 @@ describe('JobService.claimPendingJobs', () => {
     const claimed = await claimPendingJobs(service, 'runner-1', 10)
 
     expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
-    expect(jobRepository.update).toHaveBeenCalledWith(
-      { id: In(['job-plain']), status: JobStatus.PENDING },
-      expect.objectContaining({ status: JobStatus.IN_PROGRESS }),
-      { returning: ['id'] },
-    )
+    // The claim statement only ever sees eligible candidates: the gated job's
+    // id is not in the CTE's uuid filter.
+    const [sql, params] = jobRepository.query.mock.calls[0]
+    expect(sql).toContain('ANY($1::uuid[])')
+    expect(params[0]).toEqual(['job-plain'])
   })
 
   it('does not let gated jobs starve ordinary jobs queued behind them', async () => {

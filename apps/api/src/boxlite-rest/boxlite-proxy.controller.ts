@@ -57,7 +57,6 @@ import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { RunnerProxyAgents } from './runner-proxy-agents'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
-import { RunnerProxyAgents } from './runner-proxy-agents'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
@@ -79,7 +78,6 @@ type RunnerProxyRequest = Request & {
     timeout: number
     boxId: string
     context: TelemetryContext
-    agent: Options['agent']
     timing?: RunnerProxyTiming
   }
 }
@@ -403,7 +401,6 @@ export class BoxliteProxyController {
               },
             }
           },
-          proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
         },
       )
     return req.method === 'POST'
@@ -918,7 +915,15 @@ export class BoxliteProxyController {
       throw new NotFoundException(`Runner for box ${boxId} not found`)
     }
 
-    opts?.admitRunner?.(runner, boxId)
+    if (opts?.admitRunner) {
+      // The capability gate reads the full runner row: the proxy-target cache
+      // carries only the connection fields.
+      const entity = await this.runnerService.findOne(box.runnerId)
+      if (!entity) {
+        throw new NotFoundException(`Runner for box ${boxId} not found`)
+      }
+      opts.admitRunner(entity, boxId)
+    }
 
     const targetUrl = runner.apiUrl || runner.proxyUrl
     if (!targetUrl) {
@@ -935,7 +940,6 @@ export class BoxliteProxyController {
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
         boxId: box.id,
         context: parentContext,
-        agent: this.proxyAgents.forTarget(targetUrl),
         timing: opts?.timing?.(box.id),
       },
     })

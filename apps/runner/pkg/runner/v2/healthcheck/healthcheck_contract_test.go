@@ -34,9 +34,9 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	}
 	payload := <-payloads
 	got, present := payload["capabilities"].([]any)
-	if !present || len(got) != 3 || got[0] != "filestore" || got[1] != "volume-mount-options" || got[2] != "sync-exec" {
+	if !present || len(got) != 4 || got[0] != "filestore" || got[1] != "volume-mount-options" || got[2] != "sync-exec" || got[3] != "direct-create-v1" {
 		t.Fatalf(
-			"capabilities = %v (present=%t), want [filestore volume-mount-options sync-exec]; body = %v",
+			"capabilities = %v (present=%t), want [filestore volume-mount-options sync-exec direct-create-v1]; body = %v",
 			got, present, payload,
 		)
 	}

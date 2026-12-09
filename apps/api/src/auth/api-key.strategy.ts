@@ -29,7 +29,6 @@ import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../common/utils/singleflight.util'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
-import { Singleflight } from '../common/utils/singleflight.util'
 
 export type ApiKeyUserCache = {
   userId: string
@@ -152,9 +151,6 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       return cachedRunner
     }
 
-
-    if (runnerOnly) return this.findRunner(token)
-
     try {
       const keyHash = generateApiKeyHash(token)
       const cachedPrincipal = await this.getPrincipalCache(keyHash)
@@ -207,24 +203,6 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     }
 
     return null
-  }
-
-  private async findRunner(token: string): Promise<AuthContextType | null> {
-    try {
-      const runner = await this.runnerService.findByApiKey(token)
-      if (!runner) return null
-      this.logger.debug(`Runner API key found for runner: ${runner.id}`)
-      const context: AuthContextType = {
-        role: 'runner',
-        runnerId: runner.id,
-        runner,
-      }
-      if (this.isRunnerAuthCacheEnabled()) this.runnerAuthCache.set(generateApiKeyHash(token), context)
-      return context
-    } catch (error) {
-      this.logger.debug('Error checking runner API key:', error)
-      return null
-    }
   }
 
   private isRunnerAuthCacheEnabled(): boolean {

@@ -24,9 +24,9 @@ import {
   Res,
   Req,
   BadRequestException,
+  ForbiddenException,
   Optional,
   HttpException,
-  Optional,
 } from '@nestjs/common'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
@@ -34,7 +34,10 @@ import { ConfigService } from '@nestjs/config'
 import { Request, Response } from 'express'
 import { performance } from 'node:perf_hooks'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
-import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
+import {
+  OrganizationResourceActionGuard,
+  hasOrganizationResourcePermissions,
+} from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
@@ -257,8 +260,6 @@ export class BoxliteBoxController {
               organization.id,
               30,
               request?.[ON_BOX_STARTED],
-              undefined,
-              signal,
               box.state && box.desiredState
                 ? {
                     id: box.id,
@@ -267,6 +268,7 @@ export class BoxliteBoxController {
                     errorReason: box.errorReason,
                   }
                 : undefined,
+              signal,
             )
             status = 'ok'
             return started
@@ -300,6 +302,17 @@ export class BoxliteBoxController {
         throw error
       }
     })
+  }
+
+  // Attaching a managed volume grants the box read/write access to its data, so
+  // it is authorized independently of WRITE_BOXES: the caller must hold the
+  // volume permissions too. A static route decorator cannot express this
+  // because it applies only when volumes are requested.
+  private assertCanAttachVolumes(authContext: OrganizationAuthContext): void {
+    const required = [OrganizationResourcePermission.READ_VOLUMES, OrganizationResourcePermission.WRITE_VOLUMES]
+    if (!hasOrganizationResourcePermissions(authContext, required)) {
+      throw noEffect(new ForbiddenException(`Attaching a volume requires: ${required.join(', ')}`))
+    }
   }
 
   private logCreateFailure(error: unknown, dto: CreateBoxDto, organizationId: string, boxId?: string): void {
@@ -366,7 +379,14 @@ export class BoxliteBoxController {
           authContext.organizationId,
           30,
           request?.[ON_BOX_STARTED],
-          box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+          box.state === BoxState.STARTED
+            ? undefined
+            : {
+                id: box.id,
+                state: box.state,
+                desiredState: box.desiredState,
+                errorReason: box.errorReason,
+              },
         ),
       )
     } catch (error) {

@@ -64,6 +64,7 @@ function createStrategy() {
 describe('ApiKeyStrategy', () => {
   beforeEach(() => {
     jest.mocked(recordApiModuleCacheAccess).mockClear()
+  })
   it('serves the complete user principal locally without Redis or PostgreSQL on the second validation', async () => {
     const { strategy, mocks } = createStrategy()
     mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
@@ -362,7 +363,9 @@ describe('ApiKeyStrategy', () => {
 
     await strategy.validate('user-key')
 
-    expect(jest.mocked(recordApiModuleCacheAccess)).not.toHaveBeenCalled()
+    // User keys must never touch the runner-auth cache path; their own
+    // api_key* counters are expected and asserted in their suites.
+    expect(jest.mocked(recordApiModuleCacheAccess)).not.toHaveBeenCalledWith('runner_auth', expect.any(String))
   })
 
   it('serves repeat runner tokens from the in-memory runner cache', async () => {

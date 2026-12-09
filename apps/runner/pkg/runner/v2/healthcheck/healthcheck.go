@@ -121,9 +121,12 @@ func (s *Service) newHealthcheck(nestedVirtualizationEnabled bool) *apiclient.Ru
 	// The binary's filestore mount support is compiled in, so it is declared
 	// unconditionally: an API sees it from the first heartbeat after the upgrade.
 	// Mount options include both readOnly and subpath; a runner must not
+	// Mount options include both readOnly and subpath; a runner must not
 	// advertise only one half because guest/VMM/core support is one atomic
-	// implementation contract.
-	healthcheck.SetCapabilities(dto.CompiledCapabilities())
+	// implementation contract. direct-create-v1 gates the API's direct job
+	// dispatch to runners that accept it.
+	capabilities := append(dto.CompiledCapabilities(), "direct-create-v1")
+	healthcheck.SetCapabilities(capabilities)
 	healthcheck.SetNestedVirtualizationEnabled(nestedVirtualizationEnabled)
 
 	proxyUrl := fmt.Sprintf("http://%s:%d", s.domain, s.proxyPort)

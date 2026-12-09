@@ -448,26 +448,26 @@ zero and positive balances and 49 remaining subscription lots, 25 expired.
 Both API processes used the same isolated Redis keyspace. A blocked stop
 callback held the sweep lease while collection and distribution continued.
 
-| Measurement | Result |
-| --- | ---: |
-| Sequential authenticated aggregate requests | 100 |
-| Organizations per response | 100 |
-| JSON response size | 10,561 bytes |
-| HTTP p99, including body transfer | 4.50 ms |
-| PostgreSQL query and mapping p99 | 3.11 ms |
-| HTTP timeouts | 0 |
-| Margin to the 10-second deadline at HTTP p99 | 9,995.50 ms |
+| Measurement                                  |       Result |
+| -------------------------------------------- | -----------: |
+| Sequential authenticated aggregate requests  |          100 |
+| Organizations per response                   |          100 |
+| JSON response size                           | 10,561 bytes |
+| HTTP p99, including body transfer            |      4.50 ms |
+| PostgreSQL query and mapping p99             |      3.11 ms |
+| HTTP timeouts                                |            0 |
+| Margin to the 10-second deadline at HTTP p99 |  9,995.50 ms |
 
 The request test measured elapsed milliseconds from acknowledged Redis
 publication to each API's in-memory update. It held the stop callback for
 185 seconds.
 
-| Wallet transition | API 1 | API 2 |
-| --- | ---: | ---: |
-| Nonnegative to negative | 4,962 | 4,962 |
+| Wallet transition                          | API 1 | API 2 |
+| ------------------------------------------ | ----: | ----: |
+| Nonnegative to negative                    | 4,962 | 4,962 |
 | Negative through ERROR and absence to zero | 4,933 | 4,936 |
-| Zero to negative | 4,930 | 4,935 |
-| Negative to positive | 4,848 | 4,853 |
+| Zero to negative                           | 4,930 | 4,935 |
+| Negative to positive                       | 4,848 | 4,853 |
 
 Both processes retained the same blocked version during the ERROR and
 missing-row collections. The other organization stayed allowed. Across six
@@ -1960,6 +1960,7 @@ and is dropped without retries. Module shutdown cancels the scheduled flush.
 failure or process exit before flushing can lose activity updates; set the
 variable to false to wait for one best-effort upsert synchronously after each Box
 commit, without retries.
+
 ## Direct CREATE_BOX dispatch POC
 
 `RUNNER_DIRECT_CREATE_ENABLED` defaults to true and can be set to false for emergency rollback. Only an ordinary fresh CREATE_BOX assigned to a READY v2 Runner whose latest scheduling record declares `direct-create-v1` and has an `apiUrl` uses direct dispatch. Other job types, checkpoint recovery, unsupported Runners, and disabled configurations retain PENDING insertion, Redis notification, and long-poll claiming.

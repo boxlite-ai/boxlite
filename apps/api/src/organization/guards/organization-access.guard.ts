@@ -15,12 +15,12 @@ import { Singleflight } from '../../common/utils/singleflight.util'
 import { Organization } from '../entities/organization.entity'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { OrganizationAccessCache } from '../services/organization-access-cache.service'
+import { OrganizationUser } from '../entities/organization-user.entity'
 
 @Injectable()
 export class OrganizationAccessGuard implements CanActivate {
   protected readonly logger = new Logger(OrganizationAccessGuard.name)
   @InjectRedis() private readonly redis: Redis
-  private accessCache?: OrganizationAccessCache
   private membershipSingleflight = new Singleflight()
 
   constructor(

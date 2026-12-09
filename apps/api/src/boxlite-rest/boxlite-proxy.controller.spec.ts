@@ -48,6 +48,11 @@ function makeHarness() {
   }
   const runnerService = {
     findProxyTarget: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
+    findOne: jest.fn().mockResolvedValue({
+      apiUrl: 'http://runner.local',
+      apiKey: 'runner-key',
+      capabilities: ['sync-exec'],
+    }),
   }
   const autoResume = { ensureReady: jest.fn().mockResolvedValue(undefined) }
   const tunnelService = {

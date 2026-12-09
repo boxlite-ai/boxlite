@@ -3,7 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { invalidateMembershipAccessCache, OrganizationAccessCache } from './organization-access-cache.service'
+import {
+  invalidateMembershipAccessCache,
+  invalidateOrganizationAccessCache,
+  OrganizationAccessCache,
+} from './organization-access-cache.service'
 import { Organization } from '../entities/organization.entity'
 
 class FakeRedis {

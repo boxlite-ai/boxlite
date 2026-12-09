@@ -79,7 +79,7 @@ describe('BoxliteTimingController', () => {
       providers: [
         { provide: BoxService, useValue: boxService },
         { provide: RunnerService, useValue: runnerService },
-        { provide: getRedisConnectionToken(), useValue: { get: async () => null, set: async () => undefined } },
+        { provide: getRedisConnectionToken(), useValue: { get: async () => null, set: async () => undefined, del: async () => undefined, eval: async () => 1 } },
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         {
           provide: OrganizationUserService,
@@ -93,7 +93,12 @@ describe('BoxliteTimingController', () => {
           const req = context.switchToHttp().getRequest()
           const token = req.headers.authorization?.slice('Bearer '.length)
           if (token !== organizationId && token !== 'org-2') throw new UnauthorizedException()
-          req.user = { role: SystemRole.USER, userId: 'user-1', organizationId: token }
+          req.user = {
+            role: SystemRole.ADMIN,
+            userId: 'user-1',
+            organizationId: token,
+            organization: { id: token },
+          } as any
           return true
         },
       })

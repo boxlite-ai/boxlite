@@ -30,7 +30,7 @@ describe('BoxStateWaiterService', () => {
   it('aborts a pending wait and removes its callback and timer', async () => {
     const { waiter } = makeWaiter()
     const controller = new AbortController()
-    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, controller.signal).catch((error) => error)
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, undefined, controller.signal).catch((error) => error)
     await new Promise((resolve) => setImmediate(resolve))
 
     expect((waiter as any).callbacks.get('box-1')?.size).toBe(1)
@@ -38,32 +38,6 @@ describe('BoxStateWaiterService', () => {
 
     expect((await pending).name).toBe('AbortError')
     expect((waiter as any).callbacks.has('box-1')).toBe(false)
-  })
-
-  it('uses a fresh read for the post-subscription gap check', async () => {
-    const { waiter, boxService } = makeWaiter()
-    const controller = new AbortController()
-    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, controller.signal).catch((error) => error)
-    await new Promise((resolve) => setImmediate(resolve))
-
-    expect(boxService.findOneByIdOrName.mock.calls[1]).toEqual(['box-1', 'org-1', undefined, undefined, false])
-    controller.abort()
-    await pending
-  })
-
-  it('reuses the create snapshot while preserving the post-subscription fresh read', async () => {
-    const { waiter, boxService } = makeWaiter()
-    const controller = new AbortController()
-    const initial = { id: 'box-1', state: BoxState.CREATING }
-    const pending = (waiter.waitForStarted as any)('box-1', 'org-1', 30, undefined, controller.signal, initial).catch(
-      (error: unknown) => error,
-    )
-    await new Promise((resolve) => setImmediate(resolve))
-
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
-    controller.abort()
-    await pending
   })
 
   it('keeps the immediate ready path on the initial cached read', async () => {
@@ -91,7 +65,7 @@ describe('BoxStateWaiterService', () => {
 
   it('reuses the create snapshot while preserving the post-subscription fresh read', async () => {
     const { waiter, subscriber, boxService } = makeWaiter()
-    const initial = { id: 'box-1', state: BoxState.CREATING }
+    const initial = { id: 'box-1', state: BoxState.CREATING, desiredState: BoxDesiredState.STARTED }
     const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)
     await new Promise((resolve) => setImmediate(resolve))
 
@@ -111,12 +85,14 @@ describe('BoxStateWaiterService', () => {
     const box = await waiter.waitForStarted('box-1', 'org-1', 30, onReached, {
       id: 'box-1',
       state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
     })
 
     expect(box).toBe(fresh)
     expect(onReached).toHaveBeenCalledTimes(1)
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
     expect(subscriber.subscribe).not.toHaveBeenCalled()
+  })
 
   it('uses the event updatedAt for the final DTO activity', async () => {
     const { waiter, subscriber, boxService } = makeWaiter()

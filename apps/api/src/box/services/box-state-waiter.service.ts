@@ -18,7 +18,8 @@ import { BoxService } from './box.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context, trace } from '@opentelemetry/api'
 
-type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
+type InitialWaitBox = Pick<BoxDto, 'id' | 'errorReason'> &
+  Required<Pick<BoxDto, 'state' | 'desiredState'>> & { pending?: boolean }
 
 @Injectable()
 export class BoxStateWaiterService implements OnModuleDestroy {
@@ -66,7 +67,6 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     onStarted?: () => void,
     initialBox?: InitialWaitBox,
     signal?: AbortSignal,
-    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
     return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox, signal)
   }
@@ -84,11 +84,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     onReached?: () => void,
     initialBox?: InitialWaitBox,
     signal?: AbortSignal,
-    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
     if (signal?.aborted) throw this.abortError()
     const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))
-    const current = await this.boxService.findOneByIdOrName(boxId, organizationId)
     const waitSpan = trace.getSpan(context.active())
     waitSpan?.setAttributes({
       'box.initial_state': current.state,
@@ -165,7 +163,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // Re-read after subscribing so an event between the first read and
       // registration cannot leave this waiter sleeping until timeout.
       this.boxService
-        .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+        .findOneByIdOrName(boxId, organizationId)
         .then((box) => {
           waitSpan?.setAttributes({
             'box.reread_state': box.state,

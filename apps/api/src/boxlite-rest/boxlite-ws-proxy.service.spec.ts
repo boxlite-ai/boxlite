@@ -110,6 +110,7 @@ describe('BoxliteWsProxyService', () => {
     }
     const runnerService = {
       findProxyTarget: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
+      findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
     }
     const autoResume = { ensureReady: jest.fn().mockResolvedValue(undefined) }
     const userService = {

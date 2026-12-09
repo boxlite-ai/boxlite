@@ -69,7 +69,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (guest_session, volume_mgr, rootfs_init, container_mounts, bootstrap) = {
+        let (guest_session, _volume_mgr, _rootfs_init, _container_mounts, bootstrap) = {
             let mut ctx = ctx.lock().await;
             let guest_session = ctx
                 .guest_session
@@ -150,7 +150,6 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
         self.started.store(outcome.started, Ordering::Relaxed);
 
-        let mut ctx = ctx.lock().await;
         if !outcome.records_boot_mounts {
             // The guest got plain binds, so no directory of this run has an
             // identity an online removal could select.
@@ -252,14 +251,15 @@ async fn run_guest_init(
     guest_session: GuestSession,
     bootstrap: GuestBootstrapConfig,
     auto_start: bool,
-) -> BoxliteResult<(bool, bool)> {
+    shutdown_token: &CancellationToken,
+) -> BoxliteResult<GuestInitOutcome> {
     let guest_interface = guest_session.guest().await?;
-    run_guest_init_with_interface(guest_session, guest_interface, bootstrap, auto_start).await
+    run_guest_init_with_interface(guest_session, guest_interface, bootstrap, auto_start, shutdown_token).await
 }
 
 async fn run_guest_init_with_interface(
     guest_session: GuestSession,
-    mut guest_interface: GuestInterface,
+    guest_interface: GuestInterface,
     mut bootstrap: GuestBootstrapConfig,
     auto_start: bool,
     shutdown_token: &CancellationToken,
@@ -334,7 +334,6 @@ async fn run_guest_init_with_interface(
         }
     };
 
-    let needs_safe_subpaths = requires_safe_volume_sub_path(&bootstrap.container.mounts);
     let guest_init = GuestInitRequest::from(bootstrap.guest);
     let container_init = ContainerInitRequest::from(bootstrap.container);
     let container_id = container_init.container_id.clone();

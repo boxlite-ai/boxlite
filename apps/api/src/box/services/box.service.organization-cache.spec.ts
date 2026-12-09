@@ -9,9 +9,12 @@ import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidati
 describe('BoxService organization lookup cache', () => {
   function makeService(findOne: jest.Mock) {
     const boxRepository = { findOne }
-    const boxLookupCacheInvalidationService = new BoxLookupCacheInvalidationService({
-      queryResultCache: { remove: jest.fn().mockResolvedValue(undefined) },
-    } as any)
+    const boxLookupCacheInvalidationService = new BoxLookupCacheInvalidationService(
+      {
+        queryResultCache: { remove: jest.fn().mockResolvedValue(undefined) },
+      } as any,
+      { del: jest.fn().mockResolvedValue(undefined) } as any,
+    )
     const service = Object.assign(Object.create(BoxService.prototype), {
       boxRepository,
       boxLookupCacheInvalidationService,

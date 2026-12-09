@@ -319,6 +319,60 @@ describe('Box volume attachment permission guard', () => {
 
   it('allows a Box-only key to create without a volume', () => {
     expect(check(key([WRITE_BOXES]))).toBe(true)
+  })
+
+
+})
+
+// GHSA-2qqv-7cwv-mj8h / POL-845: attaching a managed volume is authorized on
+// the caller's volume permissions, independently of WRITE_BOXES. A box-capable
+// key must not reach a volume through box creation.
+describe('BoxliteBoxController volume attachment authorization', () => {
+  const { READ_VOLUMES, WRITE_VOLUMES, WRITE_BOXES } = OrganizationResourcePermission
+
+  function makeController() {
+    const boxService = {
+      create: jest.fn().mockResolvedValue({ id: 'box-1', state: 'started' }),
+      toBoxDto: jest.fn(),
+    }
+    const boxStateWaiter = { waitForStarted: jest.fn() }
+    const commerceBoxLimitService = { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(10) }
+    const controller = new BoxliteBoxController(
+      boxService as any,
+      boxStateWaiter as any,
+      commerceBoxLimitService as any,
+      {} as any,
+      {} as any,
+    )
+    return { controller, boxService, commerceBoxLimitService }
+  }
+
+  function keyContext(permissions: OrganizationResourcePermission[]) {
+    return {
+      role: 'user',
+      organization: { id: 'org-1' },
+      organizationId: 'org-1',
+      // Owner on purpose: a key is bounded by its own permissions, not widened
+      // by whoever owns it.
+      organizationUser: { role: 'owner', assignedRoles: [] },
+      apiKey: { permissions },
+    } as any
+  }
+
+  // A non-owner member with no API key is caught by neither bypass, so it is
+  // bounded by the permissions its assigned roles carry, resolved exactly as the
+  // guard resolves them (assignedRoles.flatMap, a missing list treated as none).
+  function memberContext(assignedRoles: Array<{ permissions: OrganizationResourcePermission[] }> | undefined) {
+    return {
+      role: 'user',
+      organization: { id: 'org-1' },
+      organizationId: 'org-1',
+      organizationUser: { role: 'member', assignedRoles },
+    } as any
+  }
+
+  const dtoWithVolume = { image: 'alpine:latest', volumes: [{ managed_volume: 'vol_1', guest_path: '/data' }] } as any
+
   it('refuses a key missing only read:volumes', async () => {
     const { controller, boxService } = makeController()
 
@@ -493,7 +547,15 @@ describe('BoxliteBoxController inbound audit', () => {
   it('records the box and the requested mode', async () => {
     const auditService = {
       createLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+      createLogAsync: jest.fn().mockResolvedValue(undefined),
+      leasePendingLog: jest.fn(() => ({
+        ready: Promise.resolve(),
+        complete: jest.fn(),
+        disconnect: jest.fn(),
+        renewal: Promise.resolve(),
+      })),
       updateLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+      updateLogAsync: jest.fn().mockResolvedValue(undefined),
     }
     const interceptor = new AuditInterceptor(new Reflector(), auditService as any)
     const request = {
@@ -512,7 +574,9 @@ describe('BoxliteBoxController inbound audit', () => {
 
     await firstValueFrom(interceptor.intercept(context, next))
 
-    expect(auditService.createLog).toHaveBeenCalledWith(
+    // The POC runs with asynchronous audit writes, so the pending row reaches
+    // the writer queue as an entity built from the same extracted input.
+    expect(auditService.createLogAsync).toHaveBeenCalledWith(
       expect.objectContaining({
         action: AuditAction.UPDATE_INBOUND_ACCESS,
         targetType: AuditTarget.BOX,

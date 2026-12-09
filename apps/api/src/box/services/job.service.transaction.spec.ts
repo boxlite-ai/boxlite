@@ -52,7 +52,7 @@ describe('JobService direct CREATE_BOX creation', () => {
   it('inserts IN_PROGRESS once with start timestamps and does not notify Redis', async () => {
     const insert = jest.fn(async (job: Job) => job)
     const redis = { lpush: jest.fn() }
-    const service = new JobService({ insert } as any, redis as any, {} as any)
+    const service = new JobService({ insert } as any, {} as any, redis as any, {} as any)
 
     const job = await (service.createJob as any)(
       null,
