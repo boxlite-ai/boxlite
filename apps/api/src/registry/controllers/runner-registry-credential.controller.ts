@@ -22,9 +22,8 @@ import { RegistryCredentialService } from '../services/registry-credential.servi
  * proxy spends a login only on that answer — see `runnerServes` for why a
  * runner key alone is not enough.
  *
- * No `AuthenticatedRateLimitGuard`, as on the job routes: the caller is the
- * proxy on a runner's behalf, which keeps every answer here — a login, "none"
- * and a refusal — for a minute per runner, and meters each runner's pulls.
+ * The proxy calls on behalf of a runner and meters its pulls before lookup.
+ * It may cache negative answers for hosts on the anonymous upstream list.
  */
 @ApiExcludeController()
 @ApiTags('runners')
@@ -41,8 +40,7 @@ export class RunnerRegistryCredentialController {
   })
   @ApiResponse({ status: 200, type: RunnerRegistryCredentialDto })
   @ApiResponse({ status: 403, description: 'The runner hosts no box of that organization' })
-  // 404 for "none" rather than another 403, so the proxy can tell a pull with
-  // no login, which goes on anonymously, from one it must refuse.
+  // A missing login only permits anonymous access to an allowlisted upstream.
   @ApiResponse({ status: 404, description: 'The organization has no credential for this repository' })
   async find(
     @RunnerContextDecorator() runner: RunnerContext,

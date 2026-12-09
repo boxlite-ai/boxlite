@@ -23,7 +23,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use super::{BoxImpl, BoxRun};
 use crate::db::{BoxStore, Mounts};
 use crate::experimental::ExperimentalFeature;
-use crate::litebox::mounts::{MountInfo, MountProgress, MountRequest, MountState, target_key};
+use crate::litebox::mounts::{MountInfo, MountOptions, MountProgress, MountState, target_key};
 use crate::lock::OwnedLockGuard;
 use crate::portal::interfaces::ContainerInterface;
 use crate::runtime::id::BoxID;
@@ -236,8 +236,8 @@ struct CheckedRequest {
 
 impl CheckedRequest {
     /// The request to keep as a declaration and as progress.
-    fn request(&self) -> MountRequest {
-        MountRequest {
+    fn request(&self) -> MountOptions {
+        MountOptions {
             source: PathBuf::from(&self.source),
             target: PathBuf::from(&self.target),
             read_only: self.read_only,
@@ -252,7 +252,7 @@ impl CheckedRequest {
 
 /// Validate a request. Invalid input stops here, before any descriptor, record
 /// or declaration exists.
-fn checked_request(request: &MountRequest) -> BoxliteResult<CheckedRequest> {
+fn checked_request(request: &MountOptions) -> BoxliteResult<CheckedRequest> {
     if !request.source.is_absolute() {
         return Err(BoxliteError::InvalidArgument(format!(
             "source must be an absolute host path: {:?}",
@@ -451,10 +451,10 @@ impl BoxImpl {
 
     /// Deliver a host directory into the container, or save it for the next
     /// start of a stopped box.
-    pub(crate) async fn mount_add(&self, request: MountRequest) -> BoxliteResult<MountInfo> {
+    pub(crate) async fn mount_add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
         self.require_runtime_mounts()?;
         self.require_aggregate_mounts()?;
-        let request = checked_request(&request)?;
+        let request = checked_request(&options)?;
         // The host filesystem may sit on slow storage.
         let source = request.source.clone();
         let (directory, root) =

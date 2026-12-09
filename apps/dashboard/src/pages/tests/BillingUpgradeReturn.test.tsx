@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
 import FirstBoxWelcome from '@/components/first-run/FirstBoxWelcome'
+import { ConsoleTrackerFixture } from '@/components/tests/ConsoleTrackerFixture'
 import { RoutePath } from '@/enums/RoutePath'
 import Billing from '../Billing'
 import BillingPlanChange from '../BillingPlanChange'
@@ -21,12 +22,17 @@ const api = vi.hoisted(() => ({
   getUsagePrices: vi.fn(),
   listAllPaymentMethods: vi.fn(),
   listPlans: vi.fn(),
+  post: vi.fn(),
   upgradePlan: vi.fn(),
 }))
 const viewer = vi.hoisted(() => ({ organizationId: 'org-1', userId: 'user-1', role: 'owner' }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() } }))
 vi.mock('@/hooks/useApi', () => ({
-  useApi: () => ({ billingApi: api, getOrganizationOnboarding: api.getOrganizationOnboarding }),
+  useApi: () => ({
+    billingApi: api,
+    axiosInstance: { post: api.post },
+    getOrganizationOnboarding: api.getOrganizationOnboarding,
+  }),
 }))
 vi.mock('@/hooks/useOrganizations', () => ({ useOrganizations: () => ({ refreshOrganizations: vi.fn() }) }))
 vi.mock('@/components/first-run/FirstBoxAtmosphere', () => ({
@@ -75,6 +81,7 @@ beforeEach(() => {
   api.getPlanTrialEligibility.mockResolvedValue([{ name: pro.name, eligible: true, durationSeconds: 259_200 }])
   api.listAllPaymentMethods.mockResolvedValue([])
   api.listPlans.mockResolvedValue([pro])
+  api.post.mockResolvedValue({})
   api.getUsagePrices.mockResolvedValue({ schemaVersion: 1, currency: 'USD', prices: [] })
   api.upgradePlan.mockResolvedValueOnce(setupUrl).mockResolvedValue(undefined)
   location = new URL(window.location.href)
@@ -115,12 +122,14 @@ async function visit(path: string) {
       <StrictMode>
         <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={[path]}>
-            <Routes>
-              <Route path={RoutePath.BILLING_PLAN_CHANGE} element={<BillingPlanChange />} />
-              <Route path={RoutePath.BILLING} element={<Billing />} />
-              <Route path={RoutePath.WELCOME} element={<FirstBoxWelcome />} />
-              <Route path={RoutePath.QUICKSTART} element={<h1>Quickstart</h1>} />
-            </Routes>
+            <ConsoleTrackerFixture organizationId={viewer.organizationId}>
+              <Routes>
+                <Route path={RoutePath.BILLING_PLAN_CHANGE} element={<BillingPlanChange />} />
+                <Route path={RoutePath.BILLING} element={<Billing />} />
+                <Route path={RoutePath.WELCOME} element={<FirstBoxWelcome />} />
+                <Route path={RoutePath.QUICKSTART} element={<h1>Quickstart</h1>} />
+              </Routes>
+            </ConsoleTrackerFixture>
           </MemoryRouter>
         </QueryClientProvider>
       </StrictMode>,
@@ -287,9 +296,9 @@ it('opens ordinary Billing with a connected card without submitting an upgrade',
 
 const welcomeProgressKey = 'boxlite:welcome:user-1:org-1'
 
-async function chooseWelcomePlan() {
+async function chooseWelcomePlan(name = 'Pro') {
   await visit(RoutePath.WELCOME)
-  const choose = () => [...host.querySelectorAll('button')].find((button) => button.textContent === 'Choose Pro')
+  const choose = () => [...host.querySelectorAll('button')].find((button) => button.textContent === 'Choose ' + name)
   await eventually(() => {
     expect(choose()).toBeDefined()
     expect(host.textContent).toContain('3 days free')
@@ -323,6 +332,29 @@ async function expectWelcomeCompleted() {
   await eventually(() => expect(host.querySelector('h1')?.textContent).toBe('Quickstart'))
   expect(JSON.parse(localStorage.getItem(welcomeProgressKey)!)).toMatchObject({ completedAt: expect.any(Number) })
 }
+
+it.each([
+  ['Starter', 'choose_starter_click', 'starter_sub_click'],
+  ['Team', 'choose_team_click', 'team_sub_click'],
+])('reports Welcome %s choice and subscription under the active organization', async (name, choose, subscribe) => {
+  api.listPlans.mockResolvedValue([{ ...pro, name }])
+  api.getPlanTrialEligibility.mockResolvedValue([{ name, eligible: true, durationSeconds: 259_200 }])
+  await chooseWelcomePlan(name)
+  await subscribeFromWelcome()
+  const onboarding = api.post.mock.calls.filter(([, body]) => body.event === 'console_onboarding_step')
+  expect(onboarding).toEqual([
+    [
+      '/analytics/organizations/org-1/console-events',
+      expect.objectContaining({ action: choose, page: RoutePath.WELCOME }),
+      expect.any(Object),
+    ],
+    [
+      '/analytics/organizations/org-1/console-events',
+      expect.objectContaining({ action: subscribe, page: RoutePath.BILLING_PLAN_CHANGE }),
+      expect.any(Object),
+    ],
+  ])
+})
 
 it('Welcome subscription confirms the paid terms before card setup and submits exactly once after verification', async () => {
   api.listPlans.mockResolvedValue([{ ...pro, priceMonthlyCents: 14_925 }])

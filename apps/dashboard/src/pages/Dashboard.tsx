@@ -6,6 +6,7 @@
 
 import React, { Suspense, useEffect, useMemo, useState } from 'react'
 import { matchPath, Outlet, useLocation } from 'react-router-dom'
+import { ProductAnalyticsProvider } from '@/components/ProductAnalyticsPreferences'
 import { SetupHeader } from '@/components/SetupLayout'
 import { OnboardingEntryGate } from '@/components/OnboardingEntryGate'
 import { RoutePath } from '@/enums/RoutePath'
@@ -128,7 +129,9 @@ const Dashboard: React.FC = () => {
 export default function DashboardEntry() {
   return (
     <OnboardingEntryGate>
-      <Dashboard />
+      <ProductAnalyticsProvider>
+        <Dashboard />
+      </ProductAnalyticsProvider>
     </OnboardingEntryGate>
   )
 }

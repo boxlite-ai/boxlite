@@ -1,16 +1,27 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { actionSteps } from './workflow-source.ts'
 import { fileURLToPath } from 'node:url'
+import * as commandSdk from '@pulumi/command'
 import * as gcpSdk from '@pulumi/gcp'
+import { loadBuildConfig } from 'mbuild/config'
 import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
 import { componentTargets, deploymentComponents, type DeployedResource } from '../src/components.ts'
 import { runnerFleetFrom } from '../src/stack-env.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { awsImages, gcpImages } from '../stack/image.ts'
 import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
+import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
+import type { StackOutputs } from '../stack/index.ts'
 import { awsTarget } from '../src/sst.ts'
 import { run } from '../src/run.ts'
+import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 
 const environment = { MSTAGE_CONFIG: fileURLToPath(new URL('../../.mstage.config.example.json', import.meta.url)) }
 const cwd = fileURLToPath(new URL('../..', import.meta.url))
@@ -20,6 +31,11 @@ const app = scope.app!
 const stage = scope.stage!
 const prefix = `urn:pulumi:${stage}::${app}::`
 const identity = { assertUsableFor: async () => {}, childEnvironment: async () => ({ env: {}, expiresAt: null }) }
+
+const pin = (digit: string) => 'sha256:' + digit.repeat(64)
+const oldImages = { api: pin('1'), proxy: pin('2'), 'otel-collector': pin('3'), 'registry-proxy': pin('4') }
+const allImages = { ...oldImages, 'secret-server': pin('5') }
+const runnerPins = { manifest: pin('6'), archive: pin('7') }
 
 class Value {
   constructor(readonly value: any) {}
@@ -40,22 +56,27 @@ const unwrap = (input: any): any =>
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
 const runnerState = (count: number, build = false) => {
   const resources: (DeployedResource & { name: string; options: any })[] = []
-  const namespace = (path: string[]): any =>
+  const namespace = (sdk: object, path: string[] = []): any =>
     new Proxy(function () {}, {
-      get: (_target, key) => namespace([...path, String(key)]),
+      get: (_target, key) => namespace(sdk, [...path, String(key)]),
       construct: (_target, [name, args, options]) => {
-        const type = path.reduce((value: any, key) => value[key], gcpSdk).__pulumiType as string
+        const type = path.reduce((value: any, key) => value[key], sdk).__pulumiType as string
         const resource = { name, type, urn: `${prefix}${type}::${name}`, inputs: unwrap(args), options }
         resources.push(resource)
-        return { id: output(name), name: output(args.name ?? name) }
+        return {
+          id: output(name),
+          name: output(args.name ?? name),
+          ...(name === 'SecretServerRunnerRegistry' && { stdout: output('{"gcp_iit":{"12345":"runner-uuid"}}') }),
+        }
       },
     })
   Object.assign(globalThis, {
     $app: { name: app, stage },
     $util: { output, secret: output },
     $resolve: (items: any) => output(unwrap(items)),
-    gcp: namespace([]),
-    command: { local: { Command: class {} } },
+    $jsonStringify: (input: any) => output(JSON.stringify(unwrap(input))),
+    gcp: namespace(gcpSdk),
+    command: namespace(commandSdk),
   })
   const values = { RUNNERS: String(count) }
   const binary = resolveRunnerBinary({
@@ -79,6 +100,7 @@ const runnerState = (count: number, build = false) => {
     binary,
     fleet: runnerFleetFrom({ environment: values, app, stage }).map((slot) => ({ slot, token: 'synthetic-token' })),
     apiUrl: 'https://api.example.test',
+    deploySecretFetch: () => ({ url: $util.output('https://fetch.example.test'), enrolledInstanceIds: $util.output(['12345']) }),
     otlpUrl: 'https://otel.example.test',
     registryProxyHost: null,
     checkpointBucket: null,
@@ -89,6 +111,10 @@ const runnerState = (count: number, build = false) => {
 }
 const apiState = (): DeployedResource[] => [
   { type: (gcpSdk.cloudrunv2.Service as any).__pulumiType, urn: `${prefix}gcp:cloudrunv2/service:Service::Api` },
+  {
+    type: (gcpSdk.cloudrunv2.Service as any).__pulumiType,
+    urn: `${prefix}gcp:cloudrunv2/service:Service::CloudAppWorker`,
+  },
   {
     type: (gcpSdk.cloudrunv2.Service as any).__pulumiType,
     urn: `${prefix}gcp:cloudrunv2/service:Service::OtelCollector`,
@@ -118,6 +144,15 @@ test('an unhandled scoped component cannot select Runner targets', () => {
       }),
     /Unsupported deployment component: collector/,
   )
+})
+
+test('API-only updates target both the API and App worker without other services', () => {
+  const targets = componentTargets({ components: 'api', app, stage, resources: apiState(), environment: {} })
+  assert.deepEqual(targets, [
+    `${prefix}gcp:cloudrunv2/service:Service::Api`,
+    `${prefix}gcp:cloudrunv2/service:Service::CloudAppWorker`,
+    `${prefix}gcp:secretmanager/secretIamMember:SecretIamMember::ApiSecretAccess-*`,
+  ])
 })
 
 for (const count of [1, 2])
@@ -193,6 +228,15 @@ test('Runner-only updates refuse fleet expansion, contraction and renamed member
 test('missing, deleted and foreign-stack workloads never become empty or full target sets', () => {
   for (const resources of [
     [],
+    apiState().filter((resource) => !resource.urn.endsWith('::CloudAppWorker')),
+    apiState().map((resource) =>
+      resource.urn.endsWith('::CloudAppWorker') ? { ...resource, delete: true } : resource,
+    ),
+    apiState().map((resource) =>
+      resource.urn.endsWith('::CloudAppWorker')
+        ? { ...resource, urn: resource.urn.replace(`:${stage}::`, ':foreign::') }
+        : resource,
+    ),
     apiState().map((r) => ({ ...r, delete: true })),
     apiState().map((r) => ({ ...r, urn: r.urn.replace(`:${stage}::`, ':foreign::') })),
   ])
@@ -247,6 +291,13 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
       else {
         assert.deepEqual(actual.target, componentTargets({ components, app, stage, resources, environment: {} }))
         assert.equal(actual.targetDependents, false)
+        const discovery = resources.find((r) => r.urn.endsWith('::SecretServerRunnerRegistry'))!
+        assert.ok(discovery)
+        assert.ok(
+          actual.target.every((target: string) =>
+            target.endsWith('*') ? !discovery.urn.startsWith(target.slice(0, -1)) : target !== discovery.urn,
+          ),
+        )
         if (components === 'api')
           assert.ok(
             actual.target.some((urn: string) => urn.endsWith('::ApiSecretAccess-*')),
@@ -271,7 +322,209 @@ test('AWS adapter refuses a scoped request before identity resolution or SST spa
   await assert.rejects(target.run({ components: 'api', log: () => {} }), /AWS\/SST does not support/)
 })
 
-test('a missing scoped workload is refused before config writes or engine updates', async () => {
+for (const [label, components, images, runner, error] of [
+  ['old manifest, Runner only', 'runner', oldImages, runnerPins, undefined],
+  ['old manifest, full deployment', 'api+runner', oldImages, runnerPins, /missing a digest for secret-server/],
+  ['old manifest, API only', 'api', oldImages, runnerPins, undefined],
+  ['API-only apply with a single image digest', 'api', { api: oldImages.api }, runnerPins, undefined],
+  ['missing API digest', 'api', { proxy: oldImages.proxy }, runnerPins, /missing a digest for api/],
+  ['complete manifest, full deployment', 'api+runner', allImages, runnerPins, undefined],
+  [
+    'invalid Runner manifest digest',
+    'runner',
+    oldImages,
+    { ...runnerPins, manifest: 'invalid' },
+    /Invalid release candidate pins for Runner/,
+  ],
+  [
+    'invalid Runner archive digest',
+    'runner',
+    oldImages,
+    { ...runnerPins, archive: 'invalid' },
+    /Invalid release candidate pins for Runner/,
+  ],
+] as const) {
+  const intent = label === 'API-only apply with a single image digest' ? 'deploy' : 'diff'
+  test(`GCP release ${intent}: ${label}`, async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'gcp-stage-release-'))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const stages = JSON.parse(readFileSync(environment.MSTAGE_CONFIG, 'utf8')).stages
+    const stageConfig = join(directory, 'stage.json')
+    writeFileSync(stageConfig, JSON.stringify({ stages: { dev2: stages.dev2, stage: { ...stages.dev2, scan: { blockOn: 'DISABLED' } } } }))
+    const stageScope = components === 'runner' ? scope : { ...scope, stage: 'stage' }
+    const tag = 'v0.16.1'
+    const sha = '350284f44153084ff7ac10f55f04fe442140ce78'
+    const pins = label === 'old manifest, API only' && process.env.MDEPLOY_TEST_RELEASE
+      ? JSON.parse(readFileSync(process.env.MDEPLOY_TEST_RELEASE, 'utf8')) : { tag, sha, images, runner }
+    assert.equal(pins.tag, tag)
+    assert.equal(pins.sha, sha)
+    const required = Object.entries(config.envSelectGroup).flatMap(([group, keys]) =>
+      keys.filter((key) => !config.envOptional[group]?.includes(key)),
+    )
+    const stageEnvironment = {
+      ...Object.fromEntries(
+        required.map((key) => [
+          key,
+          config.envSelectGroup.secret?.includes(key)
+            ? JSON.stringify({ address: `projects/${scope.project}/secrets/${key}/versions/1` })
+            : 'fixture',
+        ]),
+      ),
+      BOXLITE_IMAGE_TAG: `${tag}-${sha}`,
+      VERSION: tag,
+      BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins),
+      STACK_DOMAIN: 'dev.example.test',
+      PROXY_DOMAIN: 'proxy.dev.example.test',
+    }
+    // An inline program shares the driver's process. Only the stage manifest selects its images.
+    const previous = {
+      MSTAGE_CONFIG: process.env.MSTAGE_CONFIG,
+      BOXLITE_RELEASE_DIGESTS: process.env.BOXLITE_RELEASE_DIGESTS,
+    }
+    process.env.MSTAGE_CONFIG = stageConfig
+    process.env.BOXLITE_RELEASE_DIGESTS = JSON.stringify({ tag, sha, images: oldImages, runner: runnerPins })
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+
+    let importedAddress: string | undefined
+    if (components === 'api' && !error) {
+      // Exercise the workflow's import shell and real mbuild CLI with fake registry and Docker commands.
+      const bin = join(directory, 'bin')
+      mkdirSync(bin)
+      const result = JSON.stringify([{ version: pins.images.api, tags: [pins.images.api.replace(':', '-')] }])
+      writeFileSync(join(bin, 'gcloud'), '#!/bin/bash\ncase "$*" in *"repositories describe"*) echo True;; *"--format=json"*) cat "$RUNNER_TEMP/images";; esac\n', { mode: 0o755 })
+      writeFileSync(join(directory, 'images'), '[]')
+      writeFileSync(join(bin, 'docker'), '#!/bin/bash\nif [[ "$1" == buildx ]]; then printf "%s\\n" "$@" > "$RUNNER_TEMP/copy-args"; cp "$RUNNER_TEMP/copied" "$RUNNER_TEMP/images"; fi\n', { mode: 0o755 })
+      writeFileSync(join(directory, 'copied'), result)
+      const importer = actionSteps('mdeploy').find(step => step.name === 'Import release images from GHCR')
+      const stdout = execFileSync('bash', ['-c', importer.run], { cwd, encoding: 'utf8', env: {
+        ...process.env, PATH: bin + ':' + process.env.PATH, RUNNER_TEMP: directory, SHA: sha, VERSION: tag,
+        STAGE: 'stage', COMPONENTS: components, GHCR_REPOSITORY: 'boxlite-ai/boxlite',
+        BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins), GHCR_USERNAME: 'test', GHCR_TOKEN: 'fixture',
+      } })
+      const imported = stdout.split('\n').filter(line => /^\S+=\S+$/.test(line))
+      assert.equal(imported.length, 1, stdout)
+      assert.match(imported[0]!, /^api=/)
+      const copied = readFileSync(join(directory, 'copy-args'), 'utf8').trimEnd().split('\n')
+      assert.equal(copied.at(-1), 'ghcr.io/boxlite-ai/boxlite/api@' + pins.images.api)
+      assert.equal(copied[copied.indexOf('--tag') + 1], imported[0]!.slice(4))
+      importedAddress = imported[0]!.slice(4).replace(':' + pins.images.api.replace(':', '-'), '@' + pins.images.api)
+    }
+    const resources = [...runnerState(1), ...apiState()].map(r => ({ ...r, urn: r.urn.replace('urn:pulumi:dev2:', 'urn:pulumi:' + stageScope.stage + ':') }))
+    const logs: string[] = []
+    const programWith = (options: ProgramInput) =>
+      gcpProgram({
+        ...options,
+        loadModules: async () => ({
+          pulumi: { output, interpolate: undefined, jsonStringify: JSON.stringify, all: undefined, secret: output },
+          gcp: {},
+          random: {},
+          cloudflare: {},
+          command: {},
+          kubernetes: {},
+        }),
+        deployStackWith: ({ providers, inputs }) => {
+          const addresses = unwrap(providers.images({ tag: inputs.tag }))
+          assert.deepEqual(inputs.runnerBinary.release?.pins, { ...pins.runner, sha })
+          if (components === 'api') {
+            assert.equal(addresses.api, importedAddress)
+            assert.ok(addresses['secret-server'], 'the inline program still declares untargeted services')
+          } else if (components === 'api+runner') {
+            for (const [artifact, digest] of Object.entries(allImages))
+              assert.ok(addresses[artifact].endsWith('@' + digest))
+          }
+          return {} as StackOutputs
+        },
+      })
+    const result = await pulumiDeploy({
+      intent,
+      components,
+      config,
+      scope: stageScope,
+      identity,
+      stageEnvironment,
+      state: { bucket: 'test-state' },
+      log: (line) => logs.push(line),
+      programWith,
+      createStackWith: async ({ program }) => {
+        const execute = async (options: { target?: string[]; targetDependents?: boolean }) => {
+          if (components === 'runner') {
+            const policies = resources.filter((r) => r.type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')
+            assert.deepEqual(options.target, [
+              ...policies.map((r) => r.urn),
+              prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*',
+            ])
+            assert.equal(options.targetDependents, false)
+          } else if (components === 'api') {
+            assert.deepEqual(options.target, componentTargets({ components, app, stage: 'stage', resources, environment: {} }))
+            assert.equal(options.targetDependents, false)
+          } else assert.equal(options.target, undefined)
+          await program()
+        }
+        const unexpected = async () => assert.fail('unexpected engine operation')
+        return {
+          exportStack: async () => ({ deployment: { resources } }),
+          setAllConfig: async () => {},
+          preview: intent === 'diff' ? execute : unexpected,
+          up: intent === 'deploy' ? execute : unexpected,
+          destroy: unexpected,
+          refresh: unexpected,
+        }
+      },
+    })
+    assert.equal(result, error ? 1 : 0, logs.join('\n'))
+    if (error) assert.match(logs.join('\n'), error)
+  })
+}
+
+test('AWS dev and prod resolve all four release image pins without Secret Server', (t) => {
+  const awsDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'aws')
+  const saved = process.env.BOXLITE_RELEASE_DIGESTS
+  t.after(() => {
+    if (awsDescriptor) Object.defineProperty(globalThis, 'aws', awsDescriptor)
+    else Reflect.deleteProperty(globalThis, 'aws')
+    if (saved === undefined) delete process.env.BOXLITE_RELEASE_DIGESTS
+    else process.env.BOXLITE_RELEASE_DIGESTS = saved
+  })
+  Object.assign(globalThis, { aws: { getCallerIdentityOutput: () => ({ accountId: output('123456789012') }) } })
+  const build = loadBuildConfig({ cwd, environment })
+  const sha = 'a'.repeat(40)
+  process.env.BOXLITE_RELEASE_DIGESTS = JSON.stringify({ tag: 'v0.16.1', sha, images: oldImages })
+  for (const stage of ['dev', 'prod']) {
+    const addresses = awsImages({ config: build, stage, region: 'us-east-1' })({ tag: 'v0.16.1-' + sha })
+    assert.deepEqual(Object.keys(addresses).sort(), Object.keys(oldImages).sort())
+    for (const [name, digest] of Object.entries(oldImages)) assert.ok(unwrap(addresses[name]).endsWith('@' + digest))
+  }
+})
+
+test('GCP environments that deploy Secret Server require its pinned release image', (t) => {
+  mockRunnerStack(t)
+  const build = loadBuildConfig({ cwd, environment })
+  const sha = 'a'.repeat(40)
+  const tag = 'v1.2.3'
+  for (const stage of ['dev', 'stage', 'prod']) {
+    const resolve = (images: Record<string, string>) => gcpImages({
+      stage,
+      region: scope.region!,
+      project: scope.project!,
+      config: { ...build, stages: { [stage]: build.stages.dev2! } },
+      releaseImageManifest: JSON.stringify({ tag, sha, images, runner: runnerPins }),
+    })({ tag: tag + '-' + sha })
+    assert.throws(() => resolve(oldImages), /missing.*secret-server/i)
+    const addresses = resolve(allImages)
+    assert.deepEqual(Object.keys(addresses).sort(), Object.keys(allImages).sort())
+    for (const [image, digest] of Object.entries(allImages)) {
+      const { value } = addresses[image] as unknown as Value
+      assert.ok(value.endsWith('@' + digest))
+    }
+  }
+})
+
+test('the first App deployment requires the full graph before config writes or engine updates', async () => {
   const calls: string[] = []
   await assert.rejects(
     pulumiDeploy({
@@ -285,7 +538,9 @@ test('a missing scoped workload is refused before config writes or engine update
       lookupAuthorizations: () => assert.fail('unrelated DNS preflight ran'),
       log: () => {},
       createStackWith: async () => ({
-        exportStack: async () => ({ deployment: { resources: [] } }),
+        exportStack: async () => ({
+          deployment: { resources: apiState().filter((resource) => !resource.urn.endsWith('::CloudAppWorker')) },
+        }),
         setAllConfig: async () => {
           calls.push('config')
         },

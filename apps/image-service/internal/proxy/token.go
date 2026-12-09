@@ -27,6 +27,8 @@ const credentialedTokenLifetime = 5 * time.Minute
 // send an organization's login to.
 var ErrRealmRefused = errors.New("token endpoint refused for a login")
 
+var errCustomRegistryRequiresBearer = errors.New("custom registry requires HTTPS and a Bearer token endpoint on the same host")
+
 // tokenHostsBeyond names the hosts a registry's token endpoint may sit on
 // other than the registry itself. Docker Hub's is `auth.docker.io`; ghcr.io,
 // quay.io and gcr.io each issue tokens from their own host, as do gcr.io's
@@ -101,8 +103,9 @@ func (b *tokenBroker) acquire(
 		return "", err
 	}
 	if challenge.Scheme != oci.SchemeBearer {
-		// Basic, or something nobody here speaks. Every registry a login is
-		// accepted for answers Bearer, so there is no token to fetch.
+		if login != nil && isCustomRegistry(ctx) {
+			return "", errCustomRegistryRequiresBearer
+		}
 		return "", nil
 	}
 	if login != nil {

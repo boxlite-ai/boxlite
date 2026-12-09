@@ -35,6 +35,7 @@ const EXPECTED: Record<string, OrganizationResourcePermission[] | null> = {
   createBox: [WRITE_BOXES],
   listBoxes: null,
   getBox: null,
+  getBoxUsage: null,
   headBox: null,
   removeBox: [DELETE_BOXES],
   startBox: [WRITE_BOXES],
@@ -98,7 +99,7 @@ describe('execution inventory authorization', () => {
     const guard = new OrganizationResourceActionGuard(
       { findOne: async (id: string) => ({ id }) } as never,
       {
-        findOne: async (organizationId: string, userId: string) =>
+        findOneCached: async (organizationId: string, userId: string) =>
           member ? { organizationId, userId, role: 'member' } : null,
       } as never,
       reflector,

@@ -63,7 +63,7 @@ describe('BoxController reached by the preview proxy', () => {
         {
           provide: OrganizationUserService,
           useValue: {
-            findOne: jest.fn().mockResolvedValue({
+            findOneCached: jest.fn().mockResolvedValue({
               userId: 'user-1',
               organizationId: 'org-1',
               role: 'owner',

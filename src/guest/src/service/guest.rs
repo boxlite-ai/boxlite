@@ -104,85 +104,112 @@ impl GuestService for GuestServer {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
-        // Close SSH before draining the execution registry. The SSH lock
-        // serializes draining with admitted configuration and restore calls.
-        // Best-effort: a stuck session must not strand containers or skip the
-        // filesystem sync that COW disk consistency on restart depends on.
-        // `shutting_down` is already set, so nothing else would finish the
-        // teardown if this returned.
-        let quiesce = self.ssh_manager.shutdown().await.inspect_err(|error| {
-            error!(%error, "SSH sessions did not quiesce; continuing guest teardown");
-        });
+        // Run teardown on a detached task so a caller timeout (dropping this
+        // RPC future) cannot abort container shutdown, exit-record writes, or sync().
+        let ssh_manager = std::sync::Arc::clone(&self.ssh_manager);
+        let registry = self.registry.clone();
+        let containers = std::sync::Arc::clone(&self.containers);
+        let init_exits = std::sync::Arc::clone(&self.init_exits);
+        let layout = self.layout.clone();
 
-        // Step 1: Gracefully shutdown all running executions
-        info!("Stopping running executions...");
-        self.registry
-            .shutdown_all(crate::service::exec::registry::SHUTDOWN_TIMEOUT_MS)
-            .await;
+        tokio::spawn(async move {
+            // Close SSH before draining the execution registry. The SSH lock
+            // serializes draining with admitted configuration and restore calls.
+            // Best-effort: a stuck session must not strand containers or skip the
+            // filesystem sync that COW disk consistency on restart depends on.
+            // `shutting_down` is already set, so nothing else would finish the
+            // teardown if this returned.
+            let quiesce = ssh_manager.shutdown().await.inspect_err(|error| {
+                error!(%error, "SSH sessions did not quiesce; continuing guest teardown");
+            });
 
-        // Step 2: Gracefully shutdown all containers
-        const CONTAINER_SHUTDOWN_TIMEOUT_MS: u64 = 2000;
-        info!("Stopping containers...");
-        let containers = self.containers.lock().await;
-        for (container_id, container_arc) in containers.iter() {
-            info!(container_id = %container_id, "Shutting down container");
-            let container = container_arc.lock().await;
-            if let Err(e) = container.shutdown(CONTAINER_SHUTDOWN_TIMEOUT_MS) {
-                error!(container_id = %container_id, error = %e, "Failed to shutdown container");
-            }
-        }
-        drop(containers);
+            // Step 1: Gracefully shutdown all running executions
+            info!("Stopping running executions...");
+            registry
+                .shutdown_all(crate::service::exec::registry::SHUTDOWN_TIMEOUT_MS)
+                .await;
 
-        // Step 2b: write each init's exit record before answering the host.
-        //
-        // Killing init above gets it reaped and its exit slot filled. The
-        // reaper's action writes this record too, but on its own task, with
-        // nothing here to wait for it — so this RPC writes the record itself.
-        // Both writers derive it from the same level-triggered slot, so the
-        // bytes agree whichever runs first; what this write adds is ordering:
-        // the record is on disk before the RPC returns and the host reads the
-        // exit file (its `stop()` reports that code as the box's exit status —
-        // docker leaves ExitCode 137 after a `docker stop`).
-        let init_exits: Vec<_> = self.init_exits.lock().await.drain().collect();
-        for (container_id, exit_slot) in init_exits {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(CONTAINER_SHUTDOWN_TIMEOUT_MS),
-                exit_slot.get(),
-            )
-            .await
-            {
-                Ok(status) => {
-                    let record = boxlite_shared::layout::ExitRecord {
-                        exit_code: status.shell_code(),
-                    };
-                    let exit_file = self.layout.shared().container(&container_id).exit_file();
-                    if let Err(e) = record.write(&exit_file) {
-                        warn!(container_id = %container_id, error = %e, "failed to write exit file");
+            // Step 2: Gracefully shutdown all containers
+            const CONTAINER_SHUTDOWN_TIMEOUT_MS: u64 = 2000;
+            info!("Stopping containers...");
+            let containers = containers.lock().await;
+            for (container_id, container_arc) in containers.iter() {
+                info!(container_id = %container_id, "Shutting down container");
+                let container = container_arc.clone().lock_owned().await;
+                match tokio::task::spawn_blocking(move || {
+                    container.shutdown(CONTAINER_SHUTDOWN_TIMEOUT_MS)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!(container_id = %container_id, error = %e, "Failed to shutdown container");
+                    }
+                    Err(e) => {
+                        error!(container_id = %container_id, error = %e, "Container shutdown task failed");
                     }
                 }
-                Err(_) => {
-                    warn!(container_id = %container_id, "init exit not observed in time; no exit record written")
+            }
+            drop(containers);
+
+            // Step 2b: write each init's exit record before answering the host.
+            //
+            // Killing init above gets it reaped and its exit slot filled. The
+            // reaper's action writes this record too, but on its own task, with
+            // nothing here to wait for it — so this RPC writes the record itself.
+            // Both writers derive it from the same level-triggered slot, so the
+            // bytes agree whichever runs first; what this write adds is ordering:
+            // the record is on disk before the RPC returns and the host reads the
+            // exit file (its `stop()` reports that code as the box's exit status —
+            // docker leaves ExitCode 137 after a `docker stop`).
+            let init_exits: Vec<_> = init_exits
+                .lock()
+                .await
+                .iter()
+                .map(|(id, slot)| (id.clone(), slot.clone()))
+                .collect();
+            for (container_id, exit_slot) in init_exits {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(CONTAINER_SHUTDOWN_TIMEOUT_MS),
+                    exit_slot.get(),
+                )
+                .await
+                {
+                    Ok(status) => {
+                        let record = boxlite_shared::layout::ExitRecord {
+                            exit_code: status.shell_code(),
+                        };
+                        let exit_file = layout.shared().container(&container_id).exit_file();
+                        if let Err(e) = record.write(&exit_file) {
+                            warn!(container_id = %container_id, error = %e, "failed to write exit file");
+                        }
+                    }
+                    Err(_) => {
+                        warn!(container_id = %container_id, "init exit not observed in time; no exit record written")
+                    }
                 }
             }
-        }
 
-        // Step 3: Sync all filesystems to ensure data is flushed to disk.
-        // This is critical for COW disks to be in consistent state on restart.
-        info!("Syncing filesystems...");
-        unsafe {
-            nix::libc::sync();
-        }
+            // Step 3: Sync all filesystems to ensure data is flushed to disk.
+            // This is critical for COW disks to be in consistent state on restart.
+            info!("Syncing filesystems...");
+            unsafe {
+                nix::libc::sync();
+            }
 
-        // Report the degraded quiesce only now that containers are stopped,
-        // exit records are written and the filesystems are synced.
-        if let Err(error) = quiesce {
-            return Err(Status::deadline_exceeded(format!(
-                "guest teardown completed but SSH sessions did not quiesce: {error}"
-            )));
-        }
+            // Report the degraded quiesce only now that containers are stopped,
+            // exit records are written and the filesystems are synced.
+            if let Err(error) = quiesce {
+                return Err(Status::deadline_exceeded(format!(
+                    "guest teardown completed but SSH sessions did not quiesce: {error}"
+                )));
+            }
 
-        info!("Graceful shutdown complete");
-        Ok(Response::new(ShutdownResponse {}))
+            info!("Graceful shutdown complete");
+            Ok(Response::new(ShutdownResponse {}))
+        })
+        .await
+        .map_err(|error| Status::internal(format!("guest teardown task failed: {error}")))?
     }
 
     /// Quiesce all writable filesystems (FIFREEZE ioctl).
@@ -525,6 +552,74 @@ mod tests {
             .expect_err("a failed quiesce is reported to the host");
 
         assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        let written = boxlite_shared::layout::ExitRecord::read(&exit_file);
+        assert_eq!(written.map(|record| record.exit_code), Some(7));
+    }
+
+    /// Cancelling the Shutdown RPC future mid-flight (e.g. host RPC timeout)
+    /// must not abort background teardown or skip writing exit records.
+    #[tokio::test]
+    async fn shutdown_completes_teardown_when_rpc_future_is_dropped() {
+        crate::test_syscalls::deny(nix::libc::SYS_sync);
+        let root = tempfile::tempdir().expect("tempdir");
+        let server = GuestServer::new(GuestLayout::with_base(root.path()));
+        let exit_file = server.layout.shared().container("c1").exit_file();
+        std::fs::create_dir_all(exit_file.parent().expect("container root"))
+            .expect("container dir");
+        server
+            .init_exits
+            .lock()
+            .await
+            .insert("c1".to_string(), ExitSlot::settled(ExitStatus::Code(7)));
+
+        let cleanup = server.ssh_manager.pending_cleanup_for_test().await;
+        tokio::select! {
+            biased;
+            res = server.shutdown(Request::new(ShutdownRequest {})) => {
+                panic!("shutdown completed before cancellation: {res:?}");
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        assert!(server
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst));
+        drop(cleanup);
+
+        let record = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(record) = boxlite_shared::layout::ExitRecord::read(&exit_file) {
+                    return record;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("teardown should finish and write exit record after RPC cancellation");
+        assert_eq!(record.exit_code, 7);
+    }
+
+    /// Shutdown must keep `init_exits` populated so concurrent or subsequent
+    /// `init_exit_code` lookups still observe the container's exit status.
+    #[tokio::test]
+    async fn shutdown_preserves_init_exits_after_writing_exit_records() {
+        crate::test_syscalls::deny(nix::libc::SYS_sync);
+        let root = tempfile::tempdir().expect("tempdir");
+        let server = GuestServer::new(GuestLayout::with_base(root.path()));
+        let exit_file = server.layout.shared().container("c1").exit_file();
+        std::fs::create_dir_all(exit_file.parent().expect("container root"))
+            .expect("container dir");
+        server
+            .init_exits
+            .lock()
+            .await
+            .insert("c1".to_string(), ExitSlot::settled(ExitStatus::Code(7)));
+
+        server
+            .shutdown(Request::new(ShutdownRequest {}))
+            .await
+            .expect("shutdown succeeds");
+
+        assert_eq!(server.init_exit_code("c1").await, Some(7));
         let written = boxlite_shared::layout::ExitRecord::read(&exit_file);
         assert_eq!(written.map(|record| record.exit_code), Some(7));
     }

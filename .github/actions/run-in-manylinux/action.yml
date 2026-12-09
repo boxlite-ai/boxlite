@@ -119,6 +119,7 @@ runs:
           "${SCCACHE_DOCKER_ARGS[@]}" \
           -w /work \
           -e CARGO_HOME=/work/.cargo-manylinux \
+          -e npm_config_fetch_retries \
           -e "BOXLITE_CI_TARGET=$TARGET" \
           "quay.io/pypa/manylinux_2_28_$image_arch" \
           bash /tmp/build.sh

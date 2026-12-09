@@ -24,6 +24,7 @@ type Config struct {
 	EnableTLS                          bool          `envconfig:"ENABLE_TLS"`
 	OtelLoggingEnabled                 bool          `envconfig:"OTEL_LOGGING_ENABLED"`
 	OtelTracingEnabled                 bool          `envconfig:"OTEL_TRACING_ENABLED"`
+	SSHUsageEnabled                    bool          `envconfig:"BOXLITE_SSH_USAGE_ENABLED" default:"false"`
 	OtelEndpoint                       string        `envconfig:"OTEL_EXPORTER_OTLP_ENDPOINT"`
 	OtelHeaders                        string        `envconfig:"OTEL_EXPORTER_OTLP_HEADERS"`
 	Environment                        string        `envconfig:"ENVIRONMENT"`

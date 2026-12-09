@@ -52,12 +52,23 @@ pub enum ProcessExit {
 /// ```
 pub struct ProcessMonitor {
     pid: u32,
+    start_time: Option<u64>,
 }
 
 impl ProcessMonitor {
     /// Create a new process monitor for the given PID.
     pub fn new(pid: u32) -> Self {
-        Self { pid }
+        Self {
+            pid,
+            start_time: None,
+        }
+    }
+
+    pub(crate) fn from_record(record: crate::util::PidRecord) -> Self {
+        Self {
+            pid: record.pid,
+            start_time: record.start_time,
+        }
     }
 
     /// Get the monitored process ID.
@@ -78,6 +89,14 @@ impl ProcessMonitor {
     /// - `Some(ProcessExit::Unknown)` - Process dead, but we're not parent (ECHILD)
     /// - `None` - Process still running
     pub fn try_wait(&self) -> Option<ProcessExit> {
+        if let Some(expected) = self.start_time {
+            match process_start_time(self.pid) {
+                Some(current) if current != expected => return Some(ProcessExit::Unknown),
+                // A failed fingerprint read alone does not establish an exit.
+                None => return (!self.is_alive()).then_some(ProcessExit::Unknown),
+                _ => {}
+            }
+        }
         let mut status: i32 = 0;
         let result = unsafe { libc::waitpid(self.pid as i32, &mut status, libc::WNOHANG) };
 
@@ -90,6 +109,68 @@ impl ProcessMonitor {
         } else {
             // Still running (result == 0) or error but still alive
             None
+        }
+    }
+
+    /// Observe exit without releasing a child's PID. The lifecycle operation
+    /// that commits the stop owns reaping and any signals to that shim.
+    pub(crate) async fn observe_exit(&self) {
+        loop {
+            match self.poll_child_exit(libc::WNOWAIT) {
+                Ok(true) => return,
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) && !self.is_alive() => return,
+                _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    }
+
+    /// Reserve a still-waitable child for deferred reaping under lifecycle admission.
+    pub(crate) fn waitable_child(self) -> Option<Self> {
+        matches!(self.poll_child_exit(libc::WNOWAIT), Ok(true)).then_some(self)
+    }
+
+    /// Release a waitable child. An adopted shim can belong to another parent.
+    pub(crate) fn reap_exited_child(&self) {
+        let _ = self.poll_child_exit(0);
+    }
+
+    /// Reap our child, or confirm that a shim owned by another parent is dead.
+    pub(crate) fn try_reap_or_gone(&self) -> std::io::Result<bool> {
+        match self.poll_child_exit(0) {
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(!self.is_alive()),
+            result => result,
+        }
+    }
+
+    fn poll_child_exit(&self, options: libc::c_int) -> std::io::Result<bool> {
+        loop {
+            if let Some(expected) = self.start_time {
+                match process_start_time(self.pid) {
+                    Some(actual) if actual == expected => {}
+                    None if self.is_alive() => return Ok(false),
+                    _ => return Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
+                }
+            }
+            // SAFETY: waitid writes to a valid siginfo_t. Initializing si_pid
+            // to zero lets us distinguish a WNOHANG return without an exit.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | options,
+                )
+            };
+            if result == 0 {
+                // SAFETY: waitid succeeded with P_PID and WEXITED.
+                return Ok(unsafe { info.si_pid() } != 0);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
     }
 
@@ -186,7 +267,8 @@ fn process_start_time_macos(pid: u32) -> Option<u64> {
         libc::proc_pidinfo(
             pid as i32,
             libc::PROC_PIDTBSDINFO,
-            0,
+            // Include unreaped children when checking their start time.
+            1,
             info.as_mut_ptr().cast(),
             expected_size,
         )

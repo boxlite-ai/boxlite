@@ -81,6 +81,55 @@ lifetimes, and reports cleanup failures. It is outside the production smoke
 selection because it uses checkpoint storage and multiple guest lifecycles. Loopback, mock-storage and
 native stub checks do not satisfy this real VM/storage acceptance case.
 
+### Named secret lifecycle
+
+The Cloud identity step on dev and stage runs `test_named_secret_cloud` with
+`p2` as the owner and `p1` as the foreign organization. Both keys need
+`write:boxes`, `delete:boxes`, and `read:secrets`. The owner also needs
+`write:secrets`. Configure both profiles for the same HTTPS API with Secret
+Server write and fetch roles, a registered Runner, and HTTPS Preview access.
+
+With the Python SDK installed and the two Cloud profiles configured, run:
+
+```bash
+BOXLITE_E2E_PROFILE=p2 BOXLITE_E2E_FOREIGN_PROFILE=p1 \
+  BOXLITE_E2E_SKIP_PATH_VERIFY=1 make test:rest:e2e AUTH=api-key FILTER=named_secret_cloud
+```
+
+| Lifecycle | Cloud assertion |
+| --- | --- |
+| Save and list the named secret | The create response contains only ID and name. The list preserves all five metadata fields, including the literal template and custom placeholder. Page size 101 returns 400. |
+| Use the foreign profile | Its list excludes the secret, and creating a Box with the same reference returns 404. |
+| A starts | The HTTPS verifier returns 204 with the inline header and 403 without it. A creates a child with 201 and reads it with 200. Omitting Authorization returns 401. |
+| The child starts with `secrets: []` | Its environment contains neither Secret placeholders nor original values. The same inline test header gets the verifier's empty 403 response, while A gets 204. |
+| A stops before B exists | The stopped Box alone blocks deletion of the shared secret with 409. |
+| B starts, then A restarts | B reads the same child, and A can use both credentials again. The environments of A, B, and restarted A contain their placeholders and neither original value. |
+| A is destroyed | A returns 404. B still reads the same child and blocks deletion with 409. |
+| B disappears from the Box API | Wait up to 30 seconds for secret deletion to return 204, retrying only 409. Repeat deletion returns 204, and the old ID is absent from the list. |
+| The shared secret is gone | The same child can still run a command and keeps its environment free of Secret placeholders and original values. |
+
+The verifier, child, and referring Boxes have unique names and bounded
+lifetimes. Teardown runs on failure and waits for destruction before retiring
+the named secret. GET requests retry one transport failure. Guest output and
+response bodies stay out of assertion messages.
+
+For direct private-row checks, run `test_named_secret_lifecycle` on a disposable
+deployment. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with read access
+to the Secret Server's `secret` table. That case verifies the private row
+survives stop and disappears after A is destroyed.
+
+### Dashboard Quickstart
+
+Every dev run renders and executes the Dashboard's **Copy full example**
+program for Python, Node, Go, Rust, C, CLI and REST using the Cloud API-key
+fixture. A tagged run uses that release's clients and SDK sources. A build or
+test failure is reported against the selected version.
+
+After each program exits, the test checks the command result and reads the page
+from the printed preview URL.
+
+The test removes the Box using the ID printed by the example.
+
 ### Existing coverage
 
 CLI cases invoke detached workloads as `boxlite run -d IMAGE sleep 300`.
@@ -296,6 +345,11 @@ export BOXLITE_E2E_ALLOW_MISSING_CATALOG=1
 export BOXLITE_E2E_EXPANDED_DISK_RUNNER_ID=<runner-id>
 export BOXLITE_E2E_EXPANDED_DISK_TARGET_GIB=<new-size-in-gib>
 
+# The filestore case normally asks the API to auto-assign one of its
+# configured instances; exporting this pins one name for an API
+# compatibility check (see the Filestore section):
+# export FILESTORE_E2E_INSTANCE=other-instance-name
+
 # The private image case runs only with a real private image and its login,
 # written with its host and a tag or digest. The prefix defaults to the
 # image's namespace. It adds its own login and refuses to start while the
@@ -392,20 +446,75 @@ after confirming that the target is from the interrupted test, recover with
 `boxlite domain unbind "$BOXLITE_E2E_DOMAIN"` before rerunning. A binding that
 moves to another target during the test is left intact and reported as a failure.
 
+## Filestore volume cases
+
+`cases/test_filestore.py` covers **Filestore volumes** — Volume rows whose
+data directory lives on a Filestore NFS instance, created through
+`POST /volumes` with `storageBackend: "performance"` and an optional
+`instance` field. They mount by box volume references that carry only
+`managed_volume`, exactly like bucket-backed volumes. Instances themselves are
+**ops-provisioned API env config** (`FILESTORE_INSTANCES`, a JSON object list
+of GCP instances the API resolves through Filestore), not API objects the suite
+can create.
+
+A module gate probes for an instance ONCE before any test runs (the config
+is deployment env with no listing API, so one volume create attempt is the
+only honest probe). The gate's outcome decides the whole file:
+
+- **Configured instance** → the probe box and volume are deleted and
+  four cases run: the unknown-instance refusal is pinned, the happy path
+  (write → stop → start → read back) runs on the proven instance, two boxes
+  prove data sharing (write in one, read in the other, read again after the
+  first is destroyed), and the lifecycle rules are pinned (in-use refusal →
+  409, free removal → 204, force re-delete → 204).
+- **No configured instance** → one warning —
+  `GCP FileStore instance=[auto-assignment] not available. Skip
+  test_filestore.py .` — and the entire module skips.
+
+An explicitly exported `FILESTORE_E2E_INSTANCE` only pins which name the
+gate probes; a missing or unknown instance skips the module the same way —
+the test instance can be recycled at any time, so its absence is never a
+broken run.
+
+Only unprovisioned-environment refusals skip: an instance that IS configured
+but unusable ("is not ready") fails the gate loudly instead, because that is a
+defect signal, not a precondition — keep the two classes apart when touching
+the gate's skip conditions.
+
+All cases skip when the API key cannot attach volumes (403 without
+READ_VOLUMES + WRITE_VOLUMES), like the managed-volume cases. None is marked
+`smoke` because a real GCP instance and mount are deployment dependencies, not
+unit-test fixtures.
+
+The gate normally omits `instance` and lets the API hash-assign one of its
+configured names; set `FILESTORE_E2E_INSTANCE` only when a run must exercise
+one particular instance name.
+
 ## The cloud legs (CI)
 
-`.github/workflows/e2e-cloud.yml` runs this suite against a deployed
-stage. It is dispatch-only, plus one call from `deploy-infra.yml`:
+`.github/workflows/e2e-cloud.yml` runs this suite against a deployed stage
+on dispatch or when called by a deployment workflow.
 
 | Stage | Target | Selection | Sweep |
 | --- | --- | --- | --- |
 | `dev` | `api.dev.boxlite.ai` | everything | yes |
+| `stage` | `api.stage.boxlite.ai` | main, identity and catalog suites | no |
 | `prod` | `api.boxlite.ai` | `-m smoke` | no |
 
+The cloud smoke suite opens the configured API homepage anonymously in Chrome
+on dev, stage and prod. It checks that the default Swagger page displays the
+box, volumes and Applet groups, opens without fetching a separate definition,
+and publishes every Applet operation from `openapi/apps.openapi.yaml`. To run
+just this case with Google Chrome, pytest, Playwright and PyYAML installed:
+
+```bash
+API_URL=https://api.stage.boxlite.ai python -m pytest apps/e2e/cloud/test_swagger.py
+```
+
 The workflow writes the selected stage's credentials to
-`~/.boxlite/credentials.toml` with mode `0600`. Each key's organization is
-discovered through `/v1/me`; API-key permissions come from `/api-keys/current`,
-not the placeholder scopes in `/v1/me`.
+`~/.boxlite/credentials.toml` with mode `0600`. The workflow discovers each key's
+organization through `/v1/me` and reads its stored permission names through
+`/api-keys/current`.
 
 | Stage | Repository secret | Profile | Role |
 | --- | --- | --- | --- |
@@ -642,6 +751,7 @@ apps/e2e/
     ├── test_box_lifecycle_policy.py # auto_stop / auto_delete reaping
     ├── test_box_metrics.py          # Per-box metrics through the runner
     ├── test_volumes.py              # Managed volumes: CRUD + data reuse
+    ├── test_filestore.py            # Filestore volumes: loud refusal, data across stop/start, cross-box sharing, lifecycle
     ├── test_network_egress.py       # Outbound policy: block-all, allow_net
     ├── test_exec_*.py               # Exec stdout, attach, timeout
     ├── test_copy_roundtrip.py       # Copy in/out

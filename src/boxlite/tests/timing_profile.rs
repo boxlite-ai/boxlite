@@ -8,7 +8,7 @@
 //!
 //! Run manually with:
 //! ```sh
-//! cargo test -p boxlite --test timing_profile -- --nocapture
+//! BOXLITE_SHIM_TIMING=1 cargo test -p boxlite --test timing_profile -- --nocapture
 //! ```
 
 mod common;

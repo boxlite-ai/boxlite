@@ -4,6 +4,20 @@
 
 package dto
 
+const (
+	VolumeMountOptionsCapability = "volume-mount-options"
+	SyncExecCapability           = "sync-exec"
+)
+
+// CompiledCapabilities lists what this binary supports regardless of runtime
+// state: filestore NFS mounting, the atomic readOnly/subpath contract, and
+// synchronous exec. All are compiled in, so the first heartbeat after an
+// upgrade already advertises them — and a rolled-back binary stops advertising
+// on its first poll and heartbeat alike.
+func CompiledCapabilities() []string {
+	return []string{"filestore", VolumeMountOptionsCapability, SyncExecCapability}
+}
+
 type RunnerMetrics struct {
 	CurrentCpuLoadAverage        float64 `json:"currentCpuLoadAverage"`
 	CurrentCpuUsagePercentage    float64 `json:"currentCpuUsagePercentage"`
@@ -27,4 +41,7 @@ type RunnerInfoResponseDTO struct {
 	Metrics                     *RunnerMetrics       `json:"metrics,omitempty"`
 	AppVersion                  string               `json:"appVersion"`
 	SupportsPrivileged          bool                 `json:"supportsPrivileged"`
+	// v0 runners had no capabilities field. volume-mount-options is the atomic
+	// capability for readOnly/subpath and cannot be inferred from appVersion.
+	Capabilities []string `json:"capabilities,omitempty"`
 } //	@name	RunnerInfoResponseDTO

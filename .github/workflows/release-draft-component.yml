@@ -1,0 +1,39 @@
+name: Upload component to release draft
+
+on:
+  workflow_call:
+    inputs:
+      tag: { required: true, type: string }
+      sha: { required: true, type: string }
+      release_id: { required: true, type: string }
+      group: { required: true, type: string }
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: mbuild-release-assets-${{ inputs.tag }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  upload:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ format('{0}*', inputs.group) }}
+          path: staged
+      - name: Verify and upload this component's draft files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          COMPONENT_GROUP: ${{ inputs.group }}
+        run: node apps/infra/scripts/release-candidate.mjs draft-component

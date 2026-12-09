@@ -59,10 +59,8 @@ impl BoxImpl {
 
     /// Batch clone: create N clones sharing a single base disk layer.
     ///
-    /// Three-phase flow (snapshot-as-base):
-    ///   A. Inside quiesce bracket (VM paused): create disk layer (rename + COW child).
-    ///   B. Outside quiesce bracket (VM resumed): create N thin overlay headers.
-    ///   C. Provision each clone atomically with its layer dependency.
+    /// Copy the running box's top layer under quiesce, or fork the disk of a stopped box.
+    /// Then create N thin overlays and provision each clone with its layer dependency.
     pub(crate) async fn clone_boxes(
         &self,
         _options: crate::runtime::options::CloneOptions,
@@ -97,29 +95,39 @@ impl BoxImpl {
                 )));
             }
 
-            // Phase A: Create shared base layer inside quiesce bracket (VM paused).
-            // This is the same operation as snapshot creation: rename + COW child.
-            let source_box_id = self.id().to_string();
-            let layer = {
-                let src_disks = src_disks.clone();
-                let source_box_id = source_box_id.clone();
-
-                self.with_quiesce_async(async {
-                    rt.base_disk_mgr.create_base_disk(
-                        &src_disks,
-                        BaseDiskKind::CloneBase,
-                        None,
-                        &source_box_id,
-                    )
+            let layer = self
+                .with_operation(async {
+                    let status = self.state.read().status;
+                    let base_manager = &rt.base_disk_mgr;
+                    match status {
+                        BoxStatus::Running => {
+                            let (id, file) = base_manager.reserve_clone_base()?;
+                            let disk_info = self
+                                .copy_with_quiesce(|| {
+                                    crate::disk::copy_qcow2(&src_container, file.path())
+                                })
+                                .await?;
+                            base_manager.publish_clone_base(id, file, disk_info, self.id().as_str())
+                        }
+                        BoxStatus::Paused | BoxStatus::Stopping | BoxStatus::Unknown => {
+                            Err(BoxliteError::InvalidState(format!(
+                                "cannot clone a box in state {status}; stop the box first"
+                            )))
+                        }
+                        _ => base_manager.create_base_disk(
+                            &src_disks,
+                            BaseDiskKind::CloneBase,
+                            None,
+                            self.id().as_str(),
+                        ),
+                    }
                 })
-                .await?
-            };
+                .await?;
 
             // base_path is a flat file (e.g., bases/{nanoid}.qcow2)
             let shared_container = layer.disk_info.to_path_buf();
 
-            // Read virtual size from the shared base for overlay creation.
-            let container_vsize = Qcow2Helper::qcow2_virtual_size(&shared_container)?;
+            let container_vsize = layer.disk_info.container_disk_bytes;
             // Before any staging directory exists: once one does, a caller that
             // gives up must still get its clone, so nothing may await between
             // staging and provisioning.
@@ -383,7 +391,7 @@ fn do_export_finalize(
 
 #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
 mod tests {
-    use crate::litebox::mounts::MountRequest;
+    use crate::litebox::mounts::MountOptions;
     use crate::litebox::mounts::tests::Fixture;
     use crate::litebox::state::BoxStatus;
     use crate::runtime::options::MountSpec;
@@ -407,7 +415,7 @@ mod tests {
             .store()
             .update_mounts(fx.id.as_str(), |mounts| {
                 mounts.forget("/orig");
-                mounts.declare(MountRequest {
+                mounts.declare(MountOptions {
                     source: added.path().into(),
                     target: "/added".into(),
                     read_only: true,

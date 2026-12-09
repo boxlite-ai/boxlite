@@ -128,7 +128,7 @@ main() {
     # --force is what re-runs the checkout when the recorded commit already matches
     # the submodule's HEAD — the interrupted-clone case. It is confined to the paths
     # with no checkout, so a healthy submodule's local changes are never discarded.
-    git -C "$repo_root" submodule update --init --force --depth 1 --jobs "$jobs" \
+    sh "$SCRIPT_DIR/build/retry-fetch.sh" git -C "$repo_root" submodule update --init --force --depth 1 --jobs "$jobs" \
         -- "${unchecked[@]}"
     print_success "Submodules initialized"
 }

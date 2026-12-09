@@ -22,11 +22,13 @@ export class BoxliteConfigController {
 
   @Get('config')
   getConfig() {
+    const checkpointsEnabled =
+      this.config?.get('checkpoint.enabled') === true && !!this.config?.get('checkpoint.archivePrefix')
+
     return {
       capabilities: {
-        checkpoints_enabled:
-          this.config?.get('checkpoint.enabled') === true && !!this.config?.get('checkpoint.archivePrefix'),
-        memory_checkpoints_enabled: false,
+        checkpoints_enabled: checkpointsEnabled,
+        memory_checkpoints_enabled: checkpointsEnabled && this.config?.get('checkpoint.memoryEnabled') === true,
         object_storage_enabled: this.config ? isVolumeStorageConfigured(this.config) : false,
         filestore_enabled:
           this.config?.get('volume.filestoreSupported') !== false &&
@@ -39,8 +41,11 @@ export class BoxliteConfigController {
         inbound_update_enabled: true,
         private_tunnels_enabled: true,
         exec_user_enabled: true,
+        sync_exec_enabled: true,
         idempotency_key_lifetime: REPLAY_LIFETIME,
         idempotency_operations: this.replayPolicy?.operations() ?? [],
+        volume_read_only_enabled: this.config?.get('volume.readOnlyEnabled') === true,
+        typed_mounts_enabled: this.config?.get('volume.typedMountsEnabled') === true,
       },
     }
   }

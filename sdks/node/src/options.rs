@@ -6,9 +6,9 @@ use boxlite::runtime::advanced_options::{
 };
 use boxlite::runtime::constants::images;
 use boxlite::runtime::options::{
-    BoxOptions, BoxliteOptions, ImageRegistry, ImageRegistryAuth, InboundNetworkConfig,
-    NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec, RegistryTransport,
-    RootfsSpec, Secret, VolumeSpec,
+    BoxOptions, BoxliteOptions, CreateBoxOptions, ImageRegistry, ImageRegistryAuth,
+    InboundNetworkConfig, MountSpec, NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol,
+    PortSpec, RegistryTransport, RootfsSpec, Secret, VolumeSpec,
 };
 use napi::bindgen_prelude::Error;
 use napi_derive::napi;
@@ -253,7 +253,8 @@ pub struct JsBoxOptions {
     pub health_check: Option<JsHealthCheckOptions>,
 
     /// Secrets to inject into outbound HTTPS requests via MITM proxy.
-    pub secrets: Option<Vec<JsSecret>>,
+    #[napi(ts_type = "Array<JsSecret | { secret: string }>")]
+    pub secrets: Option<Vec<serde_json::Value>>,
 }
 
 /// Environment variable specification.
@@ -283,34 +284,96 @@ pub struct JsVolumeSpec {
 
     /// Mount as read-only (default: false)
     pub read_only: Option<bool>,
+
+    /// Relative directory below a managed volume. Promotes the mount to the
+    /// typed wire form so an older server cannot drop it silently.
+    #[napi(js_name = "subPath")]
+    pub sub_path: Option<String>,
 }
 
-impl TryFrom<JsVolumeSpec> for VolumeSpec {
-    type Error = boxlite_shared::errors::BoxliteError;
+/// The core mount selected by a JavaScript volume's origin and options.
+#[derive(Debug)]
+pub(crate) enum JsCoreMount {
+    Volume(VolumeSpec),
+    Mount(MountSpec),
+}
 
-    fn try_from(v: JsVolumeSpec) -> Result<Self, Self::Error> {
-        let spec = match (v.managed_volume, v.host_path) {
+impl JsVolumeSpec {
+    pub(crate) fn into_core(self) -> Result<JsCoreMount, boxlite_shared::errors::BoxliteError> {
+        if self.sub_path.is_some() {
+            let Some(managed_volume) = self.managed_volume else {
+                return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
+                    "volume subPath requires managedVolume".into(),
+                ));
+            };
+            return Ok(JsCoreMount::Mount(MountSpec {
+                read_only: self.read_only.unwrap_or(false),
+                sub_path: self.sub_path,
+                ..MountSpec::volume_mount(managed_volume, self.guest_path)
+            }));
+        }
+
+        let spec = match (self.managed_volume, self.host_path) {
             (Some(_), Some(_)) => {
-                return Err(Self::Error::InvalidArgument(
+                return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
                     "volume takes managedVolume or hostPath, not both".into(),
                 ));
             }
             (Some(managed_volume), None) => {
-                VolumeSpec::managed_volume(managed_volume, v.guest_path)
+                VolumeSpec::managed_volume(managed_volume, self.guest_path)
             }
-            (None, Some(host_path)) => VolumeSpec::bind_mount(host_path, v.guest_path),
+            (None, Some(host_path)) => VolumeSpec::bind_mount(host_path, self.guest_path),
             (None, None) => {
-                return Err(Self::Error::InvalidArgument(
+                return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
                     "volume requires managedVolume or hostPath".into(),
                 ));
             }
         };
 
-        Ok(VolumeSpec {
-            read_only: v.read_only.unwrap_or(false),
+        Ok(JsCoreMount::Volume(VolumeSpec {
+            read_only: self.read_only.unwrap_or(false),
             ..spec
-        })
+        }))
     }
+}
+
+/// Re-express a plain volume entry under the typed mount contract, keeping its
+/// origin, target, and read-only flag exactly as requested.
+fn typed_mount_from_volume(spec: VolumeSpec) -> MountSpec {
+    let mut mount = match spec.managed_volume {
+        Some(managed_volume) => MountSpec::volume_mount(managed_volume, spec.guest_path.clone()),
+        None => MountSpec::bind_mount(spec.host_path.clone(), spec.guest_path.clone()),
+    };
+    mount.read_only = spec.read_only;
+    mount
+}
+
+/// Split the requested volume entries into the wire's two lists.
+///
+/// The wire rejects requests that fill both lists, so one typed mount entry
+/// promotes every entry to the typed contract: managed volumes keep their id
+/// or name as the mount source and host binds keep their path. A request with
+/// no typed entry stays on the legacy `volumes` list unchanged.
+fn split_js_volumes(
+    entries: Vec<JsVolumeSpec>,
+) -> Result<(Vec<VolumeSpec>, Vec<MountSpec>), boxlite_shared::errors::BoxliteError> {
+    let converted = entries
+        .into_iter()
+        .map(JsVolumeSpec::into_core)
+        .collect::<Result<Vec<_>, _>>()?;
+    let typed = converted
+        .iter()
+        .any(|mount| matches!(mount, JsCoreMount::Mount(_)));
+    let mut volumes = Vec::with_capacity(if typed { 0 } else { converted.len() });
+    let mut mounts = Vec::new();
+    for entry in converted {
+        match entry {
+            JsCoreMount::Mount(spec) => mounts.push(spec),
+            JsCoreMount::Volume(spec) if typed => mounts.push(typed_mount_from_volume(spec)),
+            JsCoreMount::Volume(spec) => volumes.push(spec),
+        }
+    }
+    Ok((volumes, mounts))
 }
 
 /// Port mapping specification.
@@ -337,7 +400,7 @@ pub struct JsPortSpec {
 
 /// Secret injection configuration.
 #[napi(object)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct JsSecret {
     /// Human-readable name for the secret.
     pub name: String,
@@ -493,7 +556,7 @@ impl TryFrom<JsNetworkSpec> for (NetworkSpec, NetworkSpec) {
     }
 }
 
-impl TryFrom<JsBoxOptions> for BoxOptions {
+impl TryFrom<JsBoxOptions> for CreateBoxOptions {
     type Error = boxlite_shared::errors::BoxliteError;
 
     /// Reject supplied checkpoint settings before conversion erases defaults.
@@ -536,12 +599,7 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
             .unwrap_or_else(|| js_opts.checkpoint.is_some() && BoxOptions::default().auto_remove);
         let auto_delete = js_opts.auto_delete;
         // Convert volumes
-        let volumes = js_opts
-            .volumes
-            .unwrap_or_default()
-            .into_iter()
-            .map(VolumeSpec::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
+        let (volumes, mounts) = split_js_volumes(js_opts.volumes.unwrap_or_default())?;
 
         // Convert network spec — the two directions become two fields
         let (network, inbound_network) = match js_opts.network {
@@ -598,32 +656,41 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
             .advanced
             .and_then(|advanced| advanced.capabilities)
             .map(Into::into);
-        let secrets = js_opts
-            .secrets
-            .unwrap_or_default()
-            .into_iter()
-            .map(|secret| {
-                // Deserialize the map shape explicitly: N-API's HashMap conversion
-                // also accepts arrays as numeric header names.
-                let headers = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
-                    secret.headers,
+        let mut secrets = boxlite::runtime::options::SecretBindings::default();
+        for entry in js_opts.secrets.unwrap_or_default() {
+            if let Some(name) = entry.get("secret") {
+                if let Some(name) = name.as_str()
+                    && entry.as_object().is_some_and(|o| o.len() == 1)
+                {
+                    secrets.push_reference(name);
+                    continue;
+                }
+                return Err(Self::Error::InvalidArgument(
+                    "a named secret takes only a string secret key".into(),
+                ));
+            }
+            let secret: JsSecret = serde_json::from_value(entry)
+                .map_err(|_| Self::Error::InvalidArgument("invalid inline secret".into()))?;
+            // Deserialize the map shape explicitly: N-API's HashMap conversion
+            // also accepts arrays as numeric header names.
+            let headers = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                secret.headers,
+            )
+            .map_err(|_| {
+                Self::Error::InvalidArgument(
+                    "Secret.headers must map header names to string templates".into(),
                 )
-                .map_err(|_| {
-                    Self::Error::InvalidArgument(
-                        "Secret.headers must map header names to string templates".into(),
-                    )
-                })?;
-                Ok(Secret {
-                    placeholder: secret
-                        .placeholder
-                        .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", secret.name)),
-                    name: secret.name,
-                    value: secret.value,
-                    hosts: secret.hosts.unwrap_or_default(),
-                    headers: Some(headers),
-                })
-            })
-            .collect::<Result<Vec<_>, Self::Error>>()?;
+            })?;
+            secrets.push(Secret {
+                placeholder: secret
+                    .placeholder
+                    .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", secret.name)),
+                name: secret.name,
+                value: secret.value,
+                hosts: secret.hosts.unwrap_or_default(),
+                headers: Some(headers),
+            });
+        }
 
         let mut advanced = AdvancedBoxOptions::default();
         advanced.set_privileged(privileged);
@@ -631,7 +698,7 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
         advanced.security = security;
         advanced.health_check = health_check;
 
-        Ok(BoxOptions {
+        Ok(CreateBoxOptions {
             cpus: js_opts.cpus,
             memory_mib: js_opts.memory_mib,
             disk_size_gb: js_opts.disk_size_gb.map(|v| v as u64),
@@ -639,8 +706,7 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
             env,
             rootfs,
             volumes,
-            // Typed mounts(TODO): this SDK has no field for them.
-            mounts: Vec::new(),
+            mounts,
             network,
             inbound_network,
             ports,
@@ -883,13 +949,17 @@ mod tests {
     #[test]
     fn js_managed_volume_is_taken_verbatim() {
         for reference in ["vol_01K2EXAMPLE", "my-data"] {
-            let volume = VolumeSpec::try_from(JsVolumeSpec {
+            let JsCoreMount::Volume(volume) = JsVolumeSpec {
                 managed_volume: Some(reference.into()),
                 host_path: None,
                 guest_path: "/data".into(),
                 read_only: None,
-            })
-            .unwrap();
+                sub_path: None,
+            }
+            .into_core()
+            .unwrap() else {
+                panic!("a managed volume without subPath stays a legacy volume");
+            };
 
             assert_eq!(volume.managed_volume.as_deref(), Some(reference));
             assert_eq!(volume.host_path, "");
@@ -899,28 +969,124 @@ mod tests {
     }
 
     #[test]
+    fn js_managed_subpath_promotes_to_typed_mount() {
+        let mut options = empty_js_box_options();
+        options.volumes = Some(vec![JsVolumeSpec {
+            managed_volume: Some("workspace".into()),
+            host_path: None,
+            guest_path: "/workspace".into(),
+            read_only: Some(true),
+            sub_path: Some("team/backend".into()),
+        }]);
+
+        let core = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap())
+            .expect("typed mount converts");
+        core.mounts[0].validate().expect("typed mount is valid");
+        assert!(core.volumes.is_empty());
+        assert_eq!(
+            serde_json::to_value(&core.mounts).unwrap(),
+            serde_json::json!([{
+                "type": "volume",
+                "source": "workspace",
+                "target": "/workspace",
+                "read_only": true,
+                "sub_path": "team/backend"
+            }])
+        );
+    }
+
+    #[test]
+    fn js_empty_subpath_fails_closed() {
+        let mut options = empty_js_box_options();
+        options.volumes = Some(vec![JsVolumeSpec {
+            managed_volume: Some("workspace".into()),
+            host_path: None,
+            guest_path: "/workspace".into(),
+            read_only: None,
+            sub_path: Some(String::new()),
+        }]);
+
+        let core = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap())
+            .expect("the binding preserves the boundary value");
+        let error = core.mounts[0]
+            .validate()
+            .expect_err("an empty subPath is invalid");
+        assert!(error.to_string().contains("empty sub_path"), "{error}");
+    }
+
+    #[test]
+    fn js_subpath_requires_a_managed_volume() {
+        let error = JsVolumeSpec {
+            managed_volume: None,
+            host_path: Some("/tmp/data".into()),
+            guest_path: "/data".into(),
+            read_only: None,
+            sub_path: Some("team/backend".into()),
+        }
+        .into_core()
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("subPath requires managedVolume"),
+            "{error}"
+        );
+    }
+
+    fn empty_js_box_options() -> JsBoxOptions {
+        JsBoxOptions {
+            image: None,
+            rootfs_path: None,
+            checkpoint: None,
+            cpus: None,
+            memory_mib: None,
+            disk_size_gb: None,
+            working_dir: None,
+            env: None,
+            volumes: None,
+            network: None,
+            ports: None,
+            auto_remove: None,
+            auto_stop: None,
+            auto_delete: None,
+            auto_resume: None,
+            detach: None,
+            entrypoint: None,
+            cmd: None,
+            user: None,
+            advanced: None,
+            security: None,
+            health_check: None,
+            secrets: None,
+        }
+    }
+
+    #[test]
     fn js_volume_requires_exactly_one_origin() {
-        let err = VolumeSpec::try_from(JsVolumeSpec {
+        let error = JsVolumeSpec {
             managed_volume: Some("my-data".into()),
             host_path: Some("/tmp/data".into()),
             guest_path: "/data".into(),
             read_only: None,
-        })
+            sub_path: None,
+        }
+        .into_core()
         .unwrap_err();
 
-        assert!(err.to_string().contains("not both"), "{err}");
+        assert!(error.to_string().contains("not both"), "{error}");
 
-        let err = VolumeSpec::try_from(JsVolumeSpec {
+        let error = JsVolumeSpec {
             managed_volume: None,
             host_path: None,
             guest_path: "/data".into(),
             read_only: None,
-        })
+            sub_path: None,
+        }
+        .into_core()
         .unwrap_err();
 
         assert!(
-            err.to_string().contains("managedVolume or hostPath"),
-            "{err}"
+            error.to_string().contains("managedVolume or hostPath"),
+            "{error}"
         );
     }
 
@@ -1009,18 +1175,21 @@ mod tests {
         for cores in [0.125, 0.126, 1.5, 2.0] {
             let mut options = js.clone();
             options.cpus = Some(cores);
-            assert_eq!(BoxOptions::try_from(options).unwrap().cpus, Some(cores));
+            assert_eq!(
+                CreateBoxOptions::try_from(options).unwrap().cpus,
+                Some(cores)
+            );
         }
         for cores in [0.0, -0.5, 0.124, 0.1255, f64::NAN, f64::INFINITY] {
             let mut options = js.clone();
             options.cpus = Some(cores);
-            assert!(BoxOptions::try_from(options).is_err(), "{cores}");
+            assert!(CreateBoxOptions::try_from(options).is_err(), "{cores}");
         }
 
         let mut both = js.clone();
         both.auto_remove = Some(false);
         both.auto_delete = Some(60);
-        let both = BoxOptions::try_from(both).unwrap();
+        let both = CreateBoxOptions::try_from(both).unwrap();
         assert!(!both.auto_remove);
         assert_eq!(both.auto_delete, Some(60));
 
@@ -1032,7 +1201,7 @@ mod tests {
                 drop: Some(vec!["MKNOD".into(), "NET_RAW".into()]),
             }),
         });
-        let with_capabilities = BoxOptions::try_from(with_capabilities).unwrap();
+        let with_capabilities = CreateBoxOptions::try_from(with_capabilities).unwrap();
         let capabilities = with_capabilities
             .advanced
             .capabilities()
@@ -1045,12 +1214,12 @@ mod tests {
             privileged: Some(true),
             capabilities: None,
         });
-        let privileged = BoxOptions::try_from(privileged).unwrap();
+        let privileged = CreateBoxOptions::try_from(privileged).unwrap();
         assert!(privileged.advanced.privileged);
         assert_eq!(privileged.advanced.security, SecurityOptions::default());
         assert!(privileged.advanced.capabilities().is_none());
 
-        let opts = BoxOptions::try_from(js).unwrap();
+        let opts = CreateBoxOptions::try_from(js).unwrap();
         assert!(!opts.auto_remove);
         assert_eq!(opts.auto_delete, None);
         assert!(opts.advanced.capabilities().is_none());
@@ -1066,9 +1235,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn secret_headers_binding_preserves_templates() {
-        let js = JsBoxOptions {
+    fn js_options_with_secrets(secrets: Vec<serde_json::Value>) -> JsBoxOptions {
+        JsBoxOptions {
             image: Some("python:slim".into()),
             rootfs_path: None,
             checkpoint: None,
@@ -1091,23 +1259,59 @@ mod tests {
             advanced: None,
             security: None,
             health_check: None,
-            secrets: Some(vec![JsSecret {
-                name: "openai".into(),
-                value: "sk-test".into(),
-                hosts: Some(vec!["api.openai.com".into()]),
-                placeholder: None,
-                headers: serde_json::json!({"Authorization": "Bot {value}", "X-Key": "{value}"}),
-            }]),
-        };
+            secrets: Some(secrets),
+        }
+    }
 
-        let opts = BoxOptions::try_from(js).unwrap();
-        assert_eq!(opts.secrets.len(), 1);
-        assert_eq!(opts.secrets[0].name, "openai");
-        assert_eq!(opts.secrets[0].hosts, vec!["api.openai.com"]);
-        assert_eq!(opts.secrets[0].placeholder, "<BOXLITE_SECRET:openai>");
-        let wire = serde_json::to_value(&opts.secrets[0]).unwrap();
+    #[test]
+    fn secret_headers_binding_preserves_templates() {
+        let js = js_options_with_secrets(vec![serde_json::json!({
+            "name": "openai", "value":"sk-test","hosts":["api.openai.com"],
+            "headers":{"Authorization":"Bot {value}","X-Key":"{value}"}
+        })]);
+        let options = BoxOptions::try_from(CreateBoxOptions::try_from(js).unwrap()).unwrap();
+        let [secret] = options.secrets.as_slice() else {
+            panic!("expected one inline secret")
+        };
+        assert_eq!(secret.name, "openai");
+        assert_eq!(secret.hosts, vec!["api.openai.com"]);
+        assert_eq!(secret.placeholder, "<BOXLITE_SECRET:openai>");
+        let wire = serde_json::to_value(secret).unwrap();
         assert_eq!(wire["headers"]["Authorization"], "Bot {value}");
         assert_eq!(wire["headers"]["X-Key"], "{value}");
+    }
+
+    #[test]
+    fn secret_binding_accepts_a_name_without_inline_fields() {
+        let js = js_options_with_secrets(vec![serde_json::json!({"secret": "shared"})]);
+        let entries = CreateBoxOptions::try_from(js).unwrap().secrets;
+        assert_eq!(
+            serde_json::to_value(entries).unwrap(),
+            serde_json::json!([{"secret": "shared"}])
+        );
+    }
+
+    #[test]
+    fn secret_binding_rejects_ambiguous_and_malformed_entries() {
+        for (entry, expected) in [
+            (
+                serde_json::json!({"secret": 42}),
+                "a named secret takes only a string secret key",
+            ),
+            (
+                serde_json::json!({"secret": "shared", "value": "override"}),
+                "a named secret takes only a string secret key",
+            ),
+            (
+                serde_json::json!({"name": "inline"}),
+                "invalid inline secret",
+            ),
+        ] {
+            let result = CreateBoxOptions::try_from(js_options_with_secrets(vec![entry]));
+            assert!(
+                matches!(result, Err(boxlite::BoxliteError::InvalidArgument(message)) if message == expected)
+            );
+        }
     }
 
     #[test]
@@ -1179,5 +1383,93 @@ mod tests {
             err.to_string()
                 .contains("cannot mix outbound with legacy mode/allowNet")
         );
+    }
+
+    fn js_volume(
+        managed_volume: Option<&str>,
+        host_path: Option<&str>,
+        guest_path: &str,
+        read_only: Option<bool>,
+        sub_path: Option<&str>,
+    ) -> JsVolumeSpec {
+        JsVolumeSpec {
+            managed_volume: managed_volume.map(str::to_string),
+            host_path: host_path.map(str::to_string),
+            guest_path: guest_path.to_string(),
+            read_only,
+            sub_path: sub_path.map(str::to_string),
+        }
+    }
+
+    /// The documented mixed request — a whole managed volume next to a
+    /// `subPath` one — must land entirely in the typed contract: the wire
+    /// rejects requests that fill both lists, so the split encoding could
+    /// never reach the server.
+    #[test]
+    fn mixed_managed_volumes_all_reach_the_typed_contract() {
+        let (volumes, mounts) = split_js_volumes(vec![
+            js_volume(Some("my-data"), None, "/data", None, None),
+            js_volume(
+                Some("vol_01K2EXAMPLE"),
+                None,
+                "/workspace",
+                Some(true),
+                Some("team/backend"),
+            ),
+        ])
+        .expect("mixed managed volumes should convert");
+
+        assert!(volumes.is_empty(), "volumes = {volumes:?}");
+        assert_eq!(mounts.len(), 2, "mounts = {mounts:?}");
+        assert_eq!(mounts[0].source.as_deref(), Some("my-data"));
+        assert_eq!(mounts[0].target, "/data");
+        assert!(!mounts[0].read_only);
+        assert_eq!(mounts[0].sub_path, None);
+        assert_eq!(mounts[1].source.as_deref(), Some("vol_01K2EXAMPLE"));
+        assert_eq!(mounts[1].target, "/workspace");
+        assert!(mounts[1].read_only);
+        assert_eq!(mounts[1].sub_path.as_deref(), Some("team/backend"));
+    }
+
+    /// A host bind in a typed request keeps its path as a bind mount source:
+    /// the bind type is the typed contract's spelling for host paths.
+    #[test]
+    fn host_bind_in_a_typed_request_stays_a_bind() {
+        let (volumes, mounts) = split_js_volumes(vec![
+            js_volume(Some("workspace"), None, "/workspace", None, Some("nested")),
+            js_volume(None, Some("/host/config"), "/etc/app/config", None, None),
+        ])
+        .expect("host bind next to a typed mount should convert");
+
+        assert!(volumes.is_empty(), "volumes = {volumes:?}");
+        assert_eq!(mounts.len(), 2, "mounts = {mounts:?}");
+        assert_eq!(mounts[0].source.as_deref(), Some("workspace"));
+        assert_eq!(mounts[0].sub_path.as_deref(), Some("nested"));
+        assert_eq!(mounts[1].source.as_deref(), Some("/host/config"));
+        assert_eq!(mounts[1].target, "/etc/app/config");
+        assert_eq!(mounts[1].sub_path, None);
+    }
+
+    /// Without a typed entry the legacy `volumes` list stays untouched — the
+    /// promotion must not rewrite requests that never needed it.
+    #[test]
+    fn request_without_typed_entries_stays_on_volumes() {
+        let (volumes, mounts) = split_js_volumes(vec![
+            js_volume(Some("my-data"), None, "/data", None, None),
+            js_volume(
+                None,
+                Some("/host/config"),
+                "/etc/app/config",
+                Some(true),
+                None,
+            ),
+        ])
+        .expect("legacy volumes should convert");
+
+        assert!(mounts.is_empty(), "mounts = {mounts:?}");
+        assert_eq!(volumes.len(), 2, "volumes = {volumes:?}");
+        assert_eq!(volumes[0].managed_volume.as_deref(), Some("my-data"));
+        assert_eq!(volumes[1].host_path, "/host/config");
+        assert!(volumes[1].read_only);
     }
 }

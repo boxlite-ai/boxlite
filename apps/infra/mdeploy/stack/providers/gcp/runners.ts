@@ -31,6 +31,12 @@
  * one with it would take every box running on it.
  */
 
+import { randomUUID } from 'node:crypto'
+import {
+  checkSecretFetchEnrollment,
+  ENROLLED_RUNNER_POLICY,
+  SECRET_FETCH_INSTANCE_ID,
+} from '../../runner-enrollment.ts'
 import type { Placement } from '../../network.ts'
 import type { RunnerProvider, RunnerRequest, Runners } from '../../runners.ts'
 import { RUNNER_PORT, RUNNER_TOKEN_VARIABLE, runnerDataDiskNameFor, runnerPolicyBatches } from '../../runners.ts'
@@ -42,6 +48,7 @@ import {
   registrationPayload,
 } from '../../runner-registration.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
+import { thpDeployment } from '../../runner-thp.ts'
 import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
 import { splitSecretRef } from './secret-env.ts'
 import { volumeConditionFor } from './storage.ts'
@@ -162,8 +169,11 @@ export const runnerLabelValue = (controlPlaneRunnerName: string): string =>
  * boot the service account's grants may not have propagated, and a host that
  * gave up would run without the credentials it needs rather than not run.
  */
-const startWrapper = (secrets: { name: string; secret: string; version: string }[]): BootPlatform['startWrapper'] =>
-  secrets.length === 0
+const startWrapper = (
+  secrets: { name: string; secret: string; version: string }[],
+  requireEnrollment: boolean,
+): BootPlatform['startWrapper'] =>
+  secrets.length === 0 && !requireEnrollment
     ? null
     : {
         path: '/usr/local/bin/boxlite-runner-start.sh',
@@ -173,6 +183,7 @@ cat > /usr/local/bin/boxlite-runner-start.sh << 'STARTWRAP'
 # Re-fetch every secret on each start, so a rotation needs a restart rather
 # than a redeploy. Fail-closed: a host that cannot read one does not start.
 set -o pipefail
+${requireEnrollment ? checkSecretFetchEnrollment : ''}
 fetch() {
   local name="$1" secret="$2" version="$3" value=""
   for attempt in 1 2 3 4 5; do
@@ -207,6 +218,28 @@ chmod +x /usr/local/bin/boxlite-runner-start.sh
  */
 const VOLUME_BACKEND = 'gcs'
 
+/** Only `"1"` enables `KRUN_USE_THP` in `bwrap.rs`; keep step ordering consistent with runtime opt-in. */
+const isThpOptInEnabled = (raw?: string): boolean => {
+  if (raw === undefined || raw === '') return false
+  if (typeof raw !== 'string') {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  const value = (parsed as Record<string, unknown>).KRUN_USE_THP
+  if (value !== undefined && typeof value !== 'string') {
+    throw new Error('BOXLITE_RUNNER_ENV requires valid environment names and single-line string values')
+  }
+  return value === '1'
+}
+
 export const gcpRunnerProvider =
   ({
     project,
@@ -239,6 +272,7 @@ export const gcpRunnerProvider =
         'GCP runner labels must be unique; DEFAULT_RUNNER_NAME overlaps another runner after normalization',
       )
     }
+    const thp = thpDeployment()
     const platform: BootPlatform = {
       // Google's metadata server. `Metadata-Flavor` is what distinguishes a
       // real request from a browser that wandered onto the address.
@@ -246,8 +280,8 @@ export const gcpRunnerProvider =
       installVolumeMount: `# gcsfuse, which is what mounts a box volume here.
 curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
 echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt gcsfuse-noble main" > /etc/apt/sources.list.d/gcsfuse.list
-apt-get update
-apt-get install -y gcsfuse`,
+apt_with_lock_retry update
+apt_with_lock_retry install -y gcsfuse`,
       /*
        * What `scripts/deploy/gcp/setup-kvm.sh` does, made part of the boot.
        *
@@ -267,6 +301,7 @@ udevadm control --reload-rules
 udevadm trigger --name-match=kvm || true`,
       // Box state on a disk of its own: see `renderDataDiskMount`.
       prepareHome: PREPARE_HOME,
+      prepareThp: thp.install,
       startWrapper: null,
       unitEnvironment: {
         /*
@@ -445,6 +480,7 @@ udevadm trigger --name-match=kvm || true`,
         return renderRunnerBoot({
           apiUrl: apiUrl as string,
           otlpUrl: otlpUrl as string,
+          reservedEnvironment: request.deploySecretFetch ? ['SECRET_SERVER_URL', SECRET_FETCH_INSTANCE_ID] : [],
           // Plain strings: the binary comes from the checkout, not from another
           // resource, so there is nothing here to resolve.
           binary: request.binary,
@@ -473,7 +509,7 @@ udevadm trigger --name-match=kvm || true`,
             // store delivered. Every host but the first has its own.
             [RUNNER_TOKEN_VARIABLE]: hostToken as string,
           },
-          platform: { ...platform, startWrapper: startWrapper(secrets) },
+          platform: { ...platform, startWrapper: startWrapper(secrets, Boolean(request.deploySecretFetch)) },
         })
       })
 
@@ -589,6 +625,86 @@ udevadm trigger --name-match=kvm || true`,
     })
 
     /*
+     * The rows the API will not seed.
+     *
+     * Only when there are any: a single-host fleet is complete the moment the
+     * API is up, and creating a command for it would run a script that has
+     * nothing to do on every deploy. `triggers` is what keeps this from
+     * re-running otherwise — the API's address and the payload are the only two
+     * inputs that change the answer.
+     */
+    const extras = extraRunnersOf(assignments)
+    const registered = [...instances, ...dependsOn]
+    if (extras.length > 0) {
+      const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
+        registrationPayload({ runners: extras, tokens: tokens as string[] }),
+      )
+      const registration = new command.local.Command(
+        'RegisterExtraRunners',
+        {
+          // A local command runs from the engine's own cwd, so the directory
+          // has to be given. Derived rather than read from `$cli`, which only
+          // SST defines — see `runner-registration.ts`.
+          dir: registrationDir(),
+          create: REGISTER_RUNNERS_COMMAND,
+          update: REGISTER_RUNNERS_COMMAND,
+          environment: {
+            REGISTRATION_CLOUD: 'gcp',
+            API_URL: request.apiUrl,
+            // Sealed in state rather than handed over plain. `local.Command`
+            // marks nothing on this resource secret, so an admin-scoped
+            // control-plane key would otherwise be readable in the checkpoint
+            // by anyone who can read the stage's state bucket.
+            ADMIN_API_KEY: $util.secret(adminApiKey),
+            REGION_ID: regionId,
+            RUNNERS: payload,
+          },
+          // Every input that changes the answer, and nothing secret: the
+          // payload carries the tokens, so it is named here by the ids of the
+          // resources that mint them rather than by its own value.
+          triggers: [
+            request.apiUrl,
+            extras.map((extra) => extra.slot.controlPlaneRunnerName).join(','),
+          ],
+        },
+        // After the hosts exist and after the API answers: the script waits on
+        // /api/health, but a row created before its host is a row nothing holds.
+        { dependsOn: [...instances, ...dependsOn] },
+      )
+      registered.push(registration)
+    }
+
+    let fetchUrl = request.environment.SECRET_SERVER_URL
+    let enrolledIds: $util.Output<string[]> | undefined
+    if (request.deploySecretFetch) {
+      // Full apply reads both live identities: a same-name VM or its API row may have been replaced.
+      // A managed command keeps API calls out of previews and untargeted component updates.
+      const lookup = 'node scripts/resolve-gcp-runner-registry.mjs'
+      const identities = assignments.map(({ slot, token }) => ({
+        name: slot.controlPlaneRunnerName,
+        token,
+        vmName: slot.nameTag,
+      }))
+      const registry = new command.local.Command(
+        'SecretServerRunnerRegistry',
+        {
+          dir: registrationDir(),
+          create: lookup,
+          update: lookup,
+          triggers: [randomUUID()],
+          logging: 'none',
+          addPreviousOutputInEnv: false,
+          environment: { API_URL: request.apiUrl, GCP_PROJECT: project, GCP_ZONE: zone },
+          stdin: $util.secret($jsonStringify(identities)),
+        },
+        { dependsOn: registered },
+      )
+      const fetch = request.deploySecretFetch(registry.stdout)
+      fetchUrl = fetch.url
+      enrolledIds = fetch.enrolledInstanceIds
+    }
+
+    /*
      * How a new binary reaches the hosts above, which the boot script cannot.
      *
      * `metadataStartupScript` is fixed at create and the instance
@@ -614,13 +730,17 @@ udevadm trigger --name-match=kvm || true`,
       request.otlpUrl,
       request.registryProxyHost ?? '',
       request.environment.BOXLITE_RUNNER_ENV ?? '',
-    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv]) =>
+      fetchUrl ?? null,
+      enrolledIds ?? null,
+    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl, secretFetchInstanceIds]) =>
       renderUnitEnvironmentPolicyScripts({
         apiUrl: apiUrl as string,
         otlpUrl: otlpUrl as string,
         volumeBackend: VOLUME_BACKEND,
         registryProxyHost: (proxyHost as string) || null,
         runnerEnv: runnerEnv as string,
+        secretServerUrl,
+        secretFetchInstanceIds,
         // The disks the control plane grows online are named here and
         // nowhere else: the policy derives each host's from the same
         // function the disk resource below creates under, so a grant or a
@@ -638,11 +758,48 @@ udevadm trigger --name-match=kvm || true`,
       validate: unitEnvPolicy.apply((rendered: { validate: string }) => rendered.validate),
       enforce: unitEnvPolicy.apply((rendered: { enforce: string }) => rendered.enforce),
     }
+    const environmentStep = {
+      id: 'converge-unit-environment',
+      exec: {
+        validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
+        enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
+      },
+    }
     const scripts = renderPolicyScripts({
       identity: request.binary.identity,
       binary: request.binary,
       port: RUNNER_PORT,
+      requireServingVersion: Boolean(request.deploySecretFetch),
     })
+    const thpStep = {
+      id: 'configure-thp',
+      exec: {
+        validate: { interpreter: 'NONE', script: thp.policyScripts.validate },
+        enforce: { interpreter: 'NONE', script: thp.policyScripts.enforce },
+      },
+    }
+    const swapBinaryStep = {
+      id: 'swap-binary',
+      exec: {
+        validate: { interpreter: 'NONE', script: scripts.validate },
+        enforce: { interpreter: 'NONE', script: scripts.enforce },
+      },
+    }
+    const thpOptIn = $resolve([request.environment.BOXLITE_RUNNER_ENV ?? '']).apply(([runnerEnv]) =>
+      isThpOptInEnabled(runnerEnv as string | undefined),
+    )
+    // Gate KRUN_USE_THP=1 activation on host THP convergence. When disabled,
+    // opt-out, unrelated environment updates, and enrolled swap-binary complete
+    // before configure-thp on the current host, while a configure-thp failure
+    // still leaves that policy non-compliant: runner:update polls canary
+    // compliance for 900s and stops before the fleet assignment until repaired,
+    // whereas mdeploy only awaits the canary assignment rollout LRO.
+    const enrolledResources = thpOptIn.apply((optIn: boolean) =>
+      optIn ? [thpStep, environmentStep, swapBinaryStep] : [environmentStep, swapBinaryStep, thpStep],
+    )
+    const unitEnvResources = thpOptIn.apply((optIn: boolean) =>
+      optIn ? [thpStep, environmentStep] : [environmentStep, thpStep],
+    )
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
@@ -662,19 +819,12 @@ udevadm trigger --name-match=kvm || true`,
           },
           osPolicies: [
             {
-              id: 'runner-binary',
+              id: request.deploySecretFetch ? ENROLLED_RUNNER_POLICY : 'runner-binary',
               mode: 'ENFORCEMENT',
               resourceGroups: [
                 {
-                  resources: [
-                    {
-                      id: 'swap-binary',
-                      exec: {
-                        validate: { interpreter: 'NONE', script: scripts.validate },
-                        enforce: { interpreter: 'NONE', script: scripts.enforce },
-                      },
-                    },
-                  ],
+                  // OS Config applies resources within a group in order.
+                  resources: request.deploySecretFetch ? enrolledResources : [swapBinaryStep],
                 },
               ],
             },
@@ -692,25 +842,15 @@ udevadm trigger --name-match=kvm || true`,
                 },
               ],
             },
-            // The binary and environment policies can restart the runner; the NFS package
-            // is independent so a current binary cannot skip installation on an older host.
-            {
-              id: 'runner-unit-env',
-              mode: 'ENFORCEMENT',
-              resourceGroups: [
-                {
-                  resources: [
-                    {
-                      id: 'converge-unit-environment',
-                      exec: {
-                        validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
-                        enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
-                      },
-                    },
-                  ],
-                },
-              ],
-            },
+            ...(request.deploySecretFetch
+              ? []
+              : [
+                  {
+                    id: 'runner-unit-env',
+                    mode: 'ENFORCEMENT',
+                    resourceGroups: [{ resources: unitEnvResources }],
+                  },
+                ]),
           ],
           rollout: batch.rollout,
           skipAwaitRollout: false,
@@ -720,53 +860,6 @@ udevadm trigger --name-match=kvm || true`,
           dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
           customTimeouts: { create: '40m', update: '40m' },
         },
-      )
-    }
-
-    /*
-     * The rows the API will not seed.
-     *
-     * Only when there are any: a single-host fleet is complete the moment the
-     * API is up, and creating a command for it would run a script that has
-     * nothing to do on every deploy. `triggers` is what keeps this from
-     * re-running otherwise — the API's address and the payload are the only two
-     * inputs that change the answer.
-     */
-    const extras = extraRunnersOf(assignments)
-    if (extras.length > 0) {
-      const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
-        registrationPayload({ runners: extras, tokens: tokens as string[] }),
-      )
-      new command.local.Command(
-        'RegisterExtraRunners',
-        {
-          // A local command runs from the engine's own cwd, so the directory
-          // has to be given. Derived rather than read from `$cli`, which only
-          // SST defines — see `runner-registration.ts`.
-          dir: registrationDir(),
-          create: REGISTER_RUNNERS_COMMAND,
-          update: REGISTER_RUNNERS_COMMAND,
-          environment: {
-            API_URL: request.apiUrl,
-            // Sealed in state rather than handed over plain. `local.Command`
-            // marks nothing on this resource secret, so an admin-scoped
-            // control-plane key would otherwise be readable in the checkpoint
-            // by anyone who can read the stage's state bucket.
-            ADMIN_API_KEY: $util.secret(adminApiKey),
-            REGION_ID: regionId,
-            RUNNERS: payload,
-          },
-          // Every input that changes the answer, and nothing secret: the
-          // payload carries the tokens, so it is named here by the ids of the
-          // resources that mint them rather than by its own value.
-          triggers: [
-            request.apiUrl,
-            extras.map((extra) => extra.slot.controlPlaneRunnerName).join(','),
-          ],
-        },
-        // After the hosts exist and after the API answers: the script waits on
-        // /api/health, but a row created before its host is a row nothing holds.
-        { dependsOn: [...instances, ...dependsOn] },
       )
     }
 

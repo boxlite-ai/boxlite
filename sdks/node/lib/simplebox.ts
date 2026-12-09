@@ -10,7 +10,7 @@ import type { SocketAddress as NativeSocketAddress } from "node:net";
  */
 
 import type { CopyOptions } from "./copy.js";
-import type { ExecResult } from "./exec.js";
+import type { ExecOptions, ExecResult } from "./exec.js";
 import { getJsBoxlite } from "./native.js";
 import type { Agents } from "./agents.js";
 import type {
@@ -22,6 +22,7 @@ import type {
   JsSshCaConfig,
   JsSshConfig,
   JsSshStatus,
+  MountHandle,
   JsVolumeSpec,
   NativeBoxConnection,
   NativeBoxTunnel,
@@ -339,7 +340,7 @@ export interface SimpleBoxOptions {
   network?: NetworkSpec;
 
   /** Secrets to inject into outbound HTTPS requests. */
-  secrets?: Secret[];
+  secrets?: (Secret | { secret: string })[];
 
   /**
    * Override image ENTRYPOINT directive.
@@ -621,6 +622,12 @@ export class SimpleBox {
     };
   }
 
+  /** Access the existing box's runtime mounts without starting it. */
+  get mount(): MountHandle {
+    if (!this._box) throw new Error("Box has not been created");
+    return this._box.mount;
+  }
+
   protected _runtime: BoxRuntime;
   protected _box: BoxLike | null = null;
   protected _boxPromise: Promise<BoxLike> | null = null;
@@ -824,6 +831,53 @@ export class SimpleBox {
     return box.info();
   }
 
+  private _parseExecArgs<TOptions extends object>(
+    argsOrFirstArg?: string | string[],
+    envOrSecondArg?: Record<string, string> | string,
+    optionsOrThirdArg?: TOptions | string,
+    restArgs: string[] = [],
+  ): {
+    args: string[];
+    envArray: Array<[string, string]> | undefined;
+    options: TOptions | undefined;
+  } {
+    let args: string[];
+    let env: Record<string, string> | undefined;
+    let options: TOptions | undefined;
+
+    if (Array.isArray(argsOrFirstArg)) {
+      args = [...argsOrFirstArg];
+      env = envOrSecondArg as Record<string, string> | undefined;
+      if (optionsOrThirdArg && typeof optionsOrThirdArg === "object") {
+        options = optionsOrThirdArg as TOptions;
+      }
+    } else {
+      const allArgs: unknown[] = [
+        argsOrFirstArg,
+        envOrSecondArg,
+        optionsOrThirdArg,
+        ...restArgs,
+      ].filter((a) => a !== undefined);
+
+      const lastArg = allArgs[allArgs.length - 1];
+      if (lastArg && typeof lastArg === "object" && !Array.isArray(lastArg)) {
+        env = lastArg as Record<string, string>;
+        args = allArgs
+          .slice(0, -1)
+          .filter((a): a is string => typeof a === "string");
+      } else {
+        env = undefined;
+        args = allArgs.filter((a): a is string => typeof a === "string");
+      }
+    }
+
+    const envArray = env
+      ? Object.entries(env).map(([k, v]) => [k, v] as [string, string])
+      : undefined;
+
+    return { args, envArray, options };
+  }
+
   /**
    * Execute a command in the box and collect the output.
    *
@@ -857,73 +911,56 @@ export class SimpleBox {
   async exec(
     cmd: string,
     args: string[],
-    env: Record<string, string>,
-  ): Promise<ExecResult>;
-  async exec(
-    cmd: string,
-    args: string[],
-    env: Record<string, string> | undefined,
-    options?: { cwd?: string; user?: string; timeoutSecs?: number },
+    env?: Record<string, string>,
+    options?: ExecOptions,
   ): Promise<ExecResult>;
   async exec(
     cmd: string,
     argsOrFirstArg?: string | string[],
     envOrSecondArg?: Record<string, string> | string,
-    optionsOrThirdArg?:
-      { cwd?: string; user?: string; timeoutSecs?: number } | string,
+    optionsOrThirdArg?: ExecOptions | string,
     ...restArgs: string[]
   ): Promise<ExecResult> {
-    // Parse overloaded arguments
-    let args: string[];
-    let env: Record<string, string> | undefined;
-    let cwd: string | undefined;
-    let user: string | undefined;
-    let timeoutSecs: number | undefined;
+    const { args, envArray, options } = this._parseExecArgs<ExecOptions>(
+      argsOrFirstArg,
+      envOrSecondArg,
+      optionsOrThirdArg,
+      restArgs,
+    );
+    const user = options?.user;
+    const timeoutSecs = options?.timeoutSecs;
+    const cwd = options?.cwd;
+    const sync = options?.sync ?? false;
+    const maxOutputBytes = options?.maxOutputBytes;
 
-    if (Array.isArray(argsOrFirstArg)) {
-      // exec(cmd, args[], env?, options?)
-      args = argsOrFirstArg;
-      env = envOrSecondArg as Record<string, string> | undefined;
-      if (optionsOrThirdArg && typeof optionsOrThirdArg === "object") {
-        const opts = optionsOrThirdArg as {
-          cwd?: string;
-          user?: string;
-          timeoutSecs?: number;
-        };
-        cwd = opts.cwd;
-        user = opts.user;
-        timeoutSecs = opts.timeoutSecs;
-      }
-    } else {
-      // exec(cmd, ...args, env?)
-      // Collect all arguments
-      const allArgs: unknown[] = [
-        argsOrFirstArg,
-        envOrSecondArg,
-        optionsOrThirdArg,
-        ...restArgs,
-      ].filter((a) => a !== undefined);
-
-      // Check if last arg is env object (before filtering to strings)
-      const lastArg = allArgs[allArgs.length - 1];
-      if (lastArg && typeof lastArg === "object" && !Array.isArray(lastArg)) {
-        env = lastArg as Record<string, string>;
-        args = allArgs
-          .slice(0, -1)
-          .filter((a): a is string => typeof a === "string");
-      } else {
-        env = undefined;
-        args = allArgs.filter((a): a is string => typeof a === "string");
-      }
+    if (!sync && maxOutputBytes !== undefined) {
+      throw new Error("maxOutputBytes requires sync: true");
     }
 
-    // Convert env to array of tuples
-    const envArray = env
-      ? Object.entries(env).map(([k, v]) => [k, v] as [string, string])
-      : undefined;
-
-    // Ensure box is created, then execute via Rust (returns Execution)
+    // Ensure box is created, then execute via Rust
     const box = await this._ensureBox();
+    if (sync) {
+      const res = await box.execSync(
+        cmd,
+        args,
+        envArray,
+        user,
+        timeoutSecs,
+        cwd,
+        maxOutputBytes,
+      );
+      return {
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        stdoutTruncated: res.stdoutTruncated,
+        stderrTruncated: res.stderrTruncated,
+        ...(res.errorMessage !== undefined
+          ? { errorMessage: res.errorMessage }
+          : {}),
+      };
+    }
+
     const execution = await box.exec(
       cmd,
       args,

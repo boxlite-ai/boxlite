@@ -10,7 +10,10 @@ import { recordWelcomeCompletion, type FirstRunWelcome, type FirstRunUseCase } f
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { setLocalStorageItem } from '@/lib/local-storage'
 
-export function useWelcomeOnboarding(initial: FirstRunWelcome) {
+export function useWelcomeOnboarding(
+  initial: FirstRunWelcome,
+  onUseCaseSaved?: (organizationId: string, useCase: FirstRunUseCase) => void,
+) {
   const api = useApi()
   const { selectedOrganization } = useSelectedOrganization()
   const { refreshOrganizations } = useOrganizations()
@@ -50,6 +53,11 @@ export function useWelcomeOnboarding(initial: FirstRunWelcome) {
       }
       await api.saveOrganizationOnboarding(organizationId, { useCase: payload.useCase, note: payload.note.trim() })
       active.signal.throwIfAborted()
+      try {
+        onUseCaseSaved?.(organizationId, payload.useCase)
+      } catch {
+        // The completed save continues even if reporting fails.
+      }
       client.setQueryData(['organization-onboarding', organizationId], {
         useCase: payload.useCase,
         note: payload.note.trim(),

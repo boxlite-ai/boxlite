@@ -22,6 +22,7 @@ type recoveryNative struct {
 	current       *NativeBox
 	importErr     error
 	commitThenErr bool
+	importState   string
 	removes       int
 	imports       int
 	candidates    map[string]*NativeBox
@@ -99,7 +100,11 @@ func (n *recoveryNative) Import(ctx context.Context, source *DownloadedArchive, 
 	if n.importErr != nil && !n.commitThenErr {
 		return "", n.importErr
 	}
-	candidate := &NativeBox{ID: uuid.NewString(), State: "stopped"}
+	state := n.importState
+	if state == "" {
+		state = "stopped"
+	}
+	candidate := &NativeBox{ID: uuid.NewString(), State: state}
 	n.candidates[name] = candidate
 	if n.current == nil {
 		n.current = candidate
@@ -119,6 +124,120 @@ func recoveryHarness(t *testing.T) (Restorer, RestoreRequest, *recoveryNative, *
 	operations := Operations{Root: filepath.Join(t.TempDir(), "operations")}
 	native.operations, native.target = operations, target
 	return Restorer{Operations: operations, Artifacts: artifacts, Store: store, Backend: native}, request, native, store
+}
+
+func TestCheckpointRestoreKindValidation(t *testing.T) {
+	_, request, _, _ := recoveryHarness(t)
+	zero, negative := int64(0), int64(-1)
+	for _, tc := range []struct {
+		kind, archiveKind string
+		size              *int64
+		valid             bool
+	}{
+		{"", "", nil, true},
+		{KindDisk, "", nil, true},
+		{KindFull, KindFull, &zero, true},
+		{"", KindFull, &zero, true},
+		{"invalid", "", nil, false},
+		{"", "invalid", nil, false},
+		{KindDisk, KindFull, &zero, false},
+		{KindFull, KindDisk, nil, false},
+		{KindFull, "", nil, false},
+		{KindFull, KindFull, nil, false},
+		{KindFull, KindFull, &negative, false},
+		{"", KindDisk, &zero, false},
+	} {
+		request.Kind, request.Archive.Kind, request.Archive.MemorySizeBytes = tc.kind, tc.archiveKind, tc.size
+		if err := request.validate(); (err == nil) != tc.valid {
+			t.Errorf("validate(%+v): %v", tc, err)
+		}
+	}
+}
+
+func TestCheckpointRestoreRejectsConfiguredCandidateAndPredecessor(t *testing.T) {
+	t.Run("candidate after lost receipt", func(t *testing.T) {
+		r, request, native, _ := recoveryHarness(t)
+		predecessor := native.current.ID
+		native.importState, native.commitThenErr = "configured", true
+		native.importErr = errors.New("lost import receipt")
+		if _, err := r.Restore(t.Context(), request, uuid.NewString()); !errors.Is(err, native.importErr) {
+			t.Fatalf("expected first attempt to lose the import receipt, got %v", err)
+		}
+		if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil || err.Error() != "checkpoint import returned an invalid native identity" {
+			t.Fatalf("expected retry to reject the configured candidate, got %v", err)
+		}
+		published, err := r.Operations.Resolve(request.Target)
+		if err != nil || published != request.Target {
+			t.Fatalf("retry changed the public mapping: %q, %v", published, err)
+		}
+		if native.imports != 1 || native.removes != 0 || native.current == nil || native.current.ID != predecessor {
+			t.Fatal("retry reimported the candidate or removed the predecessor")
+		}
+	})
+	t.Run("recovery predecessor", func(t *testing.T) {
+		r, request, native, _ := recoveryHarness(t)
+		predecessor := native.current
+		predecessor.State = "configured"
+		if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil || err.Error() != "checkpoint recovery requires a stopped or failed target" {
+			t.Fatalf("expected recovery to reject the configured predecessor, got %v", err)
+		}
+		if native.imports != 0 || native.removes != 0 || native.current != predecessor {
+			t.Fatal("recovery imported a candidate or removed the predecessor")
+		}
+	})
+}
+
+func TestCheckpointRestoreRetryNormalizesDiskKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name, firstKind, retryKind string
+	}{
+		{"legacy to explicit disk", "", KindDisk},
+		{"explicit disk to legacy", KindDisk, ""},
+		{"disk to full", KindDisk, KindFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, request, native, _ := recoveryHarness(t)
+			request.Kind, request.Archive.Kind = tc.firstKind, tc.firstKind
+			first, err := r.Restore(t.Context(), request, uuid.NewString())
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := request
+			retry.Kind, retry.Archive.Kind = tc.retryKind, tc.retryKind
+			if tc.retryKind == KindFull {
+				zero := int64(0)
+				retry.Archive.MemorySizeBytes = &zero
+			}
+			got, err := r.Restore(t.Context(), retry, uuid.NewString())
+			if tc.retryKind == KindFull {
+				if err == nil || err.Error() != "checkpoint operation changed or was invalidated" {
+					t.Fatalf("retry changing disk to full: got %+v, %v", got, err)
+				}
+			} else if err != nil || got != first {
+				t.Fatalf("retry: got %+v, %v; want original result %+v", got, err, first)
+			}
+			if native.imports != 1 || native.removes != 1 {
+				t.Fatalf("retry repeated native work: %d imports, %d removals", native.imports, native.removes)
+			}
+		})
+	}
+}
+
+func TestCheckpointRestoreFullRetryComparesMemorySizeByValue(t *testing.T) {
+	r, request, native, _ := recoveryHarness(t)
+	size := int64(4096)
+	request.Kind, request.Archive.Kind, request.Archive.MemorySizeBytes = KindFull, KindFull, &size
+	native.importErr = errors.New("transient import failure")
+	if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil {
+		t.Fatal("expected transient import failure")
+	}
+	retry := request
+	sameSize := int64(4096)
+	retry.Archive.MemorySizeBytes = &sameSize
+	native.importErr = nil
+	if _, err := r.Restore(t.Context(), retry, uuid.NewString()); err != nil {
+		t.Fatalf("full checkpoint retry with equal memorySizeBytes failed: %v", err)
+	}
 }
 
 func TestCheckpointRestoreImportFailurePreservesPredecessor(t *testing.T) {
