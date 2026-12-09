@@ -165,7 +165,7 @@ the in-process TTL caches under `pkg/cache/`.
    boxlite-core would — `BOXLITE_HOME_DIR`, else `$BOXLITE_HOME`, else
    `.boxlite` under `$HOME` (or the passwd home when `$HOME` is unset) —
    passes it to core explicitly, and exposes it as `HomeDir()`, so the
-   rest of the runner (migration staging under `<home>/migrate`) reads the
+   rest of the runner (checkpoint staging under `<home>/work/checkpoints`) reads the
    same directory as the runtime.
 2. **Service singletons** are constructed and stashed on the
    `runner.GetInstance(...)` global: `BoxService`, `BackupInfoCache`,
@@ -1087,8 +1087,18 @@ The accepted checkpoint job continues waiting for native export after caller
 cancellation. An upload retains its archive until the API acknowledges its
 terminal job status; a rejected callback leaves it for replay. Cleanup removes
 the large archive while retaining a small record that prevents a late export
-job from capturing the changed source again. These rules apply to checkpoint
-jobs; the migration job sequence keeps its existing export/upload contract.
+job from capturing the changed source again.
+
+During a drain, `EXPORT_BOX` captures and uploads the stopped disk in one
+migration job. Its receipt includes the source native ID.
+
+`IMPORT_BOX` uses
+the checkpoint restore journal in create mode and returns the operation ID,
+sequence and target native ID. Both jobs require the `checkpoint-migration`
+poll capability.
+
+The source retains its archive until migration cleanup. A
+rollback fences delayed exports and imports before removing their artifacts.
 
 Checkpoint downloads stay under the fixed
 `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private

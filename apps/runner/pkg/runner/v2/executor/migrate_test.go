@@ -8,6 +8,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,14 +22,15 @@ import (
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/storage"
+	"github.com/google/uuid"
 )
 
 const (
-	testBoxId   = "box-1"
-	testJobId   = "job-1"
-	testArcPath = "migrate/box-1/job-1.boxlite"
+	testBoxId = "box-1"
+	testJobId = "job-1"
 )
 
 // --- fakes -------------------------------------------------------------------
@@ -237,11 +239,11 @@ func newHarness(t *testing.T, configure func(*harness)) *harness {
 	clientConfig.Servers = apiclient.ServerConfigurations{{URL: server.URL}}
 
 	h.executor = &Executor{
-		reportCtx:      reportCtx,
-		log:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		client:         apiclient.NewAPIClient(clientConfig),
-		backend:        h.backend,
-		migrateWorkDir: h.workDir,
+		reportCtx:         reportCtx,
+		log:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		client:            apiclient.NewAPIClient(clientConfig),
+		backend:           h.backend,
+		checkpointWorkDir: filepath.Join(h.workDir, "checkpoints"),
 	}
 	// Assigned only when set, so a test that drops the store leaves the executor
 	// holding a nil interface rather than a typed nil the guard would miss.
@@ -264,18 +266,6 @@ func (h *harness) lastReport(t *testing.T) reportedStatus {
 	return h.reported[0]
 }
 
-func migrateJob(jobType apiclient.JobType, payload string) *apiclient.Job {
-	job := apiclient.NewJob(testJobId, jobType, apiclient.JOBSTATUS_IN_PROGRESS, "box", testBoxId, "2026-01-01T00:00:00Z")
-	if payload != "" {
-		job.Payload = &payload
-	}
-	return job
-}
-
-func arcPathPayload() string {
-	return fmt.Sprintf(`{"arcPath":%q}`, testArcPath)
-}
-
 func assertCompleted(t *testing.T, report reportedStatus) {
 	t.Helper()
 
@@ -287,222 +277,95 @@ func assertCompleted(t *testing.T, report reportedStatus) {
 	}
 }
 
-func assertFailedWith(t *testing.T, report reportedStatus, wantErrorFragment string) {
-	t.Helper()
-
-	if report.body.Status != apiclient.JOBSTATUS_FAILED {
-		t.Fatalf("status = %s, want FAILED", report.body.Status)
-	}
-	if report.body.ErrorMessage == nil {
-		t.Fatal("FAILED status reported without an errorMessage")
-	}
-	if !strings.Contains(*report.body.ErrorMessage, wantErrorFragment) {
-		t.Fatalf("errorMessage = %q, want it to contain %q", *report.body.ErrorMessage, wantErrorFragment)
-	}
+func (b *checkpointBackend) CancelMigration(_ context.Context, req checkpoint.RestoreRequest) error {
+	b.calls.record("cancel:%s", req.OperationID)
+	return nil
+}
+func (b *checkpointBackend) DiscardMigrationSource(_ context.Context, target, native string) error {
+	b.calls.record("discard:%s:%s", target, native)
+	return nil
 }
 
-func assertWorkDirEmpty(t *testing.T, dir string) {
+func migrationJob(t *testing.T, typ apiclient.JobType, payload any) *apiclient.Job {
 	t.Helper()
-
-	leftovers, err := os.ReadDir(dir)
+	job := apiclient.NewJob(uuid.NewString(), typ, apiclient.JOBSTATUS_IN_PROGRESS, "BACKUP", testBoxId, "2026-01-01T00:00:00Z")
+	data, err := json.Marshal(payload)
 	if err != nil {
-		t.Fatalf("read work dir: %v", err)
+		t.Fatal(err)
 	}
-	if len(leftovers) != 0 {
-		t.Fatalf("migration work dir still holds %d file(s); the archive was not cleaned up", len(leftovers))
+	job.SetPayload(string(data))
+	return job
+}
+
+func TestMigrationJobsUseOneSealedCaptureAndDiscardItsNativeDisk(t *testing.T) {
+	h, b, _ := checkpointHarness(t)
+	b.capture = func(ctx context.Context, id, directory, kind string) (checkpoint.CaptureResult, error) {
+		path, err := b.fakeBackend.ExportBox(ctx, id, directory)
+		return checkpoint.CaptureResult{ArchivePath: path, SourceNativeID: "source-native", PinnedImage: "example/app@sha256:" + strings.Repeat("b", 64)}, err
+	}
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ArcPath: "gs://bucket/migrations/one.boxlite", SourceBoxID: testBoxId, Kind: checkpoint.KindDisk}
+	export := migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, ref)
+	h.executor.Execute(t.Context(), export)
+	archive := capturedArtifact(t, h, export)
+	if archive.SourceNativeID != "source-native" || archive.SHA256 == "" || archive.SizeBytes != 7 || string(h.store.uploadedBytes) != "archive" {
+		t.Fatalf("incomplete capture: %+v", archive)
+	}
+	if _, err := h.executor.exportBox(t.Context(), export); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(strings.Join(h.calls.snapshot(), " "), "export:") != 1 {
+		t.Fatal("replay captured the source twice")
+	}
+	discard := migrationJob(t, apiclient.JOBTYPE_DISCARD_EXPORTED_BOX, archive.Reference)
+	h.store.removeErr = errors.New("remote storage unavailable")
+	if _, err := h.executor.discardExportedBox(t.Context(), discard); err == nil || strings.Contains(strings.Join(h.calls.snapshot(), " "), "discard:") {
+		t.Fatal("discard must wait for remote cleanup")
+	}
+	h.store.removeErr = nil
+	if _, err := h.executor.discardExportedBox(t.Context(), discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.calls.snapshot(); got[len(got)-1] != "discard:"+testBoxId+":source-native" {
+		t.Fatal(got)
+	}
+	if _, err := h.executor.exportBox(t.Context(), export); err == nil {
+		t.Fatal("retired export was redelivered")
 	}
 }
 
-// --- EXPORT_BOX --------------------------------------------------------------
-
-func TestExportBoxUploadsArchiveAndReportsArcPath(t *testing.T) {
-	h := newHarness(t, nil)
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_EXPORT_BOX, arcPathPayload()))
-
-	report := h.lastReport(t)
-	assertCompleted(t, report)
-
-	if h.store.uploadedKey != testArcPath {
-		t.Fatalf("uploaded key = %q, want %q", h.store.uploadedKey, testArcPath)
-	}
-	if string(h.store.uploadedBytes) != "archive" {
-		t.Fatalf("uploaded content = %q, want the exported archive", h.store.uploadedBytes)
-	}
-
-	if report.body.ResultMetadata == nil {
-		t.Fatal("EXPORT_BOX reported no resultMetadata; the control plane has no arcPath to record")
-	}
-	var result MigrateArchiveResult
-	if err := json.Unmarshal([]byte(*report.body.ResultMetadata), &result); err != nil {
-		t.Fatalf("resultMetadata is not MigrateArchiveResult JSON: %v", err)
-	}
-	if result.ArcPath != testArcPath {
-		t.Fatalf("resultMetadata.arcPath = %q, want %q", result.ArcPath, testArcPath)
-	}
-
-	assertWorkDirEmpty(t, h.workDir)
-}
-
-func TestExportBoxFailsJobWhenUploadFails(t *testing.T) {
-	h := newHarness(t, func(h *harness) {
-		h.store.uploadErr = fmt.Errorf("bucket unreachable")
-	})
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_EXPORT_BOX, arcPathPayload()))
-
-	assertFailedWith(t, h.lastReport(t), "bucket unreachable")
-	// The archive never reached the store, so nothing may be left claiming disk.
-	assertWorkDirEmpty(t, h.workDir)
-}
-
-func TestExportBoxFailsBeforePackingWhenStoreIsUnconfigured(t *testing.T) {
-	h := newHarness(t, func(h *harness) { h.store = nil })
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_EXPORT_BOX, arcPathPayload()))
-
-	assertFailedWith(t, h.lastReport(t), "archive store is not configured")
-	if calls := h.calls.snapshot(); len(calls) != 0 {
-		t.Fatalf("backend was used despite an unusable object store: %v", calls)
-	}
-}
-
-func TestExportBoxChecksSchemeBeforePacking(t *testing.T) {
-	h := newHarness(t, nil)
-	h.executor.archiveStore = &storage.SchemeArchiveStore{GCS: &storage.GCSArchiveStore{}}
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_EXPORT_BOX, arcPathPayload()))
-	assertFailedWith(t, h.lastReport(t), "S3 archive store is not configured")
-	if calls := h.calls.snapshot(); len(calls) != 0 {
-		t.Fatalf("backend was used without the required scheme: %v", calls)
-	}
-}
-
-func TestExportBoxRejectsJobWithoutArcPath(t *testing.T) {
-	h := newHarness(t, nil)
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{}`))
-
-	assertFailedWith(t, h.lastReport(t), "arcPath is required")
-	if calls := h.calls.snapshot(); len(calls) != 0 {
-		t.Fatalf("backend was used for a job with no archive key: %v", calls)
-	}
-}
-
-// --- IMPORT_BOX --------------------------------------------------------------
-
-func TestImportBoxRestoresBoxFromDownloadedArchive(t *testing.T) {
-	h := newHarness(t, nil)
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_IMPORT_BOX, arcPathPayload()))
-
-	report := h.lastReport(t)
-	assertCompleted(t, report)
-
-	if h.store.downloadedKey != testArcPath {
-		t.Fatalf("downloaded key = %q, want %q", h.store.downloadedKey, testArcPath)
-	}
-	if !h.backend.archivePresentOnImport {
-		t.Fatal("the archive was not on disk when the import ran")
-	}
-	if want := []string{"download:" + testArcPath, "import:" + testBoxId}; !equalCalls(h.calls.snapshot(), want) {
-		t.Fatalf("call order = %v, want %v", h.calls.snapshot(), want)
-	}
-
-	// The target runner is the runner the control plane submitted the job to,
-	// so IMPORT_BOX has nothing of its own to report back.
-	if report.body.ResultMetadata != nil {
-		t.Fatalf("IMPORT_BOX reported resultMetadata %q, want none", *report.body.ResultMetadata)
-	}
-
-	assertWorkDirEmpty(t, h.workDir)
-}
-
-func TestImportBoxDoesNotImportWhenDownloadFails(t *testing.T) {
-	h := newHarness(t, func(h *harness) {
-		h.store.downloadErr = fmt.Errorf("object missing")
-	})
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_IMPORT_BOX, arcPathPayload()))
-
-	assertFailedWith(t, h.lastReport(t), "object missing")
-	if want := []string{"download:" + testArcPath}; !equalCalls(h.calls.snapshot(), want) {
-		t.Fatalf("call order = %v, want %v — an import must not run without an archive", h.calls.snapshot(), want)
-	}
-}
-
-func TestImportBoxRemovesLocalArchiveWhenImportFails(t *testing.T) {
-	h := newHarness(t, func(h *harness) {
-		h.backend.importErr = fmt.Errorf("import rejected")
-	})
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_IMPORT_BOX, arcPathPayload()))
-
-	assertFailedWith(t, h.lastReport(t), "import rejected")
-	assertWorkDirEmpty(t, h.workDir)
-}
-
-// --- ROLLBACK_EXPORT_BOX / ROLLBACK_IMPORT_BOX -------------------------------
-
-func TestRollbackExportBoxRemovesTheArchive(t *testing.T) {
-	h := newHarness(t, nil)
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, arcPathPayload()))
-
-	assertCompleted(t, h.lastReport(t))
-	if want := []string{testArcPath}; !equalCalls(h.store.removedKeys, want) {
-		t.Fatalf("removed keys = %v, want %v", h.store.removedKeys, want)
-	}
-}
-
-func TestRollbackImportBoxDestroysTheShadowBox(t *testing.T) {
-	h := newHarness(t, nil)
-
-	// No payload: the shadow box is addressed by the job's resource id, and the
-	// rollback of an import has no archive of its own to reclaim.
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX, ""))
-
-	assertCompleted(t, h.lastReport(t))
-	if want := []string{"destroy:" + testBoxId}; !equalCalls(h.calls.snapshot(), want) {
-		t.Fatalf("call order = %v, want %v", h.calls.snapshot(), want)
-	}
-}
-
-// --- DISCARD_EXPORTED_BOX ----------------------------------------------------
-
-func TestDiscardExportedBoxRemovesArchiveThenDestroysBox(t *testing.T) {
-	h := newHarness(t, nil)
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_DISCARD_EXPORTED_BOX, arcPathPayload()))
-
-	assertCompleted(t, h.lastReport(t))
-	if want := []string{"remove:" + testArcPath, "destroy:" + testBoxId}; !equalCalls(h.calls.snapshot(), want) {
-		t.Fatalf("call order = %v, want %v", h.calls.snapshot(), want)
-	}
-}
-
-func TestDiscardExportedBoxKeepsBoxWhenArchiveRemovalFails(t *testing.T) {
-	h := newHarness(t, func(h *harness) {
-		h.store.removeErr = fmt.Errorf("bucket unreachable")
-	})
-
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_DISCARD_EXPORTED_BOX, arcPathPayload()))
-
-	assertFailedWith(t, h.lastReport(t), "bucket unreachable")
-	// Destroying the box while the archive is still stranded would leave the
-	// control plane with a key it can no longer tie to a live box.
-	if want := []string{"remove:" + testArcPath}; !equalCalls(h.calls.snapshot(), want) {
-		t.Fatalf("call order = %v, want %v", h.calls.snapshot(), want)
-	}
-}
-
-func equalCalls(got, want []string) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			return false
+func TestMigrationImportPassesOriginalBoxAndOperationToCheckpointRestore(t *testing.T) {
+	h, b, _ := checkpointHarness(t)
+	id := uuid.NewString()
+	req := checkpoint.RestoreRequest{OperationID: id, Sequence: 7, Target: testBoxId, Mode: "create", Archive: checkpoint.Artifact{Reference: checkpoint.Reference{CheckpointID: id, SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/one.boxlite"}}}
+	job := migrationJob(t, apiclient.JOBTYPE_IMPORT_BOX, req)
+	b.restore = func(_ context.Context, r checkpoint.RestoreRequest, attempt string, _ checkpoint.Artifacts, _ storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+		if r.Target != testBoxId || r.OperationID != id || attempt != job.Id || r.Sequence != 7 {
+			t.Fatalf("unexpected request %+v", r)
 		}
+		return checkpoint.RestoreResult{OperationID: r.OperationID, Sequence: r.Sequence, NativeID: "target-native"}, nil
 	}
-	return true
+	result, err := h.executor.importBox(t.Context(), job)
+	if err != nil || result.(checkpoint.RestoreResult).NativeID != "target-native" {
+		t.Fatalf("%v %v", result, err)
+	}
+	if _, err := h.executor.rollbackImportBox(t.Context(), migrationJob(t, apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX, req)); err != nil {
+		t.Fatal(err)
+	}
+	req.Target = "unrelated"
+	if _, err := h.executor.importBox(t.Context(), migrationJob(t, apiclient.JOBTYPE_IMPORT_BOX, req)); err == nil {
+		t.Fatal("accepted wrong target")
+	}
+}
+
+func TestMigrationRollbackFencesExportThatHasNotArrived(t *testing.T) {
+	h, _, _ := checkpointHarness(t)
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/test.boxlite"}
+	job := migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, ref)
+	ref.ExportJobID = job.Id
+	if _, err := h.executor.rollbackExportBox(t.Context(), migrationJob(t, apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, ref)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.executor.exportBox(t.Context(), job); err == nil {
+		t.Fatal("delayed export recreated the archive")
+	}
 }

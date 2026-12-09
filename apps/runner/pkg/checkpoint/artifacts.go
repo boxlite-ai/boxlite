@@ -49,6 +49,7 @@ func (r Reference) NormalizedKind() string {
 
 type Artifact struct {
 	Reference
+	SourceNativeID  string `json:"sourceNativeId,omitempty"`
 	SizeBytes       int64  `json:"sizeBytes"`
 	SHA256          string `json:"sha256"`
 	PinnedImage     string `json:"pinnedImage"`
@@ -71,7 +72,7 @@ func referencesEqual(a, b Reference) bool {
 }
 
 func artifactsEqual(a, b Artifact) bool {
-	if !referencesEqual(a.Reference, b.Reference) || a.SizeBytes != b.SizeBytes || a.SHA256 != b.SHA256 || a.PinnedImage != b.PinnedImage {
+	if a.SourceNativeID != b.SourceNativeID || !referencesEqual(a.Reference, b.Reference) || a.SizeBytes != b.SizeBytes || a.SHA256 != b.SHA256 || a.PinnedImage != b.PinnedImage {
 		return false
 	}
 	if a.MemorySizeBytes == nil || b.MemorySizeBytes == nil {
@@ -83,6 +84,7 @@ func artifactsEqual(a, b Artifact) bool {
 type Artifacts struct{ Root string }
 
 type CaptureResult struct {
+	SourceNativeID  string
 	ArchivePath     string
 	PinnedImage     string
 	MemorySizeBytes *int64
@@ -97,6 +99,9 @@ func (a Artifacts) Export(ctx context.Context, ref Reference, capture Capture) (
 		return Artifact{}, err
 	}
 	defer unlock()
+	if err := checkCaptureActive(directory); err != nil {
+		return Artifact{}, err
+	}
 	if record, err := a.read(directory, ref); err == nil {
 		return record, a.verify(directory, record)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -163,7 +168,7 @@ func (a Artifacts) Export(ctx context.Context, ref Reference, capture Capture) (
 	if err != nil {
 		return Artifact{}, err
 	}
-	record := Artifact{Reference: ref, SizeBytes: size, SHA256: digest, PinnedImage: image, MemorySizeBytes: result.MemorySizeBytes}
+	record := Artifact{Reference: ref, SourceNativeID: result.SourceNativeID, SizeBytes: size, SHA256: digest, PinnedImage: image, MemorySizeBytes: result.MemorySizeBytes}
 	if size == 0 {
 		return Artifact{}, fmt.Errorf("checkpoint archive is empty")
 	}
@@ -181,6 +186,9 @@ func (a Artifacts) Upload(ctx context.Context, expected Artifact, store storage.
 		return Artifact{}, err
 	}
 	defer unlock()
+	if err := checkCaptureActive(directory); err != nil {
+		return Artifact{}, err
+	}
 	record, err := a.read(directory, expected.Reference)
 	if err != nil {
 		return Artifact{}, err
@@ -198,6 +206,64 @@ func (a Artifacts) Upload(ctx context.Context, expected Artifact, store storage.
 		return Artifact{}, err
 	}
 	return record, nil
+}
+
+// RetireMigration serializes cleanup with every export and upload of this
+// capture, including a delivery that reaches the source after rollback.
+func (a Artifacts) RetireMigration(ctx context.Context, ref Reference, store storage.ArchiveStore, discard bool) (string, error) {
+	directory, unlock, err := a.lock(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	nativeID := ""
+	if discard {
+		record, err := a.read(directory, ref)
+		if err != nil {
+			return "", err
+		}
+		nativeID = record.SourceNativeID
+		if nativeID == "" {
+			return "", fmt.Errorf("capture has no source native identity")
+		}
+	}
+	file, err := os.OpenFile(filepath.Join(directory, "retired"), os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
+	}
+	if err := errors.Join(file.Sync(), file.Close()); err != nil {
+		return "", err
+	}
+	if err := syncDirectory(directory); err != nil {
+		return "", err
+	}
+	if err := store.Remove(ctx, ref.ArcPath); err != nil {
+		return "", err
+	}
+	if err := os.Remove(filepath.Join(directory, "archive.boxlite")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	stages, err := filepath.Glob(filepath.Join(directory, ".export-*"))
+	if err != nil {
+		return "", err
+	}
+	for _, stage := range stages {
+		if err := os.RemoveAll(stage); err != nil {
+			return "", err
+		}
+	}
+	return nativeID, syncDirectory(directory)
+}
+
+func checkCaptureActive(directory string) error {
+	_, err := os.Lstat(filepath.Join(directory, "retired"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("migration capture was retired")
 }
 
 func (a Artifacts) Acknowledge(ctx context.Context, expected Artifact) error {

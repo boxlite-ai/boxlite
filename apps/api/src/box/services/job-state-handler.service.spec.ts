@@ -57,9 +57,7 @@ describe('JobStateHandlerService migration job routing', () => {
     },
   )
 
-  // A migration job holds its own per-job lock and never the box's state-change
-  // lock, so releasing that lock here would drop one a concurrent start or stop
-  // of the same box is holding.
+  // A migration receipt must preserve the BOX lifecycle lock.
   it.each([
     JobType.EXPORT_BOX,
     JobType.IMPORT_BOX,

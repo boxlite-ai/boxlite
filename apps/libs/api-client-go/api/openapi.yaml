@@ -3231,6 +3231,61 @@ paths:
       summary: Get runner by ID
       tags:
       - admin
+  /admin/runners/{id}/draining:
+    get:
+      operationId: adminGetRunnerDrain
+      parameters:
+      - explode: false
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DrainStatusDto"
+          description: ""
+      security:
+      - bearer: []
+      - oauth2:
+        - openid
+        - profile
+        - email
+      summary: Get drain progress and blocked boxes
+      tags:
+      - admin
+    patch:
+      operationId: adminUpdateRunnerDrain
+      parameters:
+      - explode: false
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateDrainDto"
+        required: true
+      responses:
+        "204":
+          description: ""
+      security:
+      - bearer: []
+      - oauth2:
+        - openid
+        - profile
+        - email
+      summary: Start or cancel a runner drain
+      tags:
+      - admin
   /admin/runners/{id}/scheduling:
     patch:
       operationId: adminUpdateRunnerScheduling
@@ -7814,6 +7869,54 @@ components:
       - unschedulable
       - updatedAt
       - version
+      type: object
+    DrainBoxDto:
+      example:
+        boxId: boxId
+        state: state
+        reason: reason
+      properties:
+        boxId:
+          type: string
+        state:
+          type: string
+        reason:
+          nullable: true
+          type: string
+      required:
+      - boxId
+      - reason
+      - state
+      type: object
+    DrainStatusDto:
+      example:
+        draining: true
+        boxes:
+        - boxId: boxId
+          state: state
+          reason: reason
+        - boxId: boxId
+          state: state
+          reason: reason
+      properties:
+        draining:
+          type: boolean
+        boxes:
+          items:
+            $ref: "#/components/schemas/DrainBoxDto"
+          type: array
+      required:
+      - boxes
+      - draining
+      type: object
+    UpdateDrainDto:
+      example:
+        draining: true
+      properties:
+        draining:
+          type: boolean
+      required:
+      - draining
       type: object
     AdminRegionOverview:
       example:

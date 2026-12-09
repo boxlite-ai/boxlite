@@ -9,7 +9,8 @@ import { v5 } from 'uuid'
 import { recordBusinessEvent } from '../../common/utils/business-event.util'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
-import { Checkpoint, CheckpointArchive } from '../entities/checkpoint.entity'
+import { validateArchive } from '../utils/checkpoint-archive'
+import { Checkpoint } from '../entities/checkpoint.entity'
 import { Job } from '../entities/job.entity'
 import { Box } from '../entities/box.entity'
 import { memoryMibOf } from '../utils/memory-allocation'
@@ -281,41 +282,5 @@ export class CheckpointJobReceiver {
         this.logger.error(`Could not reconcile checkpoint job ${job.id}`, error)
       }
     }
-  }
-}
-
-function validateArchive(value: Record<string, unknown> | null, checkpoint: Checkpoint): CheckpointArchive | null {
-  const kind = checkpoint.kind ?? 'disk'
-  const reportedKind = value?.kind === undefined ? 'disk' : value.kind
-  const memorySizeBytes = value?.memorySizeBytes
-  if (
-    !checkpoint.exportJobId ||
-    !value ||
-    value.checkpointId !== checkpoint.id ||
-    value.exportJobId !== checkpoint.exportJobId ||
-    value.sourceBoxId !== checkpoint.sourceBoxId ||
-    value.arcPath !== checkpoint.arcPath ||
-    reportedKind !== kind ||
-    (kind === 'full'
-      ? typeof memorySizeBytes !== 'number' || !Number.isSafeInteger(memorySizeBytes) || memorySizeBytes < 0
-      : memorySizeBytes !== undefined) ||
-    !Number.isSafeInteger(value.sizeBytes) ||
-    (value.sizeBytes as number) <= 0 ||
-    typeof value.sha256 !== 'string' ||
-    !/^[0-9a-f]{64}$/.test(value.sha256) ||
-    typeof value.pinnedImage !== 'string' ||
-    !/^.+@sha256:[0-9a-f]{64}$/.test(value.pinnedImage)
-  )
-    return null
-  return {
-    checkpointId: checkpoint.id,
-    exportJobId: checkpoint.exportJobId,
-    sourceBoxId: checkpoint.sourceBoxId,
-    arcPath: checkpoint.arcPath,
-    sizeBytes: value.sizeBytes as number,
-    sha256: value.sha256,
-    pinnedImage: value.pinnedImage,
-    kind,
-    ...(typeof memorySizeBytes === 'number' ? { memorySizeBytes } : {}),
   }
 }

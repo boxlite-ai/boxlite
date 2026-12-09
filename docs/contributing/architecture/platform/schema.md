@@ -239,7 +239,7 @@ referred pointing at an id that no longer resolves.
 | `box`                                    | `region`                     | `region.id`                    | application | holds the id, not the name |
 | `box`                                    | `runnerId`, `prevRunnerId`   | `runner.id`                    | application | nulled on destroy/archive |
 | `box`                                    | `volumes[].volumeId`         | `volume.id`                    | application | jsonb array, GIN-indexed |
-| `box_migration`                          | `runnerId`                   | `runner.id`                    | application | the migration's second runner |
+| `box_migration`                          | `runnerId`                   | `runner.id`                    | application | the pinned import target |
 | `runner`                                 | `region`                     | `region.id`                    | application | — |
 | `job`                                    | `runnerId`                   | `runner.id`                    | application | — |
 | `job`                                    | `resourceType`, `resourceId` | `box.id`                       | application | polymorphic across resource types |
@@ -987,28 +987,26 @@ any row has `kind = 'full'`.
 
 ### `box_migration`
 
-A box in flight between runners, one row per box being moved. The row _is_ the
-migration: it appears when the marker claims a parked box and is deleted once
-the box is no longer migrating, so "not migrating" has a single representation
-and the table stays the size of the work in flight rather than the size of the
-fleet.
+Each Box has at most one drain migration. A new claim on a previously migrated
+Box starts a fresh operation.
 
-| Column      | Type                | Notes                                                                                                   |
-| ----------- | ------------------- | ------------------------------------------------------------------------------------------------------- |
-| `boxId`     | `character varying` | primary key, FK → `box.id`                                                                              |
-| `state`     | `enum`              | `pending_export` \| `pending_import` \| `pending_discard_exported` \| `pending_rollback` \| `completed` |
-| `arcPath`   | `character varying` | default `''`; object key of the archive, empty means none to reclaim                                    |
-| `runnerId`  | `uuid`              | nullable; the migration's second runner                                                                 |
-| `updatedAt` | `timestamptz`       | a copy of `box.updatedAt`                                                                               |
+The marker copies the source timestamp inside
+PostgreSQL. The API checks it under the Box lock before committing ownership.
 
-`updatedAt` is the interlock. Every migration step copies `box.updatedAt`
-while holding the box row, so equality reads as "nothing outside the migration
-has touched this box". A write from anywhere else moves `box.updatedAt` past
-the copy and breaks the equality, which is the signal to roll back. The column
-type deliberately matches `box.updatedAt`: narrower precision would round the
-copy and fail the comparison it exists for.
+| Column | Meaning |
+| --- | --- |
+| `boxId`, `updatedAt` | Box primary key and captured source timestamp |
+| `operationId`, `sourceRunnerId`, `runnerId` | Unique migration, original source and pinned target |
+| `exportJobId`, `arcPath`, `archive` | Export job, assigned GCS object and verified disk metadata |
+| `activeJobId`, `targetSequence` | Durable job to replay and restore sequence shared with checkpoint recovery |
+| `state`, `blockReason`, `checkedAt` | Current phase, reason for waiting and last scheduling check |
 
-**Index:** `(state)`.
+The API advances from export to import to source discard. A rolled-back
+migration removes its target candidate and source archive before deleting the
+row.
+
+A completed move retains its row until the Box is reclaimed or marked
+again. Physical Box deletion and Runner retirement wait for outstanding cleanup.
 
 ### `tunnel`
 

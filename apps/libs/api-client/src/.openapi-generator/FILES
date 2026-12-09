@@ -94,6 +94,8 @@ docs/CreateRegistryCredential.md
 docs/CreateRunnerResponse.md
 docs/CreateUser.md
 docs/CreateVolume.md
+docs/DrainBoxDto.md
+docs/DrainStatusDto.md
 docs/HealthApi.md
 docs/HealthControllerCheck200Response.md
 docs/HealthControllerCheck200ResponseInfoValue.md
@@ -154,6 +156,7 @@ docs/SavePromptDraftDto.md
 docs/SendWebhookDto.md
 docs/TurnstileConfig.md
 docs/UpdateBoxStateDto.md
+docs/UpdateDrainDto.md
 docs/UpdateJobStatus.md
 docs/UpdateOrganizationDefaultRegion.md
 docs/UpdateOrganizationInvitation.md
@@ -242,6 +245,8 @@ models/create-registry-credential.ts
 models/create-runner-response.ts
 models/create-user.ts
 models/create-volume.ts
+models/drain-box-dto.ts
+models/drain-status-dto.ts
 models/health-controller-check200-response-info-value.ts
 models/health-controller-check200-response.ts
 models/image-alias-event.ts
@@ -295,6 +300,7 @@ models/save-prompt-draft-dto.ts
 models/send-webhook-dto.ts
 models/turnstile-config.ts
 models/update-box-state-dto.ts
+models/update-drain-dto.ts
 models/update-job-status.ts
 models/update-organization-default-region.ts
 models/update-organization-invitation.ts

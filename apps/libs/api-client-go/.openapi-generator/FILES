@@ -86,6 +86,8 @@ model_create_registry_credential.go
 model_create_runner_response.go
 model_create_user.go
 model_create_volume.go
+model_drain_box_dto.go
+model_drain_status_dto.go
 model_health_controller_check_200_response.go
 model_health_controller_check_200_response_info_value.go
 model_image.go
@@ -138,6 +140,7 @@ model_save_prompt_draft_dto.go
 model_send_webhook_dto.go
 model_turnstile_config.go
 model_update_box_state_dto.go
+model_update_drain_dto.go
 model_update_job_status.go
 model_update_organization_default_region.go
 model_update_organization_invitation.go

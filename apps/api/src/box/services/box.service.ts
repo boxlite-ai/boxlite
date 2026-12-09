@@ -1585,6 +1585,7 @@ export class BoxService {
       .delete()
       .where({ state: BoxState.DESTROYED, updatedAt: LessThan(twentyFourHoursAgo) })
       .andWhere(`NOT ${retained.sql}`, retained.parameters)
+      .andWhere(`NOT EXISTS (SELECT FROM box_migration m WHERE m."boxId" = "box"."id" AND m.state <> 'completed')`)
       .execute()
 
     if (destroyedBoxs.affected > 0) {
@@ -1605,6 +1606,7 @@ export class BoxService {
       .delete()
       .where({ state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED, updatedAt: LessThan(sevenDaysAgo) })
       .andWhere(`NOT ${target.sql}`, target.parameters)
+      .andWhere(`NOT EXISTS (SELECT FROM box_migration m WHERE m."boxId" = "box"."id" AND m.state <> 'completed')`)
       .execute()
 
     if (result.affected > 0) {

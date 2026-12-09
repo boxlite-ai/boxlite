@@ -455,9 +455,6 @@ export const apiEnvironmentFrom = ({
       ...(optional(environment, 'SVIX_SERVER_URL')
         ? { SVIX_SERVER_URL: optional(environment, 'SVIX_SERVER_URL') as string }
         : {}),
-      ...(optional(environment, 'BOX_MIGRATION_ARCHIVE_PREFIX')
-        ? { BOX_MIGRATION_ARCHIVE_PREFIX: optional(environment, 'BOX_MIGRATION_ARCHIVE_PREFIX') as string }
-        : {}),
       ...(optional(environment, 'DEFAULT_REGION_ID')
         ? { DEFAULT_REGION_ID: optional(environment, 'DEFAULT_REGION_ID') as string }
         : {}),

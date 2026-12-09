@@ -11,6 +11,7 @@ import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
+import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
@@ -551,7 +552,11 @@ export class JobService {
    * Atomically claim pending jobs by updating their status to IN_PROGRESS
    * This prevents duplicate processing of the same job
    */
-  private async claimPendingJobs(runnerId: string, limit: number, declaredCapabilities: string[] = []): Promise<JobDto[]> {
+  private async claimPendingJobs(
+    runnerId: string,
+    limit: number,
+    declaredCapabilities: string[] = [],
+  ): Promise<JobDto[]> {
     // Find pending jobs. Mount-options eligibility is applied BEFORE the
     // limit window: gated jobs must not occupy the head of the queue and
     // starve the ordinary jobs queued behind them — a poll that cannot claim
@@ -580,13 +585,15 @@ export class JobService {
     const gatedBoxIds = await this.boxIdsRequiringVolumeMountOptions(pending)
     const declaresMountOptions = declaredCapabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)
     const eligibleJobs = pending.filter(
-      (job) => job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions,
+      (job) =>
+        (!migrationJobs.has(job.type) || declaredCapabilities.includes(MIGRATION_CAPABILITY)) &&
+        (job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions),
     )
     if (eligibleJobs.length < pending.length) {
       this.logger.warn(
-        `Runner ${runnerId} polled without ${VOLUME_MOUNT_OPTIONS_CAPABILITY}; ${
+        `Runner ${runnerId} polled without a required capability; ${
           pending.length - eligibleJobs.length
-        } mount-options job(s) stay pending`,
+        } job(s) stay pending`,
       )
     }
     const claimableJobs = eligibleJobs.slice(0, limit)

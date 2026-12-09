@@ -19,6 +19,7 @@ import {
   UseGuards,
 } from '@nestjs/common'
 import { ApiBearerAuth, ApiOAuth2, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger'
+import { DrainStatusDto, UpdateDrainDto } from '../dto/runner-drain.dto'
 import { AdminCreateRunnerDto } from '../dto/create-runner.dto'
 import { AdminRunnerDto } from '../dto/admin-runner.dto'
 import { Audit, MASKED_AUDIT_VALUE, TypedRequest } from '../../audit/decorators/audit.decorator'
@@ -134,6 +135,27 @@ export class AdminRunnerController {
       return (await this.runnerService.findAllByRegionFull(regionId)).map((runner) => this.toAdminRunnerDto(runner))
     }
     return (await this.runnerService.findAllFull()).map((runner) => this.toAdminRunnerDto(runner))
+  }
+
+  @Get(':id/draining')
+  @ApiOperation({ summary: 'Get drain progress and blocked boxes', operationId: 'adminGetRunnerDrain' })
+  @ApiResponse({ status: 200, type: DrainStatusDto })
+  async drainStatus(@Param('id', ParseUUIDPipe) id: string): Promise<DrainStatusDto> {
+    return this.runnerService.drainStatus(id)
+  }
+
+  @Patch(':id/draining')
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Start or cancel a runner drain', operationId: 'adminUpdateRunnerDrain' })
+  @ApiResponse({ status: 204 })
+  @Audit({
+    action: AuditAction.UPDATE_DRAINING,
+    targetType: AuditTarget.RUNNER,
+    targetIdFromRequest: (req) => req.params.id,
+    requestMetadata: { body: (req: TypedRequest<UpdateDrainDto>) => ({ draining: req.body?.draining }) },
+  })
+  async updateDrain(@Param('id', ParseUUIDPipe) id: string, @Body() update: UpdateDrainDto): Promise<void> {
+    await this.runnerService.updateDrainingStatus(id, update.draining)
   }
 
   @Patch(':id/scheduling')
