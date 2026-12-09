@@ -1187,6 +1187,7 @@ the sidebar and mobile menu. CI uses rail destinations on desktop and tabs on mo
 lists actual JIT Boxes with state, resources and links to Box details.
 The **GitHub Run** column opens the assigned workflow run in a new tab. It shows
 `owner/repo:run_id ↗` after a signed job event identifies the original runner.
+Long repository names truncate within the link, keeping the run ID and arrow visible.
 A Box without a verified assignment shows an em dash.
 Resources shows vCPU, RAM in GiB and configured disk capacity in GiB.
 It uses Box socket events and three-second polling during transitions, with a

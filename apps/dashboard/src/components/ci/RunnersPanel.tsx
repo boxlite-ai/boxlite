@@ -90,16 +90,14 @@ export function RunnersPanel() {
           />
         )}
         {!!runners.data?.items.length && (
-          <table className="resource-table w-full min-w-[900px] table-fixed text-left font-sans text-body">
+          <table className="resource-table w-full min-w-[960px] table-fixed text-left font-sans text-body [&_td]:px-3 [&_th]:px-3">
             <colgroup>
-              <col className="w-[23%]" />
-              <col className="w-[14%]" />
               <col />
-              <col className="w-[80px]" />
-              <col className="w-[80px]" />
-              <col className="w-[80px]" />
-              <col className="w-[110px]" />
-              <col className="w-[96px]" />
+              <col className="w-[13%]" />
+              <col className="w-[28%] xl:w-1/4" />
+              <col span={3} className="w-[7%]" />
+              <col className="w-28 xl:w-[9%]" />
+              <col className="w-[88px] xl:w-[8%]" />
             </colgroup>
             <thead className="border-b border-border">
               <tr>
@@ -133,14 +131,16 @@ export function RunnersPanel() {
                   <td className="font-mono text-muted-foreground">
                     {box.githubRun ? (
                       <a
-                        className="group inline-flex max-w-full items-center gap-1 rounded-sm hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+                        className="group inline-flex max-w-full items-center gap-1.5 rounded-sm align-middle hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
                         href={`https://github.com/${box.githubRun.repository}/actions/runs/${box.githubRun.id}`}
                         target="_blank"
                         rel="noopener noreferrer"
+                        aria-label={`${box.githubRun.repository}:${box.githubRun.id}`}
                         title={`${box.githubRun.repository}:${box.githubRun.id}`}
                       >
-                        <span className="min-w-0 truncate text-foreground">
-                          {box.githubRun.repository}:{box.githubRun.id}
+                        <span className="flex min-w-0 items-baseline">
+                          <span className="truncate">{box.githubRun.repository}</span>
+                          <span className="shrink-0 text-foreground">:{box.githubRun.id}</span>
                         </span>
                         <ArrowUpRight
                           aria-hidden="true"
