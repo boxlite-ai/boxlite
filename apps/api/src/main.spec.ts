@@ -39,6 +39,10 @@ jest.mock('./common/utils/app-mode', () => ({
   isApiEnabled: () => true,
   isWorkerEnabled: () => false,
 }))
+jest.mock('./common/utils/database-pool-warmup', () => ({
+  DatabasePoolWarmup: class {},
+  POOL_WARMUP_TIMEOUT_MS: 30_000,
+}))
 jest.mock('./boxlite-rest/boxlite-ws-proxy.service', () => ({ BoxliteWsProxyService: class {} }))
 jest.mock('./cloud-app/cloud-app.service', () => ({ CloudAppService: class {} }))
 jest.mock('./cloud-app/cloud-app-websocket', () => ({ CloudAppWebsocket: class {} }))
@@ -87,6 +91,7 @@ describe('API bootstrap listener', () => {
     readFileSync.mockImplementation((path: string) => (path.endsWith('/apps.openapi.yaml') ? expected : '{}'))
     const full = {
       query: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
+      warmAtBoot: jest.fn().mockResolvedValue(undefined),
       register: jest.fn(),
       start: jest.fn().mockResolvedValue(undefined),
       matchAttachPath: jest.fn(() => false),

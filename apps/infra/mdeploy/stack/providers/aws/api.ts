@@ -205,14 +205,16 @@ export const awsApiProvider =
         cluster: host.cluster,
         wait: true,
         image: request.image,
-        // Same inheritance concern as the GCP worker: the stage's DB_POOL_MIN
-        // is meant for the API, and the worker polls lazily, so it must not
-        // retain a 20-connection floor against the same database.
+        // Same inheritance concern as the GCP worker: the stage's
+        // The worker inherits the API's environment wholesale, so the aggressive
+        // pool warmup is forced off: it polls lazily and must not hold its whole
+        // ceiling against the same database.
         environment: {
           ...request.environment,
           CLOUD_APP_PROCESS_ROLE: 'worker',
           RUN_MIGRATIONS: 'false',
           DB_POOL_MIN: '0',
+          DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false',
         },
         ssm: {
           ...request.secrets,

@@ -32,6 +32,7 @@ import { OrganizationService } from './organization/services/organization.servic
 import { MicroserviceOptions, Transport } from '@nestjs/microservices'
 import { Partitioners } from 'kafkajs'
 import { isApiEnabled, isWorkerEnabled } from './common/utils/app-mode'
+import { DatabasePoolWarmup } from './common/utils/database-pool-warmup'
 import cluster from 'node:cluster'
 import type { IncomingMessage } from 'http'
 import type { Socket } from 'net'
@@ -63,6 +64,9 @@ const POOL_WARMUP_TIMEOUT_MS = 30_000
 
 async function warmDatabasePool(app: INestApplication): Promise<void> {
   const config = app.get(TypedConfigService)
+  // The aggressive warmup fills to the ceiling and holds each connection while
+  // it is proven, so it opens in rounds; the floor below fits in one.
+  if (config.get('database.pool.warmup.enabled')) return app.get(DatabasePoolWarmup).warmAtBoot()
   // With the datasource left uninitialized there is nothing to warm, and every
   // probe would just reject.
   if (config.get('skipConnections')) return
