@@ -100,7 +100,12 @@ describe('BoxCreationCompensationService', () => {
     boxRepository.findRejectedForCompensation
       .mockResolvedValueOnce(page('a', '2026-01-01T00:00:00.000123Z'))
       .mockResolvedValueOnce(page('b', '2026-01-02T00:00:00.000123Z'))
-      .mockResolvedValueOnce({ boxes: page('c', '2026-01-03T00:00:00.000123Z').boxes.slice(0, 5), cursor: undefined })
+      // The repository returns a cursor for every non-empty page, so the short
+      // page carries one too: the wrap below is decided by the page length.
+      .mockResolvedValueOnce({
+        boxes: page('c', '2026-01-03T00:00:00.000123Z').boxes.slice(0, 5),
+        cursor: { updatedAtMicros: '2026-01-03T00:00:00.000123Z', id: 'box-c-4' },
+      })
 
     await service.reconcile()
     await service.reconcile()

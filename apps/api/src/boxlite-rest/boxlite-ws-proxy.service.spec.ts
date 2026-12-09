@@ -85,6 +85,7 @@ describe('BoxliteWsProxyService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks()
+    spanExporter.reset()
   })
 
   function authRequest(token: string, url = '/api/v1/org-1/boxes/public-box/executions/exec-1/attach') {
@@ -255,6 +256,7 @@ describe('BoxliteWsProxyService', () => {
     expect(lookup?.status.message).toBe('box not commercially admitted')
     const root = finished.find((span) => span.name === 'box.exec.ws')
     expect(root?.status.code).toBe(SpanStatusCode.ERROR)
+    expect(root?.status.message).toBe('box not commercially admitted')
   })
 
   it('does not upgrade the websocket when strict AutoResume fails', async () => {
