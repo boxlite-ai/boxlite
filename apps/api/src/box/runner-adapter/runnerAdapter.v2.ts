@@ -272,21 +272,19 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       return
     }
     if (outcome.kind === 'fallback') {
-      const requeued = await this.jobService
-        .requeueDirectCreateJob(job.id, this.runner.id)
-        .catch((error) => {
-          this.logger.warn(
-            {
-              event: 'box.direct_create_fallback',
-              jobId: job.id,
-              runnerId: this.runner.id,
-              code: outcome.code,
-              err: error,
-            },
-            `Could not requeue the job ${job.id}`,
-          )
-          return false
-        })
+      const requeued = await this.jobService.requeueDirectCreateJob(job.id, this.runner.id).catch((error) => {
+        this.logger.warn(
+          {
+            event: 'box.direct_create_fallback',
+            jobId: job.id,
+            runnerId: this.runner.id,
+            code: outcome.code,
+            err: error,
+          },
+          `Could not requeue the job ${job.id}`,
+        )
+        return false
+      })
       if (!requeued) {
         // The job left IN_PROGRESS underneath us — a terminal transition already
         // ran, or the sweep owns it now. Do not fail the Box this create is
@@ -363,7 +361,11 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         jobId: job.id,
         runnerId: this.runner.id,
         code: axiosCause?.code,
-        errorName: axiosCause ? axiosCause.name : outcome.cause instanceof Error ? outcome.cause.name : typeof outcome.cause,
+        errorName: axiosCause
+          ? axiosCause.name
+          : outcome.cause instanceof Error
+            ? outcome.cause.name
+            : typeof outcome.cause,
       },
       `Direct CREATE_BOX dispatch outcome unknown; job ${job.id} stays IN_PROGRESS for the sweep or callback`,
     )
