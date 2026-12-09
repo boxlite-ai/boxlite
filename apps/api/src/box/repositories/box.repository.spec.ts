@@ -351,7 +351,8 @@ describe('BoxRepository.requestDestroy', () => {
   it('marks the Box and deletes its credentials in one statement', async () => {
     const { repo, query } = makeRepository(jest.fn())
     const box = destroyableBox()
-    query.mockResolvedValue([{ id: box.id }])
+    const dbUpdatedAt = new Date('2026-12-09T00:00:00Z')
+    query.mockResolvedValue([{ id: box.id, updatedAt: dbUpdatedAt }])
     jest.spyOn(repo as any, 'afterBoxWrite').mockResolvedValue(undefined)
 
     const updated = await (repo as any).requestDestroy(box)
@@ -361,16 +362,21 @@ describe('BoxRepository.requestDestroy', () => {
     expect(sql).toContain('WITH destroyed AS')
     expect(sql).toContain('DELETE FROM secret_credential')
     expect(sql).toContain('box_id IN (SELECT id FROM destroyed)')
+    expect(sql).toContain('GREATEST(clock_timestamp()')
+    expect(sql).toContain('RETURNING id, "runnerId", "updatedAt"')
     expect(parameters).toEqual([
       box.id,
       updated.name,
-      updated.updatedAt,
       BoxDesiredState.DESTROYED,
       BoxState.STOPPED,
       false,
       true,
     ])
-    expect(updated).toMatchObject({ desiredState: BoxDesiredState.DESTROYED, pending: true })
+    expect(updated).toMatchObject({
+      desiredState: BoxDesiredState.DESTROYED,
+      pending: true,
+      updatedAt: dbUpdatedAt,
+    })
   })
 
   it('preserves the invariant pending value for an already-destroyed Box', async () => {
@@ -386,8 +392,8 @@ describe('BoxRepository.requestDestroy', () => {
     const updated = await (repo as any).requestDestroy(box)
 
     const [sql, parameters] = query.mock.calls[0]
-    expect(sql).toContain('SET pending = $7')
-    expect(parameters[6]).toBe(false)
+    expect(sql).toContain('SET pending = $6')
+    expect(parameters[5]).toBe(false)
     expect(updated).toMatchObject({ pending: false, runnerId: null })
   })
 

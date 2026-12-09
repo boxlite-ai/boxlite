@@ -446,8 +446,9 @@ export function boxMigrationConfig(env: NodeJS.ProcessEnv = process.env) {
 
 /**
  * Batched flush of runner job-status updates. Batching defaults to true; only an
- * explicit `JOB_STATUS_BATCH_FLUSH_ENABLED=false` degenerates it to an immediate
- * flush (zero wait, batch of one) through the same code path.
+ * explicit `JOB_STATUS_BATCH_FLUSH_ENABLED=false` disables it: each update then
+ * runs its own single-row statement outside the shared queue and single-flight
+ * gate, restoring per-request concurrency and failure isolation.
  *
  * Exported so its rule can be tested directly rather than through an import
  * whose side effect is reading the process environment.

@@ -31,13 +31,13 @@ type InvalidateBoxLookupCacheArgs = Omit<ExecAdmissionSnapshot, 'updatedAt'> & {
   previousName?: string | null
 }
 
-// Optimistic create→exec cache. Committed writes replace the projection. Only a
-// not-ready→ready flip is timestamp-gated: over-admitting a box that is no
-// longer ready is the dangerous direction, while dropping a STOP/pending
-// write-through because of clock skew between writer paths would leave a stale
-// ready snapshot admitting exec for the whole TTL. So less-ready incoming
-// always lands (admission then falls back to the authoritative PostgreSQL
-// lookup) and ready→ready keeps the newest runner projection.
+// Optimistic create→exec cache. Committed writes replace the projection and
+// carry the strictly-increasing DB-side `updatedAt` (see
+// box-monotonic-updated-at.ts), so a strictly older projection is an
+// out-of-order write-through in every direction — including a not-ready one,
+// which must not lower the stored watermark and reopen the door for a stale
+// ready write. Equal timestamps (clock artifacts from rows written before the
+// monotonic stamp) conservatively keep the non-ready projection.
 const WRITE_EXEC_SNAPSHOT = `
 local incoming = cjson.decode(ARGV[1])
 local current = redis.call('GET', KEYS[1])
@@ -46,10 +46,8 @@ if current then
   if ok and type(existing.updatedAt) == 'number' and type(incoming.updatedAt) == 'number' then
     local existingReady = existing.state == 'started' and existing.desiredState == 'started' and existing.pending == false
     local incomingReady = incoming.state == 'started' and incoming.desiredState == 'started' and incoming.pending == false
-    if incomingReady then
-      if existing.updatedAt > incoming.updatedAt then return 0 end
-      if existing.updatedAt == incoming.updatedAt and not existingReady then return 0 end
-    end
+    if existing.updatedAt > incoming.updatedAt then return 0 end
+    if existing.updatedAt == incoming.updatedAt and not existingReady and incomingReady then return 0 end
   end
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])

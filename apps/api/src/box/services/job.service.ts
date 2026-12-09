@@ -44,7 +44,15 @@ type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
 }
 
 function sameRunnerStatusPayload(a: RunnerStatusUpdate, b: RunnerStatusUpdate): boolean {
-  return a.status === b.status && a.errorMessage === b.errorMessage && a.resultMetadata === b.resultMetadata
+  // runnerId must match: the statement only validates the lead's runner, so a
+  // different runner joining the same jobId would otherwise be resolved with
+  // another runner's Job (leak) or drag the owner down with its rejection.
+  return (
+    a.runnerId === b.runnerId &&
+    a.status === b.status &&
+    a.errorMessage === b.errorMessage &&
+    a.resultMetadata === b.resultMetadata
+  )
 }
 
 @Injectable()
@@ -53,6 +61,7 @@ export class JobService implements OnModuleDestroy {
   private readonly pendingRunnerStatusUpdates = new Map<string, PendingRunnerStatusUpdate[]>()
   private runnerStatusFlush?: Promise<void>
   private runnerStatusTimer?: NodeJS.Timeout
+  private destroyed = false
   private readonly batchFlushEnabled = jobStatusFlushConfig().batchEnabled
 
   constructor(
@@ -383,14 +392,20 @@ export class JobService implements OnModuleDestroy {
       this.pendingRunnerStatusUpdates.set(jobId, waiters)
 
       // Statement size is one row per job, so the distinct-job count is the
-      // cap that matters; a slow flush keeps the remainder queued and the
-      // flush slice bounds every statement.
-      if (this.pendingRunnerStatusUpdates.size >= JOB_STATUS_BATCH_MAX_SIZE && !this.runnerStatusFlush) {
+      // cap that matters. The flush starts synchronously — rescheduling the
+      // pending timer on every arrival would push the 0ms (clamped >= 1ms)
+      // timeout back forever under a burst. A slow flush keeps the remainder
+      // queued and the flush slice bounds every statement.
+      if (
+        !this.destroyed &&
+        this.pendingRunnerStatusUpdates.size >= JOB_STATUS_BATCH_MAX_SIZE &&
+        !this.runnerStatusFlush
+      ) {
         if (this.runnerStatusTimer) {
           clearTimeout(this.runnerStatusTimer)
           this.runnerStatusTimer = undefined
         }
-        this.scheduleRunnerStatusFlush(0)
+        this.startRunnerStatusFlush()
         return
       }
       this.scheduleRunnerStatusFlush(JOB_STATUS_BATCH_MAX_WAIT_MS)
@@ -398,40 +413,58 @@ export class JobService implements OnModuleDestroy {
   }
 
   private scheduleRunnerStatusFlush(delayMs: number): void {
-    if (this.runnerStatusFlush || this.runnerStatusTimer) return
+    if (this.runnerStatusFlush || this.runnerStatusTimer || this.destroyed) return
     this.runnerStatusTimer = setTimeout(() => {
       this.runnerStatusTimer = undefined
-      this.runnerStatusFlush = this.flushRunnerStatusUpdates()
-        .catch((error) => this.logger.error(`Failed to flush job status batch: ${error}`))
-        .finally(() => {
-          this.runnerStatusFlush = undefined
-          if (this.pendingRunnerStatusUpdates.size > 0) this.scheduleRunnerStatusFlush(0)
-        })
+      this.startRunnerStatusFlush()
     }, delayMs)
     this.runnerStatusTimer.unref()
   }
 
+  // Starts the single-flight flush immediately and keeps the remainder queue
+  // draining when it settles.
+  private startRunnerStatusFlush(): void {
+    if (this.runnerStatusFlush) return
+    this.runnerStatusFlush = this.flushRunnerStatusUpdates()
+      .catch((error) => this.logger.error(`Failed to flush job status batch: ${error}`))
+      .finally(() => {
+        this.runnerStatusFlush = undefined
+        if (!this.destroyed && this.pendingRunnerStatusUpdates.size > 0) this.scheduleRunnerStatusFlush(0)
+      })
+  }
+
   onModuleDestroy(): void {
+    this.destroyed = true
     if (this.runnerStatusTimer) {
       clearTimeout(this.runnerStatusTimer)
       this.runnerStatusTimer = undefined
     }
+    // Queued callers can never settle once the flush stops running; reject
+    // them instead of leaving their HTTP requests and spans open forever.
+    for (const [jobId, waiters] of this.pendingRunnerStatusUpdates) {
+      for (const waiter of waiters) {
+        waiter.reject(new ServiceUnavailableException(`Job status flush stopped for job ${jobId}`))
+      }
+    }
+    this.pendingRunnerStatusUpdates.clear()
   }
 
-  // One statement carries at most one row per job: identical-payload retries of
-  // the same job join that row's waiters, while later transitions stay queued
+  // One statement carries at most one row per job: a contiguous leading prefix
+  // of identical-payload (same runner) retries joins that row's waiters, while
+  // everything after the first differing entry stays queued in arrival order
   // so sequential transitions apply in order across flushes.
   private takeRunnerStatusBatch(): { rows: RunnerStatusUpdate[]; waiters: PendingRunnerStatusUpdate[] } {
     const rows: RunnerStatusUpdate[] = []
     const waiters: PendingRunnerStatusUpdate[] = []
     for (const [jobId, queued] of this.pendingRunnerStatusUpdates) {
       if (rows.length >= JOB_STATUS_BATCH_MAX_SIZE) break
-      const [lead, ...rest] = queued
-      const joined = [lead, ...rest.filter((w) => sameRunnerStatusPayload(w, lead))]
-      const remaining = rest.filter((w) => !sameRunnerStatusPayload(w, lead))
+      let split = 1
+      while (split < queued.length && sameRunnerStatusPayload(queued[split], queued[0])) split += 1
+      const joined = queued.slice(0, split)
+      const remaining = queued.slice(split)
       if (remaining.length > 0) this.pendingRunnerStatusUpdates.set(jobId, remaining)
       else this.pendingRunnerStatusUpdates.delete(jobId)
-      rows.push(lead)
+      rows.push(queued[0])
       waiters.push(...joined)
     }
     return { rows, waiters }
@@ -514,7 +547,10 @@ export class JobService implements OnModuleDestroy {
     const leadStatusById = new Map(rows.map((row) => [row.jobId, row.status]))
     for (const waiter of waiters) {
       const updatedJob = updatedById.get(waiter.jobId)
-      if (updatedJob) {
+      // Defense in depth for the runner scoping above: the statement matches
+      // only the lead's runner, so a waiter from another runner must never be
+      // resolved with a Job it does not own.
+      if (updatedJob && updatedJob.runnerId === waiter.runnerId) {
         this.logger.debug(`Updated job ${waiter.jobId} status to ${waiter.status}`)
         waiter.resolve(updatedJob)
       }
@@ -530,9 +566,13 @@ export class JobService implements OnModuleDestroy {
       })
     }
 
-    // Rows the statement did not touch: classify every unmatched job with one
-    // read so a slow lookup cannot hold back the already-resolved callers.
-    const unmatched = waiters.filter((waiter) => !updatedById.has(waiter.jobId))
+    // Rows the statement did not touch — or touched for another runner —
+    // classify every unmatched waiter with one read so a slow lookup cannot
+    // hold back the already-settled callers.
+    const unmatched = waiters.filter((waiter) => {
+      const updatedJob = updatedById.get(waiter.jobId)
+      return !updatedJob || updatedJob.runnerId !== waiter.runnerId
+    })
     if (unmatched.length === 0) return
     const missingIds = [...new Set(unmatched.map((waiter) => waiter.jobId))]
     let storedById: Map<string, Job>

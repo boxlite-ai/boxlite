@@ -14,6 +14,7 @@ import { DataSource, In, IsNull, MoreThan, Not } from 'typeorm'
 import { isUUID } from 'class-validator'
 import { Box } from '../entities/box.entity'
 import { memoryMibOf } from '../utils/memory-allocation'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Checkpoint, CheckpointEnvironment, CheckpointKind } from '../entities/checkpoint.entity'
 import { Runner } from '../entities/runner.entity'
@@ -168,7 +169,14 @@ export class CheckpointService {
         await manager.insert(Checkpoint, checkpoint)
         checkpointState.activeJobId = job.id
         await manager.save(BoxCheckpointState, checkpointState)
-        await manager.update(Box, { id: box.id }, { pending: true })
+        const stamped = await manager
+          .createQueryBuilder()
+          .update(Box)
+          .set({ pending: true, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+          .where('id = :id', { id: box.id })
+          .returning(['updatedAt'])
+          .execute()
+        box.updatedAt = (stamped.raw as Array<{ updatedAt: Date }>)[0]?.updatedAt ?? box.updatedAt
         sourceBox = box
         return checkpoint
       })
@@ -187,7 +195,9 @@ export class CheckpointService {
           pending: true,
           autoResume: sourceBox.autoResume,
           autoStop: sourceBox.autoStop,
-          updatedAt: new Date(),
+          // The DB-monotonic stamp returned by the committed update: the
+          // snapshot guard orders write-throughs by it.
+          updatedAt: sourceBox.updatedAt,
         })
       }
       await this.jobs.notifyRunner(checkpoint.sourceRunnerId, checkpoint.exportJobId!)

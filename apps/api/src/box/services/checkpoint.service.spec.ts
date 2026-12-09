@@ -36,6 +36,16 @@ describe('CheckpointService cache projection', () => {
       insert: jest.fn().mockResolvedValue(undefined),
       save: jest.fn().mockResolvedValue(undefined),
       update: jest.fn().mockResolvedValue(undefined),
+      createQueryBuilder: jest.fn(() => {
+        const builder = {
+          update: jest.fn().mockReturnThis(),
+          set: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          returning: jest.fn().mockReturnThis(),
+          execute: jest.fn().mockResolvedValue({ affected: 1, raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }] }),
+        }
+        return builder
+      }),
     }
     const cache = { invalidate: jest.fn() }
     const jobs = {
@@ -70,5 +80,11 @@ describe('CheckpointService cache projection', () => {
     // failure must not leave the committed pending state unwritten.
     expect(cache.invalidate.mock.invocationCallOrder[0]).toBeLessThan(jobs.notifyRunner.mock.invocationCallOrder[0])
     expect(box.pending).toBe(true)
+    // The write-through carries the DB-monotonic stamp returned by the committed
+    // update, not a client-side clock.
+    const builder = manager.createQueryBuilder.mock.results[0].value
+    expect(builder.set).toHaveBeenCalledWith({ pending: true, updatedAt: expect.any(Function) })
+    expect(String(builder.set.mock.calls[0][0].updatedAt())).toContain('clock_timestamp()')
+    expect(cache.invalidate.mock.calls[0][0].updatedAt).toEqual(new Date('2026-12-09T00:00:00Z'))
   })
 })

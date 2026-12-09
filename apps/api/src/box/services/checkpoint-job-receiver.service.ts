@@ -25,6 +25,7 @@ import { ResourceType } from '../enums/resource-type.enum'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 
 export function isCheckpointJobType(type: JobType): boolean {
   return type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT || type === JobType.IMPORT_CHECKPOINT
@@ -83,8 +84,15 @@ export class CheckpointJobReceiver {
             checkpointState.activeJobId = null
             await manager.save(BoxCheckpointState, checkpointState)
             if (unchanged) {
-              await manager.update(Box, { id: source.id }, { pending: false })
+              const stamped = await manager
+                .createQueryBuilder()
+                .update(Box)
+                .set({ pending: false, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+                .where('id = :id', { id: source.id })
+                .returning(['updatedAt'])
+                .execute()
               source.pending = false
+              source.updatedAt = (stamped.raw as Array<{ updatedAt: Date }>)[0]?.updatedAt ?? source.updatedAt
               boxPendingCleared = true
             }
           }
@@ -137,14 +145,11 @@ export class CheckpointJobReceiver {
         ready.checkpoint.sourceBoxId,
         'archive_ready',
       )
-    if (queuedUpload) {
-      try {
-        await this.redis.lpush(runnerJobQueueKey(queuedUpload.runnerId), queuedUpload.id)
-      } catch (error) {
-        // The committed job remains discoverable by fallback polling.
-        this.logger.warn(`Failed to notify runner about checkpoint upload ${queuedUpload.id}: ${error.message}`)
-      }
-    }
+    // Write the pending:false projection through before the runner
+    // notification: an await in between (LPUSH) is exactly the window where a
+    // concurrent STOP/DELETE write-through would land, and the snapshot guard
+    // orders by the committed DB-monotonic timestamps, so the projection must
+    // carry the stamp returned by the box write itself.
     // Only the committed pending:false write must reach the snapshot; an
     // unchanged Box row is already represented by whoever wrote it last.
     if (source && boxPendingCleared) {
@@ -158,8 +163,16 @@ export class CheckpointJobReceiver {
         pending: false,
         autoResume: source.autoResume,
         autoStop: source.autoStop,
-        updatedAt: new Date(),
+        updatedAt: source.updatedAt,
       })
+    }
+    if (queuedUpload) {
+      try {
+        await this.redis.lpush(runnerJobQueueKey(queuedUpload.runnerId), queuedUpload.id)
+      } catch (error) {
+        // The committed job remains discoverable by fallback polling.
+        this.logger.warn(`Failed to notify runner about checkpoint upload ${queuedUpload.id}: ${error.message}`)
+      }
     }
   }
 
@@ -260,6 +273,17 @@ export class CheckpointJobReceiver {
         box.recoverable = false
       }
       await manager.save(Box, box)
+      // save() stamps the client clock; re-stamp from the DB clock so the
+      // snapshot write-through carries the same monotonic value other writers
+      // order themselves by.
+      const stamped = await manager
+        .createQueryBuilder()
+        .update(Box)
+        .set({ updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+        .where('id = :id', { id: box.id })
+        .returning(['updatedAt'])
+        .execute()
+      box.updatedAt = (stamped.raw as Array<{ updatedAt: Date }>)[0]?.updatedAt ?? box.updatedAt
       await manager.save(CheckpointOperation, operation)
       return { box, previousState, outcome: accepted ? JobStatus.COMPLETED : JobStatus.FAILED, job }
     })
@@ -277,7 +301,7 @@ export class CheckpointJobReceiver {
         pending: changed.box.pending,
         autoResume: changed.box.autoResume,
         autoStop: changed.box.autoStop,
-        updatedAt: new Date(),
+        updatedAt: changed.box.updatedAt,
       })
       if (changed.previousState !== changed.box.state)
         this.events?.emit(

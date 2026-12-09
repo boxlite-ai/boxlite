@@ -30,6 +30,16 @@ function makeHarness() {
     save: jest.fn(async (_entity: unknown, value: unknown) => value),
     insert: jest.fn().mockResolvedValue(undefined),
     update: jest.fn().mockResolvedValue(undefined),
+    createQueryBuilder: jest.fn(() => {
+      const builder = {
+        update: jest.fn().mockReturnThis(),
+        set: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        returning: jest.fn().mockReturnThis(),
+        execute: jest.fn().mockResolvedValue({ affected: 1, raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }] }),
+      }
+      return builder
+    }),
   }
   const cache = { invalidate: jest.fn().mockResolvedValue(undefined) }
   const service = new CheckpointJobReceiver(
@@ -94,7 +104,11 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
 
     await service.handleJobCompletion(job)
 
-    expect(manager.update).toHaveBeenCalledWith(Box, { id: source.id }, { pending: false })
+    // The pending:false write is a monotonic-stamped queryBuilder update and
+    // the write-through carries the DB-returned timestamp.
+    const builder = manager.createQueryBuilder.mock.results[0].value
+    expect(builder.set).toHaveBeenCalledWith({ pending: false, updatedAt: expect.any(Function) })
+    expect(builder.where).toHaveBeenCalledWith('id = :id', { id: source.id })
     expect(cache.invalidate).toHaveBeenCalledTimes(1)
     expect(cache.invalidate).toHaveBeenCalledWith({
       id: source.id,
@@ -106,7 +120,7 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
       pending: false,
       autoResume: source.autoResume,
       autoStop: source.autoStop,
-      updatedAt: expect.any(Date),
+      updatedAt: new Date('2026-12-09T00:00:00Z'),
     })
   })
 

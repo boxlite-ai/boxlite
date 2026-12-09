@@ -17,6 +17,7 @@ import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { getMigrateJobLockKey } from '../utils/lock-key.util'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 
 /** The jobs a migration hands out, and the only ones this receiver answers for. */
 const MIGRATION_JOB_TYPES: ReadonlySet<JobType> = new Set([
@@ -223,7 +224,7 @@ export class BoxMigrationJobReceiver {
         const movedUpdate = await entityManager
           .createQueryBuilder()
           .update(Box)
-          .set({ runnerId: targetRunnerId })
+          .set({ runnerId: targetRunnerId, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
           .where('id = :id', { id: box.id })
           .returning(['updatedAt'])
           .execute()
@@ -242,7 +243,7 @@ export class BoxMigrationJobReceiver {
 
     if (moved) {
       //  The cached box still names the runner that no longer serves it.
-      this.boxLookupCacheInvalidationService.invalidate({
+      await this.boxLookupCacheInvalidationService.invalidate({
         id: moved.id,
         organizationId: moved.organizationId,
         name: moved.name,

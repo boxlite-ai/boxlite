@@ -25,6 +25,12 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
     autoResume: true,
     autoStop: 0,
   })
+  const stopping = (boxId: string, at: string) => ({
+    ...base(boxId),
+    state: BoxState.STOPPING,
+    pending: true,
+    updatedAt: new Date(at),
+  })
   const at = (iso: string) => new Date(iso)
 
   let redis: Redis
@@ -49,48 +55,52 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
     redis.disconnect()
   })
 
-  it('keeps a newer ready projection when an older ready write-through arrives', async () => {
+  const storedSnapshot = async (boxId: string): Promise<Record<string, unknown>> =>
+    JSON.parse((await redis.get(`box:exec-snapshot:v1:${boxId}`))!)
+
+  it('keeps the newer committed state: an older write-through is rejected in every direction', async () => {
     const boxId = randomUUID()
     await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:10Z') })
-    await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:00Z') })
+    await service.invalidate(stopping(boxId, '2026-12-08T00:00:00Z'))
 
-    await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toMatchObject({
-      updatedAt: Date.parse('2026-12-08T00:00:10Z'),
-    })
+    // The older STOP write-through must not land: rejecting it keeps the
+    // snapshot aligned with the newer committed state.
+    expect(await storedSnapshot(boxId)).toMatchObject({ state: BoxState.STARTED, pending: false })
   })
 
-  it('lands a STOP write-through even when its timestamp is older than the ready snapshot', async () => {
+  it('lands a STOP write-through that is strictly newer than the ready snapshot', async () => {
     const boxId = randomUUID()
     await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:10Z') })
-    await service.invalidate({
-      ...base(boxId),
-      state: BoxState.STOPPING,
-      pending: true,
-      updatedAt: at('2026-12-08T00:00:00Z'),
-    })
+    await service.invalidate(stopping(boxId, '2026-12-08T00:00:20Z'))
 
-    // Not-ready projection must win: admission falls back to PostgreSQL.
     await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toBeNull()
-    expect(JSON.parse((await redis.get(`box:exec-snapshot:v1:${boxId}`))!)).toMatchObject({
-      state: BoxState.STOPPING,
-      pending: true,
-    })
+    expect(await storedSnapshot(boxId)).toMatchObject({ state: BoxState.STOPPING, pending: true })
   })
 
   it('rejects a stale ready write-through that would resurrect a stopped box', async () => {
     const boxId = randomUUID()
-    await service.invalidate({
-      ...base(boxId),
-      state: BoxState.STOPPING,
-      pending: true,
-      updatedAt: at('2026-12-08T00:00:10Z'),
-    })
+    await service.invalidate(stopping(boxId, '2026-12-08T00:00:10Z'))
     await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:00Z') })
 
     await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toBeNull()
-    expect(JSON.parse((await redis.get(`box:exec-snapshot:v1:${boxId}`))!)).toMatchObject({
+    expect(await storedSnapshot(boxId)).toMatchObject({ state: BoxState.STOPPING })
+  })
+
+  it('never lets an older not-ready write-through lower the watermark for a stale ready write', async () => {
+    const boxId = randomUUID()
+    // Out-of-order delivery: not-ready@t3 committed, then not-ready@t1 and
+    // ready@t2 arrive late (t1 < t2 < t3).
+    await service.invalidate(stopping(boxId, '2026-12-08T00:00:30Z'))
+    await service.invalidate(stopping(boxId, '2026-12-08T00:00:10Z'))
+    await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:20Z') })
+
+    // The watermark must stay at t3: both stale write-throughs are rejected.
+    expect(await storedSnapshot(boxId)).toMatchObject({
       state: BoxState.STOPPING,
+      pending: true,
+      updatedAt: Date.parse('2026-12-08T00:00:30Z'),
     })
+    await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toBeNull()
   })
 
   it('keeps the newest runner projection for ready-to-ready updates', async () => {
@@ -101,7 +111,7 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
     await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toMatchObject({ runnerId: 'runner-2' })
   })
 
-  it('accepts a pending write-through whose timestamp equals the ready snapshot', async () => {
+  it('keeps the non-ready projection on an equal timestamp', async () => {
     const boxId = randomUUID()
     await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:10Z') })
     await service.invalidate({ ...base(boxId), pending: true, updatedAt: at('2026-12-08T00:00:10Z') })
