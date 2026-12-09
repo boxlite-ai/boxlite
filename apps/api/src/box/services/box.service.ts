@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { billingAdmission } from './billing-admission'
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
 import {
@@ -29,6 +30,7 @@ import {
 } from 'typeorm'
 import { BoxPublicStatus, publicBoxStatus } from '../utils/box-public-status'
 import { reportedBoxState } from '../utils/box-state.util'
+import { boxExecSnapshotConfig } from '../../config/configuration'
 import { Box } from '../entities/box.entity'
 import { persistWithGeneratedBoxName } from '../utils/box-name-generator'
 import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
@@ -74,6 +76,7 @@ import { RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
 import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
+  normalizeOutboundRule,
   validateNetworkAllowList,
 } from '../utils/network-validation.util'
 import { NetworkMode } from '../enums/network-mode.enum'
@@ -152,6 +155,8 @@ const DEFAULT_BOX_GPU = 0
 const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 
 export type BoxCreationOptions = {
+  /** Cloud Apps can finish a deployment whose old Box is already being deleted. */
+  checkBillingAdmission?: () => void
   onStarted?: () => void
   maxCreatedBoxes?: number
   /** Kicked off by the caller so admission resolves alongside the other create reads. */
@@ -352,6 +357,9 @@ export class BoxService {
     ctx: Context,
     options: BoxCreationOptions = {},
   ): Promise<BoxDto> {
+    const checkBillingAdmission =
+      options.checkBillingAdmission ?? (() => billingAdmission.assertAllowed(organization.id))
+    checkBillingAdmission()
     // Admission's Commerce plan read is the slowest leg; the caller starts it
     // so all four independent reads below resolve concurrently.
     const admissionPromise = Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
@@ -478,6 +486,7 @@ export class BoxService {
           })
 
           if (warmPoolBox) {
+            checkBillingAdmission()
             return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, {
               ...options,
               maxCreatedBoxes,
@@ -548,6 +557,7 @@ export class BoxService {
       // may reach insertion, transactional callbacks, or creation events.
       const inline = secrets.filter((secret) => !secret.secretId)
       if (this.secretServerClient.enabled) this.secretServerClient.validateInline(inline)
+      checkBillingAdmission()
       const claim =
         inline.length && this.secretServerClient.enabled
           ? await reserveBoxSecretTransfer(this.boxRepository.manager, organization.id, box.id)
@@ -583,6 +593,7 @@ export class BoxService {
       // cold-pull window without a box to show for it.
       let coldPullTicket: ColdPullTicket | undefined
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
+        checkBillingAdmission()
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
           initialize
@@ -987,6 +998,16 @@ export class BoxService {
     return boxes
   }
 
+  // POST exec needs only this admission projection. Callers that need the
+  // complete entity must keep using findOneByIdOrName instead.
+  @WithInstrumentation('box.exec_snapshot_lookup')
+  async findStartedExecAdmissionById(boxId: string, organizationId: string): Promise<Box | null> {
+    if (!boxExecSnapshotConfig().readEnabled) return null
+    const snapshot = await this.boxLookupCacheInvalidationService.getStartedExecSnapshot(boxId, organizationId)
+    if (!snapshot) return null
+    return this.boxRepository.manager.create(Box, { ...snapshot, updatedAt: new Date(snapshot.updatedAt) })
+  }
+
   @WithInstrumentation('box.lookup')
   async findOneByIdOrName(
     boxIdOrName: string,
@@ -1183,7 +1204,7 @@ export class BoxService {
     boxIdOrName: string,
     organization: Organization,
     ctx: Context,
-    options?: { idOnly?: boolean },
+    options?: { idOnly?: boolean; checkBillingAdmission?: () => void },
   ): Promise<Box> {
     const box = options?.idOnly
       ? await this.findOne(boxIdOrName)
@@ -1221,6 +1242,8 @@ export class BoxService {
       authToken: nanoid(32).toLocaleLowerCase(),
     }
 
+    if (options?.checkBillingAdmission) options.checkBillingAdmission()
+    else billingAdmission.assertAllowed(box.organizationId)
     const updatedBox = await this.boxRepository.updateWhere(box.id, {
       updateData,
       whereCondition: { pending: false, state: box.state },
@@ -1241,7 +1264,12 @@ export class BoxService {
    * database errors propagate; AutoResume must never proxy before readiness.
    */
   @WithInstrumentation('box.proxy_start')
-  async ensureStartedForProxy(boxIdOrName: string, organization: Organization, admit?: ProxyAdmission): Promise<Box> {
+  async ensureStartedForProxy(
+    boxIdOrName: string,
+    organization: Organization,
+    admit?: ProxyAdmission,
+    activeReplacement = false,
+  ): Promise<Box> {
     this.organizationService.assertOrganizationIsNotSuspended(organization)
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
 
@@ -1252,6 +1280,7 @@ export class BoxService {
       return box
     }
 
+    if (!activeReplacement) billingAdmission.assertAllowed(box.organizationId)
     const updated = await this.boxRepository.conditionalStartForProxy(box.id, organization.id)
     if (!updated) {
       return this.findOneByIdOrName(box.id, organization.id)
@@ -1310,6 +1339,7 @@ export class BoxService {
 
   async recover(boxIdOrName: string, organization: Organization, ctx: Context): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
+    billingAdmission.assertAllowed(box.organizationId)
 
     if (box.state !== BoxState.ERROR) {
       throw new BadRequestError('Box must be in error state to recover')
@@ -1848,7 +1878,10 @@ export class BoxService {
       throw new BadRequestError(error instanceof Error ? error.message : 'Invalid network allow list')
     }
 
-    const entries = allowNet.map((entry) => entry.trim()).filter(Boolean)
+    const entries = allowNet
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map(normalizeOutboundRule)
     return entries.length > 0 ? entries : undefined
   }
 

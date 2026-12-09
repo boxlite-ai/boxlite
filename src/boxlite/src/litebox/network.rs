@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
@@ -527,12 +527,10 @@ impl Drop for ForwarderOwner {
     }
 }
 
-type ForwarderOutcome = Result<(), String>;
-
 struct ForwarderState {
     address: SocketAddress,
     cancel: CancellationToken,
-    outcome: watch::Sender<Option<ForwarderOutcome>>,
+    outcome: watch::Sender<Option<BoxliteResult<()>>>,
 }
 
 impl ForwarderState {
@@ -545,7 +543,7 @@ impl ForwarderState {
         }
     }
 
-    fn finish(&self, outcome: ForwarderOutcome) {
+    fn finish(&self, outcome: BoxliteResult<()>) {
         self.outcome.send_if_modified(|current| {
             if current.is_some() {
                 return false;
@@ -563,7 +561,6 @@ impl ForwarderState {
             .expect("forwarder outcome sender is retained by its state")
             .clone()
             .expect("wait_for returned only after observing an outcome")
-            .map_err(BoxliteError::Network)
     }
 }
 
@@ -686,50 +683,27 @@ impl Drop for UnixSocketCleanup {
 type LocalForwardStream = Either<TcpStream, UnixStream>;
 
 async fn run_forwarder(listener: BoundListener, opener: TunnelOpener, state: Arc<ForwarderState>) {
-    let permits = Arc::new(Semaphore::new(MAX_FORWARD_CONNECTIONS));
     let mut relays = JoinSet::new();
-    let outcome = 'accepting: loop {
-        while let Some(result) = relays.try_join_next() {
-            if let Err(error) = result {
-                tracing::warn!(%error, "tunnel relay task failed");
-            }
-        }
-
-        let permit = tokio::select! {
-            _ = state.cancel.cancelled() => break 'accepting Ok(()),
-            permit = Arc::clone(&permits).acquire_owned() => {
-                match permit {
-                    Ok(permit) => permit,
-                    Err(_) => break 'accepting Ok(()),
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            Some(result) = relays.join_next(), if !relays.is_empty() => match result {
+                Ok(Err(error @ BoxliteError::InsufficientBalance(_))) => break Err(error),
+                Ok(Err(error)) => tracing::warn!(%error, "tunnel client relay failed"),
+                Err(error) => tracing::warn!(%error, "tunnel relay task failed"),
+                Ok(Ok(())) => {}
+            },
+            _ = state.cancel.cancelled() => break Ok(()),
+            accepted = listener.accept(), if relays.len() < MAX_FORWARD_CONNECTIONS => match accepted {
+                Ok(stream) => {
+                    relays.spawn(relay_client(stream, opener.clone(), state.cancel.clone()));
                 }
-            }
-        };
-
-        let stream = loop {
-            let accepted = tokio::select! {
-                _ = state.cancel.cancelled() => break 'accepting Ok(()),
-                accepted = listener.accept() => accepted,
-            };
-            match accepted {
-                Ok(stream) => break stream,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    break 'accepting Err(format!(
-                        "accept connection on {}: {error}",
-                        state.address
-                    ));
-                }
-            }
-        };
-
-        let relay_cancel = state.cancel.clone();
-        let relay_opener = opener.clone();
-        relays.spawn(async move {
-            let _permit = permit;
-            if let Err(error) = relay_client(stream, relay_opener, relay_cancel).await {
-                tracing::warn!(%error, "tunnel client relay failed");
-            }
-        });
+                Err(error) => break Err(BoxliteError::Network(format!(
+                    "accept connection on {}: {error}", state.address
+                ))),
+            },
+        }
     };
 
     state.cancel.cancel();
@@ -1210,6 +1184,27 @@ mod tests {
         client.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"second");
         forwarder.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_reports_insufficient_balance_to_waiters() {
+        let tunnel = BoxTunnel::new(None, || async {
+            Err(BoxliteError::InsufficientBalance(
+                "Insufficient balance. Top up your organization to continue.".into(),
+            ))
+        });
+        let forwarder = tunnel
+            .forward(SocketAddress::Tcp(localhost(0)))
+            .await
+            .unwrap();
+        let SocketAddress::Tcp(bound) = *forwarder.local_addr() else {
+            panic!("expected TCP listener")
+        };
+        let _client = TcpStream::connect(bound).await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), forwarder.wait())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(BoxliteError::InsufficientBalance(_))));
     }
 
     #[tokio::test]

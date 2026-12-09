@@ -83,6 +83,34 @@ describe('revision-required outbound Runner HTTP boundary', () => {
     )
   })
 
+  it('reads two large historical snapshots without changing their rules', async () => {
+    const historical = {
+      revision: 'historical',
+      policy: { mode: 'enabled', allow_net: [`192.0.2.0/${'0'.repeat(48 * 1024)}24`] },
+    }
+    const payload = status({
+      persisted: historical,
+      observed: { ...historical, application_state: 'confirmed' },
+    })
+    expect(Buffer.byteLength(JSON.stringify(payload))).toBeGreaterThan(64 * 1024)
+    reply(200, payload)
+
+    await expect(control.status()).resolves.toMatchObject({
+      persisted: historical,
+      observed: { ...historical, application_state: 'confirmed' },
+    })
+  })
+
+  it('bounds status by serialized bytes', async () => {
+    const json = JSON.stringify(status())
+    const byteLimit = 2 * 1024 * 1024
+    answer = (_request, response) => response.end(json.padEnd(byteLimit))
+    await expect(control.status()).resolves.toMatchObject({ persisted: candidate })
+
+    answer = (_request, response) => response.end(json.padEnd(byteLimit + 1))
+    await expect(control.status()).rejects.toMatchObject({ status: 503 })
+  })
+
   it.each([
     ['missing ETag', 200, policy, undefined],
     ['weak ETag', 200, policy, 'W/"candidate-b"'],
@@ -174,9 +202,9 @@ describe('revision-required outbound Runner HTTP boundary', () => {
     expect(requests).toHaveLength(1)
   })
 
-  it('bounds the response body', async () => {
-    reply(200, 'x'.repeat(65536))
-    await expect(control.status()).rejects.toThrow('uncertain')
+  it('retains the 64 KiB limit for a replacement acknowledgement', async () => {
+    reply(200, 'x'.repeat(65537), '"candidate-b"')
+    await expect(control.replace('initial', candidate)).rejects.toThrow('uncertain')
   })
 
   it('keeps response-body consumption inside the real ten-second deadline', async () => {

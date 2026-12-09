@@ -536,6 +536,37 @@ async fn outbound_revision_persistence_failure_restores_with_fresh_identity() {
 }
 
 #[tokio::test]
+async fn outbound_revision_cannot_restore_unrepresentable_predecessor() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let mut previous = snapshot("initial", NetworkMode::Enabled);
+    previous.policy.allow_net = vec!["*.".to_string()];
+    bx.runtime
+        .box_manager
+        .save_outbound(bx.id(), &previous.policy)
+        .unwrap();
+    backend.observed.lock().unwrap().snapshot = previous.clone();
+
+    let db = database(bx);
+    db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let error = bx
+        .replace_outbound_control(candidate.clone(), None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, BoxliteError::InvalidState(_)));
+    assert!(error.to_string().contains("application is uncertain"));
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        backend.outbound_snapshot().await.unwrap().snapshot,
+        candidate
+    );
+    assert_eq!(bx.persisted_outbound().await.unwrap(), previous);
+    assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
+}
+
+#[tokio::test]
 async fn outbound_revision_stale_restoration_preserves_uncertainty() {
     let (fixture, backend) = fixture(Reply::Ack).await;
     let bx = &fixture.box_impl;
@@ -685,7 +716,9 @@ async fn outbound_revision_keeps_applied_identity_if_restoration_exceeds_wire_li
         1,
         "an unsendable restoration must never be dispatched"
     );
-    assert!(matches!(result, Err(BoxliteError::Database(_))));
+    let error = result.unwrap_err();
+    assert!(matches!(error, BoxliteError::InvalidState(_)));
+    assert!(error.to_string().contains("application is uncertain"));
     assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
 
     let next = replacement("initial", snapshot("rev-next", NetworkMode::Enabled));
@@ -734,11 +767,21 @@ async fn outbound_revision_can_advance_when_failed_enables_fill_history() {
 
 #[tokio::test]
 async fn outbound_revision_at_capacity_can_replace_an_oversized_installed_policy() {
+    let rules = vec!["api.example.com".to_string(); 5_000];
+    assert!(serde_json::to_vec(&rules).unwrap().len() > 64 * 1024);
+    replace_installed_policy_at_capacity(rules).await;
+}
+
+#[tokio::test]
+async fn outbound_revision_at_capacity_can_replace_an_unrepresentable_installed_policy() {
+    replace_installed_policy_at_capacity(vec!["*.".to_string()]).await;
+}
+
+async fn replace_installed_policy_at_capacity(rules: Vec<String>) {
     let (fixture, backend) = fixture(Reply::BeforeApply).await;
     let bx = &fixture.box_impl;
     let mut installed = snapshot("initial", NetworkMode::Enabled);
-    installed.policy.allow_net = vec!["api.example.com".to_string(); 5_000];
-    assert!(serde_json::to_vec(&installed.policy).unwrap().len() > 64 * 1024);
+    installed.policy.allow_net = rules;
     backend.observed.lock().unwrap().snapshot = installed;
 
     for _ in 0..16 {

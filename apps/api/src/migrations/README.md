@@ -270,7 +270,13 @@ The suites clean their temporary databases or schemas and run in API CI.
 Existing policies remain unchanged and acquire the documented `initial` revision when read by versioned coordination.
 
 Pending candidates and assigned Runner ownership survive coordinator restarts in the same row.
-Reverting drops this recovery evidence; stop versioned outbound writers and resolve pending attempts before rollback.
+Reverting drops this recovery evidence. Use a maintenance window for the following steps.
+
+1. Pause new outbound writes and Box migration intake. Drain both export and import jobs and their completion handlers, since an export can still queue an import.
+2. Reconcile all pending outbound attempts and import handoffs through the compatible API and Runner. Use the policy from the saved restoration candidate for an existing restoration. If a handoff Box is stopped, start it on the assigned Runner, verify the reconciled policy and cleared handoff, then return it to stopped.
+3. Stop all column readers and writers, including import receivers, and wait for their transactions to finish. Pause other migration entry points and wait for their in-flight migrations to finish.
+4. Check that no import-capable work, pending or earlier outbound attempts, or handoff markers remain, and that `AddOutboundControl1794888000000` is the last applied migration. Keep the column if any of these checks fails or the intended policy cannot be confirmed.
+5. Revert the migration while writers and other migrators remain paused. Resume with an API build compatible with the schema without this column.
 See the [outbound durability contract](../../../../docs/contributing/architecture/outbound-contract.md#cloud-durable-intent).
 
 ## Reverting Migrations

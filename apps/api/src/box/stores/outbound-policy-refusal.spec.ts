@@ -45,6 +45,7 @@ function memoryStore(record: OutboundControlRecord, rejectDisabled = false) {
     const result = await run({
       box,
       manager,
+      beforeDispatch: async () => ({ signal: new AbortController().signal, check: () => undefined }),
       write: async (record, confirmed) => {
         if (rejectDisabled && confirmed?.policy.mode === 'disabled') throw new Error('refused publication')
         outboundRecord({ outboundControl: record } as Box)

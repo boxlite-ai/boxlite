@@ -27,6 +27,7 @@ import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated
 import { BoxInboundModeUpdatedEvent } from '../events/box-inbound-mode-updated.event'
 import { BoxOrganizationUpdatedEvent } from '../events/box-organization-updated.event'
 import { BoxLookupCacheInvalidationService } from '../services/box-lookup-cache-invalidation.service'
+import { BOX_MONOTONIC_UPDATED_AT_SQL, EXEC_SNAPSHOT_PROJECTION } from '../utils/box-monotonic-updated-at'
 import { BoxCreationAdmissionUnavailableError, BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { RegistryCredential } from '../../registry/entities/registry-credential.entity'
 import { registryProxyHost } from '../../registry/utils/registry-proxy.util'
@@ -267,7 +268,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const { updateData, entity, maxCreatedBoxes } = params
 
     if (raw) {
-      await this.repository.update(id, updateData)
+      // Even bookkeeping writes must not regress the row's updatedAt below the
+      // last monotonic stamp: TypeORM's auto CURRENT_TIMESTAMP would roll it
+      // back (e.g. past a GREATEST-stamped T_prev) and the snapshot guard
+      // would then reject the next legitimate STOP/DESTROY write-through.
+      await this.repository
+        .createQueryBuilder()
+        .update(Box)
+        .set({ ...updateData, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+        .where('id = :id', { id })
+        .execute()
       return
     }
 
@@ -283,21 +293,31 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const invariantChanges = box.enforceInvariants()
 
     await this.withCreationAdmission(box.organizationId, maxCreatedBoxes, async (entityManager) => {
-      const result = await entityManager.update(
-        Box,
-        {
+      const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
+      for (const key of Object.keys(setValues)) {
+        if (setValues[key] === undefined) delete setValues[key]
+      }
+      const result = await entityManager
+        .createQueryBuilder()
+        .update(Box)
+        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+        .where({
           id: previousBox.id,
           state: previousBox.state,
           desiredState: previousBox.desiredState,
           pending: previousBox.pending,
           organizationId: previousBox.organizationId,
-        },
-        { ...updateData, ...invariantChanges },
-      )
+        })
+        .returning(EXEC_SNAPSHOT_PROJECTION)
+        .execute()
       if (!result.affected) {
         throw new BoxConflictError()
       }
-      box.updatedAt = new Date()
+      // Hydrate from the RETURNING row: a concurrent optimistic update may
+      // have committed between the pre-read and this statement, so the row as
+      // of this write is the authoritative projection for the write-through.
+      const stampedRow = result.raw?.[0] as Partial<Box> | undefined
+      if (stampedRow) Object.assign(box, stampedRow)
 
       if (
         (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
@@ -307,8 +327,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       }
     })
 
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
     this.emitUpdateEvents(box, previousBox)
-    this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)
 
     return box
@@ -438,19 +458,44 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       checkpointState.activeJobId = null
       checkpointState.sequence += 1
       await manager.save(BoxCheckpointState, checkpointState)
-      Object.assign(box, Box.getSoftDeleteUpdate(box), {
+      const softDelete = Box.getSoftDeleteUpdate(box)
+      Object.assign(box, softDelete, {
         state: BoxState.ERROR,
         recoverable: false,
         errorReason: 'Checkpoint operation cancelled for Box deletion',
       })
       box.assertValid()
-      box.enforceInvariants()
-      await manager.save(Box, box)
+      const invariantChanges = box.enforceInvariants()
+      // One statement: the save()+re-stamp pair would first overwrite the row's
+      // monotonic watermark with a client clock (TypeORM's update-date column)
+      // and then floor off that clobbered value, letting updatedAt regress
+      // below the previous stamp. getSoftDeleteUpdate is computed once — its
+      // name embeds the box name, so a second call after the Object.assign
+      // would double-prefix it and break the CI deletion ledger lookup.
+      const setValues: Record<string, unknown> = {
+        ...softDelete,
+        state: BoxState.ERROR,
+        recoverable: false,
+        errorReason: 'Checkpoint operation cancelled for Box deletion',
+        ...invariantChanges,
+      }
+      for (const key of Object.keys(setValues)) {
+        if (setValues[key] === undefined) delete setValues[key]
+      }
+      const stamped = await manager
+        .createQueryBuilder()
+        .update(Box)
+        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+        .where('id = :id', { id: box.id })
+        .returning(EXEC_SNAPSHOT_PROJECTION)
+        .execute()
+      const stampedRow = stamped.raw?.[0] as Partial<Box> | undefined
+      if (stampedRow) Object.assign(box, stampedRow)
       await manager.query('DELETE FROM secret_credential WHERE box_id = $1', [box.id])
       return { box, previous }
     })
+    await this.invalidateLookupCacheOnUpdate(changed.box, changed.previous)
     this.emitUpdateEvents(changed.box, changed.previous)
-    this.invalidateLookupCacheOnUpdate(changed.box, changed.previous)
     await this.afterBoxWrite(changed.box, changed.previous)
     return changed.box
   }
@@ -497,32 +542,32 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     Object.assign(box, Box.getSoftDeleteUpdate(box))
     box.assertValid()
     const invariantChanges = box.enforceInvariants()
-    box.updatedAt = new Date()
     const runnerRelease = invariantChanges.runnerId === null ? ', "runnerId" = NULL' : ''
 
     const destroyed = await this.manager.query(
       `WITH destroyed AS (
          UPDATE box
-         SET pending = $7,
-             "desiredState" = $4,
+         SET pending = $6,
+             "desiredState" = $3,
              name = $2,
-             "updatedAt" = $3${runnerRelease}
+             "updatedAt" = ${BOX_MONOTONIC_UPDATED_AT_SQL}${runnerRelease}
          WHERE id = $1
-           AND state = $5
-           AND pending = $6
-         RETURNING id, "runnerId"
+           AND state = $4
+           AND pending = $5
+         RETURNING id, "runnerId", "updatedAt"
        ), credentials AS (
          DELETE FROM secret_credential
          WHERE box_id IN (SELECT id FROM destroyed)
        )
-       SELECT id, "runnerId" FROM destroyed`,
-      [box.id, box.name, box.updatedAt, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending, box.pending],
+       SELECT id, "runnerId", "updatedAt" FROM destroyed`,
+      [box.id, box.name, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending, box.pending],
     )
     if (destroyed.length !== 1) throw new BoxConflictError()
     box.runnerId = destroyed[0].runnerId
+    box.updatedAt = destroyed[0].updatedAt
 
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
     this.emitUpdateEvents(box, previousBox)
-    this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)
     return box
   }
@@ -574,11 +619,22 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       box.assertValid()
       const invariantChanges = box.enforceInvariants()
 
-      await entityManager.update(Box, id, { ...updateData, ...invariantChanges })
+      const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
+      for (const key of Object.keys(setValues)) {
+        if (setValues[key] === undefined) delete setValues[key]
+      }
+      const result = await entityManager
+        .createQueryBuilder()
+        .update(Box)
+        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+        .where('id = :id', { id })
+        .returning(['updatedAt'])
+        .execute()
       if (box.desiredState === BoxDesiredState.DESTROYED) {
         await entityManager.query('DELETE FROM secret_credential WHERE box_id = $1', [id])
       }
-      box.updatedAt = new Date()
+      const stampedRow = (result as { raw?: Array<{ updatedAt: Date }> } | undefined)?.raw?.[0]
+      box.updatedAt = stampedRow?.updatedAt ?? box.updatedAt
 
       if (
         (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
@@ -587,12 +643,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }
 
-      this.emitUpdateEvents(box, previousBox)
-      this.invalidateLookupCacheOnUpdate(box, previousBox)
-
       return [box, previousBox] as const
     })
 
+    await this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)
+    this.emitUpdateEvents(updatedBox, previousBox)
     await this.afterBoxWrite(updatedBox, previousBox)
     return updatedBox
   }
@@ -604,7 +659,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    */
   async conditionalStartForProxy(boxId: string, organizationId: string): Promise<Box | null> {
     try {
-      return await this.manager.transaction(async (entityManager) => {
+      const updated = await this.manager.transaction(async (entityManager) => {
         // Bound the row-lock wait at the DB level. SET LOCAL scopes the timeout
         // to this transaction only, so it never leaks to other queries sharing
         // the pooled connection. The value is a hardcoded constant — no
@@ -618,7 +673,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
           .set({
             pending: true,
             desiredState: BoxDesiredState.STARTED,
-            updatedAt: new Date(),
+            updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL,
           })
           .where('id = :id', { id: boxId })
           .andWhere('"organizationId" = :org', { org: organizationId })
@@ -636,17 +691,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         // caller's events → toBoxDto) get an entity, not a raw row.
         const updated = entityManager.create(Box, raw)
 
-        // id / name / org haven't changed, but the cached entity snapshot still
-        // holds the old desiredState/pending — invalidate so subsequent
-        // findOneByIdOrName fetches fresh values.
-        this.invalidateLookupCacheOnUpdate(updated, {
+        return updated
+      })
+      if (updated) {
+        await this.invalidateLookupCacheOnUpdate(updated, {
           organizationId: updated.organizationId,
           name: updated.name,
           authToken: updated.authToken,
         })
-
-        return updated
-      })
+      }
+      return updated
     } catch (err) {
       // Lock wait exceeded lock_timeout: the row is being started/stopped
       // concurrently, so we lost the race. No-op — same semantics as a zero-row
@@ -1003,14 +1057,22 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   private invalidateLookupCacheOnUpdate(
     updatedBox: Box,
     previousBox: Pick<Box, 'organizationId' | 'name' | 'authToken'>,
-  ): void {
+  ): Promise<void> {
+    let invalidated = Promise.resolve()
     try {
-      this.boxLookupCacheInvalidationService.invalidate({
+      invalidated = this.boxLookupCacheInvalidationService.invalidate({
         id: updatedBox.id,
         organizationId: updatedBox.organizationId,
         previousOrganizationId: previousBox.organizationId,
         name: updatedBox.name,
         previousName: previousBox.name,
+        runnerId: updatedBox.runnerId,
+        state: updatedBox.state,
+        desiredState: updatedBox.desiredState,
+        pending: updatedBox.pending,
+        autoResume: updatedBox.autoResume,
+        autoStop: updatedBox.autoStop,
+        updatedAt: updatedBox.updatedAt,
       })
     } catch (error) {
       this.logger.warn(
@@ -1020,15 +1082,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
     try {
       if (updatedBox.authToken !== previousBox.authToken) {
-        this.boxLookupCacheInvalidationService.invalidate({
-          authToken: updatedBox.authToken,
-        })
+        this.boxLookupCacheInvalidationService.invalidateAuthToken(updatedBox.authToken)
       }
     } catch (error) {
       this.logger.warn(
         `Failed to enqueue box lookup cache invalidation on update (authToken) for ${updatedBox.id}: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
+    return invalidated
   }
 
   /**

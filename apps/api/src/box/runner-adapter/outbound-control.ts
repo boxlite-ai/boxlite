@@ -3,6 +3,13 @@ import { Runner } from '../entities/runner.entity'
 import { validateNetworkAllowList } from '../utils/network-validation.util'
 import { OutboundPolicy } from './network-policy'
 
+const OUTBOUND_WRITE_BYTES = 64 * 1024
+const OUTBOUND_STATUS_BYTES = 2 * 1024 * 1024
+
+export function outboundPolicyFitsRunner(policy: OutboundPolicy): boolean {
+  return Buffer.byteLength(JSON.stringify(policy)) <= OUTBOUND_WRITE_BYTES
+}
+
 export type OutboundSnapshot = { revision: string; policy: OutboundPolicy }
 export type OutboundPhase = 'pending' | 'confirmed' | 'uncertain'
 export type OutboundStatus = {
@@ -16,8 +23,17 @@ export type OutboundStatus = {
 
 export interface OutboundControl {
   status(timeoutMs?: number): Promise<OutboundStatus>
-  replace(expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'>
-  recover(bootId: string, expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'>
+  replace(
+    expected: string,
+    candidate: OutboundSnapshot,
+    signal?: AbortSignal,
+  ): Promise<'applied' | 'precondition_failed'>
+  recover(
+    bootId: string,
+    expected: string,
+    candidate: OutboundSnapshot,
+    signal?: AbortSignal,
+  ): Promise<'applied' | 'precondition_failed'>
 }
 
 export function validOutboundRevision(value: unknown): value is string {
@@ -83,7 +99,7 @@ export class RunnerOutboundControl implements OutboundControl {
   }
 
   async status(timeoutMs?: number): Promise<OutboundStatus> {
-    const { response, body } = await this.request('/status', 'GET', {}, timeoutMs)
+    const { response, body } = await this.request('/status', 'GET', {}, timeoutMs, OUTBOUND_STATUS_BYTES)
     this.checkResponse(response, body)
     if (!record(body) || !Array.isArray(body.capabilities) || !body.capabilities.includes('revision-v1')) {
       throw new ServiceUnavailableException('Runner lacks revision-v1 outbound status')
@@ -114,22 +130,28 @@ export class RunnerOutboundControl implements OutboundControl {
     return { ...result, boot_id: recovery ? result.boot_id : undefined, recovery }
   }
 
-  async replace(expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'> {
-    return this.write(expected, candidate)
+  async replace(
+    expected: string,
+    candidate: OutboundSnapshot,
+    signal?: AbortSignal,
+  ): Promise<'applied' | 'precondition_failed'> {
+    return this.write(expected, candidate, signal)
   }
 
   async recover(
     bootId: string,
     expected: string,
     candidate: OutboundSnapshot,
+    signal?: AbortSignal,
   ): Promise<'applied' | 'precondition_failed'> {
     if (!validOutboundRevision(bootId)) throw new BadRequestException('A valid outbound boot identity is required')
-    return this.write(expected, candidate, bootId)
+    return this.write(expected, candidate, signal, bootId)
   }
 
   private async write(
     expected: string,
     candidate: OutboundSnapshot,
+    signal?: AbortSignal,
     bootId?: string,
   ): Promise<'applied' | 'precondition_failed'> {
     if (
@@ -147,6 +169,7 @@ export class RunnerOutboundControl implements OutboundControl {
         ...(bootId ? { 'X-Boxlite-Outbound-Boot': bootId } : {}),
       },
       body: JSON.stringify(candidate.policy),
+      signal,
     })
     if (response.status === 412) return 'precondition_failed'
     this.checkResponse(response, body)
@@ -181,18 +204,21 @@ export class RunnerOutboundControl implements OutboundControl {
   private async request(
     path: string,
     method: string,
-    init: { headers?: Record<string, string>; body?: string } = {},
+    init: { headers?: Record<string, string>; body?: string; signal?: AbortSignal } = {},
     timeoutMs = 10000,
+    maxResponseBytes = OUTBOUND_WRITE_BYTES,
   ) {
     const controller = new AbortController()
     const deadline = setTimeout(() => controller.abort(), timeoutMs)
+    const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal
     try {
+      signal.throwIfAborted()
       const response = await fetch(this.url + path, {
         method,
         headers: { Authorization: `Bearer ${this.runner.apiKey}`, 'Content-Type': 'application/json', ...init.headers },
         body: init.body,
         redirect: 'error',
-        signal: controller.signal,
+        signal,
       })
       // Refusal is complete at the headers; an error page must not turn it into an uncertain body timeout.
       if (response.status === 412) {
@@ -203,7 +229,7 @@ export class RunnerOutboundControl implements OutboundControl {
       const cancelBody = () => {
         void reader?.cancel().catch(() => undefined)
       }
-      controller.signal.addEventListener('abort', cancelBody, { once: true })
+      signal.addEventListener('abort', cancelBody, { once: true })
       const chunks: Uint8Array[] = []
       let size = 0
       try {
@@ -212,15 +238,15 @@ export class RunnerOutboundControl implements OutboundControl {
             const { done, value } = await reader.read()
             if (done) break
             size += value.length
-            if (size > 65536) throw new Error('Outbound control response too large')
+            if (size > maxResponseBytes) throw new Error('Outbound control response too large')
             chunks.push(value)
           }
       } finally {
-        controller.signal.removeEventListener('abort', cancelBody)
+        signal.removeEventListener('abort', cancelBody)
         await reader?.cancel().catch(() => undefined)
         reader?.releaseLock()
       }
-      controller.signal.throwIfAborted()
+      signal.throwIfAborted()
       const text = Buffer.concat(chunks).toString('utf8')
       let body: unknown = null
       try {

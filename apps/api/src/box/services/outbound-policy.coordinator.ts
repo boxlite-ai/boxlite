@@ -11,6 +11,7 @@ import {
   OutboundControl,
   OutboundSnapshot,
   OutboundStatus,
+  outboundPolicyFitsRunner,
   sameOutboundPolicy,
   sameOutboundSnapshot,
   validOutboundSnapshot,
@@ -22,6 +23,7 @@ import {
   outboundRecord,
   persistedOutbound,
 } from '../stores/outbound-policy.store'
+import { normalizeOutboundRule } from '../utils/network-validation.util'
 
 type Attempt = {
   pending: OutboundPending
@@ -31,10 +33,11 @@ type Attempt = {
   recoveringPrior?: true
   restoring?: true
   restorationPolicy?: OutboundPolicy
+  restorationPredecessor?: OutboundSnapshot
 }
 type Reservation = { attempt: Attempt } | { completed: Box }
 
-const RESERVATION_STATUS_RECHECK_MS = 250
+const GUARDED_STATUS_TIMEOUT_MS = 2000
 
 function samePending(left: OutboundPending | undefined, right: OutboundPending): boolean {
   return (
@@ -54,6 +57,31 @@ function completed(status: OutboundStatus, candidate: OutboundSnapshot): boolean
     status.observed.application_state === 'confirmed' &&
     sameOutboundSnapshot(status.persisted, candidate) &&
     sameOutboundSnapshot(status.observed, candidate)
+  )
+}
+
+function sameRestoredPolicy(restored: OutboundPolicy, requested: OutboundPolicy): boolean {
+  const normalize = (policy: OutboundPolicy): OutboundPolicy => ({
+    ...policy,
+    allow_net: policy.allow_net.map(normalizeOutboundRule),
+  })
+  return sameOutboundPolicy(normalize(restored), normalize(requested))
+}
+
+function canResumeRestoration(
+  status: OutboundStatus,
+  pending: OutboundPending,
+  predecessor: OutboundSnapshot,
+): boolean {
+  return (
+    status.recovery === true &&
+    !!pending.bootId &&
+    status.boot_id === pending.bootId &&
+    (completed(status, predecessor) ||
+      (sameOutboundSnapshot(status.persisted, predecessor) &&
+        status.pending_revision === pending.candidate.revision &&
+        status.observed?.application_state === 'confirmed' &&
+        sameOutboundSnapshot(status.observed, pending.candidate)))
   )
 }
 
@@ -112,6 +140,9 @@ export class OutboundPolicyCoordinator {
       ) {
         previous = confirmed.candidate
         await locked.write({ version: 1, revision: previous.revision }, previous)
+        if (record.version === 2 && confirmed === record.pending && sameRestoredPolicy(previous.policy, policy)) {
+          return { completed: locked.box }
+        }
         handoff = undefined
         previousAttempts = []
       } else if (!handoff && completed(runtime, previous)) {
@@ -121,6 +152,7 @@ export class OutboundPolicyCoordinator {
       const prior = record.pending
       if (
         canAdoptImport &&
+        record.version === 1 &&
         prior &&
         runtime.recovery &&
         runtime.boot_id &&
@@ -167,6 +199,9 @@ export class OutboundPolicyCoordinator {
       ) {
         const imported = { ...candidate, policy: runtime.persisted.policy }
         if (validOutboundSnapshot(imported)) {
+          if (!outboundPolicyFitsRunner(imported.policy)) {
+            throw new ConflictException('Imported outbound policy exceeds the Runner write limit')
+          }
           const pending = {
             expected: runtime.persisted.revision,
             candidate: imported,
@@ -178,6 +213,24 @@ export class OutboundPolicyCoordinator {
         }
       }
       if (record.version === 2 && prior && previousAttempts.includes(prior)) {
+        const predecessor = record.earlier?.at(-1)?.candidate
+        if (
+          canAdoptImport &&
+          prior.runnerId === locked.box.runnerId &&
+          predecessor &&
+          canResumeRestoration(runtime, prior, predecessor) &&
+          outboundPolicyFitsRunner(prior.candidate.policy)
+        ) {
+          return {
+            attempt: {
+              pending: prior,
+              previous,
+              confirmed: false,
+              recoveringPrior: true,
+              restorationPredecessor: predecessor,
+            },
+          }
+        }
         throw new ConflictException('Outbound restoration needs reconciliation before dispatch')
       }
       let expected = previous.revision
@@ -210,9 +263,10 @@ export class OutboundPolicyCoordinator {
     if ('completed' in reservation) return reservation.completed
     const attempt = reservation.attempt
     const reconciling = attempt.adoptingImport || attempt.recoveringPrior
+    const matchesRequested = attempt.restorationPredecessor ? sameRestoredPolicy : sameOutboundPolicy
     try {
       const result = await this.apply(id, organizationId, attempt, !reconciling)
-      if (!reconciling || sameOutboundPolicy(attempt.pending.candidate.policy, policy)) return result
+      if (!reconciling || matchesRequested(attempt.pending.candidate.policy, policy)) return result
     } catch (cause) {
       if (!attempt.confirmed) throw cause
       // A missing COMMIT reply is not evidence that the candidate failed to persist.
@@ -237,7 +291,12 @@ export class OutboundPolicyCoordinator {
             runnerId: locked.box.runnerId,
             ...(attempt.pending.bootId ? { bootId: attempt.pending.bootId } : {}),
           }
-          if (!validOutboundSnapshot(restoration.candidate)) throw cause
+          if (
+            !validOutboundSnapshot(restoration.candidate) ||
+            !outboundPolicyFitsRunner(restoration.candidate.policy)
+          ) {
+            throw cause
+          }
           const earlier = outboundAttempts(current)
           const needsOverflow = earlier.length === MAX_OUTBOUND_ATTEMPTS
           if (current.version === 2 || earlier.length > MAX_OUTBOUND_ATTEMPTS) throw cause
@@ -259,7 +318,7 @@ export class OutboundPolicyCoordinator {
         { invalidateAfterRead: cause instanceof OutboundCommitUnknown ? cause.confirmedBox : undefined },
       )
       if ('completed' in recovery) {
-        if (!reconciling || sameOutboundPolicy(attempt.pending.candidate.policy, policy)) {
+        if (!reconciling || matchesRequested(attempt.pending.candidate.policy, policy)) {
           return recovery.completed
         }
       } else {
@@ -321,7 +380,7 @@ export class OutboundPolicyCoordinator {
           const runtime =
             record.pending || record.handoffRunnerId
               ? await this.control(locked.box, locked.manager)
-                  .then((control) => control.status(RESERVATION_STATUS_RECHECK_MS))
+                  .then((control) => control.status(GUARDED_STATUS_TIMEOUT_MS))
                   .catch((cause) => {
                     throw new ServiceUnavailableException('Runner outbound readback failed; application is uncertain', {
                       cause,
@@ -383,6 +442,17 @@ export class OutboundPolicyCoordinator {
         throw new ConflictException('Outbound reservation lost ownership before dispatch')
       }
       const control = await this.control(locked.box, locked.manager)
+      if (attempt.restorationPredecessor) {
+        const status = await control.status(GUARDED_STATUS_TIMEOUT_MS)
+        if (status.boot_id === pending.bootId && completed(status, pending.candidate)) {
+          attempt.confirmed = true
+          await locked.write({ version: 1, revision: pending.candidate.revision }, pending.candidate)
+          return locked.box
+        }
+        if (!canResumeRestoration(status, pending, attempt.restorationPredecessor)) {
+          throw new ConflictException('Runner cannot confirm the outbound restoration predecessor')
+        }
+      }
       if (allowRestoration && (pending.bootId || pending.expected !== 'initial')) {
         // Reservation-time status can change before the dispatch transaction reclaims the Box.
         const predecessor = await control.status().catch(() => null)
@@ -396,19 +466,23 @@ export class OutboundPolicyCoordinator {
           attempt.restorationPolicy = predecessor.persisted.policy
         }
       }
+      const dispatch = await locked.beforeDispatch()
+      dispatch.check()
       let refused = false
       try {
         const result = pending.bootId
-          ? await control.recover(pending.bootId, pending.expected, pending.candidate)
-          : await control.replace(pending.expected, pending.candidate)
+          ? await control.recover(pending.bootId, pending.expected, pending.candidate, dispatch.signal)
+          : await control.replace(pending.expected, pending.candidate, dispatch.signal)
         refused = result === 'precondition_failed'
       } catch (cause) {
         const status = await control.status().catch(() => null)
-        if (!status || !completed(status, pending.candidate)) throw cause
+        if (!status || !completed(status, pending.candidate) || (pending.bootId && status.boot_id !== pending.bootId)) {
+          throw cause
+        }
       }
       if (refused) {
         const status = await control.status().catch(() => null)
-        if (!status || !completed(status, pending.candidate)) {
+        if (!status || !completed(status, pending.candidate) || (pending.bootId && status.boot_id !== pending.bootId)) {
           if (
             attempt.recoveringPrior ||
             !status?.observed ||

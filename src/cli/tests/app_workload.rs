@@ -59,8 +59,12 @@ async fn server(
 }
 
 async fn run(home: &std::path::Path, args: &[&str], success: bool) -> Value {
-    let result = tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
-        .env_clear()
+    let mut command = tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
+    command.env_clear();
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    let result = command
         .env("HOME", home)
         .env("PATH", "")
         .current_dir(home)
@@ -179,6 +183,111 @@ async fn app_workload_exchanges_oidc_ticket_and_keeps_redirects_and_credentials_
         serde_json::from_slice::<Value>(&requests.last().unwrap().body).unwrap(),
         json!({"next":"/admin","as":"qa@example.test","role":"owner"})
     );
+}
+
+#[tokio::test]
+async fn app_workload_reports_insufficient_balance_without_status_flags() {
+    let reason = json!({"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue.","next":"Top up the organization, wait for the balance to sync, then retry."});
+    let expected = reason.clone();
+    let server_reason = json!({"code":"insufficient_balance","message":"Server balance reason","next":"Server next step"});
+    let expected_server_reason = server_reason.clone();
+    let (site, _) = server(move |request| {
+        if request.path == "/server-message" {
+            return Response::builder()
+                .status(403)
+                .header("X-BoxLite-Error-Code", "insufficient_balance")
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({ "error": server_reason }).to_string()))
+                .unwrap();
+        }
+        if request.path == "/headers" {
+            return Response::builder()
+                .status(403)
+                .header("X-BoxLite-Error-Code", "insufficient_balance")
+                .body(Body::empty())
+                .unwrap();
+        }
+        (StatusCode::FORBIDDEN, axum::Json(json!({"error":reason}))).into_response()
+    })
+    .await;
+    let probe_refusal = expected.clone();
+    let (control, _) = server(move |request| {
+        if request.path.ends_with("/context") {
+            return axum::Json(json!({"live":{"deployment":1}})).into_response();
+        }
+        if request.path.ends_with("/probe") {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error":probe_refusal})),
+            )
+                .into_response();
+        }
+        axum::Json(json!({"url":format!("http://{site}")})).into_response()
+    })
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("credentials.toml"),
+        format!("[profiles.team]\nurl='http://{control}'\npath_prefix='org'\napi_key='org-key'\n"),
+    )
+    .unwrap();
+    for args in [
+        &["request", "/", "-X", "GET"][..],
+        &["curl", "/headers", "-X", "HEAD"][..],
+    ] {
+        let refusal = run(home.path(), args, false).await;
+        assert_eq!(refusal["error"], expected);
+    }
+    let refusal = run(
+        home.path(),
+        &["curl", "/server-message", "-X", "GET"],
+        false,
+    )
+    .await;
+    assert_eq!(refusal["error"], expected_server_reason);
+    let report = run(home.path(), &["status", "--diagnostics"], true).await;
+    let problem = &report["problems"][0];
+    assert_eq!(problem["id"], "reachable");
+    assert_eq!(problem["code"], expected["code"]);
+    assert_eq!(problem["message"], expected["message"]);
+    assert_eq!(report["ok"], false);
+}
+
+#[tokio::test]
+async fn private_app_request_reports_insufficient_balance_when_exchanging_its_ticket() {
+    let (app, requests) = server(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."})),
+        )
+            .into_response()
+    })
+    .await;
+    let (control, _) = server(move |r| {
+        let url = match r.path.as_str() {
+            "/v1/org/apps/shop/envs/main" => format!("http://{app}"),
+            "/v1/org/apps/shop/envs/main/open-ticket" => {
+                format!("http://{app}/.boxlite/open?t=one")
+            }
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        axum::Json(json!({"url":url})).into_response()
+    })
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("credentials.toml"),
+        format!("[profiles.team]\nurl='http://{control}'\npath_prefix='org'\nauth_method='oidc'\naccess_token='platform-token'\nexpires_at='2040-01-01T00:00:00Z'\n"),
+    )
+    .unwrap();
+    let refusal = run(home.path(), &["request", "/private"], false).await;
+    assert_eq!(
+        refusal["error"],
+        json!({"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue.","next":"Top up the organization, wait for the balance to sync, then retry."})
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/.boxlite/open?t=one");
 }
 
 #[tokio::test]

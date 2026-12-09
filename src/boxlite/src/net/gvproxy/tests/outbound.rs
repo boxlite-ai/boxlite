@@ -308,11 +308,11 @@ async fn outbound_snapshot_status_rejects_missing_capabilities_and_invalid_ident
         ("capabilities", Value::Null),
         (
             "policy",
-            serde_json::json!({"mode":"enabled", "allow_net":["bad host"]}),
+            serde_json::json!({"mode":"enabled", "allow_net":[42]}),
         ),
         (
             "policy",
-            serde_json::json!({"mode":"enabled", "allow_net":["192.0.2.1:443"]}),
+            serde_json::json!({"mode":"invalid", "allow_net":[]}),
         ),
         (
             "policy",

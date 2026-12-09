@@ -217,11 +217,11 @@ export class BoxMigrationJobReceiver {
           return null
         }
 
-        //  Neither row is stamped. `migrate.updatedAt` is the copy ValidCheck
-        //  compares against, and this is the last step that reads it: past the
-        //  commit point the migration only discards what it left behind, and a
-        //  re-drain re-copies the box's own `updatedAt` when it claims the row.
-        await bindImportedOutboundOwner(entityManager, box.id, targetRunnerId)
+        // Keep the migration's copy fence. The committed Box ownership
+        // write advances the exec snapshot's timestamp on the target.
+        const updatedAt = await bindImportedOutboundOwner(entityManager, box.id, targetRunnerId)
+        box.runnerId = targetRunnerId
+        if (updatedAt) box.updatedAt = updatedAt
 
         await this.updateMigration(entityManager, box.id, BoxMigrationState.PENDING_IMPORT, {
           state: BoxMigrationState.PENDING_DISCARD_EXPORTED,
@@ -235,10 +235,17 @@ export class BoxMigrationJobReceiver {
 
     if (moved) {
       //  The cached box still names the runner that no longer serves it.
-      this.boxLookupCacheInvalidationService.invalidate({
+      await this.boxLookupCacheInvalidationService.invalidate({
         id: moved.id,
         organizationId: moved.organizationId,
         name: moved.name,
+        runnerId: moved.runnerId,
+        state: moved.state,
+        desiredState: moved.desiredState,
+        pending: moved.pending,
+        autoResume: moved.autoResume,
+        autoStop: moved.autoStop,
+        updatedAt: moved.updatedAt,
       })
     }
   }

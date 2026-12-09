@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { createHash, randomUUID } from 'node:crypto'
 import { JobNotice } from '../jobs'
+import type { JobRejection } from '../job-observation'
 import { Json, StateConflict, StateCorrupt, StateRecord } from '../state/database'
 import { ExecutionLease, ListenerState, StateChange, StateCheck } from '../state/store'
 import {
@@ -52,6 +53,11 @@ const workerId = (key: string) => {
   if (!/^worker\/[a-f0-9]{32}$/.test(key)) throw new StateCorrupt()
   return key.slice(7)
 }
+const workerRejection = (row: AllocationRow, rejection: JobRejection): StateChange => ({
+  key: 'worker-rejection/' + workerId(row.record.key),
+  expected: null,
+  payload: { scope: row.value.scope, ...rejection },
+})
 const jobKey = (scope: ExecutionScope, job: JobNotice) => `job/${scope.installation.id}/${job.repository}/${job.job}`
 const allocationLink = (scope: ExecutionScope, value: Allocation) =>
   value.supply ? 'supply/' + value.name.slice(7) : jobKey(scope, value.job!)
@@ -365,29 +371,43 @@ export class ExecutionJournal {
     return { record: rows.find((row) => row.key === key)!, value }
   }
 
-  /** Only an original no-creation proof can retire an uncertain create intent. */
-  async rejectCreation(lease: ExecutionLease, key: string, version: string, effect: string): Promise<void> {
+  /** A reservation has no effect yet. A dispatched create requires proof for its exact intent. */
+  async rejectCreation(
+    lease: ExecutionLease,
+    key: string,
+    version: string,
+    effect: string | null,
+    rejection?: JobRejection,
+  ): Promise<void> {
     lease = { ...lease }
     const row = await this.allocation(lease, key)
     if (!row) throw new StateConflict()
     const target = await this.scope(lease, row.value.scope)
-    return this.serializeQuota(target.scope.organization, () => this.rejectCapacity(lease, key, version, effect))
+    return this.serializeQuota(target.scope.organization, () =>
+      this.rejectCapacity(lease, key, version, effect, rejection),
+    )
   }
-  private async rejectCapacity(lease: ExecutionLease, key: string, version: string, effect: string): Promise<void> {
+  private async rejectCapacity(
+    lease: ExecutionLease,
+    key: string,
+    version: string,
+    effect: string | null,
+    rejection?: JobRejection,
+  ): Promise<void> {
     lease = { ...lease }
     const row = await this.allocation(lease, key)
     if (!row || row.record.version !== version) throw new StateConflict()
     const value = row.value
     if (
-      value.box.phase !== 'requested' ||
       value.box.id !== null ||
       value.runner.phase !== 'none' ||
       value.delivery !== 'none' ||
-      value.effect?.kind !== 'box-create' ||
-      value.effect.id !== effect
+      (effect === null
+        ? value.box.phase !== 'none' || value.effect !== null
+        : value.box.phase !== 'requested' || value.effect?.kind !== 'box-create' || value.effect.id !== effect)
     )
       throw new Error('CI creation rejection does not match the original operation')
-    await this.remove(lease, row, true)
+    await this.remove(lease, row, true, rejection)
   }
 
   async advance(
@@ -405,12 +425,18 @@ export class ExecutionJournal {
     const target = await this.scope(lease, row.value.scope)
     return this.serializeQuota(target.scope.organization, () => this.advanceRecord(lease, key, version, change, checks))
   }
+  /** Preserve the unpaid dispatch result while its existing Box moves through normal cleanup. */
+  rejectDispatch(lease: ExecutionLease, row: AllocationRow, rejection: JobRejection): Promise<AllocationRow> {
+    if (row.value.box.phase !== 'known' || row.value.delivery !== 'none' || row.value.closing) throw new StateConflict()
+    return this.advanceRecord(lease, row.record.key, row.record.version, { closing: true }, [], rejection)
+  }
   private async advanceRecord(
     lease: ExecutionLease,
     key: string,
     version: string,
     change: AllocationChange,
     checks: readonly StateCheck[],
+    rejection?: JobRejection,
   ): Promise<AllocationRow> {
     lease = { ...lease }
     change = structuredClone(change)
@@ -436,6 +462,7 @@ export class ExecutionJournal {
     if (!delivery[previous.delivery].includes(value.delivery) || (previous.closing && !value.closing))
       throw new Error('CI allocation cannot move backwards')
     const changes: StateChange[] = [{ key, expected: version, payload: json(value) }]
+    if (rejection) changes.push(workerRejection(row, rejection))
     const released = previous.box.phase !== 'absent' && value.box.phase === 'absent'
     const capacityChanged = retryCapacity(previous) !== retryCapacity(value)
     let refreshScopeActivity: string | undefined
@@ -465,7 +492,12 @@ export class ExecutionJournal {
     await this.remove(lease, row, false)
   }
 
-  private async remove(lease: ExecutionLease, row: AllocationRow, occupied: boolean): Promise<void> {
+  private async remove(
+    lease: ExecutionLease,
+    row: AllocationRow,
+    occupied: boolean,
+    rejection?: JobRejection,
+  ): Promise<void> {
     const scope = await this.scope(lease, row.value.scope)
     const keys = [
       allocationLink(scope.scope, row.value),
@@ -483,6 +515,7 @@ export class ExecutionJournal {
       { key: row.record.key, expected: row.record.version },
     ]
     if (occupied) changes.push(...this.charge(await this.usage(Object.values(domains(scope.scope)), lease), -1))
+    if (rejection) changes.push(workerRejection(row, rejection))
     await this.state.commit(lease, changes)
   }
 

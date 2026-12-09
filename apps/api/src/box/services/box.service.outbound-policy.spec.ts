@@ -49,6 +49,17 @@ describe('BoxService outbound policy replacement', () => {
     expect(send).toHaveBeenCalledWith('initial', { revision: 'candidate-b', policy: trimmed })
   })
 
+  it('compacts an IPv4 prefix before replacing and storing an outbound policy', async () => {
+    const send = jest.spyOn(RunnerOutboundControl.prototype, 'replace').mockResolvedValue('applied')
+    const { service, boxRepository } = fixture()
+
+    await service.setOutboundNetwork('box1', { mode: 'enabled', allow_net: ['192.0.2.0/0024', 'example.com'] }, 'org1')
+
+    const policy = { mode: 'enabled', allow_net: ['192.0.2.0/24', 'example.com'] }
+    expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', policy, expect.any(Function))
+    expect(send).toHaveBeenCalledWith('initial', { revision: 'candidate-b', policy })
+  })
+
   it.each([
     ['a disabled policy with rules', { mode: 'disabled' as const, allow_net: ['example.com'] }, 'disabled outbound'],
     ['an invalid rule', { mode: 'enabled' as const, allow_net: ['10.0.0.0/33'] }, 'Invalid network allow list'],

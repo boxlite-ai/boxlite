@@ -7,6 +7,8 @@ export class PostgresCommitProxy {
   private readonly stalled = new Set<() => void>()
   private fault?: 'before' | 'after'
   private stall?: 'COMMIT' | 'ROLLBACK'
+  private holdUpdate?: () => void
+  private readonly heldUpdates = new Set<() => void>()
   rejectConnections = false
   rejectAfterCut = false
   cuts = 0
@@ -25,9 +27,13 @@ export class PostgresCommitProxy {
         upstream.destroy()
       }
       client.once('close', () => this.stalled.delete(close))
+      upstream.once('close', () => this.heldUpdates.delete(close))
       client.on('error', close)
       upstream.on('error', close)
-      client.on('end', () => upstream.end())
+      let updateReplyHeld: (() => void) | undefined
+      client.on('end', () => {
+        if (!updateReplyHeld) upstream.end()
+      })
       upstream.on('end', () => client.end())
       let startup = true
       let front = Buffer.alloc(0)
@@ -70,6 +76,15 @@ export class PostgresCommitProxy {
           const frame = back.subarray(0, length)
           back = back.subarray(length)
           if (afterCommit && frame[0] === 67 && frame.subarray(5).toString() === 'COMMIT\0') return close()
+          if (this.holdUpdate && frame[0] === 67 && frame.subarray(5).toString() === 'UPDATE 1\0') {
+            updateReplyHeld = this.holdUpdate
+            this.heldUpdates.add(close)
+            this.holdUpdate = undefined
+          }
+          if (updateReplyHeld) {
+            if (frame[0] === 90) updateReplyHeld()
+            continue
+          }
           client.write(frame)
         }
       })
@@ -91,7 +106,16 @@ export class PostgresCommitProxy {
     this.stall = command
   }
 
+  holdNextUpdateReply(): Promise<void> {
+    return new Promise((resolve) => {
+      this.holdUpdate = resolve
+    })
+  }
+
   closeStalls() {
+    this.holdUpdate = undefined
+    for (const close of this.heldUpdates) close()
+    this.heldUpdates.clear()
     this.stall = undefined
     for (const close of this.stalled) close()
     this.stalled.clear()

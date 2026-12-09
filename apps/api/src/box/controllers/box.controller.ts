@@ -4,9 +4,12 @@ import { Request } from 'express'
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
+import { INSUFFICIENT_BALANCE_CODE, INSUFFICIENT_BALANCE_MESSAGE } from '../errors/insufficient-balance.error'
+import { billingAdmission } from '../services/billing-admission'
 
 import {
   Controller,
+  SetMetadata,
   Req,
   Get,
   Post,
@@ -41,7 +44,8 @@ import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { BoxState } from '../enums/box-state.enum'
 import { Box } from '../entities/box.entity'
 import { ContentTypeInterceptor } from '../../common/interceptors/content-type.interceptors'
-import { BoxAccessGuard } from '../guards/box-access.guard'
+import { ACTIVITY_BOX, type ActivityRequest, BoxAccessGuard } from '../guards/box-access.guard'
+import { BillingAdmissionGuard } from '../guards/billing-admission.guard'
 import { CustomHeaders } from '../../common/constants/header.constants'
 import { AuthContext } from '../../common/decorators/auth-context.decorator'
 import { UserContext } from '../../common/decorators/user-context.decorator'
@@ -267,7 +271,7 @@ export class BoxController {
     type: BoxDto,
   })
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
-  @UseGuards(BoxAccessGuard)
+  @UseGuards(BillingAdmissionGuard, BoxAccessGuard)
   @Audit({
     action: AuditAction.RECOVER,
     targetType: AuditTarget.BOX,
@@ -324,6 +328,7 @@ export class BoxController {
   }
 
   @Post(':boxId/last-activity')
+  @SetMetadata(ACTIVITY_BOX, true)
   @ApiOperation({
     summary: 'Update box last activity',
     operationId: 'updateLastActivity',
@@ -341,8 +346,20 @@ export class BoxController {
   async updateLastActivity(
     @Param('boxId') boxId: string,
     @AuthContext() authContext: AuthContextType,
-    @Req() request: Request,
+    @Req() request: ActivityRequest,
   ): Promise<void> {
+    const activityBox = request[ACTIVITY_BOX]
+    if (activityBox && (activityBox.autoStop > 0 || activityBox.autoDelete > 0)) {
+      billingAdmission.assertAllowed(activityBox.organizationId)
+    }
+    const owner = request.headers['x-boxlite-owner-organization']
+    if (
+      authContext &&
+      isProxyContext(authContext) &&
+      typeof owner === 'string' &&
+      request.headers['x-boxlite-activity-extends-lifetime'] !== 'false'
+    )
+      billingAdmission.assertAllowed(owner)
     if (request.headers['x-boxlite-preview-open'] === '1' && authContext && isProxyContext(authContext)) {
       await this.boxService.updateLastActivityAt(boxId, new Date(), true)
       return
@@ -395,7 +412,10 @@ export class BoxController {
       execId: dto.executionId,
       apiKeyHash: authContext.apiKey?.keyHash,
     })
-    return { ticket, expiresIn: ATTACH_TICKET_TTL_SECONDS }
+    const attachError = billingAdmission.isBlocked(box.organizationId)
+      ? { code: INSUFFICIENT_BALANCE_CODE, message: INSUFFICIENT_BALANCE_MESSAGE }
+      : undefined
+    return { ticket, expiresIn: ATTACH_TICKET_TTL_SECONDS, ...(attachError && { attachError }) }
   }
 
   // wait up to `timeoutSeconds` for the box to start; if it doesn’t, return current box

@@ -49,6 +49,10 @@ func (p *Proxy) handleTunnelConnect(writer http.ResponseWriter, request *http.Re
 
 	runnerConn, err := p.dialGuestPortWithWake(request.Context(), boxID, port)
 	if err != nil {
+		if errors.Is(err, errInsufficientBalance) {
+			writeBillingRefusal(writer, request)
+			return
+		}
 		failure := guestDialFailure(writer.Header(), err)
 		http.Error(writer, failure.Message, failure.StatusCode)
 		return
@@ -75,6 +79,9 @@ func (p *Proxy) admitTunnelConnect(writer http.ResponseWriter, request *http.Req
 	if hostname, isAppDomain := p.appDomainHost(request.Host); isAppDomain {
 		target, err := p.resolveAppDomain(request.Context(), hostname)
 		switch {
+		case errors.Is(err, errInsufficientBalance):
+			writeBillingRefusal(writer, request)
+			return "", 0, false
 		case errors.Is(err, errAppDomainNotFound), err == nil && target.Type == "app":
 			http.Error(writer, "tunnel not found", http.StatusNotFound)
 			return "", 0, false
@@ -82,6 +89,7 @@ func (p *Proxy) admitTunnelConnect(writer http.ResponseWriter, request *http.Req
 			http.Error(writer, "tunnel access unavailable", http.StatusBadGateway)
 			return "", 0, false
 		}
+		setBoxOwner(request, target.boxBillingOwner)
 		return target.BoxID, target.Port, true
 	}
 
@@ -100,7 +108,11 @@ func (p *Proxy) admitTunnelConnect(writer http.ResponseWriter, request *http.Req
 		return "", 0, false
 	}
 	if authErr := p.authorizeTunnel(writer, request, boxID, port); authErr != nil {
-		http.Error(writer, authErr.message, authErr.status)
+		if authErr == balanceAuthError {
+			writeBillingRefusal(writer, request)
+		} else {
+			http.Error(writer, authErr.message, authErr.status)
+		}
 		return "", 0, false
 	}
 	return boxID, port, true

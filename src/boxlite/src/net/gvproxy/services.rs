@@ -411,12 +411,6 @@ impl NetworkBackend for GvproxyBackend {
                 "backend lacks revision-v1 capability".into(),
             ));
         }
-        observed
-            .status
-            .snapshot
-            .policy
-            .equivalent_gvproxy_policy()
-            .map_err(|e| BoxliteError::Network(format!("invalid outbound status policy: {e}")))?;
         let bounded_retries = observed
             .capabilities
             .iter()

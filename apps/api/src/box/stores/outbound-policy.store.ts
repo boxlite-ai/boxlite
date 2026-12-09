@@ -1,5 +1,6 @@
 import { NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { DataSource, EntityManager } from 'typeorm'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { Box } from '../entities/box.entity'
 import {
   MAX_OUTBOUND_ATTEMPTS,
@@ -75,18 +76,25 @@ function validAttempt(attempt: OutboundPending): boolean {
 }
 
 /** The migration receiver already holds the Box row lock. Keep ownership and intent in one write. */
-export async function bindImportedOutboundOwner(manager: EntityManager, id: string, runnerId: string): Promise<void> {
-  await manager
+export async function bindImportedOutboundOwner(
+  manager: EntityManager,
+  id: string,
+  runnerId: string,
+): Promise<Date | undefined> {
+  const moved = await manager
     .createQueryBuilder()
     .update(Box)
     .set({
       runnerId,
+      updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL,
       outboundControl: () =>
         `jsonb_set(COALESCE("outboundControl", '{"version":1,"revision":"initial"}'::jsonb),
           '{handoffRunnerId}', to_jsonb(CAST(:target AS text)))`,
     })
     .where('id = :id', { id, target: runnerId })
+    .returning(['updatedAt'])
     .execute()
+  return (moved.raw as { updatedAt: Date }[])[0]?.updatedAt
 }
 
 export function persistedOutbound(box: Box): OutboundSnapshot {
@@ -106,10 +114,16 @@ type OutboundBox = {
 }
 
 export type LockedOutboundBox = OutboundBox & {
+  beforeDispatch(): Promise<{ signal: AbortSignal; check(): void }>
   write(control: OutboundControlRecord, confirmed?: OutboundSnapshot): Promise<void>
 }
 
-type PgSession = { end(): Promise<void>; connection: { stream: { destroy(): void } } }
+type PgSession = {
+  end(): Promise<void>
+  on(event: 'error' | 'end', listener: () => void): void
+  off(event: 'error' | 'end', listener: () => void): void
+  connection: { stream: { destroy(): void } }
+}
 
 const OUTBOUND_DB_DEADLINE_MS = 6000
 
@@ -154,31 +168,66 @@ export class OutboundPolicyStore {
     const runner = this.dataSource.createQueryRunner('master')
     let session: PgSession | undefined
     let discarded = false
+    const disconnected = new AbortController()
+    const abort = () => {
+      disconnected.abort(new ServiceUnavailableException('Outbound database session ended; application is uncertain'))
+    }
     const discard = () => {
+      abort()
       if (!session || discarded) return
       discarded = true
       void session.end().catch(() => undefined)
       session.connection.stream.destroy()
     }
-    const transact = async (signal?: AbortSignal) => {
+    const transact = async (deadline?: AbortSignal) => {
+      const signal = deadline ? AbortSignal.any([deadline, disconnected.signal]) : disconnected.signal
+      const database = <R>(operation: (bound: AbortSignal) => Promise<R>) =>
+        databaseDeadline(async (bound) => {
+          const active = AbortSignal.any([signal, bound])
+          active.throwIfAborted()
+          const result = await operation(active)
+          active.throwIfAborted()
+          return result
+        }, discard)
       let committing = false
       let confirmedBox: Box | undefined
-      let rechecked = false
+      let committed = false
+      let rechecked: Box | undefined
       try {
         session = await runner.connect()
-        signal?.throwIfAborted()
-        await runner.startTransaction()
-        signal?.throwIfAborted()
-        await runner.query("SET LOCAL lock_timeout = '5s'")
-        signal?.throwIfAborted()
-        const box = await this.find(runner.manager, id, organizationId, true)
-        signal?.throwIfAborted()
-        rechecked = true
+        signal.throwIfAborted()
+        session.on('error', abort)
+        session.on('end', abort)
+        await database(async (active) => {
+          await runner.startTransaction()
+          active.throwIfAborted()
+          await runner.query(`
+            SELECT set_config('lock_timeout', '5s', true),
+                   set_config('statement_timeout', '5500ms', true),
+                   set_config('idle_in_transaction_session_timeout', '40s', true)
+          `)
+        })
+        const box = await database(() => this.find(runner.manager, id, organizationId, true))
+        if (recovery?.invalidateAfterRead) rechecked = runner.manager.create(Box, box)
         const result = await operation({
           box,
           manager: runner.manager,
+          beforeDispatch: async () => {
+            const expiresAt = performance.now() + OUTBOUND_DB_DEADLINE_MS
+            // The query runner keeps the same session and row lock for both checks.
+            await database(() => this.find(runner.manager, id, organizationId, true))
+            return {
+              signal,
+              check: () => {
+                signal.throwIfAborted()
+                if (performance.now() >= expiresAt) {
+                  throw new ServiceUnavailableException('Outbound database dispatch deadline expired')
+                }
+              },
+            }
+          },
           write: async (control, confirmed) => {
-            signal?.throwIfAborted()
+            signal.throwIfAborted()
             outboundRecord({ outboundControl: control } as Box)
             if (
               confirmed &&
@@ -195,21 +244,34 @@ export class OutboundPolicyStore {
                   }
                 : {}),
             }
-            const written = await runner.manager.update(Box, { id, organizationId }, update)
+            const written = await database(async (active) => {
+              await runner.query(`
+                SELECT set_config('statement_timeout', '5s', true),
+                       set_config('idle_in_transaction_session_timeout', '6s', true)
+              `)
+              active.throwIfAborted()
+              return runner.manager
+                .createQueryBuilder()
+                .update(Box)
+                .set({ ...update, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+                .where({ id, organizationId })
+                .returning(['updatedAt'])
+                .execute()
+            })
             if (written.affected !== 1) throw new NotFoundException('Box not found')
-            Object.assign(box, update)
+            Object.assign(box, update, { updatedAt: (written.raw as { updatedAt: Date }[])[0].updatedAt })
             if (confirmed) confirmedBox = box
           },
         })
-        signal?.throwIfAborted()
+        signal.throwIfAborted()
         committing = true
-        await databaseDeadline(() => runner.commitTransaction(), discard)
-        signal?.throwIfAborted()
+        await database(() => runner.commitTransaction())
+        committed = true
         return result
       } catch (cause) {
         // ROLLBACK cannot prove that a preceding COMMIT failed.
         let failure = cause
-        if (runner.isTransactionActive && !discarded) {
+        if (runner.isTransactionActive && !discarded && !disconnected.signal.aborted) {
           try {
             await databaseDeadline(() => runner.rollbackTransaction(), discard)
           } catch (cleanup) {
@@ -221,12 +283,12 @@ export class OutboundPolicyStore {
         throw failure
       } finally {
         try {
+          session?.off('error', abort)
+          session?.off('end', abort)
           await runner.release()
         } finally {
-          if (committing && confirmedBox) this.invalidateLookup?.(confirmedBox)
-          if (rechecked && recovery?.invalidateAfterRead) {
-            this.invalidateLookup?.(recovery.invalidateAfterRead)
-          }
+          const known = committed && confirmedBox ? confirmedBox : rechecked
+          if (known) this.invalidateLookup?.(known)
         }
       }
     }

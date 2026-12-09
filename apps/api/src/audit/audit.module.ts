@@ -21,6 +21,8 @@ import { OpensearchModule } from 'nestjs-opensearch'
 import { AuditStorageAdapterProvider } from './providers/audit-storage.provider'
 import { AuditPublisherProvider } from './providers/audit-publisher.provider'
 import { AUDIT_KAFKA_SERVICE } from './constants/audit-tokens'
+import { AuditWriteBatcher } from './services/audit-write-batcher'
+import { AuditWriteWorker } from './services/audit-write-worker'
 
 @Module({
   imports: [
@@ -56,6 +58,8 @@ import { AUDIT_KAFKA_SERVICE } from './constants/audit-tokens'
   controllers: [AuditController, AuditKafkaConsumerController],
   providers: [
     AuditService,
+    AuditWriteBatcher,
+    AuditWriteWorker,
     AuditInterceptor,
     AuditLogSubscriber,
     RedisLockProvider,

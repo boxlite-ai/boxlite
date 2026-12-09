@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { billingAdmission } from '../box/services/billing-admission'
 import { inspectJournal } from '@boxlite-ai/ci-listener/testing'
 import { testCapacity } from '@boxlite-ai/ci-listener/testing'
 import { randomUUID } from 'node:crypto'
@@ -48,6 +49,9 @@ import { AddSecretCredential1794873600000 } from '../migrations/pre-deploy/17948
 import { AddCiListenerState1793700000000 } from '../migrations/pre-deploy/1793700000000-add-ci-listener-state-migration'
 
 const integration = process.env.DB_HOST ? describe : describe.skip
+// Native worker tests borrow a lease without running the listener's renewal loop.
+const workerTestTimeoutMs = 60_000
+if (process.env.CI_TEST_ISOLATED_SCHEMA === '1') jest.setTimeout(workerTestTimeoutMs)
 integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () => {
   const schema = 'ci_native_' + randomUUID().replaceAll('-', ''),
     org = randomUUID(),
@@ -85,7 +89,10 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     limits = { resolveMaxCreatedBoxes: jest.fn() },
     runners = { findOneUncachedOrFail: jest.fn() }
   beforeAll(async () => {
-    if (!['localhost', '127.0.0.1', '::1'].includes(process.env.DB_HOST!))
+    if (
+      !['localhost', '127.0.0.1', '::1'].includes(process.env.DB_HOST!) &&
+      process.env.CI_TEST_ISOLATED_SCHEMA !== '1'
+    )
       throw Error(`Disposable local PostgreSQL required: DB_HOST=${process.env.DB_HOST}`)
     db = await new DataSource({
       type: 'postgres',
@@ -95,10 +102,12 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema,
+      uuidExtension: 'pgcrypto',
+      installExtensions: false,
       entities: [Box, BoxLastActivity, BoxCheckpointState, CheckpointOperation, Job],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
-      extra: { options: `-c search_path=${schema},public` },
+      extra: { options: `-c search_path=${schema}` },
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.synchronize()
@@ -205,7 +214,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     respond = async () => 204
     await store.initialize()
     journal = new ExecutionJournal(store.state)
-    lease = (await store.state.acquire(randomUUID(), 30000))!
+    lease = (await store.state.acquire(randomUUID(), workerTestTimeoutMs))!
   })
   async function prepared() {
     await store.applications().define(lease, scope(), app)
@@ -356,6 +365,26 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     expect(limits.resolveMaxCreatedBoxes).toHaveBeenCalledWith(org)
     await expect(host.create(config)).rejects.toThrow('already attempted')
   })
+  it('records a negative balance against the original creation intent before dispatch', async () => {
+    const { host, config, row } = await prepared()
+    billingAdmission.replace([org])
+    try {
+      const proof = {
+        rejectedCreationEffect: row.value.effect!.id,
+        platformStatus: 403,
+        rejection: {
+          code: 'insufficient_balance',
+          message: 'Insufficient balance. Top up your organization to continue.',
+        },
+      }
+      await expect(host.create(config)).rejects.toMatchObject(proof)
+      await expect(host.get(config.name)).rejects.toMatchObject(proof)
+      expect(await db.getRepository(Box).count()).toBe(0)
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
+
   it('passes parsed resources to BoxService and persists the requested native Box quantities', async () => {
     const { host, config } = await prepared()
     const resources = parseResourceLabels(['boxlite-2vcpu-4gbmem-10gbdisk'])!.resources
@@ -464,7 +493,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       "UPDATE ci_listener_state SET payload=payload||'{\"until\":0}'::jsonb WHERE namespace=$1 AND record_key='@lease'",
       [store.namespace],
     )
-    lease = (await store.state.acquire(randomUUID(), 30000))!
+    lease = (await store.state.acquire(randomUUID(), workerTestTimeoutMs))!
     expect(lease.epoch).toBe(previousEpoch + 1)
     const restarted = new CiNativeWorkers(store, platform, organizations as any, limits as any, runners as any).open(
       scope(),
@@ -754,7 +783,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       "UPDATE ci_listener_state SET payload=payload||'{\"until\":0}'::jsonb WHERE namespace=$1 AND record_key='@lease'",
       [store.namespace],
     )
-    lease = (await store.state.acquire(randomUUID(), 30000))!
+    lease = (await store.state.acquire(randomUUID(), workerTestTimeoutMs))!
     const restarted = new CiNativeWorkers(store, platform, organizations as any, limits as any, runners as any).open(
       scope(),
       lease,
@@ -935,7 +964,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       await db.query(
         `UPDATE ci_listener_state SET payload=jsonb_set(payload,'{until}','0'::jsonb) WHERE record_key='@lease'`,
       )
-      replacement = await store.state.acquire(randomUUID(), 30000)
+      replacement = await store.state.acquire(randomUUID(), workerTestTimeoutMs)
     })
     await expect(host.create(config)).rejects.toThrow('lease')
     expect(replacement).toBeDefined()
@@ -1460,6 +1489,28 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     await expect(host.deliverJit(config.name, jit)).rejects.toThrow('already attempted')
     expect(received.map((r) => r.file)).toEqual(['.boxlite-jitconfig'])
   })
+  it('seals an unpaid pending JIT dispatch for cleanup without uploading ready', async () => {
+    const { host, config, row } = await forDelivery()
+    respond = async () => {
+      billingAdmission.replace([org])
+      return 204
+    }
+    try {
+      await expect(host.deliverJit(config.name, jit)).rejects.toThrow(
+        'Insufficient balance. Top up your organization to continue.',
+      )
+      expect(await host.recoverJit!(config.name, row.value.effect!.id)).toBe('replace')
+      expect(received.map((r) => r.file)).toEqual(['.boxlite-jitconfig'])
+      const [ledger] = await store.state.read(['box-native/' + config.name.slice(7)])
+      expect(ledger.payload).toMatchObject({
+        deliveryPhase: 'abandoned',
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      })
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
   it('rechecks binding revocation between content and the ready HTTP request', async () => {
     const { host, config } = await forDelivery()
     respond = async () => {
@@ -1614,7 +1665,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
           await db.query(
             `UPDATE ci_listener_state SET payload=jsonb_set(payload,'{until}','0'::jsonb) WHERE record_key='@lease'`,
           )
-          expect(await store.state.acquire(randomUUID(), 30000)).toBeDefined()
+          expect(await store.state.acquire(randomUUID(), workerTestTimeoutMs)).toBeDefined()
         }
       }
       return box
@@ -1638,7 +1689,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       await db.query(
         `UPDATE ci_listener_state SET payload=jsonb_set(payload,'{until}','0'::jsonb) WHERE record_key='@lease'`,
       )
-      expect(await store.state.acquire(randomUUID(), 30000)).toBeDefined()
+      expect(await store.state.acquire(randomUUID(), workerTestTimeoutMs)).toBeDefined()
       return 204
     }
     await expect(host.deliverJit(config.name, jit)).rejects.toThrow('lease')

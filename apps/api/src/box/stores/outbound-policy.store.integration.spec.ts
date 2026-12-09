@@ -287,6 +287,56 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     },
   )
 
+  it('releases the Box row through PostgreSQL idle timeout while the completed UPDATE reply is withheld', async () => {
+    const replyHeld = proxy.holdNextUpdateReply()
+    const candidateWrite = store.locked(box.id, org, ({ write }) => write(reserved)).catch((error) => error)
+    try {
+      await replyHeld
+
+      const recovered = await primary.transaction(async (manager) => {
+        await manager.query("SET LOCAL lock_timeout = '7s'")
+        const reloaded = await manager
+          .createQueryBuilder(Box, 'box')
+          .addSelect('box.outboundControl')
+          .where('box.id = :id', { id: box.id })
+          .setLock('pessimistic_write')
+          .getOneOrFail()
+        return outboundRecord(reloaded)
+      })
+      expect(recovered).toEqual({ version: 1, revision: 'initial' })
+      expect(await candidateWrite).toMatchObject({ status: 503 })
+      expect(writes).toHaveLength(0)
+    } finally {
+      proxy.closeStalls()
+      await candidateWrite
+    }
+  }, 15000)
+
+  it('preserves the reservation without dispatch if the owning PostgreSQL session ends during Runner readback', async () => {
+    runtimeBoot = 'dispatch-boot'
+    let reads = 0
+    let reservedBeforeDisconnect: ReturnType<typeof outboundRecord> | undefined
+    beforeStatus = async () => {
+      if (++reads !== 2) return
+      reservedBeforeDisconnect = outboundRecord(await readBox())
+      const sessions: { pid: number }[] = await primary.query(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle in transaction'",
+        [schema],
+      )
+      expect(sessions).toHaveLength(1)
+      const [terminated] = await primary.query('SELECT pg_terminate_backend($1, 1000) AS stopped', [sessions[0].pid])
+      expect(terminated.stopped).toBe(true)
+    }
+
+    await expect(coordinator.replace(box.id, org, candidate.policy)).rejects.toThrow()
+    expect(reservedBeforeDisconnect?.pending).toBeDefined()
+    expect(writes).toHaveLength(0)
+    const stillReserved = await new OutboundPolicyStore(primary).locked(box.id, org, async ({ box: locked }) =>
+      outboundRecord(locked),
+    )
+    expect(stillReserved).toEqual(reservedBeforeDisconnect)
+  })
+
   it('reserves the full candidate durably before its real HTTP dispatch', async () => {
     onApply = async (next) => {
       const durable = outboundRecord(await readBox())
@@ -302,13 +352,46 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(outboundRecord(await readBox()).pending).toBeUndefined()
   })
 
-  it('persists an exact guarded replacement through BoxRepository', async () => {
+  it.each(['reserve', 'publish'] as const)(
+    'cancels an executing outbound UPDATE when it tries to %s',
+    async (phase) => {
+      if (phase === 'publish') await store.locked(box.id, org, ({ write }) => write(reserved))
+      await primary.query(`CREATE FUNCTION "${schema}".stall_outbound_update() RETURNS trigger AS $$
+      BEGIN PERFORM pg_sleep(7); RETURN NEW; END;
+      $$ LANGUAGE plpgsql`)
+      await primary.query(`CREATE TRIGGER stall_outbound_update BEFORE UPDATE OF "outboundControl"
+      ON "${schema}"."box" FOR EACH ROW EXECUTE FUNCTION "${schema}".stall_outbound_update()`)
+      try {
+        await expect(
+          store.locked(box.id, org, ({ write }) =>
+            phase === 'reserve' ? write(reserved) : write({ version: 1, revision: candidate.revision }, candidate),
+          ),
+        ).rejects.toMatchObject({ driverError: { code: '57014' } })
+        const verified = await new OutboundPolicyStore(primary).locked(box.id, org, async ({ box: locked }) =>
+          outboundRecord(locked),
+        )
+        expect(verified).toEqual(phase === 'reserve' ? { version: 1, revision: 'initial' } : reserved)
+      } finally {
+        await primary.query(`DROP TRIGGER stall_outbound_update ON "${schema}"."box"`)
+        await primary.query(`DROP FUNCTION "${schema}".stall_outbound_update()`)
+      }
+    },
+    15000,
+  )
+
+  it('publishes the monotonic timestamp from the committed guarded replacement', async () => {
+    const floor = new Date(Date.now() + 60_000)
+    await primary.getRepository(Box).update(box.id, { updatedAt: floor })
     const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
     const repository = new BoxRepository(primary, { emit: jest.fn() } as never, cache as never)
     const result = await repository.replaceOutbound(box.id, org, candidate.policy, control)
     expect(writes).toHaveLength(1)
     expect(persistedOutbound(result)).toEqual(live)
-    expect(persistedOutbound(await readBox())).toEqual(live)
+    const committed = await readBox()
+    expect(persistedOutbound(committed)).toEqual(live)
+    expect(committed.updatedAt.getTime()).toBeGreaterThan(floor.getTime())
+    expect(result.updatedAt).toEqual(committed.updatedAt)
+    expect(cache.invalidate).toHaveBeenCalledWith(expect.objectContaining({ updatedAt: committed.updatedAt }))
   })
 
   it('invalidates cached lookups for a reconciliation even when the next write fails', async () => {
@@ -337,7 +420,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
 
     expect(writes).toHaveLength(1)
     expect(persistedOutbound(await readBox()).revision).toBe(cut === 'before' ? 'initial' : live.revision)
-    expect(cache.invalidate).toHaveBeenCalledTimes(2)
+    expect(cache.invalidate).toHaveBeenCalledTimes(1)
   })
 
   it('evicts again after a resolved readback even when its COMMIT stalls', async () => {
@@ -375,7 +458,8 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       expect(proxy.stalls).toBe(stalls + 1)
       expect(writes).toHaveLength(1)
       expect(persistedOutbound(await readBox())).toEqual(live)
-      expect(cache.invalidate).toHaveBeenCalledTimes(2)
+      expect(cache.invalidate).toHaveBeenCalledWith(expect.objectContaining({ updatedAt: (await readBox()).updatedAt }))
+      expect(cache.invalidate).toHaveBeenCalledTimes(1)
       expect(outcome).toMatchObject({ status: 503 })
     } finally {
       timer.abort()
@@ -444,7 +528,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     const result = coordinator.replace(box.id, org, candidate.policy).catch((error) => error)
     const timer = new AbortController()
     try {
-      expect(await Promise.race([result, delay(1000, null, { signal: timer.signal })])).toMatchObject({ status: 503 })
+      expect(await Promise.race([result, delay(3000, null, { signal: timer.signal })])).toMatchObject({ status: 503 })
       expect(writes).toHaveLength(0)
       expect(outboundRecord(await readBox())).toEqual(reserved)
     } finally {
@@ -452,6 +536,21 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       release()
       await result
     }
+  })
+
+  it('uses a guarded status that arrives after the old quarter-second deadline', async () => {
+    await store.locked(box.id, org, ({ write }) => write(reserved))
+    live = candidate
+    let observations = 0
+    beforeStatus = async () => {
+      if (++observations === 2) await delay(400)
+    }
+    const requested = { mode: 'enabled' as const, allow_net: ['next.example'] }
+    const result = await coordinator.replace(box.id, org, requested)
+
+    expect(persistedOutbound(result).policy).toEqual(requested)
+    expect(writes).toHaveLength(1)
+    expect(writes[0].expected).toBe(`"${candidate.revision}"`)
   })
 
   it('looks up the Runner through the Box transaction with a one-connection pool', async () => {
@@ -730,6 +829,55 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(persistedOutbound(await readBox()).policy).toEqual(requested)
   })
 
+  it.each(['undelivered', 'already confirmed'] as const)(
+    'settles a same-boot overflow that is %s without writing the normalized policy again',
+    async (state) => {
+      runtimeBoot = 'restoration-boot'
+      const earlier = Array.from({ length: 16 }, (_, index) => ({
+        ...reserved.pending,
+        bootId: runtimeBoot,
+        candidate: { ...candidate, revision: `source-${index}` },
+      }))
+      const predecessor = earlier[15].candidate
+      const restoration = {
+        ...reserved.pending,
+        expected: predecessor.revision,
+        bootId: runtimeBoot,
+        candidate: {
+          revision: 'saved-restoration',
+          policy: { mode: 'enabled' as const, allow_net: ['192.0.2.0/0024'] },
+        },
+      }
+      await store.locked(box.id, org, ({ write }) => write({ ...reserved, version: 2, earlier, pending: restoration }))
+      live = state === 'undelivered' ? predecessor : restoration.candidate
+      const requested = { mode: 'enabled' as const, allow_net: ['192.0.2.0/24'] }
+
+      const result = await coordinator.replace(box.id, org, requested)
+
+      expect(persistedOutbound(result)).toEqual(restoration.candidate)
+      expect(outboundRecord(await readBox())).toEqual({ version: 1, revision: restoration.candidate.revision })
+      expect(writes).toEqual(
+        state === 'undelivered' ? [{ expected: `"${predecessor.revision}"`, candidate: restoration.candidate }] : [],
+      )
+    },
+  )
+
+  it('preserves the fenced handoff if an imported policy cannot fit in a Runner write', async () => {
+    const targetRunner = randomUUID()
+    const policy = { mode: 'enabled' as const, allow_net: [`192.0.2.0/${'0'.repeat(64 * 1024)}24`] }
+    const previous = { revision: 'source-before-import', policy }
+    await store.locked(box.id, org, ({ write }) => write({ version: 1, revision: previous.revision }, previous))
+    await primary.transaction((manager) => bindImportedOutboundOwner(manager, box.id, targetRunner))
+    runtimeBoot = 'target-boot'
+    live = { revision: 'initial', policy }
+    const before = outboundRecord(await readBox())
+    await expect(coordinator.replace(box.id, org, candidate.policy)).rejects.toMatchObject({ status: 409 })
+    const durable = await readBox()
+    expect(durable.runnerId).toBe(targetRunner)
+    expect(outboundRecord(durable)).toEqual(before)
+    expect(writes).toHaveLength(0)
+  })
+
   it.each([
     ['a prior Runner after a second move', 'initial', true],
     ['the old boot before dispatch', 'initial', false],
@@ -899,24 +1047,23 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
 
   const itWithRedis = process.env.REDIS_HOST ? it : it.skip
   itWithRedis('reads the reconciled policy after invalidating a primed Redis lookup', async () => {
+    const redisOptions = {
+      host: process.env.REDIS_HOST,
+      port: Number(process.env.REDIS_PORT || 6379),
+      username: process.env.REDIS_USERNAME || undefined,
+      password: process.env.REDIS_PASSWORD || undefined,
+    }
     const cached = await new DataSource({
       ...transport.options,
-      cache: {
-        type: 'ioredis',
-        options: {
-          host: process.env.REDIS_HOST,
-          port: Number(process.env.REDIS_PORT || 6379),
-          username: process.env.REDIS_USERNAME || undefined,
-          password: process.env.REDIS_PASSWORD || undefined,
-        },
-      },
+      cache: { type: 'ioredis', options: redisOptions },
     }).initialize()
+    const redis = new Redis(redisOptions)
     const key = boxLookupCacheKeyById({ id: box.id, organizationId: org })
     try {
       const repository = new BoxRepository(
         cached,
         { emit: jest.fn() } as never,
-        new BoxLookupCacheInvalidationService(cached),
+        new BoxLookupCacheInvalidationService(cached, redis),
       )
       const lookup = () =>
         repository.findOne({
@@ -941,6 +1088,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       }
       expect(current?.outboundEnabled).toBe(false)
     } finally {
+      redis.disconnect()
       await cached.queryResultCache?.remove([key])
       await cached.destroy()
     }

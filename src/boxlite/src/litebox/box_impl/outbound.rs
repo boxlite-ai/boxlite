@@ -634,9 +634,14 @@ impl BoxImpl {
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         // Compensation is permitted only after confirmed application. Its
         // fresh identity prevents an old precondition becoming valid again.
-        if !outbound_policy_fits(&previous.policy)? {
-            return Err(persistence_error);
-        }
+        previous.policy = match previous.policy.equivalent_gvproxy_policy() {
+            Ok(policy) if outbound_policy_fits(&policy)? => policy,
+            _ => {
+                return Err(BoxliteError::InvalidState(format!(
+                    "outbound persistence failed ({persistence_error}); installed predecessor cannot be restored; application is uncertain"
+                )));
+            }
+        };
         previous.revision = OutboundRevision::fresh();
         let Ok(restoration) =
             OutboundReplacement::new(candidate.revision.clone(), previous.clone())
@@ -701,12 +706,13 @@ fn outbound_fence_policy(
     observed: &OutboundNetworkConfig,
     requested: &OutboundNetworkConfig,
 ) -> BoxliteResult<OutboundNetworkConfig> {
-    let same_policy = observed.equivalent_gvproxy_policy()?;
-    if outbound_policy_fits(&same_policy)? {
+    if let Ok(same_policy) = observed.equivalent_gvproxy_policy()
+        && outbound_policy_fits(&same_policy)?
+    {
         return Ok(same_policy);
     }
-    // A saved startup list may be too large to write back. The same CAS can
-    // advance the revision using the caller's already-authorized full update.
+    // If the installed policy cannot be written back, the same CAS can
+    // advance the revision with the caller's authorized replacement.
     Ok(requested.clone())
 }
 
