@@ -85,6 +85,7 @@ class FileTransferTests(unittest.TestCase):
         self.assertEqual(
             self.call_ops(),
             [
+                ('list_api_endpoints', None),
                 ('write_api_endpoint', 'createFileUpload'),
                 ('write_api_endpoint', 'appendFileUploadChunk'),
                 ('write_api_endpoint', 'completeFileUpload'),
@@ -316,7 +317,7 @@ class FileTransferTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '8 MiB'):
                 transfer.upload(client, 'box-1', directory, '/workspace/data')
             open_stream.assert_not_called()
-        self.assertEqual(self.call_ops(), [('write_api_endpoint', 'createFileUpload')])
+        self.assertEqual(self.call_ops(), [('list_api_endpoints', None), ('write_api_endpoint', 'createFileUpload')])
 
     def test_download_gnu_sparse_files_preserves_extents_and_logical_size(self):
         def sparse_entry(name, size, offset, data, extent_size=None):
@@ -604,7 +605,7 @@ class FileTransferTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed')
 
         ops = self.call_ops()
-        self.assertEqual(ops[0], ('write_api_endpoint', 'createFileUpload'))
+        self.assertEqual(ops[:2], [('list_api_endpoints', None), ('write_api_endpoint', 'createFileUpload')])
         self.assertEqual(ops[-1], ('write_api_endpoint', 'completeFileUpload'))
         append_calls = [
             c['arguments']['arguments']
@@ -663,7 +664,11 @@ class FileTransferTests(unittest.TestCase):
                     transfer.upload(client, 'box-1', medium_dir, '/workspace/medium')
                 self.assertEqual(
                     self.call_ops(),
-                    [('write_api_endpoint', 'createFileUpload'), ('write_api_endpoint', 'cancelFileUpload')],
+                    [
+                        ('list_api_endpoints', None),
+                        ('write_api_endpoint', 'createFileUpload'),
+                        ('write_api_endpoint', 'cancelFileUpload'),
+                    ],
                 )
 
     def test_upload_offset_mismatch_or_malformed_ack_cancels_without_fallback(self):
@@ -673,6 +678,7 @@ class FileTransferTests(unittest.TestCase):
         self.assertEqual(
             self.call_ops(),
             [
+                ('list_api_endpoints', None),
                 ('write_api_endpoint', 'createFileUpload'),
                 ('write_api_endpoint', 'appendFileUploadChunk'),
                 ('write_api_endpoint', 'cancelFileUpload'),
@@ -691,6 +697,8 @@ class FileTransferTests(unittest.TestCase):
                 def call(self, tool, arguments):
                     op = arguments.get('operationId') if tool == 'write_api_endpoint' else tool
                     recorded.append(op)
+                    if op == 'list_api_endpoints':
+                        return {'structuredContent': {'endpoints': [{'operationId': 'createFileUpload'}]}, 'isError': False}
                     if op == 'createFileUpload':
                         return {'structuredContent': {'upload_id': 'u-1', 'chunk_size_bytes': 1048576}, 'isError': False}
                     if op == 'appendFileUploadChunk':
@@ -701,7 +709,10 @@ class FileTransferTests(unittest.TestCase):
 
             with self.subTest(ack_reply=ack_reply), self.assertRaises(transfer_hosts.TransferError):
                 transfer.upload(MockClient(), 'box-1', self.source, '/workspace/fresh')
-            self.assertEqual(recorded, ['createFileUpload', 'appendFileUploadChunk', 'cancelFileUpload'])
+            self.assertEqual(
+                recorded,
+                ['list_api_endpoints', 'createFileUpload', 'appendFileUploadChunk', 'cancelFileUpload'],
+            )
 
     def test_iter_tar_chunks_aborts_on_toctou_size_change_and_inode_replacement(self):
         target = self.root / 'mutating.bin'
@@ -766,7 +777,11 @@ class FileTransferTests(unittest.TestCase):
                 transfer.upload(client, 'box-1', toctou_file, '/workspace/toctou.bin')
         self.assertEqual(
             self.call_ops(),
-            [('write_api_endpoint', 'createFileUpload'), ('write_api_endpoint', 'cancelFileUpload')],
+            [
+                ('list_api_endpoints', None),
+                ('write_api_endpoint', 'createFileUpload'),
+                ('write_api_endpoint', 'cancelFileUpload'),
+            ],
         )
 
     def test_unavailable_chunk_upload_falls_back_to_legacy_without_cancel(self):
@@ -787,7 +802,7 @@ class FileTransferTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed')
                 self.assertEqual(
                     self.call_ops(),
-                    [('write_api_endpoint', 'createFileUpload'), ('uploadFiles', None)],
+                    [('list_api_endpoints', None), ('write_api_endpoint', 'createFileUpload'), ('uploadFiles', None)],
                 )
                 self.assertEqual(
                     transfer_archive.Archive.decode((self.root / 'uploaded.tar').read_bytes()).tree(),
@@ -802,7 +817,7 @@ class FileTransferTests(unittest.TestCase):
                 with self.client() as client, self.assertRaises(transfer_hosts.TransferError) as error:
                     transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
                 self.assertNotIn('private detail', str(error.exception))
-                self.assertEqual(self.call_ops(), [('write_api_endpoint', 'createFileUpload')])
+                self.assertEqual(self.call_ops(), [('list_api_endpoints', None), ('write_api_endpoint', 'createFileUpload')])
 
         multi_dir = self.root / 'multi-chunk'
         multi_dir.mkdir()
@@ -816,6 +831,7 @@ class FileTransferTests(unittest.TestCase):
                 self.assertEqual(
                     self.call_ops(),
                     [
+                        ('list_api_endpoints', None),
                         ('write_api_endpoint', 'createFileUpload'),
                         ('write_api_endpoint', 'appendFileUploadChunk'),
                         ('write_api_endpoint', 'appendFileUploadChunk'),
@@ -851,6 +867,7 @@ class FileTransferTests(unittest.TestCase):
         self.assertEqual(
             self.call_ops(),
             [
+                ('list_api_endpoints', None),
                 ('write_api_endpoint', 'createFileUpload'),
                 ('write_api_endpoint', 'appendFileUploadChunk'),
                 ('write_api_endpoint', 'cancelFileUpload'),
@@ -867,6 +884,7 @@ class FileTransferTests(unittest.TestCase):
                 self.assertEqual(
                     self.call_ops(),
                     [
+                        ('list_api_endpoints', None),
                         ('write_api_endpoint', 'createFileUpload'),
                         ('write_api_endpoint', 'appendFileUploadChunk'),
                         ('write_api_endpoint', 'completeFileUpload'),
@@ -930,6 +948,67 @@ class FileTransferTests(unittest.TestCase):
             self.assertLessEqual(peak_buf, chunk_size + transfer_archive.STREAM_READ_SIZE)
             decoded = transfer_archive.Archive.decode(out_tar.read_bytes())
             self.assertEqual(decoded.files[large.name], expected_bytes)
+
+    def test_upload_discovers_create_file_upload_before_write_and_preserves_oauth_403(self):
+        # Older server omits createFileUpload from list_api_endpoints and would reject it with OAuth 403.
+        for fault_name in ('legacy-oauth', 'catalog-unrelated-op'):
+            with self.subTest(catalog_fault=fault_name):
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                (self.root / 'uploaded.tar').unlink(missing_ok=True)
+                self.fault(fault_name)
+                with self.client() as client:
+                    result = transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+                self.assertEqual(result['status'], 'completed')
+                self.assertEqual(
+                    self.call_ops(),
+                    [('list_api_endpoints', None), ('uploadFiles', None)],
+                )
+                self.assertEqual(
+                    transfer_archive.Archive.decode((self.root / 'uploaded.tar').read_bytes()).tree(),
+                    transfer_archive.Archive.snapshot(self.source).tree(),
+                )
+
+        # Server that lists createFileUpload but refuses it with OAuth 403 must keep the refusal without fallback.
+        (self.root / 'calls.jsonl').unlink(missing_ok=True)
+        (self.root / 'uploaded.tar').unlink(missing_ok=True)
+        self.fault('oauth-403')
+        with self.client() as client, self.assertRaisesRegex(
+            transfer_hosts.TransferError, r'Server refused the upload \(HTTP 403\)'
+        ) as error:
+            transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+        self.assertNotIn('needs an API key', str(error.exception))
+        self.assertEqual(
+            self.call_ops(),
+            [('list_api_endpoints', None), ('write_api_endpoint', 'createFileUpload')],
+        )
+        self.assertFalse((self.root / 'uploaded.tar').exists())
+
+        # Text-only list_api_endpoints response still enables chunked upload.
+        (self.root / 'calls.jsonl').unlink(missing_ok=True)
+        (self.root / 'uploaded.tar').unlink(missing_ok=True)
+        self.fault('catalog-text-only')
+        with self.client() as client:
+            result = transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(
+            self.call_ops(),
+            [
+                ('list_api_endpoints', None),
+                ('write_api_endpoint', 'createFileUpload'),
+                ('write_api_endpoint', 'appendFileUploadChunk'),
+                ('write_api_endpoint', 'completeFileUpload'),
+            ],
+        )
+
+        # Malformed or refused list_api_endpoints fails without calling createFileUpload or uploadFiles.
+        for fault_name in ('catalog-malformed', 'catalog-403'):
+            with self.subTest(discovery_error=fault_name):
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                self.fault(fault_name)
+                with self.client() as client, self.assertRaises(transfer_hosts.TransferError) as error:
+                    transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+                self.assertNotIn('private detail', str(error.exception))
+                self.assertEqual(self.call_ops(), [('list_api_endpoints', None)])
 
 
 if __name__ == '__main__':

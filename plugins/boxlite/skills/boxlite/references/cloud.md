@@ -65,8 +65,9 @@ A successful transfer returns a receipt with `status: completed`. The Codex comm
 Upload requires the server's `HTTP 204` acknowledgment; an empty or unexpected tool result leaves completion unknown.
 It does not download files again or compute a checksum.
 
-Codex uploads stream the tar archive in up to 1 MiB chunks (`createFileUpload`, `appendFileUploadChunk`, `completeFileUpload` via `write_api_endpoint`), lifting the 8 MiB upload limit.
-If `createFileUpload` is unavailable on an older server (`501`, `file_upload_chunks_unavailable`, or unknown operation), Codex falls back to `uploadFiles` (with the 8 MiB tar limit).
+Codex checks `list_api_endpoints` for `createFileUpload` first and streams the tar archive in up to 1 MiB chunks (`createFileUpload`, `appendFileUploadChunk`, `completeFileUpload` via `write_api_endpoint`), lifting the 8 MiB upload limit.
+If `createFileUpload` is omitted by `list_api_endpoints` or returns unavailable (`501`, `file_upload_chunks_unavailable`, or unknown operation), Codex falls back to `uploadFiles` (with the 8 MiB tar limit).
+If `createFileUpload` is listed and the server refuses it (for example HTTP 403), Codex keeps the refusal and does not fall back.
 Failures before `completeFileUpload` attempt to cancel the upload session (`cancelFileUpload`); failures in `completeFileUpload` do not cancel or retry and leave completion unknown.
 
 For HTTP 403, check the selected connection's permissions. BoxLite Cloud requires `write:boxes` for both uploads and downloads.

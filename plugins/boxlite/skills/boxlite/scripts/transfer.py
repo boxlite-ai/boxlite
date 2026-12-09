@@ -42,6 +42,15 @@ def _require_http_204(result, operation):
         raise TransferError(f'{operation} returned no HTTP 204 acknowledgment; completion is unknown')
 
 
+def _has_chunk_upload_endpoint(client):
+    result = tool_result('list_api_endpoints', client.call('list_api_endpoints', {'search': 'createFileUpload'}))
+    catalog = _parse_json_result(result, 'list_api_endpoints returned malformed endpoint catalog')
+    endpoints = catalog.get('endpoints')
+    if not isinstance(endpoints, list):
+        raise TransferError('list_api_endpoints returned malformed endpoint catalog')
+    return any(isinstance(entry, dict) and entry.get('operationId') == 'createFileUpload' for entry in endpoints)
+
+
 def _write_api(client, operation_id, arguments):
     return tool_result(
         'write_api_endpoint',
@@ -58,6 +67,8 @@ def _upload_legacy(client, box, source, destination):
 
 def upload(client, box, source, destination):
     plan = prepare_tar_stream(source)
+    if not _has_chunk_upload_endpoint(client):
+        return _upload_legacy(client, box, source, destination)
     try:
         session_result = _write_api(
             client,

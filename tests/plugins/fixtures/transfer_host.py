@@ -19,6 +19,30 @@ def emit(value):
 def execute(name, arguments):
     with (root / 'calls.jsonl').open('a') as output:
         output.write(json.dumps({'tool': name, 'arguments': arguments}) + '\n')
+    if name == 'list_api_endpoints':
+        assert arguments == {'search': 'createFileUpload'}
+        if fault in ('legacy-oauth', 'catalog-unrelated-op'):
+            endpoints = (
+                [{'operationId': 'uploadFiles', 'method': 'put', 'path': '/api/v1/boxes/{box_id}/files',
+                  'invocationTool': 'write_api_endpoint'}]
+                if fault == 'catalog-unrelated-op'
+                else []
+            )
+            payload = {'endpoints': endpoints}
+            return {'structuredContent': payload, 'content': [{'type': 'text', 'text': json.dumps(payload)}], 'isError': False}
+        if fault == 'catalog-text-only':
+            payload = {'endpoints': [{'operationId': 'createFileUpload', 'method': 'post',
+                                      'path': '/api/v1/boxes/{box_id}/file-uploads', 'invocationTool': 'write_api_endpoint'}]}
+            return {'content': [{'type': 'text', 'text': json.dumps(payload)}], 'isError': False}
+        if fault == 'catalog-malformed':
+            payload = {'endpoints': 'not-a-list'}
+            return {'structuredContent': payload, 'content': [{'type': 'text', 'text': json.dumps(payload)}], 'isError': False}
+        if fault == 'catalog-403':
+            return {'isError': True, 'structuredContent': {'statusCode': 403, 'message': 'private detail'},
+                    'content': [{'type': 'text', 'text': 'HTTP 403'}]}
+        payload = {'endpoints': [{'operationId': 'createFileUpload', 'method': 'post',
+                                  'path': '/api/v1/boxes/{box_id}/file-uploads', 'invocationTool': 'write_api_endpoint'}]}
+        return {'structuredContent': payload, 'content': [{'type': 'text', 'text': json.dumps(payload)}], 'isError': False}
     if name == 'uploadFiles':
         (root / 'uploaded.tar').write_bytes(base64.b64decode(arguments['body_base64'], validate=True))
         return {'content': [{'type': 'text', 'text': 'HTTP 204'}], 'isError': False}
@@ -30,6 +54,15 @@ def execute(name, arguments):
             body = op_args.get('body') or {}
             assert isinstance(body.get('path'), str) and body['path']
             assert body.get('overwrite') is True
+            if fault in ('legacy-oauth', 'oauth-403'):
+                return {
+                    'isError': True,
+                    'structuredContent': {
+                        'statusCode': 403,
+                        'message': 'createFileUpload needs an API key; OAuth tokens reach workload operations only',
+                    },
+                    'content': [{'type': 'text', 'text': 'HTTP 403'}],
+                }
             if fault == '501':
                 return {'isError': True, 'structuredContent': {'statusCode': 501, 'error': {'code': 'file_upload_chunks_unavailable'}},
                         'content': [{'type': 'text', 'text': 'HTTP 501'}]}
