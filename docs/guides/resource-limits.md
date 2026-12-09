@@ -129,6 +129,7 @@ Boot and device I/O also consume this budget; very small allocations can hit exi
 | Enforcement requirements | A writable cgroup v2 CPU controller for the Box's cgroup; rootless operation needs CPU delegation |
 | Quota write failure | Logged at error level; the Box starts with `ceil(cpus)` vCPUs and no bandwidth limit |
 | Membership failure | Existing best-effort joining remains; a Box can start without the requested quota taking effect |
+| Runner on a host that cannot enforce | Create, start and recovery are refused before any side effect: the Runner checks for cgroup v2, the CPU controller delegated to the Boxes' cgroup and, for a rootless Runner, its own place in the delegated session |
 | Local macOS execution | Fractional values return `Unsupported` |
 | macOS REST client | Can request fractional CPUs from a supporting Linux server; the client needs no local cgroup support |
 | Existing host limits | A tighter `max_cpu_time` quota still applies; its cumulative `RLIMIT_CPU` behavior is unchanged |

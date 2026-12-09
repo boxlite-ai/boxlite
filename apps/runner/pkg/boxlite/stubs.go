@@ -21,7 +21,8 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 	// Check before Destroy: a request that cannot be recreated must not cost
 	// the box it was meant to recover.
 	createDto := recoverCreateDto(boxId, recoverDto)
-	if _, err := dto.CPUAllocation(createDto.CpuQuota); err != nil {
+	cpus, err := dto.CPUAllocation(createDto.CpuQuota)
+	if err != nil {
 		return errdefs.ErrInvalidArgument.WithMessage(err.Error())
 	}
 	if _, err := dto.MemoryMiB(createDto.MemoryQuota); err != nil {
@@ -38,12 +39,17 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 	if err := c.preflightRecoveryVolumes(ctx, createDto.Volumes); err != nil {
 		return err
 	}
+	// A host that cannot enforce the recreation's CPU quota refuses it in
+	// Create, which runs after Destroy; refusing here keeps the old Box.
+	if err := c.requireCpuQuotaHost(cpus); err != nil {
+		return err
+	}
 
 	if err := c.Destroy(ctx, boxId); err != nil {
 		c.logger.Warn("failed to destroy during recover", "error", err)
 	}
 
-	_, _, err := c.Create(ctx, createDto)
+	_, _, err = c.Create(ctx, createDto)
 	return err
 }
 

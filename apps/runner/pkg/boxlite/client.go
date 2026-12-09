@@ -63,6 +63,12 @@ type Client struct {
 	// there because NewClient sets neither.
 	testMountRunner func(*exec.Cmd) error
 	testProbeRunner func(context.Context, string) (bool, error)
+	// testCpuQuotaHost replaces the host CPU quota check when set, for the
+	// same reason as testMountRunner: a test refuses or admits a fractional
+	// allocation without a cgroup hierarchy of its own. nil means the real
+	// check runs — every production path lands there because NewClient sets
+	// none of the seams.
+	testCpuQuotaHost func() error
 	// writeRecordSeam replaces the box volume mount record write when set —
 	// the same posture as testMountRunner replacing the mount exec: a test uses
 	// it to fail one specific record write without touching the filesystem.
@@ -482,6 +488,11 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	if err != nil {
 		return "", "", errdefs.ErrInvalidArgument.WithMessage(err.Error())
 	}
+	// Also before any side effect: this host must be able to limit the Box,
+	// or the runtime would start it at its full speed.
+	if err := c.requireCpuQuotaHost(cpus); err != nil {
+		return "", "", err
+	}
 	// Before any side effect: a request without a policy must not leave
 	// volume mounts or a box behind.
 	network, err := networkSpec(boxDto)
@@ -812,6 +823,15 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 
 	bx, err := c.getOrFetchBox(ctx, boxId)
 	if err != nil {
+		return "", err
+	}
+	// Before Start runs: a fractional Box this host cannot limit must not
+	// boot. Info reads the saved allocation and never boots the Box.
+	info, err := bx.Info(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := c.requireCpuQuotaHost(info.CPUs); err != nil {
 		return "", err
 	}
 	if err := bx.Start(ctx); err != nil {

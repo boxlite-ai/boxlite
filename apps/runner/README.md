@@ -1339,7 +1339,8 @@ scripts/build/fix-go-symbols.sh target/debug/libboxlite.a
 Create and recovery requests accept `cpuQuota` as a number of cores from `0.125` to `16`, in increments of `0.001`.
 Omission retains the one-core default; explicit zero, non-finite values, and excess precision are rejected.
 The HTTP and v2 job paths preserve the number through the Go SDK; recovery validates it before destroying the old Box.
-Fractional Linux allocations use the Runtime's cgroup quota and rounded-up guest topology, with its existing best-effort membership behavior.
+Fractional Linux allocations use the Runtime's cgroup quota and rounded-up guest topology.
+The Runtime applies that quota best-effort, so create, start and recovery first check that this host can enforce it — cgroup v2, the CPU controller delegated to the Boxes' cgroup, and for a rootless Runner a place inside the delegated session — and refuse the request otherwise, before a Box is created, started or destroyed.
 Upgrade all Runners and matching native libraries before enabling fractional creation in the API, including migration destinations.
 
 ## Cloud feature usage
