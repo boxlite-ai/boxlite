@@ -471,6 +471,8 @@ Ten assigned jobs with ten reserved slots and no workers in flight dispatch ten 
 
 A redelivered offer and a retry after a session-token refresh both recheck the held slots and current quota policy. The retry intent records the scope’s observed allocation version in the same transaction. If a Box starts, begins closing, or becomes absent after the worker count was read, the listener rechecks capacity before retrying the request.
 
+One message can cancel one job and reoffer another. If worker cleanup changes scope membership before the retry intent commits, the listener recounts eligible slots and reads the current quota once more. It acquires the reoffered job only after the guarded write succeeds. A second conflict leaves the message available for redelivery.
+
 If a scope drain released those reservations, the set must obtain new quota. Held reservations start a Box only when GitHub confirms assigned demand.
 
 ```mermaid
