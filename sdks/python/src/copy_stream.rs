@@ -1,5 +1,6 @@
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use boxlite::{BoxByteStream, BoxliteError, BoxliteResult, CopyOptions, LiteBox};
 use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
@@ -11,6 +12,7 @@ use tokio::{select, task::JoinHandle};
 use crate::util::map_err;
 
 const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+const ABORT_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 enum State {
     Open(
@@ -33,19 +35,47 @@ enum FinishMode {
 struct Inner {
     cancel: watch::Sender<bool>,
     state: Mutex<State>,
+    abort_grace: Duration,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         match self.state.get_mut() {
             State::Open(..) => {
-                let _ = self.cancel.send(true);
+                self.cancel.send_replace(true);
             }
             State::Closing(task) => {
-                let _ = self.cancel.send(true);
+                self.cancel.send_replace(true);
                 task.abort();
             }
             State::Closed | State::Aborted | State::Failed => {}
+        }
+    }
+}
+
+struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    async fn finish(mut self, grace: Option<Duration>) {
+        let Some(handle) = self.0.as_mut() else {
+            return;
+        };
+        if let Some(grace) = grace
+            && tokio::time::timeout(grace, &mut *handle).await.is_ok()
+        {
+            self.0 = None;
+            return;
+        }
+        handle.abort();
+        let _ = handle.await;
+        self.0 = None;
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
         }
     }
 }
@@ -89,6 +119,13 @@ impl PyCopyInWriter {
     where
         F: FnOnce(BoxStream<'static, io::Result<Vec<u8>>>) -> BoxFuture<'static, BoxliteResult<()>>,
     {
+        Self::from_runner_with_grace(runner, ABORT_GRACE_PERIOD)
+    }
+
+    fn from_runner_with_grace<F>(runner: F, abort_grace: Duration) -> Self
+    where
+        F: FnOnce(BoxStream<'static, io::Result<Vec<u8>>>) -> BoxFuture<'static, BoxliteResult<()>>,
+    {
         let (tx, rx) = mpsc::channel(4);
         let (cancel, cancel_rx) = watch::channel(false);
         let stream = futures::stream::unfold(
@@ -100,7 +137,13 @@ impl PyCopyInWriter {
                 select! {
                     biased;
                     Ok(()) = cancel_rx.changed() => Some((Err(pipe_err()), (rx, cancel_rx, true))),
-                    item = rx.recv() => item.map(|chunk| (chunk, (rx, cancel_rx, false))),
+                    item = rx.recv() => {
+                        if *cancel_rx.borrow() {
+                            Some((Err(pipe_err()), (rx, cancel_rx, true)))
+                        } else {
+                            item.map(|chunk| (chunk, (rx, cancel_rx, false)))
+                        }
+                    }
                 }
             },
         );
@@ -108,6 +151,7 @@ impl PyCopyInWriter {
         Self(Arc::new(Inner {
             cancel,
             state: Mutex::new(State::Open(tx, task)),
+            abort_grace,
         }))
     }
 }
@@ -161,23 +205,20 @@ impl Inner {
 
     async fn finish(&self, mode: FinishMode) -> BoxliteResult<()> {
         if matches!(mode, FinishMode::Abort) {
-            let _ = self.cancel.send(true);
+            self.cancel.send_replace(true);
             let pending = {
                 let mut guard = self.state.lock().await;
                 match std::mem::replace(&mut *guard, State::Aborted) {
-                    State::Open(_, task) => Some(task),
-                    State::Closing(task) => {
-                        task.abort();
-                        None
-                    }
+                    State::Open(_, task) => Some((AbortOnDrop(Some(task)), true)),
+                    State::Closing(task) => Some((AbortOnDrop(Some(task)), false)),
                     other => {
                         *guard = other;
                         None
                     }
                 }
             };
-            if let Some(task) = pending {
-                let _ = task.await;
+            if let Some((task, allow_grace)) = pending {
+                task.finish(allow_grace.then_some(self.abort_grace)).await;
             }
             return Ok(());
         }
@@ -247,7 +288,7 @@ impl PyCopyInWriter {
         })
     }
     fn abort<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
-        let _ = self.0.cancel.send(true);
+        self.0.cancel.send_replace(true);
         let inner = Arc::clone(&self.0);
         future_into_py(py, async move {
             inner.finish(FinishMode::Abort).await.map_err(map_err)
@@ -268,7 +309,7 @@ impl PyCopyInWriter {
         let mode = if close {
             FinishMode::CloseIfOpen
         } else {
-            let _ = slf.0.cancel.send(true);
+            slf.0.cancel.send_replace(true);
             FinishMode::Abort
         };
         let inner = Arc::clone(&slf.0);
@@ -282,33 +323,76 @@ impl PyCopyInWriter {
     }
 }
 
-#[pyclass(name = "CopyOutStream")]
-pub struct PyCopyOutStream(Arc<Mutex<Option<BoxByteStream>>>);
+struct OutInner {
+    closed: watch::Sender<bool>,
+    stream: Mutex<Option<BoxByteStream>>,
+}
 
-impl PyCopyOutStream {
-    pub(crate) fn new(stream: BoxByteStream) -> Self {
-        Self(Arc::new(Mutex::new(Some(stream))))
+impl OutInner {
+    fn new(stream: BoxByteStream) -> Self {
+        let (closed, _) = watch::channel(false);
+        Self {
+            closed,
+            stream: Mutex::new(Some(stream)),
+        }
+    }
+
+    async fn next_chunk(&self) -> BoxliteResult<Option<Vec<u8>>> {
+        let mut closed_rx = self.closed.subscribe();
+        if *closed_rx.borrow() {
+            return Ok(None);
+        }
+        let mut guard = select! {
+            biased;
+            _ = closed_rx.changed() => return Ok(None),
+            guard = self.stream.lock() => guard,
+        };
+        if *closed_rx.borrow() {
+            *guard = None;
+            return Ok(None);
+        }
+        loop {
+            let Some(inner) = guard.as_mut() else {
+                return Ok(None);
+            };
+            select! {
+                biased;
+                _ = closed_rx.changed() => {
+                    *guard = None;
+                    return Ok(None);
+                }
+                item = inner.next() => match item {
+                    _ if *closed_rx.borrow() => {
+                        *guard = None;
+                        return Ok(None);
+                    }
+                    Some(Ok(chunk)) if chunk.is_empty() => continue,
+                    Some(Ok(chunk)) => return Ok(Some(chunk)),
+                    Some(Err(err)) => {
+                        *guard = None;
+                        return Err(int_err(err));
+                    }
+                    None => {
+                        *guard = None;
+                        return Ok(None);
+                    }
+                },
+            }
+        }
+    }
+
+    async fn close(&self) {
+        self.closed.send_replace(true);
+        *self.stream.lock().await = None;
     }
 }
 
-async fn next_chunk(stream: &Mutex<Option<BoxByteStream>>) -> BoxliteResult<Option<Vec<u8>>> {
-    let mut guard = stream.lock().await;
-    loop {
-        let Some(inner) = guard.as_mut() else {
-            return Ok(None);
-        };
-        match inner.next().await {
-            Some(Ok(chunk)) if chunk.is_empty() => continue,
-            Some(Ok(chunk)) => return Ok(Some(chunk)),
-            Some(Err(err)) => {
-                *guard = None;
-                return Err(int_err(err));
-            }
-            None => {
-                *guard = None;
-                return Ok(None);
-            }
-        }
+#[pyclass(name = "CopyOutStream")]
+pub struct PyCopyOutStream(Arc<OutInner>);
+
+impl PyCopyOutStream {
+    pub(crate) fn new(stream: BoxByteStream) -> Self {
+        Self(Arc::new(OutInner::new(stream)))
     }
 }
 
@@ -318,18 +402,19 @@ impl PyCopyOutStream {
         slf
     }
     fn __anext__<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
-        let stream = Arc::clone(&self.0);
+        let inner = Arc::clone(&self.0);
         future_into_py(py, async move {
-            match next_chunk(&stream).await.map_err(map_err)? {
+            match inner.next_chunk().await.map_err(map_err)? {
                 Some(chunk) => Python::attach(|py| Ok(PyBytes::new(py, &chunk).unbind())),
                 None => Err(PyStopAsyncIteration::new_err("")),
             }
         })
     }
     fn close<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
-        let stream = Arc::clone(&self.0);
+        self.0.closed.send_replace(true);
+        let inner = Arc::clone(&self.0);
         future_into_py(py, async move {
-            *stream.lock().await = None;
+            inner.close().await;
             Ok(())
         })
     }
@@ -434,12 +519,6 @@ mod tests {
             // Cancelled close() preserves Closing(task); subsequent abort() aborts the task.
             let (started_tx, started_rx) = oneshot::channel();
             let (aborted_tx, aborted_rx) = oneshot::channel();
-            struct OnDrop(Option<oneshot::Sender<()>>);
-            impl Drop for OnDrop {
-                fn drop(&mut self) {
-                    let _ = self.0.take().map(|tx| tx.send(()));
-                }
-            }
             let cancel_close = test_writer(move |mut s| async move {
                 let _guard = OnDrop(Some(aborted_tx));
                 while s.next().await.is_some() {}
@@ -479,15 +558,183 @@ mod tests {
                 Ok(b"ab".into()),
                 Ok(vec![]),
             ])));
-            assert_eq!(next_chunk(&out.0).await.unwrap(), Some(b"ab".to_vec()));
-            assert_eq!(next_chunk(&out.0).await.unwrap(), None);
-            assert_eq!(next_chunk(&out.0).await.unwrap(), None);
+            assert_eq!(out.0.next_chunk().await.unwrap(), Some(b"ab".to_vec()));
+            assert_eq!(out.0.next_chunk().await.unwrap(), None);
+            assert_eq!(out.0.next_chunk().await.unwrap(), None);
             let err_out = PyCopyOutStream::new(Box::pin(stream::iter(vec![
                 Err(io::Error::other("io fail")),
                 Ok(b"late".into()),
             ])));
-            assert!(matches!(next_chunk(&err_out.0).await, Err(BoxliteError::Internal(m)) if m.contains("io fail")));
-            assert_eq!(next_chunk(&err_out.0).await.unwrap(), None);
+            assert!(matches!(err_out.0.next_chunk().await, Err(BoxliteError::Internal(m)) if m.contains("io fail")));
+            assert_eq!(err_out.0.next_chunk().await.unwrap(), None);
+        });
+    }
+
+    struct OnDrop(Option<oneshot::Sender<()>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.take().map(|tx| tx.send(()));
+        }
+    }
+
+    fn test_writer_with_grace<F, Fut>(runner: F, grace: Duration) -> PyCopyInWriter
+    where
+        F: FnOnce(BoxStream<'static, io::Result<Vec<u8>>>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = BoxliteResult<()>> + Send + 'static,
+    {
+        PyCopyInWriter::from_runner_with_grace(move |stream| Box::pin(runner(stream)), grace)
+    }
+
+    #[test]
+    fn abort_bounds_stalled_upload_and_cancels_on_drop() {
+        pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+            // Stalled upload after receiving BrokenPipe must still finish within grace + drain.
+            let (err_tx, err_rx) = oneshot::channel();
+            let (dropped_tx, mut dropped_rx) = oneshot::channel();
+            let stalled = test_writer_with_grace(
+                move |mut s| async move {
+                    let _guard = OnDrop(Some(dropped_tx));
+                    let first = s.next().await;
+                    let _ = err_tx.send(first.map(|r| r.map_err(|e| e.kind())));
+                    std::future::pending::<()>().await;
+                    Ok(())
+                },
+                Duration::from_millis(50),
+            );
+            let res = tokio::time::timeout(
+                Duration::from_millis(300),
+                stalled.0.finish(FinishMode::Abort),
+            )
+            .await;
+            assert!(res.is_ok(), "abort() hung on stalled upload task");
+            res.unwrap().unwrap();
+            assert_eq!(err_rx.await.unwrap(), Some(Err(io::ErrorKind::BrokenPipe)));
+            assert!(
+                dropped_rx.try_recv().is_ok(),
+                "upload task should be aborted and drained before abort() returns"
+            );
+
+            // Cooperative cleanup completing within the grace window is not forcibly aborted.
+            let (done_tx, mut done_rx) = oneshot::channel();
+            let cooperative = test_writer_with_grace(
+                move |s| async move {
+                    let errs = collect_errs(s).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = done_tx.send(errs);
+                    Ok(())
+                },
+                Duration::from_millis(300),
+            );
+            cooperative.0.finish(FinishMode::Abort).await.unwrap();
+            assert_eq!(done_rx.try_recv().unwrap(), vec![io::ErrorKind::BrokenPipe]);
+
+            // Cancelling the abort() future during grace wait must still abort the upload task.
+            let (seen_tx, seen_rx) = oneshot::channel();
+            let (cancel_drop_tx, cancel_drop_rx) = oneshot::channel();
+            let stalled2 = test_writer_with_grace(
+                move |mut s| async move {
+                    let _guard = OnDrop(Some(cancel_drop_tx));
+                    let _ = s.next().await;
+                    let _ = seen_tx.send(());
+                    std::future::pending::<()>().await;
+                    Ok(())
+                },
+                Duration::from_secs(10),
+            );
+            let inner = Arc::clone(&stalled2.0);
+            let abort_handle = tokio::spawn(async move { inner.finish(FinishMode::Abort).await });
+            seen_rx.await.unwrap();
+            while !matches!(*stalled2.0.state.lock().await, State::Aborted) {
+                tokio::task::yield_now().await;
+            }
+            abort_handle.abort();
+            let _ = abort_handle.await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), cancel_drop_rx)
+                    .await
+                    .is_ok(),
+                "cancelling abort() future leaked upload task"
+            );
+        });
+    }
+
+    #[test]
+    fn copy_in_abort_race_never_reports_clean_eof() {
+        pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+            for _ in 0..200 {
+                let (res_tx, res_rx) = oneshot::channel();
+                let writer = test_writer_with_grace(
+                    move |s| async move {
+                        let _ = res_tx.send(collect_errs(s).await);
+                        Ok(())
+                    },
+                    Duration::from_millis(200),
+                );
+                writer.0.finish(FinishMode::Abort).await.unwrap();
+                assert_eq!(res_rx.await.unwrap(), vec![io::ErrorKind::BrokenPipe]);
+            }
+        });
+    }
+
+    #[test]
+    fn copy_out_close_interrupts_stalled_read() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct StalledStream {
+            polled: Option<oneshot::Sender<()>>,
+            _on_drop: OnDrop,
+        }
+        impl futures::Stream for StalledStream {
+            type Item = io::Result<Vec<u8>>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if let Some(tx) = self.polled.take() {
+                    let _ = tx.send(());
+                }
+                Poll::Pending
+            }
+        }
+
+        pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+            // Concurrent close() interrupts a stalled read and releases the underlying stream.
+            let (polled_tx, polled_rx) = oneshot::channel();
+            let (dropped_tx, mut dropped_rx) = oneshot::channel();
+            let out = PyCopyOutStream::new(Box::pin(StalledStream {
+                polled: Some(polled_tx),
+                _on_drop: OnDrop(Some(dropped_tx)),
+            }));
+            let reader1 = Arc::clone(&out.0);
+            let read_handle1 = tokio::spawn(async move { reader1.next_chunk().await });
+            polled_rx.await.unwrap();
+            let reader2 = Arc::clone(&out.0);
+            let read_handle2 = tokio::spawn(async move { reader2.next_chunk().await });
+            tokio::task::yield_now().await;
+
+            let close_res = tokio::time::timeout(Duration::from_millis(300), out.0.close()).await;
+            assert!(close_res.is_ok(), "close() blocked on stalled next_chunk()");
+            assert!(
+                dropped_rx.try_recv().is_ok(),
+                "underlying stream should be dropped before close() returns"
+            );
+            assert_eq!(read_handle1.await.unwrap().unwrap(), None);
+            assert_eq!(read_handle2.await.unwrap().unwrap(), None);
+            // Idempotent close and sticky EOF after close.
+            out.0.close().await;
+            assert_eq!(out.0.next_chunk().await.unwrap(), None);
+
+            // Idempotent close when no read is pending still releases stream immediately.
+            let (idle_drop_tx, mut idle_drop_rx) = oneshot::channel();
+            let idle = PyCopyOutStream::new(Box::pin(StalledStream {
+                polled: None,
+                _on_drop: OnDrop(Some(idle_drop_tx)),
+            }));
+            idle.0.close().await;
+            assert!(idle_drop_rx.try_recv().is_ok());
+            idle.0.close().await;
+            assert_eq!(idle.0.next_chunk().await.unwrap(), None);
         });
     }
 }
