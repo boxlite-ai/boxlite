@@ -206,10 +206,10 @@ struct GuestInitOutcome {
 }
 
 /// Initialize the guest and create the container.
-#[cfg_attr(not(test), allow(dead_code))]
-async fn run_guest_init(
+async fn run_guest_init_with_interface(
     guest_session: GuestSession,
-    bootstrap: GuestBootstrapConfig,
+    mut guest_interface: GuestInterface,
+    mut bootstrap: GuestBootstrapConfig,
     auto_start: bool,
     shutdown_token: &CancellationToken,
 ) -> BoxliteResult<GuestInitOutcome> {
@@ -219,24 +219,6 @@ async fn run_guest_init(
             bootstrap.container.container_id
         )));
     }
-    let guest_interface = guest_session.guest().await?;
-    run_guest_init_with_interface(
-        guest_session,
-        guest_interface,
-        bootstrap,
-        auto_start,
-        shutdown_token,
-    )
-    .await
-}
-
-async fn run_guest_init_with_interface(
-    guest_session: GuestSession,
-    mut guest_interface: GuestInterface,
-    mut bootstrap: GuestBootstrapConfig,
-    auto_start: bool,
-    shutdown_token: &CancellationToken,
-) -> BoxliteResult<GuestInitOutcome> {
     let advanced = &bootstrap.container.advanced;
     let minimum = [
         (!advanced.capabilities.is_empty()).then_some(MIN_CAPABILITY_GUEST_VERSION),
@@ -320,11 +302,6 @@ async fn run_guest_init_with_interface(
         auto_start,
     };
     let started = if auto_start {
-        if shutdown_token.is_cancelled() {
-            return Err(BoxliteError::Stopped(format!(
-                "Container bootstrap cancelled for container {container_id}"
-            )));
-        }
         tokio::select! {
             biased;
             _ = shutdown_token.cancelled() => {
@@ -711,13 +688,21 @@ mod tests {
                 .unwrap();
         });
 
-        let result = run_guest_init(
-            crate::portal::GuestSession::new(boxlite_shared::BoxTransport::tcp(addr.port())),
-            bootstrap,
-            auto_start,
-            &shutdown_token,
-        )
-        .await;
+        let guest_session =
+            crate::portal::GuestSession::new(boxlite_shared::BoxTransport::tcp(addr.port()));
+        let result = match guest_session.guest().await {
+            Ok(guest_interface) => {
+                run_guest_init_with_interface(
+                    guest_session,
+                    guest_interface,
+                    bootstrap,
+                    auto_start,
+                    &shutdown_token,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
         server.abort();
         (result, guest)
     }

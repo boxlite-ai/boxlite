@@ -72,7 +72,7 @@ copies the writable QCOW2 layer to `snapshots/<name>/disk.qcow2` before sending
 Online copies share the source disk's existing backing images. Administrators must
 keep those images available and read-only for the lifetime of the snapshot.
 
-Guest filesystem freezing is best effort. Snapshot restore requires a stopped box.
+Guest filesystem freezing is best effort. Because the writable ext4 container rootfs mounts with `data=writeback`, a snapshot or clone taken after a freeze failure (falling back to `SIGSTOP`-only copy) can replay journal metadata pointing to stale data blocks for non-fsynced buffered writes; fsynced writes remain durable. Snapshot restore requires a stopped box.
 
 An interruption before registration in SQLite can leave a snapshot directory
 behind. Online and stopped snapshot creation both reject an existing directory

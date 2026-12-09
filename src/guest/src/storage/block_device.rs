@@ -291,9 +291,10 @@ impl BlockDeviceMount {
     }
 }
 
-/// Longer commit intervals and writeback ordering trade crash durability
-/// for less I/O on writable ext4 container rootfs disks while preserving
-/// block-layer flush barriers across VM stop/clone/snapshot.
+/// Longer commit intervals and writeback ordering trade crash durability of
+/// non-fsynced buffered writes for less I/O on writable ext4 container rootfs
+/// disks; block-layer flush barriers still keep fsync'd data durable across
+/// VM stop, clone, and snapshot.
 fn ext4_mount_options(
     filesystem: Filesystem,
     mount_flags: MsFlags,
