@@ -1,8 +1,8 @@
 //! Native bindings for agents and turns.
 
 use boxlite::agents::{
-    AgentControlOptions, AgentCreateOptions, AgentEventStream, AgentEventsOptions, AgentSendMode,
-    AgentSendOptions, AgentWaitOptions, records,
+    AgentControlOptions, AgentCreateOptions, AgentEventStream, AgentEventsOptions,
+    AgentListOptions, AgentSendMode, AgentSendOptions, AgentWaitOptions, records,
 };
 use futures::StreamExt;
 use napi::Result;
@@ -182,6 +182,25 @@ impl JsAgents {
     }
 
     #[napi]
+    pub async fn list(&self, options: Option<Value>) -> Result<Value> {
+        let handle = self
+            .agents
+            .as_ref()
+            .ok_or_else(|| invalid("agent namespace requires a Box"))?;
+        let page = handle.list(list_options(options)?).await.map_err(map_err)?;
+        serde_json::to_value(page).map_err(|e| map_err(e.into()))
+    }
+
+    #[napi]
+    pub async fn delete(&self, agent_id: String) -> Result<()> {
+        let agents = self
+            .agents
+            .as_ref()
+            .ok_or_else(|| invalid("agent namespace requires a Box"))?;
+        agents.delete(&agent_id).await.map_err(map_err)
+    }
+
+    #[napi]
     pub async fn get(&self, agent_id: String) -> Result<JsAgent> {
         let Some(agents) = &self.agents else {
             return Err(invalid("agent namespace requires a Box"));
@@ -197,6 +216,25 @@ impl JsAgents {
             agents: Some(agents),
         }
     }
+}
+
+fn list_options(options: Option<Value>) -> Result<AgentListOptions> {
+    let mut opts = object(options)?;
+    let page_size = opts
+        .remove("pageSize")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| invalid("pageSize must be an unsigned integer"))
+        })
+        .transpose()?;
+    let page_token = optional_string(opts.remove("pageToken"), "pageToken")?;
+    no_unknown(opts)?;
+    Ok(AgentListOptions {
+        page_size,
+        page_token,
+    })
 }
 
 fn create_options(options: Option<Value>) -> Result<AgentCreateOptions> {
@@ -276,6 +314,16 @@ impl JsAgent {
             .await
             .map_err(map_err)?;
         Ok(JsAgentTurn { turn })
+    }
+
+    #[napi]
+    pub async fn list_turns(&self, options: Option<Value>) -> Result<Value> {
+        let handle = &self.agent;
+        let page = handle
+            .list_turns(list_options(options)?)
+            .await
+            .map_err(map_err)?;
+        serde_json::to_value(page).map_err(|e| map_err(e.into()))
     }
 
     #[napi]

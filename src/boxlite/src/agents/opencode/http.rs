@@ -63,6 +63,26 @@ impl Client {
         self.json(Method::GET, path, None).await
     }
 
+    pub(super) async fn delete(&self, path: &str) -> BoxliteResult<()> {
+        let exchange = async {
+            let response = self.send(Method::DELETE, path, None).await?;
+            let status = response.status();
+            if status == StatusCode::NO_CONTENT {
+                return Ok(());
+            }
+            let body = read_body(&Method::DELETE, path, response).await?;
+            if status.is_success() {
+                return Err(BoxliteError::Internal(format!(
+                    "OpenCode DELETE {path} returned unexpected HTTP {status}"
+                )));
+            }
+            Err(native_error(&Method::DELETE, path, status, &body))
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+            .await
+            .map_err(|_| timed_out(&Method::DELETE, path))?
+    }
+
     /// POST a body that carries a client-chosen ID OpenCode deduplicates, so a
     /// request whose response was lost can be repeated once without a second
     /// admission. Only transport failures are retried.

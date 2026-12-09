@@ -1,6 +1,107 @@
 use super::*;
 
 #[tokio::test]
+async fn remote_agent_lifecycle_follows_opaque_pages_and_confirms_deletion() {
+    use crate::agents::{AgentListOptions, AgentTurnStatus};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let resource = r#"{"id":"a/b","agent":"opencode","state":null,"config":{"tools":[],"mcp":[]},"capabilities":{"operations":[],"input_kinds":[]}}"#;
+        let submitted = r#"{"id":"t1","agent_id":"a/b","status":"queued","cursor":null,"result":null,"requests":[],"steering":[]}"#;
+        let base = "/v1/boxes/remote-box/agents";
+        for (method, suffix, status, body) in [
+            ("POST", "", "201 Created", resource),
+            ("POST", "/a%2Fb/turns", "201 Created", submitted),
+            (
+                "GET",
+                "",
+                "200 OK",
+                r#"{"agents":[{"id":"a/b","title":null,"created_at":"2026-01-01T00:00:00Z"}],"next_page_token":"a+/="}"#,
+            ),
+            (
+                "GET",
+                "?pageSize=1&pageToken=a%2B%2F%3D",
+                "200 OK",
+                r#"{"agents":[{"id":"older","title":"Older session","created_at":"2025-01-01T00:00:00Z"}]}"#,
+            ),
+            ("GET", "/a%2Fb", "200 OK", resource),
+            (
+                "GET",
+                "/a%2Fb/turns?pageSize=1",
+                "200 OK",
+                r#"{"turns":[{"id":"t1","input_preview":"hello","created_at":"2026-01-01T00:01:00Z","status":"queued"}]}"#,
+            ),
+            ("DELETE", "/a%2Fb", "204 No Content", ""),
+            ("GET", "/a%2Fb", "404 Not Found", ""),
+            ("GET", "", "200 OK", r#"{"agents":[]}"#),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_request_head(&mut socket).await;
+            assert!(
+                String::from_utf8_lossy(&head)
+                    .starts_with(&format!("{method} {base}{suffix} HTTP/1.1\r\n"))
+            );
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let namespace = || {
+        let remote = Arc::new(rest_box_for(port, "remote-box"));
+        crate::Agents::new(remote.clone(), remote)
+    };
+    let (agent_id, turn_id) = {
+        let created = namespace()
+            .create("opencode", Default::default())
+            .await
+            .unwrap();
+        let submitted = created.send("hello", Default::default()).await.unwrap();
+        (created.id().to_owned(), submitted.state().unwrap().id)
+    };
+    let agents = namespace();
+    let first = agents.list(Default::default()).await.unwrap();
+    let summary = &first.agents[0];
+    assert!(summary.title.is_none());
+    assert_eq!(summary.id, agent_id);
+    let page = agents
+        .list(AgentListOptions {
+            page_size: Some(1),
+            page_token: first.next_page_token,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.agents[0].title.as_deref(), Some("Older session"));
+    assert!(page.next_page_token.is_none());
+    let agent = agents.get(&summary.id).await.unwrap();
+    let turns = agent
+        .list_turns(AgentListOptions {
+            page_size: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(turns.turns[0].status, AgentTurnStatus::Queued);
+    assert_eq!(turns.turns[0].id, turn_id);
+    assert_eq!(turns.turns[0].input_preview, "hello");
+    agents.delete(agent.id()).await.unwrap();
+    assert!(matches!(
+        agents.get(agent.id()).await,
+        Err(BoxliteError::NotFound(_))
+    ));
+    assert!(
+        agents
+            .list(Default::default())
+            .await
+            .unwrap()
+            .agents
+            .is_empty()
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn remote_agent_get_reports_server_not_found() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -18,8 +18,8 @@ mod opencode;
 use opencode::{BINARY_ENV, ModelLog, provider_config, start_fake_model};
 
 use boxlite::agents::{
-    Agent, AgentCreateOptions, AgentEventsOptions, AgentSendOptions, AgentTurnStatus,
-    AgentWaitOptions,
+    Agent, AgentCreateOptions, AgentEventsOptions, AgentListOptions, AgentSendOptions,
+    AgentTurnStatus, AgentWaitOptions,
 };
 use boxlite::runtime::options::{BoxOptions, RootfsSpec};
 use boxlite::{BoxCommand, BoxliteError, BoxliteOptions, BoxliteRuntime, CopyOptions, LiteBox};
@@ -220,6 +220,72 @@ async fn opencode_agent_creates_sends_streams_and_waits() {
     let reattached = sandbox.agents().get(&enqueued.agent_id).await.unwrap();
     let finished = reattached.get_turn(&turn_id).await.unwrap();
     assert_eq!(finished.state().unwrap().status, AgentTurnStatus::Completed);
+
+    let first_page = agents
+        .list(AgentListOptions {
+            page_size: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let token = first_page.next_page_token.unwrap();
+    let last_page = agents
+        .list(AgentListOptions {
+            page_size: Some(1),
+            page_token: Some(token.clone()),
+        })
+        .await
+        .unwrap();
+    assert!(last_page.next_page_token.is_none());
+    let ids: std::collections::HashSet<_> = first_page
+        .agents
+        .iter()
+        .chain(&last_page.agents)
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(ids, [agent.id(), other.id()].into_iter().collect());
+    let page = reattached
+        .list_turns(AgentListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(page.turns.len(), 1);
+    assert_eq!(page.turns[0].id, turn_id);
+    assert_eq!(page.turns[0].input_preview, "hello");
+    assert_eq!(page.turns[0].status, AgentTurnStatus::Completed);
+    assert!(
+        reattached
+            .list_turns(AgentListOptions {
+                page_token: Some(token),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    agents.delete(agent.id()).await.unwrap();
+    assert!(matches!(
+        agents.get(agent.id()).await,
+        Err(BoxliteError::NotFound(_))
+    ));
+    assert!(
+        agents
+            .get(other.id())
+            .await
+            .unwrap()
+            .list_turns(Default::default())
+            .await
+            .unwrap()
+            .turns
+            .is_empty()
+    );
+    agents.delete(other.id()).await.unwrap();
+    assert!(
+        agents
+            .list(Default::default())
+            .await
+            .unwrap()
+            .agents
+            .is_empty()
+    );
 
     runtime
         .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))

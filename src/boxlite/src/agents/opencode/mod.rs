@@ -20,6 +20,7 @@
 //! the server.
 
 mod http;
+mod lifecycle;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -81,6 +82,7 @@ static SETUPS: LazyLock<std::sync::Mutex<HashMap<BoxID, Weak<tokio::sync::Mutex<
 /// The Box's OpenCode server, reachable over a Box tunnel.
 #[derive(Debug)]
 pub(super) struct Server {
+    box_id: String,
     client: Client,
 }
 
@@ -104,7 +106,7 @@ impl Server {
         };
         let shell = Shell { bin_dir };
         let (state, password) = setup(box_backend.as_ref(), &shell).await?;
-        let server = Self::new(network, &password);
+        let server = Self::new(network, &password, box_backend.id().as_ref());
         match server.version().await {
             Ok(version) => check_version(&version)?,
             // 401: whatever holds the port does not know the service password.
@@ -124,8 +126,9 @@ impl Server {
         Ok(Arc::new(server))
     }
 
-    pub(super) fn new(network: Arc<dyn BoxNetworkBackend>, password: &str) -> Self {
+    pub(super) fn new(network: Arc<dyn BoxNetworkBackend>, password: &str, box_id: &str) -> Self {
         Self {
+            box_id: box_id.to_owned(),
             client: Client::new(network, PORT, password),
         }
     }
@@ -196,6 +199,20 @@ impl Server {
                 )
             })?;
         Session::new(Arc::clone(self), &info["data"])
+    }
+
+    pub(super) async fn delete_session(&self, session_id: &str) -> BoxliteResult<()> {
+        // OpenCode itself checks the session, interrupts it and deletes its children.
+        self.client
+            .delete(&format!("/api/session/{session_id}"))
+            .await
+            .map_err(|error| {
+                uncertain(
+                    error,
+                    format!("deleting agent {session_id}"),
+                    format!("agents.get({session_id:?}) checks whether it remains"),
+                )
+            })
     }
 
     pub(super) async fn get_session(self: &Arc<Self>, session_id: &str) -> BoxliteResult<Session> {
@@ -328,6 +345,13 @@ impl AgentBackend for Session {
         }
     }
 
+    async fn list_turns(
+        &self,
+        options: &super::AgentListOptions,
+    ) -> BoxliteResult<super::AgentTurnListPage> {
+        self.turn_page(options).await
+    }
+
     /// Open this session's live events, including subagent sessions created
     /// while the stream is open. OpenCode cannot replay, so `after` is
     /// rejected and every event's cursor is `None`.
@@ -348,25 +372,25 @@ impl AgentBackend for Session {
 }
 
 impl Session {
+    async fn history_page(&self, cursor: Option<&str>) -> BoxliteResult<Value> {
+        // OpenCode embeds the order in a continuation and rejects both together.
+        let query = match cursor {
+            Some(cursor) => format!("limit={HISTORY_PAGE}&cursor={cursor}"),
+            None => format!("order=desc&limit={HISTORY_PAGE}"),
+        };
+        self.server
+            .client
+            .get(&format!("/api/session/{}/message?{query}", self.id))
+            .await
+    }
+
     /// The turn's input message and the history after it, oldest first. Pages
     /// are read newest-first and stop at the input, so recent turns cost one request.
     async fn history_from(&self, turn_id: &str) -> BoxliteResult<(Value, Vec<Value>)> {
         let mut newer = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..HISTORY_MAX_PAGES {
-            let path = match &cursor {
-                None => format!(
-                    "/api/session/{}/message?order=desc&limit={HISTORY_PAGE}",
-                    self.id
-                ),
-                // A cursor carries its page order, and OpenCode rejects a
-                // request that also names `order`.
-                Some(cursor) => format!(
-                    "/api/session/{}/message?limit={HISTORY_PAGE}&cursor={cursor}",
-                    self.id
-                ),
-            };
-            let page = self.server.client.get(&path).await?;
+            let page = self.history_page(cursor.as_deref()).await?;
             let messages = page["data"].as_array().cloned().unwrap_or_default();
             for message in &messages {
                 // Only an input is a turn; other message IDs are not.
@@ -654,7 +678,7 @@ struct Observed {
 /// T, assistant{unfinished}, U, …                      ⇒ unknown
 /// T, assistant{unfinished}                            ⇒ running
 /// ```
-fn observe(turn_id: &str, later: &[Value]) -> Observed {
+fn observe<'a>(turn_id: &str, later: impl IntoIterator<Item = &'a Value>) -> Observed {
     let mut steps = Vec::new();
     let mut text = String::new();
     let mut usage = Vec::new();
@@ -845,6 +869,9 @@ fn capabilities() -> AgentCapabilities {
         operations: [
             "agents.create",
             "agents.get",
+            "agents.list",
+            "agents.delete",
+            "agent.list_turns",
             "agent.send",
             "agent.get_turn",
             "agent.events",

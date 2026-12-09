@@ -218,13 +218,24 @@ typedef struct CAgentCreateOptions {
 // The error pointer is borrowed for callback dispatch only.
 typedef void (*CAgentCb)(struct CAgent*, const CBoxliteError*, void*);
 
+// Zero page_size uses the default of 100. A null page_token starts a listing.
+typedef struct CAgentListOptions {
+  uint32_t page_size;
+  const char *page_token;
+} CAgentListOptions;
+
+// JSON and error pointers are borrowed for callback dispatch only.
+// For event subscriptions, a null JSON pointer ends the stream exactly once.
+// Copy their contents to retain them after the callback returns.
+typedef void (*CAgentJsonCb)(const char*, const CBoxliteError*, void*);
+
+// The error pointer is borrowed for callback dispatch only.
+typedef void (*CAgentDoneCb)(const CBoxliteError*, void*);
+
 // Shared retry identity for close, reply, steering and interruption.
 typedef struct CAgentControlOptions {
   const char *idempotency_key;
 } CAgentControlOptions;
-
-// The error pointer is borrowed for callback dispatch only.
-typedef void (*CAgentDoneCb)(const CBoxliteError*, void*);
 
 // Optional JSON accompanies positional message text.
 typedef struct CAgentSendOptions {
@@ -236,11 +247,6 @@ typedef struct CAgentSendOptions {
 // On success, receives an owned turn; release it with boxlite_agent_turn_free.
 // The error pointer is borrowed for callback dispatch only.
 typedef void (*CAgentTurnCb)(struct CAgentTurn*, const CBoxliteError*, void*);
-
-// JSON and error pointers are borrowed for callback dispatch only.
-// For event subscriptions, a null JSON pointer ends the stream exactly once.
-// Copy their contents to retain them after the callback returns.
-typedef void (*CAgentJsonCb)(const char*, const CBoxliteError*, void*);
 
 // Timeout in seconds; negative or a null options pointer means no deadline.
 typedef struct CAgentWaitOptions {
@@ -990,6 +996,28 @@ enum BoxliteErrorCode boxlite_agents_get(struct CAgents *handle_arg,
                                          void *user_data_arg,
                                          CBoxliteError *out_error);
 
+// Read a page of sessions as callback-borrowed JSON.
+enum BoxliteErrorCode boxlite_agents_list(struct CAgents *handle,
+                                          const struct CAgentListOptions *options,
+                                          CAgentJsonCb callback,
+                                          void *user_data,
+                                          CBoxliteError *out_error);
+
+// Read a page of turns as callback-borrowed JSON.
+enum BoxliteErrorCode boxlite_agent_list_turns(struct CAgent *handle,
+                                               const struct CAgentListOptions *options,
+                                               CAgentJsonCb callback,
+                                               void *user_data,
+                                               CBoxliteError *out_error);
+
+// Delete a session belonging to this Box, following native adapter semantics.
+// out_error may be null or writable.
+enum BoxliteErrorCode boxlite_agents_delete(struct CAgents *handle_arg,
+                                            const char *agent_id_arg,
+                                            CAgentDoneCb callback_arg,
+                                            void *user_data_arg,
+                                            CBoxliteError *out_error);
+
 // Stop admissions and close the agent loop.
 // out_error may be null or writable.
 enum BoxliteErrorCode boxlite_agent_close(struct CAgent *agent_arg,
@@ -1089,6 +1117,11 @@ enum BoxliteErrorCode boxlite_agent_turn_events(struct CAgentTurn *handle,
                                                 CAgentJsonCb on_event,
                                                 void *user_data,
                                                 CBoxliteError *out_error);
+
+// Return the session ID as owned UTF-8. Release it with boxlite_free_string.
+// Provide a live agent, a writable out pointer, and a null or writable error pointer.
+// A supplied output is cleared on failure, including an embedded NUL.
+enum BoxliteErrorCode boxlite_agent_id(struct CAgent *agent, char **out, CBoxliteError *error);
 
 // Read a consistent agent state snapshot.
 // Release a returned JSON string with boxlite_free_string.

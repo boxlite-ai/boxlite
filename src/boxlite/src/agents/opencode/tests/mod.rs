@@ -5,6 +5,7 @@ use super::http::EventParser;
 use super::*;
 use crate::agents::{Agent, AgentWaitOptions};
 use crate::litebox::{BoxConnection, BoxTunnel, TunnelOptions};
+use base64::Engine;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -85,12 +86,16 @@ impl BoxNetworkBackend for StalledServer {
 type Requests = Arc<Mutex<Vec<String>>>;
 
 fn scripted_session(responses: Vec<String>) -> (Session, Requests) {
+    scripted_session_with_password(responses, &uuid::Uuid::new_v4().to_string())
+}
+
+fn scripted_session_with_password(responses: Vec<String>, password: &str) -> (Session, Requests) {
     let backend = Arc::new(ScriptedServer {
         responses: Mutex::new(responses.into()),
         requests: Arc::default(),
     });
     let requests = Arc::clone(&backend.requests);
-    let server = Arc::new(Server::new(backend, "password"));
+    let server = Arc::new(Server::new(backend, password, "test-box"));
     let info = json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     (Session::new(server, &info).unwrap(), requests)
 }
@@ -203,10 +208,121 @@ fn history(newest_first: Vec<Value>) -> String {
 }
 
 #[tokio::test]
-async fn send_queues_text_under_a_minted_id_with_the_password() {
-    let (session, requests) = scripted_session(vec![ok(
-        json!({ "data": { "type": "user", "delivery": "queue" } }),
+async fn lifecycle_turn_list_bounds_history_and_prefers_delivered_inputs() {
+    let preview = "界".repeat(121);
+    let queued = |id: &str, text: &str, time: i64| {
+        json!({
+            "type": "user", "sessionID": "ses_test", "id": id,
+            "payload": {"text": text}, "time": {"created": time}
+        })
+    };
+    let mut responses = vec![ok(json!({"data":[
+        queued("msg_pending", &preview, 2), queued("msg_delivered", "queued", 1),
+        {"type": "synthetic"}
+    ]}))];
+    for n in 0..HISTORY_MAX_PAGES {
+        let mut messages = vec![synthetic(); HISTORY_PAGE];
+        if n == 0 {
+            messages[0] = idle("succeeded");
+        }
+        if n == HISTORY_MAX_PAGES - 1 {
+            messages[HISTORY_PAGE - 1] = json!({
+                "id": "msg_delivered", "type":"user", "text":"delivered", "time":{"created":1}
+            });
+        }
+        responses.push(ok(
+            json!({"data": messages, "cursor":{"next":format!("next{n}")}}),
+        ));
+    }
+    responses.push(ok(json!({"data": [user("msg_older", 0.0)]})));
+    let (session, requests) = scripted_session(responses);
+    let page = session.turn_page(&Default::default()).await.unwrap();
+    assert_eq!(page.turns.len(), 2);
+    assert!(page.next_page_token.is_none());
+    let pending = &page.turns[0];
+    assert_eq!(pending.id, "msg_pending");
+    assert_eq!(pending.input_preview, "界".repeat(120));
+    assert_eq!(pending.status, AgentTurnStatus::Queued);
+    let delivered = &page.turns[1];
+    assert_eq!(delivered.input_preview, "delivered");
+    assert_eq!(delivered.status, AgentTurnStatus::Completed);
+    assert_eq!(requests.lock().unwrap().len(), 1 + HISTORY_MAX_PAGES);
+}
+
+#[tokio::test]
+async fn lifecycle_delete_reports_an_uncertain_outcome_after_one_attempt() {
+    let (session, requests) = scripted_session(vec![String::new(), empty()]);
+    let err = session.server.delete_session("ses_test").await.unwrap_err();
+    assert!(matches!(err, BoxliteError::Network(_)), "{err:?}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("DELETE /api/session/ses_test HTTP/1.1"));
+}
+
+#[tokio::test]
+async fn lifecycle_delete_propagates_native_refusal_without_interrupting() {
+    let (session, requests) = scripted_session(vec![respond(
+        "409 Conflict",
+        json!({"message":"session is busy"}),
     )]);
+    let result = session.server.delete_session("ses_test").await;
+    assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+    assert_eq!(
+        request_lines(&requests),
+        ["DELETE /api/session/ses_test HTTP/1.1"]
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_turn_token_orders_ties_and_is_scoped_to_the_session_and_box() {
+    let inputs = ["msg_a", "msg_b"].map(|id| json!({
+        "id":id, "type":"user", "sessionID":"ses_test", "payload":{"text":"hello"}, "time":{"created":100}
+    }));
+    let inbox = ok(json!({"data":inputs}));
+    let (session, requests) = scripted_session(vec![inbox.clone(), empty(), inbox, empty()]);
+    let mut options = crate::agents::AgentListOptions {
+        page_size: Some(1),
+        ..Default::default()
+    };
+    let first = session.turn_page(&options).await.unwrap();
+    assert_eq!(first.turns[0].id, "msg_b");
+    options.page_token = Some(first.next_page_token.unwrap());
+    let second = session.turn_page(&options).await.unwrap();
+    assert_eq!(second.turns[0].id, "msg_a");
+    assert!(second.next_page_token.is_none());
+    let other = Session::new(session.server.clone(), &json!({"id":"ses_other"})).unwrap();
+    assert!(matches!(
+        other.turn_page(&options).await,
+        Err(BoxliteError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        session.server.list(&options).await,
+        Err(BoxliteError::InvalidArgument(_))
+    ));
+    let (mut other_box, _) = scripted_session(vec![]);
+    Arc::get_mut(&mut other_box.server).unwrap().box_id = "other-box".into();
+    assert!(matches!(
+        other_box.turn_page(&options).await,
+        Err(BoxliteError::InvalidArgument(_))
+    ));
+    options.page_token = Some("invalid".into());
+    assert!(matches!(
+        session.turn_page(&options).await,
+        Err(BoxliteError::InvalidArgument(_))
+    ));
+    assert_eq!(requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn send_queues_text_under_a_minted_id_with_the_password() {
+    // The extra byte makes the Basic credentials require Base64 padding.
+    let password = format!("{}x", uuid::Uuid::new_v4());
+    let (session, requests) = scripted_session_with_password(
+        vec![ok(
+            json!({ "data": { "type": "user", "delivery": "queue" } }),
+        )],
+        &password,
+    );
 
     let state = session
         .send("hello", &AgentSendOptions::default())
@@ -223,10 +339,15 @@ async fn send_queues_text_under_a_minted_id_with_the_password() {
         request.starts_with("POST /api/session/ses_test/prompt HTTP/1.1"),
         "{request}"
     );
-    // base64("opencode:password")
+    let credentials = header(&request, "authorization")
+        .unwrap()
+        .strip_prefix("Basic ")
+        .unwrap();
     assert_eq!(
-        header(&request, "authorization"),
-        Some("Basic b3BlbmNvZGU6cGFzc3dvcmQ=")
+        base64::engine::general_purpose::STANDARD
+            .decode(credentials)
+            .unwrap(),
+        format!("opencode:{password}").as_bytes()
     );
     assert_eq!(
         body_of(&request),
@@ -742,7 +863,8 @@ async fn opening_events_times_out_when_an_error_body_stalls() {
         head,
         head_sent: Arc::clone(&head_sent),
     };
-    let server = Arc::new(Server::new(Arc::new(backend), "password"));
+    let password = uuid::Uuid::new_v4().to_string();
+    let server = Arc::new(Server::new(Arc::new(backend), &password, "test-box"));
     let info = json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     let session = Session::new(server, &info).unwrap();
     let options = AgentEventsOptions::default();

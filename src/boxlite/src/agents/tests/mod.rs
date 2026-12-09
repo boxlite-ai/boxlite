@@ -23,7 +23,12 @@ impl BoxNetworkBackend for NoTunnels {
 }
 
 fn offline_agent() -> Agent {
-    let server = Arc::new(opencode::Server::new(Arc::new(NoTunnels), "password"));
+    let password = uuid::Uuid::new_v4().to_string();
+    let server = Arc::new(opencode::Server::new(
+        Arc::new(NoTunnels),
+        &password,
+        "test-box",
+    ));
     let info =
         serde_json::json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     Agent::new(opencode::Session::new(server, &info).unwrap())

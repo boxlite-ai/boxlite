@@ -172,6 +172,54 @@ func TestGoAgentVMDriver(t *testing.T) {
 	runtime.KeepAlive(recovered)
 	runtime.KeepAlive(slow)
 	runtime.KeepAlive(turn)
+	ns := box.Agents()
+	other, err := ns.Create(ctx, "opencode", AgentCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := ns.List(ctx, AgentListOptions{PageSize: 1})
+	if err != nil || len(page.Agents) != 1 || page.NextPageToken == "" {
+		t.Fatalf("first page: %+v %v", page, err)
+	}
+	last, err := ns.List(ctx, AgentListOptions{PageSize: 1, PageToken: page.NextPageToken})
+	if err != nil || len(last.Agents) != 1 || last.NextPageToken != "" {
+		t.Fatalf("last page: %+v %v", last, err)
+	}
+	ids := map[string]bool{page.Agents[0].ID: true, last.Agents[0].ID: true}
+	if !ids[agent.ID()] || !ids[other.ID()] {
+		t.Fatalf("listed agents: %v", ids)
+	}
+	restored, err := ns.Get(ctx, agent.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns, err := restored.ListTurns(ctx, AgentListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, item := range turns.Turns {
+		if item.ID == ts.ID && item.InputPreview == "hello" && item.Status == AgentTurnCompleted {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("submitted turn missing: %+v", turns)
+	}
+	for id := range ids {
+		if err := ns.Delete(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty, err := ns.List(ctx, AgentListOptions{})
+	if err != nil || len(empty.Agents) != 0 {
+		t.Fatalf("after deletion: %+v %v", empty, err)
+	}
+	_, err = ns.Get(ctx, agent.ID())
+	var missing *Error
+	if !errors.As(err, &missing) || missing.Code != ErrNotFound {
+		t.Fatalf("get deleted session: %v", err)
+	}
 	events.Close()
 	if err := box.Stop(ctx); err != nil {
 		t.Fatal(err)

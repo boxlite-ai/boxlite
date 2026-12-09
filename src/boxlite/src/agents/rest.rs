@@ -7,8 +7,9 @@ use serde_json::Value;
 
 use super::{
     Agent, AgentBackend, AgentCapabilities, AgentConfig, AgentControlOptions, AgentCreateOptions,
-    AgentEventStream, AgentEventsOptions, AgentResponse, AgentSendMode, AgentSendOptions,
-    AgentState, AgentSteeringReceipt, AgentTurnState,
+    AgentEventStream, AgentEventsOptions, AgentListOptions, AgentListPage, AgentResponse,
+    AgentSendMode, AgentSendOptions, AgentState, AgentSteeringReceipt, AgentTurnListPage,
+    AgentTurnState,
 };
 use crate::rest::client::ApiClient;
 use crate::rest::litebox::RestBox;
@@ -92,6 +93,45 @@ pub(super) async fn get(remote: &RestBox, agent_id: &str) -> BoxliteResult<Agent
         return Err(invalid("id", &resource.id));
     }
     from_resource(remote, path, resource)
+}
+
+fn page_path(path: String, options: &AgentListOptions) -> String {
+    let mut params = Vec::new();
+    if let Some(size) = options.page_size {
+        params.push(format!("pageSize={size}"));
+    }
+    if let Some(token) = &options.page_token {
+        params.push(format!("pageToken={}", urlencoding::encode(token)));
+    }
+    let query = params.join("&");
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+pub(super) async fn list(
+    remote: &RestBox,
+    options: &AgentListOptions,
+) -> BoxliteResult<AgentListPage> {
+    let path = format!(
+        "/boxes/{}/agents",
+        urlencoding::encode(remote.id().as_ref())
+    );
+    remote
+        .agent_client()
+        .get_agent(&page_path(path, options))
+        .await
+}
+
+pub(super) async fn delete(remote: &RestBox, agent_id: &str) -> BoxliteResult<()> {
+    let path = format!(
+        "/boxes/{}/agents/{}",
+        urlencoding::encode(remote.id().as_ref()),
+        segment(agent_id)?
+    );
+    remote.agent_client().delete_agent(&path).await
 }
 
 pub(super) async fn create(
@@ -189,6 +229,12 @@ impl AgentBackend for RestAgent {
         }
         result.try_into()
     }
+    async fn list_turns(&self, options: &AgentListOptions) -> BoxliteResult<AgentTurnListPage> {
+        self.client
+            .get_agent(&page_path(format!("{}/turns", self.path), options))
+            .await
+    }
+
     async fn turn(&self, turn_id: &str) -> BoxliteResult<AgentTurnState> {
         let result: Turn = self
             .client

@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { JsBoxlite } from "../lib/index.js";
+import { errorCode, JsBoxlite } from "../lib/index.js";
 import { SimpleBox } from "../lib/simplebox.js";
 import { testRegistries } from "./test-registries.js";
 
@@ -211,6 +211,27 @@ describe.skipIf(!binary)(
         const unsupported = turn.events();
         await expect(unsupported.opened()).rejects.toThrow("unsupported");
         await unsupported.return();
+        await box.agents.create("opencode");
+        const first = await box.agents.list({ pageSize: 1 });
+        expect(first.nextPageToken).toBeTruthy();
+        const last = await box.agents.list({
+          pageSize: 1,
+          pageToken: first.nextPageToken,
+        });
+        expect(last.nextPageToken).toBeUndefined();
+        const ids = new Set([...first.agents, ...last.agents].map((a) => a.id));
+        expect(ids.size).toBe(2);
+        expect(ids.has(enqueued!.agentId)).toBe(true);
+        const restored = await box.agents.get(enqueued!.agentId);
+        expect((await restored.listTurns()).turns).toMatchObject([
+          { id: turn.state.id, inputPreview: "hello", status: "completed" },
+        ]);
+        for (const id of ids) await box.agents.delete(id);
+        expect((await box.agents.list()).agents).toEqual([]);
+        const missing = await box.agents
+          .get(enqueued!.agentId)
+          .catch(errorCode);
+        expect(missing).toBe("not_found");
       } finally {
         await box.stop();
         await runtime.shutdown();

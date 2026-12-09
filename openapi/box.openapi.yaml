@@ -1662,6 +1662,28 @@ paths:
     parameters:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
+    get:
+      operationId: listAgents
+      tags: [Agents]
+      summary: List root agent sessions in this Box
+      parameters:
+        - $ref: "#/components/parameters/pageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: A page of summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentListPage"
+        "400": {$ref: "#/components/responses/AgentBadRequest"}
+        "401": {$ref: "#/components/responses/AgentUnauthorized"}
+        "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
+        "503": {$ref: "#/components/responses/AgentUnavailable"}
     post:
       operationId: createAgent
       tags: [Agents]
@@ -1698,6 +1720,11 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}:
@@ -1705,6 +1732,22 @@ paths:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
       - $ref: "#/components/parameters/agentId"
+    delete:
+      operationId: deleteAgent
+      tags: [Agents]
+      summary: Delete the session using the adapter’s native lifecycle
+      description: OpenCode interrupts active work and deletes child sessions. A lost reply can leave the result unknown.
+      responses:
+        "204":
+          description: Session deleted
+        "400": {$ref: "#/components/responses/AgentBadRequest"}
+        "401": {$ref: "#/components/responses/AgentUnauthorized"}
+        "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
+        "503": {$ref: "#/components/responses/AgentUnavailable"}
     get:
       operationId: getAgent
       tags: [Agents]
@@ -1720,6 +1763,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/close:
@@ -1746,6 +1793,10 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns:
@@ -1753,6 +1804,28 @@ paths:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
       - $ref: "#/components/parameters/agentId"
+    get:
+      operationId: listAgentTurns
+      tags: [Agents]
+      summary: List user submissions under this agent
+      parameters:
+        - $ref: "#/components/parameters/pageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: A page of summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTurnListPage"
+        "400": {$ref: "#/components/responses/AgentBadRequest"}
+        "401": {$ref: "#/components/responses/AgentUnauthorized"}
+        "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
+        "503": {$ref: "#/components/responses/AgentUnavailable"}
     post:
       operationId: sendAgentTurn
       tags: [Agents]
@@ -1781,7 +1854,11 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "429": {$ref: "#/components/responses/AgentExhausted"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/events:
@@ -1812,6 +1889,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/requests/{request_id}/respond:
@@ -1843,6 +1924,10 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}/steer:
@@ -1874,7 +1959,11 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "429": {$ref: "#/components/responses/AgentExhausted"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}/interrupt:
@@ -1902,6 +1991,10 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}:
@@ -1925,6 +2018,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
 
@@ -2755,12 +2852,44 @@ components:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
           example: {error: {message: "invalid agent state", type: InvalidStateError, code: invalid_state, request_id: req_1}}
 
+    AgentRequestTooLarge:
+      description: Agent request body exceeds the 2 MiB Runner limit
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "http: request body too large", type: ResourceExhaustedError, code: resource_exhausted, request_id: req_1}}
+
     AgentExhausted:
       description: Native queue or steering capacity exhausted
       content:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
           example: {error: {message: "queue full", type: ResourceExhaustedError, code: resource_exhausted, request_id: req_1}}
+
+    AgentSessionReaped:
+      description: The agent session has been reaped; this does not indicate an expired event cursor.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "agent session has been reaped", type: SessionReapedError, code: session_reaped, request_id: req_1}}
+
+    AgentUnprocessable:
+      description: A core image or execution error occurred; idempotency-key conflicts do not use this response.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          examples:
+            image:
+              value: {error: {message: "image unavailable", type: ImageError, code: image_pull_failed, request_id: req_1}}
+            execution:
+              value: {error: {message: "execution failed", type: ExecutionError, code: execution_failed, request_id: req_1}}
+
+    AgentInternal:
+      description: An internal runtime or storage error occurred.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "internal error", type: InternalError, code: internal, request_id: req_1}}
 
     AgentUnavailable:
       description: Agent unreachable or stop unconfirmed
@@ -2949,6 +3078,40 @@ components:
         permissions: {}
         limits: {}
         output_schema: {}
+
+    AgentListPage:
+      type: object
+      required: [agents]
+      properties:
+        agents:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentSummary"
+        next_page_token: {type: string, description: Omitted after the final page}
+    AgentSummary:
+      type: object
+      required: [id, title, created_at]
+      properties:
+        id: {type: string}
+        title: {type: [string, 'null']}
+        created_at: {type: string, format: date-time}
+    AgentTurnListPage:
+      type: object
+      required: [turns]
+      properties:
+        turns:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentTurnSummary"
+        next_page_token: {type: string, description: Omitted after the final page}
+    AgentTurnSummary:
+      type: object
+      required: [id, input_preview, created_at, status]
+      properties:
+        id: {type: string}
+        input_preview: {type: string, maxLength: 120}
+        created_at: {type: string, format: date-time}
+        status: {$ref: "#/components/schemas/AgentTurnStatus"}
 
     AgentResource:
       type: object
