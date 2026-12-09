@@ -462,8 +462,9 @@ export function jobStatusFlushConfig(env: NodeJS.ProcessEnv = process.env) {
 /**
  * Read-side toggle for the exec admission snapshots. Reads default to on; only
  * an explicit `BOX_EXEC_SNAPSHOT_READ_ENABLED=false` disables them, which sends
- * every exec admission back through the full PostgreSQL lookup. Useful to keep
- * admission authoritative while a write-through rollout is incomplete.
+ * every exec admission back through the full lookup path (`findOneByIdOrName`,
+ * served by the query-result cache and PostgreSQL). Useful to keep admission
+ * accurate while a write-through rollout is incomplete.
  *
  * Exported so its rule can be tested directly rather than through an import
  * whose side effect is reading the process environment.

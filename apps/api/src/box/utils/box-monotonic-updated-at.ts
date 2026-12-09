@@ -17,3 +17,22 @@
  */
 export const BOX_MONOTONIC_UPDATED_AT_SQL =
   `GREATEST(clock_timestamp(), "updatedAt" + interval '1 millisecond')`
+
+/**
+ * The exec-admission projection columns (property names) to RETURN from
+ * committed Box writes, so a write-through always carries the row as of its
+ * own statement — including changes a concurrent optimistic update committed
+ * between the pre-read and this write.
+ */
+export const EXEC_SNAPSHOT_PROJECTION: string[] = [
+  'id',
+  'organizationId',
+  'name',
+  'runnerId',
+  'state',
+  'desiredState',
+  'pending',
+  'autoResume',
+  'autoStop',
+  'updatedAt',
+] as const

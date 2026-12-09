@@ -27,7 +27,7 @@ import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated
 import { BoxInboundModeUpdatedEvent } from '../events/box-inbound-mode-updated.event'
 import { BoxOrganizationUpdatedEvent } from '../events/box-organization-updated.event'
 import { BoxLookupCacheInvalidationService } from '../services/box-lookup-cache-invalidation.service'
-import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
+import { BOX_MONOTONIC_UPDATED_AT_SQL, EXEC_SNAPSHOT_PROJECTION } from '../utils/box-monotonic-updated-at'
 import { BoxCreationAdmissionUnavailableError, BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { RegistryCredential } from '../../registry/entities/registry-credential.entity'
 import { registryProxyHost } from '../../registry/utils/registry-proxy.util'
@@ -308,7 +308,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const { updateData, entity, maxCreatedBoxes } = params
 
     if (raw) {
-      await this.repository.update(id, updateData)
+      // Even bookkeeping writes must not regress the row's updatedAt below the
+      // last monotonic stamp: TypeORM's auto CURRENT_TIMESTAMP would roll it
+      // back (e.g. past a GREATEST-stamped T_prev) and the snapshot guard
+      // would then reject the next legitimate STOP/DESTROY write-through.
+      await this.repository
+        .createQueryBuilder()
+        .update(Box)
+        .set({ ...updateData, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+        .where('id = :id', { id })
+        .execute()
       return
     }
 
@@ -339,13 +348,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
           pending: previousBox.pending,
           organizationId: previousBox.organizationId,
         })
-        .returning(['updatedAt'])
+        .returning(EXEC_SNAPSHOT_PROJECTION)
         .execute()
-      if (result && (result as { affected?: number }).affected === 0) {
+      if (!result.affected) {
         throw new BoxConflictError()
       }
-      const stampedRow = (result as { raw?: Array<{ updatedAt: Date }> } | undefined)?.raw?.[0]
-      box.updatedAt = stampedRow?.updatedAt ?? box.updatedAt
+      // Hydrate from the RETURNING row: a concurrent optimistic update may
+      // have committed between the pre-read and this statement, so the row as
+      // of this write is the authoritative projection for the write-through.
+      const stampedRow = result.raw?.[0] as Partial<Box> | undefined
+      if (stampedRow) Object.assign(box, stampedRow)
 
       if (
         (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
@@ -492,19 +504,30 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         errorReason: 'Checkpoint operation cancelled for Box deletion',
       })
       box.assertValid()
-      box.enforceInvariants()
-      await manager.save(Box, box)
-      // save() stamps the client clock; re-stamp from the DB clock so the
-      // snapshot write-through carries the same monotonic value other writers
-      // order themselves by.
+      const invariantChanges = box.enforceInvariants()
+      // One statement: the save()+re-stamp pair would first overwrite the row's
+      // monotonic watermark with a client clock (TypeORM's update-date column)
+      // and then floor off that clobbered value, letting updatedAt regress
+      // below the previous stamp.
+      const setValues: Record<string, unknown> = {
+        ...Box.getSoftDeleteUpdate(box),
+        state: BoxState.ERROR,
+        recoverable: false,
+        errorReason: 'Checkpoint operation cancelled for Box deletion',
+        ...invariantChanges,
+      }
+      for (const key of Object.keys(setValues)) {
+        if (setValues[key] === undefined) delete setValues[key]
+      }
       const stamped = await manager
         .createQueryBuilder()
         .update(Box)
-        .set({ updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
         .where('id = :id', { id: box.id })
-        .returning(['updatedAt'])
+        .returning(EXEC_SNAPSHOT_PROJECTION)
         .execute()
-      box.updatedAt = (stamped.raw as Array<{ updatedAt: Date }>)[0]?.updatedAt ?? box.updatedAt
+      const stampedRow = stamped.raw?.[0] as Partial<Box> | undefined
+      if (stampedRow) Object.assign(box, stampedRow)
       await manager.query('DELETE FROM secret_credential WHERE box_id = $1', [box.id])
       return { box, previous }
     })

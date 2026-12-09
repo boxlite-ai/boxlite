@@ -27,7 +27,7 @@ import { isUUID } from 'class-validator'
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 const DEFAULT_STALE_TIMEOUT_MINUTES = 10
-const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
+export const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
 export const JOB_STATUS_BATCH_MAX_SIZE = 32
 
 type RunnerStatusUpdate = {
@@ -361,6 +361,11 @@ export class JobService implements OnModuleDestroy {
     errorMessage?: string,
     resultMetadata?: string,
   ): Promise<Job> {
+    if (this.destroyed) {
+      // No flush will ever run again: settle immediately instead of queueing a
+      // waiter that onModuleDestroy would otherwise have to reject.
+      throw new ServiceUnavailableException(`Job status flush stopped for job ${rawJobId}`)
+    }
     if (!isUUID(rawJobId)) {
       throw new NotFoundException(`Job with ID ${rawJobId} not found`)
     }
@@ -513,11 +518,14 @@ export class JobService implements OnModuleDestroy {
                WHEN v.status IN ('COMPLETED', 'FAILED')
                  AND j.type='CREATE_BOX'
                  AND pg_input_is_valid(j.payload, 'jsonb')
-                 AND jsonb_typeof(j.payload::jsonb)='object'
-                 AND (j.payload::jsonb->'secretCredential') NOT IN (
-                   'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
-                 )
-               THEN (j.payload::jsonb - 'secretCredential')::text
+               THEN CASE
+                 WHEN jsonb_typeof(j.payload::jsonb)='object'
+                   AND (j.payload::jsonb->'secretCredential') NOT IN (
+                     'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
+                   )
+                 THEN (j.payload::jsonb - 'secretCredential')::text
+                 ELSE j.payload
+               END
                ELSE j.payload
              END,
              "updatedAt"=v.now,
@@ -531,7 +539,7 @@ export class JobService implements OnModuleDestroy {
              OR (j.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
            )
          RETURNING j.*`,
-        [JSON.stringify(input)],
+        [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1)))],
       )) as [Job[], number]
     } catch (error) {
       for (const waiter of waiters) waiter.reject(error)

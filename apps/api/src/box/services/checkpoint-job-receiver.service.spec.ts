@@ -42,13 +42,14 @@ function makeHarness() {
     }),
   }
   const cache = { invalidate: jest.fn().mockResolvedValue(undefined) }
+  const redis = { lpush: jest.fn().mockResolvedValue(1) }
   const service = new CheckpointJobReceiver(
     { transaction: async (callback: (manager: never) => Promise<unknown>) => callback(manager as never) } as any,
     cache as any,
     undefined as any,
-    { lpush: jest.fn().mockResolvedValue(1) } as any,
+    redis as any,
   )
-  return { manager, cache, service }
+  return { manager, cache, redis, service }
 }
 
 function completedExportJob(checkpoint: Record<string, unknown>): Job {
@@ -91,7 +92,7 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
   }
 
   it('writes the pending:false projection through when the box row was cleared', async () => {
-    const { manager, cache, service } = makeHarness()
+    const { manager, cache, redis, service } = makeHarness()
     const source = makeSource('STOPPED')
     const job = completedExportJob(checkpoint)
     manager.findOneBy.mockResolvedValue(job)
@@ -122,6 +123,9 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
       autoStop: source.autoStop,
       updatedAt: new Date('2026-12-09T00:00:00Z'),
     })
+    // The projection must land before the runner notification: the LPUSH await
+    // is the window where a concurrent STOP write-through would land.
+    expect(cache.invalidate.mock.invocationCallOrder[0]).toBeLessThan(redis.lpush.mock.invocationCallOrder[0])
   })
 
   it('skips the box snapshot when the box row was not modified', async () => {
@@ -138,7 +142,9 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
 
     await service.handleJobCompletion(job)
 
-    expect(manager.update).not.toHaveBeenCalled()
+    // Production writes the box through createQueryBuilder now; the stale
+    // manager.update assertion would pass vacuously.
+    expect(manager.createQueryBuilder).not.toHaveBeenCalled()
     expect(cache.invalidate).not.toHaveBeenCalled()
   })
 

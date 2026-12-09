@@ -25,7 +25,7 @@ import { ResourceType } from '../enums/resource-type.enum'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
-import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
+import { BOX_MONOTONIC_UPDATED_AT_SQL, EXEC_SNAPSHOT_PROJECTION } from '../utils/box-monotonic-updated-at'
 
 export function isCheckpointJobType(type: JobType): boolean {
   return type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT || type === JobType.IMPORT_CHECKPOINT
@@ -249,6 +249,7 @@ export class CheckpointJobReceiver {
         typeof result?.nativeId === 'string' &&
         /^[A-Za-z0-9_-]{1,128}$/.test(result.nativeId)
       const previousState = box.state
+      let setValues: Record<string, unknown>
       if (accepted) {
         checkpointState.activeJobId = null
         await manager.save(BoxCheckpointState, checkpointState)
@@ -260,10 +261,7 @@ export class CheckpointJobReceiver {
           recoverable: false,
         })
         box.assertValid()
-        box.enforceInvariants()
-        operation.state = 'completed'
-        operation.nativeId = result.nativeId as string
-        operation.errorReason = null
+        setValues = { ...operation.environment, memoryMib: memoryMibOf(operation.environment) }
       } else {
         // Keep the use reservation and ownership until the Box is deleted.
         operation.state = 'failed'
@@ -271,19 +269,32 @@ export class CheckpointJobReceiver {
         box.state = BoxState.ERROR
         box.errorReason = operation.errorReason
         box.recoverable = false
+        setValues = {}
       }
-      await manager.save(Box, box)
-      // save() stamps the client clock; re-stamp from the DB clock so the
-      // snapshot write-through carries the same monotonic value other writers
-      // order themselves by.
+      const invariantChanges = box.enforceInvariants()
+      // One statement instead of save()+re-stamp: save() would first overwrite
+      // the row's monotonic watermark with a client clock and the follow-up
+      // GREATEST floor would then read that clobbered value.
+      setValues = {
+        ...setValues,
+        state: box.state,
+        pending: box.pending,
+        errorReason: box.errorReason,
+        recoverable: box.recoverable,
+        ...invariantChanges,
+      }
+      for (const key of Object.keys(setValues)) {
+        if (setValues[key] === undefined) delete setValues[key]
+      }
       const stamped = await manager
         .createQueryBuilder()
         .update(Box)
-        .set({ updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
         .where('id = :id', { id: box.id })
-        .returning(['updatedAt'])
+        .returning(EXEC_SNAPSHOT_PROJECTION)
         .execute()
-      box.updatedAt = (stamped.raw as Array<{ updatedAt: Date }>)[0]?.updatedAt ?? box.updatedAt
+      const stampedRow = stamped.raw?.[0] as Partial<Box> | undefined
+      if (stampedRow) Object.assign(box, stampedRow)
       await manager.save(CheckpointOperation, operation)
       return { box, previousState, outcome: accepted ? JobStatus.COMPLETED : JobStatus.FAILED, job }
     })

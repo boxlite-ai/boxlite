@@ -26,7 +26,13 @@ function makeQueryBuilder(execute: jest.Mock) {
 // Build a BoxRepository whose `manager.transaction` runs the callback against a
 // fake entityManager. We bypass DI: only `manager` (a BaseRepository getter
 // over repository.manager) and the cache-invalidation hook are exercised here.
-function makeRepository(execute: jest.Mock, configService?: { get: (key: string) => unknown }) {
+function makeRepository(
+  execute: jest.Mock = jest.fn().mockResolvedValue({
+    affected: 1,
+    raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }],
+  }),
+  configService?: { get: (key: string) => unknown },
+) {
   const query = jest.fn().mockResolvedValue(undefined)
   const findOne = jest.fn()
   const queryBuilder = makeQueryBuilder(execute)
@@ -510,7 +516,7 @@ describe('BoxRepository terminal activity', () => {
   )
 
   it('does not upsert lifecycle activity when update enters DESTROYED', async () => {
-    const { repo, entityManager } = makeRepository(jest.fn())
+    const { repo, entityManager } = makeRepository()
     const box = pendingDestroyBox()
 
     await repo.update(box.id, { updateData: { state: BoxState.DESTROYED }, entity: box })

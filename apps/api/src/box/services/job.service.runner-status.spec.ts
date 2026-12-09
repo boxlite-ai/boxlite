@@ -11,7 +11,7 @@ import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base'
 import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
-import { JOB_STATUS_BATCH_MAX_SIZE, JobService } from './job.service'
+import { JOB_STATUS_BATCH_MAX_SIZE, JOB_STATUS_BATCH_MAX_WAIT_MS, JobService } from './job.service'
 
 const jobId = '00000000-0000-4000-8000-000000000001'
 const missingJobId = '00000000-0000-4000-8000-000000000002'
@@ -489,28 +489,38 @@ describe('JobService.updateRunnerJobStatus', () => {
     }
   })
 
-  it('rejects queued waiters and stops scheduling when the module is destroyed', async () => {
-    // Fake timers make the timer-count assertion meaningful; the flush's
-    // pending query never settles, so nothing advances timers here.
+  it('settles an in-flight flush and queued waiters on destroy, then rejects post-destroy calls', async () => {
+    // Fake timers make the timer-count assertion meaningful.
     jest.useFakeTimers()
     try {
-      const { jobRepository, service } = makeService([], null)
-      jobRepository.query.mockImplementation(
-        () => new Promise(() => undefined), // a flush that never settles
-      )
-      const first = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS)
-      const queued = updateRunnerJobStatus(service, missingJobId, 'runner-1', JobStatus.IN_PROGRESS)
+      const storedJob = makeJob(JobStatus.IN_PROGRESS)
+      const returnedRow = { ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS, version: 2 }
+      const { jobRepository, service } = makeService([returnedRow], storedJob)
+      // Deferred query: hold the flush in flight until the test releases it.
+      let releaseQuery!: (value: [Job[], number]) => void
+      const deferred = new Promise<[Job[], number]>((resolve) => (releaseQuery = resolve))
+      jobRepository.query.mockImplementation(() => deferred)
+
+      const inFlight = updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.IN_PROGRESS)
+      jest.advanceTimersByTime(JOB_STATUS_BATCH_MAX_WAIT_MS) // flush starts; query pending
+      const queued = updateRunnerJobStatus(service, missingJobId, storedJob.runnerId, JobStatus.IN_PROGRESS) // gated behind the in-flight flush
 
       service.onModuleDestroy()
 
+      // Destroy settles queued callers immediately; the in-flight flush owns
+      // its waiter and must still settle it normally when the query returns.
       await expect(queued).rejects.toBeInstanceOf(ServiceUnavailableException)
+      // The flush still completes and finally() must not schedule another
+      // flush after destroy.
+      releaseQuery([[returnedRow as unknown as Job], 1])
+      await expect(inFlight).resolves.toMatchObject({ status: JobStatus.IN_PROGRESS })
+      await jest.advanceTimersByTimeAsync(1)
       expect(jest.getTimerCount()).toBe(0)
-      expect(
-        (service as unknown as { pendingRunnerStatusUpdates: Map<string, unknown> }).pendingRunnerStatusUpdates.size,
-      ).toBe(0)
-      // The in-flight flush still owns the first waiter (settled by the flush);
-      // attach a no-op handler so its eventual fate stays unhandled-rejection-free.
-      await expect(first).rejects.toBeInstanceOf(ServiceUnavailableException)
+      // Post-destroy calls are refused at the entry, before enqueueing.
+      await expect(
+        updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.IN_PROGRESS),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException)
+      expect(jobRepository.query).toHaveBeenCalledTimes(1)
     } finally {
       jest.useRealTimers()
     }
