@@ -2673,6 +2673,12 @@ Timing boundaries matter:
 - `box_state_notification_publish_duration` records when the Redis publish Promise settles, although the notification handler does not await it.
 - `secret_store_auth_duration` applies only to Google identity acquisition, not a configured development token. Secret Server spans retain operation status but suppress raw exception messages and stack traces.
 - `filestore_lookup_duration` covers the actual Filestore lookup, rather than a cache hit.
+
+### Runner selection attribution
+
+Runner selection (`box.runner_select`), assignment persistence (`box.persist_available_runner`), and the create roots (`box.service_create`, `box.warm_pool_claim`) tag a `box.runner_id` span attribute, so per-runner assignment counts are queryable directly from traces.
+
+Selection is deterministic round-robin: `findAvailableRunners` still gates membership by availability score, the gated candidates are ordered by `id` — a stable key, so a counter step keeps pointing at the same runner while the eligible set is unchanged — and a per-process monotonic counter steps through them. Consecutive creates within one replica therefore spread evenly across the eligible set, and the seeded start offsets decorrelate replicas for the same effect across instances. Each replica seeds its counter start from its instance identity (`CLOUDRUN_INSTANCE_ID`, else a generated UUID); restarts reseed. The counter is per-process and never reset when the eligible set changes: the modulo is taken per selection over the current set, and a shrinking or growing set keeps distributing consecutive picks evenly.
 - `secret_credential_issue_duration` records one issuance once, including when the public method opens its own transaction.
 
 Create entry tracing also covers `auth.api_key_validate`, `auth.organization_access`, `audit.request_prepare`, warm-pool work, `box.repository_insert`, Region lookup, organization nested-virtualization lookup, and Commerce resource-limit resolution. `DatabaseTelemetry` exposes PostgreSQL pool counts as `db_pool_connections_total`, `db_pool_connections_idle`, and `db_pool_requests_waiting`, plus `db_pool_connection_wait_duration` for pool acquisition. TypeORM query-cache reads use `typeorm.query_cache_read` and report `hit`, `miss`, or `stale`; these metrics observe the existing main-branch storage behavior without changing transaction or insert boundaries.
