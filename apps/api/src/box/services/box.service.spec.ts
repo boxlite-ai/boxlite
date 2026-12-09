@@ -2081,6 +2081,52 @@ describe('BoxService inbound defaults', () => {
     expect(releaseExisting).toHaveBeenCalledWith('org-1', 'warm-box')
   })
 
+  it('leaves no quota reservation behind when the lifecycle policy refuses the request', async () => {
+    // autoStop passes the DTO's non-negative check but not the 60-second floor,
+    // and nothing about the interval requires a fresh Box, so the warm pool
+    // serves the request. A refusal on the way to the claim must leave the
+    // organization's quota as it found it: a reservation nobody releases pins
+    // a slot for the whole reservation grace window.
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
+    const reserved: string[] = []
+    const creationQuota = {
+      enabled: true,
+      reserveExisting: jest.fn(async (_organizationId: string, boxId: string) => {
+        reserved.push(boxId)
+      }),
+      releaseExisting: jest.fn(async (_organizationId: string, boxId: string) => {
+        reserved.splice(reserved.indexOf(boxId), 1)
+      }),
+    }
+    const update = jest.fn()
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      boxRepository: { update },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+      creationQuota,
+    })
+
+    await expect(
+      (service as any).assignWarmPoolBox(
+        warmPoolBox,
+        { name: 'assigned-box', autoStop: 1 },
+        { id: 'org-1' },
+        {},
+        {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            done: jest.fn(),
+          },
+        },
+      ),
+    ).rejects.toBeInstanceOf(BadRequestError)
+    expect(reserved).toEqual([])
+    expect(update).not.toHaveBeenCalled()
+  })
+
   it('refuses a malformed pick before any quota reservation is made', async () => {
     const warmPoolBox = { id: 'warm-box', name: 'warm-box' } as any
     const reserveExisting = jest.fn().mockResolvedValue(undefined)

@@ -670,21 +670,14 @@ export class BoxService {
       // malformed pick cannot orphan its own quota reservation for a minute.
       throw new BoxError('Runner not found for warm pool box')
     }
-    let claimReserved = false
+    let reservedLimit: number | undefined
     if (speculative) {
       const [limit, limits] = await Promise.all([
         options.speculativeAdmission!.maxCreatedBoxes,
         options.speculativeAdmission!.resourceLimits,
       ])
       assertWithinPerBoxLimits(warmPoolBox.cpu, warmPoolBox.mem, warmPoolBox.disk, limits)
-      if (limit !== undefined) {
-        // No release here on failure: a limit rejection already restored the
-        // count inside ACQUIRE, and a same-id conflict means another claim
-        // owns the reservation — releasing it would break that claim. An
-        // orphan from a crashed claim is reconciled within its grace window.
-        await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, limit)
-        claimReserved = true
-      }
+      reservedLimit = limit
     }
     const now = new Date()
     const updateData: Partial<Box> = {
@@ -718,6 +711,15 @@ export class BoxService {
     // place — pending=true, desiredState=destroyed, state left standing — so
     // pinning the re-read row's own values would happily claim a tombstone.
     const poolLifecycle = { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false }
+    // Reserve as the last step before the claim, after every check that can
+    // refuse the request: a refusal raised between the reservation and the
+    // claim would pin a slot for the reservation grace window. No release
+    // when the reservation itself fails: a limit rejection already restored
+    // the count inside ACQUIRE, and a same-id conflict means another claim
+    // owns the reservation — releasing it would break that claim.
+    if (reservedLimit !== undefined) {
+      await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, reservedLimit)
+    }
     let updatedBox: Box
     try {
       // Resolve the name at persist time. A caller-provided name updates in one
@@ -747,7 +749,7 @@ export class BoxService {
       // conflicts at reserveExisting before any row claim, and a different
       // organization's winner reserves in its own quota hash — leaving the
       // reservation behind would 429 real creates for the grace window.
-      if (claimReserved) {
+      if (reservedLimit !== undefined) {
         await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
       }
       throw error
