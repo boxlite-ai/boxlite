@@ -669,7 +669,15 @@ export const gcpApiProvider =
             ...container,
             resources: { ...container.resources, cpuIdle: false },
             envs: containerEnvironment({
-              values: { ...request.environment, CLOUD_APP_PROCESS_ROLE: 'worker', RUN_MIGRATIONS: 'false' },
+              // The worker inherits the API's environment wholesale, so the aggressive
+              // pool warmup is forced off: it polls lazily and must not hold its whole
+              // ceiling against the same database.
+              values: {
+                ...request.environment,
+                CLOUD_APP_PROCESS_ROLE: 'worker',
+                RUN_MIGRATIONS: 'false',
+                DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false',
+              },
               addresses,
             }),
           })),

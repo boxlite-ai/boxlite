@@ -32,6 +32,7 @@ import { OrganizationService } from './organization/services/organization.servic
 import { MicroserviceOptions, Transport } from '@nestjs/microservices'
 import { Partitioners } from 'kafkajs'
 import { isApiEnabled, isWorkerEnabled } from './common/utils/app-mode'
+import { DatabasePoolWarmup } from './common/utils/database-pool-warmup'
 import cluster from 'node:cluster'
 import type { IncomingMessage } from 'http'
 import type { Socket } from 'net'
@@ -60,7 +61,11 @@ const httpsOptions: HttpsOptions = {
 }
 
 async function warmDatabasePool(app: INestApplication): Promise<void> {
-  const minimum = Math.max(0, app.get(TypedConfigService).get('database.pool.min') ?? 0)
+  const config = app.get(TypedConfigService)
+  // The aggressive warmup fills to the ceiling and holds each connection while
+  // it is proven, so it opens in rounds; the floor below fits in one.
+  if (config.get('database.pool.warmup.enabled')) return app.get(DatabasePoolWarmup).warmAtBoot()
+  const minimum = Math.max(0, config.get('database.pool.min') ?? 0)
   if (minimum === 0) return
   const dataSource = app.get(DataSource)
   const results = await Promise.allSettled(

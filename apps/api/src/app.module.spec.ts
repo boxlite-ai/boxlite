@@ -14,6 +14,7 @@ import { MODULE_METADATA } from '@nestjs/common/constants'
 import { AppModule } from './app.module'
 import { UsageModule } from './usage/usage.module'
 import { StatusSyncModule } from './status-sync/status-sync.module'
+import { DatabasePoolWarmup } from './common/utils/database-pool-warmup'
 
 // The usage ledger is driven entirely by events and cron jobs — nothing imports
 // it and no request path touches it — so dropping this registration disables
@@ -31,5 +32,13 @@ describe('AppModule registrations', () => {
     const imports = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule) as Array<unknown>
 
     expect(imports).toContain(StatusSyncModule)
+  })
+
+  // Same failure mode again: the pool warmup is lifecycle-only, so dropping
+  // this registration silently leaves the pool at its floor.
+  it('registers the pool warmup', () => {
+    const providers = Reflect.getMetadata(MODULE_METADATA.PROVIDERS, AppModule) as Array<unknown>
+
+    expect(providers).toContain(DatabasePoolWarmup)
   })
 })

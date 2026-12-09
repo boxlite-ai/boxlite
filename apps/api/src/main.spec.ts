@@ -39,6 +39,10 @@ jest.mock('./common/utils/app-mode', () => ({
   isApiEnabled: () => true,
   isWorkerEnabled: () => false,
 }))
+jest.mock('./common/utils/database-pool-warmup', () => ({
+  DatabasePoolWarmup: class {},
+  POOL_WARMUP_TIMEOUT_MS: 30_000,
+}))
 jest.mock('./boxlite-rest/boxlite-ws-proxy.service', () => ({ BoxliteWsProxyService: class {} }))
 jest.mock('./cloud-app/cloud-app.service', () => ({ CloudAppService: class {} }))
 jest.mock('./cloud-app/cloud-app-websocket', () => ({ CloudAppWebsocket: class {} }))
@@ -92,6 +96,7 @@ describe('API bootstrap listener', () => {
         return undefined
       },
       query: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
+      warmAtBoot: jest.fn().mockResolvedValue(undefined),
       register: jest.fn(),
       start: jest.fn().mockResolvedValue(undefined),
       matchAttachPath: jest.fn(() => false),
@@ -165,5 +170,79 @@ describe('API bootstrap listener', () => {
       expect(readFileSync).toHaveBeenCalledWith(expect.stringContaining('/assets/openapi/box.openapi.yaml'), 'utf8')
     }
     expect(router.router.stack.map((layer) => layer.route?.path)).not.toContain('/api/apps.openapi.yaml')
+  })
+
+  // Runs the real bootstrap entry against a stub app; `get` answers what the
+  // entry asks TypedConfigService on behalf of the stub service.
+  async function bootstrapWith(get: (key: string) => unknown) {
+    process.env = { ...environment, OTEL_ENABLED: 'false', CERT_PATH: '', CERT_KEY_PATH: '' }
+    delete process.env.BOXLITE_OPENAPI_DIR
+    delete process.env.BOXLITE_LISTEN_HOST
+    process.argv = ['node', 'main.js']
+    const fs = jest.requireActual<typeof import('node:fs')>('node:fs')
+    const expected = fs.readFileSync(join(__dirname, '../../../openapi/apps.openapi.yaml'), 'utf8')
+    const { readFileSync } = require('node:fs')
+    readFileSync.mockImplementation((path: string) => (path.endsWith('/apps.openapi.yaml') ? expected : '{}'))
+    const service = {
+      get,
+      query: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
+      warmAtBoot: jest.fn().mockResolvedValue(undefined),
+      register: jest.fn(),
+      start: jest.fn().mockResolvedValue(undefined),
+      matchAttachPath: jest.fn(() => false),
+      matches: jest.fn(() => false),
+      upgrade: jest.fn(),
+      upgradeIngress: jest.fn().mockResolvedValue(undefined),
+    }
+    const listen = jest.fn().mockResolvedValue(undefined)
+    const app = {
+      get: jest.fn((key: unknown) =>
+        (key as { name?: string } | undefined)?.name === 'RequestReplayPolicy' ? { configure: jest.fn() } : service,
+      ),
+      use: jest.fn(),
+      useLogger: jest.fn(),
+      flushLogs: jest.fn(),
+      enableCors: jest.fn(),
+      set: jest.fn(),
+      useGlobalFilters: jest.fn(),
+      useGlobalInterceptors: jest.fn(),
+      useGlobalPipes: jest.fn(),
+      setGlobalPrefix: jest.fn(),
+      enableShutdownHooks: jest.fn(),
+      init: jest.fn().mockResolvedValue(undefined),
+      getHttpAdapter: () => ({ getInstance: () => express() }),
+      connectMicroservice: () => ({ listen: jest.fn().mockResolvedValue(undefined) }),
+      getHttpServer: () => Object.assign(new EventEmitter(), { requestTimeout: -1 }),
+      listen,
+    }
+    const factory = require('@nestjs/core').NestFactory as typeof NestFactory
+    jest.mocked(factory.create).mockResolvedValue(app as never)
+    require('./main')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    return { listen, service }
+  }
+
+  it('fills to the ceiling through the pool warmup while it is aggressive', async () => {
+    const { listen, service } = await bootstrapWith((key: string) => {
+      if (key === 'port') return 3300
+      if (key === 'database.pool.warmup.enabled') return true
+      if (key === 'database.pool.min') return 2
+      return undefined
+    })
+
+    expect(service.warmAtBoot).toHaveBeenCalledTimes(1)
+    expect(service.warmAtBoot.mock.invocationCallOrder[0]).toBeLessThan(listen.mock.invocationCallOrder[0])
+    expect(service.query).not.toHaveBeenCalled()
+  })
+
+  it('leaves the pool warmup alone while it is not aggressive', async () => {
+    const { service } = await bootstrapWith((key: string) => {
+      if (key === 'port') return 3300
+      if (key === 'database.pool.min') return 2
+      return undefined
+    })
+
+    expect(service.warmAtBoot).not.toHaveBeenCalled()
+    expect(service.query).toHaveBeenCalledTimes(2)
   })
 })

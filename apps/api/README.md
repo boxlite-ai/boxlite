@@ -1885,6 +1885,38 @@ fast-query spans small. `RuntimeNodeInstrumentation` independently exports
 `nodejs.eventloop.delay.min/mean/p50/p90/p99/max` in seconds on the metric export interval, so
 slow-query windows can be compared with process-wide event-loop stalls.
 
+`DB_POOL_AGGRESSIVE_WARMUP_ENABLED=true` holds the pool at its ceiling instead of its floor: the floor
+becomes `DB_POOL_MAX`, and the boot warmup fills to the ceiling in rounds of five connections. Each
+opened connection stays checked out until it has answered `SELECT 1` and the fill ends, because
+pg-pool hands a released client to the next caller and the pool would never grow. `DatabasePoolWarmup`
+then ticks every ten seconds to replace what was lost and to `SELECT 1` the five longest-idle
+connections that have been idle for `DB_POOL_WARMUP_IDLE_PING_MS` (default 120 seconds). A ping gets
+`DB_POOL_CONNECTION_TIMEOUT_MS` to answer; one that does not has its socket destroyed before it is
+returned as broken. A fill opens five connections at a time and holds what it opened until it ends,
+stepping aside between rounds while requests are queued for a connection; it stops at the first
+refused connection so a recovering primary is not pressed. A probe checks the idle connections out
+for a moment and keeps at most five across a query. Pooled sockets turn on TCP keepalive with a
+60-second idle delay: neither the Node client (`keepAlive: false` by default) nor the server
+(`tcp_keepalives_idle` at its operating-system default) keeps an idle flow alive by itself, and a flow
+idle for 350 seconds is forgotten by the network on current AWS instance types. With the switch off
+none of this runs and the pool keeps only its `DB_POOL_MIN` floor.
+
+`JobController` routes authenticate through `RunnerAuthGuard` alone. The guard resolves the
+bearer token itself via `ApiKeyStrategy.validateRunner(token)`, which skips the
+user API-key lookup path entirely and reads a 60-second, 10,000-entry in-process LRU of runner
+contexts keyed by the SHA-256 token hash (`api_module_cache_access{cache="runner_auth"}` counts
+hits and misses). A cold miss queries only Runner credentials; revocation or rotation can take
+up to 60 seconds to reach every API instance, and a token that is empty, whitespace-only, or
+contains embedded whitespace is rejected before any credential lookup. `GET /jobs/:jobId` goes
+through a method-level `JobAccessGuard` (list and poll endpoints scope by `runnerId` directly),
+while status updates are scoped to the calling runner inside `JobService.updateRunnerJobStatus`
+—the runner id is part of the UPDATE's WHERE clause. `validate` stays single-parameter
+because passport invokes it as `validate(token, verifiedCallback)`; a second flag parameter
+would receive that callback.
+
+Fresh create passes the returned Box state into `waitForStarted` as the initial snapshot. The
+state waiter skips its pre-subscription database read but still performs the post-subscription
+uncached read that closes the event-registration race, so readiness semantics are unchanged.
 The automatic HTTP span starts when Node accepts the request; correlating it with an earlier LB receipt timestamp
 still requires joining the LB's own request log or a trusted ingress timestamp. A prepend Node HTTP
 `request` listener captures the earliest application ingress before Express. Each route span carries

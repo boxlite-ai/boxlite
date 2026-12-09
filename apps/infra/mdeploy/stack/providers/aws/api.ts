@@ -205,7 +205,15 @@ export const awsApiProvider =
         cluster: host.cluster,
         wait: true,
         image: request.image,
-        environment: { ...request.environment, CLOUD_APP_PROCESS_ROLE: 'worker', RUN_MIGRATIONS: 'false' },
+        // The worker inherits the API's environment wholesale, so the aggressive
+        // pool warmup is forced off: it polls lazily and must not hold its whole
+        // ceiling against the same database.
+        environment: {
+          ...request.environment,
+          CLOUD_APP_PROCESS_ROLE: 'worker',
+          RUN_MIGRATIONS: 'false',
+          DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false',
+        },
         ssm: {
           ...request.secrets,
           [DATABASE_PASSWORD_VARIABLE]: dependencies.database.binding.passwordRef,
