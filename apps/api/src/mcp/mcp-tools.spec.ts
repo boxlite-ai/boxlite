@@ -190,6 +190,186 @@ describe('McpTools.register', () => {
     expect(catalog.get('getBox')).toBeDefined()
     expect(catalog.get('listVolumes')).toBeUndefined()
   })
+
+  it('exposes the five chunked upload operations via meta-tools without adding direct tools', async () => {
+    const { tools, catalog } = await registered()
+    const toolNames = tools.map((tool) => tool.name)
+    const uploadOps = [
+      ['createFileUpload', 'write_api_endpoint'],
+      ['getFileUpload', 'read_api_endpoint'],
+      ['appendFileUploadChunk', 'write_api_endpoint'],
+      ['completeFileUpload', 'write_api_endpoint'],
+      ['cancelFileUpload', 'write_api_endpoint'],
+    ] as const
+    const schema = tools.find((tool) => tool.name === 'get_api_endpoint_schema') as Tool
+
+    for (const [operationId, invocationTool] of uploadOps) {
+      expect(toolNames).not.toContain(operationId)
+      expect(MCP_OAUTH_OPERATIONS.has(operationId)).toBe(true)
+      const op = catalog.get(operationId)
+      expect(op).toBeDefined()
+      expect(op?.params.some((p) => p.name === 'Idempotency-Key')).toBe(false)
+      expect(schema.handler({ operationId })).toMatchObject({
+        structuredContent: { operationId, invocationTool },
+      })
+    }
+
+    const append = catalog.get('appendFileUploadChunk')
+    expect(append?.body).toEqual({ kind: 'binary', contentType: 'application/octet-stream', required: true })
+    expect(append?.params).toContainEqual({ name: 'Upload-Offset', in: 'header', required: true })
+    expect(append?.inputSchema).toMatchObject({
+      properties: expect.objectContaining({
+        'Upload-Offset': expect.any(Object),
+        body_base64: expect.objectContaining({ contentEncoding: 'base64' }),
+      }),
+      required: expect.arrayContaining(['box_id', 'upload_id', 'Upload-Offset', 'body_base64']),
+    })
+  })
+
+  it('maps 204 with Upload-Offset header to structured upload_offset and keeps plain 204 as HTTP 204', async () => {
+    const { tools, dispatcher } = await registered()
+    const write = tools.find((tool) => tool.name === 'write_api_endpoint') as Tool
+
+    dispatcher.call.mockResolvedValueOnce({
+      status: 204,
+      contentType: '',
+      headers: { 'upload-offset': '1048576' },
+      body: Buffer.alloc(0),
+    })
+    const appended = await write.handler(
+      { operationId: 'appendFileUploadChunk', arguments: { box_id: 'b', upload_id: 'u' } },
+      undefined,
+      {},
+    )
+    expect(appended).toEqual({
+      content: [{ type: 'text', text: '{"upload_offset":1048576}' }],
+      structuredContent: { upload_offset: 1048576 },
+      isError: false,
+    })
+
+    dispatcher.call.mockResolvedValueOnce({
+      status: 204,
+      contentType: '',
+      headers: { 'upload-offset': '0' },
+      body: Buffer.alloc(0),
+    })
+    const zeroOffset = await write.handler(
+      { operationId: 'appendFileUploadChunk', arguments: { box_id: 'b', upload_id: 'u' } },
+      undefined,
+      {},
+    )
+    expect(zeroOffset).toEqual({
+      content: [{ type: 'text', text: '{"upload_offset":0}' }],
+      structuredContent: { upload_offset: 0 },
+      isError: false,
+    })
+
+    dispatcher.call.mockResolvedValueOnce({
+      status: 204,
+      contentType: '',
+      headers: { 'upload-offset': 'not-an-int' },
+      body: Buffer.alloc(0),
+    })
+    const malformedOffset = await write.handler(
+      { operationId: 'appendFileUploadChunk', arguments: { box_id: 'b', upload_id: 'u' } },
+      undefined,
+      {},
+    )
+    expect(malformedOffset).toEqual({ content: [{ type: 'text', text: 'HTTP 204' }], isError: false })
+
+    dispatcher.call.mockResolvedValueOnce({
+      status: 204,
+      contentType: '',
+      headers: {},
+      body: Buffer.alloc(0),
+    })
+    const completed = await write.handler(
+      { operationId: 'completeFileUpload', arguments: { box_id: 'b', upload_id: 'u', body: { total_bytes: 1 } } },
+      undefined,
+      {},
+    )
+    expect(completed).toEqual({ content: [{ type: 'text', text: 'HTTP 204' }], isError: false })
+  })
+
+  it('preserves retry_after on structured and empty error responses', async () => {
+    const { tools, dispatcher } = await registered()
+    const write = tools.find((tool) => tool.name === 'write_api_endpoint') as Tool
+
+    dispatcher.call.mockResolvedValueOnce({
+      status: 429,
+      contentType: 'application/json',
+      headers: { 'retry-after': '5' },
+      json: {
+        error: { message: 'upload capacity exhausted', type: 'ResourceExhaustedError', code: 'upload_capacity' },
+      },
+      body: Buffer.from('{}'),
+    })
+    const jsonErr = (await write.handler(
+      { operationId: 'createFileUpload', arguments: { box_id: 'b', body: { path: '/tmp' } } },
+      undefined,
+      {},
+    )) as { content: { text: string }[]; structuredContent: Record<string, unknown>; isError: boolean }
+    expect(jsonErr.isError).toBe(true)
+    expect(jsonErr.structuredContent).toMatchObject({
+      error: { code: 'upload_capacity' },
+      retry_after: 5,
+    })
+    expect(JSON.parse(jsonErr.content[0].text)).toEqual(jsonErr.structuredContent)
+
+    dispatcher.call.mockResolvedValueOnce({
+      status: 429,
+      contentType: '',
+      headers: { 'retry-after': '2' },
+      body: Buffer.alloc(0),
+    })
+    const emptyErr = await write.handler(
+      { operationId: 'createFileUpload', arguments: { box_id: 'b', body: { path: '/tmp' } } },
+      undefined,
+      {},
+    )
+    expect(emptyErr).toEqual({
+      content: [{ type: 'text', text: '{"statusCode":429,"message":"HTTP 429","retry_after":2}' }],
+      structuredContent: { statusCode: 429, message: 'HTTP 429', retry_after: 2 },
+      isError: true,
+    })
+
+    dispatcher.call.mockResolvedValueOnce({
+      status: 503,
+      contentType: 'text/plain',
+      headers: { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' },
+      body: Buffer.from('busy'),
+    })
+    const textDateErr = await write.handler(
+      { operationId: 'createFileUpload', arguments: { box_id: 'b', body: { path: '/tmp' } } },
+      undefined,
+      {},
+    )
+    expect(textDateErr).toEqual({
+      content: [
+        { type: 'text', text: '{"statusCode":503,"message":"busy","retry_after":"Wed, 21 Oct 2026 07:28:00 GMT"}' },
+      ],
+      structuredContent: { statusCode: 503, message: 'busy', retry_after: 'Wed, 21 Oct 2026 07:28:00 GMT' },
+      isError: true,
+    })
+
+    dispatcher.call.mockResolvedValueOnce({
+      status: 201,
+      contentType: 'application/json',
+      headers: { 'retry-after': '5' },
+      json: { upload_id: 'u1' },
+      body: Buffer.from('{"upload_id":"u1"}'),
+    })
+    const okWithRetry = await write.handler(
+      { operationId: 'createFileUpload', arguments: { box_id: 'b', body: { path: '/tmp' } } },
+      undefined,
+      {},
+    )
+    expect(okWithRetry).toEqual({
+      content: [{ type: 'text', text: '{"upload_id":"u1"}' }],
+      structuredContent: { upload_id: 'u1' },
+      isError: false,
+    })
+  })
 })
 
 /**

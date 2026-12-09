@@ -29,9 +29,13 @@ export const MCP_DELEGATED_IDLE_MS = 5 * 60 * 1000
 /** Request headers copied from the MCP request so the REST route sees the same client. */
 const FORWARDED_HEADERS = ['user-agent', 'x-boxlite-organization-id']
 
+/** Response headers retained on {@link McpRestResponse} for MCP tool result mapping. */
+const CAPTURED_RESPONSE_HEADERS = ['upload-offset', 'location', 'retry-after'] as const
+
 export interface McpRestResponse {
   status: number
   contentType: string
+  headers?: Record<string, string>
   json?: unknown
   body: Buffer
 }
@@ -119,11 +123,14 @@ export class McpDispatcher implements OnModuleDestroy {
       headers['content-type'] = 'application/json'
       return Buffer.from(JSON.stringify(args.body))
     }
-    if (typeof args.body_base64 !== 'string') return undefined
-    const bytes = Buffer.from(args.body_base64, 'base64')
-    if (bytes.length > MCP_MAX_BINARY_BYTES) {
-      throw new McpArgumentError(`body_base64 exceeds ${MCP_MAX_BINARY_BYTES} bytes`)
+    if (args.body_base64 === undefined) {
+      if (op.body.required) throw new McpArgumentError(`Missing body_base64 argument for ${op.operationId}`)
+      return undefined
     }
+    if (typeof args.body_base64 !== 'string') {
+      throw new McpArgumentError('body_base64 must be a base64 string')
+    }
+    const bytes = decodeStrictBase64(args.body_base64, MCP_MAX_BINARY_BYTES)
     headers['content-type'] = op.body.contentType
     return bytes
   }
@@ -161,7 +168,13 @@ export class McpDispatcher implements OnModuleDestroy {
               json = undefined
             }
           }
-          resolve({ status: response.statusCode ?? 500, contentType, json, body })
+          const responseHeaders: Record<string, string> = {}
+          for (const name of CAPTURED_RESPONSE_HEADERS) {
+            const raw = response.headers[name]
+            const value = Array.isArray(raw) ? raw[0] : raw
+            if (typeof value === 'string' && value.length > 0) responseHeaders[name] = value
+          }
+          resolve({ status: response.statusCode ?? 500, contentType, headers: responseHeaders, json, body })
         })
       })
       request.on('error', reject)
@@ -203,4 +216,23 @@ function pathSegment(name: string, value: unknown): string {
     throw new McpArgumentError(`Invalid value for path argument ${name}`)
   }
   return encodeURIComponent(text)
+}
+
+/** Validates standard RFC 4648 base64 strictly and enforces the decoded byte cap before allocating. */
+function decodeStrictBase64(encoded: string, maxBytes: number): Buffer {
+  if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
+    throw new McpArgumentError('body_base64 must be valid base64')
+  }
+  const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0
+  if (
+    (padding === 2 && !/[AQgw]/.test(encoded[encoded.length - 3])) ||
+    (padding === 1 && !/[AEIMQUYcgkosw048]/.test(encoded[encoded.length - 2]))
+  ) {
+    throw new McpArgumentError('body_base64 must be valid base64')
+  }
+  const decodedLength = (encoded.length / 4) * 3 - padding
+  if (decodedLength > maxBytes) {
+    throw new McpArgumentError(`body_base64 exceeds ${maxBytes} bytes`)
+  }
+  return Buffer.from(encoded, 'base64')
 }

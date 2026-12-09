@@ -356,23 +356,61 @@ function withWait(schema: Record<string, unknown>): Record<string, unknown> {
 
 function restResult(response: McpRestResponse): ToolResult {
   const isError = response.status >= 400
+  const retryAfter = isError ? parseRetryAfter(response.headers?.['retry-after']) : undefined
   if (response.json !== undefined) {
-    const structured =
+    const base =
       response.json && typeof response.json === 'object' && !Array.isArray(response.json)
         ? (response.json as Record<string, unknown>)
         : { items: response.json }
-    return { content: [{ type: 'text', text: JSON.stringify(response.json) }], structuredContent: structured, isError }
+    if (retryAfter !== undefined) {
+      return jsonResult('retry_after' in base ? base : { ...base, retry_after: retryAfter }, true)
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(response.json) }], structuredContent: base, isError }
   }
   if (response.body.length === 0) {
+    if (response.status === 204) {
+      const uploadOffset = parseNonNegativeInteger(response.headers?.['upload-offset'])
+      if (uploadOffset !== undefined) return jsonResult({ upload_offset: uploadOffset })
+    }
+    if (retryAfter !== undefined) {
+      return jsonResult(
+        { statusCode: response.status, message: `HTTP ${response.status}`, retry_after: retryAfter },
+        true,
+      )
+    }
     return { content: [{ type: 'text', text: `HTTP ${response.status}` }], isError }
   }
   if (/^text\//.test(response.contentType)) {
-    return { content: [{ type: 'text', text: response.body.toString('utf8') }], isError }
+    const text = response.body.toString('utf8')
+    if (retryAfter !== undefined) {
+      return jsonResult({ statusCode: response.status, message: text, retry_after: retryAfter }, true)
+    }
+    return { content: [{ type: 'text', text }], isError }
   }
   if (response.body.length > MCP_MAX_BINARY_BYTES) {
     return errorResult(`Response of ${response.body.length} bytes exceeds the ${MCP_MAX_BINARY_BYTES}-byte limit`)
   }
-  return jsonResult({ content_type: response.contentType, base64: response.body.toString('base64') }, isError)
+  const binary: Record<string, unknown> = {
+    content_type: response.contentType,
+    base64: response.body.toString('base64'),
+  }
+  if (retryAfter !== undefined) binary.retry_after = retryAfter
+  return jsonResult(binary, isError)
+}
+
+function parseNonNegativeInteger(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  if (!/^(0|[1-9]\d*)$/.test(trimmed)) return undefined
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) ? parsed : undefined
+}
+
+function parseRetryAfter(value: string | undefined): number | string | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  return parseNonNegativeInteger(trimmed) ?? trimmed
 }
 
 function jsonResult(value: Record<string, unknown>, isError = false): ToolResult {

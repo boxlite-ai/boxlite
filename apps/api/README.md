@@ -441,7 +441,21 @@ tar byte count and wait for the Guest extraction result.
 `POST /api/v1/boxes/{box_id}/file-uploads` records `UPLOAD_FILES` audit events
 using the same standard `@Audit` hook as `PUT /files`, without adding new Redis
 state. CORS exposes the `Upload-Offset`, `Location`, and `Retry-After` response
-headers. This REST upload path is outside the MCP catalog.
+headers.
+
+All five operations (`createFileUpload`, `getFileUpload`, `appendFileUploadChunk`,
+`completeFileUpload`, and `cancelFileUpload`) are exposed through the MCP catalog
+via the dynamic meta-tools (`write_api_endpoint` and `read_api_endpoint`), without
+adding top-level `DIRECT_TOOLS`. OAuth callers may run all five operations when
+their token carries `write:boxes`. `McpDispatcher` validates `body_base64` strictly
+(up to `MCP_MAX_BINARY_BYTES`), forwards `Content-Type: application/octet-stream`,
+`Content-Length`, and `Upload-Offset`, and captures `Upload-Offset`, `Location`,
+and `Retry-After` response headers. An empty `204` response with `Upload-Offset`
+maps to `{ "upload_offset": <int> }` in both `structuredContent` and
+`content[0].text`; error responses with `Retry-After` retain `retry_after` in the
+structured error object. Neither `/mcp` nor the `/file-uploads` proxy routes use
+`ThrottlerGuard`; upload session concurrency is bounded by the Runner, which
+answers `429 upload_capacity` with `Retry-After`.
 
 ```mermaid
 flowchart LR
