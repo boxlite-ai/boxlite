@@ -74,12 +74,9 @@ describe('hosted replay discovery and production requests', () => {
     expect(ids).toEqual([
       'closeAgent',
       'createAgent',
-      'deleteAgent',
       'getAgent',
       'getAgentTurn',
       'interruptAgentTurn',
-      'listAgentTurns',
-      'listAgents',
       'respondAgentRequest',
       'sendAgentTurn',
       'steerAgentTurn',

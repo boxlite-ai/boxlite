@@ -39,7 +39,6 @@ class AgentSpecTest(unittest.TestCase):
         self.assertEqual(operations, {
             "createAgent", "getAgent", "getAgentTurn", "closeAgent", "sendAgentTurn",
             "getAgentEvents", "respondAgentRequest", "steerAgentTurn", "interruptAgentTurn",
-            "listAgents", "listAgentTurns", "deleteAgent",
         })
 
     def test_agent_examples(self):

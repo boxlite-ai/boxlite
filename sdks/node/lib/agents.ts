@@ -96,38 +96,11 @@ export interface AgentEvent {
   kind: string;
   data: AgentJson;
 }
-export interface AgentListOptions {
-  pageSize?: number;
-  pageToken?: string;
-}
-export interface AgentSummary {
-  id: string;
-  title: string | null;
-  createdAt: string;
-}
-export interface AgentTurnSummary {
-  id: string;
-  inputPreview: string;
-  createdAt: string;
-  status: AgentTurnStatus;
-}
-export interface AgentListPage {
-  agents: AgentSummary[];
-  nextPageToken?: string;
-}
-export interface AgentTurnListPage {
-  turns: AgentTurnSummary[];
-  nextPageToken?: string;
-}
-
 export interface Agents {
-  list(options?: AgentListOptions): Promise<AgentListPage>;
   create(agent: string, options?: AgentCreateOptions): Promise<Agent>;
   get(agentId: string): Promise<Agent>;
-  delete(agentId: string): Promise<void>;
 }
 export interface Agent {
-  listTurns(options?: AgentListOptions): Promise<AgentTurnListPage>;
   close(options?: AgentControlOptions): Promise<void>;
   send(text: string, options?: AgentSendOptions): Promise<AgentTurn>;
   getTurn(turnId: string): Promise<AgentTurn>;
@@ -175,9 +148,6 @@ interface NativeTurn {
   readonly state: RecordValue;
 }
 interface NativeAgent {
-  listTurns(
-    options?: AgentListOptions,
-  ): Promise<{ turns: RecordValue[]; next_page_token?: string }>;
   close(options?: AgentControlOptions): Promise<void>;
   send(text: string, options?: AgentSendOptions): Promise<NativeTurn>;
   getTurn(id: string): Promise<NativeTurn>;
@@ -193,12 +163,8 @@ interface NativeAgent {
   readonly capabilities: RecordValue;
 }
 export interface NativeAgents {
-  list(
-    options?: AgentListOptions,
-  ): Promise<{ agents: RecordValue[]; next_page_token?: string }>;
   create(agent: string, options?: RecordValue): Promise<NativeAgent>;
   get(id: string): Promise<NativeAgent>;
-  delete(agentId: string): Promise<void>;
 }
 
 function fields(
@@ -368,21 +334,6 @@ class WrappedAgent implements Agent {
   async send(text: string, options?: AgentSendOptions): Promise<AgentTurn> {
     return new WrappedTurn(await this.native.send(text, options));
   }
-  async listTurns(options?: AgentListOptions): Promise<AgentTurnListPage> {
-    const page = await this.native.listTurns(options);
-    return {
-      turns: page.turns.map(
-        (t) =>
-          fields(t, {
-            created_at: "createdAt",
-            input_preview: "inputPreview",
-          }) as unknown as AgentTurnSummary,
-      ),
-      ...(page.next_page_token === undefined
-        ? {}
-        : { nextPageToken: page.next_page_token }),
-    };
-  }
   async getTurn(id: string): Promise<AgentTurn> {
     return new WrappedTurn(await this.native.getTurn(id));
   }
@@ -427,23 +378,7 @@ class WrappedAgent implements Agent {
 export function wrapAgents(native: NativeAgents): Agents {
   const create = native.create.bind(native);
   const get = native.get.bind(native);
-  const list = native.list;
   Object.defineProperties(native, {
-    list: {
-      configurable: true,
-      value: async (options?: AgentListOptions): Promise<AgentListPage> => {
-        const page = await list.call(native, options);
-        return {
-          agents: page.agents.map(
-            (a) =>
-              fields(a, { created_at: "createdAt" }) as unknown as AgentSummary,
-          ),
-          ...(page.next_page_token === undefined
-            ? {}
-            : { nextPageToken: page.next_page_token }),
-        };
-      },
-    },
     create: {
       configurable: true,
       value: async (agent: string, options?: AgentCreateOptions) => {

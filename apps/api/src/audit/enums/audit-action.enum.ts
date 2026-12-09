@@ -6,7 +6,6 @@
 
 export enum AuditAction {
   CREATE_AGENT = 'create_agent',
-  DELETE_AGENT = 'delete_agent',
   CLOSE_AGENT = 'close_agent',
   SEND_AGENT_TURN = 'send_agent_turn',
   RESPOND_AGENT_REQUEST = 'respond_agent_request',

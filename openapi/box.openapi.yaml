@@ -1662,28 +1662,6 @@ paths:
     parameters:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
-    get:
-      operationId: listAgents
-      tags: [Agents]
-      summary: List root agent sessions in this Box
-      parameters:
-        - $ref: "#/components/parameters/pageSize"
-        - $ref: "#/components/parameters/pageToken"
-      responses:
-        "200":
-          description: A page of summaries
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AgentListPage"
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "409": {$ref: "#/components/responses/AgentConflict"}
-        "410": {$ref: "#/components/responses/AgentSessionReaped"}
-        "422": {$ref: "#/components/responses/AgentUnprocessable"}
-        "500": {$ref: "#/components/responses/AgentInternal"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
     post:
       operationId: createAgent
       tags: [Agents]
@@ -1732,22 +1710,6 @@ paths:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
       - $ref: "#/components/parameters/agentId"
-    delete:
-      operationId: deleteAgent
-      tags: [Agents]
-      summary: Delete the session using the adapter’s native lifecycle
-      description: OpenCode interrupts active work and deletes child sessions. A lost reply can leave the result unknown.
-      responses:
-        "204":
-          description: Session deleted
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "409": {$ref: "#/components/responses/AgentConflict"}
-        "410": {$ref: "#/components/responses/AgentSessionReaped"}
-        "422": {$ref: "#/components/responses/AgentUnprocessable"}
-        "500": {$ref: "#/components/responses/AgentInternal"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
     get:
       operationId: getAgent
       tags: [Agents]
@@ -1804,28 +1766,6 @@ paths:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
       - $ref: "#/components/parameters/agentId"
-    get:
-      operationId: listAgentTurns
-      tags: [Agents]
-      summary: List user submissions under this agent
-      parameters:
-        - $ref: "#/components/parameters/pageSize"
-        - $ref: "#/components/parameters/pageToken"
-      responses:
-        "200":
-          description: A page of summaries
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AgentTurnListPage"
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "409": {$ref: "#/components/responses/AgentConflict"}
-        "410": {$ref: "#/components/responses/AgentSessionReaped"}
-        "422": {$ref: "#/components/responses/AgentUnprocessable"}
-        "500": {$ref: "#/components/responses/AgentInternal"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
     post:
       operationId: sendAgentTurn
       tags: [Agents]
@@ -3078,40 +3018,6 @@ components:
         permissions: {}
         limits: {}
         output_schema: {}
-
-    AgentListPage:
-      type: object
-      required: [agents]
-      properties:
-        agents:
-          type: array
-          items:
-            $ref: "#/components/schemas/AgentSummary"
-        next_page_token: {type: string, description: Omitted after the final page}
-    AgentSummary:
-      type: object
-      required: [id, title, created_at]
-      properties:
-        id: {type: string}
-        title: {type: [string, 'null']}
-        created_at: {type: string, format: date-time}
-    AgentTurnListPage:
-      type: object
-      required: [turns]
-      properties:
-        turns:
-          type: array
-          items:
-            $ref: "#/components/schemas/AgentTurnSummary"
-        next_page_token: {type: string, description: Omitted after the final page}
-    AgentTurnSummary:
-      type: object
-      required: [id, input_preview, created_at, status]
-      properties:
-        id: {type: string}
-        input_preview: {type: string, maxLength: 120}
-        created_at: {type: string, format: date-time}
-        status: {$ref: "#/components/schemas/AgentTurnStatus"}
 
     AgentResource:
       type: object

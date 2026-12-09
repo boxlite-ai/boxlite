@@ -44,12 +44,9 @@ const EXPECTED: Record<string, OrganizationResourcePermission[] | null> = {
   updateOutboundNetwork: [WRITE_BOXES],
   // proxy controller
   createAgent: [WRITE_BOXES],
-  listAgents: [WRITE_BOXES],
   getAgent: [WRITE_BOXES],
-  deleteAgent: [WRITE_BOXES],
   closeAgent: [WRITE_BOXES],
   sendAgentTurn: [WRITE_BOXES],
-  listAgentTurns: [WRITE_BOXES],
   getAgentTurn: [WRITE_BOXES],
   getAgentEvents: [WRITE_BOXES],
   respondAgentRequest: [WRITE_BOXES],

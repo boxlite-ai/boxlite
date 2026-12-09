@@ -125,37 +125,6 @@ class AgentEvent(TypedDict):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AgentListOptions:
-    page_size: int | None = None
-    page_token: str | None = None
-
-
-class AgentSummary(TypedDict):
-    id: str
-    title: str | None
-    created_at: str
-
-
-class AgentTurnSummary(TypedDict):
-    id: str
-    input_preview: str
-    created_at: str
-    status: AgentTurnStatus
-
-
-class _PageToken(TypedDict, total=False):
-    next_page_token: str
-
-
-class AgentListPage(_PageToken):
-    agents: list[AgentSummary]
-
-
-class AgentTurnListPage(_PageToken):
-    turns: list[AgentTurnSummary]
-
-
-@dataclass(frozen=True, kw_only=True)
 class AgentControlOptions:
     idempotency_key: str | None = None
 
@@ -285,16 +254,6 @@ class Agents:
         )
         return Agent(native)
 
-    async def list(self, options: AgentListOptions | None = None) -> AgentListPage:
-        options = options or AgentListOptions()
-        return json.loads(
-            await self._handle().list(options.page_size, options.page_token)
-        )
-
-    async def delete(self, agent_id: str) -> None:
-        """Delete this session using the adapter's native behavior."""
-        await self._handle().delete(agent_id)
-
     async def get(self, agent_id: str) -> Agent:
         return Agent(await self._handle().get(agent_id))
 
@@ -316,14 +275,6 @@ class Agent:
             await self._native.send(
                 text, options.mode, json.dumps(options.data), options.idempotency_key
             )
-        )
-
-    async def list_turns(
-        self, options: AgentListOptions | None = None
-    ) -> AgentTurnListPage:
-        options = options or AgentListOptions()
-        return json.loads(
-            await self._native.list_turns(options.page_size, options.page_token)
         )
 
     async def get_turn(self, turn_id: str) -> AgentTurn:

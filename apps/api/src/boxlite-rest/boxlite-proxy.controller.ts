@@ -290,21 +290,6 @@ export class BoxliteProxyController {
     private readonly proxyAgents: RunnerProxyAgents,
   ) {}
 
-  @AgentRoute(Get, '')
-  listAgents(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    return this.proxyAgent(req, res, next)
-  }
-
-  @AgentRoute(Get, '/:agentId/turns')
-  listAgentTurns(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    return this.proxyAgent(req, res, next)
-  }
-
-  @AgentRoute(Delete, '/:agentId', AuditAction.DELETE_AGENT)
-  deleteAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    return this.proxyAgent(req, res, next)
-  }
-
   @AgentRoute(Post, '', AuditAction.CREATE_AGENT)
   createAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)

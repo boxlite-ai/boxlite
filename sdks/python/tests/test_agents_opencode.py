@@ -12,11 +12,9 @@ import pytest
 import boxlite
 from boxlite import (
     AgentCreateOptions,
-    AgentListOptions,
     AgentSendOptions,
     AgentWaitOptions,
     InvalidArgumentError,
-    NotFoundError,
     UnsupportedError,
 )
 
@@ -220,25 +218,6 @@ async def test_python_agent_opencode_flow(tmp_path, test_registries):
         with pytest.raises(UnsupportedError):
             await unsupported.opened()
         await unsupported.aclose()
-        original_id = event["agent_id"]
-        await box.agents.create("opencode")
-        first = await box.agents.list(AgentListOptions(page_size=1))
-        last = await box.agents.list(
-            AgentListOptions(page_size=1, page_token=first["next_page_token"])
-        )
-        ids = {row["id"] for row in first["agents"] + last["agents"]}
-        assert len(ids) == 2 and original_id in ids and "next_page_token" not in last
-        restored = await box.agents.get(original_id)
-        turns = await restored.list_turns()
-        assert [(t["id"], t["input_preview"], t["status"]) for t in turns["turns"]] == [
-            (turn.state["id"], "hello", "completed")
-        ]
-        for session_id in ids:
-            await box.agents.delete(session_id)
-        assert (await box.agents.list())["agents"] == []
-        with pytest.raises(NotFoundError):
-            await box.agents.get(original_id)
-
     finally:
         await runtime.shutdown()
         server.shutdown()
@@ -303,13 +282,6 @@ def test_sync_python_agent_opencode_flow(tmp_path, test_registries):
             assert event["turn_id"] == turn.state["id"]
             assert_rust_parity(result, event, turn.state["id"])
             events.close()
-            page = box.agents.list()
-            assert [item["id"] for item in page["agents"]] == [event["agent_id"]]
-            restored = box.agents.get(event["agent_id"])
-            history = restored.list_turns()
-            assert [item["id"] for item in history["turns"]] == [turn.state["id"]]
-            box.agents.delete(event["agent_id"])
-            assert box.agents.list()["agents"] == []
             box.stop()
     finally:
         server.shutdown()
