@@ -136,8 +136,6 @@ for (const home of ['aws', 'gcp'] as const) {
     ['POSTHOG_CONSENT_BACKLOG_LIMIT', undefined],
     ['POSTHOG_CONSENT_BACKLOG_LIMIT', '250'],
     ...[undefined, '1', '3', '63'].map((minimum) => ['PLATFORM_SUBDOMAIN_MIN_LENGTH', minimum] as const),
-    ['DB_POOL_WARMUP_IDLE_PING_MS', undefined],
-    ['DB_POOL_WARMUP_IDLE_PING_MS', '300000'],
   ] as const) {
     test(`${home} delivers ${key} ${value ?? '(unset)'} from the stage group`, () => {
       const path = new URL('../../mstage.env.json', import.meta.url)

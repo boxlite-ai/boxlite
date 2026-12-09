@@ -31,7 +31,7 @@ const settings = (enabled: boolean) =>
     min: enabled ? SIZE : 0,
     idleTimeoutMillis: IDLE_TIMEOUT_MS,
     connectionTimeoutMillis: PROBE_TIMEOUT_MS,
-    warmup: { enabled, idlePingMillis: 60_000 },
+    warmup: { enabled },
   })
 
 function poolOf(dataSource: DataSource): { totalCount: number; idleCount: number } {
@@ -123,7 +123,6 @@ databaseSuite('aggressive pool warmup on PostgreSQL', () => {
       'database.pool.max': SIZE,
       'database.pool.connectionTimeoutMillis': PROBE_TIMEOUT_MS,
       'database.pool.warmup.enabled': true,
-      'database.pool.warmup.idlePingMillis': 60_000,
     }
     return new DatabasePoolWarmup(db, { get: (key: string) => values[key] } as never)
   }
@@ -165,8 +164,6 @@ databaseSuite('aggressive pool warmup on PostgreSQL', () => {
       await warmup.warmAtBoot()
       expect(poolOf(db).totalCount).toBe(SIZE)
 
-      // The interval starts when the boot fill ends; jump past it.
-      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000)
       proxy.blackhole()
       await warmup.tick()
       expect(poolOf(db).totalCount).toBe(0)
