@@ -38,7 +38,7 @@ import { CreateBoxDto } from '../dto/create-box.dto'
 import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
-import { BoxConflictError } from '../errors/box-conflict.error'
+import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -50,7 +50,6 @@ import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { ImageAdmissionService, type ColdPullTicket } from '../../image/services/image-admission.service'
-import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { ImagePreparationService } from '../../image/services/image-preparation.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
@@ -666,8 +665,12 @@ export class BoxService {
     // Commerce reads and reserve quota for this Box id before the claim
     // mutates the shared pool row, then persist it as already ADMITTED — the
     // repository's warm-pool hook converts the reservation on commit.
+    if (!warmPoolBox.runnerId) {
+      // Pure check on the picked entity; before the reservation below so a
+      // malformed pick cannot orphan its own quota reservation for a minute.
+      throw new BoxError('Runner not found for warm pool box')
+    }
     let claimReserved = false
-    let claimCommitted = false
     if (speculative) {
       const [limit, limits] = await Promise.all([
         options.speculativeAdmission!.maxCreatedBoxes,
@@ -710,10 +713,11 @@ export class BoxService {
       updateData.outboundAllowNet = this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet)
     }
 
-    if (!warmPoolBox.runnerId) {
-      throw new BoxError('Runner not found for warm pool box')
-    }
-
+    // Pool identity the claim's optimistic guard pins regardless of what the
+    // (possibly re-read) row currently says: cleanup tombstones a pool Box in
+    // place — pending=true, desiredState=destroyed, state left standing — so
+    // pinning the re-read row's own values would happily claim a tombstone.
+    const poolLifecycle = { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false }
     let updatedBox: Box
     try {
       // Resolve the name at persist time. A caller-provided name updates in one
@@ -727,20 +731,23 @@ export class BoxService {
             entity: warmPoolBox,
             maxCreatedBoxes,
             whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+            whereLifecycle: poolLifecycle,
           })
         : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
             this.boxRepository.update(warmPoolBox.id, {
               updateData: { ...updateData, name },
               maxCreatedBoxes,
               whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+              whereLifecycle: poolLifecycle,
             }),
           )
-      claimCommitted = true
     } catch (error) {
-      // The claim never committed, so our reservation is still ours to
-      // release — unless the CAS lost to another claim, whose reservation we
-      // must not touch (their lifecycle converts or releases it).
-      if (claimReserved && !claimCommitted && !(error instanceof BoxConflictError)) {
+      // The catch only runs when the claim did not commit, so the reservation
+      // is still exclusively ours: a same-organization concurrent claim
+      // conflicts at reserveExisting before any row claim, and a different
+      // organization's winner reserves in its own quota hash — leaving the
+      // reservation behind would 429 real creates for the grace window.
+      if (claimReserved) {
         await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
       }
       throw error

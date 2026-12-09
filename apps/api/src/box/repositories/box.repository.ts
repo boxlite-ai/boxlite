@@ -433,6 +433,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       entity?: Box
       maxCreatedBoxes?: number
       whereOrganizationId?: string
+      /** Overrides the lifecycle columns the optimistic guard pins. The warm-
+       * pool claim needs this because the fallback re-reads the row per
+       * attempt: a row tombstoned by cleanup between the pick and the claim
+       * would otherwise pin its own pending/destroyed values and be claimed
+       * anyway. */
+      whereLifecycle?: { state: BoxState; desiredState: BoxDesiredState; pending: boolean }
     },
     raw?: false,
   ): Promise<Box>
@@ -446,10 +452,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
        * guard pins the row to the unassigned organization instead of whatever
        * the (possibly re-read) row currently says. */
       whereOrganizationId?: string
+      whereLifecycle?: { state: BoxState; desiredState: BoxDesiredState; pending: boolean }
     },
     raw = false,
   ): Promise<Box | void> {
-    const { updateData, entity, maxCreatedBoxes, whereOrganizationId } = params
+    const { updateData, entity, maxCreatedBoxes, whereOrganizationId, whereLifecycle } = params
 
     if (raw) {
       await this.repository.update(id, updateData)
@@ -472,9 +479,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         Box,
         {
           id: previousBox.id,
-          state: previousBox.state,
-          desiredState: previousBox.desiredState,
-          pending: previousBox.pending,
+          state: whereLifecycle?.state ?? previousBox.state,
+          desiredState: whereLifecycle?.desiredState ?? previousBox.desiredState,
+          pending: whereLifecycle?.pending ?? previousBox.pending,
           organizationId: whereOrganizationId ?? previousBox.organizationId,
         },
         { ...updateData, ...invariantChanges },

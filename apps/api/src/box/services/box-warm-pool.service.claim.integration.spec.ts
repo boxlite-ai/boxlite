@@ -159,6 +159,22 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     await expect(fetchFor(0)).resolves.toBeNull()
   })
 
+  it('does not hand out a pool box that cleanup has already tombstoned', async () => {
+    // Unschedulable-runner cleanup tombstones a pool Box in place —
+    // pending=true, desiredState=destroyed — and its destroy finishes
+    // asynchronously; the pick must skip such a row or the claim resurrects a
+    // box that is being torn down.
+    await insertPool(0)
+    const boxId = await insertWarmBox(0)
+    await boxes.update(boxId, {
+      pending: true,
+      desiredState: BoxDesiredState.DESTROYED,
+      name: `DESTROYED_warm-gpu-0_${Date.now()}`,
+    })
+
+    await expect(fetchFor(0)).resolves.toBeNull()
+  })
+
   it('hands over the box whose gpu count the request asked for', async () => {
     await insertPool(0)
     await insertPool(1)
