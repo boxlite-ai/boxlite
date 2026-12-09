@@ -590,6 +590,7 @@ Defined in `src/shared/proto/boxlite/v1/service.proto`:
 
 ```protobuf
 service Guest {
+  rpc Bootstrap(GuestBootstrapRequest) returns (GuestBootstrapResponse);
   rpc Init(GuestInitRequest) returns (GuestInitResponse);
   rpc Ping(PingRequest) returns (PingResponse);
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
@@ -662,16 +663,21 @@ Host                              Guest (Box)
   │                                 │
   │◀─── ready notification ─────────│ (vsock connect to port 2696)
   │                                 │
-  │──── Guest.Init ────────────────▶│ (mounts, rootfs, network)
-  │◀─── GuestInitResponse ──────────│
-  │                                 │
-  │──── Container.Init ────────────▶│ (OCI container setup)
-  │◀─── ContainerInitResponse ──────│
+  │──── Guest.Bootstrap ───────────▶│ (volumes, network, OCI container setup)
+  │◀─── GuestBootstrapResponse ─────│ (container result, guest info, started flag)
   │                                 │
   │──── Execution.ExecStream ──────▶│ (run commands)
   │◀─── started / output / exit ────│
   │                                 │
 ```
+
+`Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. It can
+also start init for a fresh boot with no user main command or published ports.
+Attach-before-start leaves init staged for a later `Container.Start`. The host
+falls back to the separate `Guest.Init` and `Container.Init` RPCs only when
+`Guest.Bootstrap` returns `Unimplemented`; it uses `Ping` on that path only if
+it needs to check a guest version or capability. Other bootstrap errors are
+reported without replaying initialization.
 
 ## SDK architecture
 
