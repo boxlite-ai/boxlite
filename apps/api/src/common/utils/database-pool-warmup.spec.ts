@@ -28,6 +28,8 @@ function fakePool(max: number) {
     refusing: 0,
     /** Connect attempts beyond this many that never settle. */
     stallAfter: Number.POSITIVE_INFINITY,
+    /** Connect attempts beyond this many that are refused like a closing pool. */
+    refuseCheckoutsAfter: undefined as number | undefined,
     attempts: 0,
     answer: (): Promise<unknown> => Promise.resolve(),
   }
@@ -39,6 +41,9 @@ function fakePool(max: number) {
   }
   const connect = jest.fn((): Promise<FakeClient> => {
     state.attempts += 1
+    if (state.refuseCheckoutsAfter !== undefined && state.attempts > state.refuseCheckoutsAfter) {
+      return Promise.reject(new Error('Cannot use a pool after calling end on the pool'))
+    }
     const reusable = idle.pop()
     if (reusable) return Promise.resolve(reusable)
     if (clients.length >= max) return new Promise(() => {})
@@ -317,5 +322,30 @@ describe('DatabasePoolWarmup', () => {
     for (const waiter of waiters.splice(0)) waiter(undefined)
     await slow
     expect(pool.idleCount).toBe(4)
+  })
+
+  it('gives back the connections it took out when a checkout fails', async () => {
+    const pool = fakePool(4)
+    const { warmup } = build(pool)
+    await idleClients(pool, 4)
+    pool.state.refuseCheckoutsAfter = pool.state.attempts + 2
+
+    await warmup.tick()
+
+    expect(pool.idleCount).toBe(4)
+    expect(warn).toHaveBeenCalledWith('PG pool warmup tick failed: Cannot use a pool after calling end on the pool')
+  })
+
+  it('returns the connections it did not probe in the order it found them', async () => {
+    const pool = fakePool(4)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+    const idle = [...pool.idle]
+
+    await warmup.tick()
+
+    expect(pool.clients.map((client) => client.query.mock.calls.length)).toEqual([0, 0, 0, 0])
+    expect(pool.idle).toEqual(idle)
   })
 })

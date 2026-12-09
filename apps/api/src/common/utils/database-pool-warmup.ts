@@ -42,8 +42,8 @@ type PoolSettings = DatabasePoolSettings & { connectionTimeoutMillis: number }
 
 /**
  * What TypeORM hands pg-pool as `extra`. TCP keepalive joins only under the
- * aggressive warmup: only then do connections outlive the idle timeout, and
- * with the switch off the pool is configured exactly as it was before.
+ * aggressive warmup: only then do connections outlive the idle timeout. With
+ * the switch off, only the four pool knobs are passed.
  */
 export function poolClientOptions(pool: PoolSettings) {
   return {
@@ -188,8 +188,16 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
     const now = Date.now()
     const threshold = this.config.get('database.pool.warmup.idlePingMillis')
     const held: PoolClient[] = []
-    while (pool.waitingCount === 0 && pool.idleCount > 0 && !this.lifecycle.signal.aborted) {
-      held.push(await this.checkout(pool))
+    try {
+      while (pool.waitingCount === 0 && pool.idleCount > 0 && !this.lifecycle.signal.aborted) {
+        held.push(await this.checkout(pool))
+      }
+    } catch (error) {
+      // A checkout that fails (the pool is closing, or its connect timed out)
+      // must not strand the clients already taken out: still counted as open,
+      // they would never be refilled and the pool could never drain.
+      this.setAsideAll(held)
+      throw error
     }
     // A client never seen released counts as idle since the epoch, so the very
     // first tick probes it instead of skipping a connection older than the timer.
@@ -199,9 +207,7 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
       .sort((a, b) => b.idleFor - a.idleFor)
       .slice(0, CONCURRENCY)
     const pinging = new Set(due.map((entry) => entry.client))
-    for (const client of held) {
-      if (!pinging.has(client)) this.setAside(client)
-    }
+    this.setAsideAll(held.filter((client) => !pinging.has(client)))
     const outcomes = await Promise.allSettled(due.map((entry) => this.ping(entry.client)))
     const failed = outcomes.filter((result) => result.status === 'rejected').length
     if (failed > 0) this.logger.warn(`PG pool warmup discarded ${failed} unresponsive connections`)
@@ -258,6 +264,15 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
     const idleSince = this.lastUsed.get(client)
     this.release(client)
     if (idleSince !== undefined) this.lastUsed.set(client, idleSince)
+  }
+
+  /**
+   * Returns clients taken out most recently first, so the oldest goes back
+   * first: pg-pool then hands out the most recently used client first again,
+   * exactly as it does without a probe.
+   */
+  private setAsideAll(clients: PoolClient[]): void {
+    for (let index = clients.length - 1; index >= 0; index -= 1) this.setAside(clients[index])
   }
 
   /**
