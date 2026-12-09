@@ -12,13 +12,19 @@ import type { TypedConfigService } from '../../config/typed-config.service'
 /** How long bootstrap waits for the pool to fill before it listens anyway. */
 export const POOL_WARMUP_TIMEOUT_MS = 30_000
 /**
+ * How long a connection gets to answer `SELECT 1` before it is discarded. It
+ * is shorter than the connect timeout on purpose: a ping round holds every
+ * idle connection, and a request arriving meanwhile waits for that round.
+ */
+export const PROBE_TIMEOUT_MS = 2_000
+/**
  * Idle time before the kernel probes a pooled socket. It sits below the
  * shortest connection-tracking timeout on the network path (350 seconds on
  * current AWS instance types), where a longer-idle flow is forgotten and its
  * replies are dropped.
  */
 export const TCP_KEEPALIVE_IDLE_MS = 60_000
-/** Connections the warmup opens or probes at once, so it never holds more. */
+/** Connections a fill opens at once. */
 const CONCURRENCY = 5
 const TICK_MS = 10_000
 
@@ -35,7 +41,6 @@ type Pool = {
   idleCount: number
   waitingCount: number
   connect: () => Promise<PoolClient>
-  on: (event: 'release', listener: (error: Error | undefined, client: PoolClient) => void) => void
 }
 
 type PoolSettings = DatabasePoolSettings & { connectionTimeoutMillis: number }
@@ -58,17 +63,17 @@ export function poolClientOptions(pool: PoolSettings) {
 /**
  * Holds the PostgreSQL pool at its ceiling under `DB_POOL_AGGRESSIVE_WARMUP_ENABLED`:
  * fills it before the server listens, replaces connections the database or the
- * network drops, and proves the longest-idle ones still answer. With the
- * switch off nothing here runs: the pool keeps only its `DB_POOL_MIN` floor,
- * warmed once at boot, and gets no keepalive.
+ * network drops, and proves the idle ones still answer. With the switch off
+ * nothing here runs: the pool keeps only its `DB_POOL_MIN` floor, warmed once
+ * at boot, and gets no keepalive.
  */
 @Injectable()
 export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly logger = new Logger(DatabasePoolWarmup.name)
-  private readonly lastUsed = new WeakMap<object, number>()
   private readonly lifecycle = new AbortController()
   private timer?: NodeJS.Timeout
   private busy = false
+  private probedAt = 0
   private readonly onClientError = () => undefined
 
   constructor(
@@ -78,11 +83,8 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
 
   onApplicationBootstrap(): void {
     if (!this.config.get('database.pool.warmup.enabled') || this.config.get('skipConnections')) return
-    const pool = this.pool()
-    if (!pool) return
-    // pg-pool hands out the most recently released client first, so "idle for
-    // how long" has to be remembered per client rather than read off the pool.
-    pool.on('release', (_error, client) => this.lastUsed.set(client, Date.now()))
+    if (!this.pool()) return
+    this.probedAt = Date.now()
     this.timer = setInterval(() => void this.tick(), TICK_MS)
     this.timer.unref()
   }
@@ -115,6 +117,9 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
       return [] as PromiseSettledResult<unknown>[]
     })
     clearTimeout(expire)
+    // Every connection the fill opened has just answered, so the ping
+    // interval starts here rather than at the timer.
+    this.probedAt = Date.now()
     if (outcome === 'timeout') {
       this.logger.warn(`PG pool warmup exceeded ${POOL_WARMUP_TIMEOUT_MS}ms; continuing startup`)
       return
@@ -123,7 +128,7 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
     if (failed > 0) this.logger.warn(`PG pool warmup: ${failed}/${target} connections failed`)
   }
 
-  /** Replaces what was lost since the last tick, then pings the longest-idle connections. */
+  /** Replaces what was lost since the last tick, then pings the idle connections once per interval. */
   async tick(): Promise<void> {
     // One tick at a time: a slow database must not stack probes on probes.
     if (this.busy || this.lifecycle.signal.aborted) return
@@ -132,7 +137,9 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
       const pool = this.pool()
       if (!pool) return
       await this.fill(this.config.get('database.pool.max'), this.lifecycle.signal)
-      await this.probeIdle(pool)
+      if (Date.now() - this.probedAt < this.config.get('database.pool.warmup.idlePingMillis')) return
+      this.probedAt = Date.now()
+      await this.pingIdle(pool)
     } catch (error) {
       this.logger.warn(`PG pool warmup tick failed: ${error instanceof Error ? error.message : error}`)
     } finally {
@@ -181,36 +188,34 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
   }
 
   /**
-   * Checks out every idle client so the longest-idle ones are reachable, pings
-   * the due ones up to the per-tick budget, and sets every other aside.
+   * Runs `SELECT 1` on every idle connection at once. pg-pool hands one idle
+   * client to each concurrent checkout, so a single round reaches all of them
+   * without tracking how long each has been idle.
    */
-  private async probeIdle(pool: Pool): Promise<void> {
-    const now = Date.now()
-    const threshold = this.config.get('database.pool.warmup.idlePingMillis')
-    const held: PoolClient[] = []
+  private async pingIdle(pool: Pool): Promise<void> {
+    // A queued request needs the connections more than the round does.
+    if (pool.waitingCount > 0) return
+    const outcomes = await Promise.all(Array.from({ length: pool.idleCount }, () => this.probe(pool)))
+    const discarded = outcomes.filter((outcome) => outcome === 'discarded').length
+    if (discarded > 0) this.logger.warn(`PG pool warmup discarded ${discarded} unresponsive connections`)
+  }
+
+  /** Checks one idle connection; it is returned only if it answered. */
+  private async probe(pool: Pool): Promise<'alive' | 'discarded' | 'unavailable'> {
+    let client: PoolClient
     try {
-      while (pool.waitingCount === 0 && pool.idleCount > 0 && !this.lifecycle.signal.aborted) {
-        held.push(await this.checkout(pool))
-      }
-    } catch (error) {
-      // A checkout that fails (the pool is closing, or its connect timed out)
-      // must not strand the clients already taken out: still counted as open,
-      // they would never be refilled and the pool could never drain.
-      this.setAsideAll(held)
-      throw error
+      client = await this.checkout(pool)
+    } catch {
+      return 'unavailable'
     }
-    // A client never seen released counts as idle since the epoch, so the very
-    // first tick probes it instead of skipping a connection older than the timer.
-    const due = held
-      .map((client) => ({ client, idleFor: now - (this.lastUsed.get(client) ?? 0) }))
-      .filter((entry) => entry.idleFor >= threshold)
-      .sort((a, b) => b.idleFor - a.idleFor)
-      .slice(0, CONCURRENCY)
-    const pinging = new Set(due.map((entry) => entry.client))
-    this.setAsideAll(held.filter((client) => !pinging.has(client)))
-    const outcomes = await Promise.allSettled(due.map((entry) => this.ping(entry.client)))
-    const failed = outcomes.filter((result) => result.status === 'rejected').length
-    if (failed > 0) this.logger.warn(`PG pool warmup discarded ${failed} unresponsive connections`)
+    try {
+      await client.query({ text: 'SELECT 1', query_timeout: PROBE_TIMEOUT_MS })
+      this.release(client)
+      return 'alive'
+    } catch {
+      this.discard(client)
+      return 'discarded'
+    }
   }
 
   /**
@@ -228,7 +233,7 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
   private async open(pool: Pool): Promise<PoolClient> {
     const client = await this.checkout(pool)
     try {
-      await client.query({ text: 'SELECT 1', query_timeout: this.probeTimeoutMillis() })
+      await client.query({ text: 'SELECT 1', query_timeout: PROBE_TIMEOUT_MS })
       return client
     } catch (error) {
       this.discard(client)
@@ -236,43 +241,9 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
     }
   }
 
-  private async ping(client: PoolClient): Promise<void> {
-    try {
-      await client.query({ text: 'SELECT 1', query_timeout: this.probeTimeoutMillis() })
-      this.release(client)
-    } catch (error) {
-      this.discard(client)
-      throw error
-    }
-  }
-
-  private probeTimeoutMillis(): number {
-    return this.config.get('database.pool.connectionTimeoutMillis')
-  }
-
   private release(client: PoolClient): void {
     client.removeListener('error', this.onClientError)
     client.release()
-  }
-
-  /**
-   * Returns a client that was not used. Checking it out must not make it look
-   * freshly used, or a connection the budget keeps skipping would never reach
-   * the front of the idle line.
-   */
-  private setAside(client: PoolClient): void {
-    const idleSince = this.lastUsed.get(client)
-    this.release(client)
-    if (idleSince !== undefined) this.lastUsed.set(client, idleSince)
-  }
-
-  /**
-   * Returns clients taken out most recently first, so the oldest goes back
-   * first: pg-pool then hands out the most recently used client first again,
-   * exactly as it does without a probe.
-   */
-  private setAsideAll(clients: PoolClient[]): void {
-    for (let index = clients.length - 1; index >= 0; index -= 1) this.setAside(clients[index])
   }
 
   /**

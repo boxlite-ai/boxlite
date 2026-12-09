@@ -22,7 +22,6 @@ type FakeClient = {
 function fakePool(max: number) {
   const clients: FakeClient[] = []
   const idle: FakeClient[] = []
-  const releaseListeners: Array<(error: Error | undefined, client: FakeClient) => void> = []
   const state = {
     /** Connect attempts to refuse from now on. */
     refusing: 0,
@@ -57,7 +56,6 @@ function fakePool(max: number) {
       release: jest.fn((err?: Error | boolean) => {
         if (err) return drop(client)
         idle.push(client)
-        for (const listener of releaseListeners) listener(undefined, client)
       }),
       on: jest.fn(),
       removeListener: jest.fn(),
@@ -79,9 +77,6 @@ function fakePool(max: number) {
     get totalCount(): number {
       return clients.length
     },
-    on: jest.fn((event: string, listener: (error: Error | undefined, client: FakeClient) => void) => {
-      if (event === 'release') releaseListeners.push(listener)
-    }),
   }
   return pool
 }
@@ -106,6 +101,8 @@ async function idleClients(pool: ReturnType<typeof fakePool>, count: number) {
   }
   for (const client of held) client.release()
 }
+
+const queriesOf = (pool: ReturnType<typeof fakePool>) => pool.clients.map((client) => client.query.mock.calls.length)
 
 describe('pool client options', () => {
   const settings = { max: 25, min: 20, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 5000 }
@@ -153,7 +150,7 @@ describe('DatabasePoolWarmup', () => {
 
     warmup.onApplicationBootstrap()
 
-    expect(pool.on).not.toHaveBeenCalled()
+    expect(pool.connect).not.toHaveBeenCalled()
     expect(setIntervalSpy).not.toHaveBeenCalled()
   })
 
@@ -164,11 +161,11 @@ describe('DatabasePoolWarmup', () => {
 
     warmup.onApplicationBootstrap()
 
-    expect(pool.on).not.toHaveBeenCalled()
+    expect(pool.connect).not.toHaveBeenCalled()
     expect(setIntervalSpy).not.toHaveBeenCalled()
   })
 
-  it('remembers each release and stops ticking at shutdown', () => {
+  it('starts ticking at bootstrap and stops at shutdown', () => {
     const pool = fakePool(4)
     const timer = { unref: jest.fn() }
     jest.spyOn(global, 'setInterval').mockReturnValue(timer as never)
@@ -177,7 +174,6 @@ describe('DatabasePoolWarmup', () => {
 
     warmup.onApplicationBootstrap()
 
-    expect(pool.on).toHaveBeenCalledWith('release', expect.any(Function))
     expect(timer.unref).toHaveBeenCalledTimes(1)
     warmup.onApplicationShutdown()
     expect(clearIntervalSpy).toHaveBeenCalledWith(timer)
@@ -193,7 +189,7 @@ describe('DatabasePoolWarmup', () => {
     expect(pool.totalCount).toBe(12)
     expect(pool.idleCount).toBe(12)
     for (const client of pool.clients) {
-      expect(client.query).toHaveBeenCalledWith({ text: 'SELECT 1', query_timeout: 5000 })
+      expect(client.query).toHaveBeenCalledWith({ text: 'SELECT 1', query_timeout: 2_000 })
       expect(client.release).toHaveBeenCalledWith()
     }
     // The sixth connection opens only once the first round of five has answered.
@@ -255,38 +251,53 @@ describe('DatabasePoolWarmup', () => {
     expect(pool.clients).toHaveLength(6)
   })
 
-  it('pings the five longest-idle connections once they age past the threshold', async () => {
-    const pool = fakePool(7)
+  it('counts the ping interval from the end of the boot fill', async () => {
+    const pool = fakePool(4)
     const { warmup } = build(pool)
     warmup.onApplicationBootstrap()
-    const released: FakeClient[] = []
-    for (let index = 0; index < 7; index += 1) {
-      released.push(await pool.connect())
-    }
-    // One connection released every ten seconds, so idle times are distinct.
-    for (const client of released) {
-      client.release()
-      clock.now += 10_000
-    }
+    await warmup.warmAtBoot()
+
+    await warmup.tick()
+
+    // Only the fill's own proof has queried each connection.
+    expect(queriesOf(pool)).toEqual([1, 1, 1, 1])
+  })
+
+  it('pings every idle connection once per interval and not in between', async () => {
+    const pool = fakePool(4)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+
+    await warmup.tick()
+    expect(queriesOf(pool)).toEqual([0, 0, 0, 0])
+
+    clock.now += 120_000
+    await warmup.tick()
+    expect(queriesOf(pool)).toEqual([1, 1, 1, 1])
+    expect(pool.clients[0].query).toHaveBeenCalledWith({ text: 'SELECT 1', query_timeout: 2_000 })
+    expect(pool.idleCount).toBe(4)
+
+    clock.now += 10_000
+    await warmup.tick()
+    expect(queriesOf(pool)).toEqual([1, 1, 1, 1])
+  })
+
+  it('leaves idle connections alone while a request waits for one', async () => {
+    const pool = fakePool(4)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+    pool.waitingCount = 1
     clock.now += 130_000
 
     await warmup.tick()
 
-    const pinged = pool.clients.filter((client) => client.query.mock.calls.length > 0)
-    expect(pinged).toEqual(pool.clients.slice(0, 5))
-    expect(pool.clients[0].query).toHaveBeenCalledWith({ text: 'SELECT 1', query_timeout: 5000 })
-    expect(pool.clients[5].query).not.toHaveBeenCalled()
-    expect(pool.clients[6].query).not.toHaveBeenCalled()
-    expect(pool.idleCount).toBe(7)
-
-    // Ten seconds on, only the two left out are due again.
-    clock.now += 10_000
-    await warmup.tick()
-    expect(pool.clients.slice(5).map((client) => client.query.mock.calls.length)).toEqual([1, 1])
-    expect(pool.clients.slice(0, 5).map((client) => client.query.mock.calls.length)).toEqual([1, 1, 1, 1, 1])
+    expect(queriesOf(pool)).toEqual([0, 0, 0, 0])
+    expect(pool.idleCount).toBe(4)
   })
 
-  it('discards a connection that stops answering and replaces it on the next tick', async () => {
+  it('discards only the connection that stops answering and replaces it on the next tick', async () => {
     const pool = fakePool(4)
     const { warmup } = build(pool)
     warmup.onApplicationBootstrap()
@@ -299,12 +310,28 @@ describe('DatabasePoolWarmup', () => {
 
     expect(dead.connection.stream.destroy).toHaveBeenCalledTimes(1)
     expect(dead.release).toHaveBeenCalledWith(true)
-    expect(pool.totalCount).toBe(3)
+    expect(queriesOf(pool)).toEqual([1, 1, 1])
+    expect(pool.idleCount).toBe(3)
     expect(warn).toHaveBeenCalledWith('PG pool warmup discarded 1 unresponsive connections')
 
     clock.now += 10_000
     await warmup.tick()
     expect(pool.totalCount).toBe(4)
+  })
+
+  it('leaves nothing checked out when a checkout fails', async () => {
+    const pool = fakePool(4)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+    pool.state.refuseCheckoutsAfter = pool.state.attempts + 2
+    clock.now += 130_000
+
+    await warmup.tick()
+
+    expect(pool.idleCount).toBe(4)
+    expect(queriesOf(pool).filter((count) => count > 0)).toHaveLength(2)
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('discarded'))
   })
 
   it('skips a tick that would overlap a slow one', async () => {
@@ -322,30 +349,5 @@ describe('DatabasePoolWarmup', () => {
     for (const waiter of waiters.splice(0)) waiter(undefined)
     await slow
     expect(pool.idleCount).toBe(4)
-  })
-
-  it('gives back the connections it took out when a checkout fails', async () => {
-    const pool = fakePool(4)
-    const { warmup } = build(pool)
-    await idleClients(pool, 4)
-    pool.state.refuseCheckoutsAfter = pool.state.attempts + 2
-
-    await warmup.tick()
-
-    expect(pool.idleCount).toBe(4)
-    expect(warn).toHaveBeenCalledWith('PG pool warmup tick failed: Cannot use a pool after calling end on the pool')
-  })
-
-  it('returns the connections it did not probe in the order it found them', async () => {
-    const pool = fakePool(4)
-    const { warmup } = build(pool)
-    warmup.onApplicationBootstrap()
-    await idleClients(pool, 4)
-    const idle = [...pool.idle]
-
-    await warmup.tick()
-
-    expect(pool.clients.map((client) => client.query.mock.calls.length)).toEqual([0, 0, 0, 0])
-    expect(pool.idle).toEqual(idle)
   })
 })
