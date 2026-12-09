@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { BoxMigration } from '../entities/box-migration.entity'
 import { Runner } from '../entities/runner.entity'
 import { RunnerState } from '../enums/runner-state.enum'
 import { RunnerService } from './runner.service'
@@ -87,6 +88,15 @@ describe('RunnerService decommission verification', () => {
 
     expect(entityManager.update).toHaveBeenCalledWith(Runner, 'runner-1', { state: RunnerState.DECOMMISSIONED })
     expect(redis.del).toHaveBeenCalledWith('runner:draining-check:runner-1')
+  })
+
+  it('retains a source runner while the last migrated disk still needs cleanup', async () => {
+    const { service, entityManager } = createService(0, '2')
+    entityManager.count.mockImplementation(async (entity) => (entity === BoxMigration ? 1 : 0))
+
+    await (service as any).handleCheckDecommissionRunners()
+
+    expect(entityManager.update).not.toHaveBeenCalled()
   })
 
   it('does not inspect runners when another worker owns the verification lock', async () => {

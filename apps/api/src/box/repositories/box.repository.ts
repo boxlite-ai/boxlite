@@ -89,7 +89,7 @@ export const BOX_CREATION_LIMIT_EXCLUDED_STATES = [
 ]
 
 // A box the migration marker may claim, with the stamp its claim copies.
-type ParkedBox = { id: string; updatedAt: Date }
+type ParkedBox = { id: string }
 
 // Columns the box table renames away from its property names. RETURNING
 // answers in database column names, so these travel under their column keys
@@ -1198,7 +1198,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     return entityManager
       .createQueryBuilder(Box, 'box')
       .select('box.id', 'id')
-      .addSelect('box.updatedAt', 'updatedAt')
       .where('box.runnerId IN (:...runnerIds)', { runnerIds })
       .andWhere('box.state = :state', { state: BoxState.STOPPED })
       .andWhere('box.desiredState = :desiredState', { desiredState: BoxDesiredState.STOPPED })
@@ -1222,34 +1221,17 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * @returns How many boxes got a migration — the rows the guard let through.
    */
   private async openMigrations(entityManager: EntityManager, parked: ParkedBox[]): Promise<number> {
-    // ON CONFLICT names the row already there by the table's own name, and the
-    // guard is written against that name by hand: an object-form condition is
-    // built against the builder's alias for the target instead, which is the
-    // entity's table path — under a non-default schema that is quoted whole,
-    // as "schema.box_migration", a table no clause of the statement has.
-    const conflictTarget = entityManager.connection.getMetadata(BoxMigration).tableName
-
-    const claimed = await entityManager
-      .createQueryBuilder()
-      .insert()
-      .into(BoxMigration)
-      .values(
-        parked.map(({ id, updatedAt }) => ({
-          boxId: id,
-          state: BoxMigrationState.PENDING_EXPORT,
-          updatedAt,
-        })),
-      )
-      .orUpdate(['state', 'updatedAt'], ['boxId'], {
-        overwriteCondition: {
-          where: `"${conflictTarget}"."state" = :claimable`,
-          parameters: { claimable: BoxMigrationState.COMPLETED },
-        },
-      })
-      .returning('"boxId"')
-      .execute()
-
-    return (claimed.raw as Array<{ boxId: string }>).length
+    // Copy the database timestamp without rounding its microseconds in JavaScript.
+    const rows: Array<{ boxId: string }> = await entityManager.query(
+      `INSERT INTO box_migration ("boxId", state, "sourceRunnerId", "updatedAt")
+       SELECT id, $2, "runnerId", "updatedAt" FROM box WHERE id = ANY($1)
+       ON CONFLICT ("boxId") DO UPDATE SET state = EXCLUDED.state, "updatedAt" = EXCLUDED."updatedAt",
+         "sourceRunnerId" = EXCLUDED."sourceRunnerId", "operationId" = gen_random_uuid(), "runnerId" = NULL,
+         "activeJobId" = NULL, "exportJobId" = NULL, archive = NULL, "arcPath" = '', "targetSequence" = 0, "blockReason" = NULL
+       WHERE box_migration.state = $3 RETURNING "boxId"`,
+      [parked.map((box) => box.id), BoxMigrationState.PENDING_EXPORT, BoxMigrationState.COMPLETED],
+    )
+    return rows.length
   }
 
   async completeCreateBox(boxId: string, runnerId: string, updateData: Partial<Box>): Promise<Box | null> {

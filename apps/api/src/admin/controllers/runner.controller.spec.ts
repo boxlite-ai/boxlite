@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { Reflector } from '@nestjs/core'
+import { SystemActionGuard } from '../../auth/system-action.guard'
+import { SystemRole } from '../../user/enums/system-role.enum'
+import { validate } from 'class-validator'
+import { UpdateDrainDto } from '../dto/runner-drain.dto'
 import { AdminRunnerController } from './runner.controller'
 
 jest.mock('uuid', () => ({
@@ -43,6 +48,23 @@ describe('AdminRunnerController', () => {
       controller: new AdminRunnerController(runnerService as any, regionService as any),
     }
   }
+
+  it.each(['updateDrain', 'drainStatus'] as const)('restricts %s to system admins', async (method) => {
+    const guard = new SystemActionGuard(new Reflector())
+    for (const role of [SystemRole.ADMIN, SystemRole.USER]) {
+      const context = {
+        getHandler: () => AdminRunnerController.prototype[method],
+        getClass: () => AdminRunnerController,
+        switchToHttp: () => ({ getRequest: () => ({ user: { role } }) }),
+      }
+      expect(await guard.canActivate(context as any)).toBe(role === SystemRole.ADMIN)
+    }
+  })
+
+  it.each([true, false, 'false', null, undefined])('validates the drain switch %p', async (draining) => {
+    const errors = await validate(Object.assign(new UpdateDrainDto(), { draining }))
+    expect(errors.length === 0).toBe(typeof draining === 'boolean')
+  })
 
   it('redacts runner api keys from list and detail responses', async () => {
     const { controller } = buildController()

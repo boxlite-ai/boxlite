@@ -231,6 +231,22 @@ describe('RunnerService lookup caching', () => {
     expect(cached[0]).not.toBe(left[0])
   })
 
+  it('filters each migrating Box by capacity before selecting the top ten runners', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    const small = Array.from({ length: 10 }, (_, i) => ({ ...runner, id: `small-${i}`, cpu: 2 }))
+    const large = { ...runner, id: 'large', cpu: 8, availabilityScore: 20 }
+    runnerRepository.find.mockResolvedValue([...small, large])
+
+    const [all, roomy] = await Promise.all([
+      service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 2 }),
+      service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 8 }),
+    ])
+
+    expect(all).toEqual(small)
+    expect(roomy).toEqual([large])
+    expect(await service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 16 })).toEqual([])
+  })
+
   it('expires available-runner results after two seconds', async () => {
     const { service, runner, runnerRepository } = makeService()
     runnerRepository.find.mockResolvedValue([runner])
@@ -316,6 +332,7 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     }
     const queryCache = { remove: jest.fn().mockResolvedValue(undefined) }
     const entityManager = {
+      count: jest.fn().mockResolvedValue(0),
       delete: jest.fn().mockResolvedValue(undefined),
       findOne: jest.fn(async () => makeRunner()),
       save: jest.fn(async (_entity: unknown, runner: unknown) => runner),

@@ -48,6 +48,8 @@ import Redis from 'ioredis'
 import { runnerLookupCacheKeyById, RUNNER_LOOKUP_CACHE_TTL_MS } from '../utils/runner-lookup-cache.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerServiceInfo } from '../common/runner-service-info'
+import { BoxMigration } from '../entities/box-migration.entity'
+import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
@@ -73,6 +75,7 @@ export class GetRunnerParams {
   excludedRunnerIds?: string[]
   availabilityScoreThreshold?: number
   requiresPrivileged?: boolean
+  accepts?: (runner: Runner) => boolean
   requiredCapability?: string
 }
 
@@ -394,16 +397,9 @@ export class RunnerService {
       runnerFilter.supportsPrivileged = true
     }
 
-    const cacheKey = `available:${JSON.stringify(params)}`
-    const cached = this.topScoreRunnersCache.get(cacheKey)
-    if (cached) return cached.map((runner) => copyEntity(runner))
-
-    const generation = this.runnerSelectionGeneration
-    // Captured before the read for the same anti-stale-fill contract findOne
-    // uses: a selection that raced an invalidation must not repopulate the
-    // per-id caches below.
-    const lookupGeneration = this.runnerLookupGeneration
-    const runners = await this.lookupSingleflight.run(`runner:available:${generation}:${cacheKey}`, async () => {
+    const loadTopRunners = async () => {
+      // A selection that races an invalidation must not repopulate the per-id caches.
+      const lookupGeneration = this.runnerLookupGeneration
       const candidates = await this.runnerRepository.find({ where: runnerFilter })
       // Write-through: the rows are the same full entities findOne would read.
       // Without this, the first findOne per runner per instance — on the create
@@ -424,7 +420,20 @@ export class RunnerService {
           `No runner advertises ${requiredCapability}; ${candidates.length} otherwise eligible runner(s) were filtered`,
         )
       }
-      const topScored = eligible.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
+      const matching = params.accepts ? eligible.filter(params.accepts) : eligible
+      return matching.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
+    }
+
+    // A migration's predicate captures Box-specific resource limits that JSON omits from the cache key.
+    if (params.accepts) return (await loadTopRunners()).map((runner) => copyEntity(runner))
+
+    const cacheKey = `available:${JSON.stringify(params)}`
+    const cached = this.topScoreRunnersCache.get(cacheKey)
+    if (cached) return cached.map((runner) => copyEntity(runner))
+
+    const generation = this.runnerSelectionGeneration
+    const runners = await this.lookupSingleflight.run(`runner:available:${generation}:${cacheKey}`, async () => {
+      const topScored = await loadTopRunners()
       if (topScored.length > 0 && generation === this.runnerSelectionGeneration) {
         this.topScoreRunnersCache.set(cacheKey, topScored)
       }
@@ -461,6 +470,9 @@ export class RunnerService {
     }
 
     await this.dataSource.transaction(async (em) => {
+      await em.findOne(Runner, { where: { id }, lock: { mode: 'pessimistic_write' } })
+      if (await em.count(BoxMigration, { where: this.pendingMigrationWork(id) }))
+        throw new ConflictException('Runner has outstanding migration work')
       await em.delete(Runner, id)
       await this.eventEmitter.emitAsync(RunnerEvents.DELETED, new RunnerDeletedEvent(em, id))
     })
@@ -898,6 +910,8 @@ export class RunnerService {
                     return 'reset'
                   }
 
+                  if (await entityManager.count(BoxMigration, { where: this.pendingMigrationWork(runner.id) }))
+                    return 'reset'
                   await entityManager.update(Runner, runner.id, { state: RunnerState.DECOMMISSIONED })
                   return 'decommissioned'
                 })
@@ -924,6 +938,43 @@ export class RunnerService {
     } finally {
       await this.redisLockProvider.unlock(lockKey)
     }
+  }
+
+  private pendingMigrationWork(id: string) {
+    const state = Not(BoxMigrationState.COMPLETED)
+    return [
+      { sourceRunnerId: id, state },
+      { runnerId: id, state },
+    ]
+  }
+
+  async drainStatus(id: string) {
+    const runner = await this.findOneOrFail(id)
+    const [assigned, migrations] = await Promise.all([
+      this.dataSource
+        .getRepository(Box)
+        .find({
+          where: { runnerId: id },
+          select: ['id', 'state', 'desiredState', 'pending'],
+          loadEagerRelations: false,
+        }),
+      this.dataSource
+        .getRepository(BoxMigration)
+        .find({ where: this.pendingMigrationWork(id), loadEagerRelations: false }),
+    ])
+    const rows = new Map<string, { boxId: string; state: string; reason: string | null }>()
+    for (const box of assigned) {
+      rows.set(box.id, {
+        boxId: box.id,
+        state: box.state,
+        reason:
+          box.pending || String(box.desiredState) !== 'stopped' || box.state !== BoxState.STOPPED
+            ? 'Waiting for an idle stopped Box'
+            : null,
+      })
+    }
+    for (const m of migrations) rows.set(m.boxId, { boxId: m.boxId, state: m.state, reason: m.blockReason })
+    return { draining: runner.draining, boxes: [...rows.values()] }
   }
 
   async updateSchedulingStatus(id: string, unschedulable: boolean): Promise<Runner> {
