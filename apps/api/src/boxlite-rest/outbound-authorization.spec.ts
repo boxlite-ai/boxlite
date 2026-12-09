@@ -13,6 +13,8 @@ import { OrganizationService } from '../organization/services/organization.servi
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { SystemRole } from '../user/enums/system-role.enum'
 import { BoxService } from '../box/services/box.service'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import { BoxUsageService } from '../usage/services/box-usage.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
@@ -109,12 +111,13 @@ describe('outbound policy HTTP authorization', () => {
         { provide: BoxStateWaiterService, useValue: {} },
         { provide: CheckpointRecoverService, useValue: {} },
         { provide: CommerceBoxLimitService, useValue: {} },
+        { provide: BoxUsageService, useValue: {} },
         { provide: getRedisConnectionToken(), useValue: redis },
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         {
           provide: OrganizationUserService,
           useValue: {
-            findOne: async (org: string, userId: string) => {
+            findOneCached: async (org: string, userId: string) => {
               if (org !== organizationId || userId === 'outsider') return null
               return {
                 organizationId: org,
@@ -150,7 +153,10 @@ describe('outbound policy HTTP authorization', () => {
             ),
         },
       ],
-    }).compile()
+    })
+      .overrideGuard(AuthenticatedRateLimitGuard)
+      .useValue({ canActivate: () => true })
+      .compile()
     app = moduleRef.createNestApplication()
     app.setGlobalPrefix('api')
     await app.listen(0, '127.0.0.1')

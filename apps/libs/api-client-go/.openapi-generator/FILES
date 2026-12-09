@@ -82,10 +82,7 @@ model_create_organization.go
 model_create_organization_invitation.go
 model_create_organization_role.go
 model_create_prompt_handoff_dto.go
-model_create_region.go
-model_create_region_response.go
 model_create_registry_credential.go
-model_create_runner.go
 model_create_runner_response.go
 model_create_user.go
 model_create_volume.go
@@ -106,6 +103,7 @@ model_network_mode.go
 model_oidc_config.go
 model_onboarding_dto.go
 model_organization.go
+model_organization_app_hosting_permissions_dto.go
 model_organization_box_default_limited_network_egress.go
 model_organization_invitation.go
 model_organization_role.go
@@ -123,12 +121,10 @@ model_prompt_draft_dto.go
 model_prompt_handoff_dto.go
 model_rate_limit_config.go
 model_rate_limit_entry.go
-model_regenerate_api_key_response.go
 model_region.go
 model_region_type.go
 model_registry_credential.go
 model_registry_credential_kind.go
-model_runner.go
 model_runner_cpu_incident.go
 model_runner_data_disk_ref.go
 model_runner_full.go
@@ -148,7 +144,6 @@ model_update_organization_invitation.go
 model_update_organization_member_access.go
 model_update_organization_name.go
 model_update_organization_role.go
-model_update_region.go
 model_update_registry_credential.go
 model_usage_concurrency_point_dto.go
 model_usage_concurrency_series_dto.go

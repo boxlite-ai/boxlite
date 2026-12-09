@@ -35,7 +35,7 @@ fn reacquire(original: &BoxImpl) -> BoxImpl {
 
 fn attach_test_vm(bx: &BoxImpl, original: &BoxImpl, backend: &GvproxyBackend) {
     let live = LiveState::new(
-        Box::new(InfoTestHandler(0)),
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(InfoTestHandler(0)))),
         original.live.get().unwrap().guest_session.clone(),
         Some(Box::new(backend.clone())),
         None,

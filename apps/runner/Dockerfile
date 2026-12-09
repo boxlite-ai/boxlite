@@ -2,19 +2,19 @@ FROM node:22-alpine AS build
 
 ENV CI=true
 
-RUN npm install -g corepack && corepack enable
+RUN npm --fetch-retries=3 install -g corepack && corepack enable
 
 COPY --from=golang:1.25.4-alpine /usr/local/go/ /usr/local/go/
 
 ENV PATH="/usr/local/go/bin:${PATH}"
 
-RUN apk add --no-cache git build-base
+RUN --mount=type=bind,source=scripts/build,target=/build-scripts sh /build-scripts/install-apk.sh git build-base
 
 WORKDIR /boxlite
 
 # Yarn caching layer
 COPY apps/package.json apps/yarn.lock apps/.yarnrc.yml ./
-RUN yarn install --immutable
+RUN YARN_HTTP_RETRY=3 yarn install --immutable
 
 # Nx config
 COPY apps/nx.json ./
@@ -31,9 +31,10 @@ RUN head -1 apps/go.work > apps/go.work.tmp && printf '\nuse (\n\t./runner\n\t./
 
 ENV NX_DAEMON=false
 
-RUN go -C apps/runner mod download \
-  && go -C apps/libs/common-go mod download \
-  && go -C apps/libs/api-client-go mod download
+RUN --mount=type=bind,source=scripts/build,target=/build-scripts \
+    for module in apps/runner apps/libs/common-go apps/libs/api-client-go; do \
+      sh /build-scripts/retry-fetch.sh go -C "$module" mod download || exit $?; \
+    done
 
 # BoxLite static library and headers
 COPY sdks/go/ sdks/go/
@@ -55,7 +56,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 # Runtime — lightweight Linux with KVM support
 FROM alpine:3.22 AS runner
 
-RUN apk add --no-cache curl
+RUN --mount=type=bind,source=scripts/build,target=/build-scripts sh /build-scripts/install-apk.sh curl
 
 WORKDIR /usr/local/bin
 

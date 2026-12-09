@@ -40,10 +40,10 @@ func TestFetchRouteVerifierOutage(t *testing.T) {
 		return "", errors.New("signing-key service unavailable")
 	})
 	mux := http.NewServeMux()
-	mux.Handle("/internal/v1/fetch", fetchAuth(verifier, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	mux.Handle("/internal/v1/secrets/fetch", fetchAuth(verifier, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		called = true
 	})))
-	request := httptest.NewRequest(http.MethodPost, "/internal/v1/fetch", nil)
+	request := httptest.NewRequest(http.MethodPost, "/internal/v1/secrets/fetch", nil)
 	request.Header.Set(attest.GCPIITHeader, proof)
 	response := httptest.NewRecorder()
 	mux.ServeHTTP(response, request)
@@ -154,7 +154,7 @@ func TestGoogleWriteRouteAuthentication(t *testing.T) {
 		for _, role := range []string{"write", "all"} {
 			t.Run(role+"/"+tc.name, func(t *testing.T) {
 				config := Config{Role: role, AuthMode: "google", Audience: audience, AllowedCallers: []string{allowed}}
-				handler := routes(config, nil, v.Validate, nil)
+				handler := routes(config, nil, v.Validate, nil, nil)
 				request := httptest.NewRequest(http.MethodPost, "/internal/v1/write", nil)
 				request.Header.Set("Authorization", "Bearer "+token)
 				response := httptest.NewRecorder()

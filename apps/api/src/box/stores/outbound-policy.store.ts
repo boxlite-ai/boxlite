@@ -25,7 +25,7 @@ export function outboundRecord(box: Box): OutboundControlRecord {
   const control = box.outboundControl
   if (control == null) return { version: 1, revision: 'initial' }
   if (
-    control.version !== 1 ||
+    (control.version !== 1 && control.version !== 2) ||
     !validOutboundRevision(control.revision) ||
     (control.handoffRunnerId !== undefined &&
       (typeof control.handoffRunnerId !== 'string' || !control.handoffRunnerId)) ||
@@ -36,7 +36,19 @@ export function outboundRecord(box: Box): OutboundControlRecord {
     throw new ServiceUnavailableException('Stored outbound control metadata is invalid')
   }
   const attempts = outboundAttempts(control)
-  const attemptLimit = control.handoffRunnerId ? MAX_OUTBOUND_ATTEMPTS + 1 : MAX_OUTBOUND_ATTEMPTS
+  const attemptLimit =
+    control.version === 2 || control.handoffRunnerId ? MAX_OUTBOUND_ATTEMPTS + 1 : MAX_OUTBOUND_ATTEMPTS
+  const predecessor = control.earlier?.at(-1)
+  if (
+    control.version === 2 &&
+    (attempts.length !== MAX_OUTBOUND_ATTEMPTS + 1 ||
+      !predecessor ||
+      control.pending?.expected !== predecessor.candidate.revision ||
+      control.pending.runnerId !== predecessor.runnerId ||
+      control.pending.bootId !== predecessor.bootId)
+  ) {
+    throw new ServiceUnavailableException('Stored outbound restoration is invalid')
+  }
   if (
     attempts.length > attemptLimit ||
     new Set(attempts.map((attempt) => attempt.candidate.revision)).size !== attempts.length
@@ -87,6 +99,7 @@ export function persistedOutbound(box: Box): OutboundSnapshot {
 
 export type LockedOutboundBox = {
   box: Box
+  manager: EntityManager
   write(control: OutboundControlRecord, confirmed?: OutboundSnapshot): Promise<void>
 }
 
@@ -108,6 +121,7 @@ export class OutboundPolicyStore {
       const box = await this.find(runner.manager, id, organizationId)
       const result = await operation({
         box,
+        manager: runner.manager,
         write: async (control, confirmed) => {
           outboundRecord({ outboundControl: control } as Box)
           if (

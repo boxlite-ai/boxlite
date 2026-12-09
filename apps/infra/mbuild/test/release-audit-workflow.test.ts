@@ -21,15 +21,17 @@ const auditJob = () => {
 }
 const releaseTitle = 'chore(release): bump version to 0.11.2'
 
-function selected(title: string, event = 'pull_request', draft = false): boolean {
-  return runInNewContext(
-    auditJob().if.replace(/^\$\{\{\s*|\s*\}\}$/g, ''),
-    {
-      github: { event_name: event, event: event === 'pull_request' ? { pull_request: { title, draft } } : {} },
-      startsWith: (value: string, prefix: string) => value.toLowerCase().startsWith(prefix.toLowerCase()),
-    },
-    { timeout: 1000 },
-  )
+const sharedAction = './.github/actions/is-release-pr'
+const classifier = load(readFileSync(join(root, sharedAction, 'action.yml'), 'utf8')) as any
+
+async function classify(eventName: string, payload: object, lookup?: (request: any) => unknown) {
+  const step = classifier.runs.steps[0]
+  assert.equal(classifier.outputs['is-release'].value, `\${{ steps.${step.id}.outputs.result }}`)
+  assert.equal(step.with['result-encoding'], 'string')
+  return runInNewContext(`(async () => { ${step.with.script} })()`, {
+    context: { eventName, payload, repo: { owner: 'example', repo: 'boxlite' } },
+    github: { rest: { pulls: { get: lookup } } },
+  }, { timeout: 1000 })
 }
 
 test('release audit covers PR updates and title edits without changing Test triggers', () => {
@@ -45,24 +47,54 @@ test('release audit covers PR updates and title edits without changing Test trig
   assert.ok(!tests.on.pull_request.types.includes('edited'), 'metadata edits must not rerun the test matrices')
 })
 
-test('release audit selection follows title changes and includes drafts', () => {
-  assert.equal(selected('feat(api): add an endpoint'), false)
-  assert.equal(selected(releaseTitle), true, 'renaming an ordinary PR to a release enables the audit')
-  assert.equal(selected('chore: update release notes'), false, 'renaming away from release disables the audit')
-  assert.equal(selected(releaseTitle, 'pull_request', true), true)
-  assert.equal(selected('Chore(Release): bump version to 0.11.2'), true)
-  assert.equal(selected('fix: ' + releaseTitle), false)
-  assert.equal(selected('chore(release): bump version to'), false)
-  assert.equal(selected(releaseTitle, 'merge_group'), false, 'merge queues allocate no audit runner')
+test('both workflows use the same classifier and the audit runs only for a matching PR', async () => {
+  const job = auditJob()
+  assert.equal(job.if, "github.event_name == 'pull_request'")
+  const release = job.steps.find((s: any) => s.uses === sharedAction)
+  assert.ok(release)
+  const after = job.steps.slice(job.steps.indexOf(release) + 1)
+  assert.ok(after.length)
+  for (const step of after) assert.equal(step.if, `steps.${release.id}.outputs.is-release == 'true'`)
+  const testWorkflow = load(readFileSync(join(root, '.github/workflows/test.yml'), 'utf8')) as any
+  const queue = testWorkflow.jobs.changes.steps.find((s: any) => s.uses === sharedAction)
+  assert.equal(queue.if, "github.event_name == 'merge_group'")
+  assert.equal(testWorkflow.jobs.changes.outputs['is-release'], `\${{ steps.${queue.id}.outputs.is-release }}`)
+
+  for (const [title, expected] of [
+    [releaseTitle, true], [releaseTitle.toUpperCase(), true], ['fix: ' + releaseTitle, false],
+    ['chore(release): bump version to', false], ['chore: update release notes', false],
+  ]) {
+    assert.equal(await classify('pull_request', { pull_request: { title, draft: true } }), expected)
+  }
 })
 
-test('release audit uses one bounded job with read-only checkout and no dependency install', () => {
+test('a queue entry classifies only its own PR and fails on unavailable metadata', async () => {
+  const entry = (number: number) => ({ merge_group: {
+    head_ref: `refs/heads/gh-readonly-queue/main/pr-${number}-${'a'.repeat(40)}`,
+    head_commit: { message: releaseTitle },
+  } })
+  const calls: number[] = []
+  const lookup = (request: any) => {
+    assert.equal(request.owner, 'example')
+    assert.equal(request.repo, 'boxlite')
+    calls.push(request.pull_number)
+    return { data: { title: request.pull_number === 42 ? releaseTitle : 'fix: docs' } }
+  }
+  assert.equal(await classify('merge_group', entry(42), lookup), true)
+  assert.equal(await classify('merge_group', entry(43), lookup), false)
+  await assert.rejects(classify('merge_group', { merge_group: { head_ref: 'refs/heads/main' } }, lookup), /queue ref/)
+  assert.deepEqual(calls, [42, 43])
+  await assert.rejects(classify('merge_group', entry(42), () => { throw Error('HTTP 403') }), /403/)
+  await assert.rejects(classify('merge_group', entry(42), () => ({ data: {} })), /title/)
+})
+
+test('release audit uses a bounded job with read-only checkout and skips app dependency installation', () => {
   const spec = workflow()
   const job = auditJob()
   assert.equal(Object.keys(spec.jobs).length, 1)
   assert.equal(job.name, 'Release dependency audit')
   assert.deepEqual(spec.permissions, { contents: 'read' })
-  assert.equal(job['runs-on'], 'ubuntu-latest')
+  assert.equal(job['runs-on'], 'boxlite')
   assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 5)
   assert.equal(job['continue-on-error'], undefined)
   assert.equal(

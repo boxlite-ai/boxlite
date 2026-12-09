@@ -98,8 +98,8 @@ func acceptedProtocols() *http.Protocols {
 }
 
 // NewRouter builds the registry proxy's HTTP surface. It is separate from Start
-// so the surface can be exercised without binding a port. A nil reader leaves
-// every pull anonymous.
+// so the surface can be exercised without binding a port. A nil reader
+// permits only allowlisted anonymous pulls.
 func NewRouter(cfg *config.Config, api *apiclient.APIClient, reader secrets.Reader) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 

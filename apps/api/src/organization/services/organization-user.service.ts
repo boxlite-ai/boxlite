@@ -16,7 +16,7 @@ import { OrganizationUserDto } from '../dto/organization-user.dto'
 import { OrganizationUser } from '../entities/organization-user.entity'
 import { OrganizationRole } from '../entities/organization-role.entity'
 import { OrganizationMemberRole } from '../enums/organization-member-role.enum'
-import { OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
+import { isCurrentResourcePermission, OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
 import { OrganizationInvitationAcceptedEvent } from '../events/organization-invitation-accepted.event'
 import { OrganizationResourcePermissionsUnassignedEvent } from '../events/organization-resource-permissions-unassigned.event'
 import { OrganizationUserRemovedEvent } from '../events/organization-user-removed.event'
@@ -24,6 +24,11 @@ import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { UserService } from '../../user/user.service'
 import { UserEvents } from '../../user/constants/user-events.constant'
 import { UserDeletedEvent } from '../../user/events/user-deleted.event'
+import {
+  invalidateMembershipAccessCache,
+  OrganizationAccessCache,
+  organizationMembershipCacheKey,
+} from './organization-access-cache.service'
 
 @Injectable()
 export class OrganizationUserService {
@@ -39,9 +44,9 @@ export class OrganizationUserService {
     @InjectRedis() private readonly redis: Redis,
   ) {}
 
-  /** Redis key under which OrganizationAccessGuard caches a membership. */
+  /** Redis key for the membership snapshot used by resource authorization. */
   static membershipCacheKey(organizationId: string, userId: string): string {
-    return `organization-user:${organizationId}:${userId}`
+    return organizationMembershipCacheKey(organizationId, userId)
   }
 
   async findAll(organizationId: string): Promise<OrganizationUserDto[]> {
@@ -91,6 +96,33 @@ export class OrganizationUserService {
         assignedRoles: true,
       },
     })
+  }
+
+  private accessCache?: OrganizationAccessCache
+
+  /** Membership through the shared access cache: the same entry the WS attach path reads. */
+  async findOneCached(organizationId: string, userId: string): Promise<OrganizationUser | null> {
+    if (!organizationId || !userId) {
+      return null
+    }
+
+    try {
+      this.accessCache ??= new OrganizationAccessCache(this.redis)
+      const membership = await this.accessCache.getOrganizationUser(organizationId, userId, () =>
+        this.findOne(organizationId, userId),
+      )
+      // Normalize legacy scope strings on every read, as the previous 10s cache did:
+      // pre-migration entries carry `read:tenant`/`write:tenant`, which no current check matches.
+      if (membership) {
+        for (const role of membership.assignedRoles ?? []) {
+          role.permissions = role.permissions.filter(isCurrentResourcePermission)
+        }
+      }
+      return membership
+    } catch (error) {
+      this.logger.error('Error getting cached organization user:', error)
+      return null
+    }
   }
 
   /** The membership a user marked as their default, with the permissions it holds. */
@@ -192,6 +224,8 @@ export class OrganizationUserService {
       organizationUser = await this.organizationUserRepository.save(organizationUser)
     }
 
+    await invalidateMembershipAccessCache(this.redis, organizationId, userId)
+
     const user = await this.userService.findOne(userId)
 
     return OrganizationUserDto.fromEntities(organizationUser, user)
@@ -227,12 +261,7 @@ export class OrganizationUserService {
   @OnAsyncEvent({ event: OrganizationEvents.USER_REMOVED })
   async handleOrganizationUserRemovedEvent(event: OrganizationUserRemovedEvent): Promise<void> {
     event.afterCommit(async () => {
-      const cacheKey = OrganizationUserService.membershipCacheKey(event.organizationId, event.userId)
-      try {
-        await this.redis.del(cacheKey)
-      } catch (error) {
-        this.logger.error(`Failed to invalidate membership cache ${cacheKey}:`, error)
-      }
+      await invalidateMembershipAccessCache(this.redis, event.organizationId, event.userId)
     })
   }
 

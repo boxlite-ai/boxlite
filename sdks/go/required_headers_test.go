@@ -13,7 +13,8 @@ func TestRequiredHeadersBeforeCConversion(t *testing.T) {
 			if err := json.Unmarshal([]byte(`{"Name":"x","Value":"token","Hosts":["api.test.com"]`+input+`}`), &secret); err != nil {
 				t.Fatal(err)
 			}
-			cfg := &boxConfig{secrets: []Secret{secret}}
+			cfg := &boxConfig{}
+			WithSecret(secret)(cfg)
 			err := buildAndFreeCOptions("alpine", cfg)
 			if !IsInvalidArgument(err) || !strings.Contains(err.Error(), `secret "x" has no headers; recreate the box with headers`) {
 				t.Fatalf("expected actionable missing headers error, got %v", err)

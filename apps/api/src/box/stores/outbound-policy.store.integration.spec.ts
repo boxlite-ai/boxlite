@@ -31,8 +31,10 @@ import { OutboundPolicyCoordinator } from '../services/outbound-policy.coordinat
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxMigrationJobReceiver } from '../services/box-migration-job-receiver.service'
 import { BoxService } from '../services/box.service'
+import { RunnerService } from '../services/runner.service'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
+import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
 import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
 import { BoxRequestReplayService } from '../../boxlite-rest/box-request-replay.service'
@@ -56,6 +58,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   let http: Server
   let live: OutboundSnapshot
   let writes: { expected: string; candidate: OutboundSnapshot }[]
+  let beforeCompare: () => void
   let onApply: (next: OutboundSnapshot) => Promise<void>
   let acknowledge: (next: OutboundSnapshot, response: ServerResponse) => void
   let runtimePhase: 'confirmed' | 'pending' | 'uncertain'
@@ -132,6 +135,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     writes = []
     runtimeBoot = undefined
     recoveryDispatches = []
+    beforeCompare = () => undefined
     onApply = async () => undefined
     runtimePhase = 'confirmed'
     acknowledge = (next, response) => {
@@ -171,6 +175,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
           }
         }
         writes.push({ expected, candidate: next })
+        beforeCompare()
         if (expected !== `"${live.revision}"`) {
           response.writeHead(412)
           response.end()
@@ -300,6 +305,38 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(persistedOutbound(await readBox())).toEqual(live)
   })
 
+  it('looks up the Runner through the Box transaction with a one-connection pool', async () => {
+    const assignedRunner = new Runner({
+      region: 'local',
+      name: randomUUID(),
+      apiKey: runner.apiKey,
+      apiUrl: runner.apiUrl!,
+      apiVersion: '0',
+    })
+    await primary.getRepository(Runner).insert(assignedRunner)
+    await primary.getRepository(Box).update(box.id, { runnerId: assignedRunner.id })
+
+    const { options } = transport
+    if (options.type !== 'postgres') throw new Error('Expected the PostgreSQL test transport')
+    const singleConnection = await new DataSource({ ...options, poolSize: 1 }).initialize()
+    try {
+      const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+      const repository = new BoxRepository(singleConnection, { emit: jest.fn() } as never, cache as never)
+      const runnerService = Object.create(RunnerService.prototype) as RunnerService
+      Object.assign(runnerService, { runnerRepository: singleConnection.getRepository(Runner) })
+      const service = Object.create(BoxService.prototype) as BoxService
+      Object.assign(service, { boxRepository: repository, runnerService })
+      jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(box)
+
+      const result = await service.setOutboundNetwork(box.id, candidate.policy, org)
+
+      expect(writes).toHaveLength(1)
+      expect(persistedOutbound(result)).toEqual(live)
+    } finally {
+      await singleConnection.destroy()
+    }
+  })
+
   it('preserves confirmed policy and revision through real lifecycle updates using a stale entity', async () => {
     const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
     const repository = new BoxRepository(primary, { emit: jest.fn() } as never, cache as never)
@@ -352,6 +389,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   it.each(['before', 'after'] as const)(
     'reconnects before deciding compensation after a %s-COMMIT finalization cut',
     async (fault) => {
+      runtimeBoot = 'publication-boot'
       onApply = async () => {
         if (writes.length === 1) proxy.arm(fault)
       }
@@ -419,6 +457,21 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(outboundRecord(await readBox()).pending).toBeUndefined()
   })
 
+  it('retires a CAS refusal without discarding the earlier candidate that won', async () => {
+    await store.locked(box.id, org, ({ write }) => write(reserved))
+    beforeCompare = () => {
+      live = candidate
+    }
+
+    await expect(
+      coordinator.replace(box.id, org, { mode: 'enabled', allow_net: ['example.com'] }),
+    ).rejects.toMatchObject({ status: 409 })
+
+    expect(writes).toHaveLength(1)
+    expect(writes[0].expected).toBe('"initial"')
+    expect(outboundRecord(await readBox())).toEqual(reserved)
+  })
+
   it('allows a complete replacement on the current Runner after a move with old intent', async () => {
     await store.locked(box.id, org, ({ write }) => write(reserved))
     const targetRunner = randomUUID()
@@ -454,21 +507,78 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     const targetRunner = randomUUID()
     await primary.transaction((manager) => bindImportedOutboundOwner(manager, box.id, targetRunner))
     runtimeBoot = 'target-boot'
-    let beforeTargetConfirmation: ReturnType<typeof outboundRecord> | undefined
+    const beforeTargetConfirmation: ReturnType<typeof outboundRecord>[] = []
     onApply = async () => {
-      beforeTargetConfirmation = outboundRecord(await readBox())
+      beforeTargetConfirmation.push(outboundRecord(await readBox()))
     }
 
     const result = await coordinator.replace(box.id, org, { mode: 'enabled', allow_net: ['example.com'] })
 
-    expect(beforeTargetConfirmation).toMatchObject({
+    expect(beforeTargetConfirmation[0]).toMatchObject({
       handoffRunnerId: targetRunner,
       earlier: [...earlier, reserved.pending],
       pending: { runnerId: targetRunner, bootId: runtimeBoot },
     })
-    expect(recoveryDispatches).toEqual(['target-boot'])
+    expect(recoveryDispatches).toEqual(['target-boot', 'target-boot'])
+    expect(writes[0].candidate.policy).toEqual({ mode: 'enabled', allow_net: [] })
+    expect(writes[1].expected).toBe(`"${writes[0].candidate.revision}"`)
     expect(persistedOutbound(result)).toEqual(live)
     expect(outboundRecord(await readBox())).toEqual({ version: 1, revision: live.revision })
+  })
+
+  it('reconciles a restoration overflow on a confirmed handoff target with fenced source attempts', async () => {
+    const earlier = Array.from({ length: 16 }, (_, index) => ({
+      ...reserved.pending,
+      bootId: 'source-boot',
+      candidate: { ...candidate, revision: `source-${index}` },
+    }))
+    const restoration = {
+      ...reserved.pending,
+      bootId: 'source-boot',
+      expected: earlier[15].candidate.revision,
+      candidate: { revision: 'restore-source', policy: live.policy },
+    }
+    await store.locked(box.id, org, ({ write }) => write({ ...reserved, version: 2, earlier, pending: restoration }))
+    const target = randomUUID()
+    await primary.transaction((manager) => bindImportedOutboundOwner(manager, box.id, target))
+    runtimeBoot = 'target-boot'
+    const requested = { mode: 'enabled' as const, allow_net: ['requested.example'] }
+    const before = outboundRecord(await readBox())
+    runtimePhase = 'uncertain'
+    await expect(coordinator.replace(box.id, org, requested)).rejects.toMatchObject({ status: 409 })
+    expect(outboundRecord(await readBox())).toEqual(before)
+    expect(writes).toHaveLength(0)
+
+    runtimePhase = 'confirmed'
+    const reachable = {
+      ...before,
+      earlier: [{ ...earlier[0], runnerId: target, bootId: runtimeBoot }, ...earlier.slice(1)],
+    }
+    await store.locked(box.id, org, ({ write }) => write(reachable))
+    await expect(coordinator.replace(box.id, org, requested)).rejects.toMatchObject({ status: 409 })
+    expect(outboundRecord(await readBox())).toEqual(reachable)
+    expect(writes).toHaveLength(0)
+    await store.locked(box.id, org, ({ write }) => write(before))
+
+    const reservations: ReturnType<typeof outboundRecord>[] = []
+    onApply = async () => {
+      reservations.push(outboundRecord(await readBox()))
+    }
+    await coordinator.replace(box.id, org, requested)
+
+    expect(writes).toHaveLength(2)
+    expect(writes[0]).toMatchObject({
+      expected: '"initial"',
+      candidate: { policy: restoration.candidate.policy },
+    })
+    expect(reservations[0]).toMatchObject({
+      version: 1,
+      earlier,
+      pending: { runnerId: target, bootId: runtimeBoot, candidate: writes[0].candidate },
+    })
+    expect(writes[1]).toMatchObject({ expected: `"${writes[0].candidate.revision}"`, candidate: { policy: requested } })
+    expect(outboundRecord(await readBox())).toEqual({ version: 1, revision: live.revision })
+    expect(persistedOutbound(await readBox()).policy).toEqual(requested)
   })
 
   it.each([
@@ -671,6 +781,8 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
           return true
         },
       })
+      .overrideGuard(AuthenticatedRateLimitGuard)
+      .useValue({ canActivate: () => true })
       .overrideGuard(OrganizationResourceActionGuard)
       .useValue({ canActivate: () => true })
       .compile()
@@ -1015,6 +1127,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   })
 
   it('reserves a fresh restoration before dispatch after an actual PostgreSQL publication failure', async () => {
+    runtimeBoot = 'publication-boot'
     onApply = async (next) => {
       const record = outboundRecord(await readBox())
       expect(record.pending?.candidate).toEqual(next)
@@ -1031,10 +1144,12 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(restored.candidate.revision).not.toBe('initial')
     expect(restored.candidate.revision).not.toBe(applied.candidate.revision)
     expect(restored.candidate.policy).toEqual({ mode: 'enabled', allow_net: [] })
+    expect(recoveryDispatches).toEqual([runtimeBoot, runtimeBoot])
     expect(persistedOutbound(await readBox())).toEqual(restored.candidate)
   })
 
   it('retains the fresh restoration intent when its HTTP application fails', async () => {
+    runtimeBoot = 'publication-boot'
     onApply = async () => {
       if (writes.length === 2) throw new Error('controlled peer refused restoration')
     }
@@ -1049,6 +1164,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       expected: live.revision,
       candidate: writes[1].candidate,
       runnerId,
+      bootId: runtimeBoot,
     })
     expect(writes[1].candidate.revision).not.toBe(live.revision)
   })

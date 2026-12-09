@@ -126,6 +126,40 @@ func main() {
 }
 ```
 
+### Synchronous Execution
+
+Set `cmd.Sync = true` on a `*boxlite.Cmd` returned by `box.Command(name, arg...)`
+and call `cmd.Exec(ctx)` (or `cmd.Run(ctx)` / `cmd.Output(ctx)` /
+`cmd.CombinedOutput(ctx)`) to opt in to the synchronous non-interactive fast
+path (`POST /exec` with `sync: true`). `cmd.Exec(ctx)` returns `*ExecResult`
+with bounded `Stdout`/`Stderr` (preserving interior NUL bytes), `ExitCode`,
+`StdoutTruncated`, `StderrTruncated`, and `ErrorMessage`. Zero values for
+`Timeout` and `MaxOutputBytes` select the runtime defaults (30s timeout, 1 MiB
+per-stream capture limit); setting `MaxOutputBytes` when `Sync` is `false`
+returns `ErrInvalidArgument`. `cmd.Run(ctx)` writes any captured output to configured writers and returns
+an error wrapping `ErrOutputTruncated` (check with
+`errors.Is(err, boxlite.ErrOutputTruncated)`) when a requested output stream
+(`Stdout`/`Stderr` non-nil) is truncated (either because it exceeded
+`MaxOutputBytes` or guest output buffering dropped data); `cmd.Output(ctx)` and
+`cmd.CombinedOutput(ctx)` return the captured bytes alongside that error.
+When `Sync` is `true`, canceling `ctx` only stops waiting locally and does not
+terminate a command already submitted to the runtime or guest; set `Cmd.Timeout`
+to bound command execution duration.
+`Box.Exec` and default `Box.Command` remain streaming.
+
+```go
+cmd := box.Command("sh", "-c", "echo hello")
+cmd.Timeout = 10 * time.Second
+cmd.Sync = true
+cmd.MaxOutputBytes = 64 * 1024
+
+res, err := cmd.Exec(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(res.ExitCode, res.Stdout, res.StdoutTruncated)
+```
+
 ### Live Execution Discovery and Recovery
 
 `box.Executions().List(ctx)` returns `[]ExecutionInfo` from the live guest,
@@ -269,15 +303,15 @@ if err != nil {
 fmt.Println(pull.Reference, pull.ConfigDigest, pull.LayerCount)
 ```
 
-| Method | Local runtime | REST runtime |
-|--------|---------------|--------------|
-| `Pull` | Pulls into the cache | `ErrUnsupported`: creating a box pulls |
-| `List` | One row per cached reference | Catalog alias and digest references |
-| `Get` | The cache entries under the name | The catalog entry with its versions |
-| `Remove` | Forgets the name; layers stay | Removes the catalog entry; `ErrInvalidState` while a box can boot from it |
-| `Usage` | `ErrUnsupported` | `ImageUsage{Count, Limit, KnownBytes}` |
-| `CreateAlias` | `ErrUnsupported` | Creates a new alias; existing names conflict |
-| `DeleteAlias` | `ErrUnsupported` | Removes only the named alias |
+| Method        | Local runtime                    | REST runtime                                                              |
+| ------------- | -------------------------------- | ------------------------------------------------------------------------- |
+| `Pull`        | Pulls into the cache             | `ErrUnsupported`: creating a box pulls                                    |
+| `List`        | One row per cached reference     | Catalog alias and digest references                                       |
+| `Get`         | The cache entries under the name | The catalog entry with its versions                                       |
+| `Remove`      | Forgets the name; layers stay    | Removes the catalog entry; `ErrInvalidState` while a box can boot from it |
+| `Usage`       | `ErrUnsupported`                 | `ImageUsage{Count, Limit, KnownBytes}`                                    |
+| `CreateAlias` | `ErrUnsupported`                 | Creates a new alias; existing names conflict                              |
+| `DeleteAlias` | `ErrUnsupported`                 | Removes only the named alias                                              |
 
 `Get` and `Remove` take an image name such as `"docker.io/library/alpine"`. A
 reference with a tag or digest fails with `ErrInvalidArgument`, since a remove
@@ -330,10 +364,10 @@ if err := registries.Remove(ctx, login.ID); err != nil {
 }
 ```
 
-| Method | Returns or fails with |
-|--------|-----------------------|
-| `List` | Every login, oldest first |
-| `Create` | The login; `ErrAlreadyExists` while one is held for the same registry and prefix |
+| Method   | Returns or fails with                                                                                                                             |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `List`   | Every login, oldest first                                                                                                                         |
+| `Create` | The login; `ErrAlreadyExists` while one is held for the same registry and prefix                                                                  |
 | `Remove` | `ErrInvalidState` naming the boxes while one pulls through it; `ErrNotFound` for an unknown id; `ErrInvalidArgument` for an id that is not a UUID |
 
 The password is sent once and never returned: `RegistryCredential` has no
@@ -375,6 +409,32 @@ A macOS REST client can request fractional CPUs from a supporting Linux server.
 Rebuild against the matching C header/library because CPU fields and parameters now use `double`.
 See [fractional CPUs](../../docs/guides/resource-limits.md#fractional-cpus-linux) for validation, cgroup delegation, and REST support.
 
+## Runtime directory mounts (release candidate)
+
+`box.Mount()` exposes `Add`, `Remove`, `List`, and `Get` for a Linux x86_64
+native Box. For a local Box with a custom kernel, use
+`WithExperimentalFeatures("native-vmm", "custom-kernel")`. For REST, `Source` names
+a directory on the server host.
+
+```go
+mount := box.Mount()
+info, err := mount.Add(ctx, boxlite.MountOptions{
+    Source: "/srv/projects/demo", Target: "/workspace", ReadOnly: true,
+})
+```
+
+`Add` returns the mount for that operation: `MountMounted` on a running Box, or
+`MountConfigured` when a stopped Box saves it for its next start. `Get` returns `nil`
+for an absent target, and `Remove` of one fails with an error recognized by `IsNotFound`.
+These calls never start a Box; see the [CLI contract](../../docs/reference/cli/README.md#boxlite-mount)
+for the states and lazy removal.
+
+Cancelling the Go context only ends the wait, so inspect with `Get` or `List` before
+retrying. After `Runtime.Close`, mount calls return `ErrRuntimeClosed` before submission;
+after `Runtime.Shutdown`, they return an error recognized by `IsStopped`.
+
+Use the C SDK library and header shipped with the matching Go SDK version.
+
 ## Service Tunnels
 
 The same route workflow works with local and remote runtimes:
@@ -414,8 +474,7 @@ On a hosted runtime the organization can route a name of its own
   keeps the name.
 
 `Domain` has `Hostname`, `URL` and `Target`; there is no short `Name`.
-`DomainTargetApp` with `App` reserves an App reference; servers currently reject
-App binding with `app_target_not_supported`.
+`DomainTargetApp` with `App` selects a hosted App's main environment.
 
 Each call is one blocking request, like `Network.Tunnel`: `ctx` is checked
 before and after waiting for another call on the same handle. Cancellation

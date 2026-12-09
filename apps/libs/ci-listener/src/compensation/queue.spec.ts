@@ -9,6 +9,7 @@ import { LeaseLost, StateConflict, StateCorrupt, StateDatabase } from '../state/
 import { PostgresStateDatabase, postgresStateTable } from '../state/postgres'
 import { SqliteStateDatabase } from '../state/sqlite'
 import { ExecutionLease, ListenerState } from '../state/store'
+import { ListenerInbox } from '../webhook'
 import { RepositoryScanQueue } from './queue'
 
 for (const backend of ['sqlite', 'postgres'] as const) {
@@ -119,6 +120,62 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       await second.publish(claim, [job()], ['boxlite'])
       expect((await state.read(['notice/1/55']))[0].payload).toMatchObject({ repositoryId: 21 })
       expect(await state.read(['usage/global'])).toEqual([])
+    })
+    it('continues notice pages on another replica and retires only versions still current under its live claim', async () => {
+      await sync()
+      pages = []
+      const claim = await owner()
+      expect(pages.filter((page) => page.prefix.startsWith('notice/'))).toEqual([{ prefix: 'notice/1/', limit: 8 }])
+      const jobs = Array.from({ length: 9 }, (_, i) => ({ ...job(), job: 100 + i }))
+      await queue.publish(claim, jobs, ['boxlite'])
+      expect(claim.notices).toEqual([])
+      await queue.finish(claim, { success: true, intervalMs: 1 })
+      now += 2
+      const nextClaim = (await second.claim('next-scanner'))!
+      const first = nextClaim.notices
+      await second.finish(nextClaim, { success: true, intervalMs: 1 })
+      now += 2
+      const lastClaim = await owner()
+      const last = lastClaim.notices
+      expect(first.map((entry) => entry.job)).toEqual(jobs.slice(0, 8).map((entry) => entry.job))
+      expect(last.map((entry) => entry.job)).toEqual([108])
+      const [unchanged, replaced] = await state.read(first.slice(0, 2).map((entry) => 'notice/1/' + entry.job))
+      const [newer] = await state.commit(main, [
+        { key: replaced.key, expected: replaced.version, payload: replaced.payload },
+      ])
+      const observations = jobs.slice(0, 2).map((job, i) => ({
+        ...job,
+        status: 'completed' as const,
+        noticeVersion: first[i].version,
+      }))
+      await expect(queue.publish(claim, observations, ['boxlite'])).rejects.toBeInstanceOf(LeaseLost)
+      await expect(queue.publish(lastClaim, [{ ...observations[0], run: 999 }], ['boxlite'])).rejects.toBeInstanceOf(
+        StateCorrupt,
+      )
+      await queue.publish(lastClaim, observations, ['boxlite'])
+      expect(await state.read([unchanged.key, replaced.key])).toEqual([newer])
+      await queue.publish(lastClaim, jobs.slice(0, 2), ['boxlite'])
+      expect(await state.read([unchanged.key, replaced.key])).toEqual([newer])
+    })
+    it('keeps a delayed queued scan from restoring a job already completed by webhook', async () => {
+      await sync()
+      const claim = await owner()
+      const queued = job()
+      const hint = {
+        installationId: 1,
+        accountId: 7,
+        repositoryId: queued.repository,
+        job: { id: queued.job, runId: queued.run },
+      }
+      await new ListenerInbox(state).receive({
+        delivery: randomUUID(),
+        digest: 'a'.repeat(64),
+        event: 'workflow_job',
+        hint,
+        observation: { status: 'completed', labels: queued.labels, runner: null },
+      })
+      await queue.publish(claim, [queued], ['boxlite'])
+      expect(await state.read(['notice/1/55'])).toEqual([])
     })
     it('publishes custom resource demand while skipping invalid and conflicting labels', async () => {
       await sync()

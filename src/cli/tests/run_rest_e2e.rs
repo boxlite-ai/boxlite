@@ -64,3 +64,96 @@ fn run_over_rest_streams_output_and_propagates_exit_code() {
     // the server is torn down.
     serve.wait_until_no_boxes();
 }
+
+#[tokio::test]
+async fn outbound_retries_the_same_key_after_the_box_starts() {
+    let token = "synthetic-outbound-retry";
+    let serve = ServeChild::start_with(&["--api-key", token], Some(token));
+    let client = reqwest::Client::new();
+    let base = serve.url();
+    let created: serde_json::Value = client
+        .post(format!("{base}/v1/boxes"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"image": "alpine:latest"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["box_id"].as_str().unwrap();
+    let box_url = format!("{base}/v1/boxes/{id}");
+    let policy_url = format!("{box_url}/network/outbound");
+    let disabled = serde_json::json!({"mode": "disabled", "allow_net": []});
+    let enabled = serde_json::json!({"mode": "enabled", "allow_net": []});
+    let keyed = client
+        .put(&policy_url)
+        .bearer_auth(token)
+        .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+        .json(&disabled);
+    let stopped = keyed.try_clone().unwrap().send().await.unwrap();
+    assert_eq!(stopped.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        stopped.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "invalid_state"
+    );
+
+    client
+        .post(format!("{box_url}/start"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let details = || async {
+        client
+            .get(&box_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let apply = || async {
+        keyed
+            .try_clone()
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(apply().await, disabled);
+    assert_eq!(details().await["network"]["outbound"], disabled);
+
+    client
+        .put(&policy_url)
+        .bearer_auth(token)
+        .json(&enabled)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(apply().await, disabled);
+    assert_eq!(details().await["network"]["outbound"], enabled);
+    client
+        .delete(&box_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}

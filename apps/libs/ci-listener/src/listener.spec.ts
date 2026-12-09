@@ -208,6 +208,21 @@ describe('CI shared Listener orchestration', () => {
     ])
     expect(host.backend).not.toHaveBeenCalled()
   })
+  it("settles an unsupported platform notice without opening a backend or consuming another installation's notice", async () => {
+    await listener.receive(notification(55, 1, 7, 21, 33, ['boxlite', 'windows']))
+    await listener.receive(notification(56, 9))
+    const settled = deferred()
+    const recover = state.recover.bind(state)
+    jest.spyOn(state, 'recover').mockImplementation(async (...args) => {
+      const rows = await recover(...args)
+      if (args[2]?.includes('notice/') && !rows.some((row) => row.key === 'notice/1/55')) settled.resolve()
+      return rows
+    })
+    expect(await state.read(['notice/1/55', 'notice/9/56'])).toHaveLength(2)
+    await runUntil(settled.promise)
+    expect((await state.read(['notice/1/55', 'notice/9/56'])).map((row) => row.key)).toEqual(['notice/9/56'])
+    expect(host.backend).not.toHaveBeenCalled()
+  })
   it('does not turn a notice for another installation into an authorized job', async () => {
     await listener.receive(notification(55, 9))
     const scanned = deferred()
@@ -227,6 +242,8 @@ describe('CI shared Listener orchestration', () => {
       organization: 'other-tenant',
       installation: { ...scope.installation, id: 2 },
     }
+    await listener.receive(notification(55, 2))
+    await listener.receive(notification(56))
     jest.mocked(host.discover).mockResolvedValue({ scopes: [first, scope], completed: [], pending: false, ready: true })
     jest.mocked(host.backend).mockImplementation(async (current) => {
       if (current.binding === first.binding) throw new Error('Scope credentials unavailable')
@@ -284,22 +301,37 @@ describe('CI shared Listener orchestration', () => {
     expect(await journal.used(scope.organization)).toBe(1)
     expect(backend.workers.create).not.toHaveBeenCalled()
   })
-  it('propagates a corrupt scale set registration without polling or provisioning', async () => {
-    const failure = new StateCorrupt()
-    const failed = deferred()
-    const scan = state.scan.bind(state)
-    jest.spyOn(state, 'scan').mockImplementation(async (owner, range) => {
-      if (range.prefix.startsWith('scale-set/')) throw failure
-      return scan(owner, range)
-    })
-    jest.mocked(host.report).mockImplementation((error) => {
-      if (error === failure) failed.resolve()
-    })
-    await runUntil(failed.promise)
-    expect(host.report).not.toHaveBeenCalledWith(failure, 'scope-backend')
-    expect(backend.workers.create).not.toHaveBeenCalled()
-  })
+  it.each(['invalid-scope/boxlite', 'a'.repeat(64) + '/ubuntu-latest'])(
+    'rejects a persisted scale set with an invalid scope or resource label (%s)',
+    async (suffix) => {
+      jest.mocked(host.discover).mockImplementationOnce(async (owner) => {
+        await state.commit(owner, [
+          {
+            key: 'scale-set/' + suffix,
+            expected: null,
+            payload: {
+              name: 'boxlite-' + randomUUID().replaceAll('-', ''),
+              set: 12,
+              assigned: 1,
+              held: 0,
+              pending: [],
+              message: null,
+            },
+          },
+        ])
+        return { scopes: [scope], completed: [], pending: false, ready: true }
+      })
+      const failed = deferred()
+      jest.mocked(host.report).mockImplementation((error, operation) => {
+        if (error instanceof StateCorrupt && operation !== 'scope-backend') failed.resolve()
+      })
+      await runUntil(failed.promise)
+      expect(host.backend).not.toHaveBeenCalled()
+      expect(backend.workers.create).not.toHaveBeenCalled()
+    },
+  )
   it('closes the active scale set backend when discovery removes an idle scope', async () => {
+    await listener.receive(notification())
     const closed = deferred()
     jest.mocked(host.discover).mockImplementation(async () => ({
       scopes: jest.mocked(host.backend).mock.calls.length ? [] : [scope],
@@ -310,6 +342,41 @@ describe('CI shared Listener orchestration', () => {
     jest.mocked(backend.close).mockImplementation(async () => closed.resolve())
     await runUntil(closed.promise)
     expect(backend.close).toHaveBeenCalledTimes(1)
+    expect(backend.workers.create).not.toHaveBeenCalled()
+  })
+  it('closes a revoked scale set and releases its outstanding reservation before retiring the backend', async () => {
+    const journal = new ExecutionJournal(state)
+    const retired = deferred()
+    let controllerSignal: AbortSignal | undefined
+    let usedAtRetirement: number | undefined
+    let reserved = false
+    backend.scaleSetAuthority = async (signal) => {
+      controllerSignal = signal
+      return new Set(['repo'])
+    }
+    jest.mocked(host.discover).mockImplementation(async (owner) => {
+      lease = owner
+      if (controllerSignal && !reserved) {
+        const key = await journal.define(owner, scope)
+        const allocation = await journal.reserve(owner, key, null, testCapacity({ account: 1, tenant: 1 }), {
+          labels: ['boxlite'],
+          scaleSet: 9,
+        })
+        expect(allocation).toBeDefined()
+        reserved = true
+      }
+      return { scopes: reserved ? [] : [scope], completed: [], pending: true, ready: true }
+    })
+    jest.mocked(backend.close).mockImplementation(async () => {
+      if (controllerSignal?.aborted && !abort.signal.aborted) {
+        usedAtRetirement = await journal.used(scope.organization)
+        retired.resolve()
+      }
+    })
+    await listener.receive(notification())
+    await runUntil(retired.promise)
+    expect(reserved).toBe(true)
+    expect(usedAtRetirement).toBe(0)
     expect(backend.workers.create).not.toHaveBeenCalled()
   })
   it('retains an undispatched worker when discovery restores its scope during a drain', async () => {
@@ -447,6 +514,29 @@ describe('CI shared Listener orchestration', () => {
       release.resolve()
       abort.abort()
       await running.catch(() => {})
+    }
+  })
+  it('keeps multiple idle repository scopes cold across scheduler cycles', async () => {
+    const other = structuredClone(scope)
+    if (other.runners.kind !== 'repository') throw new Error('Expected repository scope')
+    other.runners.repository.id = 22
+    other.runners.repository.name = 'another-repo'
+    jest.mocked(host.discover).mockResolvedValue({ scopes: [scope, other], completed: [], pending: false, ready: true })
+    const cycles = deferred()
+    const recover = state.recover.bind(state)
+    let count = 0
+    jest.spyOn(state, 'recover').mockImplementation(async (...args) => {
+      const result = await recover(...args)
+      if (args[2]?.includes('notice/') && ++count === 4) cycles.resolve()
+      return result
+    })
+    const capacity = jest.spyOn(ExecutionJournal.prototype, 'remainingCapacity')
+    try {
+      await runUntil(cycles.promise)
+      expect(host.backend).not.toHaveBeenCalled()
+      expect(capacity).not.toHaveBeenCalled()
+    } finally {
+      capacity.mockRestore()
     }
   })
   it('does not scan idle repositories or refresh the directory on every scheduler tick', async () => {

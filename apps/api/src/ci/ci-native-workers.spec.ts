@@ -1100,7 +1100,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     const locks = { lock: async () => true, unlock: async () => true, getCode: async () => null }
     const handler = new JobStateHandlerService(repository, locks as never, {} as never, {} as never, {} as never)
     const jobRows = db.getRepository(Job)
-    const jobs = new JobService(jobRows, { lpush: jest.fn() } as never, handler)
+    const jobs = new JobService(jobRows, { find: async () => [] } as any, { lpush: jest.fn() } as never, handler)
     const job = await jobs.createJob(null, JobType.DESTROY_BOX, runnerId, ResourceType.BOX, box.box_id)
     const runners = {
       findOneOrFail: async () => {
@@ -1212,7 +1212,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         unlock: async (key: string) => held.delete(key),
       }
       const handler = new JobStateHandlerService(repository, locks as never, {} as never, {} as never, {} as never)
-      const jobs = new JobService(jobRows, { lpush: jest.fn() } as never, handler)
+      const jobs = new JobService(jobRows, { find: async () => [] } as any, { lpush: jest.fn() } as never, handler)
       const failed = await jobs.createJob(null, JobType.DESTROY_BOX, runnerId, ResourceType.BOX, box.box_id)
       await jobRows.save(
         Object.assign(failed, { status: JobStatus.FAILED, completedAt: new Date(), errorMessage: 'timed out' }),

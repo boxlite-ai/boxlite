@@ -19,10 +19,16 @@ Decision:
   environment that applied an earlier, unreleased revision drops its two
   activation triggers and functions, and the `boxHistoryComplete` column, manually;
   otherwise the column's `NOT NULL` makes every upsert fail.
-- After `BoxRepository.insert`, `update` or `updateWhere` commits, the repository
-  compares the previous and committed Box. In its own short transaction it sets
-  a one-second `lock_timeout`, then upserts the row with `GREATEST`, updating only
-  when a value advances. An organization without a recorded Box has no row.
+- After `BoxRepository.insert`, `update`, `updateWhere` or `requestDestroy`
+  commits, the repository compares the previous and committed Box. Asynchronous
+  mode buffers the result for one second, keeps each organization's maxima, and
+  flushes pending organizations in ID order and chunks of at most 1000. Each
+  chunk uses one multi-row upsert in a short transaction. A foreign-key failure
+  from a deleted organization falls back to individual writes for that chunk so
+  other organizations still commit. Synchronous mode
+  performs the same upsert for one organization immediately. Each transaction
+  sets a one-second `lock_timeout`; `GREATEST` updates only when a value advances.
+  An organization without a recorded Box has no row.
 - A later review removed `boxHistoryComplete`. Updates are best effort, so the flag
   never proved a complete history; consumers compare organization creation with
   the tracking start instead.
@@ -46,18 +52,21 @@ unless deletion was requested, and both cleanup crons delete only such Boxes
 (`apps/api/src/box/services/box.service.ts`, `cleanupDestroyedBoxes`,
 `cleanupStaleErrorBoxes`).
 
-| Situation | Result |
-| --- | --- |
-| Facts row locked | The Box commits; the follow-up waits at most one second (`lock_timeout`), then is logged and dropped. |
-| Box transaction rolls back | No facts update runs. |
-| Concurrent or late updates | Read Committed rechecks `WHERE` on the newest row; times never regress. |
-| Update fails, or the process exits after commit | That advance is lost and logged; the Box result stands. |
-| Organization deleted | The foreign key rejects the upsert; facts are not recreated. |
-| Raw SQL, or instances on the previous revision | Not recorded; the next recorded event creates any missing row. |
+| Situation                                      | Result                                                                                                                                  |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Facts row locked                               | The Box commits; the follow-up waits at most one second per attempt (`lock_timeout`), then is logged and dropped after bounded retries. |
+| Box transaction rolls back                     | No facts update runs.                                                                                                                   |
+| Concurrent or late updates                     | Read Committed rechecks `WHERE` on the newest row; times never regress.                                                                 |
+| Final update attempt fails                     | The affected advances are lost and logged; the Box result stands.                                                                       |
+| Process exits after commit but before flushing | Unflushed advances are lost; the Box result stands.                                                                                     |
+| Organization deleted                           | The foreign key rejects the upsert; facts are not recreated.                                                                            |
+| Raw SQL, or instances on the previous revision | Not recorded; the next recorded event creates any missing row.                                                                          |
 
-There is no retry, outbox or backlog. A lost advance is repaired only by a later
-event of the same kind for that organization. A null time therefore means none
-was recorded, not proof of inactivity.
+There is no durable outbox. Bounded retries recover transient flush failures;
+a final failure or process exit before flushing drops the affected advances.
+A lost advance is repaired only by a later event of the same kind for that
+organization. A null time therefore means none was recorded, not proof of
+inactivity.
 
 [Row-level locks §13.3.2](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
 are released at transaction end, which is why the trigger serialized Box commits.
@@ -80,8 +89,8 @@ Rejected alternatives:
 - `EventEmitter` listeners: `updateWhere` emits before commit, and payloads lack
   the previous desired state.
 - A Redis buffer like `BoxActivityService` adds a dependency with the same loss window.
-- A stage flag: without triggers the cost is one primary-key `UPDATE` per
-  lifecycle event, and a disabled period would silently miss events.
+- A stage flag: a disabled period would silently miss events, including those
+  not repaired by a different kind of later activity.
 
 Rollout and rollback:
 

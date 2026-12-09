@@ -374,7 +374,9 @@ env=[
 ### `volumes: List[Tuple | Dict]`
 
 Volume mounts. A tuple is always a host bind; a dict takes either
-`managed_volume` (a volume's id or name) or `host_path`, never both.
+`managed_volume` (a volume's id or name) or `host_path`, never both. A managed
+dict may add `sub_path` to select a relative directory and uses the typed mount
+contract.
 
 **Format:** `(host_path, guest_path[, read_only])` - `read_only` is a bool, default `False`.
 
@@ -391,6 +393,14 @@ volumes=[
 
     # Home directory mount
     (os.path.expanduser("~/Documents"), "/mnt/docs", True),
+
+    # One directory in a managed volume
+    {
+        "managed_volume": "workspace",
+        "guest_path": "/workspace",
+        "read_only": True,
+        "sub_path": "team/backend",
+    },
 ]
 ```
 
@@ -399,6 +409,7 @@ volumes=[
 - Host path must exist before box creation
 - Guest path is created automatically if missing
 - Changes to `rw` mounts are visible on host immediately
+- `sub_path` requires `typed_mounts_enabled`; an empty value is rejected
 
 ### `ports: List[Tuple[int, int, str]]`
 

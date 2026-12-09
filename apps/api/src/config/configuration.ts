@@ -9,6 +9,7 @@ import { parseFilestoreInstances } from './filestore-instances'
 import { checkpointConfig } from './checkpoint-config'
 import { customDomainConfig } from './custom-domain-config'
 import { secretServerConfig } from './secret-server-config'
+import { cloudAppConfig } from './cloud-app-config'
 
 /**
  * A whole number at least 1, or a hard failure.
@@ -622,6 +623,7 @@ const configuration = {
   turnstile: turnstileConfig(),
   checkpoint: checkpointConfig(),
   customDomains: customDomainConfig(),
+  cloudApps: cloudAppConfig(),
   production: process.env.NODE_ENV === 'production',
   version: process.env.VERSION || '0.0.0-dev',
   environment: process.env.ENVIRONMENT,
@@ -656,6 +658,11 @@ const configuration = {
     apiKey: process.env.POSTHOG_API_KEY,
     host: process.env.POSTHOG_HOST,
     environment: process.env.POSTHOG_ENVIRONMENT,
+    consentBacklogLimit: requiredCount(
+      process.env.POSTHOG_CONSENT_BACKLOG_LIMIT,
+      1000,
+      'POSTHOG_CONSENT_BACKLOG_LIMIT',
+    ),
   },
   oidc: {
     clientId: process.env.OIDC_CLIENT_ID || process.env.OID_CLIENT_ID,
@@ -712,6 +719,12 @@ const configuration = {
     // Which object store backs volume buckets. Must match the runner's
     // VOLUME_STORAGE_BACKEND: the API creates the bucket the runner mounts.
     storageBackend: process.env.VOLUME_STORAGE_BACKEND || 's3',
+    // Rollout switches for the cloud mount-option API surface. They default
+    // off so an API deployed before its Runner fleet does not advertise
+    // readOnly/typed mounts. Turn them on per environment after the fleet is
+    // ready; the same values gate create admission below.
+    readOnlyEnabled: process.env.VOLUME_READ_ONLY_ENABLED === 'true',
+    typedMountsEnabled: process.env.TYPED_MOUNTS_ENABLED === 'true',
     // Filestore is a GCP deployment feature. The deployment turns it off on
     // other clouds; local APIs default to enabled so an explicit instance list
     // keeps working without hosted deployment metadata.
@@ -899,6 +912,10 @@ const configuration = {
         ? parseInt(process.env.RATE_LIMIT_BOX_LIFECYCLE_LIMIT, 10)
         : undefined,
     },
+    boxUsage: {
+      ttl: process.env.RATE_LIMIT_BOX_USAGE_TTL ? parseInt(process.env.RATE_LIMIT_BOX_USAGE_TTL, 10) : undefined,
+      limit: process.env.RATE_LIMIT_BOX_USAGE_LIMIT ? parseInt(process.env.RATE_LIMIT_BOX_USAGE_LIMIT, 10) : undefined,
+    },
   },
   log: {
     console: {
@@ -929,6 +946,12 @@ const configuration = {
     validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10', 10),
     userCacheTtlSeconds: parseInt(process.env.API_KEY_USER_CACHE_TTL_SECONDS || '60', 10),
   },
+  runnerAuthCache: {
+    enabled: process.env.ENABLE_RUNNER_AUTH_CACHE !== 'false',
+  },
+  apiModuleCache: {
+    enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
+  },
   runnerHealthTimeout: parseInt(process.env.RUNNER_HEALTH_TIMEOUT_SECONDS || '3', 10),
   warmPool: {
     candidateLimit: parseInt(process.env.WARM_POOL_CANDIDATE_LIMIT || '300', 10),
@@ -954,6 +977,7 @@ const configuration = {
   },
   boxMigration: boxMigrationConfig(),
   boxSync: {
+    organizationActivityAsync: process.env.BOX_ORGANIZATION_ACTIVITY_ASYNC !== 'false',
     // How long a claimed startup job may sit without completing before a
     // runner reporting the box as started is allowed to close it out. This is
     // a backstop for a lost job-completion callback, not a fast path: raise it

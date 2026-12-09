@@ -10,9 +10,33 @@ import {
   ImageAddressError,
   RELEASE_VERSION,
   releaseTagFor,
+  releaseImageDigests,
   resolveRegistry,
 } from '../src/address.ts'
-import { BuildConfigError, onlyArtifact, parseBuildConfig, registryFor } from '../src/config.ts'
+import {
+  BuildConfigError,
+  deploymentArtifacts,
+  onlyArtifact,
+  parseBuildConfig,
+  registryFor,
+} from '../src/config.ts'
+
+test('the deployment image set requires Secret Server in each deployment stage', () => {
+  const base = readFileSync(new URL('../../mstage.env.json', import.meta.url), 'utf8')
+  const stages = readFileSync(new URL('../../.mstage.config.example.json', import.meta.url), 'utf8')
+  const aws = parseBuildConfig({ base, stages, basePath: '/repo/mstage.env.json', stagePath: '/repo/stages.json' })
+  for (const stage of ['dev', 'prod']) {
+    assert.equal(deploymentArtifacts(aws, stage).artifacts['secret-server'], undefined, 'AWS ' + stage)
+  }
+  const config = { ...aws, stages: Object.fromEntries(['dev', 'stage', 'prod'].map(stage => [stage, aws.stages.dev2!])) }
+  for (const stage of ['dev', 'stage', 'prod']) {
+    assert.equal(
+      deploymentArtifacts(config, stage).artifacts['secret-server']?.dockerfile,
+      'apps/secret-server/Dockerfile',
+    )
+  }
+  assert.equal(deploymentArtifacts(config, 'preview').artifacts['secret-server'], undefined)
+})
 
 const SCAN = { blockOn: ['CRITICAL', 'HIGH'], timeoutSeconds: 300 }
 
@@ -401,4 +425,19 @@ test('a release build and a commit build of one commit never share an address', 
     addressFor({ config, registry: dev, artifact: 'api', tag: SHA }),
     addressFor({ config, registry: dev, artifact: 'api', tag: releaseTagFor({ version: VERSION, sha: SHA }) }),
   )
+})
+
+test('release addresses bind each cloud image to its own digest at the exact version and SHA', () => {
+  const config = onArtifactRegistry()
+  const sha = 'a'.repeat(40)
+  const tag = releaseTagFor({version:'v1.2.3', sha})
+  const images = { api: 'sha256:' + 'b'.repeat(64), console: 'sha256:' + 'c'.repeat(64) }
+  const json = (overrides: object = {}) => JSON.stringify({tag:'v1.2.3',sha,images,...overrides})
+  const digests = releaseImageDigests(json(),tag)
+  const registry = resolveRegistry({config,stage:'dev',region:'us-central1',project:'boxlite-fixture'})
+  const addresses = addressesFor({config,registry,tag,digests})
+  for (const [artifact, digest] of Object.entries(images)) assert.ok(addresses[artifact]?.endsWith('@'+digest))
+  assert.throws(()=>releaseImageDigests(json({sha:'d'.repeat(40)}),tag))
+  assert.throws(()=>releaseImageDigests(json({images:{api:null}}),tag))
+  assert.throws(()=>addressesFor({config,registry,tag,digests:{api:images.api}}))
 })

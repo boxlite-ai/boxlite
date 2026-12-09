@@ -9,7 +9,8 @@ export type OutboundPending = {
 }
 
 export type OutboundControlRecord = {
-  version: 1
+  /** Version 2 reserves the final, overflow entry for restoration. */
+  version: 1 | 2
   revision: string
   pending?: OutboundPending
   earlier?: OutboundPending[]

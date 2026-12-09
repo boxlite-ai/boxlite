@@ -9,16 +9,17 @@ import { RunnerOutboundControl } from '../runner-adapter/outbound-control'
 function fixture(runner: unknown = { id: 'runner1', apiUrl: 'http://runner.test', apiKey: 'synthetic-key' }) {
   const service = Object.create(BoxService.prototype) as BoxService
   const locked = { id: 'box1', runnerId: 'runner1' }
+  const manager = { findOneBy: jest.fn() }
   const boxRepository = {
     replaceOutbound: jest.fn(async (_id, _org, policy, control) => {
-      await (await control(locked)).replace('initial', { revision: 'candidate-b', policy })
+      await (await control(locked, manager)).replace('initial', { revision: 'candidate-b', policy })
       return locked
     }),
   }
   const runnerService = { findOne: jest.fn().mockResolvedValue(runner) }
   Object.assign(service, { boxRepository, runnerService })
   jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue({ id: 'box1' } as any)
-  return { service, boxRepository, runnerService }
+  return { service, boxRepository, runnerService, manager }
 }
 
 describe('BoxService outbound policy replacement', () => {
@@ -26,14 +27,14 @@ describe('BoxService outbound policy replacement', () => {
 
   it('resolves the name and applies the policy through the box runner', async () => {
     const send = jest.spyOn(RunnerOutboundControl.prototype, 'replace').mockResolvedValue('applied')
-    const { service, boxRepository, runnerService } = fixture()
+    const { service, boxRepository, runnerService, manager } = fixture()
     const policy = { mode: 'enabled' as const, allow_net: ['*.example.com'] }
 
     await service.setOutboundNetwork('mybox', policy, 'org1')
 
     expect(service.findOneByIdOrName).toHaveBeenCalledWith('mybox', 'org1')
     expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', policy, expect.any(Function))
-    expect(runnerService.findOne).toHaveBeenCalledWith('runner1')
+    expect(runnerService.findOne).toHaveBeenCalledWith('runner1', manager)
     expect(send).toHaveBeenCalledWith('initial', { revision: 'candidate-b', policy })
   })
 

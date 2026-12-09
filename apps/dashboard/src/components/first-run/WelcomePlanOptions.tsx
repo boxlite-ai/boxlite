@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { AsciiButton } from '@/components/ascii'
+import { planTierIndex } from '@/components/billing/planBenefits'
 import { RoutePath } from '@/enums/RoutePath'
 import { useOwnerPlanQuery, useOwnerTrialEligibilityQuery } from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
@@ -39,6 +40,7 @@ export default function WelcomePlanOptions() {
       </h2>
       <ul className="mt-4 space-y-2">
         {plans.map((plan) => {
+          const tier = planTierIndex(plan.name)
           const duration = trialDuration(offers?.find((offer) => offer.name === plan.name))
           return (
             <li
@@ -54,6 +56,7 @@ export default function WelcomePlanOptions() {
               </div>
               <AsciiButton
                 size="sm"
+                data-console-action={tier === 1 ? 'choose_starter_click' : tier === 2 ? 'choose_team_click' : undefined}
                 onClick={() =>
                   navigate(generatePath(RoutePath.BILLING_PLAN_CHANGE, { planId: plan.id }), {
                     state: { welcomeSubscription },

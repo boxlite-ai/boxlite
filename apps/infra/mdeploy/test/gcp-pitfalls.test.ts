@@ -305,7 +305,11 @@ test('the runner unit names the project a bare secret id is resolved against', (
    * one travels in the same block for the same reason.
    */
   const source = sourceOf('runners')
-  assert.match(source, /gcloud secrets versions access "\$version" --secret="\$secret"/, 'the wrapper no longer fetches by id')
+  assert.match(
+    source,
+    /gcloud secrets versions access "\$version" --secret="\$secret"/,
+    'the wrapper no longer fetches by id',
+  )
   assert.match(source, /CLOUDSDK_CORE_PROJECT: project/, 'so the unit must name the project it resolves against')
 })
 
@@ -326,7 +330,7 @@ test('the runner is told to mount with the tool its host was actually given', ()
    * every box that asks for a volume fails on a missing executable.
    */
   const source = sourceOf('runners')
-  assert.match(source, /apt-get install -y gcsfuse/, 'the host is not given gcsfuse')
+  assert.match(source, /apt_with_lock_retry install -y gcsfuse/, 'the host is not given gcsfuse')
   assert.match(source, /const VOLUME_BACKEND = 'gcs'/, 'the backend this cloud mounts with is not named')
   assert.match(source, /VOLUME_STORAGE_BACKEND: VOLUME_BACKEND/, 'the runner is not told to use it')
   /*
@@ -648,7 +652,11 @@ test('the regional certificate is named after the authorization it is issued aga
   // And the provider keys it that way rather than on the host.
   const source = sourceOf('api')
   assert.match(source, /const internalAuthorizationName = internalAuthorizationNameFor\(/)
-  assert.match(source, /name: internalAuthorizationName,/, 'the authorization must use the name the certificate keys on')
+  assert.match(
+    source,
+    /name: internalAuthorizationName,/,
+    'the authorization must use the name the certificate keys on',
+  )
   assert.match(source, /key: internalAuthorizationName,/, 'the certificate must be keyed on the authorization')
 })
 
@@ -727,7 +735,11 @@ test('the telemetry database admits both of its callers, because both egress fro
   // range the runner and ClickHouse rules admit.
   for (const module of ['api', 'collector', 'runners', 'clickhouse', 'edge', 'registry-proxy']) {
     const reads = (sourceOf(module).match(/placement\.egressSubnetwork/g) ?? []).length
-    assert.equal(reads, module === 'api' || module === 'collector' ? 1 : 0, `${module} reads egressSubnetwork ${reads}x`)
+    assert.equal(
+      reads,
+      module === 'api' || module === 'collector' ? 1 : 0,
+      `${module} reads egressSubnetwork ${reads}x`,
+    )
   }
 
   /*
@@ -987,6 +999,28 @@ test('a host that cannot be told the new control-plane name is converged to it',
    */
   const source = sourceOf('runners')
   assert.match(source, /id: 'runner-unit-env'/, 'nothing converges the unit environment')
+  assert.match(source, /id: 'converge-unit-environment'/, 'nothing converges the unit environment')
+  assert.doesNotMatch(
+    source,
+    /id: 'runner-thp'/,
+    'THP must live inside the unit-env resource group rather than as an independent policy',
+  )
+  assert.match(source, /id: 'configure-thp'/, 'nothing converges host THP policy')
+  assert.match(
+    source,
+    /const thpOptIn = \$resolve\(\[request\.environment\.BOXLITE_RUNNER_ENV \?\? ''\]\)\.apply\(\(\[runnerEnv\]\) =>\s*isThpOptInEnabled\(/,
+    'THP step ordering must derive inside apply on resolved BOXLITE_RUNNER_ENV for KRUN_USE_THP === "1"',
+  )
+  assert.match(
+    source,
+    /const enrolledResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep, swapBinaryStep\] : \[environmentStep, swapBinaryStep, thpStep\],?\s*\)/,
+    'enrolled policy must gate KRUN_USE_THP=1 activation without blocking opt-out or upgrades',
+  )
+  assert.match(
+    source,
+    /const unitEnvResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep\] : \[environmentStep, thpStep\],?\s*\)/,
+    'runner-unit-env must gate KRUN_USE_THP=1 activation without blocking opt-out',
+  )
   assert.match(source, /renderUnitEnvironmentPolicyScripts/)
 
   /*
@@ -1298,7 +1332,11 @@ test('the proxy is a GKE Deployment and no VM proxy host remains', () => {
 
   const cluster = sourceOf('cluster')
   assert.match(cluster, /new gcp\.container\.Cluster\(/)
-  assert.match(cluster, /resourceLabels: \{ stage: \$app\.stage \}/, 'the cluster needs its environment discovery label')
+  assert.match(
+    cluster,
+    /resourceLabels: \{ stage: \$app\.stage \}/,
+    'the cluster needs its environment discovery label',
+  )
   // Autopilot owns the nodes, so there is no pool of ours to assert — the
   // guarantee moved to the flag that makes Google provision them.
   assert.match(cluster, /enableAutopilot: true/)
@@ -1390,11 +1428,7 @@ test('the proxy key reaches the container as a Secret this stack writes', () => 
   assert.match(source, /stringData: \{ \[PROXY_API_KEY\]: \$util\.secret\(apiKeyPayload\) \}/)
   assert.match(source, /delete plainEnvironment\[PROXY_API_KEY\]/, 'the key must not reach the plain environment')
   assert.match(source, /valueFrom: \{ secretKeyRef: \{ name: PROXY_API_KEY_SECRET, key: PROXY_API_KEY \} \}/)
-  assert.equal(
-    /secretObjects: \[/.test(source),
-    false,
-    'the sync this provider ignores must not come back',
-  )
+  assert.equal(/secretObjects: \[/.test(source), false, 'the sync this provider ignores must not come back')
   assert.equal(
     /SecretProviderClass|secrets-store-gke\.csi\.k8s\.io/.test(source),
     false,
@@ -1433,7 +1467,13 @@ test('a zone GKE has not created a NEG in yet is skipped, and nothing else is', 
    * endpoints, leaving a short backend with every resource green.
    */
   const name = 'boxlite-app-dev-proxy'
-  assert.equal(isMissingNeg(new Error(`The resource 'projects/p/zones/us-east5-c/networkEndpointGroups/${name}' was not found`), name), true)
+  assert.equal(
+    isMissingNeg(
+      new Error(`The resource 'projects/p/zones/us-east5-c/networkEndpointGroups/${name}' was not found`),
+      name,
+    ),
+    true,
+  )
   assert.equal(isMissingNeg(new Error(`googleapi: Error 404: not found: ${name}, notFound`), name), true)
   /*
    * The bare two-word form, which is what the *invoke* path answers with and
@@ -1447,9 +1487,15 @@ test('a zone GKE has not created a NEG in yet is skipped, and nothing else is', 
     true,
   )
   // Another resource's absence says nothing about this one.
-  assert.equal(isMissingNeg(new Error("The resource 'projects/p/zones/us-east5-c/instances/other' was not found"), name), false)
+  assert.equal(
+    isMissingNeg(new Error("The resource 'projects/p/zones/us-east5-c/instances/other' was not found"), name),
+    false,
+  )
   // And a failure that is not an absence stays fatal.
-  assert.equal(isMissingNeg(new Error(`Error 403: Required 'compute.networkEndpointGroups.get' on ${name}`), name), false)
+  assert.equal(
+    isMissingNeg(new Error(`Error 403: Required 'compute.networkEndpointGroups.get' on ${name}`), name),
+    false,
+  )
   assert.equal(isMissingNeg(new Error(`Error 429: Quota exceeded for ${name}`), name), false)
 
   const source = sourceOf('edge')
@@ -1497,10 +1543,7 @@ test('the workload identity binding waits for the cluster whose pool it names', 
    * than merely somewhere in the file, so the match may not cross into the
    * next `new gcp.` construction.
    */
-  assert.match(
-    sourceOf('edge'),
-    /'ProxyWorkloadIdentity',(?:(?!new gcp\.)[\s\S])*?\{ dependsOn: host\.ready \}/,
-  )
+  assert.match(sourceOf('edge'), /'ProxyWorkloadIdentity',(?:(?!new gcp\.)[\s\S])*?\{ dependsOn: host\.ready \}/)
 })
 
 test('the standalone NEG exists before the old load balancer backend is switched', () => {
@@ -1528,7 +1571,10 @@ test('GKE Pod addresses, not the workload GSA, are admitted to runners', () => {
   assert.match(edge, /new gcp\.compute\.Firewall\('ProxyToRunnerFirewall'/)
   assert.match(edge, /sourceRanges: \[GKE_POD_CIDR\]/)
   assert.match(edge, /targetServiceAccounts: \[runnerServiceAccount\]/)
-  assert.equal(/sourceServiceAccounts: \[accounts\.api\.email, accounts\.proxy\.email\]/.test(sourceOf('network')), false)
+  assert.equal(
+    /sourceServiceAccounts: \[accounts\.api\.email, accounts\.proxy\.email\]/.test(sourceOf('network')),
+    false,
+  )
 })
 
 // ── what an alarm watches ───────────────────────────────────────────────────
@@ -1624,7 +1670,11 @@ test('run.app answers privately, through Private Google Access', () => {
   // The addresses only answer through the network if the subnets the callers
   // leave from have Private Google Access; both do, and both must keep it.
   const withGoogleAccess = (source.match(/privateIpGoogleAccess: true,/g) ?? []).length
-  assert.equal(withGoogleAccess, 2, 'the workload subnet and the Cloud Run egress subnet both need Private Google Access')
+  assert.equal(
+    withGoogleAccess,
+    2,
+    'the workload subnet and the Cloud Run egress subnet both need Private Google Access',
+  )
 
   // And workloads wait for the records, or one that starts early resolves the
   // public address and keeps it for as long as its resolver caches it.
@@ -1887,7 +1937,7 @@ test('the API can write registry passwords and cannot read one back', () => {
   assert.match(
     sourceOf('registry-credentials'),
     /resource\.name\.startsWith\("projects\/\$\{projectNumber\}\/secrets\/\$\{REGISTRY_SECRET_PREFIX\}"\)/,
-    'the condition no longer bounds the grant to the credentials\' secrets',
+    "the condition no longer bounds the grant to the credentials' secrets",
   )
 })
 
@@ -1922,13 +1972,7 @@ test('the registry proxy can read registry passwords and write none', () => {
   assert.match(grants[0], /condition: registryCredentials\.binding\.condition,/, 'the read is not bounded')
 })
 
-test('the proxy, the API and the runner read the same registries and the same host', () => {
-  /*
-   * Said four times: here, in the proxy's config, in the API's fallback, and
-   * in the runner's config. The stack writes both variables, so the defaults
-   * matter where it writes nothing — a local stack — and a mismatch there is a
-   * login the API accepts for a registry the proxy then refuses.
-   */
+test('the proxy has stable anonymous defaults and the API and runner agree on the proxy host variable', () => {
   const service = fileURLToPath(new URL('../../../image-service/', import.meta.url))
   const api = fileURLToPath(new URL('../../../api/src/', import.meta.url))
   const runner = fileURLToPath(new URL('../../../runner/', import.meta.url))
@@ -1939,13 +1983,6 @@ test('the proxy, the API and the runner read the same registries and the same ho
   )
   assert.equal(proxyDefault?.[1], REGISTRY_PROXY_UPSTREAM_HOSTS.join(','))
   const apiProxy = readFileSync(`${api}registry/utils/registry-proxy.util.ts`, 'utf8')
-  assert.match(apiProxy, new RegExp(`'${REGISTRY_PROXY_UPSTREAM_HOSTS_VARIABLE}'`))
-  // However the formatter wraps the array: the same hosts, in the same order.
-  const fallback = apiProxy.match(/FALLBACK_CREDENTIALED_HOSTS = \[([^\]]*)\]/)
-  assert.deepEqual(
-    [...(fallback?.[1] ?? '').matchAll(/'([^']*)'/g)].map((quoted) => quoted[1]),
-    REGISTRY_PROXY_UPSTREAM_HOSTS,
-  )
   assert.match(apiProxy, new RegExp(`'${REGISTRY_PROXY_HOST_VARIABLE}'`))
   assert.match(
     readFileSync(`${runner}cmd/runner/config/config.go`, 'utf8'),

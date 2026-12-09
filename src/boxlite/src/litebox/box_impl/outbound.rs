@@ -1,6 +1,7 @@
 //! Runtime ownership of revision publication and durable pending attempts.
 
 use super::*;
+use crate::net::constants::OUTBOUND_REQUIRES_RUNNING;
 use crate::net::{
     OutboundApplicationState, OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement,
     OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
@@ -298,9 +299,7 @@ impl BoxImpl {
         write: OutboundWrite<'_>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
-            return Err(BoxliteError::InvalidState(
-                "outbound policy updates require a running box".into(),
-            ));
+            return Err(BoxliteError::InvalidState(OUTBOUND_REQUIRES_RUNNING.into()));
         }
         let (state, mut stored) = self.runtime.box_manager.outbound_state(&self.config.id)?;
         let process = OutboundProcess::running(&state);
@@ -384,6 +383,9 @@ impl BoxImpl {
                 "requested outbound policy exceeds gvproxy's replacement body limit".into(),
             ));
         }
+        let mut can_restore_locally = matches!(&write, OutboundWrite::Complete)
+            && observed.application_state == OutboundApplicationState::Confirmed
+            && observed.snapshot == previous;
         let fence_pending = control.attempts().any(|attempt| attempt.fence);
         let outstanding = control
             .attempts()
@@ -423,6 +425,13 @@ impl BoxImpl {
                     process,
                 )
                 .await?;
+            can_restore_locally = can_restore_locally
+                && observed.application_state == OutboundApplicationState::Confirmed
+                && (observed.snapshot.policy == previous.policy
+                    || previous
+                        .policy
+                        .equivalent_gvproxy_policy()
+                        .is_ok_and(|policy| policy == observed.snapshot.policy));
             stored = Some(control.clone());
         }
 
@@ -466,6 +475,11 @@ impl BoxImpl {
             std::future::pending::<()>().await;
         }
         if let Err(error) = self.confirm_outbound(applied) {
+            if !can_restore_locally {
+                return Err(BoxliteError::InvalidState(format!(
+                    "outbound persistence failed ({error}); application is uncertain"
+                )));
+            }
             return self
                 .restore_outbound(backend, previous, applied, control, process, error)
                 .await;
@@ -487,6 +501,16 @@ impl BoxImpl {
             if !bounded_retry || attempt.expected != observed.revision {
                 return Err(BoxliteError::InvalidState(
                     "outbound capacity fence is unresolved; read back its revision or restart the Box".into(),
+                ));
+            }
+            if attempt.candidate.policy != *requested
+                && !observed
+                    .policy
+                    .equivalent_gvproxy_policy()
+                    .is_ok_and(|policy| policy == attempt.candidate.policy)
+            {
+                return Err(BoxliteError::InvalidState(
+                    "outbound capacity fence holds a different policy; read back its revision or restart the Box".into(),
                 ));
             }
             attempt.replacement()?

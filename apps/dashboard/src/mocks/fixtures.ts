@@ -93,12 +93,12 @@ export function buildMockConfig(billingApiUrl: string): BoxliteConfiguration {
   }
 }
 
+const mockQuery = new URLSearchParams(globalThis.location?.search)
+
 export const MOCK_ORGANIZATION: Organization = {
   id: MOCK_ORGANIZATION_ID,
-  name:
-    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('preview') === 'trial-onboarding'
-      ? 'Personal workspace'
-      : 'Mock Org',
+  appHostingPermissions: mockQuery.get('appHosting') === 'restricted' ? [] : ['read:apps', 'write:apps', 'delete:apps'],
+  name: mockQuery.get('preview') === 'trial-onboarding' ? 'Personal workspace' : 'Mock Org',
   createdBy: MOCK_USER.sub,
   isDefaultForAuthenticatedUser: true,
   personal: true,
@@ -238,7 +238,7 @@ export const MOCK_BOXES: Box[] = [
 ]
 
 // Opt-in fleet fixtures survive reloads without changing the default small account.
-if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('preview') === 'fleet') {
+if (mockQuery.get('preview') === 'fleet') {
   for (let index = 0; index < 7; index++) {
     const running = index < 4
     MOCK_BOXES.push(
@@ -267,6 +267,7 @@ export const MOCK_PAGINATED_BOXES: PaginatedBoxes = {
 function buildVolume(overrides: Partial<VolumeDto> & Pick<VolumeDto, 'id' | 'name' | 'state'>): VolumeDto {
   return {
     organizationId: MOCK_ORGANIZATION_ID,
+    storageBackend: 'standard',
     createdAt: daysAgo(31),
     updatedAt: now,
     lastUsedAt: undefined,
@@ -304,6 +305,15 @@ export const MOCK_VOLUMES: VolumeDto[] = [
     lastUsedAt: daysAgo(31),
   }),
   buildVolume({
+    id: 'vol-k5l6m7n8',
+    name: 'shared-training-data',
+    state: VolumeState.READY,
+    createdAt: daysAgo(3),
+    lastUsedAt: hoursAgo(1),
+    storageBackend: 'performance',
+    instance: 'boxlite-dev-shared',
+  }),
+  buildVolume({
     id: 'vol-m3n4o5p6',
     name: 'tmp-debug',
     state: VolumeState.PENDING_DELETE,
@@ -337,6 +347,7 @@ export const MOCK_VOLUME_USAGE: Record<string, { boxId: string; boxName: string;
     { boxId: 'mock-box-stopped', boxName: 'batch-worker', mountPath: '/models' },
   ],
   'vol-e5f6g7h8': [{ boxId: 'mock-box-running', boxName: 'web-api', mountPath: '/data' }],
+  'vol-k5l6m7n8': [{ boxId: 'mock-box-running', boxName: 'web-api', mountPath: '/training' }],
 }
 
 // --- Billing history depth -------------------------------------------------

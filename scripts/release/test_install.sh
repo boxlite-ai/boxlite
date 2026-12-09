@@ -35,7 +35,7 @@ if [ -n "${BOXLITE_INSTALL_TEMPLATE-}" ]; then
   # Validate a pre-rendered install.sh (the release job's dist/install.sh).
   cp "$BOXLITE_INSTALL_TEMPLATE" "$tmp/install.sh"
 else
-  # Render the template the way build-runtime.yml does, with fake values.
+  # Render the template the way package-runtime.yml does, with fake values.
   sed \
     -e 's|__VERSION__|v0.0.0-test|g' \
     -e 's|__SHA_AARCH64_APPLE_DARWIN__|0000000000000000000000000000000000000000000000000000000000000000|g' \
@@ -89,7 +89,7 @@ fi
 # (b) and (c) are structural YAML tests, not behavioral runs, because we
 # cannot invoke actions/attest-build-provenance locally.
 #-----------------------------------------------------------------------------
-workflow="${repo_root}/.github/workflows/build-runtime.yml"
+workflow="${repo_root}/.github/workflows/package-runtime.yml"
 
 # (a) Sidecar generation is reachable: produce install.sh.sha256 from our
 #     rendered install.sh the same way the workflow would, and verify it.
@@ -106,10 +106,13 @@ fi
   exit 1
 }
 
-# Structural test: the workflow must produce install.sh.sha256 as part of
-# the per-file sidecar step (either via glob or explicit invocation).
-if ! grep -E 'install\.sh\.sha256|install\.sh"' "$workflow" >/dev/null; then
-  echo "FAIL: build-runtime.yml does not generate install.sh.sha256" >&2
+# Match the command that writes the installer sidecar.
+if ! awk '
+  /^      - name: Generate install\.sh\.sha256 sidecar$/ { in_block = 1; next }
+  in_block && /^      - / { exit }
+  in_block { print }
+' "$workflow" | grep -Eq '^[[:space:]]+sha256sum install\.sh > install\.sh\.sha256[[:space:]]*$'; then
+  echo "FAIL: package-runtime.yml does not generate install.sh.sha256" >&2
   exit 1
 fi
 
@@ -135,14 +138,14 @@ if ! awk '
   exit 1
 fi
 
-# Structural test: release upload must ship install.sh.sha256 too, otherwise
-# the sidecar exists in CI but never reaches the release page.
+# The complete runtime distribution, including the verified installer sidecar,
+# must enter the candidate that acceptance and publication share.
 if ! awk '
-  /^      - name: Upload to release/ { in_block = 1; next }
+  /^      - name: Stage release files/ { in_block = 1; next }
   in_block && /^      - name: / { exit }
   in_block { print }
-' "$workflow" | grep -E 'dist/install\.sh\.sha256' >/dev/null; then
-  echo "FAIL: release upload does not include dist/install.sh.sha256" >&2
+' "$workflow" | grep -Eq '^          path: dist/$'; then
+  echo "FAIL: runtime distribution does not stage the verified dist directory" >&2
   exit 1
 fi
 

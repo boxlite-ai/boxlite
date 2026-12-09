@@ -43,6 +43,10 @@ Cloud stages deliver process settings through
 
 ---
 
+## SSH authentication evidence
+
+Runner builds use the Go build tag `boxlite_runner` to subscribe to accepted SSH authentications through a private native bridge. Each observation carries a stable event ID and timestamp. Collection uses an existing guest session and never boots a box.
+
 ## Regenerating the runner client
 
 With Java 11 or newer available, run `make generate:runner-client` from the
@@ -172,7 +176,12 @@ the in-process TTL caches under `pkg/cache/`.
    - `BoxSyncService.StartSyncProcess` — every 10 s, list local
      boxes, ask the API for boxes still marked STARTED upstream,
      and push any state mismatch to the API. One-way: **local state is
-     authoritative**, the API is the replica being corrected.
+     authoritative**, the API is the replica being corrected. One
+     exception: a box the API already shows STARTED is never told
+     `creating` — a configured-but-never-booted local record folds
+     into Creating, and reporting it stale would walk the box
+     backwards and raise a false pending that blocks destroy. Real
+     runtime exits (stopped, error) still push through.
    - `metrics.Collector.Start` — periodic CPU and allocation sampling
      for the `/info` and `/metrics` endpoints (see _Metrics_).
    - `healthcheck.Service.Start` and `poller.Service.Start` — only if
@@ -181,9 +190,10 @@ the in-process TTL caches under `pkg/cache/`.
 4. **`api.ApiServer.Start`** registers routes and binds the HTTP
    listener. Synchronous; blocks the main goroutine until SIGTERM.
 
-On `SIGTERM` the API server is given 5 s to drain (`Shutdown`), the
-context cancels, every background loop returns, and `boxlite.Client.Close()`
-tears down the Rust runtime.
+On `SIGTERM` or interrupt, the runner stops v2 job intake and status reporting, requests a
+graceful VM shutdown and gives the HTTP server 5 s to drain. The outstanding
+job poll can finish during that shutdown. At process exit the root context is
+canceled and the BoxLite client closes the runtime.
 
 ---
 
@@ -195,17 +205,17 @@ Path prefix: `/boxes`. Every endpoint here is a thin controller that
 calls into `r.Boxlite` (the Go SDK / Rust core). State transitions and
 crash handling live in the runtime, not the runner.
 
-| Method | Path | Controller | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/boxes` | `Create` | Allocate box, pull/use artifact, return runtime version |
-| `POST` | `/boxes/:id/start` | `Start` | Boot a stopped box (optional auth token + metadata) |
-| `POST` | `/boxes/:id/stop` | `Stop` | Graceful or `force` shutdown |
-| `POST` | `/boxes/:id/destroy` | `Destroy` | Tear down completely |
-| `POST` | `/boxes/:id/recover` | `Recover` | Bring an `error` box back via a named strategy |
-| `POST` | `/boxes/:id/is-recoverable` | `IsRecoverable` | Static check against `common.IsRecoverable(reason)` |
+| Method | Path                          | Controller              | Purpose                                                          |
+| ------ | ----------------------------- | ----------------------- | ---------------------------------------------------------------- |
+| `POST` | `/boxes`                      | `Create`                | Allocate box, pull/use artifact, return runtime version          |
+| `POST` | `/boxes/:id/start`            | `Start`                 | Boot a stopped box (optional auth token + metadata)              |
+| `POST` | `/boxes/:id/stop`             | `Stop`                  | Graceful or `force` shutdown                                     |
+| `POST` | `/boxes/:id/destroy`          | `Destroy`               | Tear down completely                                             |
+| `POST` | `/boxes/:id/recover`          | `Recover`               | Bring an `error` box back via a named strategy                   |
+| `POST` | `/boxes/:id/is-recoverable`   | `IsRecoverable`         | Static check against `common.IsRecoverable(reason)`              |
 | `POST` | `/boxes/:id/network-settings` | `UpdateNetworkSettings` | Set the outbound policy (`outboundEnabled` / `outboundAllowNet`) |
-| `POST` | `/boxes/:id/backup` | `CreateBackup` | Kick off async backup; updates `BackupInfoCache` |
-| `GET` | `/boxes/:id` | `Info` | Combined state + backup state + runtime version |
+| `POST` | `/boxes/:id/backup`           | `CreateBackup`          | Kick off async backup; updates `BackupInfoCache`                 |
+| `GET`  | `/boxes/:id`                  | `Info`                  | Combined state + backup state + runtime version                  |
 
 `Create` and `Recover` take the outbound network policy as
 `outboundEnabled` and an `outboundAllowNet` entry list. `outboundEnabled` is
@@ -234,16 +244,16 @@ sidecar**: the controller returns `202`, a goroutine runs the operation,
 and the result is recorded in `ArtifactErrorCache` keyed by artifact ref
 (or destination ref if pull is mirroring).
 
-| Method | Path | Controller | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/artifacts/pull` | `PullArtifact` | Mirror image; optional push to destination registry |
-| `POST` | `/artifacts/build` | `BuildArtifact` | Build from Dockerfile + context hashes |
-| `GET` | `/artifacts/exists` | `ArtifactExists` | Yes/no local cache check |
-| `GET` | `/artifacts/info` | `GetArtifactInfo` | Size, entrypoint, hash — `422` if error cached |
-| `POST` | `/artifacts/remove` | `RemoveArtifact` | Delete local image + clear error cache |
-| `POST` | `/artifacts/tag` | `TagImage` | Re-tag existing local image (deprecated) |
-| `POST` | `/artifacts/inspect` | `InspectArtifactInRegistry` | Remote digest + size lookup |
-| `GET` | `/artifacts/logs` | `GetBuildLogs` | Tail build log file; `follow=true` polls until image exists |
+| Method | Path                 | Controller                  | Purpose                                                     |
+| ------ | -------------------- | --------------------------- | ----------------------------------------------------------- |
+| `POST` | `/artifacts/pull`    | `PullArtifact`              | Mirror image; optional push to destination registry         |
+| `POST` | `/artifacts/build`   | `BuildArtifact`             | Build from Dockerfile + context hashes                      |
+| `GET`  | `/artifacts/exists`  | `ArtifactExists`            | Yes/no local cache check                                    |
+| `GET`  | `/artifacts/info`    | `GetArtifactInfo`           | Size, entrypoint, hash — `422` if error cached              |
+| `POST` | `/artifacts/remove`  | `RemoveArtifact`            | Delete local image + clear error cache                      |
+| `POST` | `/artifacts/tag`     | `TagImage`                  | Re-tag existing local image (deprecated)                    |
+| `POST` | `/artifacts/inspect` | `InspectArtifactInRegistry` | Remote digest + size lookup                                 |
+| `GET`  | `/artifacts/logs`    | `GetBuildLogs`              | Tail build log file; `follow=true` polls until image exists |
 
 **Why a separate error cache.** Pull/build are decoupled from the
 request, so clients can't see failures via the HTTP response. They poll
@@ -265,15 +275,15 @@ a long-lived bidirectional stdio channel between an SDK client and a
 process inside a VM. The endpoints below split create / status / kill
 (REST, idempotent) from stdio (`/attach` WebSocket, stateful).
 
-| Method | Path | Controller | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `exec` | `BoxliteExec` | Create execution; returns `{execution_id}` |
-| `GET` | `executions` | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
-| `GET` | `executions/:id/attach` | `BoxliteExecAttach` | WebSocket upgrade; bidirectional stdio + control |
-| `GET` | `executions/:id` | `BoxliteGetExecution` | Status (`running` / `completed`, `exit_code` when done) |
-| `POST` | `executions/:id/signal` | `BoxliteExecSignal` | Send a cooperative signal (whitelist) |
-| `POST` | `executions/:id/resize` | `BoxliteExecResize` | Resize TTY (cols, rows) — TTY-only |
-| `DELETE` | `executions/:id` | `BoxliteExecKill` | Atomic kill + evict |
+| Method   | Path                    | Controller              | Purpose                                                         |
+| -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
+| `POST`   | `exec`                  | `BoxliteExec`           | Async execution (`201 {execution_id}`) or synchronous (`sync: true` → `200 SyncExecResponse`) |
+| `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
+| `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
+| `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
+| `POST`   | `executions/:id/signal` | `BoxliteExecSignal`     | Send a cooperative signal (whitelist)                           |
+| `POST`   | `executions/:id/resize` | `BoxliteExecResize`     | Resize TTY (cols, rows) — TTY-only                              |
+| `DELETE` | `executions/:id`        | `BoxliteExecKill`       | Atomic kill + evict                                             |
 
 Inventory returns the guest's real `execution_id`, `argv`, `started_at` (Unix
 milliseconds), `tty`, and `is_main_session`. Status, signal, resize, kill, and
@@ -296,7 +306,8 @@ handle. Indentation = "calls".
 ```
 pkg/api/controllers/boxlite_exec.go
 ├─ BoxliteExec(ctx)                           POST /exec
-│  └─ ExecManager.Start(ctx, bx, ...)         spawns process + Wait goroutine
+│  ├─ (sync: false / default)                 ExecManager.Start(ctx, bx, ...) → 201 {execution_id}
+│  └─ (sync: true)                            validateSyncExec → Go SDK Cmd{Sync: true}.Exec → 200 SyncExecResponse (bypasses ExecManager)
 ├─ BoxliteGetExecution(ctx)                   GET /executions/:id (status)
 │  └─ ExecManager.Resolve(ctx, bx, id, boxID)  recover control; select on Done
 ├─ BoxliteExecKill(ctx)                       DELETE /executions/:id
@@ -338,6 +349,49 @@ pkg/boxlite/exec_manager.go
 ├─ execHandle (interface)                     Signal | Kill | ResizeTTY | Wait | Close
 └─ sdkExec (struct)                           adapter → *boxlite.Execution (FFI to Rust)
 ```
+
+When `POST /exec` sets `"sync": true`, `BoxliteExec` bypasses `ExecManager` and
+stream broadcasters altogether: it validates `command` (non-empty), `tty: false`,
+`stdin == nil`, `timeout_seconds` (`0.1`–`300.0`, default `30s`), and
+`max_output_bytes` (`1024`–`10485760`, default `1048576`) up front (`400`
+`InvalidArgumentError`), then executes `bx.Command(...)` with `Cmd{Sync: true}`
+directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
+signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
+`TimeoutError` (`timeout`), stopped boxes return `409` `StoppedError` (`stopped`),
+invalid-state boxes return `409` `InvalidStateError` (`invalid_state`), missing
+boxes return `404` `NotFoundError` (`not_found`), and all other SDK error codes
+map via the standard OpenAPI `ErrorModel` (`respondCopyError`, e.g., `400`
+`InvalidArgumentError`, `503` `UpstreamUnavailableError`, `500` `InternalError`).
+
+#### Timing spans
+
+The runner emits OpenTelemetry spans at the real job and SDK seams, without adding
+success-path logs or per-output-frame telemetry:
+
+| Span | Start → end | Attributes |
+| --- | --- | --- |
+| `job` | Accepted job execution → completion report returns | `job.id`, `job.type`, `box_id` for box jobs |
+| `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
+| `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
+| `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
+| `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
+| `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
+| `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
+| `box.exec.start_execution` | Immediately around `Box.StartExecution`, not map registration | `box_id`, `execution_id` |
+| `box.exec.ws_resolve` | Attach execution lookup/adoption → resolution outcome | `box_id`, `execution_id` |
+| `box.exec.ws_accept` | Single-attach claim and WebSocket Upgrade → 101 or rejection | `box_id`, `execution_id` |
+| `box.exec.attach_output` | Immediately around the SDK output-reader attach | `box_id`, `execution_id` |
+| `box.exec.wait` | Execution `Wait` start → process exit/error | `box_id`, `execution_id`, `exit_code` |
+| `box.exec.exit_frame` | Exit JSON write start → WebSocket write outcome | `box_id`, `execution_id`, `exit_code` |
+
+`job` is the parent of job execution and `update_job_status`. `backend.Create` remains under `execute_CREATE_BOX`; only secret resolution uses the shorter `job.prepare` context. The `Wait` goroutine uses a
+context explicitly captured from `StartExecution`, so returning the execution ID does not
+detach its lifetime from the trace. `box.exec.wait` measures process completion; the API's
+`box.exec.http` histogram measures execution acceptance through the API response finishing,
+not command completion. Job execution failures set span error status without copying runner error text into attributes
+or events; the existing log and status report retain the detail, with the trace ID available for correlation. No Rust/VMM change
+or new metric reader is required: durations come from the existing tracing pipeline and
+are stored in `otel_traces` when the collector exports to ClickHouse.
 
 #### Execution lifecycle
 
@@ -430,7 +484,7 @@ Notable properties:
   intermediary's idle timeout (CloudFront default 30 s, ALB 60 s,
   Heroku 55 s).
 - **The close is a handshake.** RFC 6455 §5.5.1 lets an endpoint drop the
-  TCP connection only once a Close has been both sent *and received*, so
+  TCP connection only once a Close has been both sent _and received_, so
   after its own the server waits for the client's — or for the client to
   drop the socket — bounded at 5 s. Dropping it unilaterally strands any
   intermediary still relaying the `101`, which an external load balancer
@@ -465,7 +519,11 @@ The session-end line carries `boxId`, `execId`, `reason`, the first
 error's text, the client's Close status code when there was one, how long
 the socket was up, per-stream replayed / sent / dropped bytes, whether the
 exit frame was sent, whether the exec had finished, and how many sessions
-the exec has had. `reason` is one of:
+the exec has had. On `exec_done`, a normal peer Close (1000) paired with a
+successfully sent exit frame produces no `firstError` or `clientCloseCode`.
+A client Close that ends a running exec still includes its close details.
+
+`reason` is one of:
 
 | Reason | Meaning |
 | --- | --- |
@@ -494,13 +552,13 @@ Completed recovered sessions still use the same retention period. All three
 timers for manager-started executions are independently configurable via
 environment variables.
 
-| Trigger | Action | Default | Env var |
-| --- | --- | --- | --- |
-| Age since `created` > cap | atomic kill + evict | 24 h | `BOXLITE_MAX_SESSION_LIFETIME` |
-| `Done` fired ≥ 5 min ago | evict (no signal) | 5 min | (not configurable) |
-| `!Connected` and idle > grace | SIGHUP | 5 min | `BOXLITE_RECONNECT_GRACE` |
-| After SIGHUP, idle > shutdown grace | SIGTERM | 30 s | `BOXLITE_SHUTDOWN_GRACE` |
-| After SIGTERM, idle > shutdown grace | SIGKILL + evict | 30 s | `BOXLITE_SHUTDOWN_GRACE` |
+| Trigger                              | Action              | Default | Env var                        |
+| ------------------------------------ | ------------------- | ------- | ------------------------------ |
+| Age since `created` > cap            | atomic kill + evict | 24 h    | `BOXLITE_MAX_SESSION_LIFETIME` |
+| `Done` fired ≥ 5 min ago             | evict (no signal)   | 5 min   | (not configurable)             |
+| `!Connected` and idle > grace        | SIGHUP              | 5 min   | `BOXLITE_RECONNECT_GRACE`      |
+| After SIGHUP, idle > shutdown grace  | SIGTERM             | 30 s    | `BOXLITE_SHUTDOWN_GRACE`       |
+| After SIGTERM, idle > shutdown grace | SIGKILL + evict     | 30 s    | `BOXLITE_SHUTDOWN_GRACE`       |
 
 Reattaching inside the reconnect grace resets `SignaledHUP` and
 `SignaledTERM` so a subsequent disconnect starts a fresh clock.
@@ -518,8 +576,8 @@ warning and falls through to `Kill()` immediately. Exercised in
 `DELETE /executions/:id` instead; the signal endpoint _needs_ the
 atomic kill+evict that DELETE provides.
 
-| Allowed | Rejected with 400 |
-| --- | --- |
+| Allowed                                                                           | Rejected with 400                                            |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------ |
 | 1 (HUP), 2 (INT), 3 (QUIT), 6 (ABRT), 10 (USR1), 12 (USR2), 15 (TERM), 28 (WINCH) | 9 (KILL), 17/19/23 (STOP variants), 18 (CONT), anything else |
 
 STOP/CONT are rejected because they bypass PTY line discipline (so a
@@ -557,11 +615,11 @@ durations, and network counters. All values come from
 
 ### 6. Runner info + Prometheus
 
-| Method | Path | Controller | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/` | `HealthCheck` | Liveness + version (public) |
-| `GET` | `/info` | `RunnerInfo` | Host metrics + service health + version |
-| `GET` | `/metrics` | promhttp | Prometheus scrape endpoint |
+| Method | Path       | Controller    | Purpose                                 |
+| ------ | ---------- | ------------- | --------------------------------------- |
+| `GET`  | `/`        | `HealthCheck` | Liveness + version (public)             |
+| `GET`  | `/info`    | `RunnerInfo`  | Host metrics + service health + version |
+| `GET`  | `/metrics` | promhttp      | Prometheus scrape endpoint              |
 
 `/info` combines:
 
@@ -577,12 +635,12 @@ the counters maintained in `pkg/common/` (operation counts, etc.).
 
 ### 7. Guest SSH
 
-| Method | Path | Controller | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/v1/boxes/:boxId/ssh` | `BoxliteSSHConfigure` | Strict `SshConfig` parse → one `SSH().Configure` on a running box |
-| `POST` | `/v1/boxes/:boxId/ssh/enable` | `BoxliteSSHEnable` | Enable saved configuration on a running box; otherwise `409` |
-| `GET` | `/v1/boxes/:boxId/ssh` | `BoxliteSSHStatus` | `SshStatus`; stopped boxes answer disabled from persisted state |
-| `DELETE` | `/v1/boxes/:boxId/ssh` | `BoxliteSSHDisable` | Disable on a running box; otherwise `409`. Repeatable while running; never boots |
+| Method   | Path                          | Controller            | Purpose                                                                          |
+| -------- | ----------------------------- | --------------------- | -------------------------------------------------------------------------------- |
+| `POST`   | `/v1/boxes/:boxId/ssh`        | `BoxliteSSHConfigure` | Strict `SshConfig` parse → one `SSH().Configure` on a running box                |
+| `POST`   | `/v1/boxes/:boxId/ssh/enable` | `BoxliteSSHEnable`    | Enable saved configuration on a running box; otherwise `409`                     |
+| `GET`    | `/v1/boxes/:boxId/ssh`        | `BoxliteSSHStatus`    | `SshStatus`; stopped boxes answer disabled from persisted state                  |
+| `DELETE` | `/v1/boxes/:boxId/ssh`        | `BoxliteSSHDisable`   | Disable on a running box; otherwise `409`. Repeatable while running; never boots |
 
 - **Running-state checks.** Configure on a box observed as not running answers
   `409 invalid_state`; the API resumes a box first when its policy allows. The
@@ -901,6 +959,18 @@ long-polls `JobsAPI.PollJobs` with `(timeout, limit)`. HTTP `408`
 returns are treated as "no work yet" (normal long-poll behavior); any
 other error backs off 5 s and retries.
 
+A long poll commits a claim before returning its response. During an orderly
+restart, the retiring runner lets an outstanding poll finish and leaves any
+batch received after intake closed in `IN_PROGRESS` for the replacement's
+startup scan. Jobs already running can finish locally, but the runner stops
+sending both `COMPLETED` and `FAILED` and cancels status requests and retries.
+The API keeps any result it already accepted. A job still in `IN_PROGRESS`
+can run again, even if its earlier attempt completed the local operation.
+
+With the default 30 s poll, an idle restart may wait for the remainder of that
+poll. The wait ends 45 s after the stop signal and overlaps VM and HTTP shutdown.
+A forced kill, transport error or expired deadline can still leave a late claim.
+
 Each job is dispatched to a goroutine and handled in
 [`pkg/runner/v2/executor/executor.go`](pkg/runner/v2/executor/executor.go).
 Supported job types:
@@ -921,15 +991,81 @@ This is the production path. The HTTP routes under `/boxes/` and
 `/artifacts/` exist for direct/SDK use; v2 turns those into pull-based
 job execution.
 
+#### Secret credentials on CREATE_BOX
+
+When a v2 job carries `secretCredential: {token, expiresAt}`, its secret
+definitions must omit `value` entirely. The runner obtains a GCP instance
+identity token with `format=full` and audience equal to `SECRET_SERVER_URL`,
+then posts the credential to `/internal/v1/secrets/fetch` using the identity token
+in both `Authorization: Bearer` and `X-Boxlite-Runner-Identity`.
+`BOXLITE_RUNNER_ATTESTOR` defaults to `gcp_iit`; other modes are unsupported.
+
+The response must match the box ID and exactly the requested secret names.
+Its values, hosts, headers and placeholders replace the job's definitions.
+The runner reads at most 8 MiB of response JSON plus one byte to detect
+oversize responses, matching the Secret Server's 8 MiB success limit.
+Metadata retrieval and fetch share a five-second deadline. A freshly polled
+job makes at most one fetch request, without redirects or retries. A lost
+response may have consumed the credential. Retrieval and subsequent create
+failures are non-recoverable, and this MVP has no credential reissue.
+
+On startup, an in-progress credential job can only reopen an existing local
+box, skipping identity and secret retrieval. If the box is absent, the runner
+reports failure and asks the caller to submit a new create request. This
+also applies if the previous process exited before dispatch. If the target
+disappears before the runner opens it, the job fails without creating a
+replacement. The original create job's `skipStart` option controls whether
+the existing box is started. Replay uses the box's persisted runtime configuration
+without comparing its privilege mode to the job payload.
+
+Deploy the Jobs API with `afterId` support before upgrading the Runner.
+Startup scans `GET /jobs?status=IN_PROGRESS` in ascending UUID order,
+starting with the nil UUID and continuing after the last ID in each batch.
+A timeout that removes an earlier job cannot shift the next batch. After
+collecting the IDs, Runner reads each job again and dispatches it only if it
+still exists and is in progress. Transient read errors retry until shutdown.
+The status read and execution are separate operations. A timeout that occurs
+after the final read can still race with execution.
+
+Jobs without credentials retain inline values, and START_BOX continues using
+runtime-local secrets. Direct HTTP create/recover still require inline values.
+
+Credential-free v2 jobs pass inline secrets to backend validation without extra
+name or value restrictions. Empty names, duplicate names and empty values retain
+their existing semantics; host and header validation remains in the backend.
+Credential-bearing jobs require unique, nonempty names to match fetched secrets.
+If the replay lookup confirms the box is absent, the runner removes the volume
+ownership record written during preparation and reclaims Filestore mounts only
+after checking under the instance lock that no other box references them. Other lookup errors preserve
+the record because the box may still exist. The backend error wraps the lookup cause;
+credential job status retains its sanitized error. For a fetch that returns HTTP
+503, job status preserves the Secret Server code `store_unavailable` for storage
+failures and `attestation_unavailable` for identity verifier outages.
+
+Configure an HTTPS `SECRET_SERVER_URL`; HTTP is accepted only for loopback test
+services. Credentials, identity tokens and returned secret content stay out of
+errors, job status and logs. The runner releases its job payload after execution;
+API terminal-state credential cleanup is owned by the API credential lifecycle.
+This releases references and does not promise memory zeroization.
+
+`make test:apps:runner FILTER='Secret|Credential|RequireExisting'` exercises fake
+metadata/Secret Server boundaries and the existing-box lookup through the Go SDK without a VM.
+The credential tests also verify that missing lookup capability, missing fetch
+configuration, empty instance identity and unsupported configured attestors stop
+creation before dispatching a credential. Collect runner coverage with
+`make test:apps:runner GOTEST_FILTER='-covermode=atomic -coverpkg=./... -coverprofile=/tmp/runner-coverage.out'`.
+
 ### Portable archive storage
 
 The [checkpoint design](https://github.com/boxlite-ai/boxlite/issues/2367)
 defines the capture, transfer and recovery contracts; the transfer helper alone
 does not provide target recovery ownership.
 
-Checkpoint creation requires an idle, stopped source; running and transitional
-sources are refused without stopping them. The runner rechecks `stopped` while
-holding the source operation lease, so a concurrent start cannot race export.
+`EXPORT_CHECKPOINT` accepts an optional `kind`: `disk` (the default when omitted)
+requires a stopped source, and `full` requires a running source and native support
+for exporting memory. The runner checks the state under the source operation
+lease; it does not start or stop the source to make it eligible. The runner does
+not yet advertise the `memory_checkpoint` capability.
 
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never
@@ -939,7 +1075,11 @@ operation lease, so a later source start can proceed independently.
 
 Each capture uses `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/<export-job-id>/`.
 Its record pins the image digest that built the source disk, archive size,
-SHA-256 and object URI. Redelivery reuses that capture; it never substitutes a
+SHA-256 and object URI. The result carries `kind` when supplied, and for `full`
+it also carries `memorySizeBytes` from the archive manifest (a nonnegative
+integer, including zero). Disk results omit `memorySizeBytes`. Pass the export
+result unchanged to `UPLOAD_CHECKPOINT`; upload returns the same metadata.
+Redelivery reuses that capture; it never substitutes a
 fresh source export if the published file is missing or corrupt. Fixed lock
 files serialize duplicate deliveries across processes sharing the work directory.
 
@@ -960,14 +1100,20 @@ policy; native runtime has no checkpoint-specific archive preparer.
 
 `IMPORT_CHECKPOINT` downloads and verifies SHA-256, imports a candidate under an
 operation-specific native name, publishes its public-to-native identity mapping,
-and only then removes the predecessor. Import failures retain the original Box.
+and only then removes the predecessor. The candidate must be `stopped` with PID
+zero; recovery requires a `stopped` or `failed` predecessor with PID zero.
+Import failures retain the original Box. The request's `archive` carries the
+upload result, including `kind` and `memorySizeBytes` for a full checkpoint. An
+optional request-level `kind` must match `archive.kind` (which defaults to `disk`
+when omitted).
 
 Runner streams the archive to a temporary plain tar, changing only the first
 manifest member's pinned image and six platform environment keys. It copies
-the remaining tar bytes unchanged, preserving GNU sparse members. It performs
-no separate disk validation or startup preflight; the existing native import
-owns archive extraction and validation. This adds one stream read and temporary
-write, without extracting disk files or recompressing them.
+the remaining tar bytes unchanged, preserving GNU sparse members and full
+checkpoint memory data. The manifest's `memory_checkpoint` metadata is retained.
+Runner performs no separate disk validation or startup preflight; the existing
+native import owns archive extraction and validation. This adds one stream read
+and temporary write, without extracting disk files or recompressing them.
 
 The download and adapted tar stay owned until native import finishes. The
 request carries a stable operation and monotonically increasing target sequence,
@@ -1044,42 +1190,42 @@ the API, which matches everything infra provisions today.
 All routes are gated by `Bearer <BOXLITE_RUNNER_TOKEN>` except `/` and
 the Swagger UI (development only).
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/` | Health check (public) |
-| `GET` | `/info` | Runner metrics + service health |
-| `GET` | `/metrics` | Prometheus scrape |
-| `POST` | `/boxes` | Create box |
-| `GET` | `/boxes/:id` | Box info (state + backup state + runtime version) |
-| `POST` | `/boxes/:id/start` | Start |
-| `POST` | `/boxes/:id/stop` | Stop (graceful or `force`) |
-| `POST` | `/boxes/:id/destroy` | Destroy |
-| `POST` | `/boxes/:id/backup` | Async backup |
-| `POST` | `/boxes/:id/recover` | Recover from error state |
-| `POST` | `/boxes/:id/is-recoverable` | Check whether an error reason is recoverable |
-| `POST` | `/boxes/:id/network-settings` | Update the outbound policy |
-| `POST` | `/artifacts/pull` | Async pull (mirror + optional push) |
-| `POST` | `/artifacts/build` | Async build |
-| `GET` | `/artifacts/exists` | Local existence check |
-| `GET` | `/artifacts/info` | Image info; `422` if cached error |
-| `POST` | `/artifacts/remove` | Delete image + clear error cache |
-| `POST` | `/artifacts/tag` | Re-tag (deprecated) |
-| `POST` | `/artifacts/inspect` | Remote digest + size |
-| `GET` | `/artifacts/logs` | Stream build log (`follow=true` polls until image exists) |
-| `POST` | `/v1/boxes/:boxId/exec` | Create execution |
-| `GET` | `/v1/boxes/:boxId/executions` | Live guest inventory (including main), without booting |
-| `GET` | `/v1/boxes/:boxId/executions/:execId` | Execution status |
-| `DELETE` | `/v1/boxes/:boxId/executions/:execId` | Kill + evict |
-| `GET` | `/v1/boxes/:boxId/executions/:execId/attach` | WebSocket stdio + control |
-| `POST` | `/v1/boxes/:boxId/executions/:execId/signal` | Cooperative signal (whitelist) |
-| `POST` | `/v1/boxes/:boxId/executions/:execId/resize` | Resize TTY |
-| `PUT` | `/v1/boxes/:boxId/files?path=<dest>` | Upload tar |
-| `GET` | `/v1/boxes/:boxId/files?path=<src>` | Download tar |
-| `GET` | `/v1/boxes/:boxId/metrics` | Per-box metrics |
-| `POST` | `/v1/boxes/:boxId/ssh` | Configure guest SSH once; running boxes only |
-| `POST` | `/v1/boxes/:boxId/ssh/enable` | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots |
-| `GET` | `/v1/boxes/:boxId/ssh` | Guest SSH status; never boots |
-| `DELETE` | `/v1/boxes/:boxId/ssh` | Disable guest SSH on a running box; otherwise `409`; never boots |
+| Method   | Path                                         | Purpose                                                                             |
+| -------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `GET`    | `/`                                          | Health check (public)                                                               |
+| `GET`    | `/info`                                      | Runner metrics + service health                                                     |
+| `GET`    | `/metrics`                                   | Prometheus scrape                                                                   |
+| `POST`   | `/boxes`                                     | Create box                                                                          |
+| `GET`    | `/boxes/:id`                                 | Box info (state + backup state + runtime version)                                   |
+| `POST`   | `/boxes/:id/start`                           | Start                                                                               |
+| `POST`   | `/boxes/:id/stop`                            | Stop (graceful or `force`)                                                          |
+| `POST`   | `/boxes/:id/destroy`                         | Destroy                                                                             |
+| `POST`   | `/boxes/:id/backup`                          | Async backup                                                                        |
+| `POST`   | `/boxes/:id/recover`                         | Recover from error state                                                            |
+| `POST`   | `/boxes/:id/is-recoverable`                  | Check whether an error reason is recoverable                                        |
+| `POST`   | `/boxes/:id/network-settings`                | Update the outbound policy                                                          |
+| `POST`   | `/artifacts/pull`                            | Async pull (mirror + optional push)                                                 |
+| `POST`   | `/artifacts/build`                           | Async build                                                                         |
+| `GET`    | `/artifacts/exists`                          | Local existence check                                                               |
+| `GET`    | `/artifacts/info`                            | Image info; `422` if cached error                                                   |
+| `POST`   | `/artifacts/remove`                          | Delete image + clear error cache                                                    |
+| `POST`   | `/artifacts/tag`                             | Re-tag (deprecated)                                                                 |
+| `POST`   | `/artifacts/inspect`                         | Remote digest + size                                                                |
+| `GET`    | `/artifacts/logs`                            | Stream build log (`follow=true` polls until image exists)                           |
+| `POST`   | `/v1/boxes/:boxId/exec`                      | Create async execution (`201`) or run synchronous execution with `sync: true` (`200`) |
+| `GET`    | `/v1/boxes/:boxId/executions`                | Live guest inventory (including main), without booting                              |
+| `GET`    | `/v1/boxes/:boxId/executions/:execId`        | Execution status                                                                    |
+| `DELETE` | `/v1/boxes/:boxId/executions/:execId`        | Kill + evict                                                                        |
+| `GET`    | `/v1/boxes/:boxId/executions/:execId/attach` | WebSocket stdio + control                                                           |
+| `POST`   | `/v1/boxes/:boxId/executions/:execId/signal` | Cooperative signal (whitelist)                                                      |
+| `POST`   | `/v1/boxes/:boxId/executions/:execId/resize` | Resize TTY                                                                          |
+| `PUT`    | `/v1/boxes/:boxId/files?path=<dest>`         | Upload tar                                                                          |
+| `GET`    | `/v1/boxes/:boxId/files?path=<src>`          | Download tar                                                                        |
+| `GET`    | `/v1/boxes/:boxId/metrics`                   | Per-box metrics                                                                     |
+| `POST`   | `/v1/boxes/:boxId/ssh`                       | Configure guest SSH once; running boxes only                                        |
+| `POST`   | `/v1/boxes/:boxId/ssh/enable`                | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots |
+| `GET`    | `/v1/boxes/:boxId/ssh`                       | Guest SSH status; never boots                                                       |
+| `DELETE` | `/v1/boxes/:boxId/ssh`                       | Disable guest SSH on a running box; otherwise `409`; never boots                    |
 
 ---
 
@@ -1198,3 +1344,26 @@ Omission retains the one-core default; explicit zero, non-finite values, and exc
 The HTTP and v2 job paths preserve the number through the Go SDK; recovery validates it before destroying the old Box.
 Fractional Linux allocations use the Runtime's cgroup quota and rounded-up guest topology, with its existing best-effort membership behavior.
 Upgrade all Runners and matching native libraries before enabling fractional creation in the API, including migration destinations.
+
+## Cloud feature usage
+
+SSH usage collection is disabled by default. Set `BOXLITE_SSH_USAGE_ENABLED=true` to enable
+collection and reporting at Runner startup. The setting applies only to usage telemetry.
+
+The Go adapter is built with the `boxlite_runner` tag. Its private C reader calls
+the hidden Rust method `SshHandle::runner_watch_usage()` and receives a stream of `SshUsageBatch` values.
+
+BoxSync supplies its initial local inventory and subsequent successful snapshots. Runner opens one gRPC subscription per running Cloud box, using its public name for reporting. Repeated snapshots reuse the stream while the native ID, PID and start time match.
+
+The guest first sends buffered authentications and then wakes the stream when new evidence arrives. For example, with 64 idle boxes, 64 subscriptions wait without timed SSH reads. Guest memory holds up to 128 pending events; overflow, contention, a disconnected drain or guest exit can lose evidence.
+
+Subscriptions reconnect with bounded exponential backoff. A guest that lacks the streaming RPC is skipped for that run. The local SDK never uploads analytics automatically.
+
+Runner cancels streams on inventory removal, run replacement and shutdown.
+If a native ID reappears while its reader is closing, the replacement waits for that reader to return.
+Runner accepts a final batch from the retiring reader when the latest snapshot identifies the same run.
+
+The shared reporter uses the existing API URL and Runner token. It enqueues locally without waiting,
+then sends batches over its own HTTP transport. Full queues drop observations; shutdown cancels collection
+before closing the native client. Invalid reporter configuration disables telemetry without stopping Runner.
+See [collection, loss boundaries and query semantics](../api/README.md#cloud-feature-use-evidence).

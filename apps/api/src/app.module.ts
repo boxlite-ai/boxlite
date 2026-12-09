@@ -8,6 +8,7 @@ import { Module, NestModule, MiddlewareConsumer, RequestMethod, ExecutionContext
 import { VersionHeaderMiddleware } from './common/middleware/version-header.middleware'
 import { FailedAuthRateLimitMiddleware } from './common/middleware/failed-auth-rate-limit.middleware'
 import { AppService } from './app.service'
+import { DatabaseTelemetry } from './common/utils/database-telemetry'
 import { UserModule } from './user/user.module'
 import { TypeOrmModule } from '@nestjs/typeorm'
 import { BoxModule } from './box/box.module'
@@ -34,6 +35,8 @@ import { MaintenanceMiddleware } from './common/middleware/maintenance.middlewar
 import { AuditModule } from './audit/audit.module'
 import { HealthModule } from './health/health.module'
 import { StatusSyncModule } from './status-sync/status-sync.module'
+import { AnalyticsService } from './analytics/services/analytics.service'
+import { OpenFeature } from '@openfeature/server-sdk'
 import { OpenFeatureModule } from '@openfeature/nestjs-sdk'
 import { OpenFeaturePostHogProvider } from './common/providers/openfeature-posthog.provider'
 import { LoggerModule } from 'nestjs-pino'
@@ -47,9 +50,11 @@ import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
 import { MigrationDataSource } from './migrations/migration-data-source'
+import { CloudAppModule } from './cloud-app/cloud-app.module'
 
 @Module({
   imports: [
+    CloudAppModule,
     LoggerModule.forRootAsync({
       useFactory: (configService: TypedConfigService) => {
         const logConfig = configService.get('log')
@@ -157,6 +162,7 @@ import { MigrationDataSource } from './migrations/migration-data-source'
           { name: 'authenticated', config: rateLimit.authenticated },
           { name: 'box-create', config: rateLimit.boxCreate },
           { name: 'box-lifecycle', config: rateLimit.boxLifecycle },
+          { name: 'box-usage', config: rateLimit.boxUsage },
         ]
           .filter(({ config }) => config.ttl !== undefined && config.limit !== undefined)
           .map(({ name, config }) => ({
@@ -217,18 +223,31 @@ import { MigrationDataSource } from './migrations/migration-data-source'
           organizationId: req.user?.organizationId,
         }
       },
-      defaultProvider: new OpenFeaturePostHogProvider({
-        clientOptions: {
-          host: process.env.POSTHOG_HOST,
-        },
-        apiKey: process.env.POSTHOG_API_KEY,
-      }),
     }),
   ],
   controllers: [],
-  providers: [AppService],
+  providers: [AppService, DatabaseTelemetry],
 })
 export class AppModule implements NestModule {
+  constructor(analytics: AnalyticsService) {
+    OpenFeature.setProvider(
+      new OpenFeaturePostHogProvider({
+        apiKey: process.env.POSTHOG_API_KEY,
+        clientOptions: { host: process.env.POSTHOG_HOST },
+        reportExposure: (flag, value, userId, orgId) =>
+          analytics.capture(
+            {
+              event: '$feature_flag_called',
+              distinctId: userId,
+              groups: orgId ? { organization: orgId } : undefined,
+              properties: { $feature_flag: flag, $feature_flag_response: value },
+            },
+            { users: [userId], organizations: orgId ? [orgId] : [] },
+          ),
+      }),
+    )
+  }
+
   configure(consumer: MiddlewareConsumer) {
     consumer.apply(VersionHeaderMiddleware).forRoutes({ path: '{*path}', method: RequestMethod.ALL })
     consumer.apply(FailedAuthRateLimitMiddleware).forRoutes({ path: '{*path}', method: RequestMethod.ALL })

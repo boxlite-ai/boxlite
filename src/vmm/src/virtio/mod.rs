@@ -17,13 +17,16 @@
 //! A device processes the descriptors available in its queues. A producer can
 //! replenish a queue while it drains, so queue size alone does not bound a call. The [`VirtQueues`] facade prepares and validates
 //! the queue set, tracks deferred chains and runs the notification drain;
-//! `save` and `restore` return [`SnapshotError::Unsupported`] until M8. Through
+//! `save` and `restore` snapshot and restore the split-virtqueue state via
+//! [`queue::QueueSnapshot`]. Through
 //! [`WorkerControl`] the transport prepares a worker generation before
 //! DRIVER_OK, starts it after activation, kicks it on QueueNotify and stops it
 //! before Status=0 resets the device, and it rejects queue-configuration writes
 //! after DRIVER_OK. Every device needs the methods here first.
 
 use std::{fmt, io, sync::Arc};
+
+use serde::{Deserialize, Serialize};
 
 use self::{queue::VirtQueues, worker::VirtioWorkers};
 use crate::{events::EventSender, memory::GuestMemoryView};
@@ -169,6 +172,12 @@ pub(crate) trait WorkerControl: Send + Sync {
 
     /// Closes a prepared generation that will not start.
     fn cancel_prepare(&self);
+
+    /// Returns the bitmap of pending queue notifications not yet consumed by
+    /// the worker.
+    fn pending_kicks(&self) -> u32 {
+        0
+    }
 }
 
 /// The transport's interrupt and status handle, shared with the device and
@@ -271,11 +280,27 @@ impl std::error::Error for DeviceError {}
 pub(crate) enum SnapshotError {
     /// The device does not support snapshots.
     Unsupported,
+    /// A queue still has deferred descriptor chains.
+    DeferredChains { queue: usize, count: usize },
+    /// The snapshot or device state is invalid.
+    InvalidState(&'static str),
+    /// Guest memory access failed during snapshot or restore.
+    Memory,
+    /// A device-level error occurred.
+    Device(DeviceError),
 }
 
 impl fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the device does not support snapshots")
+        match self {
+            Self::Unsupported => f.write_str("the device does not support snapshots"),
+            Self::DeferredChains { queue, count } => {
+                write!(f, "queue {queue} has {count} deferred descriptor chains")
+            }
+            Self::InvalidState(what) => write!(f, "invalid snapshot state: {what}"),
+            Self::Memory => f.write_str("guest memory snapshot error"),
+            Self::Device(err) => err.fmt(f),
+        }
     }
 }
 
@@ -302,7 +327,7 @@ impl fmt::Display for EventError {
 impl std::error::Error for EventError {}
 
 /// A self-owned, versioned device state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeviceSnapshot {
     /// The state format identifier.
     pub(crate) format: u32,
@@ -313,8 +338,43 @@ pub(crate) struct DeviceSnapshot {
 }
 
 /// The resources a restored device receives from the transport.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RestoreContext;
+pub(crate) struct RestoreContext {
+    /// The guest memory view the queues address.
+    pub(crate) memory: GuestMemoryView,
+    /// The transport's interrupt and status handle.
+    pub(crate) interrupt: Arc<dyn VirtioInterrupt>,
+    /// The generation's registrar for backend sources; the device stores it.
+    pub(crate) events: Arc<dyn EventRegistrar>,
+    /// The workers' poller waker; the device stores it.
+    pub(crate) waker: Waker,
+    /// The run thread's sender for fatal device failures.
+    pub(crate) sender: EventSender,
+    /// Whether `VIRTIO_RING_F_EVENT_IDX` was negotiated.
+    pub(crate) event_idx: bool,
+    /// Whether `VIRTIO_RING_F_INDIRECT_DESC` was negotiated.
+    pub(crate) indirect: bool,
+}
+
+impl RestoreContext {
+    /// Builds an [`ActivationContext`] from this restore context and the restored `queues`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Called by device restore implementations in later stages."
+        )
+    )]
+    pub(crate) fn into_activation(self, queues: VirtQueues) -> ActivationContext {
+        ActivationContext {
+            memory: self.memory,
+            queues,
+            interrupt: self.interrupt,
+            events: self.events,
+            waker: self.waker,
+            sender: self.sender,
+        }
+    }
+}
 
 /// One virtio device.
 pub(crate) trait VirtioDevice: Send {

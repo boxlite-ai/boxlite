@@ -1,5 +1,5 @@
 PHONY_TARGETS += _ensure-python-deps _ensure-node-deps _ensure-apps-deps
-PHONY_TARGETS += build\:e2e\:drivers
+PHONY_TARGETS += build\:e2e\:drivers build\:e2e\:quickstart
 PHONY_TARGETS += build\:e2e\:release-drivers
 
 # Ensure Python venv exists (lightweight, no package install).
@@ -58,11 +58,14 @@ endif
 
 # Build Go SDK locally (debug mode, static linking)
 dev\:go: $(if $(SETUP_DONE),,runtime\:debug)
-	@echo "🔨 Building Go SDK (debug)..."
-	@cargo build -p boxlite-c $(GO_CARGO_FEATURES)
-	@bash $(SCRIPT_DIR)/build/fix-go-symbols.sh "$(GO_DEBUG_DIR)/libboxlite.a"
+	@$(MAKE) build:go:archive
 	@cd sdks/go && $(GO_DEV_ENV) go build -tags $(GO_DEV_TAGS) ./...
 	@echo "✅ Go SDK built. You can now run: cd sdks/go && go test -tags boxlite_dev -v ./..."
+
+PHONY_TARGETS += build\:go\:archive
+build\:go\:archive:
+	@cargo build -p boxlite-c $(GO_CARGO_FEATURES)
+	@bash $(SCRIPT_DIR)/build/fix-go-symbols.sh "$(GO_DEBUG_DIR)/libboxlite.a"
 
 # Native REST acceptance clients. SETUP_DONE=1 with BOXLITE_DEPS_STUB=1
 # uses the same cloud-only build mode as e2e-cloud; no local VM is needed.
@@ -72,10 +75,44 @@ build\:e2e\:drivers: dev\:go
 	@cd sdks/go && $(GO_DEV_ENV) go build -tags $(GO_DEV_TAGS) -o ../../target/e2e/domain-go ../../apps/e2e/sdks/go/e2e_domains.go
 	@cargo build --locked -p boxlite-e2e-rust --bin domain-rust
 
-# The workflow checks out the selected release separately. Driver sources stay
-# current, while headers, native libraries and SDK implementations come from it.
+# Release drivers and Quickstart use the SDKs staged by the Cloud workflow.
 E2E_RELEASE_ROOT := $(PROJECT_ROOT)/target/e2e-release
 E2E_RELEASE_C_SDK := $(PROJECT_ROOT)/target/e2e-c-sdk
+E2E_RELEASE_RUST_TARGET := $(PROJECT_ROOT)/target/e2e-release-rust
+QUICKSTART_DIR := $(PROJECT_ROOT)/target/e2e/quickstart
+QUICKSTART_CLIENTS ?= source
+
+QUICKSTART_SDK_ROOT := $(PROJECT_ROOT)
+QUICKSTART_C_INCLUDE := $(PROJECT_ROOT)/sdks/c/include
+QUICKSTART_C_LIB := $(GO_DEBUG_DIR)
+QUICKSTART_GO_ENV := $(GO_DEV_ENV)
+QUICKSTART_GO_FLAGS := -tags $(GO_DEV_TAGS)
+QUICKSTART_RUST_TARGET := $(abspath $(GO_DEBUG_DIR)/..)
+ifeq ($(QUICKSTART_CLIENTS),release)
+QUICKSTART_SDK_ROOT := $(E2E_RELEASE_ROOT)
+QUICKSTART_C_INCLUDE := $(E2E_RELEASE_C_SDK)/include
+QUICKSTART_C_LIB := $(E2E_RELEASE_C_SDK)/lib
+QUICKSTART_GO_ENV :=
+QUICKSTART_GO_FLAGS :=
+QUICKSTART_RUST_TARGET := $(E2E_RELEASE_RUST_TARGET)
+else ifneq ($(QUICKSTART_CLIENTS),source)
+$(error QUICKSTART_CLIENTS must be source or release)
+endif
+
+build\:e2e\:quickstart:
+	@node apps/e2e/render_quickstart.cjs "$(QUICKSTART_DIR)" "$(QUICKSTART_SDK_ROOT)/src/boxlite"
+	@mkdir -p "$(QUICKSTART_DIR)/node_modules/@boxlite-ai"
+	@ln -sfn "$(PROJECT_ROOT)/sdks/node" "$(QUICKSTART_DIR)/node_modules/@boxlite-ai/boxlite"
+	$(CC) -std=c11 -pthread -I"$(QUICKSTART_C_INCLUDE)" "$(QUICKSTART_DIR)/main.c" -L"$(QUICKSTART_C_LIB)" -lboxlite \
+		-Wl,-rpath,"$(QUICKSTART_C_LIB)" -o "$(QUICKSTART_DIR)/quickstart-c"
+	@cd "$(QUICKSTART_SDK_ROOT)/sdks/go" && $(QUICKSTART_GO_ENV) go build -ldflags='-s -w' $(QUICKSTART_GO_FLAGS) \
+		-o "$(QUICKSTART_DIR)/quickstart-go" "$(QUICKSTART_DIR)/main.go"
+	@cp "$(QUICKSTART_SDK_ROOT)/Cargo.lock" "$(QUICKSTART_DIR)/Cargo.lock"
+	@cargo build --manifest-path "$(QUICKSTART_DIR)/Cargo.toml" --target-dir "$(QUICKSTART_RUST_TARGET)"
+	@cp "$(QUICKSTART_RUST_TARGET)/debug/quickstart-rust" "$(QUICKSTART_DIR)/quickstart-rust"
+
+# The workflow checks out the selected release separately. Driver sources stay
+# current, while headers, native libraries and SDK implementations come from it.
 build\:e2e\:release-drivers:
 	@mkdir -p target/e2e target/debug "$(E2E_RELEASE_ROOT)/sdks/go/include" "$(E2E_RELEASE_ROOT)/apps/e2e/sdks/rust"
 	@cp "$(E2E_RELEASE_C_SDK)/lib/libboxlite.a" "$(E2E_RELEASE_ROOT)/sdks/go/"
@@ -83,5 +120,5 @@ build\:e2e\:release-drivers:
 	$(CC) -std=c11 -Wall -Wextra -Werror -I"$(E2E_RELEASE_C_SDK)/include" apps/e2e/sdks/c/e2e_domains.c -L"$(E2E_RELEASE_C_SDK)/lib" -lboxlite -Wl,-rpath,"$(E2E_RELEASE_C_SDK)/lib" -o target/e2e/domain-c
 	@cd "$(E2E_RELEASE_ROOT)/sdks/go" && go build -o "$(PROJECT_ROOT)/target/e2e/domain-go" "$(PROJECT_ROOT)/apps/e2e/sdks/go/e2e_domains.go"
 	@cp apps/e2e/sdks/rust/Cargo.toml apps/e2e/sdks/rust/e2e_domains.rs "$(E2E_RELEASE_ROOT)/apps/e2e/sdks/rust/"
-	@cd "$(E2E_RELEASE_ROOT)" && CARGO_TARGET_DIR="$(PROJECT_ROOT)/target/e2e-release-rust" cargo build --locked -p boxlite-e2e-rust --bin domain-rust
-	@cp target/e2e-release-rust/debug/domain-rust target/debug/domain-rust
+	@cd "$(E2E_RELEASE_ROOT)" && CARGO_TARGET_DIR="$(E2E_RELEASE_RUST_TARGET)" cargo build --locked -p boxlite-e2e-rust --bin domain-rust
+	@cp "$(E2E_RELEASE_RUST_TARGET)/debug/domain-rust" target/debug/domain-rust

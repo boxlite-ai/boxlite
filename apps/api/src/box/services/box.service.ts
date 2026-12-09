@@ -6,7 +6,14 @@
 
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
-import { ForbiddenException, Injectable, Logger, NotFoundException, ConflictException } from '@nestjs/common'
+import {
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ConflictException,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import {
   Not,
@@ -28,6 +35,7 @@ import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { boxVolumeForDispatch } from '../utils/box-volume.util'
 import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
+import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -86,7 +94,8 @@ import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { nanoid } from 'nanoid'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { context as otelContext } from '@opentelemetry/api'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Job } from '../entities/job.entity'
@@ -110,6 +119,13 @@ import { BoxActivityService } from './box-activity.service'
 import { assertWithinPerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
+import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
+import {
+  probeVolumeMountOptions,
+  requiresVolumeMountOptions,
+  VOLUME_MOUNT_OPTIONS_CAPABILITY,
+  VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
+} from '../utils/runner-volume-mount-options'
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { RunnerOutboundControl } from '../runner-adapter/outbound-control'
@@ -136,16 +152,21 @@ const DEFAULT_BOX_GPU = 0
 const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 
 export type BoxCreationOptions = {
+  onStarted?: () => void
   maxCreatedBoxes?: number
+  /** Kicked off by the caller so admission resolves alongside the other create reads. */
+  maxCreatedBoxesPromise?: Promise<number | undefined>
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
   onPersist?: (manager: EntityManager, box: Box) => Promise<void>
+  /** Trusted Cloud App provisioning context, supplied independently of the public DTO. */
+  appEnvironmentId?: string
 }
 
 export type ProxyAdmission = (box: Box, boxId: string) => void
 
-function validateSecrets(secrets: BoxSecret[] | undefined): void {
+export function validateSecrets(secrets: BoxSecret[] | undefined): void {
   const forbidden = new Set([
     'host',
     'connection',
@@ -175,7 +196,7 @@ function validateSecrets(secrets: BoxSecret[] | undefined): void {
     if (!headers || typeof headers !== 'object' || Array.isArray(headers) || Object.keys(headers).length === 0) {
       throw new BadRequestError(`secret ${JSON.stringify(secret.name)} has no headers; recreate the box with headers`)
     }
-    if (typeof secret.value !== 'string' || controls.test(secret.value)) {
+    if (!secret.secretId && (typeof secret.value !== 'string' || controls.test(secret.value))) {
       throw new BadRequestError(`Secret ${secret.name} has an invalid header value`)
     }
     const ownHeaders = new Set<string>()
@@ -261,14 +282,19 @@ export class BoxService {
    * and resets its counter while any remain, so the runner keeps draining and
    * the box keeps running.
    */
+  @WithInstrumentation('box.persist_available_runner')
   private async persistOnAvailableRunner(
     box: Box,
     runnerParams: GetRunnerParams,
     persist: (runner: Runner) => Promise<Box>,
   ): Promise<Box> {
-    const runner = await this.runnerService.getRandomAvailableRunner(
-      box.privileged ? { ...runnerParams, requiresPrivileged: true } : runnerParams,
-    )
+    const runner = await this.runnerService.getRandomAvailableRunner({
+      ...runnerParams,
+      ...(box.privileged ? { requiresPrivileged: true } : {}),
+      ...(box.requiresVolumeMountOptions || requiresVolumeMountOptions(box.volumes)
+        ? { requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }
+        : {}),
+    })
     box.runnerId = runner.id
     return persist(runner)
   }
@@ -319,23 +345,38 @@ export class BoxService {
     )
   }
 
+  @WithInstrumentation('box.service_create')
   async create(
     createBoxDto: CreateBoxDto,
     organization: Organization,
     ctx: Context,
     options: BoxCreationOptions = {},
   ): Promise<BoxDto> {
-    // Authentication caches organizations; admission must use the current policy.
-    const nestedVirtualizationEnabled = await this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    // Admission's Commerce plan read is the slowest leg; the caller starts it
+    // so all four independent reads below resolve concurrently.
+    const admissionPromise = Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
+    const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
+    const limitsPromise = this.organizationBoxLimits.resolve(organization)
+    const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
+      admissionPromise,
+      nestedPromise,
+      regionPromise,
+      limitsPromise,
+    ])
+
+    if (admission.status === 'rejected') throw admission.reason
+    const maxCreatedBoxes = admission.value
+    if (nested.status === 'rejected') throw nested.reason
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
-      nestedVirtualizationEnabled,
+      nestedVirtualizationEnabled: nested.value,
     })
-    validateSecrets(createBoxDto.secrets)
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
-    const region = await this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
+    if (regionResult.status === 'rejected') throw regionResult.reason
+    const region = regionResult.value
 
     try {
       const boxClass = this.getValidatedOrDefaultClass(createBoxDto.class)
@@ -347,9 +388,13 @@ export class BoxService {
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
       // Reject over-limit requests at the boundary (the "security option"
       // per-box ceilings) rather than persisting out-of-range values.
-      const limits = await this.organizationBoxLimits.resolve(organization)
-      assertWithinPerBoxLimits(cpu, mem, disk, limits)
+      if (limitsResult.status === 'rejected') throw limitsResult.reason
+      assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value)
       this.organizationService.assertOrganizationIsNotSuspended(organization)
+
+      const entries = createBoxDto.secrets ?? []
+      const secrets = entries.length ? await this.secretServerClient.resolveForBox(organization.id, entries) : []
+      validateSecrets(secrets)
 
       // Admission decides whether this organization may boot from this image at
       // all; it is the gate that replaced "curated images only". It runs after
@@ -366,12 +411,18 @@ export class BoxService {
       // `box.image` records for a private image.
       const resolvedImage = await this.imageResolverService.resolve(organization, createBoxDto.image)
       const image = resolvedImage.ref
-      const needsFreshBox = !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
+      const appId =
+        options.appEnvironmentId === undefined
+          ? null
+          : await appForEnvironment(this.boxRepository.manager, organization.id, options.appEnvironmentId)
+      const needsFreshBox =
+        appId !== null || !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
 
       if (createBoxDto.volumes && createBoxDto.volumes.length > 0) {
         const volumes = await this.volumeService.validateVolumes(
           organization.id,
           createBoxDto.volumes.map((v) => v.volumeId),
+          options.appEnvironmentId,
         )
         // Replace the caller's selector with the volume it resolved to inside
         // this organization. A name is only unique per organization, but
@@ -427,7 +478,10 @@ export class BoxService {
           })
 
           if (warmPoolBox) {
-            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, options.maxCreatedBoxes)
+            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, {
+              ...options,
+              maxCreatedBoxes,
+            })
           }
         }
       }
@@ -435,6 +489,8 @@ export class BoxService {
       const box = new Box(region.id, createBoxDto.name)
 
       box.organizationId = organization.id
+      box.appId = appId
+      box.environmentId = options.appEnvironmentId ?? null
 
       //  TODO: make configurable
       box.class = boxClass
@@ -484,17 +540,32 @@ export class BoxService {
       if (createBoxDto.volumes !== undefined) {
         box.volumes = this.resolveVolumes(createBoxDto.volumes)
       }
+      box.requiresVolumeMountOptions = createBoxDto.typedMountsRequested
 
       box.pending = true
 
       // Complete local validation before transferring values. Only references
       // may reach insertion, transactional callbacks, or creation events.
-      box.secrets = await this.secretServerClient.storeBoxSecrets(
-        box.id,
-        organization.id,
-        options.createdBy,
-        createBoxDto.secrets || [],
-      )
+      const inline = secrets.filter((secret) => !secret.secretId)
+      if (this.secretServerClient.enabled) this.secretServerClient.validateInline(inline)
+      const claim =
+        inline.length && this.secretServerClient.enabled
+          ? await reserveBoxSecretTransfer(this.boxRepository.manager, organization.id, box.id)
+          : undefined
+      const initialize = claim
+        ? async (manager: EntityManager) => {
+            await claim(manager)
+            const stored = await this.secretServerClient.storeBoxSecrets(
+              box.id,
+              organization.id,
+              options.createdBy,
+              inline,
+            )
+            let inlineIndex = 0
+            box.secrets = secrets.map((secret) => (secret.secretId ? secret : stored[inlineIndex++]))
+          }
+        : undefined
+      box.secrets = claim ? [] : secrets
 
       // No caller-provided name -> assign a fun default (e.g. "cozy-otter"),
       // falling back to "cozy-otter-{boxId}" if it collides with the per-org
@@ -514,9 +585,11 @@ export class BoxService {
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
-          options.onPersist
-            ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist)
-            : this.boxRepository.insert(box, options.maxCreatedBoxes)
+          initialize
+            ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist, initialize)
+            : options.onPersist
+              ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist)
+              : this.boxRepository.insert(box, maxCreatedBoxes)
         return createBoxDto.name
           ? insert()
           : persistWithGeneratedBoxName(box.id, (name) => {
@@ -536,8 +609,10 @@ export class BoxService {
         .emitAsync(BoxEvents.CREATED, new BoxCreatedEvent(insertedBox))
         .catch((err) => this.logger.error('Failed to emit BoxCreatedEvent', err))
 
+      if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
       return this.toBoxDto(insertedBox)
     } catch (error) {
+      if (error.code === 'BS001') throw new ConflictException('Referenced secret is being deleted or has been deleted')
       if (error.code === '23505') {
         throw new ConflictException(
           createBoxDto.name
@@ -550,12 +625,13 @@ export class BoxService {
     }
   }
 
+  @WithInstrumentation('box.warm_pool_claim')
   private async assignWarmPoolBox(
     warmPoolBox: Box,
     createBoxDto: CreateBoxDto,
     organization: Organization,
     ctx: Context,
-    maxCreatedBoxes?: number,
+    { maxCreatedBoxes, onStarted }: BoxCreationOptions,
   ): Promise<BoxDto> {
     const now = new Date()
     const updateData: Partial<Box> = {
@@ -620,6 +696,7 @@ export class BoxService {
       BoxEvents.STATE_UPDATED,
       new BoxStateUpdatedEvent(updatedBox, BoxState.STARTED, BoxState.STARTED),
     )
+    if (updatedBox.state === BoxState.STARTED) onStarted?.()
     return this.toBoxDto(updatedBox)
   }
 
@@ -910,6 +987,7 @@ export class BoxService {
     return boxes
   }
 
+  @WithInstrumentation('box.lookup')
   async findOneByIdOrName(
     boxIdOrName: string,
     organizationId?: string,
@@ -1085,18 +1163,19 @@ export class BoxService {
       throw new BoxError('Box state change in progress')
     }
 
-    const updateData = Box.getSoftDeleteUpdate(box)
-
     const updatedBox = checkpointState?.activeJobId
       ? await this.boxRepository.deleteCheckpointTarget(box, checkpointState)
-      : await this.boxRepository.updateWhere(box.id, {
-          updateData,
-          whereCondition: { pending: box.pending, state: box.state },
-        })
+      : await this.boxRepository.requestDestroy(box)
 
     recordBoxRequested('box.delete', updatedBox, ctx)
 
-    this.eventEmitter.emit(BoxEvents.DESTROYED, new BoxDestroyedEvent(updatedBox))
+    const committedCheckpointState = checkpointState?.activeJobId
+      ? { ...checkpointState, activeJobId: null, sequence: checkpointState.sequence + 1 }
+      : checkpointState
+    this.eventEmitter.emit(
+      BoxEvents.DESTROYED,
+      new BoxDestroyedEvent(updatedBox, { checkpointState: committedCheckpointState }),
+    )
     return updatedBox
   }
 
@@ -1161,6 +1240,7 @@ export class BoxService {
    * states are returned unchanged so the caller can wait and retry. Unexpected
    * database errors propagate; AutoResume must never proxy before readiness.
    */
+  @WithInstrumentation('box.proxy_start')
   async ensureStartedForProxy(boxIdOrName: string, organization: Organization, admit?: ProxyAdmission): Promise<Box> {
     this.organizationService.assertOrganizationIsNotSuspended(organization)
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
@@ -1253,6 +1333,27 @@ export class BoxService {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
+    // The live probe decides: a stored capability row lags a runner upgrade,
+    // so rejecting recovery on the stored row alone would strand the box
+    // until the next heartbeat. Unsupported stays forbidden; a probe that
+    // cannot run keeps recovery retryable.
+    if (requiresVolumeMountOptions(box.volumes)) {
+      const probe = await probeVolumeMountOptions(
+        runnerAdapter,
+        this.configService.getOrThrow('runnerHealthTimeout') * 1000,
+      )
+      if (probe.status === 'unsupported') {
+        this.logger.warn(`Runner ${runner.id} cannot recover box ${box.id}: missing ${VOLUME_MOUNT_OPTIONS_CAPABILITY}`)
+        throw new ForbiddenException(VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
+      }
+      if (probe.status === 'unavailable') {
+        this.logger.warn(
+          `Runner ${runner.id} mount-options probe failed; recovery remains retryable: ${probe.error.message}`,
+        )
+        throw new ServiceUnavailableException('VOLUME_MOUNT_OPTIONS_PROBE_UNAVAILABLE')
+      }
+    }
+
     try {
       await runnerAdapter.recoverBox(box)
     } catch (error) {
@@ -1295,6 +1396,12 @@ export class BoxService {
 
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, previewOpen = false): Promise<void> {
     if (!previewOpen) return this.boxActivityService.updateLastActivityAt(boxId, lastActivityAt)
+    return this.observePreviewOpen(boxId, lastActivityAt)
+  }
+
+  private async observePreviewOpen(boxId: string, lastActivityAt: Date): Promise<void> {
+    const attributes = { component: BoxService.name, method: 'observePreviewOpen' }
+    const timed = startTimedOperation('box.activity_update', attributes, attributes)
     const controller = new AbortController()
     const { signal } = controller
     let operation = 'update_activity'
@@ -1318,19 +1425,26 @@ export class BoxService {
       })
     }
     try {
-      await Promise.race([
-        observe(),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => {
-            const error = new Error('Preview activity deadline exceeded')
-            controller.abort(error)
-            reject(error)
-          }, PREVIEW_ACTIVITY_TIMEOUT_MS)
-        }),
-      ])
+      await otelContext.with(timed.ctx, () =>
+        Promise.race([
+          observe(),
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => {
+              const error = new Error('Preview activity deadline exceeded')
+              controller.abort(error)
+              reject(error)
+            }, PREVIEW_ACTIVITY_TIMEOUT_MS)
+          }),
+        ]),
+      )
+      timed.finish()
     } catch (error) {
       // Preserve activity-buffer failures; only preview observation/timeouts fail closed.
-      if (operation === 'update_activity' && !signal.aborted) throw error
+      if (operation === 'update_activity' && !signal.aborted) {
+        timed.finish('error', error)
+        throw error
+      }
+      timed.finish(signal.aborted ? 'timeout' : 'error', error)
       this.logger.warn('Preview activity observation could not be recorded', {
         boxId,
         operation,
@@ -1506,13 +1620,13 @@ export class BoxService {
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     const resolved = { ...policy, allow_net: allowNet }
-    return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, (locked) =>
-      this.outboundControl(locked),
+    return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, (locked, manager) =>
+      this.outboundControl(locked, manager),
     )
   }
 
-  private async outboundControl(box: Box): Promise<RunnerOutboundControl> {
-    const runner = box.runnerId ? await this.runnerService.findOne(box.runnerId) : null
+  private async outboundControl(box: Box, manager: EntityManager): Promise<RunnerOutboundControl> {
+    const runner = box.runnerId ? await this.runnerService.findOne(box.runnerId, manager) : null
     if (!runner) throw new ConflictException('Box runner is unavailable')
     return new RunnerOutboundControl(runner, box.id)
   }
@@ -1563,6 +1677,18 @@ export class BoxService {
 
     if (box.state === newState) {
       this.logger.debug(`Box ${boxId} is already in state ${newState}`)
+      return
+    }
+
+    // A stale runner snapshot can say a box that is already up is still
+    // creating: a configured-but-never-booted local record folds into
+    // Creating. Believing it walks STARTED back to CREATING, leaves
+    // desiredState at STARTED, and the pending invariant then blocks destroy
+    // with "state change in progress". The report is stale, not the box —
+    // acknowledge it without writing, so an older runner gains nothing from
+    // retrying. Real runtime exits (STOPPED, ERROR) are unaffected below.
+    if (box.state === BoxState.STARTED && newState === BoxState.CREATING) {
+      this.logger.debug(`Ignoring stale creating report for started box ${boxId}`)
       return
     }
 
@@ -1727,19 +1853,23 @@ export class BoxService {
   }
 
   private resolveVolumes(volumes: BoxVolume[]): BoxVolume[] {
+    // Canonicalize before validation: legacy "/" and "." spellings describe
+    // mounts the old Runner accepted, and every later path must validate the
+    // same persisted contract it will dispatch.
+    const canonicalVolumes = volumes.map(boxVolumeForDispatch)
     try {
-      validateMountPaths(volumes)
+      validateMountPaths(canonicalVolumes)
     } catch (error) {
       throw new BadRequestError(error instanceof Error ? error.message : 'Invalid volume mount configuration')
     }
 
     try {
-      validateSubpaths(volumes)
+      validateSubpaths(canonicalVolumes)
     } catch (error) {
       throw new BadRequestError(error instanceof Error ? error.message : 'Invalid volume subpath configuration')
     }
 
-    return volumes
+    return canonicalVolumes
   }
 }
 

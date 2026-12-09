@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { Button } from '@/components/ui/button'
-import { lazy, Suspense, useState } from 'react'
+import { WelcomeAnalyticsConsent } from '@/components/ProductAnalyticsPreferences'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Navigate } from 'react-router-dom'
 import { AsciiButton } from '@/components/ascii'
 import { Check, ChevronRight, Code2, Terminal, Globe, Bot, Container, SparklesIcon } from '@/components/ui/icon'
@@ -8,6 +9,7 @@ import { useApi } from '@/hooks/useApi'
 import { useQuery } from '@tanstack/react-query'
 import { useAuth } from 'react-oidc-context'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { recordConsoleOnboardingStep } from '@/hooks/useConsoleAnalytics'
 import { useWelcomeOnboarding } from '@/hooks/useWelcomeOnboarding'
 import { RoutePath } from '@/enums/RoutePath'
 import { FIRST_RUN_USE_CASES, type FirstRunWelcome, type FirstRunUseCase } from '@/lib/first-run'
@@ -76,6 +78,7 @@ export default function FirstBoxWelcome() {
     return (
       <WelcomeForm
         key={`trial:${user?.profile.sub}:${orgId}`}
+        organizationId={selectedOrganization.id}
         initial={
           new URLSearchParams(window.location.search).get('step') === 'plans'
             ? { organizationName: selectedOrganization.name, useCase: 'exploring', note: '', completedAt: null }
@@ -83,14 +86,36 @@ export default function FirstBoxWelcome() {
         }
       />
     )
-  return <WelcomeForm key={`${user?.profile.sub}:${orgId}`} initial={initial} />
+  return (
+    <WelcomeForm key={`${user?.profile.sub}:${orgId}`} initial={initial} organizationId={selectedOrganization.id} />
+  )
 }
 
-function WelcomeForm({ initial }: { initial: FirstRunWelcome }) {
-  const { welcome, action, complete, billingEnabled } = useWelcomeOnboarding(initial)
+function WelcomeForm({ initial, organizationId }: { initial: FirstRunWelcome; organizationId: string }) {
+  const active = useRef(false)
+  useLayoutEffect(() => {
+    active.current = true
+    return () => {
+      active.current = false
+    }
+  }, [])
+  const { welcome, action, complete, billingEnabled } = useWelcomeOnboarding(
+    initial,
+    (savedOrganizationId, useCase) => {
+      if (!trialPreviewEnabled && active.current)
+        recordConsoleOnboardingStep('use_case_selected', savedOrganizationId, useCase)
+    },
+  )
   const [step, setStep] = useState<'organization' | 'intent' | 'credits'>(
     billingEnabled && welcome.useCase ? 'credits' : welcome.organizationName ? 'intent' : 'organization',
   )
+  const lastStep = useRef<typeof step | null>(null)
+  useEffect(() => {
+    if (!trialPreviewEnabled && welcome.completedAt == null && step === 'organization' && lastStep.current !== step) {
+      recordConsoleOnboardingStep('org_create_started', organizationId)
+    }
+    lastStep.current = step
+  }, [organizationId, step, welcome.completedAt])
   const [termsAccepted, setTermsAccepted] = useState(false)
   const [name, setName] = useState(welcome.organizationName)
   const [useCase, setUseCase] = useState<FirstRunUseCase | null>(welcome.useCase)
@@ -201,10 +226,12 @@ function WelcomeForm({ initial }: { initial: FirstRunWelcome }) {
                 .
               </span>
             </div>
+            <WelcomeAnalyticsConsent />
             <AsciiButton
               type="submit"
               variant="primary"
               className="mt-8 h-11 w-full font-display"
+              data-console-action="org_name_submit_click"
               disabled={!name.trim() || !termsAccepted || action.isPending}
             >
               {action.isPending ? 'Saving…' : 'Continue'}
@@ -294,6 +321,7 @@ function WelcomeForm({ initial }: { initial: FirstRunWelcome }) {
             <div className="mt-5 flex items-center justify-between">
               <button
                 type="button"
+                data-console-action={trialPreviewEnabled ? undefined : 'welcome_back_to_org_click'}
                 disabled={action.isPending}
                 className="py-2 text-body text-muted-foreground underline-offset-4 hover:text-foreground focus-visible:underline"
                 onClick={() => {
@@ -307,6 +335,7 @@ function WelcomeForm({ initial }: { initial: FirstRunWelcome }) {
                 type="submit"
                 variant="primary"
                 className="h-10 min-w-[120px] border border-transparent px-6 font-display text-body focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:border-border disabled:bg-card disabled:text-muted-foreground disabled:opacity-100"
+                data-console-action="use_case_submit_click"
                 disabled={!useCase || action.isPending}
               >
                 {action.isPending

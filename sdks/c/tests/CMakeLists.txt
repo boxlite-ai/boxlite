@@ -48,6 +48,7 @@ set(TEST_TARGETS
     test_registries
     test_ssh
     test_ssh_integration
+    test_sync_exec
 )
 
 foreach(TARGET ${TEST_TARGETS})
@@ -103,6 +104,7 @@ set_tests_properties(test_registries PROPERTIES LABELS "unit")
 # test_ssh is the same: a forked loopback REST server carries configure,
 # status, disable, and the refusal path, so it needs no VM either.
 set_tests_properties(test_ssh PROPERTIES LABELS "unit")
+set_tests_properties(test_sync_exec PROPERTIES LABELS "unit")
 
 set_tests_properties(test_ssh_integration PROPERTIES LABELS "integration" TIMEOUT 900)
 

@@ -10,6 +10,7 @@ mod executions;
 mod images;
 mod info;
 mod metrics;
+mod mounts;
 mod network;
 mod options;
 mod registries;
@@ -25,7 +26,9 @@ use crate::advanced_options::{
 };
 use crate::box_handle::PyBox;
 use crate::domains::{PyDomain, PyDomainHandle, PyDomainList, PyDomainTarget};
-use crate::exec::{PyExecStderr, PyExecStdin, PyExecStdout, PyExecution, PyExecutionInfo};
+use crate::exec::{
+    PyExecStderr, PyExecStdin, PyExecStdout, PyExecution, PyExecutionInfo, PySyncExecResult,
+};
 use crate::executions::PyExecutions;
 use crate::images::{
     PyImageAliasEvent, PyImageDetail, PyImageHandle, PyImageInfo, PyImagePullResult, PyImageUsage,
@@ -67,12 +70,16 @@ fn boxlite_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyContainerCapabilities>()?;
     m.add_class::<PyBoxlite>()?;
     m.add_class::<PyBox>()?;
+    m.add_class::<mounts::PyMountHandle>()?;
+    m.add_class::<mounts::PyMountOptions>()?;
+    m.add_class::<mounts::PyMountInfo>()?;
     m.add_class::<PyExecution>()?;
     m.add_class::<PyExecutions>()?;
     m.add_class::<PyExecutionInfo>()?;
     m.add_class::<PyExecStdin>()?;
     m.add_class::<PyExecStdout>()?;
     m.add_class::<PyExecStderr>()?;
+    m.add_class::<PySyncExecResult>()?;
     m.add_class::<PyImageHandle>()?;
     m.add_class::<PyImageInfo>()?;
     m.add_class::<PyImagePullResult>()?;

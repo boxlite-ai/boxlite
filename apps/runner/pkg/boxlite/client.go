@@ -25,6 +25,9 @@ import (
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
 	"github.com/containerd/errdefs"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 )
 
@@ -461,6 +464,16 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
+	parentCtx := ctx
+	ctx, prepareSpan := otel.Tracer("runner").Start(ctx, "box.create_prepare")
+	prepareSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
+	prepareOpen := true
+	defer func() {
+		if prepareOpen {
+			prepareSpan.SetStatus(codes.Error, "box preparation failed")
+			prepareSpan.End()
+		}
+	}()
 	cpus, err := dto.CPUAllocation(boxDto.CpuQuota)
 	if err != nil {
 		return "", "", errdefs.ErrInvalidArgument.WithMessage(err.Error())
@@ -604,7 +617,9 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	for _, vol := range volumeMounts {
 		// The bucket is already FUSE-mounted on this host, so the runner is a
 		// host-bind consumer even though the box is mounting a managed volume.
-		opts = append(opts, boxlite.WithBindMount(vol.hostPath, vol.mountPath))
+		// hostPath stays at the volume root; subPath and readOnly remain part
+		// of the mount configuration so guest resolution can enforce them.
+		opts = append(opts, bindMountOption(vol))
 	}
 
 	if len(volumeMounts) > 0 {
@@ -631,7 +646,10 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	}
 	// Native creation cannot be cancelled after admission. Keep the target
 	// lease until it finishes; preparation above still obeys caller cancellation.
-	ctx = context.WithoutCancel(ctx)
+	ctx = context.WithoutCancel(parentCtx)
+
+	prepareOpen = false
+	prepareSpan.End()
 
 	// GetOrCreate (not Create) so a CREATE_BOX replay is idempotent. The local
 	// box name is boxDto.Id — the control plane's globally-unique box id — so if
@@ -649,8 +667,18 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		return "", "", err
 	}
 	var bx *boxlite.Box
-	if id != boxDto.Id {
+	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.runtime.Get(ctx, id)
+	}
+	// The target lease excludes HTTP destruction until adoption/start finishes.
+	// Never recreate a replay target whose single-use credential was skipped.
+	if boxDto.RequireExisting && bx == nil {
+		if len(volumeMounts) > 0 && boxlite.IsNotFound(err) {
+			// Absence is confirmed. Drop this box's record and rescan
+			// shared Filestore references under the instance lock.
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, nil)
+		}
+		return "", "", fmt.Errorf("existing box unavailable: %w", err)
 	}
 	if bx == nil && (err == nil || boxlite.IsNotFound(err)) {
 		clearPublished := operation.ClearPublished
@@ -663,7 +691,14 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 			}
 			return "", "", err
 		}
+		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
+		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		bx, _, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		if err != nil {
+			getOrCreateSpan.RecordError(err)
+			getOrCreateSpan.SetStatus(codes.Error, "GetOrCreate failed")
+		}
+		getOrCreateSpan.End()
 	}
 	if err != nil {
 		if len(volumeMounts) > 0 {
@@ -698,9 +733,15 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	// TestCreateHasNoFallibleStepAfterStart enforces this.
 	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
 	if !skipStart {
-		if err := bx.Start(ctx); err != nil {
+		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
+		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
+		if err := bx.Start(startSpanCtx); err != nil {
+			startSpan.RecordError(err)
+			startSpan.SetStatus(codes.Error, "box start failed")
+			startSpan.End()
 			return bx.ID(), "", fmt.Errorf("failed to start box: %w", err)
 		}
+		startSpan.End()
 		c.recordPulledImage(ctx, boxDto.Id, bx)
 	}
 
@@ -763,6 +804,9 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 		if isFilestoreVolumePreparationError(err) {
 			return "", err
 		}
+		// Other preparation failures must not block the native box lookup: the
+		// recovery path logs what it could not re-establish and lets the box's
+		// own mount configuration decide the outcome.
 		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 	}
 
@@ -874,6 +918,16 @@ func ToBoxState(state boxlite.State) enums.BoxState {
 	default:
 		return enums.BoxStateUnknown
 	}
+}
+
+// BoxExists distinguishes absence from runtime lookup failures without fetching
+// a bootable handle. GetBoxInfo intentionally maps absence to an unknown state.
+func (c *Client) BoxExists(ctx context.Context, boxId string) (bool, error) {
+	_, err := c.nativeBoxInfo(ctx, boxId)
+	if boxlite.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // GetBoxInfo returns a box's current state together with the main command's
@@ -1004,6 +1058,16 @@ func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetr
 // ListInfo returns info for all boxes managed by this runtime.
 func (c *Client) ListInfo(ctx context.Context) ([]boxlite.BoxInfo, error) {
 	return c.listPublicBoxes(ctx)
+}
+
+// WatchSSHUsage holds a separate native handle for the subscription.
+func (c *Client) WatchSSHUsage(ctx context.Context, nativeID string, receive func(*boxlite.SSHUsageBatch)) error {
+	box, err := c.runtime.Get(ctx, nativeID)
+	if err != nil {
+		return err
+	}
+	defer box.Close()
+	return box.SSH().RunnerWatchUsage(ctx, receive)
 }
 
 // GetBox retrieves a box handle from cache or fetches it from the runtime.

@@ -1,17 +1,21 @@
 //! Execution service interface.
 //!
-//! High-level API for execution operations (unary Exec + output-only Attach +
-//! blocking Wait).
+//! High-level API for execution operations. New executions prefer ExecStream;
+//! legacy guests and existing sessions use separate Attach and Wait calls.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::litebox::{BoxCommand, ExecResult};
 use boxlite_shared::{
-    AttachRequest, BoxliteError, BoxliteResult, ExecOutput, ExecRequest, ExecStdin,
-    ExecutionClient, KillRequest, WaitRequest, WaitResponse, exec_output,
+    AttachRequest, BoxliteError, BoxliteResult, ExecOutput, ExecRequest, ExecResponse, ExecStdin,
+    ExecStreamResponse, ExecutionClient, KillRequest, WaitRequest, WaitResponse, exec_output,
+    exec_stream_response::Event as ExecStreamEvent,
 };
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
+use tonic::{Code, Streaming};
 
 /// Execution service interface.
 #[derive(Clone)]
@@ -22,12 +26,18 @@ pub struct ExecutionInterface {
 /// Components for building an Execution.
 pub struct ExecComponents {
     pub execution_id: String,
-    /// `None` for a read-only attach: no stdin pump was spawned, so there is
-    /// no sender for the caller to write into.
+    /// `None` for a read-only attach, which has no stdin writer.
     pub stdin_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     pub stdout_rx: mpsc::UnboundedReceiver<String>,
     pub stderr_rx: mpsc::UnboundedReceiver<String>,
     pub result_rx: mpsc::UnboundedReceiver<ExecResult>,
+    pub(crate) output_drops: OutputDrops,
+}
+
+#[derive(Clone)]
+pub(crate) struct OutputDrops {
+    pub stdout: Arc<AtomicBool>,
+    pub stderr: Arc<AtomicBool>,
 }
 
 impl ExecutionInterface {
@@ -81,7 +91,13 @@ impl ExecutionInterface {
         shutdown: CancellationToken,
     ) -> mpsc::UnboundedReceiver<ExecResult> {
         let (tx, rx) = mpsc::unbounded_channel();
-        ExecProtocol::spawn_wait(self.client.clone(), execution_id.to_owned(), tx, shutdown);
+        ExecProtocol::spawn_wait(
+            self.client.clone(),
+            execution_id.to_owned(),
+            tx,
+            shutdown,
+            None,
+        );
         rx
     }
 
@@ -106,41 +122,74 @@ impl ExecutionInterface {
 
         tracing::debug!(command = %command.command, "exec RPC: sending request");
 
-        // Start execution
-        let exec_response = self.client.exec(request).await?.into_inner();
-        if let Some(err) = exec_response.error {
+        let (response, stream) = match self.try_exec_stream(&request, &shutdown_token).await? {
+            Some((started, stream)) => (started, Some(stream)),
+            None => {
+                if shutdown_token.is_cancelled() {
+                    return Err(BoxliteError::Stopped(
+                        "Exec cancelled during shutdown".into(),
+                    ));
+                }
+                let response = self.client.exec(request).await?;
+                (response.into_inner(), None)
+            }
+        };
+        if let Some(err) = response.error {
             return Err(map_exec_error(&err.reason, err.detail));
         }
 
-        let execution_id = exec_response.execution_id.clone();
+        let execution_id = response.execution_id;
 
         tracing::debug!(execution_id = %execution_id, "spawning background streams");
 
-        // Spawn stdin pump (cancellable — exits cleanly during shutdown)
-        ExecProtocol::spawn_stdin(
-            self.client.clone(),
-            execution_id.clone(),
-            stdin_rx,
-            shutdown_token.clone(),
-        );
+        let output_drops = if let Some(stream) = stream {
+            if execution_id.is_empty() {
+                return Err(BoxliteError::Internal(
+                    "ExecStream started without an execution ID".into(),
+                ));
+            }
+            let stdout = OutputTracker::new(stdout_tx);
+            let stderr = OutputTracker::new(stderr_tx);
+            let output_drops = OutputDrops {
+                stdout: Arc::clone(&stdout.dropped),
+                stderr: Arc::clone(&stderr.dropped),
+            };
+            let client = self.client.clone();
+            let id = execution_id.clone();
+            tokio::spawn(async move {
+                let output = ExecProtocol::run_exec_stream(
+                    client.clone(),
+                    &id,
+                    stream,
+                    (stdout, stderr),
+                    result_tx,
+                    &shutdown_token,
+                );
+                let stdin = ExecProtocol::send_stdin(client, &id, stdin_rx, &shutdown_token);
+                // Descendants may still own stdin after the leader exits.
+                tokio::join!(biased; output, stdin);
+            });
+            output_drops
+        } else {
+            let output_drops = ExecProtocol::spawn_attach(
+                self.client.clone(),
+                execution_id.clone(),
+                stdout_tx,
+                stderr_tx,
+                shutdown_token.clone(),
+                None,
+            );
 
-        // Spawn attach fanout (cancellable)
-        ExecProtocol::spawn_attach(
-            self.client.clone(),
-            execution_id.clone(),
-            stdout_tx,
-            stderr_tx,
-            shutdown_token.clone(),
-            None,
-        );
-
-        // Spawn wait task for terminal status (cancellable)
-        ExecProtocol::spawn_wait(
-            self.client.clone(),
-            execution_id.clone(),
-            result_tx,
-            shutdown_token,
-        );
+            // Drive optional stdin from the existing wait task.
+            ExecProtocol::spawn_wait(
+                self.client.clone(),
+                execution_id.clone(),
+                result_tx,
+                shutdown_token,
+                Some(stdin_rx),
+            );
+            output_drops
+        };
 
         Ok(ExecComponents {
             execution_id,
@@ -148,7 +197,40 @@ impl ExecutionInterface {
             stdout_rx,
             stderr_rx,
             result_rx,
+            output_drops,
         })
+    }
+
+    async fn try_exec_stream(
+        &mut self,
+        request: &ExecRequest,
+        shutdown_token: &CancellationToken,
+    ) -> BoxliteResult<Option<(ExecResponse, Streaming<ExecStreamResponse>)>> {
+        // Check cancellation before dispatching; an in-flight start RPC must
+        // finish its handshake so a live detached Box is not left with an
+        // unregistered process.
+        if shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Exec cancelled during shutdown".into(),
+            ));
+        }
+        let mut stream = match self.client.exec_stream(request.clone()).await {
+            Ok(response) => response.into_inner(),
+            Err(status) if status.code() == Code::Unimplemented => return Ok(None),
+            Err(status) => return Err(status.into()),
+        };
+        // An old peer can report Unimplemented in headers or trailers. Never
+        // retry after Started, or after any other error: exec is not idempotent.
+        match stream.message().await {
+            Ok(Some(ExecStreamResponse {
+                event: Some(ExecStreamEvent::Started(started)),
+            })) => Ok(Some((started, stream))),
+            Err(status) if status.code() == Code::Unimplemented => Ok(None),
+            Err(status) => Err(status.into()),
+            Ok(_) => Err(BoxliteError::Internal(
+                "ExecStream missing its started frame".into(),
+            )),
+        }
     }
 
     /// Attach to an already-registered execution session by id, without
@@ -190,20 +272,14 @@ impl ExecutionInterface {
             })?
             .into_inner();
 
-        let stdin_tx = if wire_stdin {
-            let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-            ExecProtocol::spawn_stdin(
-                self.client.clone(),
-                execution_id.clone(),
-                stdin_rx,
-                shutdown_token.clone(),
-            );
-            Some(stdin_tx)
+        let (stdin_tx, stdin_rx) = if wire_stdin {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Some(tx), Some(rx))
         } else {
-            None
+            (None, None)
         };
 
-        ExecProtocol::spawn_attach(
+        let output_drops = ExecProtocol::spawn_attach(
             self.client.clone(),
             execution_id.clone(),
             stdout_tx,
@@ -216,6 +292,7 @@ impl ExecutionInterface {
             execution_id.clone(),
             result_tx,
             shutdown_token,
+            stdin_rx,
         );
 
         Ok(ExecComponents {
@@ -224,6 +301,7 @@ impl ExecutionInterface {
             stdout_rx,
             stderr_rx,
             result_rx,
+            output_drops,
         })
     }
 
@@ -378,6 +456,114 @@ impl ExecProtocol {
         }
     }
 
+    async fn run_exec_stream(
+        client: ExecutionClient<Channel>,
+        execution_id: &str,
+        mut stream: Streaming<ExecStreamResponse>,
+        output: (OutputTracker, OutputTracker),
+        result_tx: mpsc::UnboundedSender<ExecResult>,
+        shutdown_token: &CancellationToken,
+    ) {
+        let mut output = Some(output);
+        let mut exit_seen = false;
+        let (diagnostic, recover_exit) = loop {
+            let message = tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => {
+                    if !exit_seen {
+                        Self::send_shutdown_result(&result_tx);
+                    }
+                    break (None, false);
+                }
+                _ = result_tx.closed(), if output.is_none() => break (None, false),
+                _ = async {
+                    if let Some((stdout, stderr)) = &output {
+                        stdout.stream.tx.closed().await;
+                        stderr.stream.tx.closed().await;
+                    }
+                }, if output.is_some() => {
+                    // Release the single guest reader lease, just as Attach
+                    // does when both output consumers leave. If Wait is
+                    // still wanted, keep it alive independently of output.
+                    drop(stream);
+                    if !exit_seen {
+                        Self::wait_for_exit(client, execution_id, result_tx, shutdown_token).await;
+                    }
+                    return;
+                }
+                message = stream.message() => message,
+            };
+            match message {
+                Ok(Some(frame)) => match frame.event {
+                    Some(ExecStreamEvent::Output(chunk)) => {
+                        if let Some((stdout, stderr)) = &mut output {
+                            Self::route_output(chunk, stdout, stderr);
+                        }
+                    }
+                    Some(ExecStreamEvent::OutputFinished(end)) => {
+                        Self::finish_exec_output(output.take(), Some(end.diagnostic));
+                    }
+                    Some(ExecStreamEvent::ProcessExited(status)) => {
+                        if !exit_seen {
+                            let _ = result_tx.send(Self::map_wait_response(status));
+                            exit_seen = true;
+                        }
+                    }
+                    Some(ExecStreamEvent::Exit(status)) => {
+                        if !exit_seen {
+                            let _ = result_tx.send(Self::map_wait_response(status));
+                        }
+                        break (None, false);
+                    }
+                    Some(ExecStreamEvent::Started(_)) => {
+                        break (
+                            Some("ExecStream received an unexpected frame".into()),
+                            false,
+                        );
+                    }
+                    None => {
+                        tracing::debug!(%execution_id, "ignoring unknown ExecStream event");
+                    }
+                },
+                Ok(None) => {
+                    break (
+                        Some("ExecStream ended without a final exit frame".into()),
+                        true,
+                    );
+                }
+                Err(error) => {
+                    // Unimplemented after Started is a protocol error, not a reset.
+                    break (
+                        Some(format!("ExecStream failed: {error}")),
+                        error.code() != Code::Unimplemented,
+                    );
+                }
+            }
+        };
+        if let Some(diagnostic) = &diagnostic {
+            tracing::warn!(%execution_id, %diagnostic);
+        }
+        Self::finish_exec_output(output, diagnostic);
+        if recover_exit && !exit_seen {
+            // The execution outlives its output stream. Wait by ID without replaying Exec.
+            drop(stream);
+            Self::wait_for_exit(client, execution_id, result_tx, shutdown_token).await;
+        }
+    }
+
+    fn finish_exec_output(
+        output: Option<(OutputTracker, OutputTracker)>,
+        diagnostic: Option<String>,
+    ) {
+        if let Some((mut stdout, mut stderr)) = output {
+            stdout.flush();
+            stderr.flush();
+            if let Some(diagnostic) = diagnostic.filter(|text| !text.is_empty()) {
+                let _ = stderr.stream.tx.send(diagnostic);
+            }
+        }
+    }
+
     fn spawn_attach(
         mut client: ExecutionClient<Channel>,
         execution_id: String,
@@ -385,7 +571,15 @@ impl ExecProtocol {
         stderr_tx: mpsc::UnboundedSender<String>,
         shutdown_token: CancellationToken,
         connected: Option<tonic::Streaming<ExecOutput>>,
-    ) {
+    ) -> OutputDrops {
+        let stdout_closed = stdout_tx.clone();
+        let stderr_closed = stderr_tx.clone();
+        let mut stdout = OutputTracker::new(stdout_tx);
+        let mut stderr = OutputTracker::new(stderr_tx);
+        let output_drops = OutputDrops {
+            stdout: Arc::clone(&stdout.dropped),
+            stderr: Arc::clone(&stderr.dropped),
+        };
         tokio::spawn(async move {
             let request = AttachRequest {
                 execution_id: execution_id.clone(),
@@ -417,11 +611,6 @@ impl ExecProtocol {
                     // cut, doubling visible columns and desyncing TUI cursor
                     // math (see https://github.com/.../issues/...). Holding
                     // the trailing partial across chunks fixes this.
-                    let stdout_closed = stdout_tx.clone();
-                    let stderr_closed = stderr_tx.clone();
-                    let mut stdout = OutputTracker::new(stdout_tx);
-                    let mut stderr = OutputTracker::new(stderr_tx);
-
                     loop {
                         // Use select! to handle cancellation while streaming
                         let output = tokio::select! {
@@ -490,10 +679,11 @@ impl ExecProtocol {
                 }
                 Err(e) => {
                     tracing::debug!(execution_id = %execution_id, error = %e, "Attach failed");
-                    let _ = stderr_tx.send(format!("Attach failed: {}", e));
+                    let _ = stderr.stream.tx.send(format!("Attach failed: {}", e));
                 }
             }
         });
+        output_drops
     }
 
     fn route_output(output: ExecOutput, stdout: &mut OutputTracker, stderr: &mut OutputTracker) {
@@ -546,6 +736,7 @@ impl ExecProtocol {
     }
 
     fn report_gap(output: &mut OutputTracker, source: &str, lost_bytes: u64) {
+        output.dropped.store(true, Ordering::Relaxed);
         tracing::warn!(
             source,
             lost_bytes,
@@ -557,102 +748,91 @@ impl ExecProtocol {
     }
 
     fn spawn_wait(
-        mut client: ExecutionClient<Channel>,
+        client: ExecutionClient<Channel>,
         execution_id: String,
         result_tx: mpsc::UnboundedSender<ExecResult>,
         shutdown_token: CancellationToken,
+        stdin_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
     ) {
         tokio::spawn(async move {
-            let request = WaitRequest {
-                execution_id: execution_id.clone(),
-            };
-
-            tracing::debug!(execution_id = %execution_id, "wait: sending request");
-
-            // Use select! to handle cancellation during wait
-            let result = tokio::select! {
-                biased;
-                _ = shutdown_token.cancelled() => {
-                    tracing::debug!(execution_id = %execution_id, "Wait cancelled during shutdown");
-                    // Preserve the shutdown sentinel used by the main-session
-                    // exit-file fallback when the guest connection closes.
-                    let _ = result_tx.send(ExecResult { exit_code: -1, error_message: None });
-                    return;
-                }
-                _ = result_tx.closed() => {
-                    tracing::debug!(execution_id = %execution_id, "Wait cancelled after last receiver dropped");
-                    return;
-                }
-                result = client.wait(request) => result,
-            };
-
-            match result {
-                Ok(resp) => {
-                    let mapped = Self::map_wait_response(resp.into_inner());
-                    let _ = result_tx.send(mapped);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        execution_id = %execution_id,
-                        error = %e,
-                        "Wait failed"
-                    );
-                }
+            let wait =
+                Self::wait_for_exit(client.clone(), &execution_id, result_tx, &shutdown_token);
+            if let Some(stdin_rx) = stdin_rx {
+                let stdin = Self::send_stdin(client, &execution_id, stdin_rx, &shutdown_token);
+                // Wait reports the first process's exit, not that its
+                // descendants have closed stdin. Keep serving the input
+                // handle so dropping it can still deliver EOF after Wait.
+                tokio::join!(biased; wait, stdin);
+            } else {
+                wait.await;
             }
         });
     }
 
-    fn spawn_stdin(
+    async fn wait_for_exit(
         mut client: ExecutionClient<Channel>,
-        execution_id: String,
-        mut stdin_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-        shutdown_token: CancellationToken,
+        execution_id: &str,
+        result_tx: mpsc::UnboundedSender<ExecResult>,
+        shutdown_token: &CancellationToken,
     ) {
-        tokio::spawn(async move {
-            tracing::debug!(execution_id = %execution_id, "stdin: starting stream");
-            let (tx, rx) = mpsc::channel::<ExecStdin>(8);
+        let result = tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => {
+                // Preserve the shutdown sentinel used by the main-session
+                // exit-file fallback when the guest connection closes.
+                Self::send_shutdown_result(&result_tx);
+                return;
+            }
+            _ = result_tx.closed() => return,
+            result = client.wait(WaitRequest { execution_id: execution_id.to_owned() }) => result,
+        };
 
-            // Producer: forward stdin channel into tonic stream
-            let exec_id_clone = execution_id.clone();
-            tokio::spawn(async move {
-                while let Some(data) = stdin_rx.recv().await {
-                    let msg = ExecStdin {
-                        execution_id: exec_id_clone.clone(),
-                        data,
-                        close: false,
-                    };
-                    if tx.send(msg).await.is_err() {
-                        return;
+        match result {
+            Ok(resp) => {
+                let _ = result_tx.send(Self::map_wait_response(resp.into_inner()));
+            }
+            Err(error) => {
+                tracing::warn!(%execution_id, %error, "Wait failed");
+            }
+        }
+    }
+
+    fn send_shutdown_result(result_tx: &mpsc::UnboundedSender<ExecResult>) {
+        let _ = result_tx.send(ExecResult {
+            exit_code: -1,
+            error_message: None,
+        });
+    }
+
+    async fn send_stdin(
+        mut client: ExecutionClient<Channel>,
+        execution_id: &str,
+        mut stdin_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        shutdown_token: &CancellationToken,
+    ) {
+        tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => {}
+            result = async {
+                // Wait for data or EOF before opening the HTTP/2 stream. A
+                // sender closed before any write still needs a close frame.
+                let first = stdin_rx.recv().await;
+                let id = execution_id.to_owned();
+                let stream = async_stream::stream! {
+                    let mut next = first;
+                    while let Some(data) = next {
+                        yield ExecStdin { execution_id: id.clone(), data, close: false };
+                        next = stdin_rx.recv().await;
                     }
-                }
-
-                // Signal stdin close
-                let _ = tx
-                    .send(ExecStdin {
-                        execution_id: exec_id_clone,
-                        data: Vec::new(),
-                        close: true,
-                    })
-                    .await;
-            });
-
-            let stream = ReceiverStream::new(rx);
-            tokio::select! {
-                biased;
-                _ = shutdown_token.cancelled() => {
-                    tracing::debug!(execution_id = %execution_id, "SendInput cancelled during shutdown");
-                }
-                result = client.send_input(stream) => {
-                    if let Err(e) = result {
-                        tracing::warn!(
-                            execution_id = %execution_id,
-                            error = %e,
-                            "SendInput failed"
-                        );
-                    }
+                    yield ExecStdin { execution_id: id, data: Vec::new(), close: true };
+                };
+                client.send_input(stream).await
+            } => {
+                if let Err(error) = result {
+                    tracing::warn!(%execution_id, %error, "SendInput failed");
                 }
             }
-        });
+        }
     }
 }
 
@@ -860,6 +1040,7 @@ impl DecodedStream {
 struct OutputTracker {
     expected_offset: u64,
     stream: DecodedStream,
+    dropped: Arc<AtomicBool>,
 }
 
 enum ReceivedOutput {
@@ -878,6 +1059,7 @@ impl OutputTracker {
         Self {
             expected_offset: 0,
             stream: DecodedStream::new(tx),
+            dropped: Arc::default(),
         }
     }
 
@@ -961,7 +1143,7 @@ fn map_exec_error(reason: &str, detail: String) -> BoxliteError {
 // ============================================================================
 
 #[cfg(test)]
-#[path = "exec/tests.rs"]
+#[path = "exec/tests/mod.rs"]
 mod rpc_tests;
 
 #[cfg(test)]
@@ -1436,6 +1618,8 @@ mod tests {
         );
         assert_eq!(stdout_rx.try_recv().ok(), Some("after-gap".to_string()));
         assert_eq!(stderr_rx.try_recv().ok(), Some("─".to_string()));
+        assert!(stdout.dropped.load(Ordering::Relaxed));
+        assert!(!stderr.dropped.load(Ordering::Relaxed));
     }
 
     #[test]

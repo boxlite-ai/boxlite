@@ -4,6 +4,8 @@
  */
 
 import WebSocket from 'ws'
+import { context } from '@opentelemetry/api'
+import { suppressTracing } from '@opentelemetry/core'
 
 /** Per-stream output kept for a tool result; matches the runner's replay backlog. */
 export const MCP_ATTACH_STREAM_CAP = 256 * 1024
@@ -36,7 +38,7 @@ export function collectAttach(url: string, executionId: string, timeoutMs: numbe
   const streams = { [STDOUT]: new BoundedText(), [STDERR]: new BoundedText() }
   return new Promise((resolve) => {
     let settled = false
-    const socket = new WebSocket(url)
+    const socket = context.with(suppressTracing(context.active()), () => new WebSocket(url))
     socket.binaryType = 'arraybuffer'
     const finish = (complete: boolean, exitCode: number | null, error?: string) => {
       if (settled) return

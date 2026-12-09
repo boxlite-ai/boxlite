@@ -17,13 +17,23 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use super::{NEEDS_RESET, VirtioInterrupt};
+use serde::{Deserialize, Serialize};
+
+use super::{NEEDS_RESET, SnapshotError, VirtioInterrupt};
 use crate::irq::IrqLine;
 
 /// The device used a buffer.
 const USED: u8 = 0x1;
 /// The device configuration changed.
 const CONFIG: u8 = 0x2;
+
+/// Serializable snapshot of [`MmioInterrupt`]'s atomic status registers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MmioInterruptState {
+    pub(crate) status: u8,
+    pub(crate) device_status: u8,
+    pub(crate) config_generation: u8,
+}
 
 /// The virtio-mmio interrupt and status handle.
 pub(crate) struct MmioInterrupt {
@@ -71,6 +81,30 @@ impl MmioInterrupt {
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    /// Captures the atomic interrupt, device status, and config generation
+    /// registers for snapshot persistence.
+    pub(crate) fn save_state(&self) -> MmioInterruptState {
+        MmioInterruptState {
+            status: self.status.load(Ordering::SeqCst),
+            device_status: self.device_status.load(Ordering::SeqCst),
+            config_generation: self.config_generation.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Restores the atomic interrupt, device status, and config generation
+    /// registers without pulsing the edge-triggered interrupt line.
+    pub(crate) fn restore_state(&self, state: MmioInterruptState) -> Result<(), SnapshotError> {
+        if state.status & !(USED | CONFIG) != 0 {
+            return Err(SnapshotError::InvalidState("invalid interrupt status bits"));
+        }
+        self.status.store(state.status, Ordering::SeqCst);
+        self.device_status
+            .store(state.device_status, Ordering::SeqCst);
+        self.config_generation
+            .store(state.config_generation, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Pulses the line. A failed pulse leaves the status bit set so a later

@@ -28,7 +28,8 @@
   "dependencies": {
     "mbuild": "file:../mbuild",
     "mstage": "file:../mstage",
-    "naming": "file:../naming"
+    "naming": "file:../naming",
+    "shell-quote": "^1.10.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

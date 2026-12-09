@@ -10,8 +10,8 @@ BoxLite is replacing libkrun and libkrunfw with a virtualization stack it owns:
 This document is the design the VMM milestones build on
 ([#1512](https://github.com/boxlite-ai/boxlite/issues/1512)). It covers the
 hypervisor backend interface, the device model, the VM lifecycle and its
-errors, and the guest boot contract. libkrun ships unchanged until the new VMM
-becomes the default in M5.
+errors, and the guest boot contract. The libkrun backend remains in use until
+the new VMM becomes the default in M5.
 
 Diagrams of this design:
 
@@ -24,7 +24,21 @@ Diagrams of this design:
 BoxLite line references are to commit `42ec1a2a6`. External citations name
 their project; their revisions are pinned under [References](#references).
 `libkrun/` is the vendored copy at `src/deps/libkrun-sys/vendor/libkrun/`
-(upstream `e12b9b3`).
+(revision `a66775c`).
+
+This revision includes opt-in Transparent Huge Pages (THP) for Linux guest boot RAM
+([boxlite-ai/libkrun#17](https://github.com/boxlite-ai/libkrun/pull/17)),
+checkpoint vsock and musl fixes
+([boxlite-ai/libkrun#18](https://github.com/boxlite-ai/libkrun/pull/18)), and
+virtio-net unixgram TX handling that keeps the backend open on single-frame
+internal errors such as macOS `EMSGSIZE` so subsequent frames continue to be
+delivered ([boxlite-ai/libkrun#19](https://github.com/boxlite-ai/libkrun/pull/19)).
+With bubblewrap enabled, `BwrapSandbox` passes `KRUN_USE_THP=1` to
+`boxlite-shim` after clearing the inherited environment. Only the exact value
+`1` in the host launcher environment is forwarded; unset or other values are
+omitted. `KRUN_USE_THP=1` only takes effect on **Linux x86_64 (non-TEE)** hosts,
+and THP backing depends on the host kernel (on managed hosts, pairing it with
+`transparent_hugepage/defrag=defer` or `never` is recommended).
 
 ## Scope
 
@@ -436,8 +450,8 @@ worker slot synchronously.
 
 - **vCPU threads.**
   - `run()` spawns one per vCPU, named `vcpuN`. Each creates and configures its
-    vCPU and waits at a start gate until every vCPU is configured; a thread
-    that fails to start aborts the gate.
+    vCPU and waits at a start gate until the driver allows guest entry.
+    A spawn or setup failure aborts the gate.
   - Before each guest entry, a vCPU checks the pause and stop state. It waits
     on a condition variable while parked.
   - When the VM is running, idle vCPUs wait inside the host. KVM's in-kernel
@@ -471,8 +485,12 @@ worker slot synchronously.
     buffered network traffic.
 - **The `run()` thread.**
   - It waits on one `EventLoop` poller for control wakeups, stop requests,
-    vCPU outcomes and device failures. The `RECHECK` interval is one second,
-    so the mailbox and terminal queue are revisited even if a wakeup is lost.
+    vCPU outcomes and device failures. During vCPU setup, the same loop
+    processes control requests and retries kicks. The last ready vCPU wakes
+    the poller; the loop checks terminal events and processes pending pause
+    requests before opening the start gate. The `RECHECK` interval is one
+    second, so the mailbox and terminal queue are revisited even if a wakeup
+    is lost.
   - The poller is `mio`, which uses epoll on Linux and kqueue on macOS and is
     already in `Cargo.lock` through tokio. rust-vmm's event-manager and crosvm's
     `WaitContext` are epoll-only.
@@ -626,6 +644,36 @@ after creating a file, `boxlite-vmm` leaves it in place, even if partially
 written. The caller (runtime or runner) is responsible for cleanup, for example
 by exporting into a temporary directory and atomically renaming it on success.
 
+### Snapshot restore
+
+On Linux x86_64, `Vm::from_state(state_path, memory_path)` opens the two files
+produced by `VmControl::export`. It validates the v1 header, vCPU and IRQ chip
+order, RAM layout, and KVM GPA limit. Each file must end at its declared
+payload boundary. The constructor streams the RAM image into anonymous
+mappings, creates the host VM, and registers the mappings. A successful
+import returns a device-less VM in `Created`.
+
+`Vm::run` installs the saved machine state in order.
+
+1. The driver calls `restore_before_vcpus` to restore the VM clock before it
+   starts the vCPU threads.
+2. Each vCPU owner creates its vCPU, calls `restore_state` with the saved CPU
+   state, and calls `notify_guest_stopped` to notify the guest clock. It then
+   waits at the start gate.
+3. The driver handles queued terminal events first. Once every vCPU is ready,
+   if the stop latch is clear, the driver calls `restore_after_vcpus` to restore
+   the IRQ chips and PIT. Only success opens the gate for guest entry.
+
+A setup failure aborts guest entry. The driver joins every started vCPU and
+publishes `Exited`. A `control.request_pause()` reservation made in `Created` keeps
+guest entry closed through `Paused` until `control.resume()`.
+
+On Linux x86_64 with read/write `/dev/kvm`, `make test:integration:vmm:kvm`
+exercises flat-guest restore, including a 3073 MiB snapshot across the
+32-bit MMIO hole. `make test:integration:vmm:linux` uses `VMM_KERNEL` for the
+Linux restore round trip. `make coverage:vmm:kvm` and `make coverage:vmm:boot`
+exercise the same restore paths under coverage.
+
 ### Where the engine plugs in (M2)
 
 - **Engine choice.** The `native-vmm` experimental token gates
@@ -680,6 +728,30 @@ runtime can reuse a digest in-process when source file metadata matches and the
 timestamps were stable before hashing. A cold start copies into a staging
 directory and renames it into place after writing the completion stamp. Boxes
 using the same shim and firmware share one published directory.
+
+- **Inline hot path.** `ShimController::start` calls `stage_shim_async`,
+  which first runs `try_stage_shim_cached` inline on the caller thread without
+  waiting on the `LIFECYCLE_LOCK` write lock or entering `spawn_blocking`. It
+  collects source metadata via `collect_sources` (the shim binary and adjacent
+  `libkrunfw.*` firmware), reuses the `MEMO` digest, takes a non-blocking
+  `LIFECYCLE_LOCK.try_read()`, and verifies `.complete` existence, cached file
+  lengths (`complete_stamp`), and the 60s `STAMP_REFRESH_INTERVAL`.
+- **Async singleflight on misses.** When the hot path misses (cold cache,
+  shim or firmware change, active `LIFECYCLE_LOCK` writer, or expired 60s
+  refresh), `stage_shim_async` coalesces callers in `ASYNC_STAGE_FLIGHTS`
+  (`Weak<tokio::sync::OnceCell<...>>`) keyed by `AsyncFlightKey`:
+  canonicalized `cache_dir` (including missing tail components), logical
+  `source_key` (canonicalized parent directory plus logical filename), and
+  source `fingerprints` so concurrent firmware changes do not return a stale
+  generation. While the initializing task stays active, at most one task per
+  wave enters `tokio::task::spawn_blocking(stage_shim)`. Waiters share the
+  `Ok`/`Err` outcome, the initializing task removes the flight entry on
+  completion to prevent cross-wave negative caching, and `Weak` references plus
+  `retain` prevent leaks after cancellation or drop. `ShimController::start`
+  falls back to `StagedShim::Fallback` only on storage errors and propagates
+  `BoxliteError::Engine` (such as blocking task join or panic errors).
+- **Synchronous path.** `stage_shim` remains for the synchronous fallback
+  (`ShimSpawner` / `StagedShim::Unstaged`) and unit tests.
 
 ## Guest boot contract
 
@@ -829,7 +901,8 @@ The kernel then boots itself (Linux v6.12):
   - vCPU registers, interrupt-controller state (`hv_gic_state_*` on HVF, vgic
     attributes on KVM) and device state are plain data. They are serialised
     with serde, as in all four surveyed VMMs that take snapshots.
-  - A restore maps the memory file copy-on-write through `map_memory`.
+  - Device snapshots plan to map the memory file copy-on-write through
+    `map_memory`.
 - **M9, GPU.**
   - BoxLite's own devices stay on virtio-mmio.
   - A PCI transport serves only passed-through devices, in the ECAM and BAR
@@ -871,7 +944,7 @@ the M10 notes used these pinned sources:
 | [crosvm](https://github.com/google/crosvm/tree/4c88690f44c382e34bdff7ad18ca10f8f9de6aa2) | `4c88690` | `hypervisor/src/lib.rs`, `devices/src/bus.rs`, `aarch64/src/lib.rs` |
 | [OpenVMM](https://github.com/microsoft/openvmm/tree/998904f2debee98416c5d007a17f05be1b7dad34) | `998904f` | `vmm_core/virt_whp/src/`, `vmm_core/virt/src/irqcon.rs`, `vm/x86/x86emu/` |
 | [cloud-hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor/tree/c24527002473dec810ef98fe3befb558ff2d5ede) | `c245270` | `hypervisor/src/`, `vm-device/src/bus.rs`, `arch/src/*/layout.rs`, `README.md` |
-| [libkrun](https://github.com/libkrun/libkrun/tree/e12b9b3780ffa8df9f3e1797b217d13453479167) | `e12b9b3` | `src/hvf/src/lib.rs`, `src/vmm/src/builder.rs`, `init/init.c`, `src/devices/src/legacy/vcpu.rs`, `src/arch/src/x86_64/mod.rs`, `src/devices/src/fdt/aarch64.rs` |
+| [libkrun](https://github.com/boxlite-ai/libkrun/tree/a66775ca9f93a2662031c366a6c5d7b9da0e3bc3) | `a66775c` | `src/hvf/src/lib.rs`, `src/vmm/src/builder.rs`, `init/init.c`, `src/devices/src/legacy/vcpu.rs`, `src/arch/src/x86_64/mod.rs`, `src/devices/src/fdt/aarch64.rs` |
 | [alioth](https://github.com/google/alioth/tree/9d39a5d288fcd8630a24c5e762e4c31e97f1840f) | `9d39a5d` | `alioth/src/hv/hv.rs`, `alioth/src/arch/*/layout.rs` |
 | [hyperlight](https://github.com/hyperlight-dev/hyperlight/tree/398e7957c194ef6227d79fa729fd8dd43e5dc117) | `398e795` | `src/hyperlight_host/src/hypervisor/virtual_machine/mod.rs` |
 | [kvm-ioctls](https://github.com/rust-vmm/kvm-ioctls/tree/668b30b650c7032efcd1c3c82c065bd44036bea9) | `668b30b` | `kvm-ioctls/src/ioctls/vcpu.rs`, `kvm-ioctls/src/ioctls/vm.rs` |
