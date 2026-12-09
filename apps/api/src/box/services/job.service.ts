@@ -343,10 +343,11 @@ export class JobService {
     // status. Two overlapping terminal callbacks serialize at that lock — the
     // second one's FOR UPDATE read blocks, then returns the first one's
     // committed status (EvalPlanQual re-evaluates the row), so its
-    // `previousStatus` already equals the retried status and only the first
-    // dispatches the completion. The row still updates for the retry, so the
-    // runner's callback still succeeds. A WITH..SELECT answers the bare row
-    // array (unlike a plain UPDATE, which TypeORM wraps in [rows, affected]).
+    // `previousStatus` already equals the retried status — which is how the
+    // dispatch gate below tells the retry from the transition. The row still
+    // updates for the retry, so the runner's callback still succeeds. A
+    // WITH..SELECT answers the bare row array (unlike a plain UPDATE, which
+    // TypeORM wraps in [rows, affected]).
     const rows = (await this.jobRepository.query(
       `WITH previous AS (
          SELECT id, status FROM job WHERE id=$1 AND "runnerId"=$2 FOR UPDATE
@@ -405,29 +406,33 @@ export class JobService {
     const updatedJob = Object.assign(Object.create(Job.prototype) as Job, returned)
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
-    // CREATE_BOX completion delivery here is deliberately at-least-once: every
-    // terminal callback re-runs the handler, because its Box effects (the
-    // recovery/STARTED write) are conditional writes. A callback redelivery
-    // after the effects landed is a harmless no-op (the CTE whitelist rejects
-    // the already-STARTED row before any event or outcome is emitted); a
-    // redelivery after a failed effect write is the retry that un-sticks the
-    // box — swallowing it turned a transient recovery-write failure permanent
-    // (the job row was already COMPLETED, the box stayed ERROR with STARTED
-    // intent, sync skips ERROR rows, and stalled-job recovery only sees
-    // IN_PROGRESS jobs, so nothing ever retried the write).
+    // A terminal callback dispatches once per transition. The one exception
+    // is a CREATE_BOX COMPLETED callback, which is delivered at-least-once:
+    // its Box effects (the recovery/STARTED write) are conditional writes, so
+    // a redelivery after they landed is a harmless no-op (the CTE whitelist
+    // rejects the already-STARTED row), while a redelivery after a failed
+    // effect write is the retry that un-sticks the box — swallowing it turned
+    // a transient recovery-write failure permanent (the job row was already
+    // COMPLETED, the box stayed ERROR with STARTED intent, sync skips ERROR
+    // rows, and stalled-job recovery only sees IN_PROGRESS jobs, so nothing
+    // ever retried the write).
     //
-    // Design history: an earlier revision skipped redeliveries
-    // (`previousStatus !== status`) to stop two CONCURRENT callbacks from
-    // double-dispatching this handler. That concurrency concern is now covered
-    // by `previous`'s FOR UPDATE instead — racing callbacks serialize, the
-    // loser re-reads the committed status, and its duplicate handler run
-    // no-ops against the conditional writes. Don't reintroduce the gate for
-    // CREATE_BOX; if duplicate dispatch noise ever matters for a new job
-    // type, gate THAT type only. Non-CREATE_BOX types keep the transition
-    // gate — their handlers are not verified idempotent.
+    // CREATE_BOX FAILED stays behind the gate like every other type: its
+    // handler's ERROR write is unconditional — desired state is its only
+    // guard — so a redelivery would overwrite a box that had since been
+    // recovered or re-created under another job. The cost is that a FAILED
+    // delivery whose handler threw is not retried, as for any gated type.
+    //
+    // Design history: an earlier revision gated every type to stop two
+    // CONCURRENT callbacks from double-dispatching. That concurrency concern
+    // is covered by `previous`'s FOR UPDATE — racing callbacks serialize and
+    // the loser re-reads the committed status — but the gate also swallowed
+    // the CREATE_BOX COMPLETED retry, so it was lifted for that case alone.
+    // Widen the at-least-once case only to a handler whose writes are
+    // conditional, and do not gate CREATE_BOX COMPLETED again.
     if (
       (status === JobStatus.COMPLETED || status === JobStatus.FAILED) &&
-      (updatedJob.type === JobType.CREATE_BOX || previousStatus !== status)
+      (previousStatus !== status || (updatedJob.type === JobType.CREATE_BOX && status === JobStatus.COMPLETED))
     ) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {

@@ -8,6 +8,9 @@ import { Job } from '../entities/job.entity'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxState } from '../enums/box-state.enum'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 
 describe('JobStateHandlerService migration job routing', () => {
@@ -201,5 +204,127 @@ describe('JobStateHandlerService failed pulls', () => {
     await h.service.handleJobCompletion(failed(JobType.STOP_BOX))
 
     expect(h.imagePullFailureService.reasonFor).not.toHaveBeenCalled()
+  })
+})
+
+// The create request holds no state-change lock across its job, so the lock
+// under that key when a CREATE_BOX completion arrives belongs to whichever
+// lifecycle operation holds it now. Only a delivery that applied the
+// completion releases it.
+describe('JobStateHandlerService CREATE_BOX state-change lock', () => {
+  function makeService(completeCreateBox: jest.Mock, box: Record<string, unknown> | null) {
+    const boxRepository = {
+      findOne: jest.fn().mockResolvedValue(box),
+      update: jest.fn().mockResolvedValue(undefined),
+      completeCreateBox,
+    } as any
+    const redisLockProvider = { unlock: jest.fn().mockResolvedValue(undefined) } as any
+    const pullFailures = {
+      reasonFor: jest.fn(async (_box: unknown, reason: string) => reason),
+      isImageRelatedFailure: jest.fn().mockReturnValue(false),
+    }
+    const service = new JobStateHandlerService(
+      boxRepository,
+      redisLockProvider,
+      { handleJobCompletion: jest.fn() } as any,
+      pullFailures as any,
+      { handleJobCompletion: jest.fn() } as any,
+    )
+    return { service, boxRepository, redisLockProvider, pullFailures }
+  }
+
+  const create = (status: JobStatus, errorMessage?: string) =>
+    new Job({
+      id: 'job-1',
+      type: JobType.CREATE_BOX,
+      status,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+      errorMessage,
+    })
+
+  it('releases the lock when the COMPLETED delivery writes the STARTED row', async () => {
+    const h = makeService(jest.fn().mockResolvedValue({ id: 'box-1', organizationId: 'org-1' }), null)
+
+    await h.service.handleJobCompletion(create(JobStatus.COMPLETED))
+
+    expect(h.redisLockProvider.unlock).toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
+  })
+
+  it('releases the lock when the FAILED delivery writes the ERROR row', async () => {
+    const h = makeService(jest.fn(), { id: 'box-1', organizationId: 'org-1', desiredState: 'started' })
+
+    await h.service.handleJobCompletion(create(JobStatus.FAILED, 'create failed'))
+
+    expect(h.boxRepository.update).toHaveBeenCalledTimes(1)
+    expect(h.redisLockProvider.unlock).toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
+  })
+
+  it('releases the lock when the delivery recovers the row into STARTED', async () => {
+    const h = makeService(jest.fn().mockResolvedValue(null), {
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      runnerId: 'runner-1',
+    })
+    h.boxRepository.recoverFromCreateTimeout = jest.fn().mockResolvedValue({ id: 'box-1', organizationId: 'org-1' })
+
+    await h.service.handleJobCompletion(create(JobStatus.COMPLETED))
+
+    expect(h.boxRepository.recoverFromCreateTimeout).toHaveBeenCalledTimes(1)
+    expect(h.redisLockProvider.unlock).toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
+  })
+
+  // A late redelivery after another writer completed the box: the lock under
+  // the key is no longer this job's to release.
+  it('leaves the lock alone when a repeated COMPLETED delivery finds the box already STARTED', async () => {
+    const h = makeService(jest.fn().mockResolvedValue(null), {
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      daemonVersion: '2.4.1',
+    })
+    const job = create(JobStatus.COMPLETED)
+    job.resultMetadata = JSON.stringify({ daemonVersion: '2.4.1' })
+
+    await h.service.handleJobCompletion(job)
+
+    expect(h.boxRepository.update).not.toHaveBeenCalled()
+    expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
+  })
+
+  it('leaves the lock alone when the box moved past the create before a FAILED delivery', async () => {
+    const h = makeService(jest.fn(), { id: 'box-1', organizationId: 'org-1', desiredState: 'stopped' })
+
+    await h.service.handleJobCompletion(create(JobStatus.FAILED, 'create failed'))
+
+    expect(h.boxRepository.update).not.toHaveBeenCalled()
+    expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
+  })
+
+  it('leaves the lock alone when the completion write throws', async () => {
+    const h = makeService(jest.fn().mockRejectedValue(new Error('connection reset')), null)
+
+    await h.service.handleJobCompletion(create(JobStatus.COMPLETED))
+
+    expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
+  })
+
+  // The row write landed, so the job's claim on the box ended with it, even
+  // when an effect behind the write fails.
+  it('still releases the lock when an effect after the ERROR write throws', async () => {
+    const h = makeService(jest.fn(), { id: 'box-1', organizationId: 'org-1', desiredState: 'started' })
+    h.pullFailures.isImageRelatedFailure.mockImplementation(() => {
+      throw new Error('catalog lookup failed')
+    })
+
+    await h.service.handleJobCompletion(create(JobStatus.FAILED, 'create failed'))
+
+    expect(h.boxRepository.update).toHaveBeenCalledTimes(1)
+    expect(h.redisLockProvider.unlock).toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
   })
 })

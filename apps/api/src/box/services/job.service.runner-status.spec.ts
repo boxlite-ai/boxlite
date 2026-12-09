@@ -231,4 +231,39 @@ describe('JobService.updateRunnerJobStatus', () => {
       expect.objectContaining({ id: jobId, type: JobType.CREATE_BOX, status: JobStatus.COMPLETED }),
     )
   })
+
+  it('invokes the completion handler for the first CREATE_BOX FAILED delivery', async () => {
+    const firstRow = Object.assign(makeJob(JobStatus.FAILED), {
+      type: JobType.CREATE_BOX,
+      status: JobStatus.FAILED,
+      version: 2,
+      previousStatus: JobStatus.IN_PROGRESS,
+    })
+    const { service, jobStateHandlerService } = makeService([firstRow], makeJob(JobStatus.IN_PROGRESS))
+
+    await updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.FAILED)
+
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: jobId, type: JobType.CREATE_BOX, status: JobStatus.FAILED }),
+    )
+  })
+
+  // A repeated FAILED callback is a redelivery, not a transition. The FAILED
+  // handler's ERROR write is unconditional, so replaying it would overwrite a
+  // box that had since been recovered or re-created under another job; the
+  // first delivery already applied it.
+  it('skips the completion handler when a CREATE_BOX callback repeats FAILED', async () => {
+    const retryRow = Object.assign(makeJob(JobStatus.FAILED), {
+      type: JobType.CREATE_BOX,
+      status: JobStatus.FAILED,
+      version: 3,
+      previousStatus: JobStatus.FAILED,
+    })
+    const { service, jobStateHandlerService } = makeService([retryRow], retryRow)
+
+    await updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.FAILED)
+
+    expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+  })
 })

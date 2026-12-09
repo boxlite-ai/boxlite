@@ -2225,7 +2225,21 @@ rewrites a create the runner said failed. TypeORM uses Redis key prefix
 every current and previous lookup-key variant, one DEL per key through a
 pipeline so the batch stays Redis-Cluster safe.
 
-Run `make test:apps:api TEST_FILES='box-activity|box.repository.spec|box.service|box-state-waiter|job-state-handler|runner.service|commerce-box-limit|image-|organization-box-limits|ttl-lru-cache'`.
+A runner status callback dispatches its completion handler once per status
+transition, judged against the row the status update locked. The exception is a
+`CREATE_BOX` `COMPLETED` callback, which dispatches on every delivery: the
+conditional writes above make a repeat a no-op, or the retry that rescues a
+first delivery whose effect write failed. A `CREATE_BOX` `FAILED` callback
+keeps the transition rule because its `ERROR` write guards on desired state
+only, so a repeat would overwrite a box that had since been recovered or
+re-created under another job. Author tradeoff: a `FAILED` delivery whose
+handler throws is not retried, as for every other transition-gated job type.
+The create handler reports whether its delivery wrote the Box row, and only
+such a delivery releases the Box's state-change Redis lock: the create request
+holds no lock across its job, so the lock under that key belongs to whichever
+lifecycle operation holds it now.
+
+Run `make test:apps:api TEST_FILES='box-activity|box.repository.spec|box.service|box-state-waiter|job-state-handler|job.service.runner-status|runner.service|commerce-box-limit|image-|organization-box-limits|ttl-lru-cache'`.
 Set the normal loopback `DB_*` variables to execute the real-PostgreSQL CTE cases;
 without `DB_HOST`, that integration suite skips.
 
