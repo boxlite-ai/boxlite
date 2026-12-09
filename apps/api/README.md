@@ -787,19 +787,37 @@ and synchronous SDK behavior are unchanged; a timeout is not a running Box.
 
 ## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
 
-The PostgreSQL pool keeps no retained connections by default (`DB_POOL_MIN=0`), so unset
-deployments on small database tiers stay safe; the idle timeout defaults to 30 seconds
-(`DB_POOL_IDLE_TIMEOUT_MS`). An unset `DB_POOL_MAX` resolves to `max(10, DB_POOL_MIN)` so the
-ceiling always holds the configured floor, and `DB_POOL_MIN` is clamped to a lower explicit
-`DB_POOL_MAX`. All three knobs must be whole numbers: a malformed value fails boot instead of
-silently becoming `NaN`, and an idle timeout beyond the Node.js 32-bit timer limit fails boot
-the same way. Sized stages opt in to a warm floor through their stage store — stage and
-production set `DB_POOL_MIN=20` against their database connection budgets, while dev leaves
-the floor unset. After `app.init()` and before `listen()`,
-bootstrap issues `SELECT 1` through every configured minimum connection in parallel, so the
-first requests do not pay fresh physical-connection setup. Warmup is skipped entirely when
-`skipConnections` is enabled or the floor is `0`, logs failures, and bounds the startup wait
-to 30 seconds before proceeding to `listen()`.
+The PostgreSQL pool retains 20 connections by default (`DB_POOL_MIN=20`); the idle timeout defaults
+to 30 seconds (`DB_POOL_IDLE_TIMEOUT_MS`). An unset `DB_POOL_MAX` resolves to
+`max(10, DB_POOL_MIN)` so the ceiling always holds the configured floor, and `DB_POOL_MIN` is
+clamped to a lower explicit `DB_POOL_MAX`. All three knobs must be whole numbers: a malformed value
+fails boot instead of silently becoming `NaN`, and an idle timeout beyond the Node.js 32-bit timer
+limit fails boot the same way. After `app.init()` and before `listen()`, bootstrap issues `SELECT 1`
+through every configured minimum connection in parallel, so the first requests do not pay fresh
+physical-connection setup. Warmup is skipped entirely when `skipConnections` is enabled or the floor
+is `0`, logs failures, and bounds the startup wait to 30 seconds before proceeding to `listen()`.
+
+`DB_POOL_AGGRESSIVE_WARMUP_ENABLED=true` holds the pool at its ceiling instead of its floor: the floor
+becomes `DB_POOL_MAX`, and the boot warmup fills to the ceiling in rounds of five connections. Each
+opened connection stays checked out until it has answered `SELECT 1` and the fill ends, because
+pg-pool hands a released client to the next caller and the pool would never grow. `DatabasePoolWarmup`
+then ticks every ten seconds to replace what was lost and to prove one batch of the idle connections.
+pg-pool hands out the most recently released client first, so the tick checks every idle connection
+out for a moment, returns all but the five longest-idle that have not answered in the current cycle,
+and runs `SELECT 1` on those five; once nothing idle is left unproven the cycle starts over, so a
+full cycle covers the pool and any connection rebuilt along the way. A ping gets two seconds to
+answer, and a connection that misses it has its socket destroyed before it is handed back as broken,
+to be replaced by a later tick. The batch is skipped while requests are queued for a connection, and a
+drain under way is returned untouched once a request queues or the shutdown starts. A
+fill opens five connections at a time and holds what it opened until it ends; pg-pool hands out an
+idle client before it opens one, so the fill checks the idle connections out only while the new ones
+are started and returns them without a query. It steps aside between rounds while requests are queued
+and stops at the first refused connection so a recovering primary is not pressed. Shutdown waits for a
+tick that still holds connections before the pool is ended. Pooled sockets turn on TCP keepalive with a
+60-second idle delay: neither the Node client (`keepAlive: false` by default) nor the server
+(`tcp_keepalives_idle` at its operating-system default) keeps an idle flow alive by itself, and a flow
+idle for 350 seconds is forgotten by the network on current AWS instance types. With the switch off
+none of this runs and the pool keeps only its `DB_POOL_MIN` floor.
 
 `JobController` routes authenticate through `RunnerAuthGuard` alone. The guard resolves the
 bearer token itself via `ApiKeyStrategy.validateRunner(token)`, which skips the

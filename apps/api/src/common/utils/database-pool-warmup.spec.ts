@@ -4,6 +4,9 @@
  */
 
 import { Logger } from '@nestjs/common'
+import { Test } from '@nestjs/testing'
+import { getDataSourceToken } from '@nestjs/typeorm'
+import { TypedConfigService } from '../../config/typed-config.service'
 import { poolClientOptions, DatabasePoolWarmup } from './database-pool-warmup'
 
 type FakeClient = {
@@ -124,6 +127,34 @@ describe('pool client options', () => {
       keepAliveInitialDelayMillis: 60_000,
     })
   })
+
+  it('leaves every knob to pg-pool when no settings were resolved', () => {
+    const knobs = { max: undefined, min: undefined, idleTimeoutMillis: undefined, connectionTimeoutMillis: undefined }
+
+    expect(poolClientOptions()).toEqual(knobs)
+    expect(poolClientOptions({ warmup: { enabled: true } })).toEqual({
+      ...knobs,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 60_000,
+    })
+  })
+})
+
+describe('DatabasePoolWarmup injection', () => {
+  // The config dependency is found through constructor metadata, which a
+  // type-only import erases; the provider then has nothing to resolve at boot.
+  it('resolves both constructor dependencies through the injector', async () => {
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        DatabasePoolWarmup,
+        { provide: getDataSourceToken(), useValue: { isInitialized: false, driver: {} } },
+        { provide: TypedConfigService, useValue: { get: () => undefined } },
+      ],
+    }).compile()
+
+    expect(moduleRef.get(DatabasePoolWarmup)).toBeInstanceOf(DatabasePoolWarmup)
+    await moduleRef.close()
+  })
 })
 
 describe('DatabasePoolWarmup', () => {
@@ -160,7 +191,7 @@ describe('DatabasePoolWarmup', () => {
     expect(setIntervalSpy).not.toHaveBeenCalled()
   })
 
-  it('starts ticking at bootstrap and stops at shutdown', () => {
+  it('starts ticking at bootstrap and stops at shutdown', async () => {
     const pool = fakePool(4)
     const timer = { unref: jest.fn() }
     jest.spyOn(global, 'setInterval').mockReturnValue(timer as never)
@@ -170,7 +201,7 @@ describe('DatabasePoolWarmup', () => {
     warmup.onApplicationBootstrap()
 
     expect(timer.unref).toHaveBeenCalledTimes(1)
-    warmup.onApplicationShutdown()
+    await warmup.beforeApplicationShutdown()
     expect(clearIntervalSpy).toHaveBeenCalledWith(timer)
   })
 
@@ -246,6 +277,47 @@ describe('DatabasePoolWarmup', () => {
     expect(pool.clients).toHaveLength(6)
   })
 
+  it.each([
+    [5, 4],
+    [8, 2],
+  ])(
+    'returns the idle connections untouched before it proves the ones it opens (ceiling %s, idle %s)',
+    async (max, idle) => {
+      const pool = fakePool(max)
+      const { warmup } = build(pool)
+      warmup.onApplicationBootstrap()
+      await idleClients(pool, idle)
+      const survivors = [...pool.clients]
+
+      await warmup.tick()
+
+      const opened = pool.clients.slice(idle)
+      expect(opened).toHaveLength(max - idle)
+      // Each connection answers once: the opened ones in the fill, the idle ones
+      // in the batch behind it.
+      expect(queriesOf(pool)).toEqual(pool.clients.map(() => 1))
+      for (const client of survivors) {
+        expect(client.release.mock.invocationCallOrder[1]).toBeLessThan(opened[0].query.mock.invocationCallOrder[0])
+      }
+      expect(pool.idleCount).toBe(max)
+    },
+  )
+
+  it('opens nothing when it cannot check the idle connections out', async () => {
+    const pool = fakePool(6)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+    pool.state.refuseCheckoutsAfter = 2
+
+    await warmup.tick()
+
+    expect(pool.totalCount).toBe(4)
+    expect(pool.idleCount).toBe(4)
+    expect(queriesOf(pool)).toEqual([0, 0, 0, 0])
+    expect(warn).not.toHaveBeenCalled()
+  })
+
   it('proves one batch of the longest-idle connections per tick and cycles through the pool', async () => {
     const pool = fakePool(12)
     const { warmup } = build(pool)
@@ -309,6 +381,72 @@ describe('DatabasePoolWarmup', () => {
     await warmup.tick()
 
     expect(queriesOf(pool)).toEqual([0, 0, 0, 0])
+    expect(pool.idleCount).toBe(4)
+  })
+
+  it('returns every idle connection untouched once a request starts waiting during the drain', async () => {
+    const pool = fakePool(4)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+    const connect = pool.connect.getMockImplementation()!
+    // A request queues for a connection once two idle ones are left.
+    pool.connect.mockImplementation(() => {
+      if (pool.idle.length === 2) pool.waitingCount = 1
+      return connect()
+    })
+
+    await warmup.tick()
+
+    expect(queriesOf(pool)).toEqual([0, 0, 0, 0])
+    expect(pool.idleCount).toBe(4)
+  })
+
+  it('returns every idle connection untouched once the shutdown starts during the drain', async () => {
+    const pool = fakePool(4)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+    const connect = pool.connect.getMockImplementation()!
+    pool.connect.mockImplementation(() => {
+      if (pool.idle.length === 2) void warmup.beforeApplicationShutdown()
+      return connect()
+    })
+
+    await warmup.tick()
+
+    expect(queriesOf(pool)).toEqual([0, 0, 0, 0])
+    expect(pool.idleCount).toBe(4)
+  })
+
+  it('waits for a tick that still holds connections before the shutdown goes on', async () => {
+    const pool = fakePool(4)
+    const answers: Array<() => void> = []
+    pool.state.answer = () => new Promise<void>((resolve) => answers.push(resolve))
+    const { warmup } = build(pool)
+    let fire = () => undefined as void
+    jest.spyOn(global, 'setInterval').mockImplementation(((callback: () => void) => {
+      fire = callback
+      return { unref: () => undefined } as unknown as NodeJS.Timeout
+    }) as never)
+    jest.spyOn(global, 'clearInterval').mockImplementation(() => undefined)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+
+    // The tick is parked on its probes, with every connection checked out.
+    fire()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(pool.idleCount).toBe(0)
+
+    let done = false
+    const shutdown = warmup.beforeApplicationShutdown().then(() => {
+      done = true
+    })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(done).toBe(false)
+
+    for (const answer of answers.splice(0)) answer()
+    await shutdown
     expect(pool.idleCount).toBe(4)
   })
 

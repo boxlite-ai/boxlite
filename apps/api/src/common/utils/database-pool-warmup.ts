@@ -3,11 +3,11 @@
  * Copyright (c) 2026 BoxLite AI
  */
 
-import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common'
+import { BeforeApplicationShutdown, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common'
 import { InjectDataSource } from '@nestjs/typeorm'
 import type { DataSource } from 'typeorm'
 import type { DatabasePoolSettings } from '../../config/configuration'
-import type { TypedConfigService } from '../../config/typed-config.service'
+import { TypedConfigService } from '../../config/typed-config.service'
 
 /** How long bootstrap waits for the pool to fill before it listens anyway. */
 export const POOL_WARMUP_TIMEOUT_MS = 30_000
@@ -48,15 +48,17 @@ type PoolSettings = DatabasePoolSettings & { connectionTimeoutMillis: number }
 /**
  * What TypeORM hands pg-pool as `extra`. TCP keepalive joins only under the
  * aggressive warmup: only then do connections outlive the idle timeout. With
- * the switch off, only the four pool knobs are passed.
+ * the switch off, only the four pool knobs are passed. A setting the
+ * configuration does not hold is passed as undefined, which leaves pg-pool's
+ * own default in place.
  */
-export function poolClientOptions(pool: PoolSettings) {
+export function poolClientOptions(pool?: Partial<PoolSettings>) {
   return {
-    max: pool.max,
-    min: pool.min,
-    idleTimeoutMillis: pool.idleTimeoutMillis,
-    connectionTimeoutMillis: pool.connectionTimeoutMillis,
-    ...(pool.warmup.enabled ? { keepAlive: true, keepAliveInitialDelayMillis: TCP_KEEPALIVE_IDLE_MS } : {}),
+    max: pool?.max,
+    min: pool?.min,
+    idleTimeoutMillis: pool?.idleTimeoutMillis,
+    connectionTimeoutMillis: pool?.connectionTimeoutMillis,
+    ...(pool?.warmup?.enabled ? { keepAlive: true, keepAliveInitialDelayMillis: TCP_KEEPALIVE_IDLE_MS } : {}),
   }
 }
 
@@ -68,13 +70,15 @@ export function poolClientOptions(pool: PoolSettings) {
  * once at boot, and gets no keepalive.
  */
 @Injectable()
-export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplicationShutdown {
+export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplicationShutdown {
   private readonly logger = new Logger(DatabasePoolWarmup.name)
   private readonly lifecycle = new AbortController()
   /** Idle connections that already answered in the current cycle. */
   private readonly proven = new WeakSet<object>()
   private timer?: NodeJS.Timeout
   private busy = false
+  /** The tick or fill that is running; it may hold checked-out clients. */
+  private inflight?: Promise<unknown>
   private readonly onClientError = () => undefined
 
   constructor(
@@ -85,13 +89,19 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
   onApplicationBootstrap(): void {
     if (!this.config.get('database.pool.warmup.enabled') || this.config.get('skipConnections')) return
     if (!this.pool()) return
-    this.timer = setInterval(() => void this.tick(), TICK_MS)
+    this.timer = setInterval(() => this.track(this.tick()), TICK_MS)
     this.timer.unref()
   }
 
-  onApplicationShutdown(): void {
+  /**
+   * Runs ahead of the pool's own shutdown, which belongs to a module farther
+   * from the root and so ends the pool after this hook: a run still holding
+   * clients would keep `pool.end()` waiting for its probe to time out.
+   */
+  async beforeApplicationShutdown(): Promise<void> {
     this.lifecycle.abort()
     clearInterval(this.timer)
+    await this.inflight
   }
 
   /** Fills the pool to its ceiling; `listen()` should not wait longer than the timeout. */
@@ -112,6 +122,7 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
     const filling = this.fill(target, deadline.signal).finally(() => {
       this.busy = false
     })
+    this.track(filling)
     const outcome = await Promise.race([filling, timedOut]).catch((error: Error) => {
       this.logger.warn(`PG pool warmup failed: ${error.message}`)
       return [] as PromiseSettledResult<unknown>[]
@@ -166,7 +177,10 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
       while (!signal.aborted && !this.lifecycle.signal.aborted && pool.waitingCount === 0) {
         const deficit = Math.min(CONCURRENCY, target - pool.totalCount)
         if (deficit <= 0) break
-        const opened = await Promise.allSettled(Array.from({ length: deficit }, () => this.open(pool)))
+        const opening = await this.start(pool, deficit)
+        // A refused checkout means the pool is closing; there is nothing to fill.
+        if (!opening) break
+        const opened = await Promise.allSettled(opening)
         results.push(...opened)
         for (const result of opened) {
           if (result.status === 'fulfilled') held.push(result.value)
@@ -180,6 +194,30 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
       releaseHeld()
     }
     return results
+  }
+
+  /**
+   * Starts `count` connections and hands back the promises that settle once
+   * each has answered. pg-pool hands out an idle client before it opens one,
+   * so the idle connections are checked out while the new ones are started and
+   * returned untouched before any of them answers; only microtasks run in
+   * between, so no request finds the pool empty. Nothing is started when an
+   * idle client cannot be checked out: the pool is closing.
+   */
+  private async start(pool: Pool, count: number): Promise<Promise<PoolClient>[] | undefined> {
+    const idle: PoolClient[] = []
+    while (pool.idleCount > 0) {
+      try {
+        idle.push(await this.checkout(pool))
+      } catch {
+        this.returnOldestFirst(idle)
+        return undefined
+      }
+    }
+    // Nothing is idle now, so each of these opens a connection.
+    const opening = Array.from({ length: count }, () => this.open(pool))
+    this.returnOldestFirst(idle)
+    return opening
   }
 
   /**
@@ -203,17 +241,19 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
       idle.push(client)
     }
     if (idle.length === 0) return
+    // A request that queued, or a shutdown that began, during the drain needs
+    // the connections more than the batch does.
+    if (this.lifecycle.signal.aborted || pool.waitingCount > 0) {
+      this.returnOldestFirst(idle)
+      return
+    }
     const unproven = idle.filter((client) => !this.proven.has(client))
     if (unproven.length === 0) {
       for (const client of idle) this.proven.delete(client)
     }
     // The drain is most recent first, so the longest-idle batch is at the end.
     const batch = (unproven.length > 0 ? unproven : idle).slice(-CONCURRENCY)
-    const pinging = new Set(batch)
-    // Returned oldest first, which leaves pg-pool's idle order as it was found.
-    for (let index = idle.length - 1; index >= 0; index -= 1) {
-      if (!pinging.has(idle[index])) this.release(idle[index])
-    }
+    this.returnOldestFirst(idle, new Set(batch))
     const outcomes = await Promise.all(batch.map((client) => this.probe(client)))
     for (const client of batch) this.proven.add(client)
     const discarded = outcomes.filter((outcome) => outcome === 'discarded').length
@@ -259,6 +299,25 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, OnApplication
   private release(client: PoolClient): void {
     client.removeListener('error', this.onClientError)
     client.release()
+  }
+
+  /**
+   * Returns clients drained from the pool oldest first, which leaves pg-pool's
+   * idle order as it was found. The ones in `kept` stay checked out.
+   */
+  private returnOldestFirst(clients: PoolClient[], kept?: ReadonlySet<PoolClient>): void {
+    for (let index = clients.length - 1; index >= 0; index -= 1) {
+      if (!kept?.has(clients[index])) this.release(clients[index])
+    }
+  }
+
+  /** Follows a run until it has returned every client it checked out. */
+  private track(run: Promise<unknown>): void {
+    this.inflight = run
+    const settle = () => {
+      if (this.inflight === run) this.inflight = undefined
+    }
+    void run.then(settle, settle)
   }
 
   /**
