@@ -144,6 +144,10 @@ impl FsShares {
     pub fn shares(&self) -> &[FsShare] {
         &self.shares
     }
+
+    pub(crate) fn remove(&mut self, tag: &str) {
+        self.shares.retain(|share| share.tag != tag);
+    }
 }
 
 /// Disk image format.

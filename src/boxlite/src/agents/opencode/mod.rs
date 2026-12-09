@@ -98,6 +98,10 @@ impl Server {
     ) -> BoxliteResult<Arc<Self>> {
         let lock = setup_lock(box_backend.id());
         let _setup = lock.lock().await;
+        let bin_dir = match bin_dir {
+            Some(directory) => Some(directory),
+            None => managed_binary_directory(box_backend.as_ref()).await?,
+        };
         let shell = Shell { bin_dir };
         let (state, password) = setup(box_backend.as_ref(), &shell).await?;
         let server = Self::new(network, &password);
@@ -980,6 +984,39 @@ enum ServiceState {
 /// signal. So a pid counts only while it runs `opencode serve --service`, and a
 /// stale registration is deleted before any setting changes. A live service at
 /// another address is left alone and reported.
+async fn managed_binary_directory(
+    box_backend: &dyn BoxBackend,
+) -> BoxliteResult<Option<&'static str>> {
+    use boxlite_shared::constants::{managed_opencode, mount_tags};
+    let directory = managed_opencode::CONTAINER_DIRECTORY;
+    let script = format!(
+        r#"while IFS=' ' read -r id parent device root path options rest; do
+  [ "$path" = '{directory}' ] || continue
+  case ",$options," in *,ro,*) ;; *) continue ;; esac
+  case " $rest " in
+    *' - virtiofs {tag} '*) echo managed; break ;;
+  esac
+done </proc/self/mountinfo"#,
+        tag = mount_tags::OPENCODE,
+    );
+    let shell = Shell { bin_dir: None };
+    let mount = run(box_backend, shell.command(&script).timeout(READY_TIMEOUT)).await?;
+    if mount.0 != 0 || mount.1.trim() != "managed" {
+        return Ok(None);
+    }
+    let version = run(
+        box_backend,
+        shell
+            .command("opencode --version 2>/dev/null")
+            .timeout(READY_TIMEOUT),
+    )
+    .await;
+    if matches!(version, Ok((0, value)) if value.trim() == SUPPORTED_VERSION) {
+        return Ok(None);
+    }
+    Ok(Some(directory))
+}
+
 async fn setup(
     box_backend: &dyn BoxBackend,
     shell: &Shell<'_>,
@@ -1018,7 +1055,7 @@ opencode service get password"#
     let (exit_code, reply) = run(box_backend, command).await?;
     if exit_code != 0 {
         return Err(BoxliteError::Execution(format!(
-            "could not prepare the OpenCode service (exit code {exit_code}); the Box must provide OpenCode {SUPPORTED_VERSION} and sh"
+            "could not prepare the OpenCode service (exit code {exit_code}); check the managed OpenCode mount, or install OpenCode {SUPPORTED_VERSION} on PATH with sh, sed, tr and rm"
         )));
     }
     parse_setup(&reply)

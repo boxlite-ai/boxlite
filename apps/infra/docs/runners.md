@@ -56,7 +56,15 @@ Use the [scale-out procedure](#scale-out) to add and qualify hosts before routin
 
 The builder installs only verified bytes under `/opt/boxlite/agents/opencode/2.2.2/linux-amd64/`.
 Runner bootstrap and host convergence check the local file and report a missing or damaged executable as an optional capability.
-OpenCode installation requires network access only in the image build. Box attachment and Agent API readiness are separate checks.
+OpenCode installation requires network access only in the image build.
+
+Each eligible libkrun Box gets the Runner directory as a read-only share when its VM starts.
+The guest attaches the share at `/opt/boxlite/opencode/2.2.2` before the workload starts.
+If the guest finds a conflicting path or cannot mount the share, ordinary Box startup continues.
+If the VM fails to boot with the optional share, the Runner stops the failed attempt and tries once without it.
+
+The first Agent call starts OpenCode inside that Box. An OpenCode 2.2.2 already available on the Box's PATH takes precedence.
+The shared directory contains the executable and its license. Each Box stores its own configuration, sessions and workspace.
 
 ## Build and promote
 
