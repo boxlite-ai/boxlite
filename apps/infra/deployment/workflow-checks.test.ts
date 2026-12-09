@@ -54,6 +54,8 @@ for (const [name, job, linuxRunner] of [
 }
 
 for (const [name, job, runner] of [
+  ['start-product-release.yml', 'classify', 'boxlite'],
+  ['start-product-release.yml', 'start', 'boxlite'],
   ['build-go.yml', 'config', 'boxlite'],
   ['build-plugins.yml', 'build', 'boxlite'],
   ['api-client-drift.yml', 'check-generated-clients', 'boxlite-2vcpu-8gbmem-30gbdisk'],

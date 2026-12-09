@@ -11,7 +11,7 @@ permissions:
 jobs:
   classify:
     if: github.event.pull_request.merged
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     timeout-minutes: 5
     outputs:
       is-release: ${{ steps.pr.outputs.is-release }}
@@ -28,7 +28,7 @@ jobs:
   start:
     needs: classify
     if: needs.classify.outputs.is-release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     timeout-minutes: 5
     permissions:
       contents: write
