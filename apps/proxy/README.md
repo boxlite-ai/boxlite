@@ -76,12 +76,20 @@ source is independent of its binding target. It drops any port and trailing DNS
 root dot, lowercases the hostname, then asks `GET /api/preview/domains/{hostname}` on every
 request. The API's domain service resolves the stored box-port target; its preview controller
 then checks the target's public tunnel, inbound and box state before returning `{boxId, port}`.
-Private tunnels and other refusals return `404`, and an
+For Box targets, private tunnels and other refusals return `404`, and an
 API failure is `502` — the proxy never falls back to a stale answer or to the legacy parse. The
 lookup is not cached, so a released name stops forwarding at once; the port's access verdict keeps
-its 3-second cache. There is no sign-in on these hosts: a box with inbound disabled is a `404`, not
+its 3-second cache. There is no sign-in on Box-target hosts: a box with inbound disabled is a `404`, not
 a redirect. `/health`, `/login`, `/callback`, and `/__boxlite/auth/callback` under a platform subdomain belong to the user's service, and
 the browser warning applies as on any box host. The app domain's apex itself is not a box host.
+
+An App target resolves to `{type: "app", environmentId}`. The proxy forwards its HTTP requests
+and WebSocket upgrades to `/api/internal/apps/ingress/{environmentId}` on the platform API,
+preserving the public Host, application Authorization, cookies, query and body. Proxy identity
+uses `X-BoxLite-Proxy-Token`; incoming identity and Supervisor control headers are removed.
+The AppGateway checks the hostname binding and applies App access and end-user login before
+forwarding to its private Box tunnel. Raw CONNECT on an App hostname is refused; it cannot
+bypass the AppGateway's HTTP access policy.
 
 Domain ownership and bindings survive tunnel revocation. Binding a name does not
 publish its port, and unbinding does not revoke it. Domain lookup itself carries no
@@ -352,3 +360,12 @@ runs the proxy on port 4000 with the rest of the local stack.
 - [`../libs/common-go/pkg/proxy/`](../libs/common-go/pkg/proxy/): shared reverse proxy and stream relay
 - Runner side: [`network_tunnel.go`](../runner/pkg/api/controllers/network_tunnel.go) and
   [`guest_port_tunnel.go`](../runner/pkg/boxlite/guest_port_tunnel.go)
+
+## Cloud feature usage
+
+After successful guest HTTP forwarding (2xx/3xx or 101), or an accepted CONNECT with a Runner connection,
+Proxy attempts a nonblocking local enqueue. A separate background worker batches observations using the
+existing API URL and Proxy token; no analytics request is awaited by forwarding. A full queue drops evidence.
+The reporter has its own HTTP transport, a two-second upload deadline and no retries or redirects.
+Invalid reporter configuration disables collection without stopping Proxy.
+See [collection and loss boundaries](../api/README.md#cloud-feature-use-evidence).

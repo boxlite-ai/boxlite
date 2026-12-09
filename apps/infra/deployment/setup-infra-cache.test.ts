@@ -55,7 +55,7 @@ test('infra dependency caches finish saving before the caller can change its che
 
 test('SST platform caches are saved by their deployment consumer using the recorded restore key', () => {
   const setup = action('setup-infra')
-  const restore = setup.runs.steps.find((step: any) => step.with?.path === 'apps/infra/mdeploy/.sst/platform')
+  const restore = setup.runs.steps.find((step: any) => step.id === 'platform')
   assert.equal(
     restore.uses,
     'actions/cache/restore@v4',
@@ -72,7 +72,7 @@ test('SST platform caches are saved by their deployment consumer using the recor
   const save = steps.findIndex((step: any) => step.uses === 'actions/cache/save@v4')
   const report = steps.findIndex((step: any) => step.name === 'Report')
   assert.ok(apply < save && save < report, 'save the generated platform before leaving this source tree')
-  assert.equal(steps[save].with.path, restore.with.path)
+  assert.equal(steps[save].with.path, restore.with.path.replace('${{ inputs.source-root }}', prepared.with['source-root']))
   assert.equal(steps[save].with.key, '$' + '{{ steps.infra.outputs.platform-cache-key }}')
   for (const [hit, key, files, expected] of [
     ['false', 'restored-key', 'platform-files', true],

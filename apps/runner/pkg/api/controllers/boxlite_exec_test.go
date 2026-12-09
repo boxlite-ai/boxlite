@@ -51,7 +51,10 @@ func withFreshExecManager(t *testing.T) *boxlite.ExecManager {
 	original := execManager
 	fresh := boxlite.NewExecManager()
 	execManager = fresh
-	t.Cleanup(func() { execManager = original })
+	t.Cleanup(func() {
+		execManager = original
+		fresh.Stop()
+	})
 	return fresh
 }
 
@@ -380,5 +383,528 @@ func TestStartOptionsFrom(t *testing.T) {
 	empty := startOptionsFrom(ExecRequest{})
 	if empty.User != "" || empty.WorkingDir != "" || empty.Timeout != 0 {
 		t.Errorf("empty request should carry zero values: %+v", empty)
+	}
+}
+
+type testErrorEnvelope struct {
+	Error struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+	} `json:"error"`
+}
+
+func withSyncExecTestStubs(
+	t *testing.T,
+	getBox func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error),
+	runCmd func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error),
+	startAsync func(ctx *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error),
+) {
+	t.Helper()
+	origGetBox := getExecutionBox
+	origRunCmd := runSyncCmd
+	origStartAsync := startAsyncExec
+	if getBox != nil {
+		getExecutionBox = getBox
+	}
+	if runCmd != nil {
+		runSyncCmd = runCmd
+	}
+	if startAsync != nil {
+		startAsyncExec = startAsync
+	}
+	t.Cleanup(func() {
+		getExecutionBox = origGetBox
+		runSyncCmd = origRunCmd
+		startAsyncExec = origStartAsync
+	})
+}
+
+func runExecRequest(t *testing.T, reqCtx context.Context, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Handle(http.MethodPost, "/v1/boxes/:boxId/exec", BoxliteExec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/boxes/box-1/exec", strings.NewReader(body))
+	if reqCtx != nil {
+		req = req.WithContext(reqCtx)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	return w
+}
+
+func assertErrorEnvelope(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, wantType, wantCode string) {
+	t.Helper()
+	if w.Code != wantStatus {
+		t.Fatalf("expected status %d, got %d body=%s", wantStatus, w.Code, w.Body.String())
+	}
+	var env testErrorEnvelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal error envelope: %v body=%s", err, w.Body.String())
+	}
+	if env.Error.Type != wantType || env.Error.Code != wantCode || env.Error.Message == "" {
+		t.Fatalf("unexpected error envelope: %+v (want type=%q code=%q)", env.Error, wantType, wantCode)
+	}
+}
+
+func TestBoxliteExecAsyncDefaultAndFalse(t *testing.T) {
+	var syncCalled atomic.Bool
+	var asyncCalls atomic.Int32
+	withSyncExecTestStubs(t,
+		nil,
+		func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+			syncCalled.Store(true)
+			return nil, errors.New("unexpected sync call")
+		},
+		func(_ *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error) {
+			asyncCalls.Add(1)
+			if boxID != "box-1" || opts.Command != "echo" {
+				return "", http.StatusInternalServerError, fmt.Errorf("unexpected args: boxID=%s opts=%+v", boxID, opts)
+			}
+			return "exec-async-1", http.StatusCreated, nil
+		},
+	)
+
+	for _, body := range []string{
+		`{"command":"echo","args":["hi"]}`,
+		`{"command":"echo","args":["hi"],"sync":false}`,
+	} {
+		w := runExecRequest(t, nil, body)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("body=%s: expected 201, got %d body=%s", body, w.Code, w.Body.String())
+		}
+		var resp ExecResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal ExecResponse: %v", err)
+		}
+		if resp.ExecutionID != "exec-async-1" {
+			t.Fatalf("expected execution_id=exec-async-1, got %+v", resp)
+		}
+	}
+	if syncCalled.Load() {
+		t.Fatal("async request must not invoke sync path")
+	}
+	if asyncCalls.Load() != 2 {
+		t.Fatalf("expected 2 async calls, got %d", asyncCalls.Load())
+	}
+}
+
+func TestBoxliteExecSyncSuccessZeroExit(t *testing.T) {
+	var asyncCalled atomic.Bool
+	withSyncExecTestStubs(t,
+		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+			return &sdkboxlite.Box{}, nil
+		},
+		func(_ context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+			if !cmd.Sync || cmd.Timeout != 30*time.Second || cmd.MaxOutputBytes != 1048576 {
+				t.Fatalf("unexpected defaults: Sync=%v Timeout=%v MaxOutputBytes=%d", cmd.Sync, cmd.Timeout, cmd.MaxOutputBytes)
+			}
+			return &sdkboxlite.ExecResult{
+				ExitCode: 0,
+				Stdout:   "hello\n",
+				Stderr:   "",
+			}, nil
+		},
+		func(_ *gin.Context, _ string, _ boxlite.StartOptions) (string, int, error) {
+			asyncCalled.Store(true)
+			return "", http.StatusInternalServerError, errors.New("unexpected async call")
+		},
+	)
+
+	w := runExecRequest(t, nil, `{"command":"echo","args":["hello"],"sync":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	if asyncCalled.Load() {
+		t.Fatal("sync request must not invoke ExecManager.Start")
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw JSON: %v", err)
+	}
+	if _, hasErrMsg := raw["error_message"]; hasErrMsg {
+		t.Fatalf("error_message should be omitted when empty, got %v", raw)
+	}
+
+	var resp SyncExecResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal SyncExecResponse: %v", err)
+	}
+	if resp.ExitCode != 0 || resp.Stdout != "hello\n" || resp.Stderr != "" ||
+		resp.StdoutTruncated || resp.StderrTruncated || resp.ErrorMessage != nil {
+		t.Fatalf("unexpected SyncExecResponse: %+v", resp)
+	}
+}
+
+func TestBoxliteExecSyncNonZeroAndSignalExit(t *testing.T) {
+	cases := []struct {
+		name string
+		res  *sdkboxlite.ExecResult
+	}{
+		{
+			name: "exit 42",
+			res: &sdkboxlite.ExecResult{
+				ExitCode: 42,
+				Stdout:   "out",
+				Stderr:   "err",
+			},
+		},
+		{
+			name: "signal -9",
+			res: &sdkboxlite.ExecResult{
+				ExitCode:     -9,
+				Stderr:       "killed",
+				ErrorMessage: "terminated by signal 9",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withSyncExecTestStubs(t,
+				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+					return &sdkboxlite.Box{}, nil
+				},
+				func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+					return tc.res, nil
+				},
+				nil,
+			)
+			w := runExecRequest(t, nil, `{"command":"sh","sync":true}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d body=%s", w.Code, w.Body.String())
+			}
+			var resp SyncExecResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal SyncExecResponse: %v", err)
+			}
+			if resp.ExitCode != tc.res.ExitCode || resp.Stdout != tc.res.Stdout || resp.Stderr != tc.res.Stderr {
+				t.Fatalf("unexpected response: %+v", resp)
+			}
+			if tc.res.ErrorMessage == "" && resp.ErrorMessage != nil {
+				t.Fatalf("expected nil ErrorMessage, got %q", *resp.ErrorMessage)
+			}
+			if tc.res.ErrorMessage != "" && (resp.ErrorMessage == nil || *resp.ErrorMessage != tc.res.ErrorMessage) {
+				t.Fatalf("expected ErrorMessage=%q, got %v", tc.res.ErrorMessage, resp.ErrorMessage)
+			}
+		})
+	}
+}
+
+func TestBoxliteExecSyncValidationErrors(t *testing.T) {
+	var sdkCalled atomic.Bool
+	withSyncExecTestStubs(t,
+		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+			sdkCalled.Store(true)
+			return &sdkboxlite.Box{}, nil
+		},
+		func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+			sdkCalled.Store(true)
+			return nil, errors.New("should not be called")
+		},
+		nil,
+	)
+
+	invalidPayloads := []struct {
+		name string
+		body string
+	}{
+		{"empty command", `{"command":"","sync":true}`},
+		{"tty true", `{"command":"sh","sync":true,"tty":true}`},
+		{"stdin non-nil", `{"command":"cat","sync":true,"stdin":"hello"}`},
+		{"stdin empty string", `{"command":"cat","sync":true,"stdin":""}`},
+		{"timeout zero", `{"command":"echo","sync":true,"timeout_seconds":0}`},
+		{"timeout negative", `{"command":"echo","sync":true,"timeout_seconds":-1}`},
+		{"timeout below min", `{"command":"echo","sync":true,"timeout_seconds":0.05}`},
+		{"timeout above max", `{"command":"echo","sync":true,"timeout_seconds":300.1}`},
+		{"max_output_bytes zero", `{"command":"echo","sync":true,"max_output_bytes":0}`},
+		{"max_output_bytes negative", `{"command":"echo","sync":true,"max_output_bytes":-1}`},
+		{"max_output_bytes below min", `{"command":"echo","sync":true,"max_output_bytes":1023}`},
+		{"max_output_bytes above max", `{"command":"echo","sync":true,"max_output_bytes":10485761}`},
+		{"invalid JSON type for timeout_seconds", `{"command":"echo","sync":true,"timeout_seconds":true}`},
+	}
+
+	for _, tc := range invalidPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			w := runExecRequest(t, nil, tc.body)
+			assertErrorEnvelope(t, w, http.StatusBadRequest, "InvalidArgumentError", "invalid_argument")
+		})
+	}
+	if sdkCalled.Load() {
+		t.Fatal("invalid sync requests must fail before calling SDK")
+	}
+}
+
+func TestBoxliteExecSyncBoundaryAndFieldPropagation(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		wantTimeout time.Duration
+		wantMaxOut  int
+	}{
+		{
+			name:        "min bounds with env workdir user args",
+			body:        `{"command":"python3","args":["-c","print(1)"],"env":{"K":"V"},"working_dir":"/app","user":"1000:1000","timeout_seconds":0.1,"max_output_bytes":1024,"sync":true}`,
+			wantTimeout: 100 * time.Millisecond,
+			wantMaxOut:  1024,
+		},
+		{
+			name:        "max bounds",
+			body:        `{"command":"python3","args":["-V"],"timeout_seconds":300,"max_output_bytes":10485760,"sync":true}`,
+			wantTimeout: 300 * time.Second,
+			wantMaxOut:  10485760,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured *sdkboxlite.Cmd
+			withSyncExecTestStubs(t,
+				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+					return &sdkboxlite.Box{}, nil
+				},
+				func(_ context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+					captured = cmd
+					return &sdkboxlite.ExecResult{ExitCode: 0}, nil
+				},
+				nil,
+			)
+			w := runExecRequest(t, nil, tc.body)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d body=%s", w.Code, w.Body.String())
+			}
+			if captured == nil {
+				t.Fatal("expected Cmd to be passed to runSyncCmd")
+			}
+			if !captured.Sync || captured.Path != "python3" || len(captured.Args) == 0 {
+				t.Fatalf("unexpected Cmd basics: %+v", captured)
+			}
+			if captured.Timeout != tc.wantTimeout {
+				t.Fatalf("Timeout = %v, want %v", captured.Timeout, tc.wantTimeout)
+			}
+			if captured.MaxOutputBytes != tc.wantMaxOut {
+				t.Fatalf("MaxOutputBytes = %d, want %d", captured.MaxOutputBytes, tc.wantMaxOut)
+			}
+			if tc.name == "min bounds with env workdir user args" {
+				if captured.Env["K"] != "V" || captured.Dir != "/app" || captured.User != "1000:1000" {
+					t.Fatalf("unexpected env/dir/user: env=%v dir=%q user=%q", captured.Env, captured.Dir, captured.User)
+				}
+				if len(captured.Args) != 2 || captured.Args[0] != "-c" || captured.Args[1] != "print(1)" {
+					t.Fatalf("unexpected args: %v", captured.Args)
+				}
+			}
+		})
+	}
+}
+
+func TestBoxliteExecSyncTruncationFlags(t *testing.T) {
+	cases := []struct {
+		name       string
+		wantStdout bool
+		wantStderr bool
+	}{
+		{name: "both truncated", wantStdout: true, wantStderr: true},
+		{name: "stdout only truncated", wantStdout: true, wantStderr: false},
+		{name: "stderr only truncated", wantStdout: false, wantStderr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withSyncExecTestStubs(t,
+				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+					return &sdkboxlite.Box{}, nil
+				},
+				func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+					return &sdkboxlite.ExecResult{
+						ExitCode:        0,
+						Stdout:          "partial-out",
+						Stderr:          "partial-err",
+						StdoutTruncated: tc.wantStdout,
+						StderrTruncated: tc.wantStderr,
+					}, nil
+				},
+				nil,
+			)
+
+			w := runExecRequest(t, nil, `{"command":"yes","sync":true}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d body=%s", w.Code, w.Body.String())
+			}
+			var resp SyncExecResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal SyncExecResponse: %v", err)
+			}
+			if resp.StdoutTruncated != tc.wantStdout || resp.StderrTruncated != tc.wantStderr {
+				t.Fatalf("unexpected truncation flags: got (%v, %v), want (%v, %v)",
+					resp.StdoutTruncated, resp.StderrTruncated, tc.wantStdout, tc.wantStderr)
+			}
+		})
+	}
+}
+
+func TestBoxliteExecSyncGetBoxErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantType   string
+		wantCode   string
+	}{
+		{
+			name:       "wrapped ErrNotFound",
+			err:        fmt.Errorf("lookup box: %w", &sdkboxlite.Error{Code: sdkboxlite.ErrNotFound, Message: "box not found"}),
+			wantStatus: http.StatusNotFound,
+			wantType:   "NotFoundError",
+			wantCode:   "not_found",
+		},
+		{
+			name:       "ErrInternal containing execution timed out must not return 408",
+			err:        &sdkboxlite.Error{Code: sdkboxlite.ErrInternal, Message: "internal error: execution timed out"},
+			wantStatus: http.StatusInternalServerError,
+			wantType:   "InternalError",
+			wantCode:   "internal",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withSyncExecTestStubs(t,
+				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+					return nil, tc.err
+				},
+				nil,
+				nil,
+			)
+			w := runExecRequest(t, nil, `{"command":"echo","sync":true}`)
+			assertErrorEnvelope(t, w, tc.wantStatus, tc.wantType, tc.wantCode)
+		})
+	}
+}
+
+func TestBoxliteExecSyncTimeoutReturns408(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "FFI ErrInternal execution timed out",
+			err:  &sdkboxlite.Error{Code: sdkboxlite.ErrInternal, Message: "internal error: execution timed out"},
+		},
+		{
+			name: "context.DeadlineExceeded",
+			err:  context.DeadlineExceeded,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withSyncExecTestStubs(t,
+				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+					return &sdkboxlite.Box{}, nil
+				},
+				func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+					return nil, tc.err
+				},
+				nil,
+			)
+
+			w := runExecRequest(t, nil, `{"command":"sleep","args":["60"],"sync":true}`)
+			assertErrorEnvelope(t, w, http.StatusRequestTimeout, "TimeoutError", "timeout")
+		})
+	}
+}
+
+func TestBoxliteExecSyncNonTimeoutInternalReturns500(t *testing.T) {
+	withSyncExecTestStubs(t,
+		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+			return &sdkboxlite.Box{}, nil
+		},
+		func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+			return nil, &sdkboxlite.Error{Code: sdkboxlite.ErrInternal, Message: "internal error: I/O error: timed out"}
+		},
+		nil,
+	)
+
+	w := runExecRequest(t, nil, `{"command":"echo","sync":true}`)
+	assertErrorEnvelope(t, w, http.StatusInternalServerError, "InternalError", "internal")
+}
+
+func TestBoxliteExecSyncClientDisconnect(t *testing.T) {
+	reqCtx, cancel := context.WithCancel(context.Background())
+	withSyncExecTestStubs(t,
+		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+			return &sdkboxlite.Box{}, nil
+		},
+		func(ctx context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+			cancel()
+			return nil, ctx.Err()
+		},
+		nil,
+	)
+
+	w := runExecRequest(t, reqCtx, `{"command":"sleep","args":["10"],"sync":true}`)
+	if w.Code == http.StatusRequestTimeout || w.Code == http.StatusInternalServerError {
+		t.Fatalf("client disconnect must not write 408 or 500, got %d body=%s", w.Code, w.Body.String())
+	}
+	if w.Body.Len() != 0 {
+		t.Fatalf("client disconnect must not write response body, got %q", w.Body.String())
+	}
+}
+
+func TestBoxliteExecSyncSDKErrorMapping(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantType   string
+		wantCode   string
+	}{
+		{
+			name:       "ErrStopped",
+			err:        &sdkboxlite.Error{Code: sdkboxlite.ErrStopped, Message: "box stopped"},
+			wantStatus: http.StatusConflict,
+			wantType:   "StoppedError",
+			wantCode:   "stopped",
+		},
+		{
+			name:       "ErrInvalidState",
+			err:        &sdkboxlite.Error{Code: sdkboxlite.ErrInvalidState, Message: "box is not running"},
+			wantStatus: http.StatusConflict,
+			wantType:   "InvalidStateError",
+			wantCode:   "invalid_state",
+		},
+		{
+			name:       "ErrRpc",
+			err:        &sdkboxlite.Error{Code: sdkboxlite.ErrRpc, Message: "guest rpc failed"},
+			wantStatus: http.StatusServiceUnavailable,
+			wantType:   "UpstreamUnavailableError",
+			wantCode:   "upstream_unavailable",
+		},
+		{
+			name:       "ErrInvalidArgument",
+			err:        &sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "command contains NUL byte"},
+			wantStatus: http.StatusBadRequest,
+			wantType:   "InvalidArgumentError",
+			wantCode:   "invalid_argument",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withSyncExecTestStubs(t,
+				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+					return &sdkboxlite.Box{}, nil
+				},
+				func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+					return nil, tc.err
+				},
+				nil,
+			)
+			w := runExecRequest(t, nil, `{"command":"echo","sync":true}`)
+			assertErrorEnvelope(t, w, tc.wantStatus, tc.wantType, tc.wantCode)
+		})
 	}
 }

@@ -20,6 +20,9 @@ import (
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // wsKeepaliveInterval is how often the server sends a WebSocket Ping on
@@ -203,13 +206,24 @@ func BoxliteExecAttach(ctx *gin.Context) {
 	boxId := ctx.Param("boxId")
 	execId := ctx.Param("execId")
 
+	_, resolveSpan := otel.Tracer("runner").Start(ctx.Request.Context(), "box.exec.ws_resolve")
+	resolveSpan.SetAttributes(attribute.String("box_id", boxId), attribute.String("execution_id", execId))
 	target, err := resolveAttachExec(ctx, execId, boxId)
 	if err != nil {
+		resolveSpan.RecordError(err)
+		resolveSpan.SetStatus(codes.Error, "failed to resolve attach execution")
+		resolveSpan.End()
 		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
 		return
 	}
+	resolveSpan.SetStatus(codes.Ok, "")
+	resolveSpan.End()
 
+	_, acceptSpan := otel.Tracer("runner").Start(ctx.Request.Context(), "box.exec.ws_accept")
+	acceptSpan.SetAttributes(attribute.String("box_id", boxId), attribute.String("execution_id", execId))
 	if !target.MarkConnected() {
+		acceptSpan.SetStatus(codes.Error, "execution already attached")
+		acceptSpan.End()
 		logAttachRefused(boxId, execId, target)
 		// Refuse BEFORE upgrade so the client gets a real HTTP 409.
 		ctx.JSON(http.StatusConflict, gin.H{
@@ -220,6 +234,9 @@ func BoxliteExecAttach(ctx *gin.Context) {
 
 	conn, err := attachUpgrader.Upgrade(ctx.Writer, ctx.Request, nil)
 	if err != nil {
+		acceptSpan.RecordError(err)
+		acceptSpan.SetStatus(codes.Error, "WebSocket upgrade failed")
+		acceptSpan.End()
 		// Upgrade already wrote an error response on its own.
 		common.ExecAttachSessions.WithLabelValues(string(attachEndUpgradeFailed)).Inc()
 		slog.Warn("boxlite exec attach upgrade failed",
@@ -228,6 +245,8 @@ func BoxliteExecAttach(ctx *gin.Context) {
 		target.MarkDisconnected()
 		return
 	}
+	acceptSpan.SetStatus(codes.Ok, "")
+	acceptSpan.End()
 
 	runAttachLoop(ctx.Request.Context(), conn, target, boxId, execId)
 }
@@ -574,12 +593,27 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 		}
 
 		if drained {
-			if err := writeJSONFrame(conn, &writeMu, map[string]any{
+			_, exitSpan := otel.Tracer("runner").Start(parentCtx, "box.exec.exit_frame")
+			exitCode := exec.ExitCodeValue()
+			exitSpan.SetAttributes(
+				attribute.Int("exit_code", exitCode),
+				attribute.String("execution_id", execId),
+				attribute.String("box_id", boxId),
+			)
+			frameErr := writeJSONFrame(conn, &writeMu, map[string]any{
 				"type":      "exit",
-				"exit_code": exec.ExitCodeValue(),
-			}); err == nil {
+				"exit_code": exitCode,
+			})
+			if frameErr == nil {
 				exitFrameSent = true
 			}
+			if frameErr != nil {
+				exitSpan.RecordError(frameErr)
+				exitSpan.SetStatus(codes.Error, "failed to write exit frame")
+			} else {
+				exitSpan.SetStatus(codes.Ok, "")
+			}
+			exitSpan.End()
 			closeWS(websocket.CloseNormalClosure, "")
 		} else {
 			closeWS(websocket.CloseInternalServerErr, "pump drain timed out")
@@ -613,8 +647,7 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 type attachSessionReport struct {
 	boxId, execId string
 	reason        attachEndReason
-	// firstErr is the first failure any goroutine reported, nil when the
-	// exec finished normally.
+	// firstErr can include the peer's normal Close if the reader beat cancellation.
 	firstErr      error
 	connectedFor  time.Duration
 	outputs       [2]*attachOutput
@@ -648,10 +681,12 @@ func logAttachSessionEnd(r attachSessionReport) {
 		"execDone", r.execDone,
 		"exitFrameSent", r.exitFrameSent,
 	}
-	if r.firstErr != nil {
+	closeCode := clientCloseCode(r.firstErr)
+	normalExitClose := r.reason == attachEndExecDone && r.exitFrameSent && closeCode == websocket.CloseNormalClosure
+	if r.firstErr != nil && !normalExitClose {
 		args = append(args, "firstError", r.firstErr.Error())
-		if code := clientCloseCode(r.firstErr); code != 0 {
-			args = append(args, "clientCloseCode", code)
+		if closeCode != 0 {
+			args = append(args, "clientCloseCode", closeCode)
 		}
 	}
 	for _, o := range r.outputs {

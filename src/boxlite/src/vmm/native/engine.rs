@@ -211,11 +211,44 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
     })
 }
 
+/// Extracts environment variable keys already declared before `--` in a custom
+/// kernel command line, respecting double-quoted tokens containing spaces.
+fn custom_env_keys(custom: &str) -> std::collections::HashSet<&str> {
+    let mut keys = std::collections::HashSet::new();
+    let mut chars = custom.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut in_quotes = false;
+        let mut end = custom.len();
+        for (idx, c) in chars.by_ref() {
+            if c == '"' {
+                in_quotes = !in_quotes;
+            } else if c.is_whitespace() && !in_quotes {
+                end = idx;
+                break;
+            }
+        }
+        let token = &custom[start..end];
+        if token == "--" {
+            break;
+        }
+        let unquoted = token.strip_prefix('"').unwrap_or(token);
+        if let Some((key, _)) = unquoted.split_once('=').filter(|(k, _)| !k.is_empty()) {
+            keys.insert(key);
+        }
+    }
+    keys
+}
+
 /// The kernel command line: the custom or default base, the root disk, the
 /// agent as `init`, its environment as quoted `"KEY=value"` parameters, and
 /// its arguments after `--` with the Unix socket URIs rewritten to the guest's
 /// vsock ports.
 pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String {
+    let overridden_keys = custom.map(custom_env_keys).unwrap_or_default();
     let mut parts = vec![custom.unwrap_or(DEFAULT_CMDLINE).to_string()];
     if let Strategy::Disk {
         device_path: Some(device),
@@ -229,6 +262,9 @@ pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String
     // a value cannot split off a kernel parameter such as `root=`. The kernel
     // has no escape for `"`, so an entry holding one is dropped.
     parts.extend(spec.guest_entrypoint.env.iter().filter_map(|(key, value)| {
+        if overridden_keys.contains(key.as_str()) {
+            return None;
+        }
         if key.contains('"') || value.contains('"') {
             tracing::warn!(
                 env_key = %key,

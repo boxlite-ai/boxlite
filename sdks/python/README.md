@@ -258,6 +258,39 @@ await runtime.images.registries.remove(login.id)  # refused while a box pulls th
 
 See [the Python reference](../../docs/reference/python/README.md#boxliteregistryhandle).
 
+### Runtime directory mounts (release candidate)
+
+Directory mounts require a Linux x86_64 native Box and the `native-vmm` experimental feature.
+Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
+
+```python
+from boxlite import Boxlite, MountOptions, Options
+
+runtime = Boxlite(Options(), experimental_features="native-vmm,custom-kernel")
+box = await runtime.get("dev")
+if box is None:
+    raise LookupError("native Box 'dev' was not found")
+
+mounted = await box.mount.add(
+    MountOptions(source="/srv/projects/demo", target="/workspace", read_only=True)
+)
+current = await box.mount.get("/workspace")  # None when absent
+mounts = await box.mount.list()
+await box.mount.remove("/workspace")
+```
+
+No mount operation starts the Box: `add` saves a stopped Box's mount for its next start as
+`configured`, and returns `mounted` on a running Box after guest confirmation. `get` and
+`list` include saved mounts. `remove` drops a saved declaration or lazily detaches a live
+mount, preserving open descriptors, and raises `NotFoundError` for an absent target.
+The four states are described in the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount).
+
+`SyncBox.mount` provides the same calls without `await`; construct its runtime with
+`SyncBoxlite(Options(), experimental_features=...)`. `SimpleBox.mount` and `SyncSimpleBox.mount`
+forward to their existing Box and raise `RuntimeError` before that Box exists.
+For REST, enable the feature on the server; source paths refer to that server's filesystem.
+Cancelling an await only stops waiting, so inspect with `get` or `list` before retrying.
+
 ### Remote BoxLite server (REST)
 
 Connect to a remote BoxLite server instead of the local runtime. Auth
@@ -331,6 +364,7 @@ Configuration options for creating a box.
 - `env: List[Tuple[str, str]]` - Environment variables as (key, value) pairs
 - `volumes: List[Tuple | Dict]` - Volume mounts; a tuple is a host bind, a dict takes `managed_volume` (id or name) or `host_path`
   - `read_only` is a bool and defaults to `False`
+  - A managed-volume dict may set `sub_path` to a relative directory; it uses the typed mount contract and requires `typed_mounts_enabled`
 - `network: NetworkSpec | None` - Structured network configuration
 - `ports: List[Tuple | Dict]` - Local TCP forwarding; omit `host_port` in a dict for automatic allocation
   - Protocol: `"tcp"`; UDP is rejected
@@ -338,7 +372,7 @@ Configuration options for creating a box.
     pass `False` for a private cloud tunnel. Call `forward()` for a listener;
     connections reuse the declaration and cannot undo revocation. See
     [private tunnel examples](../../docs/concepts/networking.md#private-cloud-tunnels).
-- `secrets: List[Secret]` - Secrets overwrite configured headers already present on outbound HTTPS requests.
+- `secrets` - Pass inline `Secret` objects to overwrite configured headers on outbound HTTPS requests. With a hosted runtime, include `{"secret": "openai"}` to use an organization secret by name.
   `Secret(..., headers={"x-goog-api-key": "{value}"})` selects a raw API key header;
   multiple entries share the same secret value. Each template must contain exactly one `{value}`.
   `headers` is a required keyword argument; omission, `None`, empty maps and strings are rejected.
@@ -425,6 +459,12 @@ Handle to a running or stopped box.
 
 - `exec(command, args=None, env=None, tty=False, user=None, timeout_secs=None, cwd=None) -> Execution`
   Execute a command in the box (async); `args` is a list
+
+- `exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult`
+  Execute a non-interactive command synchronously and return bounded output (async).
+  - `timeout_secs`: Execution timeout in seconds (`0.1..=300.0`, default: `30.0`)
+  - `max_output_bytes`: Per-stream capture limit in bytes (`1024..=10485760`, default: `1048576`)
+  - Returns `SyncExecResult(exit_code, stdout, stderr, stdout_truncated, stderr_truncated, error_message)`
 
 - `stop() -> None`
   Stop the box gracefully (async)
@@ -556,12 +596,15 @@ Context manager for basic execution with automatic cleanup.
 
 **Methods:**
 
-- `exec(cmd, *args, env=None, user=None, timeout=None, cwd=None) -> ExecResult`
+- `exec(cmd, *args, env=None, user=None, timeout=None, cwd=None, sync=False, max_output_bytes=None) -> ExecResult`
   Execute command and wait for result
   - `env`: Dict of environment variables (e.g., `{"FOO": "bar"}`)
   - `user`: Run as user (format: `name` or `uid:gid`, like `docker exec --user`)
-  - `timeout`: Timeout in seconds (default: no timeout)
+  - `timeout`: Timeout in seconds (default: no timeout for streaming; `0.1..=300.0`, default `30.0` when `sync=True`)
   - `cwd`: Working directory inside the container
+  - `sync`: If `True`, use the synchronous non-interactive fast path (default: `False`)
+  - `max_output_bytes`: Per-stream capture limit in bytes when `sync=True` (`1024..=10485760`, default: `1048576`; raises `ValueError` if set when `sync=False`)
+  - Low-level bounded synchronous execution is also available via `Box.exec_sync(...)` and `SyncBox.exec_sync(...)`
 
 **Example:**
 

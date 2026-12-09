@@ -547,7 +547,10 @@ unsafe fn decode_exit(id: u32, run: &mut kvm_run, run_size: usize) -> Result<Vcp
         KVM_EXIT_MMIO => {
             // SAFETY: exit_reason identifies the active union field.
             let access = unsafe { &mut run.__bindgen_anon_1.mmio };
-            if !matches!(access.len, 1 | 2 | 4 | 8) || access.is_write > 1 {
+            // KVM splits an access that crosses a page boundary into fragments
+            // at each page, so a fragment can be any length from 1 to 8 bytes,
+            // not only the naturally aligned widths.
+            if !(1..=8).contains(&access.len) || access.is_write > 1 {
                 return Err(unsupported());
             }
             let bytes = &mut access.data[..access.len as usize];
@@ -1260,10 +1263,31 @@ mod tests {
     }
 
     #[test]
+    fn split_mmio_fragments_decode_at_their_own_addresses() {
+        let mut buffer = ExitBuffer::default();
+        buffer.run.exit_reason = KVM_EXIT_MMIO;
+
+        for (addr, len) in [(0x0fff_u64, 1_u32), (0x1000, 3)] {
+            buffer.run.__bindgen_anon_1.mmio = kvm_bindings::kvm_run__bindgen_ty_1__bindgen_ty_6 {
+                phys_addr: addr,
+                data: [0; 8],
+                len,
+                is_write: 0,
+            };
+
+            let VcpuExit::MmioRead { guest_addr, bytes } = buffer.decode().unwrap() else {
+                panic!("expected read");
+            };
+            assert_eq!(guest_addr, addr);
+            assert_eq!(bytes.len(), len as usize);
+        }
+    }
+
+    #[test]
     fn mmio_exits_preserve_address_width_and_read_responses() {
         let mut buffer = ExitBuffer::default();
         buffer.run.exit_reason = KVM_EXIT_MMIO;
-        for len in [1, 2, 4, 8] {
+        for len in 1..=8 {
             buffer.run.__bindgen_anon_1.mmio = kvm_bindings::kvm_run__bindgen_ty_1__bindgen_ty_6 {
                 phys_addr: 0x1000_0000,
                 data: [0; 8],
@@ -1283,7 +1307,7 @@ mod tests {
             assert_eq!(guest_addr, 0x1000_0000);
             assert_eq!(bytes, vec![0x42; len as usize]);
         }
-        for (len, is_write) in [(0, 0), (3, 0), (9, 0), (1, 2)] {
+        for (len, is_write) in [(0, 0), (9, 0), (1, 2)] {
             buffer.run.__bindgen_anon_1.mmio.len = len;
             buffer.run.__bindgen_anon_1.mmio.is_write = is_write;
             assert!(buffer.decode().is_err());

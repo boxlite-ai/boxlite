@@ -189,6 +189,7 @@ type JobsAPIListJobsRequest struct {
 	limit *float32
 	status *JobStatus
 	offset *float32
+	afterId *string
 }
 
 // Page number of the results
@@ -212,6 +213,12 @@ func (r JobsAPIListJobsRequest) Status(status JobStatus) JobsAPIListJobsRequest 
 // Number of jobs to skip for pagination (default: 0)
 func (r JobsAPIListJobsRequest) Offset(offset float32) JobsAPIListJobsRequest {
 	r.offset = &offset
+	return r
+}
+
+// List jobs in ascending ID order after this UUID. Start with the nil UUID.
+func (r JobsAPIListJobsRequest) AfterId(afterId string) JobsAPIListJobsRequest {
+	r.afterId = &afterId
 	return r
 }
 
@@ -275,6 +282,9 @@ func (a *JobsAPIService) ListJobsExecute(r JobsAPIListJobsRequest) (*PaginatedJo
 	if r.offset != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "offset", r.offset, "form", "")
 	}
+	if r.afterId != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "afterId", r.afterId, "form", "")
+	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}
 
@@ -334,6 +344,7 @@ type JobsAPIPollJobsRequest struct {
 	ApiService JobsAPI
 	timeout *float32
 	limit *float32
+	capabilities *string
 }
 
 // Timeout in seconds for long polling (default: 30, max: 60)
@@ -345,6 +356,12 @@ func (r JobsAPIPollJobsRequest) Timeout(timeout float32) JobsAPIPollJobsRequest 
 // Maximum number of jobs to return (default: 10, max: 100)
 func (r JobsAPIPollJobsRequest) Limit(limit float32) JobsAPIPollJobsRequest {
 	r.limit = &limit
+	return r
+}
+
+// Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it.
+func (r JobsAPIPollJobsRequest) Capabilities(capabilities string) JobsAPIPollJobsRequest {
+	r.capabilities = &capabilities
 	return r
 }
 
@@ -393,6 +410,9 @@ func (a *JobsAPIService) PollJobsExecute(r JobsAPIPollJobsRequest) (*PollJobsRes
 	}
 	if r.limit != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "limit", r.limit, "form", "")
+	}
+	if r.capabilities != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "capabilities", r.capabilities, "form", "")
 	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}

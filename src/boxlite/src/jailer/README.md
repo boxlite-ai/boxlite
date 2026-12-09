@@ -125,6 +125,17 @@ others continue to provide protection.
 | Privilege dropping | Run as unprivileged uid/gid |
 | cgroups v2 | Limit CPU, memory, PIDs |
 
+Linux seccomp profiles are allowlists, so any syscall used by the VMM must be
+listed explicitly. The x86_64 profiles allow every syscall the virtio-fs
+passthrough issues for guest requests, from `renameat2`, `mknodat` and `syncfs`
+to `utimensat`, `fchownat` and `fallocate`; trapping one of them kills the VMM.
+ACCESS uses `faccessat2` with `AT_EACCESS` and only read, write and execute mode
+bits. `tests/seccomp_virtio_fs.rs` checks successful access and rejected arguments
+under the x86_64 filter, alongside the other syscall admission probes. The ARM64
+probe covers `renameat2` and `mknodat`; ARM64 hardware coverage is unverified.
+ARM64 profiles omit `syncfs`: native virtio-fs is x86_64-only, and libkrun does
+not dispatch SYNCFS.
+
 #### macOS Implementation
 
 | Mechanism | Purpose |
@@ -164,6 +175,8 @@ during upgrades, and reduces macOS per-inode code-signature validation overhead.
 | Processes | RLIMIT_NPROC | Prevent fork bombs |
 | Memory | RLIMIT_AS | Prevent OOM |
 | CPU time | RLIMIT_CPU | Prevent CPU monopolization |
+
+At startup, the jailer sets both `RLIMIT_NOFILE` limits to `ResourceLimits.max_open_files` (default `65536` for virtio-fs inode FDs), clamped to the host process's inherited `rlim_max` when finite so constrained hosts and macOS do not fail with `EPERM`. Inside the guest, container `init` and `exec` processes (both TTY and non-TTY) set `RLIMIT_NOFILE` to `1048576` / `1048576`.
 
 At startup, the jailer sets both `RLIMIT_FSIZE` limits to the configured
 `ResourceLimits.max_file_size` in bytes. If the setting is absent, the shim

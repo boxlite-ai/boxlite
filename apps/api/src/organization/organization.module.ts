@@ -8,6 +8,7 @@ import { OnboardingController } from './controllers/onboarding.controller'
 import { CancellationFeedbackController } from './controllers/cancellation-feedback.controller'
 import { CancellationFeedbackService } from './services/cancellation-feedback.service'
 import { CouponClaimsController } from './controllers/coupon-claims.controller'
+import { ExperimentalFeatureRequestsController } from './controllers/experimental-feature-requests.controller'
 import { CouponClaimsService } from './services/coupon-claims.service'
 import { OnboardingService } from './services/onboarding.service'
 import { QuickstartPromptDraft, QuickstartPromptHandoff } from './entities/quickstart-prompt.entity'
@@ -34,8 +35,8 @@ import { DataSource } from 'typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxRepository } from '../box/repositories/box.repository'
 import { BoxLookupCacheInvalidationService } from '../box/services/box-lookup-cache-invalidation.service'
+import { TypedConfigService } from '../config/typed-config.service'
 import { RegionModule } from '../region/region.module'
-import { OrganizationRegionController } from './controllers/organization-region.controller'
 import { EncryptionModule } from '../encryption/encryption.module'
 import { UsageModule } from '../usage/usage.module'
 import { UsageController } from '../usage/controllers/usage.controller'
@@ -60,12 +61,12 @@ import { UsageController } from '../usage/controllers/usage.controller'
   controllers: [
     CancellationFeedbackController,
     CouponClaimsController,
+    ExperimentalFeatureRequestsController,
     OnboardingController,
     OrganizationController,
     OrganizationRoleController,
     OrganizationUserController,
     OrganizationInvitationController,
-    OrganizationRegionController,
     UsageController,
   ],
   providers: [
@@ -81,12 +82,13 @@ import { UsageController } from '../usage/controllers/usage.controller'
     BoxLookupCacheInvalidationService,
     {
       provide: BoxRepository,
-      inject: [DataSource, EventEmitter2, BoxLookupCacheInvalidationService],
+      inject: [DataSource, EventEmitter2, BoxLookupCacheInvalidationService, TypedConfigService],
       useFactory: (
         dataSource: DataSource,
         eventEmitter: EventEmitter2,
         boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
-      ) => new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService),
+        configService: TypedConfigService,
+      ) => new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService, configService),
     },
   ],
   exports: [

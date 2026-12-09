@@ -17,6 +17,16 @@ impl ExecutionService for ExitRecoveryGuest {
         panic!("recovering an execution must not start a command");
     }
 
+    type ExecStreamStream =
+        futures::stream::Empty<Result<boxlite_shared::ExecStreamResponse, Status>>;
+
+    async fn exec_stream(
+        &self,
+        _: Request<ExecRequest>,
+    ) -> Result<Response<Self::ExecStreamStream>, Status> {
+        panic!("recovering an execution must not start a command");
+    }
+
     async fn list_executions(
         &self,
         _: Request<ListExecutionsRequest>,

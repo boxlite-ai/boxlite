@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, NotFoundException } from '@nestjs/common'
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import Redis from 'ioredis'
 import { InjectRepository } from '@nestjs/typeorm'
 import { User } from './user.entity'
 import { DataSource, ILike, In, QueryFailedError, Repository } from 'typeorm'
@@ -21,17 +23,38 @@ import { Context } from '../common/context/context'
 import { normalizeRegistrationEmail } from './registration-email'
 import { UserAlreadyExistsException } from './user-already-exists.exception'
 
+import { CommerceInternalClient } from '../commerce/commerce-internal.client'
+import { CommerceUnavailableError } from '../commerce/commerce.errors'
+import { ReferralRegistrationException } from '../exceptions/referral-registration.exception'
+
+function registrationExceptionType(error: unknown): string {
+  if (error instanceof ReferralRegistrationException) {
+    return error.code
+  }
+  return error instanceof UserAlreadyExistsException ? 'user_conflict' : 'internal'
+}
+
 @Injectable()
 export class UserService {
+  private readonly logger = new Logger(UserService.name)
+
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
     private readonly eventEmitter: EventEmitter2,
     private readonly dataSource: DataSource,
+    private readonly commerce: CommerceInternalClient,
+    @Optional() @InjectRedis() private readonly redis?: Redis,
   ) {}
 
-  /** Records the user.registration events of the new user, started by ctx. */
-  async create(createUserDto: CreateUserDto, ctx: Context): Promise<User> {
+  /**
+   * @param ctx the actor and reason recorded on registration business events.
+   * @param referralCode the raw referral code sent with the request creating the account.
+   * It is ignored when blank or when Commerce is not configured; otherwise it must
+   * resolve to the organization that referred the new default organization.
+   * @throws ReferralRegistrationException when a referral code cannot be resolved.
+   */
+  async create(createUserDto: CreateUserDto, ctx: Context, referralCode?: string): Promise<User> {
     const email = createUserDto.email ? normalizeRegistrationEmail(createUserDto.email) : undefined
 
     const defaultOrganizationDefaultRegionId =
@@ -52,8 +75,9 @@ export class UserService {
 
     await recordOutcomes(
       { name: 'user.registration', correlationId: createUserDto.id, ctx },
-      () =>
-        this.dataSource.transaction(async (em) => {
+      async () => {
+        const referredByOrganizationId = await this.resolveReferral(referralCode)
+        return this.dataSource.transaction(async (em) => {
           try {
             await em.insert(User, user)
           } catch (error) {
@@ -72,15 +96,36 @@ export class UserService {
           // The default organization's listener returns it; the registration belongs to it.
           const created = await this.eventEmitter.emitAsync(
             UserEvents.CREATED,
-            new UserCreatedEvent(em, user, defaultOrganizationDefaultRegionId),
+            new UserCreatedEvent(em, user, defaultOrganizationDefaultRegionId, referredByOrganizationId),
           )
           return created.find((value): value is Organization => value instanceof Organization)
-        }),
-      (error) => (error instanceof UserAlreadyExistsException ? 'user_conflict' : 'internal'),
+        })
+      },
+      registrationExceptionType,
       (organization) => organization?.id,
     )
 
     return user
+  }
+
+  private async resolveReferral(referralCode: string | undefined): Promise<string | null> {
+    if (!referralCode?.trim() || !this.commerce.isConfigured()) {
+      return null
+    }
+
+    let organizationId: string | null
+    try {
+      organizationId = await this.commerce.resolveReferralCode(referralCode)
+    } catch (error) {
+      if (error instanceof CommerceUnavailableError) {
+        throw new ReferralRegistrationException('referral_unavailable')
+      }
+      throw error
+    }
+    if (!organizationId) {
+      throw new ReferralRegistrationException('invalid_referral_code')
+    }
+    return organizationId
   }
 
   async findAll(): Promise<User[]> {
@@ -123,6 +168,7 @@ export class UserService {
       return event
     })
     await deletion.runAfterCommitTasks()
+    await this.invalidateAuthenticationCache(id)
   }
 
   // TODO: discuss if we need separate methods for updating specific fields
@@ -151,12 +197,29 @@ export class UserService {
 
     if (updateUserDto.emailVerified) {
       user.emailVerified = updateUserDto.emailVerified
-      await this.dataSource.transaction(async (em) => {
+      const verification = await this.dataSource.transaction(async (em) => {
         await em.save(user)
-        await this.eventEmitter.emitAsync(UserEvents.EMAIL_VERIFIED, new UserEmailVerifiedEvent(em, user.id))
+        const event = new UserEmailVerifiedEvent(em, user.id)
+        await this.eventEmitter.emitAsync(UserEvents.EMAIL_VERIFIED, event)
+        return event
       })
+      await verification.runAfterCommitTasks()
     }
 
-    return this.userRepository.save(user)
+    const saved = await this.userRepository.save(user)
+    await this.invalidateAuthenticationCache(userId)
+    return saved
+  }
+
+  /**
+   * The API-key user entry is consulted by HTTP authentication and WS attach for up
+   * to a minute, and a cached system role bypasses membership checks there, so a
+   * profile change or deletion must not leave the previous entry behind.
+   */
+  private async invalidateAuthenticationCache(userId: string): Promise<void> {
+    if (!this.redis) return
+    await this.redis.del(`api-key:user:${userId}`).catch((error) => {
+      this.logger.warn(`Could not evict cached user ${userId}: ${error}`)
+    })
   }
 }

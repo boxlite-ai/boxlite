@@ -23,8 +23,11 @@ pub mod watchdog;
 
 use crate::vmm::InstanceSpec;
 use boxlite_shared::BoxliteResult;
+pub(crate) use handler::SharedVmmHandler;
 pub use handler::VmmHandler;
 pub use shim::{ShimController, ShimHandler};
+#[cfg(test)]
+pub(crate) use spawn::SpawnedShim;
 
 /// Raw metrics collected from Box processes.
 #[derive(Clone, Debug, Default)]

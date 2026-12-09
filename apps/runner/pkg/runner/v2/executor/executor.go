@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -43,6 +45,7 @@ type ExecutorConfig struct {
 type Executor struct {
 	log               *slog.Logger
 	client            *apiclient.APIClient
+	reportCtx         context.Context
 	backend           backend.BoxBackend
 	collector         *metrics.Collector
 	archiveStore      storage.ArchiveStore
@@ -50,6 +53,7 @@ type Executor struct {
 	checkpointWorkDir string
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
+	secretFetcher     *secretFetcher
 }
 
 type boxOperation struct {
@@ -81,8 +85,8 @@ func (e *Executor) lockBox(id string) func() {
 	}
 }
 
-// NewExecutor creates a new job executor
-func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
+// NewExecutor uses reportCtx for terminal callbacks until runner shutdown begins.
+func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, error) {
 	apiClient, err := runnerapiclient.GetApiClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
@@ -91,15 +95,25 @@ func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
 	return &Executor{
 		log:               cfg.Logger.With(slog.String("component", "executor")),
 		client:            apiClient,
+		reportCtx:         reportCtx,
 		backend:           cfg.Backend,
 		collector:         cfg.Collector,
 		archiveStore:      cfg.ArchiveStore,
 		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
+		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
 	}, nil
 }
 
-// Execute processes a job and updates its status
+type startupRecoveryKey struct{}
+
+// Recover executes a job listed as in progress on runner startup.
+// The job may have run before the previous process exited.
+func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
+	e.Execute(context.WithValue(ctx, startupRecoveryKey{}, true), job)
+}
+
+// Execute processes a job and updates its status.
 func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 	if job.Type == apiclient.JOBTYPE_EXPORT_CHECKPOINT || job.Type == apiclient.JOBTYPE_UPLOAD_CHECKPOINT || job.Type == apiclient.JOBTYPE_IMPORT_CHECKPOINT {
 		// Native export cancellation stops waiting, not capture. The accepted
@@ -108,6 +122,26 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 	}
 	// Extract trace context from job to continue distributed trace
 	ctx = e.extractTraceContext(ctx, job)
+	jobAttributes := []attribute.KeyValue{
+		attribute.String("job.id", job.GetId()),
+		attribute.String("job.type", string(job.GetType())),
+	}
+	if job.GetResourceType() == "BOX" {
+		jobAttributes = append(jobAttributes, attribute.String("box_id", job.GetResourceId()))
+	}
+	tracer := otel.Tracer("runner")
+	now := time.Now()
+	startedAt, hasCreatedAt := jobWaitStartedAt(job.GetCreatedAt(), now)
+	jobSpanOptions := []trace.SpanStartOption{trace.WithAttributes(jobAttributes...)}
+	if hasCreatedAt {
+		jobSpanOptions = append(jobSpanOptions, trace.WithTimestamp(startedAt))
+	}
+	ctx, jobSpan := tracer.Start(ctx, "job", jobSpanOptions...)
+	defer jobSpan.End()
+	if hasCreatedAt {
+		_, waitSpan := tracer.Start(ctx, "job.wait", trace.WithTimestamp(startedAt), trace.WithAttributes(attribute.String("job.type", string(job.GetType()))))
+		waitSpan.End(trace.WithTimestamp(now))
+	}
 
 	// Build log fields
 	jobLog := e.log.With(
@@ -143,14 +177,22 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		status = apiclient.JOBSTATUS_FAILED
 		errMsg := err.Error()
 		errorMessage = &errMsg
+		jobSpan.SetStatus(codes.Error, "job execution failed")
 		jobLog.ErrorContext(ctx, "Job failed", "error", err)
 	} else {
 		jobLog.InfoContext(ctx, "Job completed successfully")
 	}
 
+	if e.reportCtx.Err() != nil {
+		return
+	}
+	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
 	// Report status to API
-	if err := e.updateJobStatus(ctx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
-		jobLog.ErrorContext(ctx, "Failed to update job status", "error", err)
+	reportErr := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage)
+	if reportErr != nil {
+		jobSpan.RecordError(reportErr)
+		jobSpan.SetStatus(codes.Error, "update job status failed")
+		jobLog.ErrorContext(ctx, "Failed to update job status", "error", reportErr)
 	} else {
 		e.acknowledgeCheckpointUpload(ctx, job)
 	}
@@ -215,7 +257,6 @@ func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, err
 
 	// Record error in span if present
 	if err != nil {
-		span.RecordError(err)
 		span.SetAttributes(attribute.Bool("error", true))
 		span.SetStatus(codes.Error, "job execution failed")
 	}
@@ -235,10 +276,6 @@ func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status api
 		),
 	)
 	defer span.End()
-
-	if errorMessage != nil {
-		span.SetAttributes(attribute.String("job.error", *errorMessage))
-	}
 
 	updateStatus := apiclient.NewUpdateJobStatus(status)
 	if errorMessage != nil {
@@ -276,6 +313,14 @@ func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status api
 	}
 
 	return err
+}
+
+func jobWaitStartedAt(createdAt string, now time.Time) (time.Time, bool) {
+	startedAt, err := time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil || startedAt.After(now) {
+		return time.Time{}, false
+	}
+	return startedAt, true
 }
 
 // parsePayload is a helper to parse job payload into a specific type

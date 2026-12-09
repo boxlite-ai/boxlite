@@ -8,6 +8,7 @@ PHONY_TARGETS += test\:apps\:mbuild
 PHONY_TARGETS += test\:apps\:proxy test\:apps\:dashboard
 PHONY_TARGETS += test\:apps\:mdeploy test\:e2e\:drivers
 PHONY_TARGETS += test\:apps\:ci-listener
+PHONY_TARGETS += test\:apps\:feature-usage
 PHONY_TARGETS += _local-registry
 PHONY_TARGETS += _guest-boot-probe
 PHONY_TARGETS += test\:apps\:infra\:mdeploy test\:apps\:infra\:mstage
@@ -304,11 +305,15 @@ _ensure-kvm:
 
 # Run the ignored hardware tests explicitly and bound a stalled guest with a timeout.
 # Both crates run even when one fails, so one report shows every result.
+VMM_KVM_TESTS_TIMEOUT ?= 600s
+VMM_KVM_SNAPSHOT_TESTS := snapshot::tests::execution::kvm_ snapshot::tests::restore::kvm_
+VMM_LINUX_SNAPSHOT_TESTS := snapshot::tests::restore::kvm_linux_
+
 test\:integration\:vmm\:kvm: _ensure-kvm
 	@cargo test -p boxlite-hypervisor -p boxlite-vmm --lib --no-run
 	@status=0; \
 	timeout 60s cargo test -p boxlite-hypervisor --lib kvm:: -- --ignored --test-threads=1 || status=1; \
-	timeout 60s cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 vm::tests:: tests::kvm:: snapshot::execution_tests::kvm_ || status=1; \
+	timeout $(VMM_KVM_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 vm::tests:: tests::kvm:: $(VMM_KVM_SNAPSHOT_TESTS) --skip $(VMM_LINUX_SNAPSHOT_TESTS) || status=1; \
 	exit $$status
 
 # make vmm:boot produces this kernel by default.
@@ -353,7 +358,7 @@ VMM_BOOT_TESTS_TIMEOUT ?= 900s
 # init restarts, once through the public Vm::new as the M1 smoke test.
 test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT)
 	@cargo test -p boxlite-vmm --lib --no-run
-	@timeout $(VMM_BOOT_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib boot::tests:: -- --ignored --test-threads=1 --nocapture --skip boot::tests::guest_mounts::
+	@timeout $(VMM_BOOT_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 --nocapture boot::tests:: $(VMM_LINUX_SNAPSHOT_TESTS) --skip boot::tests::guest_mounts::
 
 # Exercise the production guest mount adapter inside a real initramfs guest.
 PHONY_TARGETS += test\:integration\:vmm\:mounts
@@ -618,7 +623,7 @@ test\:unit\:openapi:
 	@python3 -m unittest discover -s openapi/reference-server/tests -p 'test_error*.py' -v
 
 test\:unit\:openapi\:server: _ensure-python-deps
-	@. .venv/bin/activate && uv run --with fastapi --with uvicorn --with sse-starlette --with PyJWT --with python-multipart --with python-dotenv --with pyyaml --python .venv/bin/python python -m unittest discover -s openapi/reference-server/tests -p 'test_handle_cache.py' -v
+	@. .venv/bin/activate && PYTHONPATH=openapi/reference-server/tests uv run --with fastapi --with uvicorn --with sse-starlette --with PyJWT --with python-multipart --with python-dotenv --with pyyaml --python .venv/bin/python python -m unittest -v test_handle_cache test_exec_sync
 
 test\:unit\:scripts:
 	@python3 -m unittest discover -s tests/scripts -p 'test_*.py' -v
@@ -732,11 +737,11 @@ test\:unit\:go:
 	@$(MAKE) dev:go GO_CARGO_FEATURES="--features test-support"
 	@cd sdks/go && $(GO_DEV_ENV) go test -a -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test $(GOTEST_RACE) -v $(GOTEST_FILTER) ./...
 
-# Native Go archive import/export tests require a supported host.
-# Keep them in the VM-capable integration workflow, outside hosted unit coverage.
+# The native runtime constructor requires host virtualization for archive and SSH usage tests.
 test\:integration\:go: dev\:go
-	@echo "🧪 Running Go SDK archive integration test (requires VM)..."
-	@cd sdks/go && go test -count=1 -tags=boxlite_dev,boxlite_integration -v $(GOTEST_FILTER) ./integration/archive
+	@echo "🧪 Running Go SDK archive and SSH usage integration tests..."
+	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_integration -v $(GOTEST_FILTER) ./integration/archive
+	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_runner,boxlite_integration -v $(if $(FILTER),$(GOTEST_FILTER),-run TestSSHUsage) .
 
 # Go SDK full suite.
 test\:all\:go:
@@ -812,11 +817,11 @@ test\:apps\:github-ci-runner: _ensure-apps-deps
 
 test\:apps\:runner: dev\:go
 	@echo "🧪 Running runner Go tests..."
-	@cd apps/runner && go test -tags boxlite_dev $(GOTEST_RACE) ./... $(GOTEST_FILTER)
+	@cd apps/runner && $(GO_DEV_ENV) go test -tags $(GO_DEV_TAGS),boxlite_runner $(GOTEST_RACE) ./... $(GOTEST_FILTER)
 
 PHONY_TARGETS += test\:integration\:runner
 test\:integration\:runner: dev\:go
-	@cd apps/runner && go test -count=1 -tags boxlite_dev,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
+	@cd apps/runner && $(GO_DEV_ENV) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
 
 test\:apps\:proxy:
 	@cd apps/proxy && go test ./... $(GOTEST_FILTER)
@@ -824,19 +829,30 @@ test\:apps\:proxy:
 PHONY_TARGETS += test\:apps\:secret-server
 test\:apps\:secret-server:
 	@cd apps/secret-server && GOWORK=off go test -race ./... $(GOTEST_FILTER)
+test\:apps\:feature-usage:
+	@cd apps/libs/common-go && go test ./pkg/featureusage $(GOTEST_FILTER)
 
 PHONY_TARGETS += run\:apps\:secret-server
 run\:apps\:secret-server:
 	@cd apps/secret-server && ENVIRONMENT=local SECRET_SERVER_ROLE=$${SECRET_SERVER_ROLE:-write} SECRET_SERVER_AUTH_MODE=dev SECRET_SERVER_ATTESTORS=$${SECRET_SERVER_ATTESTORS:-dev} GOWORK=off go run ./cmd/secret-server
 
-SECRET_SERVER_INTEGRATION_PACKAGES := ./internal/database ./internal/server ./internal/testdb ./cmd/secret-server
-SECRET_SERVER_INTEGRATION_TESTS := ^Test(Integration|MigrateSIGTERM|StartupRejectsWrongPersistentKey|PostgresStartupAndReadiness|WrongKeyDoesNotStartServer|RunRejectsOccupiedPort|StartupClosesPoolWhenValidatorConstructionFails|RunBoundsDatabaseCleanup|FetchRuntimeRequiresAttestation|FetchRuntimeRequiresGCPRunnerRegistry|StartupWaitsForMigrationLock|CreateOverridesDatabaseQuery)$$
+SECRET_SERVER_INTEGRATION_PACKAGES := ./internal/database ./internal/fetch ./internal/secretstore ./internal/server ./internal/testdb ./cmd/secret-server
+SECRET_SERVER_INTEGRATION_TESTS := ^Test(Integration|MigrateSIGTERM|StartupRejectsWrongPersistentKey|PostgresStartupAndReadiness|WrongKeyDoesNotStartServer|RunRejectsOccupiedPort|StartupClosesPoolWhenValidatorConstructionFails|RunBoundsDatabaseCleanup|FetchRuntimeRequiresAttestation|FetchRuntimeRequiresGCPRunnerRegistry|FetchStartupRejectsInvalidEndpoint|StartupWaitsForMigrationLock|CreateOverridesDatabaseQuery)$$
 PHONY_TARGETS += _require-secret-test-database test\:apps\:secret-server\:integration
 _require-secret-test-database:
 	@test -n "$$SECRET_TEST_DATABASE_URL" || { echo "Set SECRET_TEST_DATABASE_URL to a disposable PostgreSQL server before running Secret Server integration tests." >&2; exit 1; }
 
 test\:apps\:secret-server\:integration: _require-secret-test-database
 	@cd apps/secret-server && GOWORK=off go test -race -count=1 $(SECRET_SERVER_INTEGRATION_PACKAGES) -run '$(SECRET_SERVER_INTEGRATION_TESTS)'
+
+PHONY_TARGETS += test\:apps\:secret-server\:secret-list-api
+test\:apps\:secret-server\:secret-list-api: _ensure-apps-deps
+	@bash apps/secret-server/tests/secret-list-api.sh
+
+PHONY_TARGETS += test\:apps\:secret-server\:credential-api
+test\:apps\:secret-server\:credential-api:
+	@NODE_PATH="$${NODE_PATH:-$(PROJECT_ROOT)/apps/node_modules}" node apps/secret-server/tests/credential-api.cjs
+
 
 test\:apps: _ensure-apps-deps dev\:go
 	@echo "🧪 Running apps workspace test matrix..."
@@ -850,7 +866,10 @@ test\:rest\:cli:
 	@bash scripts/test/rest/run_cli_matrix.sh "$${AUTH:-oidc}" "$${SCOPE:-smoke}"
 
 test\:rest\:e2e:
-	@cd apps/e2e && BOXLITE_E2E_AUTH=$${AUTH:-api-key} python3 -m pytest cases/ -v $(PYTEST_FILTER)
+	@cd apps/e2e || exit 1; status=0; \
+	 BOXLITE_E2E_AUTH=$${AUTH:-api-key} python3 -m pytest cases/ -v $(PYTEST_FILTER) || status=$$?; \
+	 if [ -n "$${BOXLITE_E2E_EXIT_FILE:-}" ]; then printf '%s\n' "$$status" > "$$BOXLITE_E2E_EXIT_FILE" || exit 1; fi; \
+	 exit "$$status"
 
 test\:rest\:report:
 	@python3 scripts/test/rest/report.py
@@ -861,6 +880,13 @@ PHONY_TARGETS += test\:e2e\:serve\:volume
 test\:e2e\:serve\:volume:
 	@echo "🧪 Starting boxlite serve and exercising volume REST CRUD..."
 	@$(MAKE) test:integration:cli FILTER=volume_crud_over_rest
+
+PHONY_TARGETS += build\:test\:rest test\:rest\:archive
+build\:test\:rest:
+	@cargo nextest archive -p boxlite-cli --test volumes_rest --archive-file target/volumes-rest.tar.zst
+
+test\:rest\:archive:
+	@cargo-nextest nextest run --archive-file target/volumes-rest.tar.zst --workspace-remap "$(PROJECT_ROOT)" --profile vm --no-tests=fail -E 'test(=volume_crud_over_rest)'
 
 # Validate acceptance-client invocation without a running cloud or VM.
 test\:e2e\:drivers:
@@ -1018,3 +1044,8 @@ test\:integration\:vmm\:m2\:list test\:integration\:vmm\:m3\:list:
 
 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m3\:run:
 	@cargo nextest run $(MATRIX_TEST_ARGS) --no-fail-fast --retries 0 --success-output final
+
+PHONY_TARGETS += test\:apps\:cloud-app-supervisor
+
+test\:apps\:cloud-app-supervisor:
+	@$(MAKE) -C apps/cloud-app-supervisor test

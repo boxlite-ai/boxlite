@@ -68,14 +68,31 @@ export function createBoxToCreateBox(dto: RestCreateBoxDto, target?: string): Cr
     // volumes are Volume rows like any other and resolve the same way.
     volumeId: volume.managed_volume,
     mountPath: volume.guest_path,
+    readOnly: volume.read_only,
   }))
-  createDto.secrets = dto.secrets?.map((secret) => ({
-    name: secret.name,
-    value: secret.value,
-    hosts: secret.hosts,
-    placeholder: secret.placeholder,
-    headers: secret.headers,
-  }))
+  // `mounts` is the same managed-volume mount expressed in the public
+  // mounts vocabulary. Normalize both request shapes onto Box.volumes so
+  // create, restart, and recovery have one persisted source of truth.
+  if (dto.mounts?.length) {
+    createDto.volumes = dto.mounts.map((mount) => ({
+      volumeId: mount.source,
+      mountPath: mount.target,
+      readOnly: mount.read_only,
+      subpath: mount.sub_path,
+    }))
+    createDto.typedMountsRequested = true
+  }
+  createDto.secrets = dto.secrets?.map((secret) =>
+    'secret' in secret
+      ? { secret: secret.secret }
+      : {
+          name: secret.name,
+          value: secret.value,
+          hosts: secret.hosts,
+          placeholder: secret.placeholder,
+          headers: secret.headers,
+        },
+  )
   // Only an explicit inbound.mode=enabled enables inbound access. Omitting
   // inbound (including the legacy flat network shape) leaves it disabled.
   createDto.inboundEnabled = dto.network?.inbound?.mode === 'enabled'

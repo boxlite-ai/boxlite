@@ -15,13 +15,7 @@ import { OnboardingService } from '../services/onboarding.service'
 import { AuthContext } from '../../common/interfaces/auth-context.interface'
 
 jest.mock('../services/organization.service', () => ({ OrganizationService: class {} }))
-jest.mock('../services/organization-user.service', () => ({
-  OrganizationUserService: class {
-    static membershipCacheKey() {
-      return 'test-membership'
-    }
-  },
-}))
+jest.mock('../services/organization-user.service', () => ({ OrganizationUserService: class {} }))
 jest.mock('../../common/guards/authenticated-rate-limit.guard', () => ({ AuthenticatedRateLimitGuard: class {} }))
 
 describe('onboarding route access', () => {
@@ -113,7 +107,7 @@ describe('onboarding route access', () => {
   ])('enforces membership %s for %s', async (role, method, allowed) => {
     const guard = new OrganizationActionGuard(
       { findOne: jest.fn().mockResolvedValue({ id: 'org' }) } as never,
-      { findOne: jest.fn().mockResolvedValue(role ? { role } : null) } as never,
+      { findOneCached: jest.fn().mockResolvedValue(role ? { role } : null) } as never,
       new Reflector(),
     )
     Object.assign(guard, { redis: { get: jest.fn().mockResolvedValue(null), set: jest.fn() } })

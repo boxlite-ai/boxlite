@@ -1,0 +1,51 @@
+name: Package node distribution
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Pack npm distributions
+    runs-on: boxlite-4vcpu-16gbmem-30gbdisk
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install packaging tools
+        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends jq
+
+      - name: Collect the packages built by each platform
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: staged-npm
+
+      - name: Assemble npm distributions without repacking
+        run: |
+          mkdir -p sdks/node/packages
+          cp staged-npm/*/*.tgz sdks/node/packages/
+
+      - name: Record build origin
+        working-directory: sdks/node/packages
+        run: |
+          jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
+
+      - name: Stage npm distributions
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          if-no-files-found: error
+          name: node-packages
+          path: |
+            sdks/node/packages/*.tgz
+            sdks/node/packages/producer.json

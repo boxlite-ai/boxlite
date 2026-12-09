@@ -4,13 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Column, CreateDateColumn, Entity, OneToMany, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm'
+import { Column, CreateDateColumn, Entity, Index, OneToMany, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm'
 import type { OnboardingDto } from '../dto/onboarding.dto'
 import type { CancellationFeedback } from '../dto/cancellation-feedback'
 import { OrganizationUser } from './organization-user.entity'
 import { OrganizationRole } from './organization-role.entity'
 import { OrganizationInvitation } from './organization-invitation.entity'
+import { OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
 
+@Index('organization_referred_by_organization_idx', ['referredByOrganizationId'], {
+  where: '"referredByOrganizationId" IS NOT NULL',
+})
 @Entity()
 export class Organization {
   @PrimaryGeneratedColumn('uuid')
@@ -27,6 +31,10 @@ export class Organization {
 
   @Column()
   createdBy: string
+
+  /** Attribution survives deletion of the inviting organization. */
+  @Column({ type: 'uuid', nullable: true })
+  referredByOrganizationId: string | null
 
   @Column({
     default: true,
@@ -155,9 +163,7 @@ export class Organization {
   })
   imageCountLimit: number
 
-  // How many domain names this organization may hold, platform subdomains
-  // and later custom domains together. A held name counts whether or not it
-  // is bound to a target: unbinding keeps the name for the organization.
+  // Requested platform names count even when they are unbound.
   @Column({
     type: 'int',
     default: 1,
@@ -172,6 +178,9 @@ export class Organization {
 
   @Column({ type: 'boolean', default: false })
   nestedVirtualizationEnabled = false
+
+  @Column({ name: 'app_hosting_permissions', type: 'text', array: true, default: () => "'{}'::text[]" })
+  appHostingPermissions: OrganizationResourcePermission[]
 
   @CreateDateColumn({
     type: 'timestamp with time zone',
