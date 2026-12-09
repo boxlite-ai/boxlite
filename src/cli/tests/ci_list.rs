@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use tokio::process::Command;
 
 #[rstest::rstest]
-#[case::empty_prefix("", "", "/v1/ci/runners")]
-#[case::nested_prefix("", "region/team", "/v1/region/team/ci/runners")]
-#[case::versioned_url("/v1", "team", "/v1/team/ci/runners")]
+#[case::empty_prefix("", Some(""), "/v1/ci/runners")]
+#[case::nested_prefix("", Some("region/team"), "/v1/region/team/ci/runners")]
+#[case::versioned_url("/v1", Some("team"), "/v1/team/ci/runners")]
+#[case::env_org_url("/v1/team", None, "/v1/team/ci/runners")]
 #[tokio::test]
 async fn ci_list_routes_to_context(
     #[case] base_path: &str,
-    #[case] prefix: &str,
+    #[case] prefix: Option<&str>,
     #[case] expected: &str,
 ) {
     let router = Router::new().route(
@@ -26,21 +27,37 @@ async fn ci_list_routes_to_context(
     let url = format!("http://{}{base_path}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
-    let output = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
-        .arg("--home")
-        .arg(home.path())
-        .args(["--url", &url, "--path-prefix", prefix, "ci", "list"])
-        .env("BOXLITE_API_KEY", "fixture-key")
-        .env_remove("BOXLITE_API_URL")
-        .output()
-        .await
-        .unwrap();
+    let mut cli = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
+    cli.env_clear()
+        .env("HOME", home.path())
+        .env("BOXLITE_API_KEY", "fixture-key");
+    if let Some(prefix) = prefix {
+        cli.args(["--url", &url, "--path-prefix", prefix]);
+    } else {
+        cli.env("BOXLITE_API_URL", &url);
+    }
+    let output = cli.args(["ci", "list"]).output().await.unwrap();
     server.abort();
     assert!(
         output.status.success(),
         "expected GET {expected}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn ci_list_rejects_plaintext_remote_environment_url() {
+    let home = tempfile::tempdir().unwrap();
+    assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("BOXLITE_API_URL", "http://ci.invalid/v1/team")
+        .env("BOXLITE_API_KEY", "fixture-key")
+        .env("HTTP_PROXY", "http://127.0.0.1:0")
+        .args(["ci", "list"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("CI requires HTTPS"));
 }
 
 #[tokio::test]

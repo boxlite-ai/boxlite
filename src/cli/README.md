@@ -63,6 +63,7 @@ See the [App command reference](../../docs/reference/cli/app.md).
 
 `boxlite --context dev ci list` lists the selected BoxLite organization’s JIT Boxes, newest first, from the same inventory as the Dashboard.
 It uses the authentication of `boxlite api` and the context URL and path prefix of `boxlite ci connect`.
+Remote CI endpoints require HTTPS. Local HTTP is supported on `localhost`, `127.0.0.1` and `[::1]`.
 Each row includes the runner name, Box ID, assigned `owner/repo:run_id`, Box state and creation time.
 Unassigned runs show `—` in the table and `null` in JSON or YAML.
 
