@@ -9,13 +9,14 @@
 pub(crate) mod mounts;
 
 use chrono::Utc;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
+use tokio::time::{Instant, sleep_until};
 
 use crate::BaseDiskID;
 use crate::litebox::box_impl::outbound::{MAX_OUTBOUND_RECORDS, OutboundControl};
@@ -25,6 +26,9 @@ use crate::runtime::types::BoxState;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::{Database, db_err};
+
+const OUTBOUND_WRITE_BUDGET: Duration = Duration::from_millis(100);
+const OUTBOUND_WRITE_BACKOFF: Duration = Duration::from_millis(5);
 
 /// Box storage wrapping Database.
 ///
@@ -206,7 +210,8 @@ impl BoxStore {
     ) -> BoxliteResult<()> {
         let body = serde_json::to_string(policy)
             .map_err(|error| BoxliteError::Database(error.to_string()))?;
-        let changed = db_err!(self.outbound_writer()?.execute(
+        let conn = db_err!(self.outbound_writer())?;
+        let changed = db_err!(conn.execute(
             "UPDATE box_state SET json = json_set(json, '$.outbound_policy', json(?1)) WHERE id = ?2",
             params![body, box_id],
         ))?;
@@ -263,9 +268,10 @@ impl BoxStore {
             #[serde(default)]
             outbound_control: Option<OutboundControl>,
         }
-        let conn = self
-            .db
-            .open_separate(OpenFlags::SQLITE_OPEN_READ_ONLY, Duration::from_millis(100))?;
+        let conn = db_err!(
+            self.db
+                .open_separate(OpenFlags::SQLITE_OPEN_READ_ONLY, Duration::from_millis(100))
+        )?;
         let body: String = db_err!(
             conn.query_row(
                 "SELECT json FROM box_state WHERE id = ?1",
@@ -285,7 +291,7 @@ impl BoxStore {
         Ok((stored.state, control))
     }
 
-    pub(crate) fn save_outbound_control(
+    pub(crate) async fn save_outbound_control(
         &self,
         box_id: &str,
         control: Option<&OutboundControl>,
@@ -297,25 +303,42 @@ impl BoxStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| BoxliteError::Database(e.to_string()))?;
-        let changed = db_err!(self.outbound_writer()?.execute(
-            "UPDATE box_state SET json = json_set(\
-             CASE WHEN ?1 IS NULL THEN json ELSE json_set(json, '$.outbound_policy', json(?1)) END, \
-             '$.outbound_control', json(?2)) WHERE id = ?3",
-            params![policy, control, box_id],
-        ))?;
+        let deadline = Instant::now() + OUTBOUND_WRITE_BUDGET;
+        let changed = loop {
+            let result = self.outbound_writer().and_then(|conn| {
+                conn.execute(
+                    "UPDATE box_state SET json = json_set(\
+                     CASE WHEN ?1 IS NULL THEN json ELSE json_set(json, '$.outbound_policy', json(?1)) END, \
+                     '$.outbound_control', json(?2)) WHERE id = ?3",
+                    params![policy, control, box_id],
+                )
+            });
+            match result {
+                Ok(changed) => break changed,
+                Err(error) => {
+                    if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+                        sleep_until((Instant::now() + OUTBOUND_WRITE_BACKOFF).min(deadline)).await;
+                        if Instant::now() < deadline {
+                            continue;
+                        }
+                    }
+                    return Err(BoxliteError::Database(error.to_string()));
+                }
+            }
+        };
         if changed == 0 {
             return Err(BoxliteError::NotFound(box_id.into()));
         }
         Ok(())
     }
 
-    fn outbound_writer(&self) -> BoxliteResult<Connection> {
+    fn outbound_writer(&self) -> rusqlite::Result<Connection> {
         // Keep the SQLite statement within Box admission without waiting for a
         // competing writer on the caller's executor thread.
         let conn = self
             .db
             .open_separate(OpenFlags::SQLITE_OPEN_READ_WRITE, Duration::ZERO)?;
-        db_err!(conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"))?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
         Ok(conn)
     }
 

@@ -224,7 +224,7 @@ impl BoxManager {
         self.store.outbound_state(id.as_str())
     }
 
-    pub(crate) fn save_outbound_control(
+    pub(crate) async fn save_outbound_control(
         &self,
         id: &BoxID,
         control: Option<&super::box_impl::outbound::OutboundControl>,
@@ -232,6 +232,7 @@ impl BoxManager {
     ) -> BoxliteResult<()> {
         self.store
             .save_outbound_control(id.as_str(), control, policy)
+            .await
     }
 
     /// Load box state from the database.

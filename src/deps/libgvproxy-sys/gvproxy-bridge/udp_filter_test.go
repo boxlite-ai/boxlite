@@ -120,18 +120,10 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	if err != nil {
 		t.Fatalf("virtualnetwork.New: %v", err)
 	}
-	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet}, cfg.OutboundRevision)
+	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet}, cfg.OutboundRevision, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Configure test-owned seams before attaching the guest, then publish the
-	// complete snapshot consumed by the already-installed stable handlers.
-	snapshot := *policy.active.Load()
-	dialer := *snapshot.dialer
-	dialer.resolve, dialer.dial, dialer.connect = seams.resolve, seams.dial, seams.connect
-	snapshot.dialer = &dialer
-	policy.publish(&snapshot, "confirmed")
 
 	guestSide, stackSide := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())

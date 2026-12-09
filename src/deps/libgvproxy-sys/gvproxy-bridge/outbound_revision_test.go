@@ -178,6 +178,41 @@ func TestOutboundRevisionPendingIsNotAnAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestOutboundRevisionEnabledReplacementPublishesConfirmed(t *testing.T) {
+	tap := startNetwork(t, nil)
+	readConfirmed := func() string {
+		t.Helper()
+		response := outboundControl(tap, httptest.NewRequest(http.MethodGet, outboundStatusPath, nil))
+		var status struct {
+			Revision string `json:"revision"`
+			State    string `json:"application_state"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil || response.Code != http.StatusOK || status.State != "confirmed" {
+			t.Fatalf("enabled status: %d %s err=%v", response.Code, response.Body, err)
+		}
+		return status.Revision
+	}
+	if revision := readConfirmed(); revision != "initial" {
+		t.Fatalf("initial revision = %q", revision)
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- outboundControl(tap, outboundUpdate(`{"mode":"enabled","allow_net":["after.example"]}`, `"initial"`, "rev-b"))
+	}()
+	select {
+	case response := <-done:
+		if response.Code != http.StatusOK || response.Header().Get("ETag") != `"rev-b"` {
+			t.Fatalf("enabled replacement: %d %s", response.Code, response.Body)
+		}
+	case <-time.After(forwardWindow):
+		t.Fatal("enabled replacement did not complete")
+	}
+	if revision := readConfirmed(); revision != "rev-b" {
+		t.Fatalf("replacement revision = %q", revision)
+	}
+}
+
 func TestOutboundRevisionDuplicatesDoNotWaitForWriter(t *testing.T) {
 	tap := startNetwork(t, nil)
 	paused := &pausedNICOperations{nicOperations: tap.policy.stack,

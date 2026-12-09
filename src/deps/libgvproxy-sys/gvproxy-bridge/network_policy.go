@@ -21,6 +21,12 @@ type outboundPolicy struct {
 	AllowNet []string `json:"allow_net"`
 }
 
+type egressTransport struct {
+	resolve resolveFunc
+	dial    dialFunc
+	connect connectFunc
+}
+
 type nicOperations interface {
 	EnableNIC(tcpip.NICID) tcpip.Error
 	DisableNIC(tcpip.NICID) tcpip.Error
@@ -29,17 +35,18 @@ type nicOperations interface {
 // One controller owns policy replacement for both transports and the NIC.
 // Forwarders capture immutable snapshots, so established flows keep their policy and transport.
 type outboundPolicyController struct {
-	mu      sync.Mutex
-	writes  sync.Map // candidate revision -> in-flight versioned write
-	active  atomic.Pointer[outboundSnapshot]
-	config  *types.Configuration
-	guestIP string
-	stack   *stack.Stack
-	nic     tcpip.NICID
-	nicOps  nicOperations
+	mu        sync.Mutex
+	writes    sync.Map // candidate revision -> in-flight versioned write
+	active    atomic.Pointer[outboundSnapshot]
+	config    *types.Configuration
+	guestIP   string
+	stack     *stack.Stack
+	nic       tcpip.NICID
+	nicOps    nicOperations
+	transport egressTransport
 }
 
-func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, initialRevision string) (*outboundPolicyController, error) {
+func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, initialRevision string, transport egressTransport) (*outboundPolicyController, error) {
 	s, err := stackOf(vn)
 	if err != nil {
 		return nil, err
@@ -48,7 +55,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	if len(nics) != 1 {
 		return nil, fmt.Errorf("policy updates require one guest NIC, got %d", len(nics))
 	}
-	p := &outboundPolicyController{config: config, guestIP: guestIP, stack: s, nicOps: s}
+	p := &outboundPolicyController{config: config, guestIP: guestIP, stack: s, nicOps: s, transport: transport}
 	for id := range nics {
 		p.nic = id
 	}
@@ -78,6 +85,21 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	return p, nil
 }
 
+func (p *outboundPolicyController) newDialer(filter *AllowNetFilter) (*egressDialer, error) {
+	dialer, err := newEgressDialer(filter, p.config.Subnet)
+	if err != nil {
+		return nil, err
+	}
+	if p.transport.resolve != nil {
+		dialer.resolve = p.transport.resolve
+	}
+	if p.transport.dial != nil {
+		dialer.dial = p.transport.dial
+	}
+	dialer.connect = p.transport.connect
+	return dialer, nil
+}
+
 func (p *outboundPolicyController) apply(policy outboundPolicy, revision string) error {
 	candidate, err := p.compile(policy, revision)
 	if err != nil {
@@ -90,12 +112,10 @@ func (p *outboundPolicyController) apply(policy outboundPolicy, revision string)
 		transition = candidate
 		p.publish(transition, "pending")
 		nicErr = p.nicOps.DisableNIC(p.nic)
-	} else {
+	} else if previous.policy.Mode == "disabled" {
 		// Retain the disabled snapshot while the NIC is being enabled.
 		p.publish(transition, "pending")
-		if previous.policy.Mode == "disabled" {
-			nicErr = p.nicOps.EnableNIC(p.nic)
-		}
+		nicErr = p.nicOps.EnableNIC(p.nic)
 	}
 	if nicErr != nil {
 		p.publish(transition, "uncertain")
