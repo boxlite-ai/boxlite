@@ -717,3 +717,76 @@ fn app_project_link_cannot_choose_the_server_for_a_platform_key() {
     assert_eq!(failure["error"]["code"], "unauthenticated");
     assert!(server.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn ci_list_refreshes_an_expired_oidc_context_before_requesting_runners() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+    };
+
+    let issuer = device_stub(true, None, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = listener.local_addr().unwrap();
+    let inventory = Router::new().route(
+        "/v1/acme/ci/runners",
+        get(|headers: HeaderMap| async move {
+            if headers.get("authorization").and_then(|v| v.to_str().ok())
+                != Some("Bearer ROTATED_ACCESS_TOKEN")
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            Ok(Json(
+                serde_json::json!({"items":[],"page":1,"totalPages":1,"total":0}),
+            ))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, inventory).await.unwrap() });
+    let home = TempDir::new().unwrap();
+    std::fs::write(
+        creds_path(&home),
+        format!(
+            r#"[profiles.team]
+url = "http://{api}"
+path_prefix = "acme"
+auth_method = "oidc"
+oidc_issuer = "{}/"
+client_id = "cli-test"
+access_token = "expired"
+refresh_token = "PRIVATE_REFRESH_TOKEN"
+expires_at = "2000-01-01T00:00:00Z"
+"#,
+            issuer.url()
+        ),
+    )
+    .unwrap();
+
+    let output = tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
+        .env_remove("BOXLITE_API_KEY")
+        .env_remove("BOXLITE_API_URL")
+        .env_remove("BOXLITE_REST_URL")
+        .env_remove("BOXLITE_REST_PATH_PREFIX")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .arg("--home")
+        .arg(home.path())
+        .args(["--context", "team", "ci", "list"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved: toml::Table = std::fs::read_to_string(creds_path(&home))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        saved["profiles"]["team"]["refresh_token"].as_str(),
+        Some("ROTATED_REFRESH_TOKEN")
+    );
+    server.abort();
+}

@@ -59,7 +59,17 @@ The App’s **Authentication** tab manages site sign-in providers and visitors.
 For example, `boxlite api GET /apps/shop/envs/main/auth` reads their configuration.
 See the [App command reference](../../docs/reference/cli/app.md).
 
-## GitHub CI connect (in development)
+## GitHub CI (in development)
+
+`boxlite --context dev ci list` shows a page of JIT Boxes from the Dashboard CI inventory, newest first.
+It uses the same authenticated request as `boxlite api GET /ci/runners`.
+Each row includes the runner name, Box ID, assigned `owner/repo:run_id`, Box state and creation time.
+Unassigned runs show `—` in the table and `null` in JSON or YAML.
+
+Use `--page 2 --limit 25` for another page or `--format json` for structured output.
+The default page size is 25, with a maximum of 200.
+
+### Connect a GitHub account
 
 `boxlite --context dev ci connect GITHUB_ACCOUNT` binds a GitHub App installation
 using the selected remote BoxLite context and a browser device authorization.
