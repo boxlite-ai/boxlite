@@ -1871,10 +1871,12 @@ deadline, and proxying does not retry non-idempotent POSTs.
 
 `BOX_CREATION_QUOTA_REDIS_ENABLED` and `BOX_CREATION_SPECULATIVE_CREATE_ENABLED` are
 independent and default to false. Speculative creation requires both. When enabled,
-fresh and warm-pool creates persist `creationAdmission=pending`, dispatch Runner
-creation, and resolve Commerce concurrency and per-box limits concurrently with
-startup. A successful response still requires both `admitted` and `STARTED`;
-checkpoint creation retains synchronous admission.
+a fresh create persists `creationAdmission=pending`, dispatches Runner creation, and
+resolves Commerce concurrency and per-box limits concurrently with startup. A
+warm-pool claim has no startup to overlap: it reserves quota only after every check
+that can refuse the request, so a refusal never holds a slot, and persists
+`creationAdmission=admitted` directly. A successful response still requires both
+`admitted` and `STARTED`; checkpoint creation retains synchronous admission.
 
 Only commercial checks move after dispatch. Authentication, organization and data
 permissions, suspension, local validation, registry admission, image resolution,
