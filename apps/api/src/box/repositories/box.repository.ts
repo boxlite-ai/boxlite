@@ -82,6 +82,16 @@ export const BOX_CREATION_LIMIT_EXCLUDED_STATES = [
 // A box the migration marker may claim, with the stamp its claim copies.
 type ParkedBox = { id: string; updatedAt: Date }
 
+// Columns the box table renames away from its property names. RETURNING
+// answers in database column names, so these travel under their column keys
+// and TypeORM would drop them from the entity — downstream consumers, the
+// ADMITTED event's usage opening in particular, would bill a fallback value.
+const RETURNING_COLUMN_RENAMES: Record<string, string> = {
+  memory_mib: 'memoryMib',
+  app_id: 'appId',
+  environment_id: 'environmentId',
+}
+
 // The fields of a Box before a write that decide its organization's activity.
 type OrganizationActivitySource = Pick<Box, 'organizationId' | 'state' | 'desiredState' | 'createdAt'>
 type OrganizationActivity = { createdAt: Date | null; modifiedAt: Date | null }
@@ -280,22 +290,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         [id, from, to, reason ?? null],
       )) as [Record<string, unknown>[], number]
       if (rows.length !== 1) throw new BoxConflictError()
-      // RETURNING exposes database column names; TypeORM maps property names,
-      // so snake_case columns (memory_mib, app_id, environment_id) would be
-      // dropped from the entity and downstream consumers — the ADMITTED
-      // event's usage opening in particular — would bill a fallback value.
-      const row = rows[0] as Record<string, unknown>
-      const snakeToCamel: Record<string, string> = {
-        memory_mib: 'memoryMib',
-        app_id: 'appId',
-        environment_id: 'environmentId',
-      }
-      for (const [snake, camel] of Object.entries(snakeToCamel)) {
-        if (snake in row) {
-          row[camel] = row[snake]
-          delete row[snake]
-        }
-      }
+      const row = this.mapRenamedReturningColumns(rows[0] as Record<string, unknown>)
       return manager.create(Box, row)
     })
     // Invalidate after COMMIT and await it: a delete issued inside the
@@ -1073,14 +1068,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // RETURNING * answers in database column names; app_id, environment_id and
     // memory_mib are the columns this table renames away from its property
     // names, so they travel under their column keys.
-    const rows: Array<
-      Partial<Box> & {
-        previousState: BoxState
-        app_id?: string | null
-        environment_id?: string | null
-        memory_mib?: number | null
-      }
-    > = await this.manager.query(
+    const rows: Array<Partial<Box> & { previousState: BoxState }> = await this.manager.query(
       `WITH previous_box AS (
          SELECT id, state FROM box WHERE id = $${previousIdParameter} FOR UPDATE
        ), updated_box AS (${updateStatement}), activity AS (
@@ -1096,10 +1084,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     if (rows.length === 0) return null
 
     // create() maps by property name, so the renamed columns are handed over
-    // explicitly before both snapshots — passing the raw row on would leave
-    // appId, environmentId and memoryMib unset.
-    const { previousState, app_id: appId, environment_id: environmentId, memory_mib: memoryMib, ...raw } = rows[0]
-    const returned = { ...raw, appId, environmentId, memoryMib }
+    // explicitly before both snapshots.
+    const { previousState, ...row } = rows[0]
+    const returned = this.mapRenamedReturningColumns(row)
     const box = this.manager.create(Box, returned)
     const previousBox = this.manager.create(Box, { ...returned, state: previousState, pending: true })
     this.emitUpdateEvents(box, previousBox)
@@ -1166,17 +1153,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       })
       .returning('*')
     const [updateStatement, parameters] = update.getQueryAndParameters()
-    // RETURNING * answers in database column names, so the renamed columns are
-    // handed over explicitly before both snapshots, as in completeCreateBox.
-    // The guarded UPDATE pins the previous state to ERROR, so no previous_box
-    // CTE is needed to know it.
-    const rows: Array<
-      Partial<Box> & {
-        app_id?: string | null
-        environment_id?: string | null
-        memory_mib?: number | null
-      }
-    > = await this.manager.query(
+    // RETURNING * answers in database column names; the guarded UPDATE pins
+    // the previous state to ERROR, so no previous_box CTE is needed to know it.
+    const rows: Array<Partial<Box>> = await this.manager.query(
       `WITH updated_box AS (${updateStatement}), activity AS (
          INSERT INTO box_last_activity ("boxId", "lastActivityAt")
          SELECT id, "updatedAt" FROM updated_box
@@ -1188,14 +1167,29 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     )
     if (rows.length === 0) return null
 
-    const { app_id: appId, environment_id: environmentId, memory_mib: memoryMib, ...raw } = rows[0]
-    const returned = { ...raw, appId, environmentId, memoryMib }
+    // The guarded UPDATE pins the previous state to ERROR, so no previous_box
+    // CTE is needed to know it.
+    const returned = this.mapRenamedReturningColumns(rows[0] as Record<string, unknown>)
     const box = this.manager.create(Box, returned)
     const previousBox = this.manager.create(Box, { ...returned, state: BoxState.ERROR, pending: true })
     this.emitUpdateEvents(box, previousBox)
     this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)
     return box
+  }
+
+  /** Copy a RETURNING row with the box table's renamed columns (see
+   * RETURNING_COLUMN_RENAMES) mapped back to their property names, so entity
+   * hydration cannot silently drop them. */
+  private mapRenamedReturningColumns(row: Record<string, unknown>): Record<string, unknown> {
+    const mapped = { ...row }
+    for (const [column, property] of Object.entries(RETURNING_COLUMN_RENAMES)) {
+      if (column in mapped) {
+        mapped[property] = mapped[column]
+        delete mapped[column]
+      }
+    }
+    return mapped
   }
 
   private async updateWithLastActivity(

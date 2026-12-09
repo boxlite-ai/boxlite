@@ -22,6 +22,11 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
+// The TypeORM query-result cache client prefixes every cache id with this key
+// prefix (the datasource cache options in app.module.ts); an invalidation must
+// DEL exactly the keys the cache wrote.
+const TYPEORM_CACHE_KEY_PREFIX = 'typeorm:'
+
 export type ExecAdmissionSnapshot = Pick<
   Box,
   | 'id'
@@ -152,7 +157,7 @@ export class BoxLookupCacheInvalidationService {
       [tokenKey],
       'Invalidated box lookup cache for an auth token',
       'Failed to invalidate box lookup cache for an auth token',
-      [`typeorm:${tokenKey}`],
+      [`${TYPEORM_CACHE_KEY_PREFIX}${tokenKey}`],
     )
   }
 
@@ -173,7 +178,7 @@ export class BoxLookupCacheInvalidationService {
         [tokenKey],
         'Invalidated box lookup cache for an auth token',
         'Failed to invalidate box lookup cache for an auth token',
-        [`typeorm:${tokenKey}`],
+        [`${TYPEORM_CACHE_KEY_PREFIX}${tokenKey}`],
       )
       return
     }
@@ -239,7 +244,7 @@ export class BoxLookupCacheInvalidationService {
       cacheIds,
       `Invalidated box lookup cache for ${args.id}`,
       `Failed to invalidate box lookup cache for ${args.id}`,
-      tokenKey ? [`typeorm:${tokenKey}`] : [],
+      tokenKey ? [`${TYPEORM_CACHE_KEY_PREFIX}${tokenKey}`] : [],
     )
   }
 
@@ -311,7 +316,7 @@ export class BoxLookupCacheInvalidationService {
     // One DEL per key through a pipeline: a multi-key DEL cannot name keys in
     // different slots on Redis Cluster, and a pipeline keeps the whole batch at
     // one round trip.
-    const keys = cacheIds.map((cacheId) => `typeorm:${cacheId}`)
+    const keys = cacheIds.map((cacheId) => `${TYPEORM_CACHE_KEY_PREFIX}${cacheId}`)
     const pipeline = this.redis.pipeline()
     for (const key of keys) {
       pipeline.del(key)
