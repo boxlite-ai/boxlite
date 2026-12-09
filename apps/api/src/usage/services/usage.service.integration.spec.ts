@@ -25,9 +25,11 @@ import { AddImageCatalog1787100000000 } from '../../migrations/pre-deploy/178710
 import { ReplaceBoxNetworkFlags1791000000000 } from '../../migrations/pre-deploy/1791000000000-replace-box-network-flags-migration'
 import { DropBoxNetworkFlags1791000000000 } from '../../migrations/post-deploy/1791000000000-drop-box-network-flags-migration'
 import { AddGuestPrivileged1792540800000 } from '../../migrations/pre-deploy/1792540800000-add-guest-privileged-migration'
+import { AddCloudAppPlatform1793780100000 } from '../../migrations/pre-deploy/1793780100000-add-cloud-app-platform-migration'
 import { AddNestedVirtualizationAllowlist1793870400000 } from '../../migrations/pre-deploy/1793870400000-add-nested-virtualization-allowlist-migration'
 import { FractionalBoxCpus1794405600000 } from '../../migrations/pre-deploy/1794405600000-fractional-box-cpus-migration'
 import { AddBoxMemoryMib1794484800000 } from '../../migrations/pre-deploy/1794484800000-add-box-memory-mib-migration'
+import { AddAppBoxOwnership1794500000000 } from '../../migrations/pre-deploy/1794500000000-add-app-box-ownership-migration'
 import { BoxService } from '../../box/services/box.service'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.entity'
@@ -280,11 +282,13 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
       await new ReplaceBoxNetworkFlags1791000000000().up(queryRunner)
       await new DropBoxNetworkFlags1791000000000().up(queryRunner)
       await new AddGuestPrivileged1792540800000().up(queryRunner)
+      await new AddCloudAppPlatform1793780100000().up(queryRunner)
       await new AddNestedVirtualizationAllowlist1793870400000().up(queryRunner)
       await queryRunner.startTransaction()
       try {
         await new FractionalBoxCpus1794405600000().up(queryRunner)
         await new AddBoxMemoryMib1794484800000().up(queryRunner)
+        await new AddAppBoxOwnership1794500000000().up(queryRunner)
         await queryRunner.commitTransaction()
       } catch (error) {
         await queryRunner.rollbackTransaction()
@@ -297,6 +301,9 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
     redis = new Redis({
       host: process.env.REDIS_HOST,
       port: Number(process.env.REDIS_PORT || 6379),
+      username: process.env.REDIS_USERNAME || undefined,
+      password: process.env.REDIS_PASSWORD || undefined,
+      keyPrefix: `${databaseName}:`,
       maxRetriesPerRequest: 2,
     })
     periods = dataSource.getRepository(BoxUsagePeriod)

@@ -11,6 +11,7 @@
 extern void goBoxliteOnStdout(uint8_t const *data, size_t len, void *ud);
 extern void goBoxliteOnStderr(uint8_t const *data, size_t len, void *ud);
 extern void goBoxliteOnExit(int exit_code, void *ud);
+extern void goBoxliteOnBoxSyncExec(CSyncExecResult *res, CBoxliteError *err, void *ud);
 
 extern void goBoxliteOnCreateBox(CBoxHandle *box, CBoxliteError *err, void *ud);
 extern void goBoxliteOnBoxExport(char *archive_path, CBoxliteError *err, void *ud);
@@ -41,6 +42,7 @@ extern void goBoxliteOnRegistryRemove(CBoxliteError *err, void *ud);
 extern void goBoxliteOnInfo(CBoxInfo *info, CBoxliteError *err, void *ud);
 extern void goBoxliteOnInfoList(CBoxInfoList *list, CBoxliteError *err, void *ud);
 extern void goBoxliteOnExecutionInfoList(CExecutionInfoList *list, CBoxliteError *err, void *ud);
+extern void goBoxliteOnMount(char *json, CBoxliteError *err, void *ud);
 
 extern void goBoxliteOnBoxMetrics(CBoxMetrics *m, CBoxliteError *err, void *ud);
 extern void goBoxliteOnRuntimeMetrics(CRuntimeMetrics *m, CBoxliteError *err, void *ud);
@@ -59,6 +61,7 @@ extern void goBoxliteOnSSHStatus(CSshStatus *status, CBoxliteError *err, void *u
 CBoxStdoutCb cbStdout(void) { return (CBoxStdoutCb)goBoxliteOnStdout; }
 CBoxStderrCb cbStderr(void) { return (CBoxStderrCb)goBoxliteOnStderr; }
 CBoxExitCb cbExit(void) { return (CBoxExitCb)goBoxliteOnExit; }
+CBoxSyncExecCb cbBoxSyncExec(void) { return (CBoxSyncExecCb)goBoxliteOnBoxSyncExec; }
 
 CBoxCreateBoxCb cbCreateBox(void) { return (CBoxCreateBoxCb)goBoxliteOnCreateBox; }
 CBoxExportCb cbBoxExport(void) {
@@ -97,6 +100,10 @@ CBoxRegistryRemoveCb cbRegistryRemove(void) { return (CBoxRegistryRemoveCb)goBox
 CBoxInfoCb cbInfo(void) { return (CBoxInfoCb)goBoxliteOnInfo; }
 CBoxInfoListCb cbInfoList(void) { return (CBoxInfoListCb)goBoxliteOnInfoList; }
 CExecutionInfoListCb cbExecutionInfoList(void) { return (CExecutionInfoListCb)goBoxliteOnExecutionInfoList; }
+static void onMount(const char *json, const CBoxliteError *err, void *ud) {
+    goBoxliteOnMount((char *)json, (CBoxliteError *)err, ud);
+}
+CBoxMountCb cbMount(void) { return onMount; }
 
 CBoxMetricsCb cbBoxMetrics(void) { return (CBoxMetricsCb)goBoxliteOnBoxMetrics; }
 CRuntimeMetricsCb cbRuntimeMetrics(void) { return (CRuntimeMetricsCb)goBoxliteOnRuntimeMetrics; }

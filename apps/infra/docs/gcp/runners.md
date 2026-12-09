@@ -41,21 +41,28 @@ Each assignment has a 40-minute create/update timeout, covering convergence and 
 the initial migration from a whole-fleet assignment. This is an upper bound, not an added wait:
 completed operations proceed immediately. Deletion keeps the provider's default timeout.
 
-Each assignment carries binary, unit-environment and NFS client package policies. An update converges
-the API address, volume backend, registry proxy host and `nfs-common`; the package policy also covers
+Each assignment carries binary (or `runner-enrolled-binary` when Secret Server host enrollment is enabled), NFS client package, and unit-environment policies. When `BOXLITE_RUNNER_ENV` sets `"KRUN_USE_THP":"1"`, `configure-thp` runs before `converge-unit-environment` in the same ordered resource group (`runner-unit-env`, or `runner-enrolled-binary` alongside `swap-binary`) so `KRUN_USE_THP=1` is not applied if host THP fails; when `KRUN_USE_THP` is unset, removed, or not `"1"`, `converge-unit-environment` (and `swap-binary` when enrolled) runs before `configure-thp` so THP opt-out, unrelated environment updates, and the enrolled binary swap can finish on the current host even if host THP fails afterward. Because `configure-thp` still attempts convergence in the same policy (`runner-unit-env`, or `runner-enrolled-binary`), its failure still leaves that policy non-compliant on that host: during `runner:update`, that non-compliance stops progression at the canary at its 900-second deadline (even when the canary's binary swap finished) without submitting `<app>-<stage>-runner-binary-fleet` until the canary's THP failure is repaired and `runner:update` is retried; `mdeploy` itself only waits for the canary assignment rollout LRO and does not verify per-policy compliance reports, so inspect reports after `mdeploy` as described below. An update converges
+the API address, volume backend, registry proxy host, host THP (`enabled=madvise`, `defrag=defer`) and `nfs-common`; the package policy also covers
 existing hosts whose startup script predates Filestore, without requiring SSH or a boot-script rerun.
-`runner:update` preserves existing package policies but cannot add one to an older assignment; run
-mdeploy first to add `runner-nfs-client`. New hosts install the same package from their boot script. Existing hosts retain their disks, image
+`runner:update` preserves existing package, enrollment, and environment policies (`runner-nfs-client` and `runner-unit-env`, as well as `configure-thp` and `converge-unit-environment` inside `runner-enrolled-binary`) but cannot add new policies or resources to an older assignment; run
+mdeploy first to add `runner-nfs-client` or `configure-thp`. New hosts install the same package and THP configuration from their boot script.
+To enable `KRUN_USE_THP` on a stage's runners, inspect the stage's current `BOXLITE_RUNNER_ENV` JSON object in `mstage` and add or update `"KRUN_USE_THP":"1"` while preserving all existing keys (such as `BOXLITE_EXPERIMENTAL`): `BOXLITE_RUNNER_ENV` replaces the entire managed runner environment map, so do not overwrite an existing map with a single-key `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"1"}'` assignment. Existing hosts retain their disks, image
 caches and local box state; machine-type and boot-image/startup changes do not resize or replace them.
 New hosts use the current [runner sizing settings](../configuration.md#runner-sizing).
 
 `runner:update` checks host stage labels and both assignments' exact stage-and-runner selectors before
 writing, refusing legacy or mismatched scopes, then updates them in the same order. It waits
-for each rollout and verifies that every policy on each targeted host reports compliant with the updated
-revision. A failed update, missing report or stale revision stops progression. The first runner must be
+for each rollout and verifies within its 900-second deadline that every policy on each targeted host reports `COMPLIANT` with the updated
+revision. A failed update, non-compliant policy (such as a canary THP failure even after the canary binary swap finishes), missing report or stale revision stops progression before the fleet assignment is submitted; repair the canary's THP failure before retrying the fleet rollout. The first runner must be
 running, and runner labels must be unique after normalization. The command refuses `--host`;
 the next mdeploy reasserts the checkout's policy target. Both paths verify binary checksums and readiness.
 Already-converged hosts need no restart. Release downgrades require the explicit `--allow-downgrade` update command.
+The installer records the version and SHA-256 of the installed executable.
+If a healthy enrolled Runner has a missing or stale record, OS Config verifies the pinned OCI release or checksummed
+commit archive and compares its executable with the serving systemd process before writing the record.
+This refresh leaves the process running. If an enrolled Runner cannot serve its health endpoint,
+OS Config can install a strictly newer release when the recorded hash matches the binary on disk. A host with missing or stale
+installation evidence must recover its health endpoint or receive an explicit operator update.
 IAP/OS Login remains available for authorized administration, but normal updates do not require per-user SSH.
 
 For an existing deployment, run mdeploy once to narrow the original assignment to the first runner and

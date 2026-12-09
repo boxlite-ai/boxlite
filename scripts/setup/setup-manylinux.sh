@@ -34,7 +34,7 @@ yum_installed() {
 # Update package lists
 update_yum() {
     print_section "🔄 Updating package lists..."
-    run_with_sudo yum update -y -q
+    run_with_sudo yum --setopt=retries=3 update -y -q
     echo ""
 }
 
@@ -97,7 +97,7 @@ install_system_deps() {
             print_success "Already installed"
         else
             echo -e "${YELLOW}Installing...${NC}"
-            run_with_sudo yum install -y -q "$pkg"
+            run_with_sudo yum --setopt=retries=3 install -y -q "$pkg"
             print_success "$pkg installed"
         fi
     done
@@ -109,7 +109,7 @@ install_system_deps() {
         print_success "Already installed"
     else
         echo -e "${YELLOW}Installing...${NC}"
-        run_with_sudo yum install -y -q glibc-static
+        run_with_sudo yum --setopt=retries=3 install -y -q glibc-static
         print_success "glibc-static installed"
     fi
 
@@ -181,7 +181,7 @@ install_protoc() {
     local PROTOC_URL="https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${PROTOC_ARCH}.zip"
     local PROTOC_ZIP="/tmp/protoc.zip"
 
-    curl -sSL "$PROTOC_URL" -o "$PROTOC_ZIP"
+    sh "$SCRIPT_DIR/build/download-archive.sh" "$PROTOC_URL" "$PROTOC_ZIP"
     run_with_sudo unzip -q -o "$PROTOC_ZIP" -d /usr/local
     rm -f "$PROTOC_ZIP"
 

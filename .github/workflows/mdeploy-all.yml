@@ -1,5 +1,3 @@
-# Build commits for dev/stage; import existing GHCR releases for dev/prod.
-# Stage treats a stable tag as a commit reference and builds SHA-tagged artifacts.
 name: mdeploy-all
 
 # Everything a person scanning the Actions list needs to tell two runs apart:
@@ -14,6 +12,52 @@ run-name: >-
   ${{ inputs.ref || github.sha }} · ${{ inputs.components }}${{ inputs.requested_by != '' && inputs.request_id != '' && format(' · @{0} · {1}', inputs.requested_by, inputs.request_id) || '' }}
 
 on:
+  workflow_call:
+    inputs:
+      stage: { required: true, type: string }
+      ref: { required: true, type: string }
+      release_images: { required: false, type: string }
+      candidate_id: { required: false, type: string }
+      candidate_digest: { required: false, type: string }
+      registry_digests: { required: false, type: string }
+      release_sha: { required: true, type: string }
+      allow_e2e_override: { required: false, type: boolean, default: false }
+      e2e_waived: { required: false, type: boolean, default: false }
+      accepted_attempt: { required: false, type: string }
+      components: { required: true, type: string }
+      apply: { required: true, type: boolean }
+      confirm: { required: true, type: boolean }
+    secrets:
+      SLACK_WEBHOOK_URL: { required: false }
+      SLACK_DEV_DEPLOYMENT_WEBHOOK_URL: { required: false }
+      BOXLITE_DEV_API_KEY: { required: false }
+      BOXLITE_DEV_P2_API_KEY: { required: false }
+      BOXLITE_DEV_P2_READONLY_API_KEY: { required: false }
+    outputs:
+      candidate_id:
+        description: Immutable Actions artifact containing the deployment candidate
+        value: ${{ jobs.resolve.outputs.candidate_id }}
+      candidate_digest:
+        description: SHA-256 of the deployment candidate manifest
+        value: ${{ jobs.resolve.outputs.candidate_digest }}
+      registry_digests:
+        description: Verified image and Runner digests used by dev
+        value: ${{ jobs.resolve.outputs.registry_digests }}
+      accepted_attempt:
+        description: Release deployment attempt that passed cloud acceptance
+        value: ${{ jobs.e2e.outputs.release_result == 'success' && jobs.plan.outputs.deployment_attempt || '' }}
+      failure_job_id:
+        description: Dev release E2E job for the failure evidence
+        value: ${{ jobs.e2e.outputs.failure_job_id }}
+      failure_evidence_id:
+        description: Immutable failure evidence from a completed release test
+        value: ${{ jobs.e2e.outputs.failure_evidence_id }}
+      deployment_attempt:
+        description: Attempt that applied the dev release candidate
+        value: ${{ jobs.plan.outputs.deployment_attempt }}
+      e2e_result:
+        description: Dev cloud acceptance outcome for release failure reporting
+        value: ${{ jobs.e2e.outputs.release_result }}
   workflow_dispatch:
     inputs:
       requested_by:
@@ -49,10 +93,10 @@ on:
       ref:
         description: >-
           A stable tag (v<X.Y.Z>); a full commit SHA or pull request (#<number>)
-          for dev/stage. Stage builds the commit named by a tag. Empty uses this dispatch's own commit.
+          for dev/stage. HEAD or empty uses this workflow's commit. Stable tags import published artifacts.
         required: false
       apply:
-        description: Apply the change. Off previews it and stops.
+        description: Prepare the stage environment, then apply infrastructure changes when on or preview them when off.
         required: true
         type: boolean
         default: false
@@ -69,6 +113,7 @@ concurrency:
   # and two applies against one stage would read and write the same checkpoint.
   group: mdeploy-all-${{ inputs.stage }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -89,7 +134,7 @@ jobs:
   # would cost an approval before the run could tell the operator their ref was
   # a typo.
   resolve:
-    name: resolve ${{ inputs.ref || github.sha }}
+    name: ${{ inputs.release_sha && inputs.stage == 'dev' && format('Verify digests and prepare dev deployment {0}', inputs.ref) || format('resolve {0}', inputs.ref || github.sha) }}
     # Dev and stage can exercise candidate workflow branches. Other stages
     # retain the main-only guard; release refs are checked separately below.
     if: ${{ github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage' }}
@@ -106,8 +151,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.tag.outputs.sha }}
+      stage: ${{ steps.classify.outputs.stage }}
+      selector: ${{ steps.classify.outputs.candidate }}
+      infra_sha: ${{ steps.infra.outputs.sha }}
+      runner_build_version: ${{ steps.runner-version.outputs.version }}
       version: ${{ steps.classify.outputs.version }}
       image_tag: ${{ steps.tag.outputs.image }}
+      candidate_id: ${{ steps.upload.outputs.artifact-id }}
+      candidate_digest: ${{ steps.stage.outputs.digest }}
+      registry_digests: ${{ steps.stage.outputs.pins || steps.pins.outputs.digests }}
       line: ${{ steps.classify.outputs.line }}
       prepare_components: ${{ steps.tag.outputs.prepare_components }}
     steps:
@@ -129,6 +181,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           candidate="${REF:-$FALLBACK}"
+          if [[ "$candidate" == HEAD ]]; then candidate="$FALLBACK"; fi
           version=''
           pr=''
           case "$STAGE" in
@@ -145,8 +198,7 @@ jobs:
           # one, and the sigil keeps the operator's intent explicit rather than
           # letting the shape guess it.
           if [[ "$candidate" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            # Stage uses the tag only to identify a commit, not release artifacts.
-            if [ "$STAGE" != 'stage' ]; then version="$candidate"; fi
+            version="$candidate"
           elif [[ "$candidate" =~ ^#[1-9][0-9]*$ ]]; then
             pr="${candidate#\#}"
           elif [[ ! "$candidate" =~ ^[0-9a-f]{40}$ ]]; then
@@ -160,8 +212,8 @@ jobs:
             exit 1
           fi
           # Release rollouts keep the protected main workflow definition.
-          if [ -n "$version" ] && [ "$GITHUB_REF" != 'refs/heads/main' ]; then
-            echo "::error title=ref::a release rollout runs from main; $GITHUB_REF can deploy dev from a commit instead"
+          if [ "$STAGE" = prod ] && [ "$GITHUB_REF" != 'refs/heads/main' ]; then
+            echo "::error title=ref::prod requires a workflow dispatched from main"
             exit 1
           fi
           # What this run is, in words, decided here with everything else that
@@ -173,6 +225,7 @@ jobs:
           [ -z "$pr" ] || line="pull request #$pr"
 
           {
+            printf 'stage=%s\n' "$STAGE"
             printf 'version=%s\n' "$version"
             printf 'pr=%s\n' "$pr"
             printf 'candidate=%s\n' "$candidate"
@@ -213,7 +266,7 @@ jobs:
           PR: ${{ steps.classify.outputs.pr }}
         run: |
           set -Eeuo pipefail
-          fields=state,headRefOid,isCrossRepository,mergeable,potentialMergeCommit
+          fields=state,headRefOid,baseRefName,isCrossRepository,mergeable,potentialMergeCommit
           if ! pr_json="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json "$fields" 2>&1)"; then
             echo "::error title=pull request::no pull request #$PR in this repository ($pr_json)"
             exit 1
@@ -252,7 +305,10 @@ jobs:
             echo "::error title=pull request::#$PR has no merge commit this run can trust (mergeable=$mergeable, merge commit ${sha:-none}) after 5 attempts; open it once to force the computation, then re-dispatch"
             exit 1
           fi
-          # Logged, never gated on. Dispatching this workflow already needs
+          if [[ "$(jq -r '.baseRefName' <<<"$pr_json")" != main ]]; then
+            echo '::error::Deployment PRs must target main'; exit 1
+          fi
+          # Fork status is logged, never gated on. Dispatching this workflow already needs
           # write access, and every job that reaches a cloud role sits behind
           # its stage's Environment — a fork's merge reaches those no more
           # easily than a same-repo one. What an approver should know is that
@@ -263,61 +319,17 @@ jobs:
           # says what that is and is not worth.
           fork="$(jq -r '.isCrossRepository' <<<"$pr_json")"
           head="$(jq -r '.headRefOid' <<<"$pr_json")"
+          printf 'head=%s\n' "$head" >> "$GITHUB_OUTPUT"
+          printf 'base=%s\n' "$(jq -r '.baseRefName' <<<"$pr_json")" >> "$GITHUB_OUTPUT"
           echo "#$PR ($([ "$fork" = 'true' ] && echo fork || echo same-repo)) head is $head; deploying merge $sha"
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
-      # A tag is not a release. The runner binary a release-path deploy installs
-      # is an asset on the GitHub Release — `stack/runner-binary.ts:270` composes
-      # that URL — so a tag that was pushed but never released, or released
-      # before its build finished, resolves to a download that 404s on the host
-      # at boot. Both halves are asked here, where the answer costs one API read
-      # instead of a rolled-out fleet that cannot start.
-      - name: Require the release this tag names
-        if: steps.classify.outputs.version != ''
-        shell: bash
-        env:
-          VERSION: ${{ steps.classify.outputs.version }}
-          COMPONENTS: ${{ inputs.components }}
-        run: |
-          set -Eeuo pipefail
-          if ! release="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft,assets 2>&1)"; then
-            echo "::error title=release::$VERSION has no GitHub Release; cut one before deploying it${release:+ ($release)}"
-            exit 1
-          fi
-          if [ "$(printf '%s' "$release" | jq -r '.isDraft')" = 'true' ]; then
-            echo "::error title=release::$VERSION is still a draft release; publishing it is what starts its builds"
-            exit 1
-          fi
-          # API-only updates do not install a Runner binary.
-          if [ "$COMPONENTS" = 'api' ]; then exit 0; fi
-          # The names are `build-runner-binary.yml`'s and `runnerArtifactFor`'s.
-          # Asked by name rather than by count, because a release carries the
-          # SDK archives too.
-          tarball="boxlite-runner-${VERSION}-linux-amd64.tar.gz"
-          for asset in "$tarball" "${tarball}.sha256"; do
-            held="$(printf '%s' "$release" | jq -r --arg name "$asset" '[.assets[] | select(.name == $name)] | length')"
-            if [ "$held" = '0' ]; then
-              echo "::error title=release::$VERSION carries no $asset; the runner build for that release has not finished or did not succeed"
-              exit 1
-            fi
-          done
-          echo "$VERSION carries $tarball and its checksum"
-
-      # A tag or a commit becomes a commit here. A pull request took the step
-      # above instead, because its merge commit sits on no branch and this
-      # check could only refuse it.
-      #
-      # Every job below addresses these bytes rather than the name they were
-      # given: a tag that moved between two resolutions would build one commit
-      # and deploy another. `branch` refuses a commit the dispatched branch
-      # does not contain — existing is not enough, because a commit on a
-      # force-pushed branch still resolves and still names bytes.
       - id: ref
         if: steps.classify.outputs.pr == ''
         uses: ./.github/actions/resolve-ref
         with:
-          ref: ${{ steps.classify.outputs.candidate }}
-          branch: ${{ github.ref_name }}
+          ref: ${{ steps.classify.outputs.version && format('refs/tags/{0}', steps.classify.outputs.version) || steps.classify.outputs.candidate }}
+          branch: ${{ inputs.stage == 'prod' && 'main' || '' }}
 
       # The one commit this run is about, and the image address's tag, composed
       # once. Exactly one of the two steps above ran, and this is the only place
@@ -351,8 +363,159 @@ jobs:
             esac
           fi
 
+      # A PR merge commit can be absent from the dispatch branch's history.
+      - name: Read the resolved PR source
+        if: steps.pr.outputs.sha && (inputs.stage == 'stage' || inputs.components != 'api')
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.pr.outputs.sha }}
+          path: .deploy-candidate
+          sparse-checkout: apps/api/src
+          persist-credentials: false
+
+      - name: Read the staged Runner archive version
+        id: runner-version
+        if: steps.classify.outputs.version == '' && inputs.components != 'api'
+        working-directory: ${{ steps.pr.outputs.sha && '.deploy-candidate' || '.' }}
+        env:
+          SHA: ${{ steps.tag.outputs.sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          version=$(git show "$SHA:Cargo.toml" | python3 -I -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Runner build version" >&2; exit 1; }
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Select the infrastructure checkout
+        id: infra
+        working-directory: ${{ steps.pr.outputs.sha && inputs.stage == 'stage' && '.deploy-candidate' || '.' }}
+        env:
+          STAGE: ${{ inputs.stage }}
+          COMPONENTS: ${{ inputs.components }}
+          REF: ${{ inputs.ref }}
+          CANDIDATE: ${{ steps.tag.outputs.sha }}
+          VERSION: ${{ steps.classify.outputs.version }}
+          SELECTOR: ${{ steps.classify.outputs.candidate }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sha="$CANDIDATE"
+          if [[ -n "$VERSION" ]]; then sha="$GITHUB_SHA"; fi
+          if [[ "$STAGE" == stage && "$COMPONENTS" == api ]]; then
+            # Both services run this image. Inspect the resolved source for every ref spelling.
+            if ! git grep -qw CLOUD_APP_PROCESS_ROLE "$CANDIDATE" -- ':(glob)apps/api/src/**/*.ts' ':(exclude,glob)**/*.spec.ts' ||
+               ! git grep -qw CloudAppWorker "$CANDIDATE" -- ':(glob)apps/api/src/**/*.module.ts'; then
+              echo "::error title=API rollback::${REF:-$CANDIDATE} lacks CloudAppWorker support required for a stage API-only deployment"
+              exit 1
+            fi
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'Selector `%s` · infrastructure `%s`\n' "$SELECTOR" "$sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate release caller and published commit
+        if: github.workflow_ref != format('{0}/.github/workflows/mdeploy-all.yml@{1}', github.repository, github.ref)
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RESOLVED: ${{ steps.tag.outputs.sha }}
+          VERSION: ${{ steps.classify.outputs.version }}
+          STAGE: ${{ inputs.stage }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/mbuild-release.yml@refs/heads/main" &&
+             "$GITHUB_REF" == refs/heads/main && -n "$VERSION" && "$RELEASE_SHA" == "$RESOLVED" ]] ||
+            { echo '::error::Release caller or published commit mismatch'; exit 1; }
+          case "$STAGE" in
+            dev) ;;
+            prod)
+              gh api "repos/$GITHUB_REPOSITORY/environments/prod" | jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and (.reviewers | length) > 0)' >/dev/null
+              ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Download release digest records
+        if: inputs.release_sha && inputs.stage == 'dev'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'ghcr-*'
+          path: staged
+      - name: Verify deployment image and Runner digests
+        if: inputs.release_sha && inputs.stage == 'dev'
+        id: stage
+        env:
+          SHA: ${{ steps.tag.outputs.sha }}
+          TAG: ${{ steps.classify.outputs.version }}
+          IMAGES: ${{ inputs.release_images }}
+        run: |
+          set -euo pipefail
+          digest=$(node apps/infra/scripts/release-candidate.mjs deployment)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "pins=$(jq -c '{tag,sha,images,runner}' candidate/release-candidate.json)" >> "$GITHUB_OUTPUT"
+      - name: Save the deployment candidate
+        if: inputs.release_sha && inputs.stage == 'dev'
+        uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: deployment-candidate-${{ github.run_attempt }}
+          compression-level: 0
+          if-no-files-found: error
+          path: candidate/
+
+      - &verify-dev-acceptance
+        name: Verify dev acceptance for the production candidate
+        if: inputs.release_sha && inputs.stage == 'prod'
+        env:
+          E2E_WAIVED: ${{ inputs.e2e_waived }}
+          PINS: ${{ inputs.registry_digests }}
+          ACCEPTED_ATTEMPT: ${{ inputs.accepted_attempt }}
+          CANDIDATE: ${{ inputs.candidate_id }}
+          DIGEST: ${{ inputs.candidate_digest }}
+          TAG: ${{ inputs.ref }}
+          SHA: ${{ inputs.release_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$ACCEPTED_ATTEMPT" =~ ^[1-9][0-9]*$ && "$ACCEPTED_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT" ]]
+          receipt=$(mktemp -d "$RUNNER_TEMP/acceptance.XXXXXX")
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "dev-accepted-$CANDIDATE" --dir "$receipt"
+          decision=passed
+          if [[ "$E2E_WAIVED" == true ]]; then decision=waived; fi
+          jq -e --arg decision "$decision" --argjson pins "$PINS" --argjson run "$GITHUB_RUN_ID" --argjson id "$CANDIDATE" --argjson attempt "$ACCEPTED_ATTEMPT" \
+            --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" \
+            '.status == $decision and (.status == "passed" or (
+              all(.approval.review_id, .approval.reviewer, .approval.reason; type == "string" and length > 0) and
+              (.approval.evidence_id | test("^[1-9][0-9]*$")) and .images == $pins.images and .runner == $pins.runner
+            )) and .run == $run and .candidate == $id and .attempt == $attempt and .digest == $digest and .tag == $tag and .sha == $sha' \
+            "$receipt/acceptance.json" >/dev/null
+
+      - name: Read immutable release image and Runner digests
+        id: pins
+        if: steps.classify.outputs.version != '' && !(inputs.release_sha && inputs.stage == 'dev')
+        env:
+          TAG: ${{ steps.classify.outputs.version }}
+          SHA: ${{ steps.tag.outputs.sha }}
+          PINS: ${{ inputs.registry_digests }}
+          CANDIDATE_ID: ${{ inputs.candidate_id }}
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
+          RELEASE_CALLER: ${{ inputs.release_sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RELEASE_CALLER" ]]; then
+            [[ "$CANDIDATE_ID" =~ ^[1-9][0-9]*$ && "$CANDIDATE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+            printf '%s' "$PINS" > release-pins.json
+          else
+            gh release view "$TAG" --json isDraft | jq -e '.isDraft == false' >/dev/null
+            gh release download "$TAG" --pattern release-candidate.json --dir "$RUNNER_TEMP"
+            cp "$RUNNER_TEMP/release-candidate.json" release-pins.json
+          fi
+          pins=$(jq -ce --arg tag "$TAG" --arg sha "$SHA" '
+            select(.tag == $tag and .sha == $sha and (.images | length > 0))
+            | {tag, sha, images, runner}
+            | select(all(.images[], .runner.manifest, .runner.archive; type == "string" and test("^sha256:[a-f0-9]{64}$")))
+          ' release-pins.json)
+          echo "digests=$pins" >> "$GITHUB_OUTPUT"
+
       - name: Notify dev reviewers
-        if: inputs.apply && inputs.stage == 'dev'
+        if: inputs.apply && inputs.stage == 'dev' && !inputs.release_sha
         continue-on-error: true
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL }}
@@ -360,26 +523,31 @@ jobs:
           APPROVAL_PHASE: ${{ steps.classify.outputs.version != '' && 'Release deployment approval' || 'Commit preparation approval' }}
         run: node apps/infra/scripts/release-pipeline.mjs approval
 
-      - name: Notify prod reviewers
-        if: inputs.apply && inputs.stage == 'prod'
+      - name: Notify release reviewers
+        if: inputs.apply && (inputs.stage == 'prod' || (inputs.stage == 'dev' && inputs.release_sha))
         continue-on-error: true
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           DEPLOY_ENVIRONMENT: ${{ inputs.stage }}
           APPROVAL_PHASE: Release deployment approval
+          E2E_WAIVED: ${{ inputs.e2e_waived }}
+          ACCEPTED_TAG: ${{ inputs.stage == 'prod' && inputs.accepted_attempt && inputs.ref || '' }}
         run: node apps/infra/scripts/release-pipeline.mjs approval
 
   # Each commit artifact plans/builds on its own runner; releases use one apply leg.
   plan:
-    name: ${{ matrix.component == 'release' && 'deploy release' || format('plan and build {0}', matrix.component) }} ${{ inputs.stage }}
+    name: ${{ matrix.component == 'release' && format('mstage release env v1 | {0} | {1} | {2}', needs.resolve.outputs.stage, needs.resolve.outputs.selector, needs.resolve.outputs.infra_sha) || format('plan and build {0} {1}', matrix.component, inputs.stage) }}
     permissions:
+      actions: read
       contents: read
       id-token: write
       packages: read
     needs: [resolve]
-    if: ${{ !cancelled() && !failure() && (github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage') }}
+    if: ${{ github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage' }}
     environment: ${{ inputs.stage }}
     runs-on: ubuntu-latest
+    outputs:
+      deployment_attempt: ${{ steps.applied.outputs.attempt }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -388,28 +556,136 @@ jobs:
     concurrency:
       group: ${{ matrix.component == 'runner' && 'runner-build' || 'mbuild-publish' }}-${{ inputs.stage }}
       cancel-in-progress: false
+      queue: max
     steps:
-      - uses: actions/checkout@v5
+      - *verify-dev-acceptance
+      - &workflow-checkout
+        uses: actions/checkout@v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - &confirm-environment
+        name: Check stage confirmation before preparing the environment
+        id: confirm_env
+        env:
+          STAGE: ${{ inputs.stage }}
+          STAGE_CONFIG: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
+          CONFIRMED: ${{ inputs.confirm }}
+          COMPONENTS: ${{ inputs.components }}
+        run: |
+          set -euo pipefail
+          if ! jq -e --arg stage "$STAGE" --arg components "$COMPONENTS" '
+            $components == "api+runner" or (.[$stage].home == "gcp" and ($components == "api" or $components == "runner"))
+          ' <<< "$STAGE_CONFIG" >/dev/null; then
+            echo '::error title=components::Select api+runner, or api or runner on a GCP stage'
+            exit 1
+          fi
+          if ! jq -e --arg stage "$STAGE" --arg confirmed "$CONFIRMED" '
+            .[$stage] | type == "object" and ((.protect // false) == false or $confirmed == "true")
+          ' <<< "$STAGE_CONFIG" >/dev/null; then
+            echo "::error::Check the stage declaration and confirm protected stages before preparing the environment"
+            exit 1
+          fi
+
+      - &candidate-checkout
+        name: Check out the resolved infrastructure
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.infra_sha }}
+          path: candidate-source
+          persist-credentials: false
+
       - uses: ./.github/actions/setup-infra
         with:
+          source-root: candidate-source
           stages: ${{ inputs.stage }}
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
 
       - name: Resolve the stage
         id: config
-        working-directory: apps/infra
+        working-directory: candidate-source/apps/infra
         run: |
           set -Eeuo pipefail
           output="$(npm run --silent mbuild inspect -- --stage "${{ inputs.stage }}")"
           echo "$output" >> "$GITHUB_OUTPUT"
 
       - name: Check component deployment support
-        if: inputs.components != 'api+runner' && steps.config.outputs.kind != 'artifact-registry'
+        if: inputs.components != 'api+runner'
+        working-directory: candidate-source/apps/infra
+        env:
+          COMPONENTS: ${{ inputs.components }}
+          STAGE: ${{ inputs.stage }}
+          KIND: ${{ steps.config.outputs.kind }}
+          APPLY: ${{ inputs.apply }}
+          CONFIRMED: ${{ inputs.confirm }}
         run: |
-          echo '::error title=components::AWS/SST does not support independent API/Runner deployment; select api+runner'
-          exit 1
+          set -euo pipefail
+          if [[ "$KIND" != artifact-registry ]]; then
+            echo '::error title=components::AWS/SST does not support independent API/Runner deployment; select api+runner'
+            exit 1
+          fi
+          args=(--stage "$STAGE" --components "$COMPONENTS")
+          if [[ "$APPLY" != true ]]; then args+=(--diff)
+          elif [[ "$CONFIRMED" == true ]]; then args+=(--confirm); fi
+          node_modules/.bin/tsx --conditions=development "$GITHUB_WORKSPACE/apps/infra/scripts/check-mdeploy-scope.mjs" "${args[@]}"
+
+      - name: Check required release image digests
+        id: release_images
+        if: needs.resolve.outputs.version != '' && inputs.components != 'runner'
+        working-directory: candidate-source/apps/infra
+        env:
+          BOXLITE_RELEASE_DIGESTS: ${{ needs.resolve.outputs.registry_digests }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          STAGE: ${{ inputs.stage }}
+          COMPONENTS: ${{ inputs.components }}
+          GHCR_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          args=(--tag "$SHA" --version "$VERSION" --ghcr "$GHCR_REPOSITORY" --stage "$STAGE")
+          if [[ "$COMPONENTS" == api ]]; then args+=(--artifact "$COMPONENTS"); fi
+          npm run --silent mbuild import-release -- "${args[@]}" --check-manifest
+
+      # Stable tags run workflow-owned infrastructure. Commit build legs leave the
+      # callback to the separately approved deploy job after this matrix succeeds.
+      - &prepare-environment
+        name: Prepare the deployment environment
+        id: release_env
+        if: github.job == 'deploy' || needs.resolve.outputs.version != ''
+        continue-on-error: true
+        uses: actions/github-script@v8
+        env:
+          BACKOFFICE_ADMIN_API_URL: ${{ vars.BACKOFFICE_ADMIN_API_URL }}
+          STAGE: ${{ inputs.stage }}
+          REF: ${{ needs.resolve.outputs.selector }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url')
+            const script = pathToFileURL(process.env.GITHUB_WORKSPACE + '/apps/infra/scripts/release-environment.mjs')
+            const { applyReleaseEnvironment } = await import(script.href)
+            const result = await applyReleaseEnvironment(process.env.STAGE, process.env.REF, core.getIDToken, {
+              adminApiUrl: process.env.BACKOFFICE_ADMIN_API_URL,
+            })
+            if (result.reason) {
+              core.setOutput('reason', result.reason)
+              core.setOutput('attempts', result.attempts)
+              core.setFailed('Release environment application was not verified')
+            } else {
+              core.setOutput('version', result.version)
+            }
+
+      - &notify-environment
+        name: Notify Slack of an unverified environment
+        if: ${{ !cancelled() && steps.release_env.outcome == 'failure' }}
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
+          STAGE: ${{ inputs.stage }}
+          REF: ${{ needs.resolve.outputs.selector }}
+          OPERATION: ${{ inputs.apply && 'apply' || 'preview' }}
+          REASON: ${{ steps.release_env.outputs.reason }}
+          ATTEMPTS: ${{ steps.release_env.outputs.attempts }}
+        run: node apps/infra/scripts/release-environment.mjs
 
       - name: Federate an AWS identity
         if: steps.config.outputs.kind == 'ecr'
@@ -432,11 +708,10 @@ jobs:
 
       # Two answers, and every input to them is a read. The runner's answer is
       # shorter than it used to be: on the release path there is nothing to
-      # decide, because the binary is an asset on the Release and the stack
-      # downloads it at boot rather than this run staging it anywhere.
+      # stage locally because the candidate already identifies its GHCR manifest.
       - name: Decide
         id: plan
-        working-directory: apps/infra
+        working-directory: candidate-source/apps/infra
         env:
           SHA: ${{ needs.resolve.outputs.sha }}
           IMAGE_TAG: ${{ needs.resolve.outputs.image_tag }}
@@ -444,6 +719,7 @@ jobs:
           LINE: ${{ needs.resolve.outputs.line }}
           STAGE: ${{ inputs.stage }}
           COMPONENTS: ${{ matrix.component == 'release' && inputs.components || matrix.component }}
+          API_ONLY: ${{ inputs.components == 'api' }}
           GHCR_REPOSITORY: ${{ github.repository }}
         run: |
           set -Eeuo pipefail
@@ -454,17 +730,11 @@ jobs:
             *api*)
               held=0
               if [ -n "$VERSION" ]; then
-                npm run --silent mbuild verify -- --tag "$SHA" --ghcr "$GHCR_REPOSITORY" --version "$VERSION" || held=$?
-                if [ "$held" -eq 66 ]; then
-                  echo "::error title=missing release::GHCR is missing images for $IMAGE_TAG. Run manually: gh workflow run mbuild-release.yml --repo $GITHUB_REPOSITORY --ref main -f command=publish -f tag=$VERSION"
-                  exit 1
-                elif [ "$held" -ne 0 ]; then
-                  echo "::error title=registry::could not read GHCR images for $IMAGE_TAG; mbuild verify exited $held"
-                  exit 1
-                fi
                 api=release-import
               else
-                npm run --silent mbuild verify -- --tag "$IMAGE_TAG" --stage "$STAGE" || held=$?
+                artifact_args=(--tag "$IMAGE_TAG" --stage "$STAGE")
+                if [[ "${API_ONLY:-false}" == true ]]; then artifact_args+=(--artifact api); fi
+                npm run --silent mbuild verify -- "${artifact_args[@]}" || held=$?
                 if [ "$held" -eq 0 ]; then
                   echo "$STAGE already holds the images for $IMAGE_TAG"
                 elif [ "$held" -ne 66 ]; then
@@ -483,7 +753,7 @@ jobs:
                 # Nothing to do here. `stack/runner-binary.ts` addresses the
                 # GitHub Release asset directly, and `resolve` already proved it
                 # is attached.
-                echo "$VERSION installs the runner tarball from its GitHub Release"
+                echo "$VERSION installs the Runner pinned by its release candidate from GHCR"
               else
                 # `--check` reads the same answer the build itself would, without
                 # the checkout and the compile behind it. `--tag "$SHA"` because
@@ -524,6 +794,7 @@ jobs:
           gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           gcp-image-publisher: ${{ vars.GCP_IMAGE_PUBLISHER }}
           command: publish
+          artifact: ${{ inputs.components == 'api' && 'api' || '' }}
           tag: ${{ needs.resolve.outputs.sha }}
           stage: ${{ inputs.stage }}
 
@@ -542,21 +813,29 @@ jobs:
         if: needs.resolve.outputs.version != ''
         uses: ./.github/actions/mdeploy
         with:
+          mstage-version: ${{ steps.release_env.outputs.version }}
+          slack-webhook: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
           aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
           gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           gcp-deployer: ${{ vars.GCP_DEPLOYER }}
           gcp-image-publisher: ${{ vars.GCP_IMAGE_PUBLISHER }}
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.resolve.outputs.selector }}
           stage: ${{ inputs.stage }}
           sha: ${{ needs.resolve.outputs.sha }}
           version: ${{ needs.resolve.outputs.version }}
           image-tag: ${{ needs.resolve.outputs.image_tag }}
+          registry-digests: ${{ needs.resolve.outputs.registry_digests }}
           line: ${{ needs.resolve.outputs.line }}
           components: ${{ inputs.components }}
           api-route: ${{ steps.plan.outputs.api }}
           apply: ${{ inputs.apply }}
           confirm: ${{ inputs.confirm }}
+
+      - name: Record the approved dev apply
+        id: applied
+        if: inputs.apply && inputs.release_sha && inputs.stage == 'dev'
+        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   notify-deploy:
     name: Notify reviewers of the commit deployment
@@ -579,7 +858,7 @@ jobs:
         run: node apps/infra/scripts/release-pipeline.mjs approval
 
   deploy:
-    name: ${{ inputs.apply && 'deploy' || 'preview' }} ${{ inputs.stage }}
+    name: ${{ format('mstage release env v1 | {0} | {1} | {2}', needs.resolve.outputs.stage, needs.resolve.outputs.selector, needs.resolve.outputs.infra_sha) }}
     permissions:
       contents: read
       id-token: write
@@ -591,24 +870,82 @@ jobs:
     environment: ${{ inputs.stage }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          fetch-depth: 0
+      - *workflow-checkout
+      - *confirm-environment
+      - *prepare-environment
+      - *notify-environment
+      - *candidate-checkout
       - uses: ./.github/actions/mdeploy
         with:
+          mstage-version: ${{ steps.release_env.outputs.version }}
+          slack-webhook: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
           aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
           gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           gcp-deployer: ${{ vars.GCP_DEPLOYER }}
           gcp-image-publisher: ${{ vars.GCP_IMAGE_PUBLISHER }}
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.resolve.outputs.selector }}
           stage: ${{ inputs.stage }}
           sha: ${{ needs.resolve.outputs.sha }}
           version: ${{ needs.resolve.outputs.version }}
+          runner-build-version: ${{ needs.resolve.outputs.runner_build_version }}
           image-tag: ${{ needs.resolve.outputs.image_tag }}
+          registry-digests: ${{ needs.resolve.outputs.registry_digests }}
           line: ${{ needs.resolve.outputs.line }}
           components: ${{ inputs.components }}
           api-route: skip
           apply: ${{ inputs.apply }}
           confirm: ${{ inputs.confirm }}
+
+  result:
+    name: Notify deployment result
+    needs: [resolve, plan, deploy]
+    if: ${{ always() && !cancelled() && inputs.apply && needs.resolve.result != 'skipped' && contains(fromJSON('["dev","stage","prod"]'), inputs.stage) }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_ENVIRONMENT: ${{ inputs.stage }}
+      DEPLOY_REF: ${{ inputs.ref || github.sha }}
+      DEPLOY_RESULT: ${{ needs.resolve.result == 'success' && needs.plan.result == 'success' && (needs.resolve.outputs.version || needs.deploy.result == 'success') && 'success' || 'failure' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Send release deployment outcome
+        if: inputs.release_sha || inputs.stage == 'prod'
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: node apps/infra/scripts/release-pipeline.mjs result
+      - name: Send standalone dev or stage deployment outcome
+        if: ${{ !inputs.release_sha && inputs.stage != 'prod' }}
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL }}
+        run: node apps/infra/scripts/release-pipeline.mjs result
+
+  e2e:
+    name: Dev release E2E
+    needs: [resolve, plan]
+    if: >-
+      ${{ !cancelled() && inputs.apply && inputs.release_sha && inputs.stage == 'dev'
+      && needs.plan.result == 'success' && needs.plan.outputs.deployment_attempt == github.run_attempt }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/e2e-cloud.yml
+    with:
+      stage: dev
+      ref: ${{ github.sha }}
+      release_sha: ${{ needs.resolve.outputs.sha }}
+      tag: ${{ inputs.ref }}
+      candidate_id: ${{ needs.resolve.outputs.candidate_id }}
+      candidate_digest: ${{ needs.resolve.outputs.candidate_digest }}
+      allow_e2e_override: ${{ inputs.allow_e2e_override }}
+      deployment_attempt: ${{ needs.plan.outputs.deployment_attempt }}
+    secrets:
+      BOXLITE_DEV_API_KEY: ${{ secrets.BOXLITE_DEV_API_KEY }}
+      BOXLITE_DEV_P2_API_KEY: ${{ secrets.BOXLITE_DEV_P2_API_KEY }}
+      BOXLITE_DEV_P2_READONLY_API_KEY: ${{ secrets.BOXLITE_DEV_P2_READONLY_API_KEY }}

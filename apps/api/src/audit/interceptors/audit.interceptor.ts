@@ -19,16 +19,24 @@ import {
 import { Reflector } from '@nestjs/core'
 import { Request, Response } from 'express'
 import { Observable, Subscriber, firstValueFrom } from 'rxjs'
-import { AUDIT_CONTEXT_KEY, AUDIT_TARGET_ID, AuditContext, AuditTargetId } from '../decorators/audit.decorator'
+import {
+  AUDIT_CONTEXT_KEY,
+  AUDIT_RESULT_METADATA,
+  AUDIT_TARGET_ID,
+  AuditContext,
+  AuditTargetId,
+} from '../decorators/audit.decorator'
 import { AuditLog, AuditLogMetadata } from '../entities/audit-log.entity'
 import { AuditService, PendingAuditLease } from '../services/audit.service'
 import { AuthContextType, isAuthContext } from '../../common/interfaces/auth-context.interface'
 import { CustomHeaders } from '../../common/constants/header.constants'
 import { AUDIT_WRITE_TIMEOUT_MS, remainingAuditTime } from '../audit-write-deadline'
+import { startTimedOperation } from '../../common/decorators/otel.decorator'
 
 type RequestWithUser = Request & {
   user?: AuthContextType
   [AUDIT_TARGET_ID]?: string
+  [AUDIT_RESULT_METADATA]?: AuditLogMetadata
 }
 
 @Injectable()
@@ -70,8 +78,10 @@ export class AuditInterceptor implements NestInterceptor {
     next: CallHandler,
     observer: Subscriber<any>,
   ): Promise<void> {
+    let preparation: ReturnType<typeof startTimedOperation> | undefined
     try {
       const deadline = performance.now() + AUDIT_WRITE_TIMEOUT_MS
+      preparation = startTimedOperation('audit.request_prepare', { 'audit.async_writes': false })
       const actor = this.resolveActor(request.user)
       const auditLog = await this.auditService.createLog(
         {
@@ -99,6 +109,8 @@ export class AuditInterceptor implements NestInterceptor {
               await this.auditService.keepPendingLogAlive(auditLog.id, remainingAuditTime(deadline)),
             )
           : undefined
+      preparation.finish()
+      preparation = undefined
       try {
         remainingAuditTime(deadline)
       } catch (error) {
@@ -122,7 +134,14 @@ export class AuditInterceptor implements NestInterceptor {
         }
         const targetId = this.resolveTargetId(auditContext, request)
         const statusCode = response.statusCode || HttpStatus.NO_CONTENT
-        if (!completeResponse) await this.recordHandlerSuccess(auditLog, organizationId, targetId, statusCode)
+        if (!completeResponse)
+          await this.recordHandlerSuccess(
+            auditLog,
+            organizationId,
+            targetId,
+            statusCode,
+            request[AUDIT_RESULT_METADATA],
+          )
 
         observer.next(result)
         observer.complete()
@@ -140,6 +159,7 @@ export class AuditInterceptor implements NestInterceptor {
         observer.error(handlerError)
       }
     } catch (createLogError) {
+      preparation?.finish('error', createLogError)
       this.logger.error('Failed to create audit log:', createLogError)
       observer.error(
         createLogError instanceof ServiceUnavailableException ? createLogError : new InternalServerErrorException(),
@@ -266,6 +286,7 @@ export class AuditInterceptor implements NestInterceptor {
     organizationId: string | null,
     targetId: string | null,
     statusCode: number,
+    metadata?: AuditLogMetadata,
   ): Promise<void> {
     try {
       await this.auditService.updateLog(
@@ -274,6 +295,7 @@ export class AuditInterceptor implements NestInterceptor {
           organizationId,
           targetId,
           statusCode,
+          ...(metadata && { metadata }),
         },
         AUDIT_WRITE_TIMEOUT_MS,
       )

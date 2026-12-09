@@ -4,6 +4,7 @@ package boxlite
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
@@ -48,14 +49,24 @@ func TestNestedVirtualizationRunnerCreateAndReplay(t *testing.T) {
 }
 
 func TestNestedVirtualizationRunnerRejectsInvalidFeatures(t *testing.T) {
-	for _, value := range []string{"unknown", "nested-virtualization,", ",nested-virtualization", "nested-virtualization\x00"} {
-		client, err := NewClient(t.Context(), ClientConfig{HomeDir: t.TempDir(), ExperimentalFeatures: value})
-		if client != nil {
-			client.Close()
-		}
-		if err == nil {
-			t.Errorf("accepted invalid experimental features %q", value)
-		}
+	for _, tc := range []struct {
+		name, features, wantError string
+	}{
+		{"unknown name", "unknown", "unknown feature 'unknown'"},
+		{"trailing comma", "nested-virtualization,", "experimental feature names cannot be empty"},
+		{"leading comma", ",nested-virtualization", "experimental feature names cannot be empty"},
+		{"embedded NUL", "nested-virtualization\x00", "experimental feature names cannot contain NUL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := NewClient(t.Context(), ClientConfig{HomeDir: t.TempDir(), ExperimentalFeatures: tc.features})
+			if client != nil {
+				client.Close()
+				t.Fatalf("NewClient(%q) returned a client", tc.features)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("NewClient(%q): got %v, want error containing %q", tc.features, err, tc.wantError)
+			}
+		})
 	}
 }
 

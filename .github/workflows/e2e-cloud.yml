@@ -50,7 +50,8 @@
 # and the credential step says so by name.
 #
 # The main suite reads [profiles.p1]. Dev and stage additionally test private access
-# with p2 as owner, p2_readonly in the same org, and p1 in a different org.
+# and named secrets with p2 as owner and p1 in a different org.
+# Private access also uses p2_readonly in p2's org.
 # The image catalog lane also uses p2, isolating its quota from the main suite.
 # Profiles are written to ~/.boxlite/credentials.toml and every request is
 # `Authorization: Bearer <token>` (apps/e2e/lib/e2e_auth.py).
@@ -121,7 +122,28 @@ run-name: E2E cloud against ${{ inputs.stage || 'dev' }}${{ inputs.tag && format
 
 on:
   workflow_call:
+    outputs:
+      failure_job_id:
+        description: Check run containing the failed E2E logs
+        value: ${{ jobs.e2e.outputs.failure_job_id }}
+      failure_evidence_id:
+        description: Immutable artifact recording verified clients and a failed release test
+        value: ${{ jobs.e2e.outputs.failure_evidence_id }}
+      release_result:
+        description: Outcome of the release acceptance suite
+        value: ${{ jobs.e2e.outputs.release_result }}
     inputs:
+      allow_e2e_override: { required: false, type: boolean, default: false }
+      candidate_id: { required: false, type: string }
+      candidate_digest: { required: false, type: string }
+      release_sha:
+        description: Exact tagged commit deployed by release acceptance.
+        required: false
+        type: string
+      deployment_attempt:
+        description: Release dev apply attempt required for acceptance.
+        required: false
+        type: string
       ref:
         # The commit the caller deployed. Without it the suite would build
         # its SDKs from whatever main points at now, while the stack under
@@ -218,6 +240,7 @@ on:
 # the tree. Widening this hands that job the deploy role.
 permissions:
   contents: read
+  actions: read
 
 # One group per stage: runs against the same stage would race over shared
 # boxes, while dev and prod share nothing.
@@ -241,6 +264,7 @@ permissions:
 concurrency:
   group: e2e-cloud-${{ inputs.stage || 'dev' }}
   cancel-in-progress: false
+  queue: max
 
 env:
   BOXLITE_DEPS_STUB: '1'
@@ -255,6 +279,11 @@ jobs:
     if: ${{ contains(fromJSON('["dev", "stage", "prod"]'), inputs.stage || 'dev') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    cache-mode: read
+    outputs:
+      release_result: ${{ steps.acceptance.outputs.result }}
+      failure_job_id: ${{ steps.verdict.outputs.result == 'failure' && job.check_run_id || '' }}
+      failure_evidence_id: ${{ steps.verdict.outputs.result == 'failure' && steps.receipt.outputs.artifact-id || '' }}
     env:
       # Precedence: a dispatch input overrides for one run; otherwise the
       # repo variable is the configured stack; otherwise the built-in
@@ -278,20 +307,77 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
+      - name: Download the dev deployment's release candidate
+        if: inputs.candidate_id
+        uses: ./.github/actions/release-candidate
+        with:
+          id: ${{ inputs.candidate_id }}
+          digest: ${{ inputs.candidate_digest }}
+          tag: ${{ inputs.tag }}
+          sha: ${{ inputs.release_sha }}
+
+      - name: Locate this run's Linux client artifacts
+        if: inputs.candidate_id
+        id: clients
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.release_sha }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          ids=$(node apps/infra/scripts/release-candidate.mjs client-ids)
+          echo "ids=$ids" >> "$GITHUB_OUTPUT"
+
+      - name: Download only the Linux client artifacts
+        if: inputs.candidate_id
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.clients.outputs.ids }}
+          path: ${{ runner.temp }}/release-clients
+
+      - name: Verify and stage Linux acceptance clients
+        if: inputs.candidate_id
+        env:
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.release_sha }}
+          CLIENT_ARTIFACT_DIR: ${{ runner.temp }}/release-clients
+        run: node apps/infra/scripts/release-candidate.mjs clients
+
       - name: Validate client release
-        if: ${{ inputs.tag != '' }}
+        if: inputs.tag || inputs.deployment_attempt
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/install-e2e-release.sh validate
 
+      - name: Resolve the published SDK commit
+        id: release_commit
+        if: inputs.deployment_attempt || (inputs.tag && (inputs.stage || 'dev') == 'dev')
+        env:
+          DEPLOYMENT_ATTEMPT: ${{ inputs.deployment_attempt }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/boxlite-ai/boxlite/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo '::error::GitHub did not return a full release commit SHA'; exit 1; }
+          if [[ -n "$DEPLOYMENT_ATTEMPT" ]]; then
+            [[ "$DEPLOYMENT_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] ||
+              { echo '::error::Repeat dev deployment before rerunning release E2E'; exit 1; }
+            [[ "$sha" == "$RELEASE_SHA" ]] ||
+              { echo '::error::Release tag differs from the dev deployment'; exit 1; }
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
       - name: Checkout release SDK sources for subdomain clients
         if: ${{ inputs.tag != '' && (inputs.stage || 'dev') == 'dev' }}
-        uses: actions/checkout@v5
-        with:
-          repository: boxlite-ai/boxlite
-          ref: ${{ inputs.tag }}
-          path: target/e2e-release
-          persist-credentials: false
+        env:
+          RELEASE_SDK_SHA: ${{ steps.release_commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 https://github.com/boxlite-ai/boxlite.git "$RELEASE_SDK_SHA"
+          git worktree add --detach target/e2e-release "$RELEASE_SDK_SHA"
 
       - name: Require the shared subdomain (dev)
         if: ${{ (inputs.stage || 'dev') == 'dev' }}
@@ -428,6 +514,12 @@ jobs:
           bash scripts/ci/install-e2e-release.sh c
           make build:e2e:release-drivers
 
+      - name: Build Quickstart examples
+        if: ${{ (inputs.stage || 'dev') == 'dev' }}
+        env:
+          QUICKSTART_CLIENTS: ${{ inputs.tag && 'release' || 'source' }}
+        run: make build:e2e:quickstart
+
       # ── Python SDK (maturin + PyO3) ──────────────────────────────
       - name: Build & install Python SDK
         if: ${{ inputs.tag == '' }}
@@ -450,7 +542,9 @@ jobs:
         run: bash scripts/ci/install-e2e-release.sh python
 
       - name: Install pytest dependencies
-        run: pip install --break-system-packages --quiet pytest pytest-asyncio pytest-timeout greenlet
+        run: >-
+          pip install --break-system-packages --quiet
+          pytest pytest-asyncio pytest-timeout greenlet playwright==1.58.0 pyyaml
 
       # ── Run pytest ───────────────────────────────────────────────
       # --ignore rationale:
@@ -473,9 +567,12 @@ jobs:
       # The identity lane reuses these builds but owns its boxes in p2's org.
       # A separate pytest process keeps the session runtime and auth cache scoped.
       - name: Run identity E2E (dev and stage)
+        id: identity
+        continue-on-error: &capture-release-e2e ${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}
         if: ${{ (inputs.stage || 'dev') == 'dev' || inputs.stage == 'stage' }}
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
+          BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-identities.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p2
           BOXLITE_E2E_READONLY_PROFILE: p2_readonly
@@ -487,15 +584,18 @@ jobs:
             --junit-xml=${{ github.workspace }}/pytest-identities.xml
         run: |
           unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX
-          make test:rest:e2e AUTH=api-key FILTER=preview_private_identity_permissions
+          make test:rest:e2e AUTH=api-key FILTER='preview_private_identity_permissions or named_secret_cloud'
 
       # Catalog lifecycle tests must reach the registry even if the main
       # suite's organization has exhausted its image slots. Reuse the SDK
       # builds and p2 profile in a separate process before the p1 suite.
       - name: Run image catalog E2E (dev and stage)
+        id: catalog
+        continue-on-error: *capture-release-e2e
         if: ${{ (inputs.stage || 'dev') == 'dev' || inputs.stage == 'stage' }}
         timeout-minutes: 10
         env:
+          BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-catalog.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p2
           PYTEST_ADDOPTS: >-
@@ -507,12 +607,17 @@ jobs:
           make test:rest:e2e AUTH=api-key FILTER=images_catalog
 
       - name: Run E2E suite
+        id: suite
+        continue-on-error: *capture-release-e2e
         timeout-minutes: 35
         env:
+          BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-junit.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p1
+          BOXLITE_E2E_QUICKSTART: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
           BOXLITE_E2E_DOMAIN: ${{ (inputs.stage || 'dev') == 'dev' && vars.BOXLITE_E2E_DOMAIN || '' }}
           PYTEST_ADDOPTS: >-
+            cloud/test_swagger.py
             --ignore=cases/test_c_entry.py --ignore=cases/test_c_coverage.py
             --ignore=cases/test_go_entry.py --ignore=cases/test_go_coverage.py
             --ignore=cases/test_node_entry.py --ignore=cases/test_exec_timeout.py
@@ -522,7 +627,7 @@ jobs:
             --junit-xml=${{ github.workspace }}/pytest-junit.xml
         run: |
           set -euo pipefail
-          selection='not preview_private_identity_permissions'
+          selection='not (preview_private_identity_permissions or named_secret_cloud)'
           if [ "$STAGE" = prod ]; then
             export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -m smoke"
             selection=''
@@ -533,9 +638,50 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pytest-junit-${{ inputs.stage || 'dev' }}
+          name: pytest-junit-${{ inputs.stage || 'dev' }}${{ inputs.allow_e2e_override && format('-{0}', github.run_attempt) || '' }}
           path: |
             pytest-junit.xml
             pytest-identities.xml
             pytest-catalog.xml
           if-no-files-found: ignore
+
+      - name: Classify completed release tests
+        id: verdict
+        if: *capture-release-e2e
+        env:
+          IDENTITY_RESULT: ${{ steps.identity.outcome }}
+          CATALOG_RESULT: ${{ steps.catalog.outcome }}
+          SUITE_RESULT: ${{ steps.suite.outcome }}
+        run: python3 scripts/ci/release-e2e-result.py
+
+      - name: Record the deployed pins and tested client hashes
+        if: success() && inputs.candidate_id && inputs.deployment_attempt
+        env:
+          CANDIDATE: ${{ inputs.candidate_id }}
+          DIGEST: ${{ inputs.candidate_digest }}
+          SHA: ${{ inputs.release_sha }}
+          DECISION: ${{ steps.verdict.outputs.result == 'failure' && 'failed' || 'passed' }}
+        run: |
+          jq -n --arg status "$DECISION" --slurpfile pins "$RELEASE_ASSET_DIR/release-candidate.json" \
+            --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --argjson id "$CANDIDATE" \
+            --arg digest "$DIGEST" --arg tag "$RELEASE_TAG" --arg sha "$SHA" --slurpfile clients "$RELEASE_ASSET_DIR/tested-clients.json" \
+            '{run:$run,attempt:$attempt,candidate:$id,digest:$digest,tag:$tag,sha:$sha,clients:$clients[0],status:$status,images:$pins[0].images,runner:$pins[0].runner}' > acceptance.json
+
+      - name: Save the release E2E result
+        id: receipt
+        if: success() && inputs.candidate_id && inputs.deployment_attempt
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.verdict.outputs.result == 'failure' && 'dev-e2e-failed' || 'dev-accepted' }}-${{ inputs.candidate_id }}
+          path: acceptance.json
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Summarize release acceptance
+        id: acceptance
+        if: always() && inputs.deployment_attempt
+        env:
+          E2E_RESULT: ${{ job.status == 'success' && steps.verdict.outputs.result || job.status }}
+        run: |
+          echo "result=$E2E_RESULT" >> "$GITHUB_OUTPUT"
+          echo "Dev cloud E2E for $RELEASE_TAG — $E2E_RESULT" >> "$GITHUB_STEP_SUMMARY"

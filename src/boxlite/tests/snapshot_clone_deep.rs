@@ -702,6 +702,8 @@ async fn test_snapshot_remove_middle_of_three() {
 
 #[tokio::test]
 async fn test_snapshot_running_box_with_quiesce() {
+    use std::os::unix::fs::MetadataExt;
+
     let home = boxlite_test_utils::home::PerTestBoxHome::new();
     let runtime = BoxliteRuntime::new(BoxliteOptions {
         home_dir: home.path.clone(),
@@ -715,12 +717,30 @@ async fn test_snapshot_running_box_with_quiesce() {
     // Write marker data
     write_file(&litebox, "/root/marker.txt", "running-snap").await;
 
-    // Snapshot while running (should use quiesce bracket)
-    litebox
+    let disk = home
+        .path
+        .join("boxes")
+        .join(litebox.id().as_str())
+        .join("disks/disk.qcow2");
+    let original_inode = std::fs::metadata(&disk).unwrap().ino();
+    let original_pid = litebox.info().await.unwrap().pid;
+    let snapshot = litebox
         .snapshots()
         .create(SnapshotOptions::default(), "live")
         .await
         .expect("snapshot on running box should succeed");
+    assert_eq!(
+        std::fs::metadata(&disk).unwrap().ino(),
+        original_inode,
+        "creating an online snapshot replaced the active disk"
+    );
+    assert_ne!(
+        std::fs::metadata(snapshot.disk_info.as_path())
+            .unwrap()
+            .ino(),
+        original_inode
+    );
+    assert_eq!(litebox.info().await.unwrap().pid, original_pid);
 
     // Source still running
     assert_eq!(
@@ -732,6 +752,14 @@ async fn test_snapshot_running_box_with_quiesce() {
     let out = exec_stdout(&litebox, BoxCommand::new("echo").args(["alive"])).await;
     assert_eq!(out.trim(), "alive");
 
+    write_and_verify(&litebox, "/root/marker.txt", "written-after-snapshot").await;
+    let litebox = stop_and_refresh(&runtime, litebox, "snap-running").await;
+    litebox.snapshots().restore("live").await.unwrap();
+    litebox.start().await.unwrap();
+    assert_eq!(
+        read_file(&litebox, "/root/marker.txt").await,
+        "running-snap"
+    );
     litebox.stop().await.unwrap();
 
     let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
@@ -781,7 +809,9 @@ async fn test_snapshot_remove_while_running() {
     })
     .expect("create runtime");
 
-    let litebox = create_stopped_box(&runtime, "rm-while-running").await;
+    let litebox = create_running_box(&runtime, "rm-while-running").await;
+    write_file(&litebox, "/root/inherited.txt", "from-v1").await;
+    let litebox = stop_and_refresh(&runtime, litebox, "rm-while-running").await;
 
     // Create v1 while stopped
     litebox
@@ -798,21 +828,103 @@ async fn test_snapshot_remove_while_running() {
         .await
         .unwrap();
 
-    // Try remove v1 while box is running
-    // v1 should not be the current backing (v2 is newer), so removal may succeed
-    let result = litebox.snapshots().remove("v1").await;
-    eprintln!(
-        "Remove v1 while running: {}",
-        if result.is_ok() {
-            "allowed"
-        } else {
-            "rejected"
-        }
+    let error = litebox.snapshots().remove("v1").await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("current disk depends on this snapshot")
     );
-
+    let litebox = stop_and_refresh(&runtime, litebox, "rm-while-running").await;
+    litebox.snapshots().restore("v2").await.unwrap();
+    litebox.start().await.unwrap();
+    assert_eq!(read_file(&litebox, "/root/inherited.txt").await, "from-v1");
     litebox.stop().await.unwrap();
 
     let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
+}
+
+#[tokio::test]
+async fn test_online_clone_then_snapshot_preserves_original_data() {
+    use std::os::unix::fs::MetadataExt;
+
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = create_running_box(&runtime, "live-clone-source").await;
+    let source_disk = home
+        .path
+        .join("boxes")
+        .join(source.id().as_str())
+        .join("disks/disk.qcow2");
+    let source_inode = std::fs::metadata(&source_disk).unwrap().ino();
+    write_and_verify(&source, "/root/marker.txt", "at-clone").await;
+
+    let clone = source
+        .clone_box(CloneOptions::default(), Some("live-clone".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&source_disk).unwrap().ino(),
+        source_inode,
+        "online clone replaced the source box's active disk"
+    );
+    write_and_verify(&source, "/root/marker.txt", "at-snapshot").await;
+    source
+        .snapshots()
+        .create(SnapshotOptions::default(), "after-clone")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(&source_disk).unwrap().ino(), source_inode);
+    write_and_verify(&source, "/root/marker.txt", "after-snapshot").await;
+
+    let source = stop_and_refresh(&runtime, source, "live-clone-source").await;
+    source.snapshots().restore("after-clone").await.unwrap();
+    source.start().await.unwrap();
+    assert_eq!(read_file(&source, "/root/marker.txt").await, "at-snapshot");
+    source.stop().await.unwrap();
+    runtime.remove("live-clone-source", true).await.unwrap();
+
+    clone.start().await.unwrap();
+    assert_eq!(read_file(&clone, "/root/marker.txt").await, "at-clone");
+    clone.stop().await.unwrap();
+    runtime.remove("live-clone", true).await.unwrap();
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_online_clone_data_survives_removing_intermediate_clone() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = create_running_box(&runtime, "origin").await;
+    write_and_verify(&source, "/root/ancestor.txt", "from-origin").await;
+    let branch = source
+        .clone_box(Default::default(), Some("branch".into()))
+        .await
+        .unwrap();
+    branch.start().await.unwrap();
+    let leaf = branch.clone_box(Default::default(), None).await.unwrap();
+    runtime.remove("branch", true).await.unwrap();
+
+    leaf.start()
+        .await
+        .expect("the leaf's backing chain must survive deleting its parent");
+    assert_eq!(read_file(&leaf, "/root/ancestor.txt").await, "from-origin");
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

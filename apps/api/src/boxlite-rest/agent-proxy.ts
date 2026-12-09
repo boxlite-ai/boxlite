@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import type { Agent } from 'node:http'
 import { applyDecorators, Delete, Get, Post, type RawBodyRequest } from '@nestjs/common'
 import { RequireFlagsEnabled } from '@openfeature/nestjs-sdk'
 import type { NextFunction, Request, Response } from 'express'
@@ -31,6 +32,7 @@ export function AgentRoute(route: typeof Get | typeof Post | typeof Delete, suff
 }
 
 interface AgentRunner {
+  agent: Agent
   target: string
   path: string
   apiKey: string
@@ -41,6 +43,7 @@ const runner = Symbol('agent runner')
 export function createAgentProxy() {
   const proxy = createProxyMiddleware<RawBodyRequest<Request> & { [runner]: AgentRunner }, Response>({
     router(req, _res, options) {
+      options.agent = req[runner].agent
       options.headers = { authorization: `Bearer ${req[runner].apiKey}` }
       return req[runner].target
     },

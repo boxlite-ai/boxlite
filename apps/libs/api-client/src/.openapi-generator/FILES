@@ -90,10 +90,7 @@ docs/CreateOrganization.md
 docs/CreateOrganizationInvitation.md
 docs/CreateOrganizationRole.md
 docs/CreatePromptHandoffDto.md
-docs/CreateRegion.md
-docs/CreateRegionResponse.md
 docs/CreateRegistryCredential.md
-docs/CreateRunner.md
 docs/CreateRunnerResponse.md
 docs/CreateUser.md
 docs/CreateVolume.md
@@ -117,6 +114,7 @@ docs/NetworkMode.md
 docs/OidcConfig.md
 docs/OnboardingDto.md
 docs/Organization.md
+docs/OrganizationAppHostingPermissionsDto.md
 docs/OrganizationBoxDefaultLimitedNetworkEgress.md
 docs/OrganizationInvitation.md
 docs/OrganizationRole.md
@@ -136,14 +134,12 @@ docs/PromptDraftDto.md
 docs/PromptHandoffDto.md
 docs/RateLimitConfig.md
 docs/RateLimitEntry.md
-docs/RegenerateApiKeyResponse.md
 docs/Region.md
 docs/RegionType.md
 docs/RegionsApi.md
 docs/RegistriesApi.md
 docs/RegistryCredential.md
 docs/RegistryCredentialKind.md
-docs/Runner.md
 docs/RunnerCpuIncident.md
 docs/RunnerDataDiskRef.md
 docs/RunnerFull.md
@@ -164,7 +160,6 @@ docs/UpdateOrganizationInvitation.md
 docs/UpdateOrganizationMemberAccess.md
 docs/UpdateOrganizationName.md
 docs/UpdateOrganizationRole.md
-docs/UpdateRegion.md
 docs/UpdateRegistryCredential.md
 docs/UsageApi.md
 docs/UsageConcurrencyPointDto.md
@@ -243,11 +238,8 @@ models/create-organization-invitation.ts
 models/create-organization-role.ts
 models/create-organization.ts
 models/create-prompt-handoff-dto.ts
-models/create-region-response.ts
-models/create-region.ts
 models/create-registry-credential.ts
 models/create-runner-response.ts
-models/create-runner.ts
 models/create-user.ts
 models/create-volume.ts
 models/health-controller-check200-response-info-value.ts
@@ -267,6 +259,7 @@ models/network-info.ts
 models/network-mode.ts
 models/oidc-config.ts
 models/onboarding-dto.ts
+models/organization-app-hosting-permissions-dto.ts
 models/organization-box-default-limited-network-egress.ts
 models/organization-invitation.ts
 models/organization-role.ts
@@ -285,7 +278,6 @@ models/prompt-draft-dto.ts
 models/prompt-handoff-dto.ts
 models/rate-limit-config.ts
 models/rate-limit-entry.ts
-models/regenerate-api-key-response.ts
 models/region-type.ts
 models/region.ts
 models/registry-credential-kind.ts
@@ -298,7 +290,6 @@ models/runner-healthcheck.ts
 models/runner-memory-incident.ts
 models/runner-service-health.ts
 models/runner-state.ts
-models/runner.ts
 models/save-onboarding-dto.ts
 models/save-prompt-draft-dto.ts
 models/send-webhook-dto.ts
@@ -310,7 +301,6 @@ models/update-organization-invitation.ts
 models/update-organization-member-access.ts
 models/update-organization-name.ts
 models/update-organization-role.ts
-models/update-region.ts
 models/update-registry-credential.ts
 models/usage-concurrency-point-dto.ts
 models/usage-concurrency-series-dto.ts

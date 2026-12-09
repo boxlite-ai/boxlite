@@ -14,6 +14,8 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Environment Variables](#environment-variables)
 - [Connecting to the cloud](#connecting-to-the-cloud)
 - [Commands](#commands)
+  - [`boxlite app`](#boxlite-app)
+  - [`boxlite api`](#boxlite-api)
   - [`boxlite context`](#boxlite-context)
   - [`boxlite auth login`](#boxlite-auth-login)
   - [`boxlite auth logout`](#boxlite-auth-logout)
@@ -43,6 +45,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
   - [`boxlite ssh`](#boxlite-ssh)
   - [`boxlite agent`](#boxlite-agent)
   - [`boxlite serve`](#boxlite-serve)
+  - [`boxlite mount`](#boxlite-mount)
   - [`boxlite volume`](#boxlite-volume)
   - [`boxlite domain`](#boxlite-domain)
   - [`boxlite completion`](#boxlite-completion)
@@ -178,7 +181,7 @@ Commands without shared options omit the global section.
 | `OIDC_CLIENT_ID` | `auth login` | OIDC client-id fallback after an explicit flag and server discovery |
 | `OIDC_AUDIENCE` | `auth login` | OIDC audience fallback after an explicit flag and server discovery |
 | `BOXLITE_LOG_FILE` | logging | Explicit JSON log-file path for any command; a bare filename is relative to the current directory. `serve` otherwise logs to `<BOXLITE_HOME>/logs/serve.log`. |
-| `BOXLITE_EXPERIMENTAL` | `run`, `create` | Comma-separated RC features: `custom-kernel`, `nested-virtualization`, `native-vmm` |
+| `BOXLITE_EXPERIMENTAL` | `run`, `create`, `mount`, `serve` | Comma-separated RC features: `custom-kernel`, `nested-virtualization`, `native-vmm`; mounts require `native-vmm` |
 | `BOXLITE_RECONNECT_GRACE` | `serve` | Reconnect grace before SIGHUP; default `5m` |
 | `BOXLITE_SHUTDOWN_GRACE` | `serve` | Grace between shutdown escalation stages; default `30s` |
 | `BOXLITE_MAX_SESSION_LIFETIME` | `serve` | Session hard cap; default `24h` |
@@ -217,6 +220,61 @@ and [`boxlite auth whoami`](#boxlite-auth-whoami) for the full command surface.
 ---
 
 ## Commands
+
+### `boxlite app`
+
+`boxlite [--context NAME] app [--app NAME] [--env ENV] COMMAND` manages hosted
+Apps with the [BoxLite CLI](#installation--verification).
+Place platform selectors before `app`. Use `boxlite app --help` for commands
+and `boxlite app deploy --help` for deployment options.
+
+| Task | Example |
+|------|---------|
+| Sign in to the platform in CI | `printf '%s\n' "$KEY" \| boxlite auth login --api-key-stdin` |
+| Discover Apps in this organization | `boxlite app list --json` |
+| Link an existing App to the working directory | `boxlite app init --app shop --env staging` |
+| Validate, preview changes and publish | `boxlite app deploy --check`, `boxlite app deploy --dry-run`, `boxlite app deploy -m "First release"` |
+| Query PostgreSQL with JSON output | `boxlite app psql --query "select 1" --json` |
+| Forward a local Postgres port | `boxlite app psql --proxy --env staging` |
+| Inspect the hosted site's sign-in configuration | `boxlite api GET /apps/shop/envs/main/auth` |
+
+A new App or environment reports `url: null` until its first healthy deployment.
+`boxlite app deploy` prints the stable preview URL, which uses no platform-domain slot.
+To bind a named domain, claim it in the Dashboard and run
+`boxlite domain bind HOST --type app --app shop --env staging`.
+
+Organization keys carry `read:apps`, `write:apps` and `delete:apps` permissions.
+`--app` and `.boxlite/link.json` select the resource. The API enforces the
+caller's permissions. Use `boxlite auth whoami` for the active identity and
+`boxlite app status --json` for the selected App, environment and available sign-in
+providers. Use `boxlite auth logout` to sign out of the platform context.
+
+For automation, supply `BOXLITE_API_KEY` and the server and organization selectors.
+See the [App command reference](app.md).
+
+### `boxlite api`
+
+`boxlite api METHOD PATH` sends an authenticated management request in the current
+organization and streams the response body to stdout. Start `PATH` with `/` and
+quote paths that contain query parameters. Select the server and organization
+with the same platform context used for App commands.
+
+```sh
+boxlite --context work api GET /apps/shop/envs/main/db/schema
+boxlite api GET "/apps/shop/envs/main/probe?path=/health"
+boxlite api POST /apps/shop/notes --input note.json
+boxlite api GET /apps/shop/preview --accept image/jpeg > preview.jpg
+```
+
+| Option | Effect |
+| --- | --- |
+| `-i, --input FILE` | Send a file as the request body. Use `-` for stdin. |
+| `--content-type TYPE` | Set the request body's media type, default `application/json`. |
+| `--accept TYPE` | Request that response media type, default `application/json`. |
+| `-H, --header 'NAME: VALUE'` | Add a request header. May be repeated. The platform context supplies the host and credential. |
+
+Management requests execute the specified HTTP method. For workload HTTP checks,
+use `boxlite app request PATH` against the selected App environment.
 
 ### `boxlite context`
 
@@ -1206,6 +1264,39 @@ BOXLITE_SERVE_API_KEY="$KEY" boxlite serve --host 0.0.0.0
 
 ---
 
+### `boxlite mount`
+
+**Synopsis:** `boxlite mount <add|rm|ls|inspect> BOX [OPTIONS]`
+
+Manage directory mounts on a Linux x86_64 native Box with
+`BOXLITE_EXPERIMENTAL=native-vmm`. The command is hidden from help and
+completion until opted in.
+
+```bash
+export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
+boxlite mount add mybox --source /srv/project --box-path /work --read-only
+boxlite mount ls mybox --format json
+boxlite mount inspect mybox --box-path /work --format json
+boxlite mount rm mybox --box-path /work
+```
+
+`add` requires `--source HOST_DIR` and `--box-path CONTAINER_PATH`; its default
+mode is writable. `rm` and `inspect` require `--box-path`. `ls` and `inspect`
+accept `--format table|json|yaml` (default `table`). JSON inspection of a missing
+target returns `null`; removal of a missing target fails with `NotFound`.
+
+All four operations leave a stopped Box stopped. An add saves `configured` for
+its next start; a running add returns `mounted` after guest confirmation.
+Other current-run progress is `preparing` or `detaching`. Removal drops the
+declaration and, on a running Box, lazily detaches the directory while keeping
+open references usable.
+
+Local and `--url` connections use the same commands. For REST, `--source`
+names a directory on the server host, whose runtime must enable `native-vmm`.
+See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts-release-candidate).
+
+---
+
 ### `boxlite volume`
 
 **Synopsis:** `boxlite volume <create|ls|get|rm>`
@@ -1246,23 +1337,20 @@ volume after its id, which stays mountable.
 **Synopsis:** `boxlite domain <bind|ls|unbind>`
 
 The domains your organization holds: names under the platform domain
-(`demo.apps.example`) routed to a box port. A domain is the organization's,
-not a box's. Hosted runtimes only; the embedded runtime answers "not
-supported". See [Domains](../../concepts/networking.md#domains).
+(`demo.apps.example`) route to a Box port or a hosted App environment.
+Domain management requires a hosted runtime. See [Domains](../../concepts/networking.md#domains).
 
 | Subcommand | Synopsis | Notes |
 |---|---|---|
-| `bind` | `boxlite domain bind DOMAIN --type TYPE [target options]` | `--type` is required; currently only `box`, which requires `--box BOX --port PORT` |
+| `bind` | `boxlite domain bind DOMAIN --type TYPE [target options]` | `--type box --box BOX --port PORT` or `--type app --app NAME [--env ENV]` |
 | `ls` (`list`) | `boxlite domain ls [-q \| --format FORMAT]` | Every full hostname and its target (`-` while unbound); table adds the allowance footer, JSON/YAML return an array of domain rows, quiet prints full hostnames |
 | `unbind` | `boxlite domain unbind HOSTNAME` | Full hostname required; it stays with the organization |
 
 For `bind`, `DOMAIN` is an owned full hostname (`demo1.apps.example`).
 Request it first in **Dashboard → Domains** using a short name; the page shows
 the full hostname and its binding. Select the
-target with `--type`: currently only `box` is supported, with `--box` (an id
-or name) and `--port` (1–65535) required for that type. The CLI rejects missing
-or unsupported types before sending a request. Scripts using the previous
-implicit Box syntax must add `--type box`. Binding prints the target and URL.
+target with `--type`. For a Box, supply its ID or name and port (1–65535).
+For a hosted App, supply its name and environment (default `main`).
 `unbind` accepts only a full hostname returned by `ls`; bare labels are rejected.
 `bind` never requests a name: an unowned hostname returns `404 domain_not_owned`
 and asks you to use Dashboard → Domains. Binding moves a held name from another
@@ -1278,6 +1366,7 @@ survive Box deletion; deleting the owning organization releases its names.
 ```bash
 boxlite domain bind demo1.apps.example --type box --box web-a --port 3000   # demo1.apps.example → web-a:3000
 boxlite domain bind demo1.apps.example --type box --box web-b --port 3000   # move it, same URL
+boxlite domain bind shop.apps.example --type app --app shop --env staging
 boxlite domain ls
 boxlite domain unbind demo1.apps.example
 ```
@@ -1370,9 +1459,10 @@ Used by `run` and `create` (defined in `src/cli/src/cli.rs`).
 | `--volume VOLUME` | `-v` | Mount a volume; repeatable (see [Volume Mount Syntax](#volume-mount-syntax)) |
 | `--mount type=volume,source=NAME,target=PATH[,readonly][,sub_path=DIR]` | — | Typed managed-volume mount; mutually exclusive with `-v` |
 
-`sub_path` selects an existing directory inside the volume and rejects absolute paths, `..`, and
-symlinks. Reusing the same canonical volume id twice in one box is rejected; use a different box or
-volume for each mount declaration.
+`sub_path` rejects absolute paths, `..`, and symlinks. Local `boxlite serve` requires the directory
+to exist; cloud read-write mounts create it, while cloud read-only mounts require it and never
+write to the volume. Reusing the same canonical volume id twice in one box is rejected; use a
+different box or volume for each mount declaration.
 
 ### `NetworkFlags`
 

@@ -9,15 +9,21 @@ ENV CI=true
 # toolchain the fallback cannot succeed, so one lost download fails the whole `yarn install`
 # rather than degrading into a slower build. The shipped image starts from its own node:24-slim
 # below and copies only node_modules, so none of this reaches it.
-RUN apt-get update && apt-get install -y --no-install-recommends bash curl python3 make g++ && \
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && apt-get install -y -o Acquire::Retries=3 --no-install-recommends bash curl python3 make g++ && \
   rm -rf /var/lib/apt/lists/*
-RUN npm install -g corepack && corepack enable
+RUN npm --fetch-retries=3 install -g corepack && corepack enable
 
 WORKDIR /boxlite/apps
 
+FROM golang:1.26 AS cloud-app-supervisor
+WORKDIR /src/supervisor
+COPY apps/cloud-app-supervisor/ ./
+ARG VERSION=dev
+RUN --mount=type=secret,id=cloud_app_release_key make build RELEASE_KEY=/run/secrets/cloud_app_release_key VERSION="$VERSION"
+
 FROM base AS deps
 COPY apps/package.json apps/yarn.lock apps/.yarnrc.yml ./
-RUN yarn install --immutable
+RUN YARN_HTTP_RETRY=3 yarn install --immutable
 
 FROM base AS runtime-deps
 ENV NODE_ENV=production
@@ -29,6 +35,7 @@ COPY apps/nx.json apps/tsconfig.base.json apps/NOTICE ./
 
 ENV NX_DAEMON=false
 ENV NX_SKIP_NX_CACHE=true
+ENV NX_ISOLATE_PLUGINS=false
 
 COPY apps/api/ api/
 COPY apps/dashboard/ dashboard/
@@ -38,8 +45,12 @@ COPY apps/libs/ci-listener/ libs/ci-listener/
 COPY apps/libs/runner-api-client/ libs/runner-api-client/
 COPY apps/libs/api-client/ libs/api-client/
 COPY apps/libs/analytics-api-client/ libs/analytics-api-client/
-# The MCP endpoint builds its tools from these specs; the API build bundles them as assets.
-COPY openapi/box.openapi.yaml openapi/admin.openapi.yaml ../openapi/
+# Bundle the contracts used by the platform API.
+COPY openapi/box.openapi.yaml openapi/admin.openapi.yaml openapi/apps.openapi.yaml ../openapi/
+COPY apps/libs/cloud-app-shared/ libs/cloud-app-shared/
+
+COPY apps/api/src/cloud-app/agent/ dist/apps/cloud-app-artifacts/
+COPY --from=cloud-app-supervisor /src/supervisor/bin/ dist/apps/cloud-app-artifacts/
 
 RUN yarn nx build api --configuration=production --nxBail=true --output-style=stream && \
   node --check dist/apps/api/main.js && node --test api/test/production-metadata.cjs
@@ -50,7 +61,7 @@ FROM node:24-slim AS boxlite
 ENV CI=true
 ENV NODE_ENV=production
 
-RUN apt-get update && apt-get install -y --no-install-recommends bash curl && \
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && apt-get install -y -o Acquire::Retries=3 --no-install-recommends bash curl && \
   rm -rf /var/lib/apt/lists/*
 
 WORKDIR /boxlite/apps
@@ -60,6 +71,10 @@ COPY --from=runtime-deps --chown=node:node /boxlite/apps/node_modules ./node_mod
 COPY --from=build --chown=node:node /boxlite/apps/NOTICE ./NOTICE
 COPY --from=build --chown=node:node /boxlite/apps/dist/apps/api ./dist/apps/api
 COPY --from=build --chown=node:node /boxlite/apps/dist/apps/dashboard ./dist/apps/dashboard
+COPY --from=build --chown=node:node /boxlite/apps/dist/apps/cloud-app-artifacts ./dist/apps/cloud-app-artifacts
+
+RUN --mount=type=bind,source=apps/api/.env.example,target=/tmp/api-bootstrap.env \
+  node dist/apps/api/bootstrap-check.js /tmp/api-bootstrap.env
 
 ARG VERSION=0.0.1
 ENV VERSION=${VERSION}

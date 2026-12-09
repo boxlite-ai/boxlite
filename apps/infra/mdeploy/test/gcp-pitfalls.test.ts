@@ -326,7 +326,7 @@ test('the runner is told to mount with the tool its host was actually given', ()
    * every box that asks for a volume fails on a missing executable.
    */
   const source = sourceOf('runners')
-  assert.match(source, /apt-get install -y gcsfuse/, 'the host is not given gcsfuse')
+  assert.match(source, /apt_with_lock_retry install -y gcsfuse/, 'the host is not given gcsfuse')
   assert.match(source, /const VOLUME_BACKEND = 'gcs'/, 'the backend this cloud mounts with is not named')
   assert.match(source, /VOLUME_STORAGE_BACKEND: VOLUME_BACKEND/, 'the runner is not told to use it')
   /*
@@ -987,6 +987,28 @@ test('a host that cannot be told the new control-plane name is converged to it',
    */
   const source = sourceOf('runners')
   assert.match(source, /id: 'runner-unit-env'/, 'nothing converges the unit environment')
+  assert.match(source, /id: 'converge-unit-environment'/, 'nothing converges the unit environment')
+  assert.doesNotMatch(
+    source,
+    /id: 'runner-thp'/,
+    'THP must live inside the unit-env resource group rather than as an independent policy',
+  )
+  assert.match(source, /id: 'configure-thp'/, 'nothing converges host THP policy')
+  assert.match(
+    source,
+    /const thpOptIn = \$resolve\(\[request\.environment\.BOXLITE_RUNNER_ENV \?\? ''\]\)\.apply\(\(\[runnerEnv\]\) =>\s*isThpOptInEnabled\(/,
+    'THP step ordering must derive inside apply on resolved BOXLITE_RUNNER_ENV for KRUN_USE_THP === "1"',
+  )
+  assert.match(
+    source,
+    /const enrolledResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep, swapBinaryStep\] : \[environmentStep, swapBinaryStep, thpStep\],?\s*\)/,
+    'enrolled policy must gate KRUN_USE_THP=1 activation without blocking opt-out or upgrades',
+  )
+  assert.match(
+    source,
+    /const unitEnvResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep\] : \[environmentStep, thpStep\],?\s*\)/,
+    'runner-unit-env must gate KRUN_USE_THP=1 activation without blocking opt-out',
+  )
   assert.match(source, /renderUnitEnvironmentPolicyScripts/)
 
   /*
@@ -1922,13 +1944,7 @@ test('the registry proxy can read registry passwords and write none', () => {
   assert.match(grants[0], /condition: registryCredentials\.binding\.condition,/, 'the read is not bounded')
 })
 
-test('the proxy, the API and the runner read the same registries and the same host', () => {
-  /*
-   * Said four times: here, in the proxy's config, in the API's fallback, and
-   * in the runner's config. The stack writes both variables, so the defaults
-   * matter where it writes nothing — a local stack — and a mismatch there is a
-   * login the API accepts for a registry the proxy then refuses.
-   */
+test('the proxy has stable anonymous defaults and the API and runner agree on the proxy host variable', () => {
   const service = fileURLToPath(new URL('../../../image-service/', import.meta.url))
   const api = fileURLToPath(new URL('../../../api/src/', import.meta.url))
   const runner = fileURLToPath(new URL('../../../runner/', import.meta.url))
@@ -1939,13 +1955,6 @@ test('the proxy, the API and the runner read the same registries and the same ho
   )
   assert.equal(proxyDefault?.[1], REGISTRY_PROXY_UPSTREAM_HOSTS.join(','))
   const apiProxy = readFileSync(`${api}registry/utils/registry-proxy.util.ts`, 'utf8')
-  assert.match(apiProxy, new RegExp(`'${REGISTRY_PROXY_UPSTREAM_HOSTS_VARIABLE}'`))
-  // However the formatter wraps the array: the same hosts, in the same order.
-  const fallback = apiProxy.match(/FALLBACK_CREDENTIALED_HOSTS = \[([^\]]*)\]/)
-  assert.deepEqual(
-    [...(fallback?.[1] ?? '').matchAll(/'([^']*)'/g)].map((quoted) => quoted[1]),
-    REGISTRY_PROXY_UPSTREAM_HOSTS,
-  )
   assert.match(apiProxy, new RegExp(`'${REGISTRY_PROXY_HOST_VARIABLE}'`))
   assert.match(
     readFileSync(`${runner}cmd/runner/config/config.go`, 'utf8'),

@@ -22,7 +22,8 @@
       "options": {
         "commands": [
           "rm -rf {projectRoot}/src",
-          "yarn run openapi-generator-cli generate --git-repo-id=boxlite --git-user-id=boxlite-ai -i dist/apps/api/openapi.json -g typescript-axios --additional-properties=supportsES6=true,typescriptThreePlus=true,withSeparateModelsAndApi=true,apiPackage=api,modelPackage=models,useTags=true,enumPropertyNaming=UPPERCASE,enumUnknownDefaultCase=true --type-mappings=DateTime=Date -o libs/api-client/src",
+          "node hack/ts-client/prepare-openapi.mjs dist/apps/api/openapi.json dist/apps/api/openapi.typescript.json",
+          "yarn run openapi-generator-cli generate --git-repo-id=boxlite --git-user-id=boxlite-ai -i dist/apps/api/openapi.typescript.json -g typescript-axios --additional-properties=supportsES6=true,typescriptThreePlus=true,withSeparateModelsAndApi=true,apiPackage=api,modelPackage=models,useTags=true,enumPropertyNaming=UPPERCASE,enumUnknownDefaultCase=true --type-mappings=DateTime=Date -o libs/api-client/src",
           "node hack/ts-client/postprocess.mjs libs/api-client/src api-client-typescript",
           "node hack/ts-client/type-request-function.mjs libs/api-client/src"
         ],

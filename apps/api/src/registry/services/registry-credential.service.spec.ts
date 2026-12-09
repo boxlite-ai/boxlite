@@ -120,11 +120,12 @@ describe('RegistryCredentialService.routesThroughProxy', () => {
     expect(find).not.toHaveBeenCalled()
   })
 
-  it('takes the hosts from the variable the proxy reads too', async () => {
+  it('routes a custom registry by repository scope regardless of the deployment list', async () => {
     process.env.REGISTRY_PROXY_UPSTREAM_HOSTS = 'quay.io'
-    const { service } = serviceWith([{ repositoryPrefix: '' }])
+    const { service, find } = serviceWith([{ repositoryPrefix: 'acme/' }])
 
-    await expect(service.routesThroughProxy(ORG_ID, 'ghcr.io', 'acme/app')).resolves.toBe(false)
-    await expect(service.routesThroughProxy(ORG_ID, 'quay.io', 'acme/app')).resolves.toBe(true)
+    await expect(service.routesThroughProxy(ORG_ID, 'registry.example.com', 'acme/app')).resolves.toBe(true)
+    expect(find).toHaveBeenCalledWith({ where: { organizationId: ORG_ID, registryHost: 'registry.example.com' } })
+    await expect(service.routesThroughProxy(ORG_ID, 'registry.example.com', 'other/app')).resolves.toBe(false)
   })
 })

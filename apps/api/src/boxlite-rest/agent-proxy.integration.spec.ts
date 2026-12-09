@@ -22,6 +22,7 @@ import { useApiBodyParsers } from '../mcp/mcp-body'
 import { OrganizationService } from '../organization/services/organization.service'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { RequestReplayInterceptor } from './request-replay.interceptor'
 
 // Load the real ESM proxy using the Node loader used in production.
@@ -77,11 +78,12 @@ describe('hosted Agent proxy', () => {
       imports: [BodyParserErrorModule],
       controllers: [BoxliteProxyController],
       providers: [
+        RunnerProxyAgents,
         { provide: BoxService, useValue: { findOneByIdOrName: lookup, updateLastActivityAt: activity } },
         { provide: RunnerService, useValue: { findOne: async () => ({ apiUrl, apiKey: runnerToken }) } },
         { provide: BoxAutoResumeService, useValue: { ensureReady: resume } },
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
-        { provide: OrganizationUserService, useValue: { findOne: async () => ({ role: 'member' }) } },
+        { provide: OrganizationUserService, useValue: { findOneCached: async () => ({ role: 'member' }) } },
         { provide: getRedisConnectionToken(), useValue: { get: async () => null, set: async () => 'OK' } },
       ],
     })
@@ -127,6 +129,22 @@ describe('hosted Agent proxy', () => {
     runner?.closeAllConnections()
     if (runner?.listening) await new Promise<void>((resolve) => runner.close(() => resolve()))
     await OpenFeature.clearProviders()
+  })
+
+  it('keeps event streams off the connection pool used for Agent control requests', async () => {
+    const ports: number[] = []
+    reply = (req, res) => {
+      ports.push(req.socket.remotePort!)
+      res.end()
+    }
+    for (const suffix of ['/a', '/a/events', '/a']) {
+      const response = await fetch(base + suffix, { signal: AbortSignal.timeout(5000) })
+      expect(response.status).toBe(200)
+      await response.arrayBuffer()
+    }
+    expect(ports).toHaveLength(3)
+    expect(ports[2]).toBe(ports[0])
+    expect(ports[1]).not.toBe(ports[0])
   })
 
   it.each([

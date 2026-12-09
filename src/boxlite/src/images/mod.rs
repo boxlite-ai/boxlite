@@ -22,7 +22,7 @@ pub use object::{ImageObject, ResolvedImage};
 pub(crate) mod test_support {
     use super::ImageManager;
 
-    pub(crate) use super::store::tests::registry_answering;
+    pub(crate) use super::store::tests::{registry_answering, registry_serving};
 
     /// Put a build in `images`' cache under `image_ref`, as a pull leaves it.
     pub(crate) async fn seed_cached_build(images: &ImageManager, image_ref: &str, digest: &str) {

@@ -20,7 +20,7 @@ use std::fmt::Display;
 
 use super::BoxStore;
 use crate::db::db_err;
-use crate::litebox::mounts::{MountInfo, MountProgress, MountRequest, MountState};
+use crate::litebox::mounts::{MountInfo, MountOptions, MountProgress, MountState};
 use crate::runtime::advanced_options::AdvancedBoxOptions;
 use crate::runtime::options::{BoxOptions, MountSpec, MountType, VolumeSpec};
 use crate::runtime::types::BoxState;
@@ -31,7 +31,7 @@ use crate::volumes::{ContainerMount, ContainerMountPayload};
 struct Saved {
     /// Added directories, and `None` where a directory was removed.
     #[serde(default)]
-    changes: BTreeMap<String, Option<MountRequest>>,
+    changes: BTreeMap<String, Option<MountOptions>>,
     /// The progress of the run that last wrote one. No other run shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run: Option<Run>,
@@ -52,20 +52,20 @@ pub(crate) struct Mounts {
     pub state: BoxState,
     /// The directories the box boots with, by normalized target: the ones it
     /// was created with, with every committed change applied.
-    pub declarations: BTreeMap<String, MountRequest>,
+    pub declarations: BTreeMap<String, MountOptions>,
     /// Last committed progress of the current VM run, by target.
     pub progress: BTreeMap<String, MountProgress>,
     /// Creation targets that are no directory declaration: files and managed volumes.
     pub(crate) unmanaged: BTreeSet<String>,
     /// Creation targets whose source is a file: no directory can sit below one.
     pub(crate) files: BTreeSet<String>,
-    changes: BTreeMap<String, Option<MountRequest>>,
+    changes: BTreeMap<String, Option<MountOptions>>,
 }
 
 /// The mounts of the creation formats, split by what their sources are on the
 /// host.
 struct Creation {
-    directories: BTreeMap<String, MountRequest>,
+    directories: BTreeMap<String, MountOptions>,
     unmanaged: BTreeSet<String>,
     files: BTreeSet<String>,
 }
@@ -140,7 +140,7 @@ impl Creation {
             } else {
                 this.directories.insert(
                     key.clone(),
-                    MountRequest {
+                    MountOptions {
                         source: source.into(),
                         target: key.into(),
                         read_only,
@@ -228,7 +228,7 @@ impl Mounts {
 
     /// Record what a change did to the target: a directory is declared there,
     /// or the target is free again, whatever its source is now.
-    fn apply(&mut self, target: &str, change: Option<MountRequest>) {
+    fn apply(&mut self, target: &str, change: Option<MountOptions>) {
         self.changes.insert(target.to_owned(), change.clone());
         match change {
             Some(request) => {
@@ -243,7 +243,7 @@ impl Mounts {
     }
 
     /// Save a declaration for the next start.
-    pub(crate) fn declare(&mut self, request: MountRequest) {
+    pub(crate) fn declare(&mut self, request: MountOptions) {
         let target = request.target.to_string_lossy().into_owned();
         self.apply(&target, Some(request));
     }
@@ -384,7 +384,7 @@ impl Mounts {
 
 /// A start cannot use a declared directory. The target leads the message: it
 /// is what the caller can query, and remove, while the box is stopped.
-fn undeliverable(request: &MountRequest, cause: impl Display) -> BoxliteError {
+fn undeliverable(request: &MountOptions, cause: impl Display) -> BoxliteError {
     BoxliteError::InvalidState(format!(
         "cannot deliver the directory declared at {}: source {} {cause}",
         request.target.display(),

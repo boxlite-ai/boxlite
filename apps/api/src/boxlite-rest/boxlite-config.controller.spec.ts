@@ -2,17 +2,22 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { BoxliteConfigController } from './boxlite-config.controller'
 
 function createConfig(values: {
-  checkpoint?: { archivePrefix?: string; enabled?: boolean }
+  checkpoint?: { archivePrefix?: string; enabled?: boolean; memoryEnabled?: boolean }
   objectStorageConfigured?: boolean
   filestoreSupported?: boolean
   filestoreInstanceCount?: number
+  readOnlyEnabled?: boolean
+  typedMountsEnabled?: boolean
 }) {
   return {
     get: (key: string) => {
       if (key === 'checkpoint.enabled') return values.checkpoint?.enabled
+      if (key === 'checkpoint.memoryEnabled') return values.checkpoint?.memoryEnabled
       if (key === 'checkpoint.archivePrefix') return values.checkpoint?.archivePrefix
       if (key === 's3.endpoint') return values.objectStorageConfigured ? 'http://object-storage.test' : undefined
       if (key === 'volume.filestoreSupported') return values.filestoreSupported ?? true
+      if (key === 'volume.readOnlyEnabled') return values.readOnlyEnabled
+      if (key === 'volume.typedMountsEnabled') return values.typedMountsEnabled
       return undefined
     },
     getOrThrow: (key: string) => {
@@ -41,6 +46,15 @@ describe('checkpoint capability discovery', () => {
     expect(controller.getConfig().capabilities.memory_checkpoints_enabled).toBe(false)
     expect(controller.getConfig().capabilities.import_enabled).toBe(false)
   })
+
+  it.each([
+    { enabled: true, memoryEnabled: true, archivePrefix: undefined, expected: false },
+    { enabled: false, memoryEnabled: true, archivePrefix: 'gs://checkpoint-test/archives/', expected: false },
+    { enabled: true, memoryEnabled: true, archivePrefix: 'gs://checkpoint-test/archives/', expected: true },
+  ])('advertises memory checkpoints only when fully enabled: %j', ({ expected, ...checkpoint }) => {
+    const controller = new BoxliteConfigController(createConfig({ checkpoint }))
+    expect(controller.getConfig().capabilities.memory_checkpoints_enabled).toBe(expected)
+  })
 })
 
 describe('volume storage capability discovery', () => {
@@ -66,4 +80,24 @@ describe('volume storage capability discovery', () => {
       expect(controller.getConfig().capabilities.filestore_enabled).toBe(filestoreExpected)
     },
   )
+})
+
+describe('volume mount option capability discovery', () => {
+  it.each([
+    { readOnlyEnabled: undefined, typedMountsEnabled: undefined, expected: [false, false] },
+    { readOnlyEnabled: true, typedMountsEnabled: false, expected: [true, false] },
+    { readOnlyEnabled: false, typedMountsEnabled: true, expected: [false, true] },
+    { readOnlyEnabled: true, typedMountsEnabled: true, expected: [true, true] },
+  ])('advertises only explicitly enabled rollout flags: %j', ({ readOnlyEnabled, typedMountsEnabled, expected }) => {
+    const controller = new BoxliteConfigController(createConfig({ readOnlyEnabled, typedMountsEnabled }))
+    expect(controller.getConfig().capabilities.volume_read_only_enabled).toBe(expected[0])
+    expect(controller.getConfig().capabilities.typed_mounts_enabled).toBe(expected[1])
+  })
+})
+
+describe('exec capability discovery', () => {
+  it('advertises sync_exec_enabled: true', () => {
+    const controller = new BoxliteConfigController(createConfig({}))
+    expect(controller.getConfig().capabilities.sync_exec_enabled).toBe(true)
+  })
 })

@@ -5,6 +5,9 @@
  */
 
 import type { NestFactory } from '@nestjs/core'
+import express from 'express'
+import { EventEmitter } from 'node:events'
+import { join } from 'node:path'
 
 jest.mock('./tracing', () => ({ otelSdk: { start: jest.fn() } }))
 jest.mock('./app.module', () => ({ AppModule: class {} }))
@@ -19,7 +22,7 @@ jest.mock('typeorm', () => ({ DataSource: class {}, MigrationExecutor: class {} 
 jest.mock('kafkajs', () => ({ Partitioners: {} }))
 jest.mock('nestjs-pino', () => ({ Logger: class {}, LoggerErrorInterceptor: jest.fn() }))
 jest.mock('@nestjs/swagger', () => ({
-  SwaggerModule: { createDocument: jest.fn(() => ({})), setup: jest.fn() },
+  SwaggerModule: { createDocument: jest.fn(() => ({ paths: {} })), setup: jest.fn() },
 }))
 jest.mock('node:fs', () => ({ readFileSync: jest.fn(() => '{}') }))
 jest.mock('./config/typed-config.service', () => ({ TypedConfigService: class {} }))
@@ -37,6 +40,8 @@ jest.mock('./common/utils/app-mode', () => ({
   isWorkerEnabled: () => false,
 }))
 jest.mock('./boxlite-rest/boxlite-ws-proxy.service', () => ({ BoxliteWsProxyService: class {} }))
+jest.mock('./cloud-app/cloud-app.service', () => ({ CloudAppService: class {} }))
+jest.mock('./cloud-app/cloud-app-websocket', () => ({ CloudAppWebsocket: class {} }))
 jest.mock('./mcp/mcp.controller', () => ({ mcpStrategy: {} }))
 jest.mock('./mcp/mcp-auth-metadata', () => ({ MCP_ROOT_ROUTES: [] }))
 jest.mock('./box/controllers/secret-credential.controller', () => ({
@@ -74,12 +79,20 @@ describe('API bootstrap listener', () => {
     if (host !== undefined) process.env.BOXLITE_LISTEN_HOST = host
     process.argv = ['node', 'main.js']
     const listen = jest.fn().mockResolvedValue(undefined)
-    const httpServer = { on: jest.fn(), requestTimeout: -1 }
+    const httpServer = Object.assign(new EventEmitter(), { requestTimeout: -1 })
+    const router = express()
+    const fs = jest.requireActual<typeof import('node:fs')>('node:fs')
+    const expected = fs.readFileSync(join(__dirname, '../../../openapi/apps.openapi.yaml'), 'utf8')
+    const { readFileSync } = require('node:fs')
+    readFileSync.mockImplementation((path: string) => (path.endsWith('/apps.openapi.yaml') ? expected : '{}'))
     const service = {
       get: (key: string) => (key === 'port' ? 3300 : undefined),
       register: jest.fn(),
       start: jest.fn().mockResolvedValue(undefined),
       matchAttachPath: jest.fn(() => false),
+      matches: jest.fn(() => false),
+      upgrade: jest.fn(),
+      upgradeIngress: jest.fn().mockResolvedValue(undefined),
     }
     const app = {
       get: jest.fn((key: unknown) =>
@@ -96,7 +109,7 @@ describe('API bootstrap listener', () => {
       setGlobalPrefix: jest.fn(),
       enableShutdownHooks: jest.fn(),
       init: jest.fn().mockResolvedValue(undefined),
-      getHttpAdapter: () => ({ getInstance: () => ({}) }),
+      getHttpAdapter: () => ({ getInstance: () => router }),
       connectMicroservice: () => ({ listen: jest.fn().mockResolvedValue(undefined) }),
       getHttpServer: () => httpServer,
       listen,
@@ -110,10 +123,31 @@ describe('API bootstrap listener', () => {
     expect(app.setGlobalPrefix).toHaveBeenCalledWith('api', {
       exclude: ['internal/v1/credentials/introspect'],
     })
+    const { SwaggerModule } = require('@nestjs/swagger') as typeof import('@nestjs/swagger')
+    const [mount, , document, options] = jest.mocked(SwaggerModule.setup).mock.calls[0]
+    expect(mount).toBe('api')
+    expect(options).not.toHaveProperty('explorer')
+    expect(options.swaggerOptions).not.toHaveProperty('urls')
+    const swagger = typeof document === 'function' ? document() : document
+    expect(swagger.paths['/api/v1/{organizationId}/apps'].get.tags).toEqual(['Applet'])
+    expect(service.register).toHaveBeenCalledWith(expect.objectContaining({ dashboard: { paths: {} } }))
+    const socket = { end: jest.fn(), destroy: jest.fn() }
+    const head = Buffer.from('upgrade head')
+    const connect = { url: '/api/v1/org/apps/demo/envs/main/db/connect' }
+    service.matches.mockReturnValueOnce(true)
+    httpServer.emit('upgrade', connect, socket, head)
+    expect(service.upgrade).toHaveBeenCalledWith(connect, socket, head)
+    const ingress = { url: '/api/internal/apps/ingress/env-preview/live' }
+    httpServer.emit('upgrade', ingress, socket, head)
+    expect(service.upgradeIngress).toHaveBeenCalledWith(ingress, socket, head, 'env-preview')
+    expect(service.matchAttachPath).not.toHaveBeenCalled()
+    service.upgradeIngress.mockRejectedValueOnce(new Error('denied'))
+    httpServer.emit('upgrade', ingress, socket, head)
+    await Promise.resolve()
+    expect(socket.end).toHaveBeenCalledWith(expect.stringContaining('403 Forbidden'))
     expect(httpServer.requestTimeout).toBe(0)
     expect(service.start).toHaveBeenCalledTimes(1)
     expect(listen.mock.invocationCallOrder[0]).toBeLessThan(service.start.mock.invocationCallOrder[0])
-    const { readFileSync } = require('node:fs')
     expect(readFileSync).toHaveBeenCalledWith(expect.stringContaining('/openapi/box.openapi.yaml'), 'utf8')
     if (specs) {
       expect(readFileSync).toHaveBeenCalledWith('/repo/openapi/box.openapi.yaml', 'utf8')
@@ -121,5 +155,6 @@ describe('API bootstrap listener', () => {
     } else {
       expect(readFileSync).toHaveBeenCalledWith(expect.stringContaining('/assets/openapi/box.openapi.yaml'), 'utf8')
     }
+    expect(router.router.stack.map((layer) => layer.route?.path)).not.toContain('/api/apps.openapi.yaml')
   })
 })

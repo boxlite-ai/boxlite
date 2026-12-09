@@ -9,6 +9,7 @@ import { AddressInfo } from 'node:net'
 import { INestApplication, ValidationPipe } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
+import { FakeRedis } from '../../../test/fake-redis'
 import axios from 'axios'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { JwtStrategy } from '../../auth/jwt.strategy'
@@ -55,6 +56,7 @@ describe('POST /api/organizations/:organizationId/coupon-claims', () => {
   const deliveries: Delivery[] = []
   const roles = new Map<string, OrganizationMemberRole>()
   const cache = new Map<string, string>()
+  const redis = new FakeRedis(cache)
   const tokens: Record<string, string> = {}
   const settings: Record<string, unknown> = {}
 
@@ -116,10 +118,15 @@ describe('POST /api/organizations/:organizationId/coupon-claims', () => {
         .setExpirationTime('1h')
         .sign(privateKey)
     }
-    const membership = {
-      findOne: (org: string, userId: string) =>
-        org.toLowerCase() === organizationId && roles.has(userId) ? { role: roles.get(userId) } : null,
-    }
+    const membership = Object.assign(Object.create(OrganizationUserService.prototype), {
+      redis: redis as never,
+      organizationUserRepository: {
+        findOne: ({ where }: { where: { organizationId: string; userId: string } }) =>
+          where.organizationId.toLowerCase() === organizationId && roles.has(where.userId)
+            ? { role: roles.get(where.userId) }
+            : null,
+      },
+    })
     const module = await Test.createTestingModule({
       controllers: [CouponClaimsController],
       providers: [
@@ -130,7 +137,7 @@ describe('POST /api/organizations/:organizationId/coupon-claims', () => {
         // PostgreSQL UUID lookups return the canonical lowercase ID for either spelling.
         { provide: OrganizationService, useValue: { findOne: (id: string) => ({ id: id.toLowerCase() }) } },
         { provide: OrganizationUserService, useValue: membership },
-        { provide: getRedisConnectionToken(), useValue: cache },
+        { provide: getRedisConnectionToken(), useValue: redis },
       ],
     })
       .overrideGuard(AuthenticatedRateLimitGuard)
@@ -296,7 +303,7 @@ describe('POST /api/organizations/:organizationId/coupon-claims', () => {
     ['system administrator without ownership', 'admin', otherOrganizationId, 403],
     ['unverified owner', 'unverified', organizationId, 403],
   ] as const)('rejects %s before contacting Commerce', async (_label, identity, org, expected) => {
-    const token = identity === null ? null : tokens[identity] ?? identity
+    const token = identity === null ? null : (tokens[identity] ?? identity)
     const response = await post(claim, token, org)
     expect(response.status).toBe(expected)
     if (identity === 'unverified') expect(response.data.code).toBe('email_verification_required')
@@ -310,6 +317,7 @@ describe('POST /api/organizations/:organizationId/coupon-claims', () => {
 
   it.each(['removed', 'demoted'])('denies a cached owner whose membership was %s', async (change) => {
     expect((await post()).status).toBe(202)
+    expect(cache.has(OrganizationUserService.membershipCacheKey(organizationId, 'owner'))).toBe(true)
     if (change === 'removed') roles.delete('owner')
     else roles.set('owner', OrganizationMemberRole.MEMBER)
     expect((await post()).status).toBe(403)

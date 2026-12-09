@@ -5,7 +5,7 @@ use std::{
     process::{Child, Stdio},
 };
 
-use crate::jailer::{Jail, JailerBuilder, PathAccess};
+use crate::jailer::{Jail, JailerBuilder, PathAccess, StagedShim};
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{BoxOptions, NetworkSpec};
 use crate::util::configure_library_env;
@@ -44,6 +44,7 @@ pub struct ShimSpawner<'a> {
     binary_path: &'a Path,
     layout: &'a BoxFilesystemLayout,
     shim_cache_dir: Option<PathBuf>,
+    staged_shim: StagedShim,
     box_id: &'a str,
     options: &'a BoxOptions,
     nested_virtualization: bool,
@@ -61,6 +62,7 @@ impl<'a> ShimSpawner<'a> {
             binary_path,
             layout,
             shim_cache_dir: None,
+            staged_shim: StagedShim::Unstaged,
             box_id,
             options,
             nested_virtualization: false,
@@ -102,6 +104,11 @@ impl<'a> ShimSpawner<'a> {
 
     pub(crate) fn with_shim_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.shim_cache_dir = Some(dir.into());
+        self
+    }
+
+    pub(crate) fn with_staged_shim(mut self, staged_shim: StagedShim) -> Self {
+        self.staged_shim = staged_shim;
         self
     }
 
@@ -147,7 +154,8 @@ impl<'a> ShimSpawner<'a> {
                 &self.options.network,
                 NetworkSpec::Enabled { .. }
             ))
-            .with_detach(detach);
+            .with_detach(detach)
+            .with_staged_shim(self.staged_shim.clone());
 
         if let Some(dir) = &self.shim_cache_dir {
             builder = builder.with_shim_cache_dir(dir);

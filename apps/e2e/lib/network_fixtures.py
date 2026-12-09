@@ -14,13 +14,14 @@ PROGRAM = (Path(__file__).parents[1] / "fixtures/service_in_box_server.py").read
 
 
 @asynccontextmanager
-async def service_box(rt, image, **options):
+async def service_box(rt, image, *, name=None, **options):
     marker = f"e2e-{uuid.uuid4().hex}".encode()
     code = f"import base64;exec(base64.b64decode({base64.b64encode(PROGRAM).decode()!r}))"
     settings = dict(image=image, auto_remove=False, auto_resume=False,
                     network=boxlite.NetworkSpec(inbound=boxlite.InboundNetworkSpec(mode="enabled")),
                     entrypoint=["python3", "-u", "-c", code, str(PORT), marker.decode(), str(PORT + 1)])
-    box = await rt.create(boxlite.BoxOptions(**{**settings, **options}))
+    create_args = {} if name is None else {"name": name}
+    box = await rt.create(boxlite.BoxOptions(**{**settings, **options}), **create_args)
     try:
         yield box, marker
     finally:

@@ -8,12 +8,6 @@ use std::path::{Component, Path};
 pub mod container {
     /// Default container hostname
     pub const DEFAULT_HOSTNAME: &str = "boxlite";
-
-    /// Default RLIMIT_NOFILE soft limit
-    pub const RLIMIT_NOFILE_SOFT: u64 = 1024;
-
-    /// Default RLIMIT_NOFILE hard limit
-    pub const RLIMIT_NOFILE_HARD: u64 = 1024;
 }
 
 /// Network constants

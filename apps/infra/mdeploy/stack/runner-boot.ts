@@ -37,7 +37,8 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { artifactFetchCommand, verifyAgainstManifest, type RunnerArtifact } from './runner-binary.ts'
+import { registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
+import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
 
@@ -70,6 +71,9 @@ export type BootPlatform = {
   /**
    * Shell that installs whatever mounts a volume. Different products, same job:
    * Mountpoint for Amazon S3 on one cloud, gcsfuse on the other.
+   * The GCP hook calls `apt_with_lock_retry` with ordinary apt-get arguments.
+   * A lock conflict retries that call every 15 seconds for up to 600 seconds
+   * of sleeps. Each attempt writes the APT diagnostic to runner-setup.log.
    */
   installVolumeMount: string
   /**
@@ -84,8 +88,12 @@ export type BootPlatform = {
    */
   prepareHome: string
   /**
-   * A start wrapper that re-fetches every secret the unit needs, or null where
-   * the host has none to fetch.
+   * Shell that configures host Transparent Huge Pages before the runner starts,
+   * or omitted where the platform does not converge host THP.
+   */
+  prepareThp?: string
+  /**
+   * A start wrapper for cloud credentials and host enrollment when required.
    *
    * A wrapper rather than a one-time fetch so a `systemctl restart` picks up a
    * rotated credential, and fail-closed so a host that cannot read one refuses
@@ -101,20 +109,8 @@ export type BootInput = {
   apiUrl: string
   /** Where it ships telemetry. */
   otlpUrl: string
-  /**
-   * What to install: the tarball, and the manifest that has to name it.
-   *
-   * Two addresses rather than a literal digest, because the stack that renders
-   * this is evaluated synchronously and can read neither. See
-   * `runner-binary.ts` — the same pair the in-place upgrade uses, verified by
-   * the same three lines.
-   */
-  binary: {
-    tarballUrl: string
-    checksumUrl: string
-    tarballName: string
-    transport: RunnerArtifact['transport']
-  }
+  /** Release candidate or per-commit artifact verified before extracting. */
+  binary: RunnerArtifact & { identity: string }
   /** The region an `s3://` address is read from. Null for a public one. */
   region?: string | null
   /** The port the runner multiplexes everything onto. */
@@ -122,6 +118,7 @@ export type BootInput = {
   /** Values the unit carries beyond what this file decides. */
   environment: Record<string, string>
   platform: BootPlatform
+  reservedEnvironment?: readonly string[]
 }
 
 /**
@@ -137,17 +134,9 @@ export const renderRunnerBoot = (input: BootInput): string => {
   const customEnvironment = renderRunnerEnvironment(BOXLITE_RUNNER_ENV, [
     ...Object.keys(environment),
     ...Object.keys(platform.unitEnvironment),
+    ...(input.reservedEnvironment ?? []),
   ])
   const region = input.region ?? null
-  const fetch = (url: string, destination: string) =>
-    artifactFetchCommand({ artifact: input.binary, url, destination, region })
-  const fetchTarball = fetch(input.binary.tarballUrl, '/tmp/boxlite-runner.tar.gz')
-  const fetchManifest = fetch(input.binary.checksumUrl, '/tmp/boxlite-runner.sha256')
-  const verify = verifyAgainstManifest({
-    tarballName: input.binary.tarballName,
-    tarball: '/tmp/boxlite-runner.tar.gz',
-    manifest: '/tmp/boxlite-runner.sha256',
-  })
   const execStart = platform.startWrapper ? platform.startWrapper.path : '/usr/local/bin/boxlite-runner'
   const unitEnvironment = {
     BOXLITE_API_URL: runnerApiUrl(input.apiUrl),
@@ -161,19 +150,54 @@ export const renderRunnerBoot = (input: BootInput): string => {
     ...platform.unitEnvironment,
   }
 
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:\+[a-f0-9]{40})?$/.test(input.binary.identity)) {
+    throw new Error('Invalid Runner boot identity')
+  }
   const script = `#!/bin/bash
 exec > /var/log/runner-setup.log 2>&1
 # Fail fast and loud: a half-finished bootstrap must not leave a runner that
 # looks up but silently skipped the binary download or its checksum check.
 set -euo pipefail
 
-# A package manager still holding the lock from the image's own first boot.
-while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 5; done
+# Retry the command that lost the lock. Each update or install gets its own
+# 600-second sleep budget, including calls made by the GCP volume-mount hook.
+apt_with_lock_retry() (
+  local errors status waited=0 interval=15 budget=600
+  local lock='/var/(lib/apt/lists/lock|cache/apt/archives/lock|lib/dpkg/lock(-frontend)?)'
+  local busy='([.] It is held by process [0-9]+( [(].*[)])?| - open [(]11: Resource temporarily unavailable[)])'
+  errors=$(mktemp)
+  trap 'rm -f -- "$errors"' EXIT
+  while true; do
+    status=0
+    LC_ALL=C apt-get "$@" 2>"$errors" || status=$?
+    cat "$errors" >&2
+    if (( status != 100 )); then
+      return "$status"
+    fi
+    # APT can follow its lock error with a directory or frontend-lock summary.
+    # Any independent fatal diagnostic still needs immediate attention.
+    if ! awk -v contention="^E: Could not get lock $lock$busy$" '
+      $0 ~ contention { held = 1; next }
+      /^E: Unable to (lock directory |acquire the dpkg frontend lock |lock the administration directory )/ { next }
+      /^E:/ { other_error = 1 }
+      END { exit !(held && !other_error) }
+    ' "$errors"; then
+      return "$status"
+    fi
+    if (( waited >= budget )); then
+      echo "APT lock wait exhausted after \${waited}s: apt-get $*" >&2
+      return "$status"
+    fi
+    echo "Waiting \${interval}s for APT lock: apt-get $*" >&2
+    sleep "$interval"
+    waited=$((waited + interval))
+  done
+)
 
-apt-get update
+apt_with_lock_retry update
 # nfs-common is the NFSv4.1 client filestore volumes mount with "mount -t nfs";
 # the Ubuntu cloud image does not carry it by default, so the boot has to install it.
-apt-get install -y curl ca-certificates iproute2 nfs-common
+apt_with_lock_retry install -y curl ca-certificates iproute2 nfs-common
 
 ${platform.installVolumeMount}
 
@@ -184,17 +208,17 @@ ${platform.prepareKvm}
 # box is a silent one.
 [ -e /dev/kvm ] || { echo "FATAL: /dev/kvm is absent; this host cannot run boxes" >&2; exit 1; }
 
-# Fetch the binary and verify it before installing: it runs as root. A mismatch
-# is fatal rather than a warning. The manifest is fetched beside the tarball and
-# has to name it -- runner-binary.ts says what each check catches.
-${fetchTarball}
-${fetchManifest}
-${verify}
+${runnerInstallLock}
+${input.binary.release ? registrySetup(input.binary.release) : ''}
+${fetchVerifiedRunner(input.binary, 'boot', region)}
 tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
 rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
 chmod +x /usr/local/bin/boxlite-runner
+${input.binary.release ? recordRunnerDigest : `installed_identity='${input.binary.identity}'\n${recordInstalledRunnerVersion}`}
 
 ${kernelDeployment().install}
+
+${platform.prepareThp ?? ''}
 
 ${platform.hostAddress}
 ${platform.startWrapper?.script ?? ''}
