@@ -1047,6 +1047,9 @@ InteractiveBox(
 | `True` | Force TTY mode with I/O forwarding |
 | `False` | No I/O forwarding (programmatic control) |
 
+Stdout/stderr forwarding failures are logged at `ERROR` level by the
+`boxlite.interactivebox` logger.
+
 #### Methods
 
 | Method | Signature | Description |
