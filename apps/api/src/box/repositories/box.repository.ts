@@ -1057,7 +1057,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const update = this.manager
       .createQueryBuilder()
       .update(Box)
-      .set({ ...updateData, pending: false })
+      // Stamp the write with the same DB-monotonic clock as every other Box
+      // write: the completion CTE must not regress the row's updatedAt below
+      // the last committed stamp, or the exec-snapshot guard would reject the
+      // next legitimate write-through. The activity CTE inherits this value.
+      .set({ ...updateData, pending: false, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
       .where({ id: boxId, desiredState: BoxDesiredState.STARTED, pending: true })
       .andWhere('state IN (:...states)', {
         states: [BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING],
@@ -1139,6 +1143,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const update = this.manager
       .createQueryBuilder()
       .update(Box)
+      // Same DB-monotonic stamp as every other Box write (see completeCreateBox):
+      // the rescue's STARTED transition is what opens the usage period, and an
+      // unstamped write would regress updatedAt below the error write's stamp.
       .set({
         state: BoxState.STARTED,
         errorReason: null,
@@ -1149,7 +1156,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         recoverable: false,
         runnerReported: false,
         ...(daemonVersion ? { daemonVersion } : {}),
-      })
+        updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL,
+      } as never)
       .where({
         id: boxId,
         state: BoxState.ERROR,

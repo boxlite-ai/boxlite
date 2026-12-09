@@ -623,6 +623,7 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
         recoverable: false,
         runnerReported: false,
         daemonVersion: '2.4.1',
+        updatedAt: expect.anything(),
       }),
     )
     expect(qb.where).toHaveBeenCalledWith(
@@ -640,13 +641,17 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
     await repo.recoverFromCreateTimeout('box123456789')
 
     const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
-    expect(qb.set).toHaveBeenCalledWith({
-      state: BoxState.STARTED,
-      errorReason: null,
-      pending: false,
-      recoverable: false,
-      runnerReported: false,
-    })
+    expect(qb.set).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: BoxState.STARTED,
+        errorReason: null,
+        pending: false,
+        recoverable: false,
+        runnerReported: false,
+        updatedAt: expect.anything(),
+      }),
+    )
+    expect(qb.set.mock.calls[0][0]).not.toHaveProperty('daemonVersion')
   })
 })
 
@@ -697,6 +702,7 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
         recoverable: false,
         runnerReported: false,
         daemonVersion: '2.4.1',
+        updatedAt: expect.anything(),
       }),
     )
     expect(qb.where).toHaveBeenCalledWith(
