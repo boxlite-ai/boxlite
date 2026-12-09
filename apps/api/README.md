@@ -691,6 +691,39 @@ Image-preparation timeouts retain `progress` and `Retry-After`. The ID remains
 available even if the best-effort progress lookup fails. HTTP status, message,
 and synchronous SDK behavior are unchanged; a timeout is not a running Box.
 
+## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
+
+The PostgreSQL pool keeps no retained connections by default (`DB_POOL_MIN=0`), so unset
+deployments on small database tiers stay safe; the idle timeout defaults to 30 seconds
+(`DB_POOL_IDLE_TIMEOUT_MS`). An unset `DB_POOL_MAX` resolves to `max(10, DB_POOL_MIN)` so the
+ceiling always holds the configured floor, and `DB_POOL_MIN` is clamped to a lower explicit
+`DB_POOL_MAX`. All three knobs must be whole numbers: a malformed value fails boot instead of
+silently becoming `NaN`, and an idle timeout beyond the Node.js 32-bit timer limit fails boot
+the same way. Sized stages opt in to a warm floor through their stage store — stage and
+production set `DB_POOL_MIN=20` against their database connection budgets, while dev leaves
+the floor unset. After `app.init()` and before `listen()`,
+bootstrap issues `SELECT 1` through every configured minimum connection in parallel, so the
+first requests do not pay fresh physical-connection setup. Warmup is skipped entirely when
+`skipConnections` is enabled or the floor is `0`, logs failures, and bounds the startup wait
+to 30 seconds before proceeding to `listen()`.
+
+`JobController` routes authenticate through `RunnerAuthGuard` alone. The guard resolves the
+bearer token itself via `ApiKeyStrategy.validateRunner(token)`, which skips the
+user API-key lookup path entirely and reads a 60-second, 10,000-entry in-process LRU of runner
+contexts keyed by the SHA-256 token hash (`api_module_cache_access{cache="runner_auth"}` counts
+hits and misses). A cold miss queries only Runner credentials; revocation or rotation can take
+up to 60 seconds to reach every API instance, and a token that is empty, whitespace-only, or
+contains embedded whitespace is rejected before any credential lookup. `GET /jobs/:jobId` goes
+through a method-level `JobAccessGuard` (list and poll endpoints scope by `runnerId` directly),
+while status updates are scoped to the calling runner inside `JobService.updateRunnerJobStatus`
+—the runner id is part of the UPDATE's WHERE clause. `validate` stays single-parameter
+because passport invokes it as `validate(token, verifiedCallback)`; a second flag parameter
+would receive that callback.
+
+Fresh create passes the returned Box state into `waitForStarted` as the initial snapshot. The
+state waiter skips its pre-subscription database read but still performs the post-subscription
+uncached read that closes the event-registration race, so readiness semantics are unchanged.
+
 ## Runner state reports
 
 Runners push their local view to `PUT /box/{boxId}/state`, and `BoxService.updateState`
