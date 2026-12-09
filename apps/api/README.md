@@ -652,6 +652,57 @@ Image-preparation timeouts retain `progress` and `Retry-After`. The ID remains
 available even if the best-effort progress lookup fails. HTTP status, message,
 and synchronous SDK behavior are unchanged; a timeout is not a running Box.
 
+## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
+
+The PostgreSQL pool retains 20 connections by default (`DB_POOL_MIN=20`); the idle timeout defaults
+to 30 seconds (`DB_POOL_IDLE_TIMEOUT_MS`). An unset `DB_POOL_MAX` resolves to
+`max(10, DB_POOL_MIN)` so the ceiling always holds the configured floor, and `DB_POOL_MIN` is
+clamped to a lower explicit `DB_POOL_MAX`. All three knobs must be whole numbers: a malformed value
+fails boot instead of silently becoming `NaN`, and an idle timeout beyond the Node.js 32-bit timer
+limit fails boot the same way. After `app.init()` and before `listen()`, bootstrap issues `SELECT 1`
+through every configured minimum connection in parallel, so the first requests do not pay fresh
+physical-connection setup. Warmup is skipped entirely when `skipConnections` is enabled or the floor
+is `0`, logs failures, and bounds the startup wait to 30 seconds before proceeding to `listen()`.
+
+`DB_POOL_AGGRESSIVE_WARMUP_ENABLED=true` holds the pool at its ceiling instead of its floor: the floor
+becomes `DB_POOL_MAX`, and the boot warmup fills to the ceiling in rounds of five connections. Each
+opened connection stays checked out until it has answered `SELECT 1` and the fill ends, because
+pg-pool hands a released client to the next caller and the pool would never grow. `DatabasePoolWarmup`
+then ticks every ten seconds to replace what was lost and to prove one batch of the idle connections.
+pg-pool hands out the most recently released client first, so the tick checks every idle connection
+out for a moment, returns all but the five longest-idle that have not answered in the current cycle,
+and runs `SELECT 1` on those five; once nothing idle is left unproven the cycle starts over, so a
+full cycle covers the pool and any connection rebuilt along the way. A ping gets two seconds to
+answer, and a connection that misses it has its socket destroyed before it is handed back as broken,
+to be replaced by a later tick. The batch is skipped while requests are queued for a connection, and a
+drain under way is returned untouched once a request queues or the shutdown starts. A
+fill opens five connections at a time and holds what it opened until it ends; pg-pool hands out an
+idle client before it opens one, so the fill checks the idle connections out only while the new ones
+are started and returns them without a query. It steps aside between rounds while requests are queued
+and stops at the first refused connection so a recovering primary is not pressed. Shutdown waits for a
+tick that still holds connections before the pool is ended. Pooled sockets turn on TCP keepalive with a
+60-second idle delay: neither the Node client (`keepAlive: false` by default) nor the server
+(`tcp_keepalives_idle` at its operating-system default) keeps an idle flow alive by itself, and a flow
+idle for 350 seconds is forgotten by the network on current AWS instance types. With the switch off
+none of this runs and the pool keeps only its `DB_POOL_MIN` floor.
+
+`JobController` routes authenticate through `RunnerAuthGuard` alone. The guard resolves the
+bearer token itself via `ApiKeyStrategy.validateRunner(token)`, which skips the
+user API-key lookup path entirely and reads a 60-second, 10,000-entry in-process LRU of runner
+contexts keyed by the SHA-256 token hash (`api_module_cache_access{cache="runner_auth"}` counts
+hits and misses). A cold miss queries only Runner credentials; revocation or rotation can take
+up to 60 seconds to reach every API instance, and a token that is empty, whitespace-only, or
+contains embedded whitespace is rejected before any credential lookup. `GET /jobs/:jobId` goes
+through a method-level `JobAccessGuard` (list and poll endpoints scope by `runnerId` directly),
+while status updates are scoped to the calling runner inside `JobService.updateRunnerJobStatus`
+—the runner id is part of the UPDATE's WHERE clause. `validate` stays single-parameter
+because passport invokes it as `validate(token, verifiedCallback)`; a second flag parameter
+would receive that callback.
+
+Fresh create passes the returned Box state into `waitForStarted` as the initial snapshot. The
+state waiter skips its pre-subscription database read but still performs the post-subscription
+uncached read that closes the event-registration race, so readiness semantics are unchanged.
+
 ## Runner state reports
 
 Runners push their local view to `PUT /box/{boxId}/state`, and `BoxService.updateState`

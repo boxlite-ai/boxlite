@@ -38,6 +38,8 @@ function poolOf(dataSource: DataSource): { totalCount: number; idleCount: number
   return (dataSource.driver as unknown as { master: { totalCount: number; idleCount: number } }).master
 }
 
+type PooledClient = { query: (...args: unknown[]) => unknown }
+
 async function waitFor(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!condition()) {
@@ -155,6 +157,41 @@ databaseSuite('aggressive pool warmup on PostgreSQL', () => {
     expect(await db.query('SELECT 1')).toEqual([{ '?column?': 1 }])
   }, 15_000)
 
+  it('replaces one lost connection without questioning the survivors', async () => {
+    const { db, name } = await pooled(true)
+    const warmup = warmupOf(db)
+    await warmup.warmAtBoot()
+    // Counts the queries each pooled client answers from here on.
+    const answered = new Map<object, number>()
+    const master = (db.driver as unknown as { master: { connect: () => Promise<PooledClient> } }).master
+    const connect = master.connect.bind(master)
+    master.connect = async () => {
+      const client = await connect()
+      if (!answered.has(client)) {
+        answered.set(client, 0)
+        const query = client.query.bind(client)
+        client.query = (...args) => {
+          answered.set(client, (answered.get(client) ?? 0) + 1)
+          return query(...args)
+        }
+      }
+      return client
+    }
+    await observer.query(
+      `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 ORDER BY backend_start LIMIT 1`,
+      [name],
+    )
+    await waitFor(() => poolOf(db).totalCount === SIZE - 1)
+
+    await warmup.tick()
+
+    expect(poolOf(db).totalCount).toBe(SIZE)
+    // The survivors are handed out while the fill holds them, the replacement
+    // last. Each survivor answers once, in the batch behind the fill; the
+    // replacement answers its fill and that batch, which starts a new cycle.
+    expect([...answered.values()]).toEqual([1, 1, 2])
+  }, 15_000)
+
   it('discards connections that stop answering and refills behind them', async () => {
     const proxy = relay({ host: String(process.env.DB_HOST), port: Number(process.env.DB_PORT || 5432) })
     await proxy.listen()
@@ -165,8 +202,12 @@ databaseSuite('aggressive pool warmup on PostgreSQL', () => {
       expect(poolOf(db).totalCount).toBe(SIZE)
 
       proxy.blackhole()
-      await warmup.tick()
-      expect(poolOf(db).totalCount).toBe(0)
+      // One cycle proves every idle connection, a batch per tick. A refill is
+      // attempted before each batch and fails through the black hole.
+      for (let tick = 0; poolOf(db).totalCount > 0; tick += 1) {
+        expect(tick).toBeLessThan(SIZE + 1)
+        await warmup.tick()
+      }
 
       proxy.restore()
       await warmup.tick()

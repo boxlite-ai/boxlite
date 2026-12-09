@@ -164,12 +164,13 @@ Set `DB_POOL_MAX` in the stage store to limit the number of PostgreSQL connectio
 Redeploy the API to deliver the value, for example `25`, through the optional API environment group.
 
 `DB_POOL_MIN` is the warm floor an instance retains; it defaults to `20` here, and `DB_POOL_MAX` is
-never below it. `DB_POOL_AGGRESSIVE_WARMUP_ENABLED` goes further: the API holds every connection
-up to `DB_POOL_MAX` for the life of the process, not only the floor, so the idle timeout no longer
-applies. The deploy decides the default from the stage name, because every deployed stage reports
-`ENVIRONMENT=production`: `stage` and `prod` get `true`, every other stage gets `false`, and an
-explicit value in the stage store
-wins. Size `DB_POOL_MAX` first: the database must cover the API's maximum instance count times
+never below it. `DB_POOL_IDLE_TIMEOUT_MS` defaults to 30 seconds and bounds how long an idle
+connection above the floor is retained. `DB_POOL_AGGRESSIVE_WARMUP_ENABLED` goes further: the API
+holds every connection up to `DB_POOL_MAX` for the life of the process, not only the floor, so the
+idle timeout no longer applies. The deploy decides the default from the stage name, because every
+deployed stage reports `ENVIRONMENT=production`: `stage` and `prod` get `true`, every other stage
+gets `false`, and an explicit value in the stage store wins; a blank one counts as unset. Size
+`DB_POOL_MAX` first: the database must cover the API's maximum instance count times
 `DB_POOL_MAX`, twice over while a rollout runs two revisions. The worker never runs it; both providers
 force `false` for the worker.
 

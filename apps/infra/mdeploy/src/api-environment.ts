@@ -467,7 +467,6 @@ export const apiEnvironmentFrom = ({
       ...statusSyncFrom(environment, delivered, stage),
       ...systemImagesFrom(environment),
       ...runnerDiskExpansionFrom(environment),
-      ...aggressiveWarmupFrom(environment, stage),
       ...(optional(environment, 'POSTHOG_HOST')
         ? { POSTHOG_HOST: optional(environment, 'POSTHOG_HOST') as string }
         : {}),
@@ -496,10 +495,13 @@ export const apiEnvironmentFrom = ({
        * says why the host reads it under another name.
        */
       DEFAULT_RUNNER_NAME: optional(environment, 'DEFAULT_RUNNER_NAME') ?? 'default',
-      // The API's own group, as values. Last, so a name the store holds wins
-      // over a default composed above — and `stack/index.ts` refuses any name
-      // that a module also decides.
+      // The API's own group, as values, after the defaults composed above so
+      // a name the store holds wins — and `stack/index.ts` refuses any name
+      // that a module also decides. The warmup follows it for the one case
+      // that rule gets wrong: a blank in the store is unset to the API, which
+      // reads it as off, so the stage default is delivered instead.
       ...apiValues,
+      ...aggressiveWarmupFrom(environment, stage),
     },
     secrets: addresses,
   }

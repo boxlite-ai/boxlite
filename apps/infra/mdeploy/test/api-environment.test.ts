@@ -1030,3 +1030,36 @@ test('a stage overrides the aggressive pool warmup default in either direction',
   // Read as off forever if it passed through: the API compares strict equality.
   assert.throws(() => deliver('stage', 'True'), /DB_POOL_AGGRESSIVE_WARMUP_ENABLED must be true or false/)
 })
+
+/*
+ * The store counts a key as present whatever it holds, so a blank switch does
+ * reach the deploy. Read through the real declaration, because the blank only
+ * wins when the group names the key and passes it on.
+ */
+test('a blank aggressive pool warmup switch counts as unset and keeps the stage default', () => {
+  const path = new URL('../../mstage.env.json', import.meta.url)
+  const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
+  const required = Object.fromEntries(
+    declared.envSelectGroup
+      .api!.filter((name) => !declared.envOptional.api!.includes(name))
+      .map((name) => [name, 'fixture']),
+  )
+  for (const home of ['aws', 'gcp'] as const) {
+    const selected = valuesOfGroup({
+      group: 'api',
+      groups: declared.envSelectGroup,
+      optional: declared.envOptional.api,
+      where: path.pathname,
+      values: { ...required, ...appSecretAddresses(home), DB_POOL_AGGRESSIVE_WARMUP_ENABLED: '' },
+    })
+    const { environment } = apiEnvironmentFrom({
+      environment: { ...base, ...selected },
+      declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname },
+      region: home === 'aws' ? 'us-east-1' : 'us-east1',
+      stage: 'prod',
+      home,
+    })
+
+    assert.equal(environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, 'true', home)
+  }
+})
