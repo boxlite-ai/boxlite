@@ -343,43 +343,36 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(jobService.markDirectCreateAccepted).not.toHaveBeenCalled()
   })
 
+  // The shape axios rejects with for a non-2xx answer. Its config carries the
+  // runner Authorization header and the serialized job payload.
+  function axiosRejection(status: number, code = 'ERR_BAD_RESPONSE'): Error {
+    return Object.assign(new Error(`Request failed with status code ${status}`), {
+      isAxiosError: true,
+      code,
+      config: { headers: { Authorization: 'Bearer runner-api-key' }, data: '{"secretCredential":{"token":"private"}}' },
+      response: { status },
+    })
+  }
+
   it.each([
-    [
-      'HTTP 500',
-      Object.assign(new Error('Request failed with status code 500'), {
-        isAxiosError: true,
-        code: 'ERR_BAD_RESPONSE',
-        response: { status: 500 },
-      }),
-      /HTTP 500/,
-    ],
-    [
-      'HTTP 401',
-      Object.assign(new Error('Request failed with status code 401'), {
-        isAxiosError: true,
-        code: 'ERR_BAD_REQUEST',
-        response: { status: 401 },
-      }),
-      /HTTP 401/,
-    ],
-    [
-      'HTTP 302 redirect (never followed)',
-      Object.assign(new Error('Response with status code 302'), {
-        isAxiosError: true,
-        code: 'ERR_BAD_RESPONSE',
-        response: { status: 302 },
-      }),
-      /HTTP 302/,
-    ],
+    ['HTTP 500', axiosRejection(500), /HTTP 500/],
+    ['HTTP 401', axiosRejection(401, 'ERR_BAD_REQUEST'), /HTTP 401/],
+    ['HTTP 302 redirect (never followed)', axiosRejection(302), /HTTP 302/],
   ])('fails the unaccepted job without completion handling on %s', async (_label, failure, expected) => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
     post.mockRejectedValue(failure)
 
-    await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).rejects.toThrow(
-      'Direct CREATE_BOX dispatch rejected by the runner',
-    )
+    const error = (await adapter.createBox({ id: 'box-1' } as any, 'alpine').catch((e: unknown) => e)) as Error
 
+    expect(error.message).toBe('Direct CREATE_BOX dispatch rejected by the runner')
+    // The error reaches the tenant-visible box error reason, so the cause must
+    // be rebuilt from the status alone: the rejected AxiosError carries the
+    // runner credential and the job payload in its config.
+    expect(error.cause).toBeInstanceOf(Error)
+    expect(axios.isAxiosError(error.cause)).toBe(false)
+    expect((error.cause as Error).message).toMatch(expected)
+    expect(error.cause).not.toHaveProperty('config')
     expect(jobService.failJobWithoutCompletion).toHaveBeenCalledTimes(1)
     expect(jobService.failJobWithoutCompletion.mock.calls[0][0]).toBe(jobId)
     expect(jobService.failJobWithoutCompletion.mock.calls[0][1]).toMatch(expected)
@@ -387,6 +380,31 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(jobService.markDirectCreateAccepted).not.toHaveBeenCalled()
     expect(jobService.notifyRunner).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['the intake answered 202', () => post.mockResolvedValue({ status: 202 }), 'on accepted job'],
+    ['the outcome stayed ambiguous', () => post.mockResolvedValue({ status: 502 }), 'on ambiguous job'],
+  ])(
+    'resolves without failing the Box when clearing direct-dispatching fails after %s',
+    async (_label, stub, logFragment) => {
+      const { adapter, jobService } = makeAdapter()
+      await initDirectRunner(adapter)
+      stub()
+      jobService.markDirectCreateAccepted.mockRejectedValue(new Error('database unavailable'))
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+
+      // The runner owns the job: a transient DB error on the bookkeeping UPDATE
+      // must not surface as a failed Box. The flag then stays set, which only
+      // costs the replay that one row; the callback or the sweep still converges it.
+      await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).resolves.toBeUndefined()
+
+      expect(jobService.markDirectCreateAccepted).toHaveBeenCalledWith(jobId, 'runner-1')
+      expect(jobService.failJobWithoutCompletion).not.toHaveBeenCalled()
+      expect(jobService.requeueDirectCreateJob).not.toHaveBeenCalled()
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Could not clear direct-dispatching ${logFragment}`))
+      warn.mockRestore()
+    },
+  )
 
   it('resolves without failing the Box when persisting the rejection fails', async () => {
     const { adapter, jobService } = makeAdapter()
