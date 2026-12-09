@@ -4531,6 +4531,83 @@ mod tests {
             serde_json::from_value::<BoxConfig>(value.clone()).unwrap();
         }
     }
+
+    #[tokio::test]
+    async fn create_validates_hotplug_mib_and_reuse_checks_memory_ceiling() {
+        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+        let (runtime, _dir) = {
+            let temp_dir = TempDir::new_in("/tmp").unwrap();
+            let runtime = RuntimeImpl::new_for_test_with_features(
+                BoxliteOptions {
+                    home_dir: temp_dir.path().to_path_buf(),
+                    image_registries: vec![],
+                    ..Default::default()
+                },
+                ExperimentalFeatures::parse("native-vmm").unwrap(),
+            )
+            .unwrap();
+            (runtime, temp_dir)
+        };
+        #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
+        let (runtime, _dir) = create_test_runtime();
+        let local = LocalRuntime(Arc::clone(&runtime));
+
+        let mut invalid = BoxOptions {
+            memory_mib: Some(512),
+            max_memory_mib: Some(512),
+            ..Default::default()
+        };
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            invalid.advanced.engine = Some(crate::vmm::VmmKind::Native);
+        }
+        assert!(
+            RuntimeBackend::create(&local, invalid.into_entries(), Some("bad-mem".into()))
+                .await
+                .is_err()
+        );
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let mut opts = BoxOptions {
+                memory_mib: Some(512),
+                max_memory_mib: Some(2048),
+                ..Default::default()
+            };
+            opts.advanced.engine = Some(crate::vmm::VmmKind::Native);
+            let (created, is_new) = RuntimeBackend::get_or_create(
+                &local,
+                opts.clone().into_entries(),
+                Some("mem-ceiling".into()),
+            )
+            .await
+            .unwrap();
+            assert!(is_new);
+
+            let mismatch = BoxOptions {
+                max_memory_mib: Some(1024),
+                ..opts.clone()
+            };
+            let err = RuntimeBackend::get_or_create(
+                &local,
+                mismatch.into_entries(),
+                Some("mem-ceiling".into()),
+            )
+            .await
+            .err()
+            .expect("different max_memory_mib must be rejected on reuse");
+            assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+
+            let (reused, is_new) = RuntimeBackend::get_or_create(
+                &local,
+                opts.into_entries(),
+                Some("mem-ceiling".into()),
+            )
+            .await
+            .unwrap();
+            assert!(!is_new);
+            assert_eq!(reused.id(), created.id());
+        }
+    }
 }
 
 #[cfg(test)]

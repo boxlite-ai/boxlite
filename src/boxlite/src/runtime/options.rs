@@ -4012,4 +4012,71 @@ mod tests {
         };
         assert!(opts.validate_secrets().is_ok());
     }
+
+    #[test]
+    fn hotplug_mib_validates_platform_engine_and_increments() {
+        let none_opts = BoxOptions::default();
+        assert_eq!(none_opts.hotplug_mib().unwrap(), None);
+
+        let mut non_native = BoxOptions {
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        assert!(matches!(
+            non_native.hotplug_mib(),
+            Err(BoxliteError::Unsupported(_))
+        ));
+        non_native.advanced.engine = Some(crate::vmm::VmmKind::Libkrun);
+        assert!(matches!(
+            non_native.hotplug_mib(),
+            Err(BoxliteError::Unsupported(_))
+        ));
+
+        let mut native = BoxOptions {
+            memory_mib: None,
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        native.advanced.engine = Some(crate::vmm::VmmKind::Native);
+
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(native.hotplug_mib().unwrap(), Some(1024));
+
+            let mut aligned = native.clone();
+            aligned.memory_mib = Some(512);
+            aligned.max_memory_mib = Some(640);
+            assert_eq!(aligned.hotplug_mib().unwrap(), Some(128));
+
+            for bad_ceiling in [512, 256, 641] {
+                let mut invalid = aligned.clone();
+                invalid.max_memory_mib = Some(bad_ceiling);
+                assert!(
+                    matches!(invalid.hotplug_mib(), Err(BoxliteError::InvalidArgument(_))),
+                    "ceiling {bad_ceiling} should be rejected"
+                );
+            }
+        } else {
+            assert!(matches!(
+                native.hotplug_mib(),
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+
+        let (split, _) = native.split_secrets::<Vec<Secret>>();
+        assert_eq!(split.max_memory_mib, Some(2048));
+    }
+
+    #[cfg(feature = "rest")]
+    #[test]
+    fn checkpoint_source_rejects_non_default_max_memory_mib() {
+        let opts = BoxOptions {
+            rootfs: RootfsSpec::Checkpoint("cp-1".into()),
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        assert!(matches!(
+            opts.checkpoint_source(),
+            Err(BoxliteError::InvalidArgument(_))
+        ));
+    }
 }

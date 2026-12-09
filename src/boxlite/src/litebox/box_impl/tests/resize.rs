@@ -23,6 +23,8 @@ struct MemoryGate {
     managed_bytes: std::sync::atomic::AtomicU64,
     drop_once: AtomicBool,
     retain_empty_once: AtomicBool,
+    wrong_get_reply: AtomicBool,
+    wrong_set_reply: AtomicBool,
     set_calls: AtomicUsize,
 }
 
@@ -42,6 +44,8 @@ impl MemoryGate {
             managed_bytes: std::sync::atomic::AtomicU64::new(GUEST_BASELINE),
             drop_once: AtomicBool::new(drop_once),
             retain_empty_once: AtomicBool::new(false),
+            wrong_get_reply: AtomicBool::new(false),
+            wrong_set_reply: AtomicBool::new(false),
             set_calls: AtomicUsize::new(0),
         })
     }
@@ -315,6 +319,9 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
                 let mut status = memory.status.lock().unwrap();
                 if let Some(target) = target_mib {
                     memory.set_calls.fetch_add(1, Ordering::SeqCst);
+                    if memory.wrong_set_reply.swap(false, Ordering::SeqCst) {
+                        return Ok(ControlReply::DiskSize(0));
+                    }
                     if memory.drop_once.swap(false, Ordering::SeqCst) {
                         return Err(ControlError::Failed(
                             "command dropped before submission".into(),
@@ -336,6 +343,9 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
                         .managed_bytes
                         .store(GUEST_BASELINE + (u64::from(target) << 20), Ordering::SeqCst);
                     return Ok(ControlReply::MemoryTargetPublished);
+                }
+                if memory.wrong_get_reply.swap(false, Ordering::SeqCst) {
+                    return Ok(ControlReply::DiskSize(0));
                 }
                 return Ok(ControlReply::Memory(*status));
             }
@@ -1339,4 +1349,140 @@ async fn memory_resize_polls_and_reclaims_retained_empty_slot_after_transient_fa
         .unwrap();
     assert_eq!(res.completed_mib, 1024);
     assert_eq!(memory.set_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn memory_resize_restore_and_shim_validation_branches() {
+    // 1. Box without max_memory_mib skips restore.
+    let no_mem = fixture(GuestGate::new(), VmmKind::Native).await;
+    crate::litebox::memory_resize::restore(
+        &no_mem.inner.runtime.box_manager,
+        &no_mem.inner.config,
+        &no_mem.inner.layout,
+        &no_mem.inner.live.get().unwrap().guest_session,
+    )
+    .await
+    .unwrap();
+
+    // 2. Non-empty hotplug window on fresh boot fails restore.
+    let memory = MemoryGate::new(false);
+    let fixture = fixture(
+        GuestGate::with_memory(Some(memory.clone())),
+        VmmKind::Native,
+    )
+    .await;
+    let inner = &fixture.inner;
+    let manager = &inner.runtime.box_manager;
+    let guest = &inner.live.get().unwrap().guest_session;
+
+    memory.status.lock().unwrap().plugged_mib = 128;
+    let err = crate::litebox::memory_resize::restore(manager, &inner.config, &inner.layout, guest)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BoxliteError::Engine(ref msg) if msg.contains("not empty")));
+    memory.status.lock().unwrap().plugged_mib = 0;
+
+    // 3. restore with completed_mib == boot_mib succeeds without publishing.
+    crate::litebox::memory_resize::restore(manager, &inner.config, &inner.layout, guest)
+        .await
+        .unwrap();
+    assert_eq!(memory.set_calls.load(Ordering::SeqCst), 0);
+
+    // 4. restore with completed_mib > boot_mib re-applies the saved target.
+    let mut saved = manager.memory_resize(inner.id()).unwrap().unwrap();
+    saved.completed_mib = 1024;
+    manager.save_memory_resize(inner.id(), saved).unwrap();
+    crate::litebox::memory_resize::restore(manager, &inner.config, &inner.layout, guest)
+        .await
+        .unwrap();
+    assert_eq!(memory.set_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(memory.status.lock().unwrap().requested_mib, 512);
+
+    // 5. Missing/invalid PID file and mismatched shim identity fail closed.
+    let pid_path = inner.layout.pid_file_path();
+    let original_pid = std::fs::read(&pid_path).unwrap();
+    std::fs::write(&pid_path, "not-a-pid").unwrap();
+    assert!(matches!(
+        fixture.bx.resize(crate::ResizeOptions::default()).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+    std::fs::remove_file(&pid_path).unwrap();
+    assert!(matches!(
+        crate::litebox::memory_resize::restore(manager, &inner.config, &inner.layout, guest).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+    std::fs::write(&pid_path, original_pid).unwrap();
+
+    let mut wrong_shim = manager.memory_resize(inner.id()).unwrap().unwrap();
+    wrong_shim.shim.pid = wrong_shim.shim.pid.wrapping_add(1);
+    manager.save_memory_resize(inner.id(), wrong_shim).unwrap();
+    assert!(matches!(
+        fixture.bx.resize(crate::ResizeOptions::default()).await,
+        Err(BoxliteError::InvalidState(ref msg)) if msg.contains("missing memory baseline")
+    ));
+}
+
+#[tokio::test]
+async fn memory_resize_handles_unexpected_vmm_replies_and_converged_pending_target() {
+    let memory = MemoryGate::new(false);
+    let fixture = fixture(
+        GuestGate::with_memory(Some(memory.clone())),
+        VmmKind::Native,
+    )
+    .await;
+    let manager = &fixture.inner.runtime.box_manager;
+
+    // 1. Unexpected ControlReply on observe and publish_target.
+    memory.wrong_get_reply.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fixture.bx.resize(crate::ResizeOptions::default()).await,
+        Err(BoxliteError::Engine(ref msg)) if msg.contains("unexpected VMM memory status")
+    ));
+
+    memory.status.lock().unwrap().requested_mib = MAX_MEMORY;
+    assert!(matches!(
+        fixture.bx.resize(crate::ResizeOptions::default()).await,
+        Err(BoxliteError::Engine(ref msg)) if msg.contains("invalid VMM memory target")
+    ));
+    memory.status.lock().unwrap().requested_mib = 0;
+
+    memory.wrong_set_reply.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fixture
+            .bx
+            .resize(crate::ResizeOptions {
+                memory_mib: Some(1024),
+                ..Default::default()
+            })
+            .await,
+        Err(BoxliteError::Engine(ref msg)) if msg.contains("unexpected VMM memory resize reply")
+    ));
+
+    // 2. When pending_mib != target_mib has already converged, apply completes it and moves on.
+    let mut state = manager.memory_resize(fixture.inner.id()).unwrap().unwrap();
+    state.pending_mib = Some(1024);
+    manager
+        .save_memory_resize(fixture.inner.id(), state)
+        .unwrap();
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 512,
+        plugged_mib: 512,
+        mapped_mib: 512,
+        retained_empty_mib: 0,
+    };
+    memory
+        .managed_bytes
+        .store(GUEST_BASELINE + (512 << 20), Ordering::SeqCst);
+    let res = fixture
+        .bx
+        .resize(crate::ResizeOptions {
+            memory_mib: Some(768),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .memory
+        .unwrap();
+    assert_eq!(res.completed_mib, 768);
+    assert_eq!(res.pending_mib, None);
 }

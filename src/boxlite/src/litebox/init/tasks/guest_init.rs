@@ -971,4 +971,78 @@ mod tests {
             (0, 0, 0)
         );
     }
+
+    #[test]
+    fn container_resources_use_max_memory_mib_when_set() {
+        let mut opts = BoxOptions {
+            memory_mib: Some(512),
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        assert_eq!(
+            container_resources(&opts).unwrap().memory_limit_bytes,
+            2048 * 1024 * 1024
+        );
+
+        opts.memory_mib = None;
+        opts.max_memory_mib = Some(3072);
+        assert_eq!(
+            container_resources(&opts).unwrap().memory_limit_bytes,
+            3072 * 1024 * 1024
+        );
+
+        opts.memory_mib = Some(512);
+        opts.max_memory_mib = None;
+        assert_eq!(
+            container_resources(&opts).unwrap().memory_limit_bytes,
+            512 * 1024 * 1024
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn memory_restore_runs_before_bootstrap_and_failure_blocks_bootstrap() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: home.path().to_path_buf(),
+                image_registries: vec![],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = crate::runtime::id::BoxIDMint::mint();
+        let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+        let config = crate::litebox::config::BoxConfig {
+            id,
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: crate::runtime::types::ContainerID::new(),
+            },
+            options: BoxOptions {
+                memory_mib: Some(512),
+                max_memory_mib: Some(2048),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+
+        let mut bootstrap = bootstrap_for_version_gate();
+        bootstrap.memory = Some(MemoryBootstrap {
+            runtime: Arc::clone(&runtime),
+            config,
+            layout,
+        });
+
+        let (result, served) = run_with_served_guest(
+            guest_with_bootstrap("0.15.0", true, tonic::Code::Ok),
+            bootstrap,
+            false,
+        )
+        .await;
+        assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+        assert_eq!(*served.bootstrap_calls.lock().unwrap(), 0);
+    }
 }
