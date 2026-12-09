@@ -13,6 +13,7 @@ import { BoxAccessGuard } from '../guards/box-access.guard'
 import { AttachTicketService } from '../services/attach-ticket.service'
 import { RequiredOrganizationResourcePermissions } from '../../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
+import { AUDIT_TARGET_ID } from '../../audit/decorators/audit.decorator'
 
 /** The two Redis calls `AttachTicketService` makes, over a map. */
 function fakeRedis() {
@@ -104,4 +105,18 @@ describe('BoxController.createAttachTicket', () => {
       expect(store.size).toBe(0)
     },
   )
+
+  // The audit error handler keeps whatever target the route resolved, so a
+  // refusal asked for by friendly name must be audited against the Box ID.
+  it('records the resolved Box ID before refusing an unadmitted box', async () => {
+    const { controller, boxService } = makeController()
+    boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', creationAdmission: BoxCreationAdmission.PENDING })
+    const request = {} as never
+    const authContext = { userId: 'user-1', organizationId: 'org-1' } as never
+
+    await expect(
+      controller.createAttachTicket(authContext, 'my-box', { executionId: 'exec-1' }, request),
+    ).rejects.toMatchObject({ status: 409 })
+    expect(request[AUDIT_TARGET_ID]).toBe('box-uuid')
+  })
 })
