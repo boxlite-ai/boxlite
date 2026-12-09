@@ -20,6 +20,7 @@ import { awsImages, gcpImages } from '../stack/image.ts'
 import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
 import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
 import type { StackOutputs } from '../stack/index.ts'
+import type { RunnerBinary as StackRunnerBinary } from '../stack/runners.ts'
 import { awsTarget } from '../src/sst.ts'
 import { run } from '../src/run.ts'
 import { mockRunnerStack } from './support/gcp-runner-stack.ts'
@@ -55,7 +56,10 @@ const unwrap = (input: any): any =>
         : input
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
-const runnerState = (count: number, build = false, runnerZones?: Map<string, string>, prior: DeployedResource[] = []) => {
+const runnerState = (count: number, build = false, {
+  runnerZones, prior = [], targetStage = stage, installed,
+}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary } = {}) => {
+  const prefix = `urn:pulumi:${targetStage}::${app}::`
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
     new Proxy(function () {}, {
@@ -72,7 +76,7 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
       },
     })
   Object.assign(globalThis, {
-    $app: { name: app, stage },
+    $app: { name: app, stage: targetStage },
     $util: { output, secret: output },
     $resolve: (items: any) => output(unwrap(items)),
     $jsonStringify: (input: any) => output(JSON.stringify(unwrap(input))),
@@ -80,15 +84,15 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
     command: namespace(commandSdk),
   })
   const values = { RUNNERS: String(count) }
-  const binary = resolveRunnerBinary({
-    environment: build ? { RUNNER_ARTIFACT_SOURCE: 'build', RUNNER_ARTIFACT_REF: 'a'.repeat(40) } : {},
+  const binary = installed ?? resolveRunnerBinary({
+    environment: { VERSION: '1.2.3', ...(build && { RUNNER_ARTIFACT_SOURCE: 'build', RUNNER_ARTIFACT_REF: 'a'.repeat(40) }) },
     configRoot: config.root,
     staging: { cloud: 'gcp', bucket: 'test-artifacts' },
   })
   gcpRunnerProvider({
     project: scope.project!,
     runnerZones,
-    legacyFleetZone: legacyFleetZoneFromState(app, stage, prior),
+    legacyFleetZone: legacyFleetZoneFromState(app, targetStage, prior),
     zone: scope.zone ?? `${scope.region}-a`,
     artifactsBucket: 'test-artifacts',
     volumePrefix: 'test-volume',
@@ -101,7 +105,7 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
     rootDiskGb: 100,
     nestedVirtualization: true,
     binary,
-    fleet: runnerFleetFrom({ environment: values, app, stage }).map((slot) => ({ slot, token: 'synthetic-token' })),
+    fleet: runnerFleetFrom({ environment: values, app, stage: targetStage }).map((slot) => ({ slot, token: 'synthetic-token' })),
     apiUrl: 'https://api.example.test',
     deploySecretFetch: () => ({ url: $util.output('https://fetch.example.test'), enrolledInstanceIds: $util.output(['12345']) }),
     otlpUrl: 'https://otel.example.test',
@@ -311,6 +315,49 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
     })
 }
 
+test('API updates require a consistent installed Runner across all fleet zones', async () => {
+  const a = scope.region! + '-a'
+  const b = scope.region! + '-b'
+  const runnerZones = new Map([['Runner', a], ['Runner-runner-2', a], ['Runner-runner-3', b]])
+  const previous = runnerState(3, true, { runnerZones })
+  const released = runnerState(3, false, { runnerZones })
+  const fleet = (resource: DeployedResource) => resource.urn.endsWith('::RunnerBinaryFleet-' + b)
+  const grant = (resource: DeployedResource) => resource.urn.endsWith('::RunnerArtifactsRead')
+  const conflicts = [
+    previous.filter(resource => !fleet(resource)),
+    [...previous.filter(resource => !fleet(resource)), ...released.filter(fleet)],
+    previous.map(resource => fleet(resource) ? { ...resource, inputs: { ...resource.inputs, description: 'unknown' } } : resource),
+    previous.filter(resource => !grant(resource)),
+    [...released, ...previous.filter(grant)],
+  ]
+  for (const records of [previous, ...conflicts]) {
+    let selected: ProgramInput['installedRunner']
+    let reads = 0
+    const logs: string[] = []
+    const result = await pulumiDeploy({
+      components: 'api', intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
+      stageEnvironment: { RUNNERS: '3', PULUMI_CONFIG_PASSPHRASE: 'test' },
+      log: line => logs.push(line),
+      programWith: ({ installedRunner }) => async () => {
+        assert.equal(records, previous, 'workload program ran with ambiguous Runner state')
+        selected = installedRunner
+        return {}
+      },
+      createStackWith: async ({ program }) => ({
+        exportStack: async () => ({ deployment: { resources: [...apiState(), ...(reads++ ? records : previous)] } }),
+        setAllConfig: async () => {}, up: program, preview: program, destroy: program, refresh: program,
+      }),
+    })
+    if (records === previous) {
+      assert.equal(result, 0, logs.join('\n'))
+      assert.deepEqual(selected, { kind: 'build', version: '1.2.3', ref: 'a'.repeat(40) })
+    } else {
+      assert.equal(result, 1)
+      assert.match(logs.join('\n'), /--components api\+runner/)
+    }
+  }
+})
+
 test('AWS adapter refuses a scoped request before identity resolution or SST spawn', async () => {
   const target = awsTarget({
     config,
@@ -331,6 +378,7 @@ for (const [label, components, images, runner, error, pendingDisk] of [
   ['pending runner disk, full deployment', 'api+runner', allImages, runnerPins, /pending runner VM or disk/, true],
   ['old manifest, Runner only', 'runner', oldImages, runnerPins, undefined],
   ['old manifest, full deployment', 'api+runner', oldImages, runnerPins, /missing a digest for secret-server/],
+  ['API preview after a GCS build', 'api', oldImages, runnerPins, undefined],
   ['old manifest, API only', 'api', oldImages, runnerPins, undefined],
   ['API-only apply with a single image digest', 'api', { api: oldImages.api }, runnerPins, undefined],
   ['missing API digest', 'api', { proxy: oldImages.proxy }, runnerPins, /missing a digest for api/],
@@ -378,6 +426,8 @@ for (const [label, components, images, runner, error, pendingDisk] of [
       ),
       BOXLITE_IMAGE_TAG: `${tag}-${sha}`,
       VERSION: tag,
+      RUNNERS: '1',
+      DEFAULT_RUNNER_NAME: 'default',
       BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins),
       STACK_DOMAIN: 'dev.example.test',
       PROXY_DOMAIN: 'proxy.dev.example.test',
@@ -420,7 +470,11 @@ for (const [label, components, images, runner, error, pendingDisk] of [
       assert.equal(copied[copied.indexOf('--tag') + 1], imported[0]!.slice(4))
       importedAddress = imported[0]!.slice(4).replace(':' + pins.images.api.replace(':', '-'), '@' + pins.images.api)
     }
-    const resources = [...runnerState(1), ...apiState()].map(r => ({ ...r, urn: r.urn.replace('urn:pulumi:dev2:', 'urn:pulumi:' + stageScope.stage + ':') }))
+    const apiResources = apiState().map(r => ({ ...r, urn: r.urn.replace(prefix, `urn:pulumi:${stageScope.stage}::${app}::`) }))
+    const initial = [...runnerState(1, false, { targetStage: stageScope.stage! }), ...apiResources]
+    const buildInstalled = label === 'API preview after a GCS build' || intent === 'deploy'
+    const resources = [...runnerState(1, buildInstalled, { targetStage: stageScope.stage! }), ...apiResources]
+    let reads = 0
     const logs: string[] = []
     const programWith = (options: ProgramInput) =>
       gcpProgram({
@@ -435,14 +489,20 @@ for (const [label, components, images, runner, error, pendingDisk] of [
         }),
         deployStackWith: ({ providers, inputs }) => {
           const addresses = unwrap(providers.images({ tag: inputs.tag }))
-          assert.deepEqual(inputs.runnerBinary.release?.pins, { ...pins.runner, sha })
           if (components === 'api') {
+            assert.equal(inputs.runnerBinary.transport, buildInstalled ? 'gcs' : 'https', 'use the installed Runner transport')
+            assert.equal(inputs.runnerBinary.identity, buildInstalled ? '1.2.3+' + 'a'.repeat(40) : '1.2.3')
+            assert.equal(inputs.runnerBinary.release?.pins, undefined, 'API candidate pins belong to its images')
+            const evaluated = runnerState(1, false, { targetStage: stageScope.stage!, installed: inputs.runnerBinary })
+            const vm = evaluated.find(resource => resource.name === 'Runner')!
+            assert.equal(vm.options.dependsOn.some((resource: any) => unwrap(resource.id) === 'RunnerArtifactsRead'), buildInstalled)
             assert.equal(addresses.api, importedAddress)
             assert.ok(addresses['secret-server'], 'the inline program still declares untargeted services')
           } else if (components === 'api+runner') {
             for (const [artifact, digest] of Object.entries(allImages))
               assert.ok(addresses[artifact].endsWith('@' + digest))
           }
+          if (components !== 'api') assert.deepEqual(inputs.runnerBinary.release?.pins, { ...pins.runner, sha })
           return {} as StackOutputs
         },
       })
@@ -474,7 +534,7 @@ for (const [label, components, images, runner, error, pendingDisk] of [
         const unexpected = async () => assert.fail('unexpected engine operation')
         return {
           exportStack: async () => ({ deployment: {
-            resources,
+            resources: reads++ === 0 ? initial : resources,
             pending_operations: pendingDisk ? [{ resource: resources.find(r => r.urn.endsWith('::gcp:compute/disk:Disk::RunnerData'))! }] : [],
           } }),
           setAllConfig: async () => {},
@@ -608,7 +668,7 @@ test('scale-out pins recorded VM and disk zones across subsequent defaults and p
   function plan(count: number, defaultZone: string, resources: DeployedResource[]) {
     const fleet = runnerFleetFrom({ environment: { RUNNERS: String(count) }, app, stage })
     const zones = runnerZonesFromState({ app, stage, region, defaultZone, resources, fleet })
-    return runnerState(count, false, zones)
+    return runnerState(count, false, { runnerZones: zones })
   }
   const before = plan(2, original, [])
   const added = plan(3, next, before)
@@ -671,9 +731,9 @@ test('full GCP previews read runner placement from a valid stack export', async 
 test('a surviving fleet zone keeps its policy URN when the first fleet zone disappears', () => {
   const a = 'us-east5-a'
   const b = 'us-east5-b'
-  const policies = (secondZone: string) => runnerState(3, false, new Map([
+  const policies = (secondZone: string) => runnerState(3, false, { runnerZones: new Map([
     ['Runner', b], ['Runner-runner-2', secondZone], ['Runner-runner-3', b],
-  ])).filter(resource => resource.type.endsWith(':OsPolicyAssignment') && resource.inputs?.location === b)
+  ]) }).filter(resource => resource.type.endsWith(':OsPolicyAssignment') && resource.inputs?.location === b)
   const before = policies(a).find(resource => resource.name !== 'RunnerBinary')!
   const after = policies(b).find(resource => resource.name !== 'RunnerBinary')!
   assert.equal(after.urn, before.urn)
@@ -689,20 +749,20 @@ test('the legacy fleet name follows its recorded location for one full migration
   const zones = new Map([['Runner', a], ['Runner-runner-2', b], ['Runner-runner-3', a]])
   const policy = (resources: ReturnType<typeof runnerState>, zone: string) =>
     resources.find(resource => resource.name === 'RunnerBinaryFleet-' + zone)!
-  const fresh = runnerState(3, false, zones)
+  const fresh = runnerState(3, false, { runnerZones: zones })
   const original = policy(fresh, a)
   const old = { ...original, urn: original.urn.slice(0, -('-' + a).length) }
   const checkpoint = fresh.map(resource => resource === original ? old : resource)
-  const migrated = runnerState(3, false, zones, checkpoint)
+  const migrated = runnerState(3, false, { runnerZones: zones, prior: checkpoint })
   assert.deepEqual(policy(migrated, a).options.aliases, [{ name: 'RunnerBinaryFleet' }])
   assert.deepEqual(policy(migrated, b).options.aliases, [])
   assert.deepEqual(migrated.find(resource => resource.name === 'RunnerBinary')!.options.aliases, [])
   assert.deepEqual(policy(migrated, a).inputs, original.inputs)
   assert.equal(policy(migrated, a).inputs!.location, a)
 
-  const repeated = runnerState(3, false, zones, migrated)
+  const repeated = runnerState(3, false, { runnerZones: zones, prior: migrated })
   assert.deepEqual(policy(repeated, a).options.aliases, [])
-  const withoutA = runnerState(2, false, zones, checkpoint)
+  const withoutA = runnerState(2, false, { runnerZones: zones, prior: checkpoint })
   assert.equal(policy(withoutA, a), undefined)
   assert.deepEqual(policy(withoutA, b).options.aliases, [])
   assert.equal(policy(withoutA, b).urn, policy(fresh, b).urn)

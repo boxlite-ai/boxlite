@@ -33,7 +33,7 @@ import type { Scope } from 'mstage/scope'
 import { windowFor } from './credential-window.ts'
 import { PULUMI_GROUP, TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
 import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
-import { componentTargets, deploymentComponents, type Components, type DeployedResource } from './components.ts'
+import { componentTargets, deploymentComponents, installedRunnerSelector, type Components, type DeployedResource } from './components.ts'
 
 /** What each intent is called while it runs, and which engine call performs it. */
 const NARRATION: Record<Intent, string> = {
@@ -258,54 +258,45 @@ export const pulumiDeploy = async ({
     })
   }
 
+  const readResources = async () => {
+    const { deployment } = await stack.exportStack()
+    if (components !== 'api' && deployment?.pending_operations?.some(({ resource }) =>
+      /::gcp:compute\/(?:instance:Instance::Runner|disk:Disk::RunnerData)(?:-runner-[0-9]+)?$/.test(resource.urn)
+    )) {
+      throw new PulumiDeployError('Reconcile pending runner VM or disk operations before selecting runner zones')
+    }
+    // A newly initialized Pulumi stack exports a manifest without a resources field.
+    if (deployment?.manifest && deployment.resources === undefined) return []
+    if (!Array.isArray(deployment?.resources)) throw new PulumiDeployError('Cannot read runner placement from stack state')
+    return deployment.resources
+  }
+  const programInput = {
+    app, stage, project, components, environment, readResources,
+    region: scope.region, zone: scope.zone, cwd: config.root,
+  }
   const stack: PulumiStack = await createStackWith({
     projectName: app,
     stackName: stage,
-    program: programWith({
-      app,
-      stage,
-      region: scope.region,
-      project,
-      zone: scope.zone,
-      // Read inside the inline program so an apply observes state under its stack lock.
-      readResources: async () => {
-        const { deployment } = await stack.exportStack()
-        if (deployment?.pending_operations?.some(({ resource }) =>
-          /::gcp:compute\/(?:instance:Instance::Runner|disk:Disk::RunnerData)(?:-runner-[0-9]+)?$/.test(resource.urn)
-        )) {
-          throw new PulumiDeployError('Reconcile pending runner VM or disk operations before selecting runner zones')
-        }
-        // A newly initialized Pulumi stack exports a manifest without a resources field.
-        if (deployment?.manifest && deployment.resources === undefined) return []
-        if (!Array.isArray(deployment?.resources)) throw new PulumiDeployError('Cannot read runner placement from stack state')
-        return deployment.resources
-      },
-      components,
-      environment,
-      cwd: config.root,
-    }),
-    /*
-     * The whole stage environment, not only the credentials and the passphrase.
-     * The engine spawns a provider plugin per provider, and those are the
-     * processes that read `CLOUDFLARE_API_TOKEN` — narrowing this to what the
-     * CLI itself needs would leave the DNS record unwritable.
-     */
+    program: async () => {
+      if (components === 'api+runner') return programWith(programInput)()
+      // Read once under the update lock for target validation, artifact selection and zone placement.
+      const resources = await readResources()
+      const current = { app, stage, environment, resources }
+      const currentTargets = componentTargets({ ...current, components })
+      if (!targets || currentTargets.length !== targets.length || currentTargets.some((urn, i) => targets[i] !== urn)) {
+        throw new Error('Scoped targets changed before execution; review the stage with --components api+runner')
+      }
+      const installedRunner = components === 'api' ? installedRunnerSelector(current) : undefined
+      return programWith({ ...programInput, installedRunner, readResources: async () => resources })()
+    },
     envVars: environment,
     backendUrl: `gs://${state.bucket}`,
     ...(components === 'api+runner' ? {} : { selectOnly: true }),
   })
 
-  // Exported state can contain secrets: inspect identities/labels only and never log the payload.
-  const targets =
-    components === 'api+runner'
-      ? undefined
-      : componentTargets({
-          components,
-          app,
-          stage,
-          environment,
-          resources: (await stack.exportStack()).deployment?.resources ?? [],
-        })
+  const targets: string[] | undefined = components === 'api+runner'
+    ? undefined
+    : componentTargets({ app, stage, environment, components, resources: (await stack.exportStack()).deployment?.resources ?? [] })
   if (targets) log(`pulumi targets: ${targets.join(', ')}`)
 
   // The provider's coordinates as stack configuration rather than as
