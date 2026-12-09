@@ -117,10 +117,11 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(updated.createdAt).toBeInstanceOf(Date)
     expect(updated.updatedAt).toBeInstanceOf(Date)
     expect(updated.getResultMetadata()).toBeNull()
-    // Completion handling runs once per unique transition: a callback that
-    // repeats the status the job already carried is a redelivery.
+    // CREATE_BOX callbacks dispatch the completion handler on every terminal
+    // callback — a redelivery re-runs the conditional effect writes, which
+    // no-op once they have landed. Other job types keep the transition gate.
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(
-      currentStatus !== newStatus && (newStatus === JobStatus.COMPLETED || newStatus === JobStatus.FAILED) ? 1 : 0,
+      newStatus === JobStatus.COMPLETED || newStatus === JobStatus.FAILED ? 1 : 0,
     )
   })
 
@@ -177,7 +178,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
   })
 
   it.each([JobStatus.COMPLETED, JobStatus.FAILED])(
-    'keeps the first completedAt and skips completion handling on an idempotent %s retry',
+    're-dispatches completion handling on an idempotent %s redelivery so failed effects are retried',
     async (status) => {
       const job = await insertJob(JobStatus.IN_PROGRESS, null, {
         errorMessage: 'original error',
@@ -188,9 +189,9 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
       await new Promise((resolve) => setTimeout(resolve, 5))
       const retry = await updateRunnerJobStatus(service, job.id, runnerId, status, 'new error', '{"new":true}')
 
-      // The retry still updates the row — the COALESCE bookkeeping applies and
-      // the runner's callback succeeds — but the completion was handled when
-      // the job first reached the terminal status.
+      // The redelivery re-runs the completion handler — whose Box writes are
+      // conditional and no-op once applied — so a first attempt that failed
+      // mid-effects is retried here. The COALESCE bookkeeping still applies.
       expect(first.errorMessage).toBe('original error')
       expect(first.getResultMetadata()).toEqual({ old: true })
       expect(retry.errorMessage).toBe('new error')
@@ -198,17 +199,25 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
       expect(retry.completedAt).toBeInstanceOf(Date)
       expect(retry.completedAt).toEqual(first.completedAt)
       expect(retry.version).toBe(3)
-      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
-      expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalledWith(retry)
+      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
+      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ id: job.id, status, errorMessage: 'original error' }),
+      )
+      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ id: job.id, status, errorMessage: 'new error' }),
+      )
     },
   )
 
-  // Two overlapping terminal callbacks must not both dispatch the completion:
-  // the first holds the row lock through its dispatch and commits; the second
-  // serializes at `previous`'s FOR UPDATE, reads the first one's committed
-  // status back (EvalPlanQual re-evaluates the row), and sees its own callback
-  // as a redelivery — while the row still updates, so both calls return it.
-  it('dispatches one completion when two callbacks race to the same terminal status', async () => {
+  // Two overlapping terminal callbacks both dispatch the completion handler:
+  // the first applies the Box effect; the second serializes at `previous`'s
+  // FOR UPDATE, reads the first one's committed status back (EvalPlanQual
+  // re-evaluates the row), and re-runs the handler — whose conditional writes
+  // no-op against the already-applied row. That second run is what retries a
+  // first attempt whose effect write failed. Both calls return the row.
+  it('lets both racing callbacks dispatch; the second application is an idempotent no-op', async () => {
     const job = await insertJob(JobStatus.IN_PROGRESS)
 
     const [first, second] = await Promise.all([
@@ -220,7 +229,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(second).toBeInstanceOf(Job)
     expect(first.status).toBe(JobStatus.COMPLETED)
     expect(second.status).toBe(JobStatus.COMPLETED)
-    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
       expect.objectContaining({ id: job.id, status: JobStatus.COMPLETED }),
     )

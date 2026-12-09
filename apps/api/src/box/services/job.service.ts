@@ -405,10 +405,16 @@ export class JobService {
     const updatedJob = Object.assign(Object.create(Job.prototype) as Job, returned)
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
-    // A callback repeating the status the job already carried is a redelivery,
-    // not a transition: its completion was handled when the job first reached
-    // it. The row still updates, so the runner's retry still succeeds.
-    if ((status === JobStatus.COMPLETED || status === JobStatus.FAILED) && previousStatus !== status) {
+    // CREATE_BOX completion effects (the Box recovery/STARTED write) are
+    // conditional writes, so re-running them on a callback redelivery is a
+    // harmless no-op when they already landed — and a self-healing retry when
+    // the first attempt failed before them. Swallowing the redelivery here
+    // would strand a box whose recovery write failed once. Other job types
+    // keep the transition gate (their handlers are not verified idempotent).
+    if (
+      (status === JobStatus.COMPLETED || status === JobStatus.FAILED) &&
+      (updatedJob.type === JobType.CREATE_BOX || previousStatus !== status)
+    ) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
         this.logger.error(`Error handling job completion for job ${jobId}:`, error)

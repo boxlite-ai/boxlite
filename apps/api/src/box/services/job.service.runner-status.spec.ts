@@ -133,7 +133,7 @@ describe('JobService.updateRunnerJobStatus', () => {
   // re-run, which is exactly what the locked pre-update status answers: the
   // retry's own `previous` read returns the committed status under the row
   // lock, so `previousStatus` equals the status it repeats.
-  it('skips the completion handler when a callback repeats an already-terminal status', async () => {
+  it('skips the completion handler when a non-CREATE_BOX callback repeats an already-terminal status', async () => {
     const storedJob = makeJob(JobStatus.COMPLETED)
     const retryRow = { ...makeJob(JobStatus.COMPLETED), version: 3, previousStatus: JobStatus.COMPLETED }
     const { jobRepository, jobStateHandlerService, service } = makeService([retryRow], storedJob)
@@ -210,5 +210,25 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(conflict.jobRepository.findOneBy).toHaveBeenCalledWith({ id: completedJob.id })
     expect(conflict.jobRepository.findOneBy).toHaveBeenCalledTimes(1)
     expect(conflict.jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+  })
+
+  it('re-dispatches CREATE_BOX completion on a repeated callback so failed effects are retried', async () => {
+    const retryRow = Object.assign(makeJob(JobStatus.COMPLETED), {
+      type: JobType.CREATE_BOX,
+      version: 3,
+      previousStatus: JobStatus.COMPLETED,
+    })
+    const { service, jobRepository, jobStateHandlerService } = makeService([retryRow], retryRow)
+
+    await updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.COMPLETED)
+
+    // The CREATE_BOX completion effects are conditional writes: re-running the
+    // handler on a redelivery is a harmless no-op when they already landed,
+    // and the retry that rescues a first attempt whose effect write failed.
+    expect(jobRepository.query).toHaveBeenCalledTimes(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: jobId, type: JobType.CREATE_BOX, status: JobStatus.COMPLETED }),
+    )
   })
 })
