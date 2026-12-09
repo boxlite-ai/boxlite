@@ -121,6 +121,7 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
       pending: false,
       autoResume: source.autoResume,
       autoStop: source.autoStop,
+      creationAdmission: source.creationAdmission,
       updatedAt: new Date('2026-12-09T00:00:00Z'),
     })
     // The projection must land before the runner notification: the LPUSH await

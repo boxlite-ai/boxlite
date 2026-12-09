@@ -74,6 +74,7 @@ describe('CheckpointService cache projection', () => {
       pending: true,
       autoResume: box.autoResume,
       autoStop: box.autoStop,
+      creationAdmission: box.creationAdmission,
       updatedAt: expect.any(Date),
     })
     // The snapshot must land before the runner is notified: a notification
