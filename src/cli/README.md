@@ -61,8 +61,8 @@ See the [App command reference](../../docs/reference/cli/app.md).
 
 ## GitHub CI (in development)
 
-`boxlite --context dev ci list` shows a page of JIT Boxes from the Dashboard CI inventory, newest first.
-It uses the same authenticated request as `boxlite api GET /ci/runners`.
+`boxlite --context dev ci list` lists the selected BoxLite organization’s JIT Boxes, newest first, from the same inventory as the Dashboard.
+It uses the authentication of `boxlite api` and the context URL and path prefix of `boxlite ci connect`.
 Each row includes the runner name, Box ID, assigned `owner/repo:run_id`, Box state and creation time.
 Unassigned runs show `—` in the table and `null` in JSON or YAML.
 

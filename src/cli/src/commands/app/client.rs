@@ -3,7 +3,7 @@
 mod tests;
 
 use anyhow::{Context as _, Result, bail};
-use boxlite::BoxliteRuntime;
+use boxlite::{BoxliteRestOptions, BoxliteRuntime};
 use reqwest::{Client, Method, RequestBuilder, Response};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
@@ -25,6 +25,29 @@ pub struct Api {
 
 impl Api {
     pub async fn connect(global: &GlobalFlags, link: Option<&Link>) -> Result<Self> {
+        Self::connect_with_base(global, link, async |options| {
+            let mut base = Url::parse(&options.url)?;
+            let org = match options.path_prefix.as_deref().filter(|s| !s.is_empty()) {
+                Some(org) => org.to_owned(),
+                None if global.path_prefix.is_none() => BoxliteRuntime::rest(options)?
+                    .auth()?
+                    .whoami()
+                    .await?
+                    .path_prefix
+                    .context("select an organization with --path-prefix")?,
+                None => bail!("select an organization with --path-prefix"),
+            };
+            Self::append(&mut base, &["v1", &org])?;
+            Ok(base)
+        })
+        .await
+    }
+
+    pub(crate) async fn connect_with_base(
+        global: &GlobalFlags,
+        link: Option<&Link>,
+        context_base: impl AsyncFnOnce(BoxliteRestOptions) -> Result<Url>,
+    ) -> Result<Self> {
         let selected = global.selected_context.as_ref();
         let profile = selected.and_then(|s| s.profile.clone());
         if selected.is_some_and(|s| s.name == EMBEDDED_CONTEXT) && profile.is_none() {
@@ -72,19 +95,7 @@ impl Api {
                 .get_token()
                 .await?
                 .token;
-            let mut base = Url::parse(&options.url)?;
-            let org = match options.path_prefix.as_deref().filter(|s| !s.is_empty()) {
-                Some(org) => org.to_owned(),
-                None if global.path_prefix.is_none() => BoxliteRuntime::rest(options)?
-                    .auth()?
-                    .whoami()
-                    .await?
-                    .path_prefix
-                    .context("select an organization with --path-prefix")?,
-                None => bail!("select an organization with --path-prefix"),
-            };
-            Self::append(&mut base, &["v1", &org])?;
-            (base, token)
+            (context_base(options).await?, token)
         } else {
             if global.path_prefix.is_some() {
                 bail!("--path-prefix requires a platform endpoint");

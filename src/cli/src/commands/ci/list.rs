@@ -69,7 +69,8 @@ fn display_created(created: &Option<DateTime<Utc>>) -> String {
 }
 
 pub(super) async fn execute(args: ListArgs, global: &GlobalFlags) -> anyhow::Result<()> {
-    let api = Api::connect(global, None).await?;
+    let api =
+        Api::connect_with_base(global, None, async |options| super::context_base(&options)).await?;
     let request = api
         .request(Method::GET, &["ci", "runners"])?
         .query(&[("page", args.page), ("limit", u32::from(args.limit))]);
