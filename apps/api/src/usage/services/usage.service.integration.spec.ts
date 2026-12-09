@@ -504,6 +504,22 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
     expect(await outboxes.count()).toBe(0)
   })
 
+  it('voids a stray period on an unadmitted Box at roll-over, before the archive can export it', async () => {
+    // The drift pass only sees an unadmitted Box while its stray period is
+    // still open; the roll-over closes anything older than a day and reopens
+    // only what the Box bills for. Closing the stray would hand it to the
+    // archive pass and the export outbox.
+    await insertBox({ id: 'usage-void', state: BoxState.STARTED, creationAdmission: 'pending' })
+    await openPeriod({ boxId: 'usage-void', startAt: new Date(Date.now() - DAY_MS - 60_000) })
+
+    const service = serviceForPersistedBox(true)
+    await service.closeAndReopenUsagePeriods()
+    await service.archiveUsagePeriods()
+
+    expect(await periods.count({ where: { boxId: 'usage-void' } })).toBe(0)
+    expect(await outboxes.count()).toBe(0)
+  })
+
   it('leaves the export outbox empty when export is on and the drift pass voids an unadmitted period', async () => {
     // Export on changes the archive transaction from delete to archive+enqueue;
     // a voided period never reaches it because its rows are gone, not closed.

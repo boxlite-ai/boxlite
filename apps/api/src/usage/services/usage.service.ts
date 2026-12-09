@@ -359,6 +359,14 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
                   return
                 }
 
+                // An unadmitted Box bills nothing: its stray period is voided
+                // outright, because a closed row would be archived and exported
+                // while the drift pass only ever sees it while still open.
+                if (box && !isBoxCommerciallyAdmitted(box)) {
+                  await transactionalEntityManager.remove(currentUsagePeriod)
+                  return
+                }
+
                 const closeTime = new Date()
                 currentUsagePeriod.endAt = closeTime
                 await transactionalEntityManager.save(currentUsagePeriod)
