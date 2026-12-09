@@ -478,6 +478,7 @@ REST uploads reject `overwrite: false` without sending data to the server
 `followSymlinks`.
 
 ```typescript
+import { once } from "node:events";
 import { createReadStream } from "node:fs";
 import { SimpleBox } from "@boxlite-ai/boxlite";
 
@@ -485,7 +486,9 @@ await using box = new SimpleBox({ image: "alpine:latest" });
 await box.copyInStream(createReadStream("payload.tar"), "/root");
 
 for await (const chunk of box.copyOutStream("/root/payload.txt")) {
-  process.stdout.write(chunk);
+  if (!process.stdout.write(chunk)) {
+    await once(process.stdout, "drain");
+  }
 }
 ```
 

@@ -6,7 +6,7 @@ use boxlite::BoxliteError;
 use boxlite_shared::BoxByteStream;
 use futures::StreamExt;
 use napi::bindgen_prelude::Buffer;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Barrier, Notify, oneshot};
 
 use super::{COPY_IN_CHANNEL_CAPACITY, JsCopyInWriter, JsCopyOutStream};
 
@@ -171,6 +171,90 @@ async fn copy_in_writer_abort_and_drop_never_signal_clean_eof_on_empty_channel()
             }
             assert_eq!(outcome_rx.await.unwrap(), Ok(io::ErrorKind::BrokenPipe));
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_in_writer_cancel_before_close_and_poll_race_never_produce_clean_eof() {
+    // 1. Cancel before consumer polls (and before close()): must yield BrokenPipe, never clean EOF.
+    for prefill in [false, true] {
+        let release = Arc::new(Notify::new());
+        let release_clone = Arc::clone(&release);
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let writer = Arc::new(JsCopyInWriter::from_consumer(
+            move |mut stream| async move {
+                release_clone.notified().await;
+                let mut saw_abort = None;
+                while let Some(item) = stream.next().await {
+                    if let Err(err) = item {
+                        saw_abort = Some(err.kind());
+                    }
+                }
+                let _ = outcome_tx.send(saw_abort);
+                Ok(())
+            },
+        ));
+
+        if prefill {
+            writer
+                .write(Buffer::from(b"buffered".to_vec()))
+                .await
+                .unwrap();
+        }
+
+        let abort_writer = Arc::clone(&writer);
+        let abort_task = tokio::spawn(async move { abort_writer.abort().await });
+        // Wait until terminate_open transitions state to Terminated before releasing consumer or calling close().
+        while writer.write(Buffer::from(Vec::new())).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let close_err = writer.close().await.unwrap_err();
+        assert!(
+            close_err.reason.contains("invalid state"),
+            "unexpected close error after abort: {close_err}"
+        );
+        release.notify_one();
+        abort_task.await.unwrap().unwrap();
+
+        assert_eq!(
+            outcome_rx.await.unwrap(),
+            Some(io::ErrorKind::BrokenPipe),
+            "cancelled copy-in stream (prefill={prefill}) must not terminate as clean EOF"
+        );
+    }
+
+    // 2. Concurrent poll/abort race right after reading a chunk (empty channel re-entry into select!).
+    for _ in 0..2000 {
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_c = Arc::clone(&barrier);
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let writer = JsCopyInWriter::from_consumer(move |mut stream| async move {
+            let first = stream
+                .next()
+                .await
+                .expect("expected initial chunk")
+                .unwrap();
+            assert_eq!(first, b"chunk");
+            barrier_c.wait().await;
+            let mut saw_abort = None;
+            while let Some(item) = stream.next().await {
+                if let Err(err) = item {
+                    saw_abort = Some(err.kind());
+                }
+            }
+            let _ = outcome_tx.send(saw_abort);
+            Ok(())
+        });
+
+        writer.write(Buffer::from(b"chunk".to_vec())).await.unwrap();
+        barrier.wait().await;
+        writer.abort().await.unwrap();
+
+        assert_eq!(
+            outcome_rx.await.unwrap(),
+            Some(io::ErrorKind::BrokenPipe),
+            "raced abort must yield BrokenPipe instead of clean EOF"
+        );
     }
 }
 

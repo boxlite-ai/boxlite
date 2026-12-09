@@ -353,6 +353,7 @@ payload on disk or in memory. `SimpleBox.copyInStream()` accepts Node.js
 stream in `finally` on EOF, early `break`, or error.
 
 ```typescript
+import { once } from "node:events";
 import { createReadStream, createWriteStream } from "node:fs";
 import { SimpleBox } from "@boxlite-ai/boxlite";
 
@@ -366,7 +367,9 @@ await box.copyInStream(createReadStream("archive.tar"), "/root", {
 // Download /root/output as a tar stream
 const out = createWriteStream("output.tar");
 for await (const chunk of box.copyOutStream("/root/output")) {
-  out.write(chunk);
+  if (!out.write(chunk)) {
+    await once(out, "drain");
+  }
 }
 out.end();
 ```
