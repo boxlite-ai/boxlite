@@ -27,17 +27,6 @@ const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 const DEFAULT_STALE_TIMEOUT_MINUTES = 10
 
-/**
- * The startup `GET /jobs?status=IN_PROGRESS` listing is the recovery replay's
- * data source, and the replay must never see a direct dispatch whose POST may
- * still be in flight: listing it would let `Recover` claim the job before the
- * intake answers, and the secret-bearing recovery path would then fail a
- * healthy create. A dispatch always resolves within its 10-second HTTP
- * timeout, so rows younger than this window cannot have come from a previous
- * runner process — the listing skips them.
- */
-export const RECOVERY_LISTING_MIN_AGE_MS = 120_000
-
 @Injectable()
 export class JobService {
   private readonly logger = new Logger(JobService.name)
@@ -90,6 +79,9 @@ export class JobService {
       if (options.direct) {
         job.startedAt = now
         job.updatedAt = now
+        // IN_PROGRESS at insert, but invisible to the startup recovery listing
+        // until the dispatch resolves; see directDispatching on the entity.
+        job.directDispatching = true
       }
 
       await repo.insert(job)
@@ -159,6 +151,7 @@ export class JobService {
       `UPDATE job AS j
        SET status='PENDING',
            "startedAt"=NULL,
+           "directDispatching"=false,
            "updatedAt"=$3,
            version=j.version+1
        WHERE j.id=$1
@@ -168,6 +161,27 @@ export class JobService {
       [jobId, runnerId, new Date()],
     )) as [Job[], number]
     return rows.length > 0
+  }
+
+  /**
+   * Returns a dispatched CREATE_BOX to ordinary claimed semantics once the
+   * intake has answered 202 (or the outcome stayed ambiguous): the row leaves
+   * the direct dispatching state, so a runner restart replays it like any
+   * other IN_PROGRESS job. Fails silently — the stale sweep or the terminal
+   * callback still owns a row that changed underneath us.
+   */
+  async markDirectCreateAccepted(jobId: string, runnerId: string): Promise<void> {
+    await this.jobRepository.query(
+      `UPDATE job AS j
+       SET "directDispatching"=false,
+           "updatedAt"=$3,
+           version=j.version+1
+       WHERE j.id=$1
+         AND j."runnerId"=$2
+         AND j.status='IN_PROGRESS'
+         AND j."directDispatching"=true`,
+      [jobId, runnerId, new Date()],
+    )
   }
 
   async findOne(jobId: string): Promise<Job | null> {
@@ -499,16 +513,18 @@ export class JobService {
     afterId?: string,
   ): Promise<PaginatedList<JobDto>> {
     // IN_PROGRESS is only listed for the startup recovery replay (the poll
-    // claims through PENDING). A freshly inserted direct dispatch must stay
-    // invisible until its POST resolves, or the replay would race the intake;
-    // see RECOVERY_LISTING_MIN_AGE_MS.
+    // claims through PENDING). A direct dispatch whose POST may still be in
+    // flight stays invisible to it: claiming such a row would race the intake,
+    // and the secret-bearing recovery path would fail a healthy create. Every
+    // dispatch exit clears directDispatching, so a claimed row of any type —
+    // however fresh — replays normally after a restart.
     const recoveryListing = status === JobStatus.IN_PROGRESS
     const [jobs, total] = await this.jobRepository.findAndCount({
       where: {
         runnerId,
         ...(status && { status }),
         ...(afterId && { id: MoreThan(afterId) }),
-        ...(recoveryListing && { updatedAt: LessThan(new Date(Date.now() - RECOVERY_LISTING_MIN_AGE_MS)) }),
+        ...(recoveryListing && { directDispatching: false }),
       },
       order: afterId ? { id: 'ASC' } : { createdAt: 'DESC' },
       skip: afterId ? 0 : (page - 1) * limit,

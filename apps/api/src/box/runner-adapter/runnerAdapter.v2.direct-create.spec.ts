@@ -40,6 +40,7 @@ function makeAdapter(
     notifyRunner: jest.fn().mockResolvedValue(undefined),
     updateJobStatus: jest.fn().mockResolvedValue(job),
     failJobWithoutCompletion: jest.fn().mockResolvedValue(job),
+    markDirectCreateAccepted: jest.fn().mockResolvedValue(undefined),
     updateRunnerJobStatus: jest.fn(),
     pollJobs: jest.fn(),
     requeueDirectCreateJob: jest.fn().mockResolvedValue(true),
@@ -117,8 +118,10 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
       expect.objectContaining({
         headers: { Authorization: 'Bearer runner-api-key' },
         timeout: expect.any(Number),
+        maxRedirects: 0,
       }),
     )
+    expect(jobService.markDirectCreateAccepted).toHaveBeenCalledWith(jobId, 'runner-1')
     expect(post.mock.calls[0][1]).toEqual(
       expect.objectContaining({
         id: jobId,
@@ -182,6 +185,8 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(jobService.requeueDirectCreateJob).toHaveBeenCalledWith(jobId, 'runner-1')
     expect(jobService.notifyRunner).toHaveBeenCalledWith('runner-1', jobId)
     expect(jobService.failJobWithoutCompletion).not.toHaveBeenCalled()
+    // The requeue itself clears the direct-dispatching state.
+    expect(jobService.markDirectCreateAccepted).not.toHaveBeenCalled()
     expect(warn).toHaveBeenCalledWith(
       expect.objectContaining({
         event: 'box.direct_create_fallback',
@@ -207,6 +212,9 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).resolves.toBeUndefined()
 
     expect(job.status).toBe(JobStatus.IN_PROGRESS)
+    // Ambiguous outcomes still leave the direct-dispatching state: a restart
+    // replays the row like any other IN_PROGRESS job.
+    expect(jobService.markDirectCreateAccepted).toHaveBeenCalledWith(jobId, 'runner-1')
     expect(jobService.notifyRunner).not.toHaveBeenCalled()
     expect(jobService.failJobWithoutCompletion).not.toHaveBeenCalled()
     expect(jobService.updateRunnerJobStatus).not.toHaveBeenCalled()
@@ -324,13 +332,15 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     const error = (await adapter.createBox({ id: 'box-1' } as any, 'alpine').catch((e: unknown) => e)) as Error
 
     // The error reaches the tenant-visible box error reason, so it carries no
-    // internal identifiers; the cause keeps the details for the server logs.
+    // internal identifiers; the cause stays a plain Error for the same reason.
     expect(error.message).toBe('Direct CREATE_BOX dispatch rejected by the runner')
     expect(error.message).not.toContain(jobId)
     expect((error.cause as Error).message).toBe('Runner returned HTTP 200')
+    expect((error.cause as any).config).toBeUndefined()
     // The job is FAILED without completion handling, so the sync loop's catch
     // stays the single writer of the Box error state and its lock.
     expect(jobService.failJobWithoutCompletion).toHaveBeenCalledWith(jobId, 'Runner returned HTTP 200')
+    expect(jobService.markDirectCreateAccepted).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -352,6 +362,15 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
       }),
       /HTTP 401/,
     ],
+    [
+      'HTTP 302 redirect (never followed)',
+      Object.assign(new Error('Response with status code 302'), {
+        isAxiosError: true,
+        code: 'ERR_BAD_RESPONSE',
+        response: { status: 302 },
+      }),
+      /HTTP 302/,
+    ],
   ])('fails the unaccepted job without completion handling on %s', async (_label, failure, expected) => {
     const { adapter, jobService } = makeAdapter()
     await initDirectRunner(adapter)
@@ -365,6 +384,7 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(jobService.failJobWithoutCompletion.mock.calls[0][0]).toBe(jobId)
     expect(jobService.failJobWithoutCompletion.mock.calls[0][1]).toMatch(expected)
     expect(jobService.updateJobStatus).not.toHaveBeenCalled()
+    expect(jobService.markDirectCreateAccepted).not.toHaveBeenCalled()
     expect(jobService.notifyRunner).not.toHaveBeenCalled()
   })
 
@@ -427,6 +447,7 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(jobService.failJobWithoutCompletion).not.toHaveBeenCalled()
     expect(jobService.requeueDirectCreateJob).not.toHaveBeenCalled()
     expect(jobService.notifyRunner).not.toHaveBeenCalled()
+    expect(jobService.markDirectCreateAccepted).toHaveBeenCalledWith(jobId, 'runner-1')
     expect(warn).toHaveBeenCalledWith(
       expect.objectContaining({
         event: 'box.direct_create_unknown',
@@ -450,6 +471,7 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
 
     await expect(adapter.createBox({ id: 'box-1' } as any, 'alpine')).resolves.toBeUndefined()
 
+    expect(jobService.markDirectCreateAccepted).toHaveBeenCalledWith(jobId, 'runner-1')
     expect(jobService.failJobWithoutCompletion).not.toHaveBeenCalled()
     expect(jobService.updateRunnerJobStatus).not.toHaveBeenCalled()
     expect(jobService.requeueDirectCreateJob).not.toHaveBeenCalled()

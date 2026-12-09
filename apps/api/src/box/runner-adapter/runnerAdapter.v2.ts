@@ -238,28 +238,39 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   }
 
   /**
-   * Posts a fresh CREATE_BOX to the runner. A rejection the runner answered — a
-   * status other than 202, 404, and 503 — marks the job FAILED through the same
-   * transactional transition guard as normal completion handling, which frees
-   * the box's incomplete-job slot at once; the Box error transition is left
-   * entirely to the sync loop's catch, and the error thrown to the caller
-   * carries no internal identifiers because the box error reason is
-   * tenant-visible. If persisting the FAILED row itself fails, the job stays
-   * IN_PROGRESS and this method resolves, leaving convergence to the callback
-   * or the stale-job sweep instead of writing a Box ERROR with no job to
-   * converge it. A fallback failure — the connection never established, a
-   * failed TLS handshake or certificate verification, or the runner answering
-   * 404 or 503 — provably left no intake behind: the job returns to PENDING for
-   * the long-poll chain. A timeout, reset, or gateway 502/504 after the request
+   * Posts a fresh CREATE_BOX to the runner. A rejection the runner itself
+   * answered — a status other than 202, 404, 502, 503, and 504 — marks the job
+   * FAILED through the same transactional transition guard as normal
+   * completion handling, which frees the box's incomplete-job slot at once;
+   * the Box error transition is left entirely to the sync loop's catch, and
+   * the error thrown to the caller carries neither internal identifiers nor
+   * the raw AxiosError, because the box error reason is tenant-visible. If
+   * persisting the FAILED row itself fails, the job stays IN_PROGRESS and this
+   * method resolves, leaving convergence to the callback or the stale-job
+   * sweep instead of writing a Box ERROR with no job to converge it. A
+   * fallback failure — the connection never established, a failed TLS
+   * handshake or certificate verification, or the runner answering 404 or 503
+   * — provably left no intake behind: the job returns to PENDING for the
+   * long-poll chain. A timeout, reset, or gateway 502/504 after the request
    * left this process is ambiguous — the runner may already be executing, and
    * the polled path does not deduplicate by job ID — so the job stays
    * IN_PROGRESS for the stale-job sweep or runner recovery and this method
    * resolves without failing the Box, which then advances to CREATING and
-   * converges through the callback or the sweep.
+   * converges through the callback or the sweep. In every non-rejected
+   * outcome the row leaves the direct-dispatching state, so a runner restart
+   * replays it like any other IN_PROGRESS job.
    */
   private async dispatchDirectCreate(job: Job): Promise<void> {
     const outcome = await this.postDirectCreate(job)
-    if (outcome.kind === 'accepted') return
+    if (outcome.kind === 'accepted') {
+      // The intake owns the job now: back to ordinary claimed semantics, so a
+      // restart replays it normally. A row that changed underneath us — the
+      // sweep won — stays owned by the sweep.
+      await this.jobService.markDirectCreateAccepted(job.id, this.runner.id).catch((error) => {
+        this.logger.warn(`Could not clear direct-dispatching on accepted job ${job.id}: ${error}`)
+      })
+      return
+    }
     if (outcome.kind === 'fallback') {
       const requeued = await this.jobService
         .requeueDirectCreateJob(job.id, this.runner.id)
@@ -331,13 +342,21 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         )
         return
       }
-      throw new Error('Direct CREATE_BOX dispatch rejected by the runner', { cause: outcome.cause })
+      // The message alone reaches the logs and the cause stays a plain Error:
+      // a raw AxiosError cause would let a future serializer expand
+      // cause.config with the runner Authorization header and the job payload.
+      throw new Error('Direct CREATE_BOX dispatch rejected by the runner', { cause: new Error(outcome.message) })
     }
     // Ambiguous outcome: the runner may already be executing the job, so it
     // must stay IN_PROGRESS and neither the job nor the Box is failed here.
-    // Only safe scalars are logged: the raw AxiosError would carry the runner
-    // Authorization header and the serialized job payload with its secrets.
+    // It still leaves the direct-dispatching state — a restart replays it like
+    // any other IN_PROGRESS job. Only safe scalars are logged: the raw
+    // AxiosError would carry the runner Authorization header and the
+    // serialized job payload with its secrets.
     const axiosCause = axios.isAxiosError(outcome.cause) ? outcome.cause : undefined
+    await this.jobService.markDirectCreateAccepted(job.id, this.runner.id).catch((error) => {
+      this.logger.warn(`Could not clear direct-dispatching on ambiguous job ${job.id}: ${error}`)
+    })
     this.logger.warn(
       {
         event: 'box.direct_create_unknown',

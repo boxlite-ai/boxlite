@@ -1982,11 +1982,12 @@ job type, checkpoint recovery, unsupported runners, and the disabled configurati
 `PENDING` insertion, Redis notification and long-poll claiming.
 
 The direct POST is not retried by the API. A rejection the runner itself answered — a
-status other than 202, 404, and 503 — marks the job FAILED under the same transactional
-transition guard as completion handling, which frees the box's incomplete-job slot at once
-so the create can be retried; the Box error state is written exactly once, by the sync
-loop's catch, and the error that reaches the tenant-visible box error reason carries no
-internal identifiers. If persisting the FAILED row itself fails, the job stays
+status other than 202, 404, 502, 503, and 504 — marks the job FAILED under the same
+transactional transition guard as completion handling, which frees the box's incomplete-job
+slot at once so the create can be retried; the Box error state is written exactly once, by
+the sync loop's catch, and the error that reaches the tenant-visible box error reason
+carries neither internal identifiers nor the raw AxiosError. If persisting the FAILED row
+itself fails, the job stays
 `IN_PROGRESS` and the create call resolves, leaving convergence to the callback or the
 stale-job sweep. A failure that provably left no intake behind — a connection that was
 never established
@@ -2002,11 +2003,12 @@ create call does not fail the Box. A running runner deduplicates repeats by job 
 re-sends only an unconfirmed terminal callback without repeating native Create; that
 cache is process-local and bounded, and the startup `IN_PROGRESS` replay registers
 through the same cache, so a restart can never re-execute a job the intake accepted.
-The replay's `GET /jobs?status=IN_PROGRESS` listing also skips rows younger than two
-minutes: a dispatch always resolves within its 10-second HTTP timeout, so a brand-new
-`IN_PROGRESS` row could still have its POST in flight, and replaying it would race the
-intake — most visibly failing a healthy secret-bearing create through the recovery
-secret path.
+The dispatch itself stays out of the replay's way: a direct row is inserted with the
+internal `directDispatching` flag set, `GET /jobs?status=IN_PROGRESS` (the replay's
+only data source) excludes flagged rows, and every dispatch exit clears the flag — the
+intake's 202, an ambiguous outcome, the fallback requeue in the same UPDATE as
+`PENDING`. A claimed row of any type replays normally after a restart, however fresh
+it is, and the stale-job sweep still covers every `IN_PROGRESS` row.
 Turning the switch off affects only new jobs. The job completes through the same
 callback as polled work, so completion handling and recovery are unchanged.
 

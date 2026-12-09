@@ -81,28 +81,41 @@ describe('JobService rejected direct job failure', () => {
 })
 
 describe('JobService recovery listing', () => {
-  it('lists IN_PROGRESS jobs only once they are old enough for startup replay', async () => {
+  it('excludes direct-dispatching rows from the IN_PROGRESS startup listing', async () => {
     const findAndCount = jest.fn().mockResolvedValue([[], 0])
     const service = new JobService({ findAndCount } as any, {} as any, {} as any, {} as any)
-    const before = Date.now()
 
     await service.findJobsForRunner('runner-1', JobStatus.IN_PROGRESS)
 
-    const where = findAndCount.mock.calls[0][0].where
-    const listingAge = (where.updatedAt as { value: Date }).value.getTime()
-    // A dispatch resolves within its 10-second HTTP timeout, so anything newer
-    // could still have its POST in flight and must not be replayed.
-    expect(listingAge).toBeLessThanOrEqual(before - 100_000)
-    expect(listingAge).toBeGreaterThan(before - 400_000)
+    // A claimed row of any type replays normally after a restart, however
+    // fresh; only a dispatch whose POST may still be in flight stays hidden.
+    expect(findAndCount.mock.calls[0][0].where.directDispatching).toBe(false)
+    expect(findAndCount.mock.calls[0][0].where.updatedAt).toBeUndefined()
   })
 
-  it('lists other statuses without an age floor', async () => {
+  it('lists other statuses without the direct-dispatching exclusion', async () => {
     const findAndCount = jest.fn().mockResolvedValue([[], 0])
     const service = new JobService({ findAndCount } as any, {} as any, {} as any, {} as any)
 
     await service.findJobsForRunner('runner-1', JobStatus.PENDING)
 
-    expect(findAndCount.mock.calls[0][0].where.updatedAt).toBeUndefined()
+    expect(findAndCount.mock.calls[0][0].where.directDispatching).toBeUndefined()
+  })
+})
+
+describe('JobService direct dispatch state', () => {
+  it('clears direct-dispatching only on the matching dispatching row', async () => {
+    const query = jest.fn().mockResolvedValue([[], 0])
+    const service = new JobService({ query } as any, {} as any, {} as any, {} as any)
+
+    await service.markDirectCreateAccepted('job-1', 'runner-1')
+
+    const [sql, params] = query.mock.calls[0]
+    expect(sql).toContain('"directDispatching"=false')
+    expect(sql).toContain("j.status='IN_PROGRESS'")
+    expect(sql).toContain('j."directDispatching"=true')
+    expect(params[0]).toBe('job-1')
+    expect(params[1]).toBe('runner-1')
   })
 })
 
@@ -124,6 +137,7 @@ describe('JobService direct CREATE_BOX creation', () => {
     expect(insert).toHaveBeenCalledTimes(1)
     expect(insert).toHaveBeenCalledWith(job)
     expect(job.status).toBe(JobStatus.IN_PROGRESS)
+    expect(job.directDispatching).toBe(true)
     expect(job.startedAt).toBeInstanceOf(Date)
     expect(job.updatedAt).toEqual(job.startedAt)
     expect(job.getPayload()).toEqual({ image: 'alpine' })
@@ -143,6 +157,7 @@ describe('JobService direct CREATE_BOX requeue', () => {
     const sql = query.mock.calls[0][0] as string
     expect(sql).toContain("status='PENDING'")
     expect(sql).toContain('"startedAt"=NULL')
+    expect(sql).toContain('"directDispatching"=false')
     expect(sql).toContain("j.status='IN_PROGRESS'")
     expect(sql).toContain('j."runnerId"=$2')
   })

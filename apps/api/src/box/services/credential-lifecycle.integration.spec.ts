@@ -351,8 +351,14 @@ import { BoxEvents } from '../constants/box-events.constants'
         }),
       )
       expect(JSON.parse(dispatchedJob.payload).secretCredential).toBeDefined()
+      // The intake answered 202, so the row left the direct-dispatching state:
+      // a restart replays it like any other claimed IN_PROGRESS job.
       expect(await db.getRepository(Job).findOneByOrFail({ id: dispatchedJob.id })).toEqual(
-        expect.objectContaining({ status: JobStatus.IN_PROGRESS, startedAt: expect.any(Date) }),
+        expect.objectContaining({
+          status: JobStatus.IN_PROGRESS,
+          startedAt: expect.any(Date),
+          directDispatching: false,
+        }),
       )
       expect(lpush).not.toHaveBeenCalled()
     } finally {
@@ -401,11 +407,12 @@ import { BoxEvents } from '../constants/box-events.constants'
       (_request, response) => response.writeHead(503).end(),
       async (adapter, lpush) => {
         // The Runner refuses new work without registering the job, so the create
-        // resolves and the long-poll chain takes the job over.
+        // resolves and the long-poll chain takes the job over. The requeue
+        // clears the direct-dispatching state along with the PENDING CAS.
         await expect(adapter.createBox(box, 'base')).resolves.toBeUndefined()
 
         expect(await db.getRepository(Job).findOneByOrFail({ resourceId: box.id })).toEqual(
-          expect.objectContaining({ status: JobStatus.PENDING, startedAt: null }),
+          expect.objectContaining({ status: JobStatus.PENDING, startedAt: null, directDispatching: false }),
         )
         expect(lpush).toHaveBeenCalledTimes(1)
       },
@@ -444,8 +451,15 @@ import { BoxEvents } from '../constants/box-events.constants'
       async (adapter, lpush) => {
         await expect(adapter.createBox(box, 'base')).resolves.toBeUndefined()
 
+        // The runner may already be executing: the row stays IN_PROGRESS but
+        // leaves the direct-dispatching state, so a restart replays it.
         expect(await db.getRepository(Job).findOneByOrFail({ resourceId: box.id })).toEqual(
-          expect.objectContaining({ status: JobStatus.IN_PROGRESS, startedAt: expect.any(Date), completedAt: null }),
+          expect.objectContaining({
+            status: JobStatus.IN_PROGRESS,
+            startedAt: expect.any(Date),
+            completedAt: null,
+            directDispatching: false,
+          }),
         )
         expect(lpush).not.toHaveBeenCalled()
       },

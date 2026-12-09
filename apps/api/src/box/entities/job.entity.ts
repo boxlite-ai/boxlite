@@ -86,6 +86,18 @@ export class Job {
   })
   errorMessage: string | null
 
+  /**
+   * A direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST
+   * resolves. While true, the row stays invisible to the startup recovery
+   * listing, so the replay can never claim a job whose dispatch the intake
+   * may not have answered yet. Every exit from the dispatch clears it: the
+   * intake's 202 and ambiguous outcomes on the adapter side, the fallback
+   * requeue in the same UPDATE as PENDING, and the stale sweep or a terminal
+   * callback for everything else. Polled jobs never set it.
+   */
+  @Column({ type: 'boolean', default: false })
+  directDispatching: boolean = false
+
   @Column({
     nullable: true,
     type: 'timestamp with time zone',
