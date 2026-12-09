@@ -90,10 +90,11 @@ export class Job {
    * A direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST
    * resolves. While true, the row stays invisible to the startup recovery
    * listing, so the replay can never claim a job whose dispatch the intake
-   * may not have answered yet. Every exit from the dispatch clears it: the
-   * intake's 202 and ambiguous outcomes on the adapter side, the fallback
-   * requeue in the same UPDATE as PENDING, and the stale sweep or a terminal
-   * callback for everything else. Polled jobs never set it.
+   * may not have answered yet. Only the adapter clears it, when the dispatch
+   * resolves: the intake's 202, an ambiguous outcome, or the fallback requeue
+   * in the same UPDATE as PENDING. A row that leaves IN_PROGRESS another way
+   * keeps the flag, which is harmless because the listing only filters
+   * IN_PROGRESS rows. Polled jobs never set it.
    */
   @Column({ type: 'boolean', default: false })
   directDispatching = false

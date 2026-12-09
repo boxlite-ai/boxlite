@@ -522,10 +522,10 @@ export class JobService {
     //
     // Accepted trade-off: the replay lists once per runner process, so a scan
     // that runs while the flag is still set skips that row for good. It takes
-    // a runner replaced inside the dispatch window (at most the 10s POST
-    // timeout), or a flag that never clears because the API process died
-    // before the dispatch exit or the clearing UPDATE failed. The job then
-    // converges through the callback or the stale-job sweep instead of a
+    // a runner replaced inside the dispatch window (the 10s POST timeout plus
+    // the clearing UPDATE), or a flag that never clears because the API
+    // process died before the dispatch exit or that UPDATE failed. The job
+    // then converges through the callback or the stale-job sweep instead of a
     // replay.
     const recoveryListing = status === JobStatus.IN_PROGRESS
     const [jobs, total] = await this.jobRepository.findAndCount({

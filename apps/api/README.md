@@ -2010,10 +2010,10 @@ intake's 202, an ambiguous outcome, the fallback requeue in the same UPDATE as
 `PENDING`. Once the dispatch has resolved, the row replays normally after a restart,
 however fresh it is, and the stale-job sweep still covers every `IN_PROGRESS` row.
 The replay lists once per runner process, which is the accepted trade-off: a runner
-that starts while a dispatch is still unresolved — at most the 10s request timeout, or
-for good when the API process dies before the dispatch exit or the clearing UPDATE
-fails — never replays that row, which then converges through the callback or the
-sweep.
+that starts while a dispatch is still unresolved — the 10s request timeout plus the
+clearing UPDATE, or for good when the API process dies before the dispatch exit or
+that UPDATE fails — never replays that row, which then converges through the
+callback or the sweep.
 Turning the switch off affects only new jobs. The job completes through the same
 callback as polled work, so completion handling and recovery are unchanged.
 
