@@ -10,6 +10,7 @@ import { Redis } from 'ioredis'
 import { DataSource } from 'typeorm'
 import {
   BOX_LOOKUP_CACHE_TTL_MS,
+  SNAPSHOT_WATERMARK_TTL_MS,
   boxLookupCacheKeyByAuthToken,
   boxLookupCacheKeyById,
   boxLookupCacheKeyByName,
@@ -38,19 +39,38 @@ type InvalidateBoxLookupCacheArgs = Omit<ExecAdmissionSnapshot, 'updatedAt'> & {
 // which must not lower the stored watermark and reopen the door for a stale
 // ready write. Equal timestamps (clock artifacts from rows written before the
 // monotonic stamp) conservatively keep the non-ready projection.
+//
+// The ordering fence outlives the projection: KEYS[2] holds the last accepted
+// timestamp for an hour, while the projection (KEYS[1]) expires after the
+// admission TTL. When the projection is gone (TTL expiry or fail-closed DEL),
+// the watermark still rejects delayed stale write-throughs; while it exists,
+// its stamp always equals the stored projection's (both keys are written in
+// the same atomic script), so the cheap path compares against the projection
+// directly and never reads KEYS[2].
 const WRITE_EXEC_SNAPSHOT = `
 local incoming = cjson.decode(ARGV[1])
 local current = redis.call('GET', KEYS[1])
+local fence = nil
 if current then
   local ok, existing = pcall(cjson.decode, current)
-  if ok and type(existing.updatedAt) == 'number' and type(incoming.updatedAt) == 'number' then
-    local existingReady = existing.state == 'started' and existing.desiredState == 'started' and existing.pending == false
-    local incomingReady = incoming.state == 'started' and incoming.desiredState == 'started' and incoming.pending == false
+  if ok and type(existing.updatedAt) == 'number' then
     if existing.updatedAt > incoming.updatedAt then return 0 end
-    if existing.updatedAt == incoming.updatedAt and not existingReady and incomingReady then return 0 end
+    if existing.updatedAt == incoming.updatedAt then
+      local existingReady = existing.state == 'started' and existing.desiredState == 'started' and existing.pending == false
+      local incomingReady = incoming.state == 'started' and incoming.desiredState == 'started' and incoming.pending == false
+      if not existingReady and incomingReady then return 0 end
+    end
+  else
+    -- Unparseable snapshot: fall back to the watermark as the fence.
+    fence = tonumber(redis.call('GET', KEYS[2]))
   end
+else
+  -- Projection expired or fail-closed-deleted: the watermark outlives it.
+  fence = tonumber(redis.call('GET', KEYS[2]))
 end
+if fence and fence > incoming.updatedAt then return 0 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+redis.call('SET', KEYS[2], tostring(incoming.updatedAt), 'PX', ARGV[3])
 return 1
 `
 
@@ -158,16 +178,21 @@ export class BoxLookupCacheInvalidationService {
       const pipeline = this.redis.pipeline()
       pipeline.eval(
         WRITE_EXEC_SNAPSHOT,
-        1,
+        2,
         `box:exec-snapshot:v1:${args.id}`,
+        `box:exec-snapshot-wm:v1:${args.id}`,
         JSON.stringify(snapshot),
         BOX_LOOKUP_CACHE_TTL_MS,
+        SNAPSHOT_WATERMARK_TTL_MS,
       )
       const results = await pipeline.exec()
       for (const [error] of results ?? []) {
         if (error) throw error
       }
     } catch (error) {
+      // The watermark key is intentionally preserved here: it is the ordering
+      // fence that outlives the projection, and deleting it would let a
+      // delayed stale write-through pass unchecked.
       await this.redis
         .del(`box:exec-snapshot:v1:${args.id}`)
         .catch((delError) =>

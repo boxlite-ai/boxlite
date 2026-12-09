@@ -109,6 +109,36 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
     await service.invalidate({ ...base(boxId), runnerId: 'runner-2', updatedAt: at('2026-12-08T00:00:20Z') })
 
     await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toMatchObject({ runnerId: 'runner-2' })
+    expect(await redis.get(`box:exec-snapshot-wm:v1:${boxId}`)).toBe(String(Date.parse('2026-12-08T00:00:20Z')))
+  })
+
+  it('rejects a stale ready write-through that arrives after the projection expired (watermark fence)', async () => {
+    const boxId = randomUUID()
+    await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:30Z') })
+    // Simulate the projection's TTL expiry (or the fail-closed DEL): the
+    // watermark must outlive it and fence off delayed stale write-throughs.
+    await redis.del(`box:exec-snapshot:v1:${boxId}`)
+
+    await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:10Z') })
+
+    expect(await storedSnapshot(boxId)).toBeNull()
+    expect(await redis.get(`box:exec-snapshot-wm:v1:${boxId}`)).toBe(String(Date.parse('2026-12-08T00:00:30Z')))
+    // A legitimately newer write still passes the fence.
+    await service.invalidate({ ...base(boxId), runnerId: 'runner-2', updatedAt: at('2026-12-08T00:00:40Z') })
+    await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toMatchObject({ runnerId: 'runner-2' })
+  })
+
+  it('keeps the watermark across the fallback DEL so a later stale write is still fenced', async () => {
+    const boxId = randomUUID()
+    await service.invalidate({ ...base(boxId), updatedAt: at('2026-12-08T00:00:30Z') })
+    // Simulate the fail-closed fallback DEL: only the projection is removed.
+    await redis.del(`box:exec-snapshot:v1:${boxId}`)
+    expect(await redis.get(`box:exec-snapshot-wm:v1:${boxId}`)).toBe(String(Date.parse('2026-12-08T00:00:30Z')))
+
+    await service.invalidate(stopping(boxId, '2026-12-08T00:00:10Z'))
+
+    expect(await storedSnapshot(boxId)).toBeNull()
+    expect(await redis.get(`box:exec-snapshot-wm:v1:${boxId}`)).toBe(String(Date.parse('2026-12-08T00:00:30Z')))
   })
 
   it('keeps the non-ready projection on an equal timestamp', async () => {

@@ -44,13 +44,19 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     await service.invalidate({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
 
     expect(pipeline.eval).toHaveBeenCalledTimes(1)
-    const [script, keyCount, key, raw, ttl] = pipeline.eval.mock.calls[0]
+    const [script, keyCount, key, wmKey, raw, ttl, wmTtl] = pipeline.eval.mock.calls[0]
     expect(script).toContain('existing.updatedAt > incoming.updatedAt')
     expect(script).toContain('not existingReady')
-    expect(keyCount).toBe(1)
+    // The ordering fence (watermark) must outlive the projection: the guard
+    // reads KEYS[2] whenever the projection is missing or unparseable.
+    expect(script).toContain('redis.call(\'GET\', KEYS[2])')
+    expect(script).toContain("redis.call('SET', KEYS[2], tostring(incoming.updatedAt)")
+    expect(keyCount).toBe(2)
     expect(key).toBe('box:exec-snapshot:v1:box-1')
+    expect(wmKey).toBe('box:exec-snapshot-wm:v1:box-1')
     expect(JSON.parse(raw)).toEqual(snapshot())
     expect(ttl).toBe(10_000)
+    expect(wmTtl).toBe(3_600_000)
     expect(pipeline.exec).toHaveBeenCalledTimes(1)
     expect(remove).toHaveBeenCalledWith(
       expect.arrayContaining([

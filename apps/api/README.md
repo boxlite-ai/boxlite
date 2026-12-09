@@ -257,7 +257,11 @@ state nor lower the watermark for a later stale ready write. Equal timestamps
 the non-ready projection. Checkpoint and checkpoint-job paths pass an explicit
 projection; they never invalidate through a full `Box` entity. If the Redis
 pipeline fails, the snapshot key is deleted so admission falls back to the
-database (fail-closed).
+database (fail-closed). The ordering fence itself outlives the projection:
+each write-through also maintains `box:exec-snapshot-wm:v1:<boxId>` (last
+accepted timestamp, one hour TTL), so a projection expiring or being deleted
+cannot reset the ordering history and let a delayed stale write-through
+through.
 
 `POST` exec admits STARTED Boxes from one Redis GET through
 `BoxService.findStartedExecAdmissionById` and falls back to the full
