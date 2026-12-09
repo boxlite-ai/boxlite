@@ -40,7 +40,7 @@ export class BoxCreationCompensationService {
   private readonly tasks = new Map<string, Promise<void>>()
   private readonly queue: Array<{ boxId: string; done: () => void }> = []
   private active = 0
-  private rejectedScanCursor?: { creationAdmissionUpdatedAt: Date; id: string }
+  private rejectedScanCursor?: { updatedAtMicros: string; id: string }
   private readonly rejectedBacklog = metrics.getMeter('boxlite-api').createGauge('box_creation_rejected_backlog')
   private readonly oldestRejectedAge = metrics
     .getMeter('boxlite-api')
@@ -160,19 +160,19 @@ export class BoxCreationCompensationService {
 
       // Rotate the scan window: rows that cannot be cleaned yet must not hide
       // newer rejections behind the oldest-first page. The lease guarantees a
-      // single scanner, so an in-process cursor is enough.
+      // single scanner, so an in-process cursor is enough. The cursor is the
+      // raw microsecond timestamp the repository returned — re-hydrating it
+      // through a JS Date would truncate it and replay the same page.
       const atHead = this.rejectedScanCursor === undefined
-      const rejected = await this.boxRepository.findRejectedForCompensation(
+      const { boxes: rejected, cursor } = await this.boxRepository.findRejectedForCompensation(
         COMPENSATION_SCAN_LIMIT,
         this.rejectedScanCursor,
       )
-      if (rejected.length > 0) {
-        const last = rejected[rejected.length - 1]
-        this.rejectedScanCursor = { creationAdmissionUpdatedAt: last.creationAdmissionUpdatedAt, id: last.id }
-      }
+      if (rejected.length > 0) this.rejectedScanCursor = cursor
       if (rejected.length < COMPENSATION_SCAN_LIMIT) this.rejectedScanCursor = undefined
       this.rejectedBacklog.record(await this.boxRepository.countRejectedForCompensation())
       if (atHead) {
+        // A metric in whole seconds; the hydrated millisecond Date is precise enough.
         const oldest = rejected[0]?.creationAdmissionUpdatedAt
         this.oldestRejectedAge.record(oldest ? Math.max(0, (Date.now() - oldest.getTime()) / 1000) : 0)
       }

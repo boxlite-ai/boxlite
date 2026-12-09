@@ -23,7 +23,7 @@ function makeService(initial = box(BoxState.STARTED, false)) {
     findOne: jest.fn().mockResolvedValue(initial),
     updateWhere: jest.fn().mockImplementation(async (_id, { updateData }) => ({ ...initial, ...updateData })),
     findExpiredPendingAdmission: jest.fn().mockResolvedValue([]),
-    findRejectedForCompensation: jest.fn().mockResolvedValue([]),
+    findRejectedForCompensation: jest.fn().mockResolvedValue({ boxes: [], cursor: undefined }),
     countRejectedForCompensation: jest.fn().mockResolvedValue(0),
     transitionCreationAdmission: jest.fn(),
   }
@@ -88,38 +88,42 @@ describe('BoxCreationCompensationService', () => {
   })
 
   it('rotates the rejected scan cursor across pages', async () => {
-    const page = (suffix: string, updatedAt: Date) =>
-      Array.from({ length: 100 }, (_, index) => ({
+    const page = (suffix: string, updatedAtMicros: string) => ({
+      boxes: Array.from({ length: 100 }, (_, index) => ({
         ...box(BoxState.ERROR, false),
         id: `box-${suffix}-${index}`,
-        creationAdmissionUpdatedAt: updatedAt,
-      }))
+        creationAdmissionUpdatedAt: new Date(updatedAtMicros),
+      })),
+      cursor: { updatedAtMicros, id: `box-${suffix}-99` },
+    })
     const { service, boxRepository } = makeService(box(BoxState.ERROR, false))
     boxRepository.findRejectedForCompensation
-      .mockResolvedValueOnce(page('a', new Date('2026-01-01T00:00:00Z')))
-      .mockResolvedValueOnce(page('b', new Date('2026-01-02T00:00:00Z')))
-      .mockResolvedValueOnce(page('c', new Date('2026-01-03T00:00:00Z')).slice(0, 5))
+      .mockResolvedValueOnce(page('a', '2026-01-01T00:00:00.000123Z'))
+      .mockResolvedValueOnce(page('b', '2026-01-02T00:00:00.000123Z'))
+      .mockResolvedValueOnce({ boxes: page('c', '2026-01-03T00:00:00.000123Z').boxes.slice(0, 5), cursor: undefined })
 
     await service.reconcile()
     await service.reconcile()
     const [, secondCursor] = boxRepository.findRejectedForCompensation.mock.calls[1] as [
       number,
-      { creationAdmissionUpdatedAt: Date; id: string },
+      { updatedAtMicros: string; id: string },
     ]
-    expect(secondCursor).toEqual({ creationAdmissionUpdatedAt: new Date('2026-01-01T00:00:00Z'), id: 'box-a-99' })
+    // The cursor is the raw microsecond timestamp the repository returned, not
+    // a hydrated Date — binding a truncated value back replays the page.
+    expect(secondCursor).toEqual({ updatedAtMicros: '2026-01-01T00:00:00.000123Z', id: 'box-a-99' })
 
     await service.reconcile()
     const [, thirdCursor] = boxRepository.findRejectedForCompensation.mock.calls[2] as [
       number,
-      { creationAdmissionUpdatedAt: Date; id: string },
+      { updatedAtMicros: string; id: string },
     ]
-    expect(thirdCursor).toEqual({ creationAdmissionUpdatedAt: new Date('2026-01-02T00:00:00Z'), id: 'box-b-99' })
+    expect(thirdCursor).toEqual({ updatedAtMicros: '2026-01-02T00:00:00.000123Z', id: 'box-b-99' })
 
     // A short page wraps the cursor back to the scan head.
     await service.reconcile()
     const [, fourthCursor] = boxRepository.findRejectedForCompensation.mock.calls[3] as [
       number,
-      { creationAdmissionUpdatedAt: Date; id: string } | undefined,
+      { updatedAtMicros: string; id: string } | undefined,
     ]
     expect(fourthCursor).toBeUndefined()
   })

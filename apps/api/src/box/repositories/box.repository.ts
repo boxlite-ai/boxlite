@@ -178,33 +178,49 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   }
 
   /**
-   * Rejected Boxes due for compensation, oldest first. `after` rotates the
-   * scan: a page of rows that cannot be cleaned yet (runner outage) must not
-   * hide newer rows behind the fixed oldest-first window, so the caller
-   * advances the cursor and wraps back to the head when a page comes up short.
-   * The tuple comparison keeps PostgreSQL's full timestamp precision — a JS
-   * `Date` cursor would truncate microseconds and misplace same-millisecond
-   * rows.
+   * Rejected Boxes due for compensation, oldest first, with the cursor the
+   * caller must pass back to page past this one. `after` rotates the scan: a
+   * page of rows that cannot be cleaned yet (runner outage) must not hide
+   * newer rows behind the fixed oldest-first window, so the caller advances
+   * the cursor and wraps back to the head when a page comes up short.
+   *
+   * The cursor carries the raw PostgreSQL timestamp, not a hydrated `Date`:
+   * hydration truncates microseconds, and binding that truncated value back
+   * as `afterUpdatedAt` re-includes the rows the page just returned whenever
+   * they share one millisecond — the scan then repeats the same page forever
+   * and starves everything behind it.
    */
   async findRejectedForCompensation(
     limit = 100,
-    after?: { creationAdmissionUpdatedAt: Date; id: string },
-  ): Promise<Box[]> {
+    after?: { updatedAtMicros: string; id: string },
+  ): Promise<{ boxes: Box[]; cursor?: { updatedAtMicros: string; id: string } }> {
     const queryBuilder = this.repository
       .createQueryBuilder('box')
       .where('box.creationAdmission = :admission', { admission: BoxCreationAdmission.REJECTED })
       .andWhere('box.state != :destroyed', { destroyed: BoxState.DESTROYED })
     if (after) {
-      queryBuilder.andWhere('(box."creationAdmissionUpdatedAt", box.id) > (:afterUpdatedAt, :afterId)', {
-        afterUpdatedAt: after.creationAdmissionUpdatedAt,
+      queryBuilder.andWhere('(box."creationAdmissionUpdatedAt", box.id) > (:afterUpdatedAt::timestamptz, :afterId)', {
+        afterUpdatedAt: after.updatedAtMicros,
         afterId: after.id,
       })
     }
-    return queryBuilder
+    const { entities, raw } = await queryBuilder
+      .addSelect(
+        // UTC ISO-8601 with all six fractional digits: the exact ordering key
+        // PostgreSQL used for this page, no JS rounding.
+        `to_char(box."creationAdmissionUpdatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+        'cursor_updated_at',
+      )
       .orderBy('box."creationAdmissionUpdatedAt"', 'ASC')
       .addOrderBy('box.id', 'ASC')
       .take(limit)
-      .getMany()
+      .getRawAndEntities<{ cursor_updated_at: string | null }>()
+    const lastRaw = raw[raw.length - 1]
+    const cursor =
+      lastRaw?.cursor_updated_at && entities.length > 0
+        ? { updatedAtMicros: lastRaw.cursor_updated_at, id: entities[entities.length - 1].id }
+        : undefined
+    return { boxes: entities, cursor }
   }
 
   async countRejectedForCompensation(): Promise<number> {
