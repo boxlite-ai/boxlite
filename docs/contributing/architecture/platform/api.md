@@ -958,11 +958,11 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 
 </details>
 
-The nine [hosted Agent operations](../../../reference/agents.md#hosted-api)
+The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`
-and the `agent_api` feature flag.
+and the `agent_api` feature flag. MCP clients need an API key for these operations.
 
-The events route streams directly from the runner. Agent mutations accept one
+The events route streams directly from the runner. Agent POST routes accept one
 optional `Idempotency-Key` of 1–256 visible ASCII characters. The runner validates
 the key and forwards it to the adapter, which handles deduplication and retention.
 
