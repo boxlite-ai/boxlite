@@ -1507,7 +1507,9 @@ impl BoxImpl {
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
         let builder = BoxBuilder::new(Arc::clone(&self.runtime), config, state)?;
         let auto_start = start_container && !self.has_user_main_command();
-        let built = builder.build(auto_start).await?;
+        let built = builder
+            .build(auto_start, self.shutdown_token.child_token())
+            .await?;
         self.commit_built_box(built, adopting_running, is_first_start)
     }
 
@@ -1527,6 +1529,16 @@ impl BoxImpl {
         let container_started = built.container_started;
 
         let commit_result: BoxliteResult<()> = (|| {
+            // If shutdown cancelled this box after Bootstrap(auto_start=true)
+            // returned and before persistence, abort with the guard still armed
+            // so the newly started VM is torn down rather than committed Running.
+            if !adopting_running && container_started && self.shutdown_token.is_cancelled() {
+                return Err(BoxliteError::Stopped(format!(
+                    "Container start cancelled for container {}",
+                    self.container_id()
+                )));
+            }
+
             // Read PID from file (single source of truth) and update state.
             //
             // The PID file is written by pre_exec hook immediately after fork().
@@ -2865,6 +2877,41 @@ mod tests {
             1,
             "dropping BuiltBox before persistence must stop the detached handler"
         );
+        let (_, persisted) = box_impl
+            .runtime
+            .box_manager
+            .box_by_id(box_impl.id())
+            .expect("query box")
+            .expect("box record preserved");
+        assert_eq!(persisted.status, BoxStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn commit_built_box_stops_fresh_detached_handler_when_shutdown_cancelled() {
+        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+            BoxStatus::Configured,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
+        );
+        std::fs::write(
+            box_impl.layout.pid_file_path(),
+            std::process::id().to_string(),
+        )
+        .expect("write pid file");
+        box_impl.shutdown_token.cancel();
+
+        let err = box_impl
+            .commit_built_box(built, false, true)
+            .err()
+            .expect("cancelled shutdown token must abort auto-started commit");
+        assert!(matches!(err, BoxliteError::Stopped(_)), "{err:?}");
+        assert_eq!(
+            stop_calls.load(Ordering::SeqCst),
+            1,
+            "cancelled auto-started commit must keep guard armed and stop detached handler"
+        );
+        assert_eq!(box_impl.state.read().status, BoxStatus::Configured);
+        assert!(!box_impl.is_started());
         let (_, persisted) = box_impl
             .runtime
             .box_manager

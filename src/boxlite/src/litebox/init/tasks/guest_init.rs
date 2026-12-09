@@ -19,6 +19,7 @@ use boxlite_shared::{
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio_util::sync::CancellationToken;
 
 /// Oldest guest release that honors `advanced.capabilities` on
 /// `Container.Init`. An earlier guest drops the field and starts the container
@@ -53,6 +54,7 @@ const FIRST_BOOTSTRAP_GUEST_VERSION: crate::portal::interfaces::guest::GuestVers
 pub struct GuestInitTask {
     pub auto_start: bool,
     pub started: Arc<AtomicBool>,
+    pub shutdown_token: CancellationToken,
 }
 
 struct GuestBootstrapConfig {
@@ -137,9 +139,14 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             )
         };
 
-        let outcome = run_guest_init(guest_session.clone(), bootstrap, self.auto_start)
-            .await
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        let outcome = run_guest_init(
+            guest_session.clone(),
+            bootstrap,
+            self.auto_start,
+            &self.shutdown_token,
+        )
+        .await
+        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
         self.started.store(outcome.started, Ordering::Relaxed);
 
         let mut ctx = ctx.lock().await;
@@ -196,7 +203,14 @@ async fn run_guest_init(
     guest_session: GuestSession,
     mut bootstrap: GuestBootstrapConfig,
     auto_start: bool,
+    shutdown_token: &CancellationToken,
 ) -> BoxliteResult<GuestInitOutcome> {
+    if auto_start && shutdown_token.is_cancelled() {
+        return Err(BoxliteError::Stopped(format!(
+            "Container bootstrap cancelled for container {}",
+            bootstrap.container.container_id
+        )));
+    }
     let mut guest_interface = guest_session.guest().await?;
     let advanced = &bootstrap.container.advanced;
     let minimum = [
@@ -274,13 +288,30 @@ async fn run_guest_init(
 
     let guest_init = GuestInitRequest::from(bootstrap.guest);
     let container_init = ContainerInitRequest::from(bootstrap.container);
-    let started = guest_interface
-        .bootstrap(GuestBootstrapRequest {
-            guest_init: Some(guest_init.clone()),
-            container_init: Some(container_init.clone()),
-            auto_start,
-        })
-        .await?;
+    let container_id = container_init.container_id.clone();
+    let bootstrap_req = GuestBootstrapRequest {
+        guest_init: Some(guest_init.clone()),
+        container_init: Some(container_init.clone()),
+        auto_start,
+    };
+    let started = if auto_start {
+        if shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(format!(
+                "Container bootstrap cancelled for container {container_id}"
+            )));
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => {
+                return Err(BoxliteError::Stopped(format!(
+                    "Container bootstrap cancelled for container {container_id}"
+                )));
+            }
+            result = guest_interface.bootstrap(bootstrap_req) => result?,
+        }
+    } else {
+        guest_interface.bootstrap(bootstrap_req).await?
+    };
 
     // Bootstrap supplies version and capabilities inline. On legacy guests,
     // only the checks that apply to this request need Ping before either Init.
@@ -421,6 +452,7 @@ mod tests {
         records_boot_mounts: bool,
         bootstrap_status: tonic::Code,
         bootstrap_calls: Arc<std::sync::Mutex<usize>>,
+        bootstrap_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         ping_calls: Arc<std::sync::atomic::AtomicUsize>,
         guest_init_calls: Arc<std::sync::Mutex<usize>>,
         container_init_calls: Arc<std::sync::Mutex<usize>>,
@@ -435,6 +467,10 @@ mod tests {
         ) -> Result<tonic::Response<boxlite_shared::GuestBootstrapResponse>, tonic::Status>
         {
             *self.bootstrap_calls.lock().unwrap() += 1;
+            if let Some((entered, release)) = &self.bootstrap_gate {
+                entered.notify_waiters();
+                release.notified().await;
+            }
             if self.bootstrap_status != tonic::Code::Ok {
                 return Err(tonic::Status::new(
                     self.bootstrap_status,
@@ -616,6 +652,7 @@ mod tests {
             records_boot_mounts: true,
             bootstrap_status,
             bootstrap_calls: Arc::default(),
+            bootstrap_gate: None,
             ping_calls: Arc::default(),
             guest_init_calls: Arc::default(),
             container_init_calls: Arc::default(),
@@ -627,6 +664,15 @@ mod tests {
         guest: VersionedGuest,
         bootstrap: GuestBootstrapConfig,
         auto_start: bool,
+    ) -> (BoxliteResult<GuestInitOutcome>, VersionedGuest) {
+        run_with_served_guest_token(guest, bootstrap, auto_start, CancellationToken::new()).await
+    }
+
+    async fn run_with_served_guest_token(
+        guest: VersionedGuest,
+        bootstrap: GuestBootstrapConfig,
+        auto_start: bool,
+        shutdown_token: CancellationToken,
     ) -> (BoxliteResult<GuestInitOutcome>, VersionedGuest) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -644,6 +690,7 @@ mod tests {
             crate::portal::GuestSession::new(boxlite_shared::BoxTransport::tcp(addr.port())),
             bootstrap,
             auto_start,
+            &shutdown_token,
         )
         .await;
         server.abort();
@@ -718,6 +765,52 @@ mod tests {
         let (result, calls) = run_with_guest(tonic::Code::InvalidArgument, true, true).await;
         assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
         assert_eq!(calls, [0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn auto_start_bootstrap_skips_rpc_when_shutdown_already_cancelled() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let guest = guest_that("0.15.0", true);
+        let (result, served) =
+            run_with_served_guest_token(guest, bootstrap_for_version_gate(), true, token).await;
+        assert!(matches!(result, Err(BoxliteError::Stopped(_))));
+        assert_eq!(
+            (
+                *served.bootstrap_calls.lock().unwrap(),
+                served.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
+                *served.guest_init_calls.lock().unwrap(),
+                *served.container_init_calls.lock().unwrap(),
+            ),
+            (0, 0, 0, 0),
+            "cancelled shutdown token must abort before dispatching Bootstrap(auto_start=true)"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_start_bootstrap_cancels_in_flight_rpc_on_shutdown() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut guest = guest_that("0.15.0", true);
+        guest.bootstrap_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let waiter = tokio::spawn(async move {
+            entered.notified().await;
+            cancel.cancel();
+        });
+
+        let (result, served) =
+            run_with_served_guest_token(guest, bootstrap_for_version_gate(), true, token).await;
+        release.notify_waiters();
+        waiter.await.unwrap();
+
+        assert!(
+            matches!(result, Err(BoxliteError::Stopped(_))),
+            "in-flight auto_start Bootstrap must return Stopped on cancellation: {result:?}"
+        );
+        assert_eq!(*served.bootstrap_calls.lock().unwrap(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -170,6 +170,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) use tasks::PortPublishTask;
 use tasks::{
@@ -276,7 +277,7 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 ///
 /// ```ignore
 /// let inner = BoxBuilder::new(runtime, config, &state)
-///     .build(false)
+///     .build(false, CancellationToken::new())
 ///     .await?;
 /// ```
 pub(crate) struct BoxBuilder {
@@ -328,7 +329,11 @@ impl BoxBuilder {
     /// Failed starts clean up automatically. Reattaching to a Running box leaves
     /// its VM and persisted state intact if reconnecting fails. The caller must
     /// disarm the returned guard after a successful start and DB persist.
-    pub(crate) async fn build(self, auto_start: bool) -> BoxliteResult<BuiltBox> {
+    pub(crate) async fn build(
+        self,
+        auto_start: bool,
+        shutdown_token: CancellationToken,
+    ) -> BoxliteResult<BuiltBox> {
         use std::time::Instant;
 
         // Reattach must remain available to stop a legacy shim. Only a new VM
@@ -349,6 +354,12 @@ impl BoxBuilder {
         // leave init staged until the pipeline has finished publishing them.
         let auto_start = auto_start && config.options.ports.is_empty();
         let status = state.status;
+        if status != BoxStatus::Running && auto_start && shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(format!(
+                "Container start cancelled for box {}",
+                config.id
+            )));
+        }
         let reuse_rootfs = status == BoxStatus::Stopped;
         let skip_guest_wait = status == BoxStatus::Running;
         // A new VM boots under the effective directory declarations. They are
@@ -389,6 +400,7 @@ impl BoxBuilder {
                 GuestInitTask {
                     auto_start,
                     started: Arc::clone(&started),
+                    shutdown_token,
                 },
             )?;
             let pipeline = PipelineBuilder::from_plan(plan);
@@ -518,7 +530,7 @@ mod plan_tests {
                 if suffix.contains("X-Key") {
                     continue;
                 }
-                let result = builder.build(false).await;
+                let result = builder.build(false, CancellationToken::new()).await;
                 assert!(
                     result.is_err(),
                     "activation accepted missing headers for {status:?}"
@@ -546,6 +558,7 @@ mod plan_tests {
             GuestInitTask {
                 auto_start: false,
                 started: Arc::default(),
+                shutdown_token: CancellationToken::new(),
             },
         )
         .unwrap()
