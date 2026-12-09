@@ -51,7 +51,7 @@ The bridge's `egressTarget` carries the observed hostname, pre-NAT policy IP, ap
 Ordinary TCP binds `egressDialer.byAddress`; inspected traffic binds either `byAddress` or `byName`, and MITM retains that bound dialer for its upstream connections.
 The selected `connectFunc` receives this target after the applicable checks.
 Its error is returned without selecting the direct socket dialer; an unset connector selects the existing direct transport.
-Configure resolver and transport seams before installing the forwarder.
+Configure resolver and transport seams before installing the forwarder. Policy replacement recompiles the filter and retains the same resolver, socket dialer, and connector. An established flow continues with the dialer captured when it started.
 
 Initial unrestricted TCP also installs this boundary; initial unrestricted UDP retains its upstream handler.
 Address setup and controlled hostname resolution each use a bounded setup context, including candidate retries and MITM redials.
@@ -59,6 +59,7 @@ The typed connector does not implement proxy registration or a proxy protocol, a
 
 The guest-stack transport tests consume the shared NAT and hostname examples, relay HTTP/TLS bytes to test-owned listeners, and verify refused targets never enter the connector.
 The MITM test uses an isolated test CA in a subprocess so production certificate verification remains active; a wrong upstream certificate must receive no HTTP request.
+The MITM reuse tests check the upstream server's protocol and connection identity. Sequential HTTP/1.1 requests reuse one connection, and concurrent HTTP/2 requests share one connection while both upstream handlers are active.
 For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and stream sharing; each pool dial owns a fresh guest/proxy TLS pipe.
 
 ## Configuration boundary
@@ -96,7 +97,7 @@ Internal metadata does not become an extra field accepted by strict policy decod
 
 | Boundary | Contract |
 | --- | --- |
-| Public policy read | Return the existing policy shape and a strong ETag identifying its persisted revision. |
+| Versioned public policy read, where supported | Return the policy shape and a strong ETag identifying its persisted revision. |
 | Cloud conditional replacement | Reconcile pending work under the Box row lock. An unresolved attempt returns 409. On a settled revision, a false `If-Match` returns 412 before application. |
 | Runtime conditional replacement | Compare the expected revision with durable policy under the Box operation lock. Require matching, confirmed live and durable snapshots with no unresolved attempt before dispatch. |
 | Trusted Runtime recovery | Verify the current boot identity under the Box operation lock. Compare the expected revision with the observed active revision, which may be pending or uncertain. |
@@ -104,7 +105,9 @@ Internal metadata does not become an extra field accepted by strict policy decod
 | Live status | Distinguish persisted revision, observed applied revision when available, and an explicit application state. |
 | Old backend | Return unsupported when the dedicated snapshot write resource is unavailable. Keep the versioned request off the legacy PUT path, where an old handler may ignore revision metadata. |
 
-Expose application metadata through a separate outbound status resource.
+The conditional cases in this shared contract describe callers that supply an expected revision. The hosted `PUT /v1/boxes/{id}/network/outbound` accepts whole-policy replacement and rejects a public `If-Match` before dispatch. Its internal Runner request still carries the expected revision.
+
+Where a status resource is exposed, use it for application metadata.
 A stored policy or a successful HTTP status alone does not prove that the matching snapshot is live.
 Confirmed application describes the control-plane snapshot; it is not an Internet-connectivity probe.
 
@@ -116,12 +119,13 @@ Once `rev-b` is settled, an update carrying `If-Match: "rev-a"` receives 412 wit
 
 ## Application and recovery
 
-Reuse the Runtime Box operation lock and the Cloud Box row lock.
-Before dispatch, persist the complete pending candidate, its expected revision and its ownership separately from the last committed policy.
+Reuse the Runtime Box operation lock and the Cloud Box row lock. Before dispatch, persist the complete pending candidate, its expected revision and its ownership separately from the last committed policy.
+
+Only the active reservation authorizes dispatch or initiates restoration. Retain superseded reservations as recovery evidence until exact completion or a fence establishes their outcome.
 
 Cloud commits the reservation before reacquiring the Box row lock in a second transaction. Under that lock, verify the exact reservation and assigned Runner before dispatch. Hold the lock through the remote CAS, any readback used to confirm application, and the transaction that writes the policy and revision.
 
-To authorize later compensation, read the live predecessor and Runtime boot through the assigned Runner under the dispatch lock immediately before sending the CAS. Missing proof leaves compensation unavailable.
+To authorize compensation, read the live predecessor through the assigned Runner under the dispatch lock before sending the CAS. Read the boot identity when the Runner reports it. Missing proof leaves compensation unavailable.
 
 Runtime can admit a trusted recovery write while the observed active snapshot is pending or uncertain. It passes the same expected revision to gvproxy for comparison under the backend lock. Confirm the outcome only after the exact candidate is live and durable.
 
@@ -146,43 +150,58 @@ Only an exact snapshot and revision with application state `confirmed` can subst
 Compilation failure before publication preserves the previous confirmed snapshot.
 An acknowledgement timeout needs bounded readback because the original request can still apply after an observation of its expected revision.
 
-Cloud reconciles any pending attempt with bounded readback before evaluating a new public PUT.
-If the pending candidate is confirmed, finalize it before evaluating `If-Match` against the resulting committed revision.
-While an attempt remains unresolved, a conditional PUT returns 409.
+Cloud reconciles pending work with bounded readback before evaluating a new write. Finalize a confirmed candidate and clear its history only when no unfenced successor can still apply against its revision.
 
-An unconditional complete replacement may reserve a fresh candidate against a usable observed live revision. Preserve unresolved earlier reservations, including their full candidates and ownership. If live observation is unavailable, reject the request or propagate the readback error.
+A conditional write returns 409 while an attempt remains unresolved. After settlement, a stale `If-Match` returns 412 before dispatch.
+
+An unconditional complete replacement may reserve a fresh candidate against a usable observed live revision even when an unfenced successor blocks settlement. Preserve unresolved earlier reservations, including their full candidates and ownership. Reject the request when restoration needs reconciliation, attempt capacity is exhausted, or live observation is unusable.
 
 A timed-out dispatch can finish after its Cloud row lock has been released. Keep its reservation until exact confirmation or a fence proves it can no longer apply.
+
+A verified replacement boot fences requests scoped to the previous boot.
+
+A different live revision fences a revision-only request only if the expected revision cannot become active again. A surviving backend must retain the successor, and fresh startup must load its confirmed durable snapshot. If the successor exists only in the live backend, fresh startup can restore the previous committed revision.
 
 | Order after Cloud observes `rev-a` and reserves `rev-c` | Required result |
 | --- | --- |
 | `rev-c` wins the CAS against `rev-a` | Confirm and persist `rev-c`. A delayed `rev-b` CAS against `rev-a` is stale. |
 | Delayed `rev-b` wins first | The `rev-c` CAS fails and Cloud returns a conflict without publishing `rev-c`. If `rev-c` meets the fresh-refusal rule below, retire it and retain `rev-b` for reconciliation. |
 
-Cloud can retire a fresh candidate after an explicit comparison refusal when readable Runner status shows the candidate is neither persisted nor observed. The dispatching coordinator must have reserved the fresh revision for this invocation and verified the exact reservation and assigned Runner under the Box row lock. A candidate loaded from an earlier reservation may already have been dispatched.
+Cloud can retire a candidate on an explicit comparison refusal only on the first dispatch of a reservation made by that invocation. Under the Box row lock, the coordinator must have verified the reservation and assigned Runner. Require a readable live observation, with neither snapshot nor any pending record identifying the candidate.
 
-Keep the reservation when a previously dispatched candidate receives a comparison refusal, when readback is unavailable, or when either status field still identifies the candidate. Keep every earlier attempt that remains reachable. Exact confirmation can settle a candidate, and a proven fence can establish that it cannot apply.
+Keep the reservation if a previously dispatched candidate is refused or readback is unavailable. Also keep it if status identifies the candidate as persisted, observed, or pending. Retain every earlier attempt that can still apply.
 
-To recover a Cloud publication failure, exit the failed transaction before taking a new primary transaction and row lock.
-If the COMMIT result is unknown, read the durable state first. Keep an already committed candidate.
+To recover a Cloud publication failure, exit the failed transaction before taking a new primary transaction and row lock. If the COMMIT result is unknown, use a bounded durable read before deciding whether to restore. Keep an already committed candidate.
 
-Cloud confirms failed publication by reading the unchanged durable predecessor under the same pending owner and assigned Runner. Verify that this policy was confirmed live in the same Runtime boot immediately before dispatch. Commit the restoration intent with a fresh revision and the acknowledged candidate as its expected revision.
+For revisioned writes, compare the full applicable snapshot: revision, normalized effective policy, and selected route identity with its registration revision when represented. The existing unversioned backend path keeps its policy-only behavior.
+
+| Restoration authority | Required confirmation immediately before dispatch |
+| --- | --- |
+| Standalone Runtime | The confirmed live backend matches Runtime's committed snapshot. |
+| Cloud with a revision-only Runner | Runner's durable and confirmed live snapshots both match Cloud's saved, non-initial predecessor. |
+| Cloud with a boot-aware Runner | Runner's durable and confirmed live snapshots match each other at the expected revision in the required boot. That snapshot supplies the restoration payload. |
+
+Before recording restoration, Cloud verifies separately that its saved predecessor, pending owner, and assigned Runner are unchanged. Commit the restoration intent with a fresh revision and the acknowledged candidate as its expected revision. Retain the acknowledged candidate's reservation and any unfenced successor.
+
+For example, Cloud has saved `rev-a` and its boot-aware Runner confirms `rev-b` immediately before applying `rev-c`. If Cloud still holds `rev-a` under the same reservation after publication fails, restore the payload of `rev-b` using `rev-c` as the expected revision. After exact confirmation and publication, Cloud and Runner hold that payload at the fresh restoration revision.
 
 Reacquire the Box row lock and verify the restoration reservation and assigned Runner before dispatch. Hold the lock through the restore CAS, any confirmation readback, and final persistence. Unavailable durable state, changed ownership, or unconfirmed restoration leaves the result uncertain.
 
+If a timed-out successor wins the CAS against the acknowledged revision, keep its evidence and the acknowledged reservation after the restoration is refused. If the restoration wins, retain the competing record until it is fenced, then settle the restoration with exact live and durable confirmation.
+
 If Runtime cannot persist an applied upstream-owned candidate, it keeps the pending record and reports uncertainty so that Cloud can reconcile the same candidate.
 
-Runtime can restore a standalone replacement only after confirming exact application and then failing to persist the candidate locally. Immediately before dispatch, the confirmed live policy must have matched the durable predecessor. Any intervening capacity recovery must have preserved that policy.
+Runtime can restore a standalone replacement only after confirming exact application and then failing to persist the candidate locally. If a capacity fence advanced the revision before dispatch, the confirmed effective policy and applicable route must still match the original predecessor.
 
 Under the Runtime operation lock, compare against the acknowledged candidate revision and restore the predecessor with a fresh revision.
 
-A saved attempt to reclaim capacity can be resent when its normalized policy matches the observed active policy or the current caller's request. Keep a saved attempt with a different policy for readback and reconciliation.
+A saved attempt to reclaim capacity can be resent at its reserved revision only if its expected revision and ownership still authorize dispatch. Its normalized effective payload must match the observed or requested payload, including the applicable route and registration revision. Preserve mismatched or stale attempts for readback and reconciliation until their outcome is established.
 
 The crash check covers both a surviving gvproxy and a backend restarted from the prior committed policy.
 
 ## Application and recovery timing
 
-The coordinator records durable intent before dispatch. The backend marks application pending before publication or a NIC transition.
+The coordinator records durable intent before dispatch. The backend marks NIC transitions pending and publishes an enabled-to-enabled replacement once in confirmed state.
 This sequence follows a Cloud replacement from the coordinator through gvproxy.
 
 ```mermaid
@@ -197,26 +216,26 @@ sequenceDiagram
     C->>D: Commit expected revision, complete candidate and owner
     C->>D: Reacquire Box row lock and verify reservation and Runner
     Note over C,D: Retain the lock through CAS, readback, and final persistence
-    C->>R: Read predecessor and boot under the dispatch lock
+    C->>R: Read predecessor under the dispatch lock
     R->>T: Read outbound status
     T->>S: Read active snapshot and application state
     S-->>T: Observed backend status
-    T-->>R: Persisted and observed policy with Runtime boot identity
+    T-->>R: Persisted and observed policy with boot identity when available
     R-->>C: Pre-dispatch status
     Note over C,R: Missing confirmation rules out compensation
     C->>R: Request replacement with expected revision and boot identity when supported
     R->>T: Apply through Runtime control
     T->>S: Compare and replace active snapshot
     S->>S: Check revision and compile candidate
-    S->>S: Mark application pending
     alt Disable
         S->>S: Publish disabled snapshot as pending
         S->>N: Suspend NIC
     else Enable
+        S->>S: Mark NIC transition pending
         Note over S,N: Keep disabled snapshot during NIC enabling
         S->>N: Enable NIC
     else Enabled-to-enabled replacement
-        S->>S: Publish candidate once
+        S->>S: Publish candidate once in confirmed state
     end
     alt Mode transition fails
         Note over C,N: Keep the disabled gate and report its revision as uncertain
@@ -235,15 +254,16 @@ sequenceDiagram
                 C->>D: Read durable state under a fresh primary transaction and lock
                 alt Candidate already committed
                     Note over C,D: Keep committed candidate
-                else Failed publication, matching owner, and confirmed live predecessor in the same Runtime boot
-                    C->>D: Commit restoration intent with a fresh revision
+                else Failed publication with matching owner and confirmed predecessor
+                    Note over C,R: Require the predecessor evidence for this Runner protocol
+                    C->>D: Commit fresh restoration intent and retain predecessor evidence
                     C->>D: Reacquire row lock and verify restoration and Runner
                     Note over C,D: Retain the lock through restore, readback, and persistence
-                    C->>R: Restore using the acknowledged revision and Runtime boot
+                    C->>R: Restore against the acknowledged revision, with boot identity when supported
                     R->>T: Apply restoration through Runtime control
                     T->>S: Compare and apply restoration
                     C->>D: Finalize after exact restoration confirmation
-                else Ownership, predecessor, or boot proof is missing
+                else Required restoration proof is missing
                     Note over C,D: Preserve uncertainty
                 end
             end
@@ -271,6 +291,6 @@ Runtime, Runner, Cloud, and forwarding tests should consume the applicable cases
 | Cloud ownership | Exercise owner changes before dispatch and a concurrent writer during CAS, readback, and persistence. |
 | Mode transitions | TCP/UDP and registered DNS stay gated during paused NIC transitions and after injected NIC failures; enabled controls still succeed. |
 | Acknowledgement | Missing or mismatched acknowledgement cannot appear as confirmed success. |
-| Recovery | Exercise conditional and trusted recovery admission, delayed application, and both gvproxy restart paths. |
-| Attempt ownership | Exercise refusal after a first dispatch and after a retry, persistence failure for each owner, and replay of saved capacity attempts. |
+| Recovery | Exercise conditional and trusted recovery admission, delayed application, and both gvproxy restart paths. Compare applicable routes even when rule lists match. |
+| Attempt ownership | Exercise refusal after a first dispatch and after a retry, persistence failure for each owner, and replay of saved capacity attempts with current and stale preconditions. |
 | Compatibility | Existing mode/allowlist clients retain their documented behavior; unsupported extensions and old backends fail explicitly. |

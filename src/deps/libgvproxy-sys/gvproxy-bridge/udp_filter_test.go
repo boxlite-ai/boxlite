@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,10 +71,8 @@ func startNetworkWith(t *testing.T, cfg GvproxyConfig) *guestTap {
 	return startNetworkWithSeams(t, cfg, networkSeams{})
 }
 
-// networkSeams carries what gvproxy_create fills from a box's secrets (the
-// MITM slots) and the two seams that would otherwise reach the outside world:
-// the host resolver, socket dialer, and selected transport. DNS defaults to
-// refusing; unscripted sockets may reach only literal loopback addresses.
+// networkSeams supplies the box's MITM settings and transport. Tests refuse
+// unscripted resolution and allow unscripted TCP dials only to literal loopback.
 type networkSeams struct {
 	ca            *BoxCA
 	secretMatcher *SecretHostMatcher
@@ -93,8 +90,7 @@ func refuseDial(_ context.Context, network, addr string) (net.Conn, error) {
 }
 
 // startNetworkWithSeams is startNetworkWith's body with the seams exposed. It
-// mirrors gvproxy_create: buildTapConfig → virtualnetwork.New →
-// installAllowNetHandlers with the same filter and dialer a box gets.
+// mirrors gvproxy_create through the controller that installs the handlers.
 func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) *guestTap {
 	t.Helper()
 
@@ -121,30 +117,13 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	if err != nil {
 		t.Fatalf("virtualnetwork.New: %v", err)
 	}
-	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet})
+	policy, err := newOutboundPolicyController(
+		vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher,
+		outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet},
+		egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect},
+	)
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	var filter *AllowNetFilter
-	if len(cfg.AllowNet) > 0 {
-		filter = newAllowNetFilter(cfg)
-	}
-	dialer, err := newEgressDialer(filter, cfg.Subnet)
-	if err != nil {
-		t.Fatalf("newEgressDialer: %v", err)
-	}
-	dialer.resolve = seams.resolve
-	dialer.dial = seams.dial
-	dialer.connect = seams.connect
-	if len(cfg.AllowNet) > 0 || seams.secretMatcher != nil {
-		if err := installAllowNetHandlers(vn, tapConfig, tapConfig.Ec2MetadataAccess, filter, dialer, seams.ca, seams.secretMatcher); err != nil {
-			t.Fatalf("installAllowNetHandlers: %v", err)
-		}
-	} else {
-		var natLock sync.Mutex
-		forwarder := TCPWithFilter(policy.stack, natTable(tapConfig), &natLock, tapConfig.Ec2MetadataAccess, nil, dialer, seams.ca, seams.secretMatcher)
-		policy.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, forwarder.HandlePacket)
 	}
 
 	guestSide, stackSide := net.Pipe()

@@ -21,21 +21,28 @@ type outboundPolicy struct {
 	AllowNet []string `json:"allow_net"`
 }
 
+type egressTransport struct {
+	resolve resolveFunc
+	dial    dialFunc
+	connect connectFunc
+}
+
 // One controller owns policy replacement for both transports and the NIC.
 // Forwarders capture immutable filters, so established flows keep their policy.
 type outboundPolicyController struct {
-	mu      sync.Mutex
-	current outboundPolicy
-	vn      *virtualnetwork.VirtualNetwork
-	config  *types.Configuration
-	guestIP string
-	stack   *stack.Stack
-	nic     tcpip.NICID
-	ca      *BoxCA
-	secrets *SecretHostMatcher
+	mu        sync.Mutex
+	current   outboundPolicy
+	vn        *virtualnetwork.VirtualNetwork
+	config    *types.Configuration
+	guestIP   string
+	stack     *stack.Stack
+	nic       tcpip.NICID
+	ca        *BoxCA
+	secrets   *SecretHostMatcher
+	transport egressTransport
 }
 
-func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy) (*outboundPolicyController, error) {
+func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
 	if initial.AllowNet == nil {
 		initial.AllowNet = []string{}
 	}
@@ -47,7 +54,10 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	if len(nics) != 1 {
 		return nil, fmt.Errorf("policy updates require one guest NIC, got %d", len(nics))
 	}
-	p := &outboundPolicyController{vn: vn, config: config, guestIP: guestIP, stack: s, ca: ca, secrets: secrets, current: initial}
+	p := &outboundPolicyController{
+		vn: vn, config: config, guestIP: guestIP, stack: s, ca: ca, secrets: secrets,
+		current: initial, transport: transport,
+	}
 	for id := range nics {
 		p.nic = id
 	}
@@ -58,7 +68,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	} else {
 		// Unrestricted TCP still uses the selected transport. Keep upstream's
 		// initial UDP handler until a complete policy replacement requires it.
-		dialer, err := newEgressDialer(nil, config.Subnet)
+		dialer, err := p.newDialer(nil)
 		if err != nil {
 			return nil, err
 		}
@@ -69,9 +79,24 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	return p, nil
 }
 
+func (p *outboundPolicyController) newDialer(filter *AllowNetFilter) (*egressDialer, error) {
+	dialer, err := newEgressDialer(filter, p.config.Subnet)
+	if err != nil {
+		return nil, err
+	}
+	if p.transport.resolve != nil {
+		dialer.resolve = p.transport.resolve
+	}
+	if p.transport.dial != nil {
+		dialer.dial = p.transport.dial
+	}
+	dialer.connect = p.transport.connect
+	return dialer, nil
+}
+
 func (p *outboundPolicyController) apply(policy outboundPolicy) error {
 	filter := NewAllowNetFilter(policy.AllowNet, p.config.GatewayIP, p.guestIP)
-	dialer, err := newEgressDialer(filter, p.config.Subnet)
+	dialer, err := p.newDialer(filter)
 	if err != nil {
 		return err
 	}
