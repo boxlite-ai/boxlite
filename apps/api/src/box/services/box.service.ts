@@ -39,6 +39,7 @@ import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
 import { noEffect } from '../../common/replay-no-effect'
 import { BoxClass } from '../enums/box-class.enum'
@@ -745,12 +746,26 @@ export class BoxService {
             }),
           )
     } catch (error) {
-      // The catch only runs when the claim did not commit, so the reservation
-      // is still exclusively ours: a same-organization concurrent claim
-      // conflicts at reserveExisting before any row claim, and a different
-      // organization's winner reserves in its own quota hash — leaving the
-      // reservation behind would 429 real creates for the grace window.
+      // The reservation in our quota hash is still exclusively ours: a
+      // same-organization concurrent claim conflicts at reserveExisting before
+      // any row claim, and a different organization's winner reserves in its
+      // own hash — leaving the reservation behind would 429 real creates.
+      //
+      // A lost CAS proves the claim transaction rolled back. Any other
+      // failure does not: a connection lost after COMMIT was sent leaves the
+      // outcome unknown, and a claim that did commit is then under-counted by
+      // one slot until the next per-minute reconciliation re-adds the Box from
+      // PostgreSQL. That is the chosen trade: keeping the reservation would
+      // hold the slot for the five-minute reservation grace whenever the claim
+      // did roll back, refusing this organization's creates for that long.
       if (reservedLimit !== undefined) {
+        if (!(error instanceof BoxConflictError)) {
+          this.logger.warn(
+            `Releasing the quota reservation of warm-pool Box ${warmPoolBox.id} after a claim failure that does not prove a rollback; reconciliation corrects the count if the claim committed: ${
+              error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+            }`,
+          )
+        }
         await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
       }
       throw error

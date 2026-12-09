@@ -2056,8 +2056,10 @@ describe('BoxService inbound defaults', () => {
     const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
     const releaseExisting = jest.fn().mockResolvedValue(undefined)
     const update = jest.fn().mockRejectedValue(new BoxConflictError())
+    const logger = { warn: jest.fn() }
     const service = Object.create(BoxService.prototype) as BoxService
     Object.assign(service as any, {
+      logger,
       boxRepository: { update },
       boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
       eventEmitter: { emit: jest.fn() },
@@ -2081,6 +2083,8 @@ describe('BoxService inbound defaults', () => {
       ),
     ).rejects.toBeInstanceOf(BoxConflictError)
     expect(releaseExisting).toHaveBeenCalledWith('org-1', 'warm-box')
+    // A lost CAS proves the rollback, so it is not reported as an unknown outcome.
+    expect(logger.warn).not.toHaveBeenCalled()
   })
 
   it('leaves no quota reservation behind when the lifecycle policy refuses the request', async () => {
@@ -2127,6 +2131,47 @@ describe('BoxService inbound defaults', () => {
     ).rejects.toBeInstanceOf(BadRequestError)
     expect(reserved).toEqual([])
     expect(update).not.toHaveBeenCalled()
+  })
+
+  it('releases the reservation and reports a claim failure that does not prove a rollback', async () => {
+    // A lost CAS proves the claim transaction rolled back. Any other failure
+    // may be a connection lost after COMMIT, so the claim can have committed:
+    // the release then under-counts the organization until reconciliation
+    // re-adds the Box. That trade is reported so its real frequency shows up.
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
+    const releaseExisting = jest.fn().mockResolvedValue(undefined)
+    const lostAcknowledgement = Object.assign(new Error('connection terminated'), { name: 'ConnectionError' })
+    const update = jest.fn().mockRejectedValue(lostAcknowledgement)
+    const logger = { warn: jest.fn() }
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      logger,
+      boxRepository: { update },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+      creationQuota: { enabled: true, reserveExisting: jest.fn().mockResolvedValue(undefined), releaseExisting },
+    })
+
+    await expect(
+      (service as any).assignWarmPoolBox(
+        warmPoolBox,
+        { name: 'assigned-box' },
+        { id: 'org-1' },
+        {},
+        {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            done: jest.fn(),
+          },
+        },
+      ),
+    ).rejects.toBe(lostAcknowledgement)
+    expect(releaseExisting).toHaveBeenCalledWith('org-1', 'warm-box')
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    expect(logger.warn.mock.calls[0][0]).toContain('warm-box')
+    expect(logger.warn.mock.calls[0][0]).toContain('ConnectionError: connection terminated')
   })
 
   it('refuses a malformed pick before any quota reservation is made', async () => {

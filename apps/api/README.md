@@ -1898,6 +1898,18 @@ for reconciliation. Reconciliation uses a renewable per-organization distributed
 lease, and active observations carry timestamps so an old PG snapshot cannot remove
 a Box admitted after that snapshot. Replicas do not repeat the same full repair.
 
+The warm-pool claim is the one path that releases on an unproven rollback. A lost
+compare-and-set proves its transaction rolled back; any other failure does not,
+because a connection lost after `COMMIT` was sent leaves the outcome unknown. When
+the claim did commit, the release under-counts the organization by one slot until
+the next per-minute pass re-adds the Box from PostgreSQL, so one extra create may be
+admitted for at most a minute. The exposure scales with the claim rate: one
+connection incident affects every claim that has a `COMMIT` in flight at that
+moment. Keeping the reservation instead would hold the slot for the five-minute
+reservation grace whenever the claim did roll back and refuse the organization's
+creates for that long, which is the worse outcome. A claim failure that does not
+prove a rollback is logged as a warning, so its real frequency stays measurable.
+
 Post-dispatch quota errors preserve their HTTP response but are not marked
 `noEffect`, so replay cannot execute the same request as if nothing happened. Once
 ADMITTED commits, later observation failures do not release quota or roll back to
