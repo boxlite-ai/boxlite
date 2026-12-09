@@ -359,3 +359,57 @@ fn retained_empty_bytes_exclude_partly_occupied_mappings() {
     assert_eq!(memory.retained_empty_mapped_bytes(), 0);
     assert_eq!(memory.mapped_bytes(), SLOT_SIZE);
 }
+
+#[test]
+fn reclaim_empty_slots_frees_retained_slot_from_failed_unplug() {
+    let (_, view, mut memory) = window(MockVm::failing_at(&[1]), 256);
+    let blocks = memory.blocks(HOTPLUG_START, 1).unwrap();
+    memory.plug(blocks.clone()).unwrap();
+
+    assert!(memory.unplug(blocks.clone()).is_err());
+    assert_eq!(memory.retained_empty_mapped_bytes(), SLOT_SIZE);
+    assert_eq!(memory.mapped_bytes(), SLOT_SIZE);
+
+    memory.reclaim_empty_slots().unwrap();
+    assert_eq!(memory.retained_empty_mapped_bytes(), 0);
+    assert_eq!(memory.mapped_bytes(), 0);
+    assert!(!view.memory().address_in_range(GuestAddress(HOTPLUG_START)));
+
+    memory.plug(blocks).unwrap();
+    assert_eq!(memory.mapped_bytes(), SLOT_SIZE);
+}
+
+#[test]
+fn reclaim_empty_slots_frees_unpublished_slot_from_failed_plug_rollback() {
+    let (_, view, mut memory) = window(MockVm::failing_at(&[1, 2]), 256);
+    let blocks = memory.blocks(SECOND_SLOT - BLOCK_SIZE, 2).unwrap();
+    assert!(memory.plug(blocks.clone()).is_err());
+    assert_eq!(memory.retained_empty_mapped_bytes(), SLOT_SIZE);
+    assert_eq!(memory.mapped_bytes(), SLOT_SIZE);
+    assert!(!view.memory().address_in_range(GuestAddress(HOTPLUG_START)));
+
+    memory.reclaim_empty_slots().unwrap();
+    assert_eq!(memory.retained_empty_mapped_bytes(), 0);
+    assert_eq!(memory.mapped_bytes(), 0);
+
+    memory.plug(blocks).unwrap();
+    assert_eq!(memory.mapped_bytes(), 2 * SLOT_SIZE);
+}
+
+#[test]
+fn reclaim_empty_slots_keeps_partly_occupied_slots_and_reports_unmap_failure() {
+    let (_, _, mut memory) = window(MockVm::failing_at(&[2, 3]), 256);
+    let first = memory.blocks(HOTPLUG_START, 1).unwrap();
+    let second = memory.blocks(SECOND_SLOT, 1).unwrap();
+    memory.plug(first.clone()).unwrap();
+    memory.plug(second).unwrap();
+
+    assert!(memory.unplug(first).is_err());
+    assert!(memory.reclaim_empty_slots().is_err());
+    assert_eq!(memory.retained_empty_mapped_bytes(), SLOT_SIZE);
+    assert_eq!(memory.mapped_bytes(), 2 * SLOT_SIZE);
+
+    memory.reclaim_empty_slots().unwrap();
+    assert_eq!(memory.retained_empty_mapped_bytes(), 0);
+    assert_eq!(memory.mapped_bytes(), SLOT_SIZE);
+}

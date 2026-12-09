@@ -22,6 +22,7 @@ struct MemoryGate {
     status: Mutex<vmm_socket::MemoryObservation>,
     managed_bytes: std::sync::atomic::AtomicU64,
     drop_once: AtomicBool,
+    retain_empty_once: AtomicBool,
     set_calls: AtomicUsize,
 }
 
@@ -40,6 +41,7 @@ impl MemoryGate {
             }),
             managed_bytes: std::sync::atomic::AtomicU64::new(GUEST_BASELINE),
             drop_once: AtomicBool::new(drop_once),
+            retain_empty_once: AtomicBool::new(false),
             set_calls: AtomicUsize::new(0),
         })
     }
@@ -318,11 +320,17 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
                             "command dropped before submission".into(),
                         ));
                     }
+                    let retained_empty_mib =
+                        if memory.retain_empty_once.swap(false, Ordering::SeqCst) {
+                            128
+                        } else {
+                            0
+                        };
                     *status = vmm_socket::MemoryObservation {
                         requested_mib: target,
                         plugged_mib: target,
-                        mapped_mib: target,
-                        retained_empty_mib: 0,
+                        mapped_mib: target + retained_empty_mib,
+                        retained_empty_mib,
                     };
                     memory
                         .managed_bytes
@@ -1209,7 +1217,7 @@ async fn memory_resize_returns_before_a_contended_write_can_publish_a_target() {
         let conn = rusqlite::Connection::open(db_path).unwrap();
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         locked.send(()).unwrap();
-        let _ = release.recv_timeout(Duration::from_secs(2));
+        let _ = release.recv_timeout(Duration::from_secs(30));
         conn.execute_batch("ROLLBACK").unwrap();
     });
     ready.await.unwrap();
@@ -1275,4 +1283,60 @@ async fn memory_resize_validates_before_control_and_disk_only_skips_telemetry() 
         .unwrap();
     assert_eq!(disk.disk_size_gb, 20);
     assert!(disk.memory.is_none());
+}
+
+#[tokio::test]
+async fn memory_resize_reclaims_retained_empty_slot_when_target_already_requested() {
+    let memory = MemoryGate::new(false);
+    let fixture = fixture(
+        GuestGate::with_memory(Some(memory.clone())),
+        VmmKind::Native,
+    )
+    .await;
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 512,
+        plugged_mib: 512,
+        mapped_mib: 640,
+        retained_empty_mib: 128,
+    };
+    memory
+        .managed_bytes
+        .store(GUEST_BASELINE + (512 << 20), Ordering::SeqCst);
+
+    let grow = crate::ResizeOptions {
+        memory_mib: Some(1024),
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_secs(2), fixture.bx.resize(grow))
+        .await
+        .expect("resize should not stall waiting on retained_empty_mib")
+        .unwrap()
+        .memory
+        .unwrap();
+    assert_eq!(res.completed_mib, 1024);
+    assert_eq!(memory.set_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn memory_resize_polls_and_reclaims_retained_empty_slot_after_transient_failure() {
+    let memory = MemoryGate::new(false);
+    memory.retain_empty_once.store(true, Ordering::SeqCst);
+    let fixture = fixture(
+        GuestGate::with_memory(Some(memory.clone())),
+        VmmKind::Native,
+    )
+    .await;
+
+    let grow = crate::ResizeOptions {
+        memory_mib: Some(1024),
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_secs(2), fixture.bx.resize(grow))
+        .await
+        .expect("resize should retry SetTarget during polling to reclaim retained_empty_mib")
+        .unwrap()
+        .memory
+        .unwrap();
+    assert_eq!(res.completed_mib, 1024);
+    assert_eq!(memory.set_calls.load(Ordering::SeqCst), 2);
 }

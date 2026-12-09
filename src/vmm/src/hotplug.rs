@@ -262,28 +262,55 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
                 emptied.push((slot, region));
             }
         }
-        if !emptied.is_empty() {
-            let removed: Vec<_> = emptied.iter().map(|(_, r)| r.start_addr()).collect();
-            // Removal cannot fail: KVM no longer maps these slots, so the view
-            // and the slot records must follow. A region already missing from
-            // the view counts as removed.
-            let Ok(()) = self.publish::<Infallible>(|map| {
-                Ok(removed.iter().fold(map, |map, &start| {
-                    map.remove_region(start, SLOT_SIZE)
-                        .map(|(map, _)| map)
-                        .unwrap_or(map)
-                }))
-            });
-            for (slot, _) in emptied {
-                self.slots[slot] = None;
+        self.remove_empty_slots(emptied);
+        result
+    }
+
+    /// Unregisters and removes any mapped slot whose blocks are all unplugged.
+    pub(crate) fn reclaim_empty_slots(&mut self) -> io::Result<()> {
+        let mut emptied = Vec::new();
+        let mut result = Ok(());
+        for slot in 0..self.slots.len() {
+            let Some(region) = self.slots[slot].clone() else {
+                continue;
+            };
+            let whole = slot * BLOCKS_PER_SLOT..(slot + 1) * BLOCKS_PER_SLOT;
+            if self.plugged[whole].iter().any(|&p| p) {
+                continue;
+            }
+            if let Err(error) = self.vm.unmap_memory(&kvm_region(&region)) {
+                result = Err(io::Error::other(error));
+            } else {
+                emptied.push((slot, region));
             }
         }
+        self.remove_empty_slots(emptied);
         result
     }
 
     /// Unplugs every block.
     pub(crate) fn unplug_all(&mut self) -> io::Result<()> {
         self.unplug(0..self.plugged.len())
+    }
+
+    fn remove_empty_slots(&mut self, emptied: Vec<(usize, Arc<GuestRegionMmap>)>) {
+        if emptied.is_empty() {
+            return;
+        }
+        let removed: Vec<_> = emptied.iter().map(|(_, r)| r.start_addr()).collect();
+        // Removal cannot fail: KVM no longer maps these slots, so the view
+        // and the slot records must follow. A region already missing from
+        // the view counts as removed.
+        let Ok(()) = self.publish::<Infallible>(|map| {
+            Ok(removed.iter().fold(map, |map, &start| {
+                map.remove_region(start, SLOT_SIZE)
+                    .map(|(map, _)| map)
+                    .unwrap_or(map)
+            }))
+        });
+        for (slot, _) in emptied {
+            self.slots[slot] = None;
+        }
     }
 
     fn map_slot(&self, slot: usize) -> io::Result<Arc<GuestRegionMmap>> {

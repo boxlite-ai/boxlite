@@ -147,21 +147,33 @@ impl<'a> MemoryResize<'a> {
         state.pending_mib = Some(target_mib);
         self.save(state)?;
         // A status read is ordered after earlier commands on the shim and VMM queues.
-        // Reissue only if the requested target is absent after that read.
-        if observed.requested_mib != target_mib {
-            let reply = memory_control(&self.socket, Some(added)).await?;
-            if reply != ControlReply::MemoryTargetPublished {
-                return Err(BoxliteError::Engine(
-                    "unexpected VMM memory resize reply".into(),
-                ));
-            }
+        // Reissue only if the requested target is absent or retained empty slots
+        // still need VMM reclamation after that read.
+        if observed.requested_mib != target_mib || observed.retained_empty_mib > 0 {
+            self.publish_target(added).await?;
             observed = self.observe().await?;
         }
         while !self.complete(&mut state, target_mib, &observed)? {
             tokio::time::sleep(POLL_INTERVAL).await;
+            if observed.requested_mib == target_mib
+                && observed.plugged_hotplug_mib == added
+                && observed.retained_empty_mib > 0
+            {
+                self.publish_target(added).await?;
+            }
             observed = self.observe().await?;
         }
         Ok(observed.resources(state))
+    }
+
+    async fn publish_target(&self, added: u32) -> BoxliteResult<()> {
+        let reply = memory_control(&self.socket, Some(added)).await?;
+        if reply != ControlReply::MemoryTargetPublished {
+            return Err(BoxliteError::Engine(
+                "unexpected VMM memory resize reply".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

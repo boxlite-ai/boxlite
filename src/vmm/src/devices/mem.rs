@@ -132,6 +132,9 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
                 format!("invalid hotplug memory size: {added_mib} MiB"),
             ));
         }
+        if let Err(error) = self.memory.reclaim_empty_slots() {
+            tracing::warn!(%error, "virtio-mem set_target left a retained slot mapped");
+        }
         let active = self
             .active
             .as_ref()
