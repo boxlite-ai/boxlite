@@ -33,15 +33,17 @@ describe('BoxRepository creation admission', () => {
     // set_config and the UPDATE must share one transaction/connection for the
     // lock_timeout to apply; the production code wraps them in one.
     manager.transaction = (callback: (transactionalManager: any) => unknown) => callback(manager)
+    const cacheInvalidation = {
+      invalidate: jest.fn(),
+      invalidateAndWait: jest.fn().mockResolvedValue(undefined),
+    }
+    const logger = { warn: jest.fn(), log: jest.fn(), error: jest.fn(), debug: jest.fn() }
     Object.assign(repository as any, {
       repository: { manager },
-      boxLookupCacheInvalidationService: {
-        invalidate: jest.fn(),
-        invalidateAndWait: jest.fn().mockResolvedValue(undefined),
-      },
-      logger: { warn: jest.fn(), log: jest.fn(), error: jest.fn(), debug: jest.fn() },
+      boxLookupCacheInvalidationService: cacheInvalidation,
+      logger,
     })
-    return { repository, query }
+    return { repository, query, cacheInvalidation, logger }
   }
 
   it('changes only admission columns under an expected-state guard', async () => {
@@ -74,6 +76,21 @@ describe('BoxRepository creation admission', () => {
 
     const [sql] = query.mock.calls[1]
     expect(sql).not.toContain('archived')
+  })
+
+  // The admission commit already happened; a failed cache invalidation must
+  // not fail the transition — the caller answers 409 on the stale entry until
+  // the cache TTL expires it.
+  it('returns the transitioned Box and warns when the cache invalidation rejects', async () => {
+    const { repository, cacheInvalidation, logger } = makeRepository([{ id: 'box-1', creationAdmission: 'admitted' }])
+    cacheInvalidation.invalidateAndWait.mockRejectedValue(new Error('redis down'))
+
+    const updated = await repository.transitionCreationAdmission('box-1', 'pending' as any, 'admitted' as any)
+
+    expect(updated).toMatchObject({ id: 'box-1', creationAdmission: 'admitted' })
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('Failed to invalidate box lookup cache after admission transition'),
+    )
   })
 
   it('rejects a stale or duplicate admission transition', async () => {

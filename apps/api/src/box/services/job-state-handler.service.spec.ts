@@ -328,3 +328,82 @@ describe('JobStateHandlerService CREATE_BOX state-change lock', () => {
     expect(h.redisLockProvider.unlock).toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
   })
 })
+
+// The compensation trigger arms on every settled CREATE_BOX delivery whose box
+// was not admitted at its own write: a delivery that lands the completion with
+// the row still pending must schedule exactly once, an admitted row must not
+// schedule at all, and a delivery whose cold read failed must keep the trigger
+// alive — the job is terminal and will never call back again.
+describe('JobStateHandlerService CREATE_BOX compensation trigger', () => {
+  function makeService(overrides: {
+    completeCreateBox?: jest.Mock
+    coldBox?: Record<string, unknown> | null
+    findOneError?: Error
+  }) {
+    const boxRepository = {
+      findOne: overrides.findOneError
+        ? jest.fn().mockRejectedValue(overrides.findOneError)
+        : jest.fn().mockResolvedValue(overrides.coldBox ?? null),
+      update: jest.fn().mockResolvedValue(undefined),
+      completeCreateBox: overrides.completeCreateBox ?? jest.fn().mockResolvedValue(null),
+    } as any
+    const redisLockProvider = { unlock: jest.fn().mockResolvedValue(undefined) } as any
+    const pullFailures = {
+      reasonFor: jest.fn(async (_box: unknown, reason: string) => reason),
+      isImageRelatedFailure: jest.fn().mockReturnValue(false),
+    }
+    const imageResolver = { invalidateOrganization: jest.fn().mockResolvedValue(undefined) }
+    const creationCompensation = { onCreateSettled: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobStateHandlerService(
+      boxRepository,
+      redisLockProvider,
+      { handleJobCompletion: jest.fn() } as any,
+      pullFailures as any,
+      { handleJobCompletion: jest.fn() } as any,
+      imageResolver as any,
+      creationCompensation as any,
+    )
+    return { service, boxRepository, redisLockProvider, pullFailures, creationCompensation }
+  }
+
+  const create = (status: JobStatus) =>
+    new Job({
+      id: 'job-1',
+      type: JobType.CREATE_BOX,
+      status,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+      errorMessage: 'create failed',
+    })
+
+  it('schedules compensation once for a COMPLETED delivery that landed a pending row', async () => {
+    const h = makeService({
+      completeCreateBox: jest.fn().mockResolvedValue({ id: 'box-1', creationAdmission: 'pending' }),
+    })
+
+    await h.service.handleJobCompletion(create(JobStatus.COMPLETED))
+
+    expect(h.creationCompensation.onCreateSettled).toHaveBeenCalledTimes(1)
+    expect(h.creationCompensation.onCreateSettled).toHaveBeenCalledWith('box-1')
+  })
+
+  it('does not schedule compensation for an admitted row', async () => {
+    const h = makeService({
+      completeCreateBox: jest.fn().mockResolvedValue({ id: 'box-1', creationAdmission: 'admitted' }),
+    })
+
+    await h.service.handleJobCompletion(create(JobStatus.COMPLETED))
+
+    expect(h.creationCompensation.onCreateSettled).not.toHaveBeenCalled()
+  })
+
+  it('still schedules compensation when the FAILED cold read throws', async () => {
+    const h = makeService({ findOneError: new Error('connection reset') })
+
+    await h.service.handleJobCompletion(create(JobStatus.FAILED))
+
+    expect(h.creationCompensation.onCreateSettled).toHaveBeenCalledTimes(1)
+    expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
+  })
+})

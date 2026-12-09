@@ -108,19 +108,25 @@ describe('BoxController.createAttachTicket', () => {
   })
 
   // The attach upgrade refuses unadmitted Boxes, so issuing must refuse them
-  // first: no ticket is ever minted for pending or rejected rows.
+  // first: no ticket is ever minted for pending or rejected rows — not even a
+  // billing-blocked one carrying an attachError, because the admission refusal
+  // precedes the billing gate.
   it.each([BoxCreationAdmission.PENDING, BoxCreationAdmission.REJECTED])(
     'refuses a ticket for a %s box with 409 and persists nothing',
     async (creationAdmission) => {
       const { controller, boxService, store } = makeController()
       boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', creationAdmission })
       const authContext = { userId: 'user-1', organizationId: 'org-1' } as never
+      billingAdmission.replace(['org-1'])
+      try {
+        const attempt = controller.createAttachTicket(authContext, 'my-box', { executionId: 'exec-1' })
 
-      const attempt = controller.createAttachTicket(authContext, 'my-box', { executionId: 'exec-1' })
-
-      await expect(attempt).rejects.toBeInstanceOf(ConflictException)
-      await expect(attempt).rejects.toMatchObject({ status: 409 })
-      expect(store.size).toBe(0)
+        await expect(attempt).rejects.toBeInstanceOf(ConflictException)
+        await expect(attempt).rejects.toMatchObject({ status: 409 })
+        expect(store.size).toBe(0)
+      } finally {
+        billingAdmission.replace([])
+      }
     },
   )
 

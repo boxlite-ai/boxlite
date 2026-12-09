@@ -498,11 +498,41 @@ describe('BoxRepository.update state activity', () => {
     expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
     expect(box.updatedAt).toEqual(updatedAt)
   })
+
+  // The pinned-lifecycle overrides answer a claim race, not an activity
+  // change: they must keep riding the guarded admission branch, whose
+  // optimistic where pins the lifecycle the claim read, even when no
+  // admission budget is in play.
+  it('runs an override-pinned update through the admission branch without a budget', async () => {
+    const { repo, manager, query, execute } = makeRepository()
+    const box = Object.assign(new Box('region-1'), {
+      id: 'box123456789',
+      organizationId: 'org-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      createdAt: new Date('2026-12-04T00:00:00Z'),
+      updatedAt: new Date('2026-12-04T00:00:00Z'),
+    })
+    const admission = jest.spyOn(repo as any, 'withCreationAdmission')
+
+    await repo.update('box123456789', {
+      updateData: { state: BoxState.CREATING },
+      entity: box,
+      whereOrganizationId: 'org-1',
+      whereLifecycle: { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false },
+    })
+
+    expect(admission).toHaveBeenCalled()
+    expect(manager.transaction).toHaveBeenCalledTimes(1)
+    expect(query).not.toHaveBeenCalled()
+    expect(execute).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('BoxRepository.completeCreateBox', () => {
   it('returns the updated Box and previous state from one statement', async () => {
-    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const { repo, query, manager, create, invalidate } = makeRepository(jest.fn())
     const updatedAt = new Date('2026-12-05T00:00:00Z')
     query.mockResolvedValue([
       {
@@ -525,6 +555,7 @@ describe('BoxRepository.completeCreateBox', () => {
     expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
     expect(box).toMatchObject({ id: 'box123456789', state: BoxState.STARTED, pending: false, updatedAt })
     expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.CREATING, pending: true }))
+    expect(invalidate).toHaveBeenCalledTimes(1)
     expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(
       box,
       expect.objectContaining({ state: BoxState.CREATING }),
@@ -572,7 +603,7 @@ describe('BoxRepository.completeCreateBox', () => {
 
 describe('BoxRepository.recoverFromCreateTimeout', () => {
   it('recovers with one conditional statement and reports the ERROR previous state', async () => {
-    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const { repo, query, manager, create, invalidate } = makeRepository(jest.fn())
     const updatedAt = new Date('2026-12-05T00:00:00Z')
     query.mockResolvedValue([
       {
@@ -605,6 +636,7 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
       updatedAt,
     })
     expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.ERROR, pending: true }))
+    expect(invalidate).toHaveBeenCalledTimes(1)
     expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(box, expect.objectContaining({ state: BoxState.ERROR }))
   })
 
@@ -657,7 +689,7 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
 
 describe('BoxRepository.recoverFromReconciliationError', () => {
   it('recovers with one conditional statement and reports the ERROR previous state', async () => {
-    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const { repo, query, manager, create, invalidate } = makeRepository(jest.fn())
     const updatedAt = new Date('2026-12-05T00:00:00Z')
     query.mockResolvedValue([
       {
@@ -679,6 +711,7 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
     expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
     expect(box).toMatchObject({ id: 'box123456789', state: BoxState.STARTED, pending: false, updatedAt })
     expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.ERROR, pending: true }))
+    expect(invalidate).toHaveBeenCalledTimes(1)
     expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(box, expect.objectContaining({ state: BoxState.ERROR }))
   })
 

@@ -79,9 +79,10 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     status: JobStatus,
     payload: string | null = null,
     fields: Pick<Job, 'errorMessage' | 'resultMetadata'> = { errorMessage: null, resultMetadata: null },
+    type: JobType = JobType.CREATE_BOX,
   ): Promise<Job> {
     const job = new Job({
-      type: JobType.CREATE_BOX,
+      type,
       status,
       runnerId,
       resourceType: ResourceType.BOX,
@@ -260,6 +261,33 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
       expect.objectContaining({ id: job.id, status: JobStatus.COMPLETED }),
     )
     expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.COMPLETED)
+  })
+
+  // The sibling race, on a non-CREATE_BOX job: the coalesced pair still takes
+  // exactly one IN_PROGRESS→FAILED transition, and FAILED stays behind the
+  // dispatch gate whatever the type — no re-dispatch for the racing retry.
+  it('lets both racing FAILED callbacks on a sibling job land one transition and one dispatch', async () => {
+    const job = await insertJob(
+      JobStatus.IN_PROGRESS,
+      null,
+      { errorMessage: null, resultMetadata: null },
+      JobType.STOP_BOX,
+    )
+
+    const [first, second] = await Promise.all([
+      updateRunnerJobStatus(service, job.id, runnerId, JobStatus.FAILED, 'stop failed'),
+      updateRunnerJobStatus(service, job.id, runnerId, JobStatus.FAILED, 'stop failed'),
+    ])
+
+    expect(first).toBeInstanceOf(Job)
+    expect(second).toBeInstanceOf(Job)
+    expect(first.status).toBe(JobStatus.FAILED)
+    expect(second.status).toBe(JobStatus.FAILED)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: job.id, status: JobStatus.FAILED, type: JobType.STOP_BOX }),
+    )
+    expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.FAILED)
   })
 
   // `startedAt` can come from another API instance whose clock is ahead, and the admin

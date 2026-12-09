@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import Redis from 'ioredis'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
+import { boxLookupCacheKeyById } from '../utils/box-lookup-cache.util'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 
@@ -147,5 +148,26 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
     await service.invalidate({ ...base(boxId), pending: true, updatedAt: at('2026-12-08T00:00:10Z') })
 
     await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toBeNull()
+  })
+
+  // The query-result cache client writes every cache id under its 'typeorm:'
+  // key prefix (the datasource cache options in app.module.ts), so the
+  // invalidation must DEL that prefixed key — a prefix mismatch would leave
+  // stale entries serving reads until the TTL.
+  it('deletes the TypeORM query-result cache entry under its key prefix', async () => {
+    const boxId = randomUUID()
+    const typeorm = redis.duplicate()
+    typeorm.options.keyPrefix = 'typeorm:'
+    try {
+      const cacheId = boxLookupCacheKeyById({ organizationId: 'org-1', returnDestroyed: false, id: boxId })
+      await typeorm.set(cacheId, 'cached-rows')
+      expect(await typeorm.get(cacheId)).toBe('cached-rows')
+
+      await service.invalidateAndWait({ id: boxId, organizationId: 'org-1', name: 'my-box' })
+
+      expect(await typeorm.get(cacheId)).toBeNull()
+    } finally {
+      typeorm.disconnect()
+    }
   })
 })

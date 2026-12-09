@@ -5,7 +5,9 @@
 
 import { NotificationService } from './notification.service'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
+import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
 import { BoxState } from '../../box/enums/box-state.enum'
+import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxCreationAdmission } from '../../box/enums/box-creation-admission.enum'
 import { Box } from '../../box/entities/box.entity'
 
@@ -33,13 +35,22 @@ describe('NotificationService commercial admission', () => {
 
     expect(emitter.emitBoxCreated).toHaveBeenCalledWith({ id: 'box-1' })
   })
+
+  it('publishes the create notification for an admitted box on the created event', async () => {
+    const { service, boxService, emitter } = makeService()
+
+    await service.handleBoxCreated({ box: { creationAdmission: BoxCreationAdmission.ADMITTED } } as never)
+
+    expect(boxService.toBoxDto).toHaveBeenCalledWith({ creationAdmission: BoxCreationAdmission.ADMITTED })
+    expect(emitter.emitBoxCreated).toHaveBeenCalledWith({ id: 'box-1' })
+  })
 })
 
 describe('NotificationService box state events', () => {
   function makeService() {
     const updatedAt = new Date('2026-12-01T00:00:00.000Z')
     const box = Object.assign(new Box('us', 'box-1'), { id: 'box-id-1', updatedAt })
-    const notificationEmitter = { emitBoxStateUpdated: jest.fn() }
+    const notificationEmitter = { emitBoxStateUpdated: jest.fn(), emitBoxDesiredStateUpdated: jest.fn() }
     const boxService = { toBoxDto: jest.fn().mockResolvedValue({ id: 'box-id-1' }) }
     const service = new NotificationService(
       notificationEmitter as never,
@@ -78,4 +89,34 @@ describe('NotificationService box state events', () => {
       BoxState.STARTED,
     )
   })
+
+  // External dashboards must not observe a Box they never received a
+  // created/admitted event for, in either state event shape.
+  it.each([BoxCreationAdmission.PENDING, BoxCreationAdmission.REJECTED])(
+    'withholds the state event dashboard emission for a %s box',
+    async (admission) => {
+      const { service, box, notificationEmitter, boxService } = makeService()
+      box.creationAdmission = admission
+
+      await service.handleBoxStateUpdated(new BoxStateUpdatedEvent(box, BoxState.CREATING, BoxState.STARTED))
+
+      expect(notificationEmitter.emitBoxStateUpdated).not.toHaveBeenCalled()
+      expect(boxService.toBoxDto).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([BoxCreationAdmission.PENDING, BoxCreationAdmission.REJECTED])(
+    'withholds the desired-state event dashboard emission for a %s box',
+    async (admission) => {
+      const { service, box, notificationEmitter, boxService } = makeService()
+      box.creationAdmission = admission
+
+      await service.handleBoxDesiredStateUpdated(
+        new BoxDesiredStateUpdatedEvent(box, BoxDesiredState.STARTED, BoxDesiredState.STOPPED),
+      )
+
+      expect(notificationEmitter.emitBoxDesiredStateUpdated).not.toHaveBeenCalled()
+      expect(boxService.toBoxDto).not.toHaveBeenCalled()
+    },
+  )
 })
