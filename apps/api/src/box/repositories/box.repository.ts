@@ -498,7 +498,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       checkpointState.activeJobId = null
       checkpointState.sequence += 1
       await manager.save(BoxCheckpointState, checkpointState)
-      Object.assign(box, Box.getSoftDeleteUpdate(box), {
+      const softDelete = Box.getSoftDeleteUpdate(box)
+      Object.assign(box, softDelete, {
         state: BoxState.ERROR,
         recoverable: false,
         errorReason: 'Checkpoint operation cancelled for Box deletion',
@@ -508,9 +509,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       // One statement: the save()+re-stamp pair would first overwrite the row's
       // monotonic watermark with a client clock (TypeORM's update-date column)
       // and then floor off that clobbered value, letting updatedAt regress
-      // below the previous stamp.
+      // below the previous stamp. getSoftDeleteUpdate is computed once — its
+      // name embeds the box name, so a second call after the Object.assign
+      // would double-prefix it and break the CI deletion ledger lookup.
       const setValues: Record<string, unknown> = {
-        ...Box.getSoftDeleteUpdate(box),
+        ...softDelete,
         state: BoxState.ERROR,
         recoverable: false,
         errorReason: 'Checkpoint operation cancelled for Box deletion',

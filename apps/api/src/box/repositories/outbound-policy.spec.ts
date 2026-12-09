@@ -46,7 +46,8 @@ function fixture() {
   return { repository, manager, box, setValues, execute, builder }
 }
 
-describe('outbound policy persistence', () => {  it('applies before persistence and clears an old list', async () => {
+describe('outbound policy persistence', () => {
+  it('applies before persistence and clears an old list', async () => {
     const { repository, manager, setValues, builder } = fixture()
     const apply = jest.fn().mockResolvedValue(undefined)
     const result = await repository.replaceOutbound('box1', 'org1', { mode: 'enabled', allow_net: [] }, apply)

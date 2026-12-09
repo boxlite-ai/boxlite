@@ -5,6 +5,9 @@
 
 import { BoxRepository } from './box.repository'
 import { Box } from '../entities/box.entity'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
+import { Checkpoint } from '../entities/checkpoint.entity'
+import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
@@ -44,11 +47,14 @@ function makeRepository(
     findOne,
     update: jest.fn().mockResolvedValue({ affected: 1 }),
     upsert: jest.fn().mockResolvedValue(undefined),
+    save: jest.fn().mockResolvedValue(undefined),
     createQueryBuilder: jest.fn(() => queryBuilder),
     create,
   }
   const manager = {
     query,
+    findOneBy: jest.fn(),
+    save: jest.fn().mockResolvedValue(undefined),
     transaction: jest.fn(async (cb: (em: typeof entityManager) => Promise<unknown>) => cb(entityManager)),
   }
   const dataSource = {
@@ -424,6 +430,47 @@ describe('BoxRepository.requestDestroy', () => {
 
     await expect((repo as any).requestDestroy(destroyableBox())).rejects.toThrow(BoxConflictError)
     expect(query).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('BoxRepository.deleteCheckpointTarget', () => {
+  it('persists a single DESTROYED_ prefix on the renamed box', async () => {
+    const { repo, manager, findOne, entityManager } = makeRepository()
+    jest.spyOn(repo as any, 'afterBoxWrite').mockResolvedValue(undefined)
+    const box = Object.assign(new Box('region-1', 'ci-jit-' + 'a'.repeat(32)), {
+      organizationId: 'org-1',
+      state: BoxState.STOPPED,
+      pending: true,
+      updatedAt: new Date('2026-12-09T00:00:00Z'),
+    })
+    const checkpointState = { boxId: box.id, activeJobId: 'job-1', sequence: 2 } as BoxCheckpointState
+    manager.findOneBy.mockResolvedValue({
+      id: 'op-1',
+      boxId: box.id,
+      organizationId: 'org-1',
+      jobId: 'job-1',
+      checkpointId: 'cp-1',
+      sequence: 2,
+    })
+    entityManager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return { id: 'cp-1' }
+      if (entity === Box) return box
+      if (entity === BoxCheckpointState) return checkpointState
+      if (entity === CheckpointOperation) return { id: 'op-1', jobId: 'job-1', state: 'pending' }
+      return null
+    })
+
+    await repo.deleteCheckpointTarget(box, checkpointState)
+
+    const builder = entityManager.createQueryBuilder.mock.results.at(-1)!.value
+    const setValues = builder.set.mock.calls.at(-1)![0] as Record<string, unknown>
+    // The soft-delete name embeds the box name; computing it twice (once on
+    // the entity, once on the SET) would double-prefix and break the CI
+    // deletion ledger lookup.
+    expect(String(setValues.name)).toMatch(/^DESTROYED_ci-jit-[0-9a-f]{32}_[0-9]+$/)
+    expect(String(setValues.name).match(/DESTROYED_/g)).toHaveLength(1)
+    expect(String(box.name)).toMatch(/^DESTROYED_ci-jit-[0-9a-f]{32}_[0-9]+$/)
+    void findOne
   })
 })
 
