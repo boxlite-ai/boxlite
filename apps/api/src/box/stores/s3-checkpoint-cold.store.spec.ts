@@ -7,17 +7,11 @@ import {
 } from '@aws-sdk/client-s3'
 import { ConfigService } from '@nestjs/config'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { Checkpoint } from '../entities/checkpoint.entity'
 import { CheckpointArchiveStore } from './checkpoint-archive.store'
 
-const fixture = readFileSync(
-  resolve(__dirname, '../../../../runner/pkg/storage/testdata/s3-cold-refs.json'),
-  'utf8',
-).trim()
-const pinned = JSON.parse(fixture).version as string
+const pinned = 'v+1/sample'
 const bucket = 'checkpoint-tests'
 const prefix = `s3://${bucket}/checkpoints/`
 const key = 'checkpoints/org/capture/archive.boxlite'
@@ -66,7 +60,7 @@ describe('S3 checkpoint cold storage through the API', () => {
         if (registerBeforeWrite) {
           registerBeforeWrite = false
           // The Go Runner wins the first conditional create with a cold hold.
-          body = fixture
+          body = JSON.stringify({ version: pinned, rev: 1, original: true, cold: true, deleting: false })
           rev = 1
           throw conflict
         }

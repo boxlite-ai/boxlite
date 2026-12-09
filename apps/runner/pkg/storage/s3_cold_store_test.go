@@ -26,10 +26,6 @@ import (
 )
 
 func TestS3ColdStoreConcurrentSourceRelease(t *testing.T) {
-	fixture, err := os.ReadFile("testdata/s3-cold-refs.json")
-	if err != nil {
-		t.Fatal(err)
-	}
 	ref := ObjectVersion{"s3://archives/data", "v+1/sample"}
 	disk := []byte("checkpoint")
 	digest := fmt.Sprintf("%x", sha256.Sum256(disk))
@@ -113,7 +109,8 @@ func TestS3ColdStoreConcurrentSourceRelease(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || string(bytes.TrimSpace(fixture)) != record {
+			const retained = `{"version":"v+1/sample","rev":1,"original":true,"cold":true,"deleting":false}`
+			if err != nil || record != retained {
 				t.Fatalf("Go reference record=%s err=%v", record, err)
 			}
 			err = store.DeleteSource(t.Context(), o)
