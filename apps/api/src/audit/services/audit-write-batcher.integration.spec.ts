@@ -15,7 +15,10 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
   let writer: AuditWriteSink & { onApplicationShutdown(): Promise<void> }
 
   beforeEach(async () => {
-    schema = `audit_batch_${randomUUID().replaceAll('-', '')}`
+    // The worker stamps its connections as `boxlite-audit-worker:${schema}`, and
+    // PostgreSQL truncates application_name to 63 characters. Keep the schema
+    // short enough that the pg_stat_activity filter below stays exact.
+    schema = `audit_b_${randomUUID().replaceAll('-', '')}`
     db = await new DataSource({
       type: 'postgres',
       host: process.env.DB_HOST,
@@ -190,7 +193,10 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
       // parallel suites run their own boxlite-audit-worker threads.
       await db.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE')
       const flushing = writer.insert(victim)
-      for (let attempt = 0; attempt < 100 && !backend; attempt++) {
+      for (let attempt = 0; attempt < 300 && !backend; attempt++) {
+        // pg_stat_activity is snapshotted for the whole lock-holding transaction;
+        // refresh it to see a backend that started waiting after the first poll.
+        await db.query('SELECT pg_stat_clear_snapshot()')
         ;[backend] = await db.query(
           "SELECT pid FROM pg_stat_activity WHERE application_name LIKE $1 AND wait_event_type = 'Lock'",
           [`boxlite-audit-worker:${schema}%`],
@@ -219,7 +225,8 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
     try {
       await db.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE')
       const blocked = writer.insert(audit())
-      for (let attempt = 0; attempt < 100 && !backend; attempt++) {
+      for (let attempt = 0; attempt < 300 && !backend; attempt++) {
+        await db.query('SELECT pg_stat_clear_snapshot()')
         ;[backend] = await db.query(
           "SELECT pid FROM pg_stat_activity WHERE application_name LIKE $1 AND wait_event_type = 'Lock'",
           [`boxlite-audit-worker:${schema}%`],
