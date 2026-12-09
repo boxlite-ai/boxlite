@@ -4,10 +4,12 @@
  */
 
 import { BoxliteBoxController } from './boxlite-box.controller'
-import { RequestTimeoutException } from '@nestjs/common'
+import { ConflictException, RequestTimeoutException } from '@nestjs/common'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.error'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxService } from '../box/services/box.service'
 import { Context } from '../common/context/context'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
 
@@ -18,7 +20,7 @@ const startedBox = {
   organizationId: organization.id,
   name: 'box-1',
   state: BoxState.STARTED,
-  creationAdmission: BoxCreationAdmission.PENDING,
+  creationAdmission: BoxCreationAdmission.ADMITTED,
   image: 'boxlite/base',
   cpu: 1,
   memory: 1,
@@ -32,6 +34,9 @@ function makeController(speculativeAdmission?: any) {
     start: jest.fn().mockResolvedValue(startedBox),
     stop: jest.fn().mockResolvedValue({ id: 'box-1' }),
     toBoxDto: jest.fn().mockResolvedValue(startedBox),
+    // The real method: a pure creationAdmission check, so the stub needs no
+    // behavior of its own and the 409 below is the gate's actual contract.
+    assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
   }
   const boxStateWaiter = { waitForStarted: jest.fn() }
   const commerceBoxLimitService = { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(3) }
@@ -71,6 +76,24 @@ describe('BoxliteBoxController creation limit', () => {
     await controller.startBox(authContext as never, 'box-1', Context.user())
     await controller.stopBox(authContext as never, 'box-1', Context.user())
     expect(commerceBoxLimitService.resolveMaxCreatedBoxes).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses the in-progress fast path for a box that has not cleared admission', async () => {
+    const { controller, boxService, boxStateWaiter } = makeController()
+    // A freshly persisted speculative Box sits in exactly the states the fast
+    // path waits on — waiting would serve it (201) before admission resolved.
+    boxService.findOneByIdOrName.mockResolvedValue({
+      ...startedBox,
+      state: BoxState.STARTING,
+      desiredState: BoxDesiredState.STARTED,
+      creationAdmission: BoxCreationAdmission.PENDING,
+    })
+
+    await expect(controller.startBox(authContext as never, 'box-1', Context.user())).rejects.toBeInstanceOf(
+      ConflictException,
+    )
+    expect(boxStateWaiter.waitForStarted).not.toHaveBeenCalled()
+    expect(boxService.start).not.toHaveBeenCalled()
   })
 
   it('does not persist or wait for startup when Commerce admission fails', async () => {

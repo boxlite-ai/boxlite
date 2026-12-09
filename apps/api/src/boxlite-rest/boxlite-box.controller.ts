@@ -520,6 +520,11 @@ export class BoxliteBoxController {
     let box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
 
+    // Before the in-progress fast path too: a speculative Box still pending
+    // admission (or an uncompensated rejection) sits in exactly the states the
+    // fast path waits on, and waiting must not serve it before start()'s own
+    // assert would. Pure check on the loaded entity, no IO.
+    this.boxService.assertCommerciallyAdmitted(box)
     if (this.isStartAlreadyInProgress(box)) {
       const dto = await this.boxStateWaiter.waitForStarted(
         box.id,
