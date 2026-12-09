@@ -341,8 +341,12 @@ the normal Stop event. The existing manager and Runner complete the transition.
 Conditional repository updates serialize competing lifecycle requests and reject
 a Stop if the Box's organization changed after lookup.
 
-The worker processes candidates sequentially within a 30-second submission
-window. It waits for each submitted operation and saves the last attempted
+With billing enabled, each idle API replica tries to acquire the stop lease
+every five seconds (about 12 attempts per minute). The lease owner then checks
+for a pending batch.
+
+The worker submits stops sequentially within 30 seconds of the start of the
+Commerce request. It waits for each submitted operation and saves the last attempted
 creation timestamp and ID in a shared Redis checkpoint before releasing its lease.
 The next run starts after that position and wraps around, including when a different
 worker acquires the lease or the previous Box no longer appears in the candidates.
