@@ -311,14 +311,10 @@ func run() int {
 	// IN_PROGRESS replay runs: a POST the intake accepts registers in the
 	// shared job dedupe cache, so the replay can never re-execute or mis-kill
 	// it. A bind failure stays fatal, as before.
-	select {
-	case <-apiServer.Ready():
-	case err := <-apiServerErrChan:
-		logger.Error("API server error", "error", err)
-		return 1
-	}
-
-	if cfg.ApiVersion == 2 {
+	err = startAfterIntakeReady(apiServer.Ready(), apiServerErrChan, func() {
+		if cfg.ApiVersion != 2 {
+			return
+		}
 		go func() {
 			logger.Info("Starting healthcheck service")
 			healthcheckService.Start(ctx)
@@ -329,6 +325,10 @@ func run() int {
 			logger.Info("Starting poller service")
 			pollerService.Start(ctx, intake)
 		}()
+	})
+	if err != nil {
+		logger.Error("API server error", "error", err)
+		return 1
 	}
 
 	interruptChannel := make(chan os.Signal, 1)
@@ -365,6 +365,21 @@ func run() int {
 		logger.Info("Shutdown complete")
 		return 143
 	}
+}
+
+// startAfterIntakeReady runs start — the healthcheck loop and the job poller —
+// only once the API listener is bound, and gives up with the server's error
+// when binding fails. Direct CREATE_BOX dispatch relies on that order: READY is
+// never advertised, and the startup IN_PROGRESS replay never lists, before the
+// intake can answer.
+func startAfterIntakeReady(ready <-chan struct{}, serverErr <-chan error, start func()) error {
+	select {
+	case <-ready:
+	case err := <-serverErr:
+		return err
+	}
+	start()
+	return nil
 }
 
 // Stop both workers before the Runner closes the native BoxLite client.

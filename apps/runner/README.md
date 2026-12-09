@@ -1301,6 +1301,11 @@ requires a working VM runtime and OpenSSH: it reconnects after enable using the
 original trusted host key and account key. HTTP fixtures alone do not verify
 that the guest listener restarts.
 
+Startup order is a unit test:
+`make test:apps:runner FILTER=TestStartAfterIntakeReady` fails if the healthcheck
+loop or the job poller can start before the runner's HTTP listener is bound — the
+order a direct CREATE_BOX dispatch relies on. It needs no VM runtime.
+
 ```bash
 # All runner tests
 make test:apps:runner
