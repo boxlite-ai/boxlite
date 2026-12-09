@@ -516,6 +516,9 @@ The `analyze` job is a matrix over `actions`, `c-cpp`, `go`, `javascript-typescr
 `rust`. All use `build-mode: none` (source only, no compile) except `go`, whose extractor has to
 observe a real build and therefore uses `autobuild`.
 
+On a cold runner, `Initialize CodeQL` downloads the official Linux x64 gzip bundle to a temporary file before extracting it.
+The log reports download and extraction times separately. Review the CLI version in the `tools` URL when updating the CodeQL Action.
+
 ## Manual component builds
 
 Select one of the six component commands in `mbuild-release.yml`. Go uses the matching C SDK matrix and Runner uses only the Linux x64 C archive. The parent runs the selected component’s checks before publishing it.
