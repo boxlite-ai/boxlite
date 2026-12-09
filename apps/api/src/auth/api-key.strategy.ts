@@ -23,6 +23,7 @@ import { JWT_REGEX } from './constants/jwt-regex.constant'
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../common/utils/singleflight.util'
+import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 
 export type ApiKeyUserCache = {
   userId: string
@@ -54,7 +55,36 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
 
   @WithInstrumentation('auth.api_key_validate')
   async validate(token: string): Promise<AuthContextType | null> {
+    // Passport forwards its verified callback as the second argument to this
+    // method, so the runner-only mode must never be selectable through this
+    // entry point.
     return this.validationSingleflight.run(generateApiKeyHash(token), () => this.validateUncached(token))
+  }
+
+  /**
+   * Runner-only credential check used by runner-facing callbacks. It skips the
+   * internal service keys and the user API-key path entirely, so a runner token
+   * cannot fall through the user-key path and ordinary user traffic never
+   * records `runner_auth` cache metrics. `validate` cannot take a runnerOnly
+   * flag: passport calls it as validate(token, verifiedCallback), which a
+   * second parameter would mistake for the flag.
+   */
+  @WithInstrumentation('auth.api_key_validate')
+  async validateRunner(token: string): Promise<AuthContextType | null> {
+    return this.validationSingleflight.run(`runner:${generateApiKeyHash(token)}`, () =>
+      this.validateRunnerUncached(token),
+    )
+  }
+
+  private async validateRunnerUncached(token: string): Promise<AuthContextType | null> {
+    if (!this.isRunnerAuthCacheEnabled()) return this.findRunner(token)
+    const cachedRunner = this.runnerAuthCache.get(generateApiKeyHash(token))
+    if (cachedRunner) {
+      recordApiModuleCacheAccess('runner_auth', 'hit')
+      return cachedRunner
+    }
+    recordApiModuleCacheAccess('runner_auth', 'miss')
+    return this.findRunner(token)
   }
 
   private async validateUncached(token: string): Promise<AuthContextType | null> {
@@ -99,6 +129,7 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       return cachedRunner
     }
 
+
     try {
       const apiKey = await this.findApiKey(token)
       await this.apiKeyService.updateLastUsedAt(apiKey.organizationId, apiKey.userId, apiKey.name, new Date())
@@ -124,21 +155,9 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       // Continue to check runner API keys if user check fails
     }
 
-    try {
-      const runner = await this.runnerService.findByApiKey(token)
-      if (runner) {
-        this.logger.debug(`Runner API key found for runner: ${runner.id}`)
-        const context: AuthContextType = {
-          role: 'runner',
-          runnerId: runner.id,
-          runner,
-        }
-        if (this.isRunnerAuthCacheEnabled()) this.runnerAuthCache.set(generateApiKeyHash(token), context)
-        return context
-      }
-    } catch (error) {
-      this.logger.debug('Error checking runner API key:', error)
-    }
+    const runner = await this.findRunner(token)
+    if (runner) return runner
+
 
     try {
       const region = await this.regionService.findOneByProxyApiKey(token)
@@ -158,6 +177,24 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
 
   private isRunnerAuthCacheEnabled(): boolean {
     return this.configService.get('runnerAuthCache.enabled') !== false
+  }
+
+  private async findRunner(token: string): Promise<AuthContextType | null> {
+    try {
+      const runner = await this.runnerService.findByApiKey(token)
+      if (!runner) return null
+      this.logger.debug(`Runner API key found for runner: ${runner.id}`)
+      const context: AuthContextType = {
+        role: 'runner',
+        runnerId: runner.id,
+        runner,
+      }
+      if (this.isRunnerAuthCacheEnabled()) this.runnerAuthCache.set(generateApiKeyHash(token), context)
+      return context
+    } catch (error) {
+      this.logger.debug('Error checking runner API key:', error)
+      return null
+    }
   }
 
   async findApiKey(token: string): Promise<ApiKey> {
