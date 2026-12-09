@@ -264,6 +264,9 @@ export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
     this.dropped.add(pending.length, { reason: 'worker_error' })
     pending.forEach((command) => command.reject(error))
     void worker?.terminate()
+    // The 'exit' listener ignores this worker once it is detached, so a
+    // shutdown in progress needs the wake-up here instead of waiting it out.
+    this.resolveShutdown?.()
     this.scheduleRespawn()
   }
 

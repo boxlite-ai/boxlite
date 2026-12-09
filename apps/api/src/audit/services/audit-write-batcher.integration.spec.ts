@@ -192,20 +192,24 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
       // schema-scoped application_name and the Lock wait_event pin the victim:
       // parallel suites run their own boxlite-audit-worker threads.
       await db.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE')
-      const flushing = writer.insert(victim)
+      // Attach the assertion up front: the statement may already reject while
+      // the loop below is still polling for its backend. Ruling out the deadline
+      // mapping keeps the 1s lock_timeout from standing in for the disconnect;
+      // the driver's own message depends on the server's lc_messages.
+      const flushing = expect(writer.insert(victim)).rejects.not.toThrow('Audit database operation timed out')
       for (let attempt = 0; attempt < 300 && !backend; attempt++) {
         // pg_stat_activity is snapshotted for the whole lock-holding transaction;
         // refresh it to see a backend that started waiting after the first poll.
         await db.query('SELECT pg_stat_clear_snapshot()')
         ;[backend] = await db.query(
-          "SELECT pid FROM pg_stat_activity WHERE application_name LIKE $1 AND wait_event_type = 'Lock'",
-          [`boxlite-audit-worker:${schema}%`],
+          "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+          [`boxlite-audit-worker:${schema}`],
         )
         if (!backend) await new Promise((resolve) => setTimeout(resolve, 20))
       }
       expect(backend).toBeDefined()
       await db.query('SELECT pg_terminate_backend($1)', [backend!.pid])
-      await expect(flushing).rejects.toThrow()
+      await flushing
     } finally {
       await db.query('ROLLBACK')
     }
@@ -220,24 +224,26 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
 
   it('maps a real PostgreSQL lock timeout to the audit deadline error and keeps serving', async () => {
     if (!worker) return
+    // Warm the worker thread and its connection so the lock wait starts promptly.
+    await writer.insert(audit())
     await db.query('BEGIN')
     let backend: { pid: number } | undefined
     try {
       await db.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE')
-      const blocked = writer.insert(audit())
+      // The lock_timeout that withConnection derives from the audit deadline
+      // (1s) ends the statement. Attach the assertion up front so the rejection
+      // is handled while the loop below is still polling for the backend.
+      const blocked = expect(writer.insert(audit())).rejects.toThrow('Audit database operation timed out')
       for (let attempt = 0; attempt < 300 && !backend; attempt++) {
         await db.query('SELECT pg_stat_clear_snapshot()')
         ;[backend] = await db.query(
-          "SELECT pid FROM pg_stat_activity WHERE application_name LIKE $1 AND wait_event_type = 'Lock'",
-          [`boxlite-audit-worker:${schema}%`],
+          "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+          [`boxlite-audit-worker:${schema}`],
         )
         if (!backend) await new Promise((resolve) => setTimeout(resolve, 20))
       }
       expect(backend).toBeDefined()
-      // Hold the lock past the statement's lock_timeout, which withConnection
-      // derives from the remaining audit deadline (1s here).
-      await new Promise((resolve) => setTimeout(resolve, 1300))
-      await expect(blocked).rejects.toThrow('Audit database operation timed out')
+      await blocked
     } finally {
       await db.query('ROLLBACK')
     }

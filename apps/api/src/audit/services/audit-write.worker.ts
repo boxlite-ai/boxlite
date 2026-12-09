@@ -30,8 +30,9 @@ const pool = new Pool({
       : AUDIT_WRITE_TIMEOUT_MS,
   idleTimeoutMillis: database.pool.idleTimeoutMillis,
   // The schema suffix lets per-suite diagnostics (and integration tests)
-  // attribute connections to one application instance.
-  application_name: database.schema ? `boxlite-audit-worker:${database.schema}`.slice(0, 64) : 'boxlite-audit-worker',
+  // attribute connections to one application instance. PostgreSQL truncates
+  // application_name to 63 characters, so the suffix is cut to fit.
+  application_name: database.schema ? `boxlite-audit-worker:${database.schema}`.slice(0, 63) : 'boxlite-audit-worker',
   options: database.schema ? `-c search_path=${database.schema},public` : undefined,
 })
 

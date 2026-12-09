@@ -236,15 +236,15 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
             }
           } catch (cause) {
             const error = cause instanceof Error ? cause : new Error(String(cause))
-            // Abort paths rethrow unsettled: withConnection maps timeout codes
-            // once and the outer catch settles every remaining command with
-            // the same mapped error instead of per-group driver messages.
-            if (this.shouldAbortFlush(error, controller)) throw error
             this.failures.add(1, { type: group[0].type })
             this.report?.({ type: 'statement-failure', commandType: group[0].type })
             this.logger.error(
               `Audit ${group[0].type} statement failed for ${commands.length} commands: ${error.message}`,
             )
+            // Abort paths rethrow unsettled: withConnection maps timeout codes
+            // once and the outer catch settles every remaining command with
+            // the same mapped error instead of per-group driver messages.
+            if (this.shouldAbortFlush(error, controller)) throw error
             // A single poisoned row must not take its batch mates down: retry
             // deterministic data/constraint failures row by row.
             if (commands.length > 1 && this.isRowLevelError(error)) {

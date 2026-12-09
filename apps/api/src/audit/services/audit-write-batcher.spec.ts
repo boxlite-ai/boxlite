@@ -1,4 +1,5 @@
 import { Repository } from 'typeorm'
+import { Logger } from '@nestjs/common'
 import { metrics } from '@opentelemetry/api'
 import { AuditLog } from '../entities/audit-log.entity'
 import { TypedConfigService } from '../../config/typed-config.service'
@@ -469,27 +470,40 @@ describe('AuditWriteBatcher', () => {
   it('tears the client down when the shutdown drain aborts a second batch', async () => {
     jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] })
     try {
+      const firstInsertStarted = deferred()
+      const releaseFirst = deferred<unknown>()
+      const secondInsertStarted = deferred()
       const hanging = deferred<unknown>()
-      const secondBatchStarted = deferred()
+      let inserts = 0
       const { batcher, client } = setup(async (sql) => {
-        if (sql.includes('INSERT INTO audit_log')) {
-          secondBatchStarted.resolve()
+        if (!sql.includes('INSERT INTO audit_log')) return []
+        inserts += 1
+        if (inserts > 1) {
+          secondInsertStarted.resolve()
           return hanging.promise
         }
-        return []
+        firstInsertStarted.resolve()
+        return releaseFirst.promise
       })
       const writes = Array.from({ length: 66 }, (_, i) =>
         batcher.insert(audit(`00000000-0000-4000-8000-${String(i + 200).padStart(12, '0')}`)),
       )
-      await secondBatchStarted.promise
-      const rejections = writes.map((write) => expect(write).rejects.toThrow('Audit shutdown drain deadline exceeded'))
+      // Shutdown starts while the first batch is in flight; it still completes.
+      await firstInsertStarted.promise
       const shutdown = batcher.onApplicationShutdown()
+      releaseFirst.resolve([])
+      await Promise.all(writes.slice(0, 64))
+      await secondInsertStarted.promise
 
-      // SHUTDOWN_DRAIN_MS (4.5s) fires before this batch's own flush deadline
-      // (5s), so the teardown here comes from the abort listener.
+      // The remaining two commands form a second batch whose INSERT hangs.
+      // SHUTDOWN_DRAIN_MS (4.5s) fires before its own flush deadline (5s), so
+      // the teardown here comes from the abort listener alone.
+      const rejections = writes
+        .slice(64)
+        .map((write) => expect(write).rejects.toThrow('Audit shutdown drain deadline exceeded'))
       await jest.advanceTimersByTimeAsync(4500)
-      expect(client.end).toHaveBeenCalled()
-      expect(client.connection.stream.destroy).toHaveBeenCalled()
+      expect(client.end).toHaveBeenCalledTimes(1)
+      expect(client.connection.stream.destroy).toHaveBeenCalledTimes(1)
       await Promise.all([...rejections, shutdown])
     } finally {
       jest.useRealTimers()
@@ -600,6 +614,27 @@ describe('AuditWriteBatcher', () => {
 
     await Promise.all([insertRejection, leaseRejection, batcher.onApplicationShutdown()])
     expect(query.mock.calls.filter(([sql]) => sql.includes('SET "leaseExpiresAt"'))).toHaveLength(0)
+  })
+
+  it('counts and logs the statement failure that aborts a flush', async () => {
+    const errors = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    const { batcher } = setup(async (sql) => {
+      if (sql.includes('INSERT INTO audit_log')) {
+        throw Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' })
+      }
+      return []
+    })
+
+    const rejection = expect(batcher.insert(audit('00000000-0000-4000-8000-000000000026'))).rejects.toThrow(
+      'Audit database operation timed out',
+    )
+    await Promise.all([rejection, batcher.onApplicationShutdown()])
+
+    expect(counterAdd('audit_write_statement_failures_total').mock.calls).toEqual([[1, { type: 'insert' }]])
+    expect(errors).toHaveBeenCalledWith(
+      'Audit insert statement failed for 1 commands: canceling statement due to lock timeout',
+    )
+    errors.mockRestore()
   })
 
   it('leaves the session untouched when the audit settings never applied', async () => {

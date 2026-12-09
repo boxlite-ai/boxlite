@@ -254,8 +254,8 @@ describe('AuditWriteWorker', () => {
     // MAX_OUTSTANDING gate — otherwise the queue-full fallback would reject it
     // even without the latch, and the test would prove nothing.
     const frame = worker.postMessage.mock.calls.at(-1)![0]
-    const settled = (frame as { commands: { requestId: string; auditId: string }[] }).commands[0]!
-    worker.emit('message', { kind: 'result', requestId: settled.requestId, auditId: settled.auditId })
+    const settled = (frame as { commands: { requestId: string; id: string }[] }).commands[0]!
+    worker.emit('message', { kind: 'result', requestId: settled.requestId, auditId: settled.id })
     await writes[0]
     const framesBefore = worker.postMessage.mock.calls.length
 
@@ -386,6 +386,23 @@ describe('AuditWriteWorker', () => {
       const rejection = expect(pending).rejects.toThrow('Audit worker shutdown ended with pending commands')
 
       await jest.advanceTimersByTimeAsync(5000)
+      await Promise.all([rejection, shutdown])
+      expect(worker.terminate).toHaveBeenCalledTimes(1)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('finishes shutdown promptly when the worker fails during it', async () => {
+    jest.useFakeTimers()
+    try {
+      const { worker, writer } = setup()
+      const pending = writer.insert(audit())
+      await Promise.resolve()
+      const shutdown = writer.onApplicationShutdown()
+      const rejection = expect(pending).rejects.toThrow('worker crashed')
+
+      worker.emit('error', new Error('worker crashed'))
       await Promise.all([rejection, shutdown])
       expect(worker.terminate).toHaveBeenCalledTimes(1)
     } finally {

@@ -141,6 +141,15 @@ describe('audit write worker entry', () => {
     await awaitShutdown()
   })
 
+  it('truncates the stamped application name to the PostgreSQL identifier limit', async () => {
+    importWorker({ schema: 'a'.repeat(80) })
+
+    const options = mockPoolCalls.at(-1)![0] as { application_name: string }
+    expect(options.application_name).toHaveLength(63)
+    expect(options.application_name.startsWith('boxlite-audit-worker:')).toBe(true)
+    await awaitShutdown()
+  })
+
   it('caps the pool connection timeout at the audit write deadline', async () => {
     importWorker({ pool: { connectionTimeoutMillis: 60_000, idleTimeoutMillis: 1000 } })
     expect(mockPoolCalls.at(-1)![0]).toMatchObject({ connectionTimeoutMillis: 5000 })

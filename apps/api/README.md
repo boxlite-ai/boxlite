@@ -1976,14 +1976,16 @@ statement fails with a deterministic data or constraint SQLSTATE (`22xxx`/`23xxx
 group retries row by row within the remaining flush deadline, so one poisoned row no longer
 drops its batch mates; the row that still fails suppresses later commands for its UUID.
 Connection-level failures abort the rest of that flush instead of retrying every group on
-a dead client. A failed initial INSERT suppresses later commands for that UUID; the API
+a dead client, and the aborting statement still counts and logs like any other failure.
+A failed initial INSERT suppresses later commands for that UUID; the API
 thread applies the same latch to inserts dropped before they cross IPC, and a failed
 completion after a successful INSERT remains reconcilable to unknown. Shutdown stops
 admission, drains for at most five seconds, and drops the remaining backlog once.
 
 An unexpected worker-thread failure rejects its in-flight commands without replaying them
 and respawns the worker with capped backoff (1 s doubling to 30 s), so auditing survives a
-transient thread crash instead of staying disabled until process restart. The worker thread
+transient thread crash instead of staying disabled until process restart; a failure during
+shutdown ends the drain immediately instead of waiting out its budget. The worker thread
 logs through the plain Nest logger — it runs outside the Nest application, so its (rare,
 error-level) lines bypass the Pino NDJSON pipeline and OTel spans. Waiters reject
 with the failure message only — driver errors carry the whole multi-row parameter list,
