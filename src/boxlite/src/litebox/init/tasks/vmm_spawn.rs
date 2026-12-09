@@ -395,18 +395,21 @@ async fn managed_opencode_directory(
     {
         return Ok(None);
     }
-    static VERIFIED: tokio::sync::OnceCell<Option<PathBuf>> = tokio::sync::OnceCell::const_new();
+    // OS Config can install the artifact after the Runner has started.
+    static VERIFIED: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
     Ok(VERIFIED
-        .get_or_init(|| async {
+        .get_or_try_init(|| async {
             tokio::task::spawn_blocking(verify_managed_opencode)
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "could not verify managed OpenCode");
                     None
                 })
+                .ok_or(())
         })
         .await
-        .clone())
+        .ok()
+        .cloned())
 }
 
 fn verify_managed_opencode() -> Option<PathBuf> {

@@ -11,10 +11,14 @@
  */
 
 import assert from 'node:assert/strict'
-import { isAbsolute } from 'node:path'
-import test from 'node:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { RunnerBuildError, buildRunner, inspectCheckout } from '../src/runner-build.ts'
+import openCode from '../runner-image/opencode.json' with { type: 'json' }
+import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
 import { readWorkspaceVersion } from '../stack/runner-binary.ts'
 import type { CommandResult, RunCommand } from '../src/upgrade-runners.ts'
 
@@ -375,4 +379,59 @@ test('--check does not demand the clean tree a staging build does', async () => 
 
   // And a staging build still refuses it.
   await assert.rejects(() => drive(dirty), /uncommitted changes/)
+})
+
+test('GCP dev stages the pinned OpenCode archive independently of the commit Runner', async (t: TestContext) => {
+  const directory = mkdtempSync(join(tmpdir(), 'runner-build-opencode-'))
+  t.after(() => rmSync(directory, { force: true, recursive: true }))
+  const configFile = join(directory, 'stage.json')
+  const config = JSON.parse(readFileSync(EXAMPLE, 'utf8'))
+  config.stages = { dev: config.stages.dev2 }
+  writeFileSync(configFile, JSON.stringify(config))
+
+  const root = 'gs://boxlite-app-dev-artifacts-your-gcp-project-id'
+  const address = `${root}/${OPEN_CODE_ARTIFACT.prefix}/${OPEN_CODE_ARTIFACT.name}`
+  const binary = `${root}/runner/${REF}/${STAGED_ARCHIVE}`
+  const calls: string[][] = []
+  const logs: string[] = []
+  const run = ({ checksum = openCode.archiveSha256, staged = false, checking = false } = {}) => buildRunner({
+    argv: ['--stage', 'dev', ...(checking ? ['--check', '--tag', REF] : [])],
+    environment: { MSTAGE_CONFIG: configFile },
+    cwd: new URL('../..', import.meta.url).pathname,
+    log: (line) => logs.push(line),
+    checkLogin: async () => 0,
+    resolveHomeWith: (async () => ({
+      identity: { home: 'gcp', childEnvironment: async () => ({ env: {}, expiresAt: null }) },
+      backend: {},
+    })) as never,
+    run: happy(calls, {
+      [`storage ls ${root}/runner/${REF}/`]: ok(`${binary}\n${binary}.sha256\n`),
+      [`storage ls ${root}/${OPEN_CODE_ARTIFACT.prefix}/`]: staged ? ok(address) : failed('matched no objects'),
+      [join(directory, OPEN_CODE_ARTIFACT.name)]: ok(`${checksum}  ${OPEN_CODE_ARTIFACT.name}\n`),
+    }),
+    makeWorkDirectory: () => directory,
+    removeWorkDirectory: () => {},
+  })
+
+  assert.equal(await run({ checking: true }), 0)
+  assert.ok(logs.includes('staged=absent'))
+  assert.ok(!calls.some(([file]) => file === 'timeout' || file === 'docker'))
+
+  calls.length = 0
+  assert.equal(await run(), 0)
+  assert.ok(calls.some((call) => call.includes(openCode.url)))
+  assert.ok(!calls.some(([file]) => file === 'docker'))
+  assert.deepEqual(calls.find(([file, , verb]) => file === 'gcloud' && verb === 'cp'), [
+    'gcloud', 'storage', 'cp', join(directory, OPEN_CODE_ARTIFACT.name), address, '--if-generation-match=0',
+  ])
+
+  calls.length = 0
+  assert.equal(await run({ checksum: '0'.repeat(64) }), 0)
+  assert.ok(logs.some((line) => line.includes('OpenCode archive SHA-256 mismatch')))
+  assert.ok(!calls.some((call) => call.includes('cp')))
+
+  calls.length = 0
+  assert.equal(await run({ staged: true, checking: true }), 0)
+  assert.ok(logs.includes('staged=complete'))
+  assert.ok(!calls.some(([file]) => file === 'timeout' || file === 'docker'))
 })
