@@ -27,13 +27,7 @@ describe('database connection acquisition budget', () => {
 })
 
 describe('database pool sizing', () => {
-  const names = [
-    'DB_POOL_MAX',
-    'DB_POOL_MIN',
-    'DB_POOL_IDLE_TIMEOUT_MS',
-    'DB_POOL_AGGRESSIVE_WARMUP_ENABLED',
-    'DB_POOL_WARMUP_IDLE_PING_MS',
-  ] as const
+  const names = ['DB_POOL_MAX', 'DB_POOL_MIN', 'DB_POOL_IDLE_TIMEOUT_MS', 'DB_POOL_AGGRESSIVE_WARMUP_ENABLED'] as const
   const original = Object.fromEntries(names.map((name) => [name, process.env[name]]))
   afterEach(() => {
     for (const name of names) {
@@ -47,7 +41,7 @@ describe('database pool sizing', () => {
     max: number
     min: number
     idleTimeoutMillis: number
-    warmup: { enabled: boolean; idlePingMillis: number }
+    warmup: { enabled: boolean }
   } {
     for (const name of names) {
       const value = values[name]
@@ -90,7 +84,7 @@ describe('database pool sizing', () => {
     expect(pool({ DB_POOL_MAX: '25', DB_POOL_MIN: '20' })).toMatchObject({
       max: 25,
       min: 20,
-      warmup: { enabled: false, idlePingMillis: 120_000 },
+      warmup: { enabled: false },
     })
   })
 
@@ -105,7 +99,7 @@ describe('database pool sizing', () => {
     expect(pool({ DB_POOL_MAX: '25', DB_POOL_MIN: '20', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true' })).toMatchObject({
       max: 25,
       min: 25,
-      warmup: { enabled: true, idlePingMillis: 120_000 },
+      warmup: { enabled: true },
     })
   })
 
@@ -120,10 +114,6 @@ describe('database pool sizing', () => {
     })
   })
 
-  it('honors a configured idle ping threshold', () => {
-    expect(pool({ DB_POOL_WARMUP_IDLE_PING_MS: '300000' }).warmup.idlePingMillis).toBe(300_000)
-  })
-
   it.each([
     ['DB_POOL_MAX', 'abc'],
     ['DB_POOL_MAX', '-1'],
@@ -132,8 +122,6 @@ describe('database pool sizing', () => {
     ['DB_POOL_MIN', 'thirty'],
     ['DB_POOL_IDLE_TIMEOUT_MS', 'Infinity'],
     ['DB_POOL_IDLE_TIMEOUT_MS', '2147483648'],
-    ['DB_POOL_WARMUP_IDLE_PING_MS', '999'],
-    ['DB_POOL_WARMUP_IDLE_PING_MS', '2m'],
   ])('rejects malformed %s=%s at boot', (name, value) => {
     expect(() => pool({ [name]: value })).toThrow(name)
   })

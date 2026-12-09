@@ -173,8 +173,8 @@ wins. Size `DB_POOL_MAX` first: the database must cover the API's maximum instan
 `DB_POOL_MAX`, twice over while a rollout runs two revisions. The worker never runs it; both providers
 force `false` for the worker.
 
-`DB_POOL_WARMUP_IDLE_PING_MS` (default `120000`) is how often the API proves every idle connection
-still answers. One that does not answer within two seconds is discarded and replaced.
+Every ten seconds the API proves up to five of the longest-idle connections with `SELECT 1`, cycling
+through the whole pool. One that does not answer within two seconds is discarded and replaced.
 
 With the warmup off, keep `DB_POOL_IDLE_TIMEOUT_MS` at or below five minutes on a traffic-bearing
 stage. The network forgets an idle flow after 350 seconds on current AWS instance types and after ten
