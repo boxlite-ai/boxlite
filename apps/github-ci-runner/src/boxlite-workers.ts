@@ -9,6 +9,7 @@ import {
   ExecutionLease,
   ExecutionScope,
   jitFileArchive,
+  parseJitRunnerName,
   ListenerState,
   Json,
   WorkerExecutor,
@@ -72,9 +73,10 @@ export class BoxLiteWorkers {
     const key = scopeKey(scope),
       journal = new ExecutionJournal(this.state)
     const allocation = async (name: string) => {
-      if (!/^ci-jit-[a-f0-9]{32}$/.test(name)) throw new Error('Original CI allocation name required')
+      const id = parseJitRunnerName(name)
+      if (!id) throw new Error('Original CI allocation name required')
       await this.identity()
-      const allocation = await journal.allocation(lease, 'worker/' + name.slice(7))
+      const allocation = await journal.allocation(lease, 'worker/' + id)
       if (!allocation || allocation.value.scope !== key || allocation.value.name !== name)
         throw new Error('Original CI allocation unavailable')
       return allocation

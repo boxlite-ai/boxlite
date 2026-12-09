@@ -17,6 +17,7 @@ import {
   ExecutionScope,
   ListenerState,
   scopeKey,
+  parseJitRunnerName,
   VerifiedWebhook,
   WorkerExecutor,
   WorkerLaunch,
@@ -87,8 +88,8 @@ export class CiNativeWorkers {
   }
   async recordRun(tx: EntityManager, binding: CiNativeAuthority, notification: VerifiedWebhook): Promise<void> {
     const run = notification.assignedRun
-    if (!run) return
-    const worker = run.runnerName.slice('ci-jit-'.length)
+    const worker = parseJitRunnerName(run?.runnerName)
+    if (!run || !worker) return
     // GitHub can give the capacity trigger's job to a different runner.
     await tx.query(
       `UPDATE ci_listener_state ledger SET
@@ -132,10 +133,11 @@ export class CiNativeWorkers {
       lease = { ...originalLease },
       originalScope = scopeKey(scope)
     const inspect = async (tx: EntityManager, state: ListenerState, name: string, effect?: Effect) => {
-      if (!/^ci-jit-[a-f0-9]{32}$/.test(name)) throw new ForbiddenException('Original CI worker required')
+      const id = parseJitRunnerName(name)
+      if (!id) throw new ForbiddenException('Original CI worker required')
       await this.store.applications(state).initialize(lease)
       await this.store.root(state)
-      const allocation = await new ExecutionJournal(state).allocation(lease, 'worker/' + name.slice(7))
+      const allocation = await new ExecutionJournal(state).allocation(lease, 'worker/' + id)
       if (!allocation || allocation.value.name !== name || allocation.value.scope !== originalScope)
         throw new ForbiddenException('Original CI allocation is unavailable')
       if (effect && allocation.value.effect?.kind !== effect)
@@ -155,7 +157,7 @@ export class CiNativeWorkers {
           throw error
         }
       }
-      const key = 'box-native/' + name.slice(7),
+      const key = 'box-native/' + id,
         [record] = await state.read([key])
       const value = record?.payload
       if (record) {
