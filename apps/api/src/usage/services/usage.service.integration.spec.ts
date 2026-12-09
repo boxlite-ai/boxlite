@@ -11,6 +11,8 @@ import { DataSource, IsNull, Not, Repository } from 'typeorm'
 import { Box } from '../../box/entities/box.entity'
 import { BoxLastActivity } from '../../box/entities/box-last-activity.entity'
 import { BoxState } from '../../box/enums/box-state.enum'
+import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
+import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { RedisLockProvider } from '../../box/common/redis-lock.provider'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
@@ -144,6 +146,7 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
       pending?: boolean
       updatedAtMsAgo?: number
       creationAdmission?: string
+      desiredState?: string
     },
   ) => {
     const row = {
@@ -152,12 +155,13 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
       pending: false,
       updatedAtMsAgo: SETTLED_AGO_MS,
       creationAdmission: 'admitted',
+      desiredState: 'started',
       ...overrides,
     }
     return dataSource.query(
       `INSERT INTO "box" ("id","organizationId","name","region","osUser","authToken","state","desiredState",
                           "cpu","gpu","mem","disk","runnerId","pending","updatedAt","creationAdmission")
-       VALUES ($1,$2,$3,$4,'root',$5,$6,'started',$7,$8,$9,$10,$11,$12,$13,$14)`,
+       VALUES ($1,$2,$3,$4,'root',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
       [
         row.id,
         row.organizationId,
@@ -165,6 +169,7 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
         row.region,
         `token-${row.id}`,
         row.state,
+        row.desiredState,
         row.cpu,
         row.gpu,
         row.mem,
@@ -497,6 +502,69 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
     expect(open).toHaveLength(1)
     expect(open[0].boxId).toBe(box.id)
     expect(await outboxes.count()).toBe(0)
+  })
+
+  it('leaves the export outbox empty when export is on and the drift pass voids an unadmitted period', async () => {
+    // Export on changes the archive transaction from delete to archive+enqueue;
+    // a voided period never reaches it because its rows are gone, not closed.
+    await insertBox({ id: 'void-export', state: BoxState.STARTED, creationAdmission: 'pending' })
+    await openPeriod({ boxId: 'void-export', startAt: new Date(Date.now() - SETTLED_AGO_MS) })
+
+    const service = serviceForPersistedBox(true)
+    await service.reconcileUsagePeriods()
+    await service.archiveUsagePeriods()
+
+    expect(await periods.count({ where: { boxId: 'void-export' } })).toBe(0)
+    expect(await outboxes.count()).toBe(0)
+  })
+
+  it('bills the STARTED transition of a box admitted while the job completion ran', async () => {
+    // Finalize committed ADMITTED after the job completion took its snapshot:
+    // the event still says pending, the live row is admitted, and billing must
+    // open from the live row instead of skipping until the next transition.
+    await insertBox({ id: 'usage-race', state: BoxState.STARTED, creationAdmission: 'admitted' })
+    const live = await dataSource.getRepository(Box).findOneByOrFail({ id: 'usage-race' })
+    const staleSnapshot = { ...live, creationAdmission: 'pending' } as Box
+
+    await serviceForPersistedBox().handleBoxStateUpdate(
+      new BoxStateUpdatedEvent(staleSnapshot, BoxState.CREATING, BoxState.STARTED),
+    )
+
+    const open = await periods.find({ where: { boxId: 'usage-race', endAt: IsNull() } })
+    expect(open).toHaveLength(1)
+    expect(open[0].cpu).toBe(live.cpu)
+  })
+
+  it('closes a stray period whose box row was deleted outright', async () => {
+    // cleanupDestroyedBoxes runs every second, so a box can vanish between the
+    // reconcile candidate scan and the repair re-read. The open period left
+    // behind must close (the period exists only because the box was admitted
+    // when it opened), never crash the repair pass. Driven directly because
+    // the box-side candidate scan cannot see a box that no longer exists.
+    await insertBox({ id: 'usage-gone', state: BoxState.STARTED })
+    await openPeriod({ boxId: 'usage-gone', startAt: new Date(Date.now() - SETTLED_AGO_MS) })
+    await dataSource.query(`DELETE FROM "box" WHERE id = 'usage-gone'`)
+
+    await (serviceForPersistedBox() as any).repairDrift({ box_id: 'usage-gone' })
+
+    const closed = await periods.findOneByOrFail({ boxId: 'usage-gone' })
+    expect(closed.endAt).not.toBeNull()
+    expect(await outboxes.count()).toBe(0)
+  })
+
+  it('does not reopen compute billing for an admitted box whose destroy already started', async () => {
+    // A late ADMITTED must not resurrect a period the destroy decided against.
+    await insertBox({
+      id: 'usage-dying',
+      state: BoxState.STARTED,
+      creationAdmission: 'admitted',
+      desiredState: 'destroyed',
+    })
+    const dying = await dataSource.getRepository(Box).findOneByOrFail({ id: 'usage-dying' })
+
+    await serviceForPersistedBox().handleBoxAdmitted(new BoxCreatedEvent(dying))
+
+    expect(await periods.count({ where: { boxId: 'usage-dying' } })).toBe(0)
   })
 
   it('starts the reopened period exactly where the closed one ended, with the same attribution', async () => {

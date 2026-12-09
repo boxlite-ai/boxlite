@@ -135,7 +135,10 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
         // DELETE can land before this handler runs, so bill from the live row.
         const box = await this.boxRepository.findOne({ where: { id: event.box.id } })
         signal.throwIfAborted()
-        if (!box || box.state !== BoxState.STARTED) return
+        // A destroy requested between the ADMITTED commit and this handler
+        // must not reopen compute billing: a late ADMITTED cannot resurrect a
+        // period the stop already decided against.
+        if (!box || box.state !== BoxState.STARTED || box.desiredState === BoxDesiredState.DESTROYED) return
         await this.openUsagePeriodFor(box, BoxState.STARTED)
         signal.throwIfAborted()
       },
@@ -154,11 +157,21 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
         signal.throwIfAborted()
         switch (event.newState) {
           case BoxState.STARTED: {
+            // A speculative Box can reach STARTED while finalize is still
+            // committing ADMITTED, and the job completion then emits this event
+            // carrying a snapshot that still says pending. Re-read the live row
+            // under the lock on that branch alone — the common admitted
+            // snapshot bills straight from the event.
+            let box = event.box
+            if (!isBoxCommerciallyAdmitted(box)) {
+              box = (await this.boxRepository.findOne({ where: { id: event.box.id } })) ?? box
+              signal.throwIfAborted()
+            }
             await this.boxUsagePeriodRepository.manager.transaction(async (transactionalEntityManager) => {
               const transitionAt = new Date()
               await this.closeUsagePeriod(event.box.id, transactionalEntityManager, transitionAt)
               signal.throwIfAborted()
-              await this.openUsagePeriodFor(event.box, event.newState, transactionalEntityManager, transitionAt)
+              await this.openUsagePeriodFor(box, event.newState, transactionalEntityManager, transitionAt)
               signal.throwIfAborted()
             })
             break
@@ -486,7 +499,10 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
           }
           // A period on an unadmitted Box must never reach the export outbox:
           // closing still archives and enqueues it, so void the rows instead.
-          if (!isBoxCommerciallyAdmitted(box)) {
+          // A deleted row (physically cleaned up) cannot answer for itself —
+          // its open period only exists because the box was admitted when it
+          // opened, so it closes and exports as an ordinary orphan.
+          if (box && !isBoxCommerciallyAdmitted(box)) {
             await this.boxUsagePeriodRepository.delete({ boxId: candidate.box_id })
             signal.throwIfAborted()
             this.recordDrift('void-unadmitted', candidate.box_id)
