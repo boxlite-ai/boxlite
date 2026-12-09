@@ -32,6 +32,8 @@ interface ProxyRun {
   statements: number
   refused: number
   timer?: NodeJS.Timeout
+  /** The Activity writes requested so far; the next one waits for these. */
+  writes: Promise<unknown>
 }
 
 const runs = new Map<string, ProxyRun>()
@@ -58,40 +60,68 @@ function track(ctx: Ctx, app: AppRow, env: EnvRow, actor: string, role: 'reader'
     statements: run.statements,
     refused: run.refused,
   })
+  /** Writes `state` once the run's earlier states are written; one that fails does not hold back the rest. */
+  const write = (run: ProxyRun, state: Record<string, unknown>) => {
+    const pending = run.writes.then(() => record(ctx, run, state))
+    run.writes = pending.catch(() => undefined)
+    return pending
+  }
+  /** The run this connection opened or joined. */
+  let joined: ProxyRun | undefined
   return {
     async onOpen() {
       let run = runs.get(key)
       if (!run) {
         const started = Date.now()
-        await ctx.store.recordActivity(app.id, env.name, actor, 'db.proxy', {
-          role,
-          session,
-          started_at: new Date(started).toISOString(),
+        const created: ProxyRun = {
+          activityId: 0,
+          started,
+          open: 0,
+          connections: 0,
+          statements: 0,
+          refused: 0,
+          writes: Promise.resolve(),
+        }
+        // Registered before anything is awaited: a short session closes before its Activity row exists.
+        runs.set(key, created)
+        created.writes = (async () => {
+          await ctx.store.recordActivity(app.id, env.name, actor, 'db.proxy', {
+            role,
+            session,
+            started_at: new Date(started).toISOString(),
+          })
+          const row = (await ctx.store.get<{ id: number }>(
+            'SELECT id FROM activity WHERE app_id = ? AND action = ? ORDER BY id DESC LIMIT 1',
+            app.id,
+            'db.proxy',
+          ))!
+          created.activityId = row.id
+          console.log(`[db-proxy] ${app.name}/${env.name} ${role} session ${session} opened by ${actor}`)
+        })().catch((error: unknown) => {
+          // Without a row there is nothing to record: the next connection of the run creates one.
+          if (runs.get(key) === created) runs.delete(key)
+          throw error
         })
-        const row = (await ctx.store.get<{ id: number }>(
-          'SELECT id FROM activity WHERE app_id = ? AND action = ? ORDER BY id DESC LIMIT 1',
-          app.id,
-          'db.proxy',
-        ))!
-        run = { activityId: row.id, started, open: 0, connections: 0, statements: 0, refused: 0 }
-        runs.set(key, run)
-        console.log(`[db-proxy] ${app.name}/${env.name} ${role} session ${session} opened by ${actor}`)
+        run = created
       }
+      joined = run
       if (run.timer) clearTimeout(run.timer)
       run.open++
       run.connections++
-      await record(ctx, run, detail(run))
+      await write(run, detail(run))
     },
     async onClose(stats: { statements: number; refused: number }) {
       openPerEnv.set(envKey, Math.max(0, (openPerEnv.get(envKey) ?? 1) - 1))
-      const run = runs.get(key)
+      const run = joined
       if (!run) return
       run.open--
       run.statements += stats.statements
       run.refused += stats.refused
-      await record(ctx, run, detail(run))
+      await write(run, detail(run))
       if (!run.open) {
-        run.timer = setTimeout(() => runs.delete(key), SESSION_LINGER_MS)
+        run.timer = setTimeout(() => {
+          if (runs.get(key) === run) runs.delete(key)
+        }, SESSION_LINGER_MS)
         run.timer.unref()
       }
     },
