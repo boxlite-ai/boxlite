@@ -52,8 +52,8 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	}
 
 	close(declared)
-	if got := <-declared; got != "filestore,volume-mount-options" {
-		t.Fatalf("poll capabilities = %q, want filestore,volume-mount-options", got)
+	if got := <-declared; got != "filestore,volume-mount-options,sync-exec" {
+		t.Fatalf("poll capabilities = %q, want filestore,volume-mount-options,sync-exec", got)
 	}
 }
 
