@@ -374,7 +374,9 @@ export class JobService implements OnModuleDestroy {
     const jobId = rawJobId.toLowerCase()
     // PostgreSQL jsonb rejects NUL code points and lone UTF-16 surrogates, and
     // one invalid value would fail the whole batch statement, so normalize
-    // both text fields to well-formed Unicode and strip NULs on entry.
+    // both text fields to well-formed Unicode and strip NULs on entry. The DTO
+    // allows explicit null (distinct from omitted): map it to undefined so it
+    // follows the same COALESCE path as an omitted field.
     const sanitize = (value: string): string =>
       value
         .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '�')
@@ -384,8 +386,8 @@ export class JobService implements OnModuleDestroy {
       jobId,
       runnerId,
       status,
-      errorMessage: errorMessage === undefined ? undefined : sanitize(errorMessage),
-      resultMetadata: resultMetadata === undefined ? undefined : sanitize(resultMetadata),
+      errorMessage: errorMessage == null ? undefined : sanitize(errorMessage),
+      resultMetadata: resultMetadata == null ? undefined : sanitize(resultMetadata),
     }
 
     if (!this.batchFlushEnabled) {

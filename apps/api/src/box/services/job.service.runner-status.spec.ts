@@ -568,6 +568,20 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(JSON.parse(params[0])[0]).toMatchObject({ errorMessage: 'boom\ufffd', resultMetadata: '{"a":"xy\ufffd"}' })
   })
 
+  it('maps explicit null text fields to the omitted-field COALESCE path', async () => {
+    const storedJob = makeJob(JobStatus.IN_PROGRESS)
+    const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
+    const { jobRepository, service } = makeService([returnedRow], storedJob)
+
+    await expect(
+      updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.COMPLETED, null, null),
+    ).resolves.toMatchObject({ status: JobStatus.COMPLETED })
+
+    const [, params] = jobRepository.query.mock.calls[0]
+    // null reaches the statement as NULL, so COALESCE keeps the stored values.
+    expect(JSON.parse(params[0])[0]).toMatchObject({ errorMessage: null, resultMetadata: null })
+  })
+
   it('classifies every unmatched job with one read instead of one per row', async () => {
     const first = makeJob(JobStatus.IN_PROGRESS)
     const second = { ...makeJob(JobStatus.IN_PROGRESS), id: missingJobId }
