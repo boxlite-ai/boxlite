@@ -183,10 +183,10 @@ impl Inner {
         }
         let mut cancel_rx = self.cancel.subscribe();
         let mut guard = self.state.lock().await;
-        if matches!(&*guard, State::Open(..)) {
-            if let State::Open(_, task) = std::mem::replace(&mut *guard, State::Failed) {
-                *guard = State::Closing(task);
-            }
+        if matches!(&*guard, State::Open(..))
+            && let State::Open(_, task) = std::mem::replace(&mut *guard, State::Failed)
+        {
+            *guard = State::Closing(task);
         }
         match &mut *guard {
             State::Closing(task) => {
