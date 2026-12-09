@@ -166,8 +166,9 @@ export class JobService {
   /**
    * Returns a dispatched CREATE_BOX to ordinary claimed semantics once the
    * intake has answered 202 (or the outcome stayed ambiguous): the row leaves
-   * the direct dispatching state, so a runner restart replays it like any
-   * other IN_PROGRESS job. Fails silently — the stale sweep or the terminal
+   * the direct dispatching state, so a startup scan that runs from here on
+   * replays it like any other IN_PROGRESS job; one that already ran skips it,
+   * see findJobsForRunner. Fails silently — the stale sweep or the terminal
    * callback still owns a row that changed underneath us.
    */
   async markDirectCreateAccepted(jobId: string, runnerId: string): Promise<void> {
@@ -516,8 +517,16 @@ export class JobService {
     // claims through PENDING). A direct dispatch whose POST may still be in
     // flight stays invisible to it: claiming such a row would race the intake,
     // and the secret-bearing recovery path would fail a healthy create. Every
-    // dispatch exit clears directDispatching, so a claimed row of any type —
-    // however fresh — replays normally after a restart.
+    // dispatch exit clears directDispatching, so once the dispatch has
+    // resolved the row replays normally after a restart, however fresh.
+    //
+    // Accepted trade-off: the replay lists once per runner process, so a scan
+    // that runs while the flag is still set skips that row for good. It takes
+    // a runner replaced inside the dispatch window (at most the 10s POST
+    // timeout), or a flag that never clears because the API process died
+    // before the dispatch exit or the clearing UPDATE failed. The job then
+    // converges through the callback or the stale-job sweep instead of a
+    // replay.
     const recoveryListing = status === JobStatus.IN_PROGRESS
     const [jobs, total] = await this.jobRepository.findAndCount({
       where: {

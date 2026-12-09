@@ -257,8 +257,10 @@ export class RunnerAdapterV2 implements RunnerAdapter {
    * IN_PROGRESS for the stale-job sweep or runner recovery and this method
    * resolves without failing the Box, which then advances to CREATING and
    * converges through the callback or the sweep. In every non-rejected
-   * outcome the row leaves the direct-dispatching state, so a runner restart
-   * replays it like any other IN_PROGRESS job.
+   * outcome the row leaves the direct-dispatching state, so a runner that
+   * restarts after the dispatch resolves replays it like any other
+   * IN_PROGRESS job; the startup replay lists once per process, so a restart
+   * inside the dispatch window does not (see JobService.findJobsForRunner).
    */
   private async dispatchDirectCreate(job: Job): Promise<void> {
     const outcome = await this.postDirectCreate(job)
@@ -347,9 +349,9 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     }
     // Ambiguous outcome: the runner may already be executing the job, so it
     // must stay IN_PROGRESS and neither the job nor the Box is failed here.
-    // It still leaves the direct-dispatching state — a restart replays it like
-    // any other IN_PROGRESS job. Only safe scalars are logged: the raw
-    // AxiosError would carry the runner Authorization header and the
+    // It still leaves the direct-dispatching state — a restart from here on
+    // replays it like any other IN_PROGRESS job. Only safe scalars are logged:
+    // the raw AxiosError would carry the runner Authorization header and the
     // serialized job payload with its secrets.
     const axiosCause = axios.isAxiosError(outcome.cause) ? outcome.cause : undefined
     await this.jobService.markDirectCreateAccepted(job.id, this.runner.id).catch((error) => {

@@ -2007,8 +2007,13 @@ The dispatch itself stays out of the replay's way: a direct row is inserted with
 internal `directDispatching` flag set, `GET /jobs?status=IN_PROGRESS` (the replay's
 only data source) excludes flagged rows, and every dispatch exit clears the flag — the
 intake's 202, an ambiguous outcome, the fallback requeue in the same UPDATE as
-`PENDING`. A claimed row of any type replays normally after a restart, however fresh
-it is, and the stale-job sweep still covers every `IN_PROGRESS` row.
+`PENDING`. Once the dispatch has resolved, the row replays normally after a restart,
+however fresh it is, and the stale-job sweep still covers every `IN_PROGRESS` row.
+The replay lists once per runner process, which is the accepted trade-off: a runner
+that starts while a dispatch is still unresolved — at most the 10s request timeout, or
+for good when the API process dies before the dispatch exit or the clearing UPDATE
+fails — never replays that row, which then converges through the callback or the
+sweep.
 Turning the switch off affects only new jobs. The job completes through the same
 callback as polled work, so completion handling and recovery are unchanged.
 
