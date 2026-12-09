@@ -1,3 +1,5 @@
+mod list;
+
 use anyhow::{Context, bail};
 use boxlite::BoxliteRestOptions;
 use clap::{Args, Subcommand};
@@ -18,6 +20,9 @@ pub struct CiArgs {
 enum CiCommand {
     /// Bind a GitHub App installation to the selected BoxLite organization.
     Connect(ConnectArgs),
+    /// List JIT Boxes and their assigned GitHub Actions runs.
+    #[command(visible_alias = "ls")]
+    List(list::ListArgs),
 }
 
 #[derive(Args, Debug)]
@@ -33,7 +38,13 @@ struct ConnectArgs {
 }
 
 pub async fn execute(args: CiArgs, global: &GlobalFlags) -> anyhow::Result<()> {
-    let CiCommand::Connect(args) = args.command;
+    match args.command {
+        CiCommand::Connect(args) => connect(args, global).await,
+        CiCommand::List(args) => list::execute(args, global).await,
+    }
+}
+
+async fn connect(args: ConnectArgs, global: &GlobalFlags) -> anyhow::Result<()> {
     // Match the Connect API's bounded account-name input before issuing HTTP.
     if args.github_account.is_empty()
         || args.github_account.len() > 39
@@ -296,7 +307,9 @@ mod tests {
             let crate::cli::Commands::Ci(args) = cli.command else {
                 panic!("CI command required");
             };
-            let CiCommand::Connect(args) = args.command;
+            let CiCommand::Connect(args) = args.command else {
+                panic!("CI connect command required");
+            };
             assert_eq!(args.allow_private_repositories, enabled);
         }
         assert!(

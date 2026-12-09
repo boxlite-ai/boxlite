@@ -319,11 +319,18 @@ const COMMAND_SCOPES: &[CommandScope] = &[
     CommandScope {
         name: "ci",
         globals: VOLUME_GLOBALS,
-        children: &[CommandScope {
-            name: "connect",
-            globals: VOLUME_GLOBALS,
-            children: &[],
-        }],
+        children: &[
+            CommandScope {
+                name: "connect",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "list",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+        ],
     },
     box_command_scope(
         "checkpoint",
@@ -815,7 +822,7 @@ pub enum Commands {
     /// Deploy and operate hosted Apps. Use `boxlite app --help` for commands.
     #[command(version, display_name = "boxlite app")]
     App(crate::commands::app::AppArgs),
-    /// Connect GitHub Actions to BoxLite.
+    /// Connect GitHub Actions and list CI runners.
     Ci(crate::commands::ci::CiArgs),
     /// Manage the current local or remote target.
     Context(crate::contexts::ContextArgs),
