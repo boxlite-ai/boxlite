@@ -16,15 +16,28 @@ describe('AddBoxCreationAdmission1796083200000', () => {
     const sql = statements.join('\n')
     expect(migration.transaction).toBe(false)
     // The ADD takes an ACCESS EXCLUSIVE lock, so it must run under the
-    // session-scoped lock_timeout the migration sets and resets itself.
+    // session-scoped lock_timeout the migration sets — and that timeout must
+    // end before the CONCURRENTLY index work: their old-snapshot waits honor
+    // lock_timeout, and one >5s transaction would abort the build (55P03) and
+    // strand an INVALID index.
     expect(statements[0]).toBe(`SET lock_timeout = '5s'`)
-    expect(statements[statements.length - 1]).toBe('RESET lock_timeout')
+    const resetAt = statements.indexOf('RESET lock_timeout')
+    expect(resetAt).toBeGreaterThan(0)
+    expect(statements[resetAt - 1]).toContain('NOT VALID')
+    const createIndexAt = statements.findIndex((statement) => statement.includes('CREATE INDEX CONCURRENTLY'))
+    const validateAt = statements.findIndex((statement) => statement.includes('VALIDATE CONSTRAINT'))
+    expect(createIndexAt).toBeGreaterThan(resetAt)
+    expect(validateAt).toBeGreaterThan(resetAt)
+    expect(statements.slice(0, resetAt).join('\n')).not.toContain('CREATE INDEX CONCURRENTLY')
     expect(sql).toContain('ADD COLUMN IF NOT EXISTS "creationAdmission" text NOT NULL DEFAULT \'admitted\'')
     expect(sql).toContain('ADD COLUMN IF NOT EXISTS "creationAdmissionUpdatedAt" timestamptz')
     expect(sql).not.toContain('DEFAULT now()')
     expect(sql).toContain(`conrelid = 'box'::regclass`)
     expect(sql).toContain('NOT VALID')
     expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS')
+    // The id tiebreak keeps the compensation scan's (updatedAt, id) tuple
+    // ordering fully index-served within the partial prefix.
+    expect(sql).toContain(`ON "box" ("creationAdmission", "creationAdmissionUpdatedAt", "id")`)
     expect(sql).toContain(`WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`)
     expect(sql).toContain('VALIDATE CONSTRAINT "box_creation_admission_check"')
   })
@@ -58,13 +71,20 @@ describe('AddBoxCreationAdmission1796083200000', () => {
   })
 
   it('refuses rollback while boxes remain pending or rejected', async () => {
+    const statements: string[] = []
     const runner = {
-      query: jest.fn(async (sql: string) => (sql.includes('SELECT count(*)') ? [{ stranded: 3 }] : undefined)),
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql)
+        return sql.includes('SELECT count(*)') ? [{ stranded: 3 }] : undefined
+      }),
     }
 
     await expect(new AddBoxCreationAdmission1796083200000().down(runner as any)).rejects.toThrow(
       '3 box(es) are still pending or rejected',
     )
+    // Destroyed rejected tombstones are already compensated and only wait out
+    // the 24h cleanup retention window — they must not block the rollback.
+    expect(statements[0]).toContain(`AND "state" <> 'destroyed'`)
     // The guard must fire before any destructive statement runs.
     expect(runner.query).not.toHaveBeenCalledWith(expect.stringContaining('DROP INDEX'))
     expect(runner.query).not.toHaveBeenCalledWith(expect.stringContaining('DROP COLUMN'))

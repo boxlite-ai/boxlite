@@ -7,8 +7,10 @@ export class AddBoxCreationAdmission1796083200000 implements MigrationInterface 
 
   async up(queryRunner: QueryRunner): Promise<void> {
     // Bound the ACCESS EXCLUSIVE wait the column ADD takes on the hot box
-    // table; session-scoped because the CONCURRENTLY index below cannot run
-    // inside a transaction.
+    // table. The RESET must happen before the CONCURRENTLY index work below:
+    // those statements wait for concurrent old snapshots, PostgreSQL honors
+    // lock_timeout inside that wait, and one >5s transaction would abort the
+    // build (55P03) and strand an INVALID index.
     await queryRunner.query(`SET lock_timeout = '5s'`)
     try {
       // Constant metadata makes the additive ALTER a metadata-only operation on
@@ -28,26 +30,28 @@ export class AddBoxCreationAdmission1796083200000 implements MigrationInterface 
             CHECK ("creationAdmission" IN ('pending', 'admitted', 'rejected')) NOT VALID;
         END IF;
       END $$`)
-      const [existing] = await queryRunner.query('SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)', [
-        INDEX_NAME,
-      ])
-      if (existing?.indisvalid === false) {
-        await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS "${INDEX_NAME}"`)
-      }
-      await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${INDEX_NAME}"
-      ON "box" ("creationAdmission", "creationAdmissionUpdatedAt")
-      WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`)
-      await queryRunner.query('ALTER TABLE "box" VALIDATE CONSTRAINT "box_creation_admission_check"')
     } finally {
       await queryRunner.query('RESET lock_timeout')
     }
+    const [existing] = await queryRunner.query('SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)', [
+      INDEX_NAME,
+    ])
+    if (existing?.indisvalid === false) {
+      await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS "${INDEX_NAME}"`)
+    }
+    await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${INDEX_NAME}"
+    ON "box" ("creationAdmission", "creationAdmissionUpdatedAt", "id")
+    WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`)
+    await queryRunner.query('ALTER TABLE "box" VALIDATE CONSTRAINT "box_creation_admission_check"')
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
     // Dropping the columns strands in-flight speculative work: a pending or
-    // rejected Box could never be compensated afterwards.
+    // rejected Box could never be compensated afterwards. Destroyed rejected
+    // tombstones are already compensated and only wait out the cleanup
+    // retention window — they must not block the rollback.
     const [{ stranded }] = await queryRunner.query(
-      `SELECT count(*)::int AS stranded FROM "box" WHERE "creationAdmission" <> 'admitted'`,
+      `SELECT count(*)::int AS stranded FROM "box" WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`,
     )
     if (stranded > 0) {
       throw new Error(

@@ -84,6 +84,26 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
     await runner.release()
   })
 
+  it('ignores destroyed rejected tombstones when deciding whether rollback is safe', async () => {
+    // Compensation only destroys: a rejected Box's tombstone waits out the 24h
+    // cleanup retention as state=destroyed, and blocking the rollback on rows
+    // that can never be drained again would pin the migration for a day.
+    const runner = dataSource.createQueryRunner()
+    const migration = new AddBoxCreationAdmission1796083200000()
+    await migration.up(runner)
+    await runner.query(
+      `INSERT INTO "${schema}"."box" (id, "creationAdmission", "state") VALUES ('box-dead', 'rejected', 'destroyed')`,
+    )
+
+    await migration.down(runner)
+
+    const columns = await runner.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = 'box'`,
+    )
+    expect(columns.map((row) => row.column_name)).toEqual(['id', 'state'])
+    await runner.release()
+  })
+
   it('replaces an invalid index left by a cancelled concurrent build', async () => {
     const runner = dataSource.createQueryRunner()
     const migration = new AddBoxCreationAdmission1796083200000()
@@ -99,7 +119,7 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
       const [{ pid }] = await builder.query('SELECT pg_backend_pid() AS pid')
       await builder.query("SET statement_timeout = '10s'")
       build = builder.query(`CREATE INDEX CONCURRENTLY "box_creation_admission_cleanup_idx"
-        ON box ("creationAdmission", "creationAdmissionUpdatedAt")
+        ON box ("creationAdmission", "creationAdmissionUpdatedAt", "id")
         WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`)
       void build.catch(() => undefined)
       const deadline = Date.now() + 5000
