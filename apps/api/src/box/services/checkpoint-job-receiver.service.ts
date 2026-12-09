@@ -261,9 +261,19 @@ export class CheckpointJobReceiver {
           recoverable: false,
         })
         box.assertValid()
-        setValues = { ...operation.environment, memoryMib: memoryMibOf(operation.environment) }
+        const invariantChanges = box.enforceInvariants()
+        setValues = {
+          ...operation.environment,
+          memoryMib: memoryMibOf(operation.environment),
+          ...invariantChanges,
+        }
+        operation.state = 'completed'
+        operation.nativeId = result.nativeId as string
+        operation.errorReason = null
       } else {
         // Keep the use reservation and ownership until the Box is deleted.
+        // Deliberately no invariant enforcement here: pending must stay true
+        // so the failed import keeps its reservation.
         operation.state = 'failed'
         operation.errorReason = 'Checkpoint import failed; delete the Box and create another from the checkpoint'
         box.state = BoxState.ERROR
@@ -271,7 +281,6 @@ export class CheckpointJobReceiver {
         box.recoverable = false
         setValues = {}
       }
-      const invariantChanges = box.enforceInvariants()
       // One statement instead of save()+re-stamp: save() would first overwrite
       // the row's monotonic watermark with a client clock and the follow-up
       // GREATEST floor would then read that clobbered value.
@@ -281,7 +290,6 @@ export class CheckpointJobReceiver {
         pending: box.pending,
         errorReason: box.errorReason,
         recoverable: box.recoverable,
-        ...invariantChanges,
       }
       for (const key of Object.keys(setValues)) {
         if (setValues[key] === undefined) delete setValues[key]
