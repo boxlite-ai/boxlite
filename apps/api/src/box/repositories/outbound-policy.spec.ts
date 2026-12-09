@@ -12,10 +12,27 @@ function fixture() {
     outboundEnabled: true,
     outboundAllowNet: ['old.example'],
   }
+  // replaceOutbound persists through a queryBuilder update carrying the
+  // DB-monotonic updatedAt stamp and reads the stamp back from RETURNING.
+  const setValues: Array<Record<string, unknown>> = []
+  const execute = jest.fn().mockResolvedValue({
+    affected: 1,
+    raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }],
+  })
+  const builder = {
+    update: () => builder,
+    set: jest.fn((values: Record<string, unknown>) => {
+      setValues.push(values)
+      return builder
+    }),
+    where: () => builder,
+    returning: () => builder,
+    execute,
+  }
   const manager = {
     query: jest.fn().mockResolvedValue(undefined),
     findOne: jest.fn().mockResolvedValue(box),
-    update: jest.fn().mockResolvedValue(undefined),
+    createQueryBuilder: jest.fn(() => builder),
   }
   const transaction = jest.fn(async (fn) => fn(manager))
   const cache = { invalidate: jest.fn() }
@@ -26,12 +43,11 @@ function fixture() {
     {} as any,
     cache as any,
   )
-  return { repository, manager, box }
+  return { repository, manager, box, setValues, execute, builder }
 }
 
-describe('outbound policy persistence', () => {
-  it('applies before persistence and clears an old list', async () => {
-    const { repository, manager } = fixture()
+describe('outbound policy persistence', () => {  it('applies before persistence and clears an old list', async () => {
+    const { repository, manager, setValues, builder } = fixture()
     const apply = jest.fn().mockResolvedValue(undefined)
     const result = await repository.replaceOutbound('box1', 'org1', { mode: 'enabled', allow_net: [] }, apply)
     expect(manager.findOne).toHaveBeenCalledWith(
@@ -41,26 +57,28 @@ describe('outbound policy persistence', () => {
         lock: { mode: 'pessimistic_write' },
       }),
     )
-    expect(apply.mock.invocationCallOrder[0]).toBeLessThan(manager.update.mock.invocationCallOrder[0])
-    expect(manager.update).toHaveBeenCalledWith(expect.anything(), 'box1', {
+    expect(apply.mock.invocationCallOrder[0]).toBeLessThan(builder.set.mock.invocationCallOrder[0])
+    expect(setValues[0]).toEqual({
       outboundEnabled: true,
       outboundAllowNet: null,
+      updatedAt: expect.any(Function),
     })
     expect(result.outboundAllowNet).toBeNull()
+    expect(result.updatedAt).toEqual(new Date('2026-12-09T00:00:00Z'))
   })
 
   it('does not persist when runtime application fails', async () => {
-    const { repository, manager } = fixture()
+    const { repository, setValues } = fixture()
     const apply = jest.fn().mockRejectedValue(new Error('runner refused'))
     await expect(
       repository.replaceOutbound('box1', 'org1', { mode: 'disabled', allow_net: [] }, apply),
     ).rejects.toThrow('runner refused')
-    expect(manager.update).not.toHaveBeenCalled()
+    expect(setValues).toHaveLength(0)
   })
 
   it('restores the previous policy when persistence fails', async () => {
-    const { repository, manager } = fixture()
-    manager.update.mockRejectedValue(new Error('database failed'))
+    const { repository, execute } = fixture()
+    execute.mockRejectedValue(new Error('database failed'))
     const apply = jest.fn().mockResolvedValue(undefined)
     await expect(
       repository.replaceOutbound('box1', 'org1', { mode: 'disabled', allow_net: [] }, apply),
@@ -69,23 +87,24 @@ describe('outbound policy persistence', () => {
   })
 
   it('persists a non-empty list and restores a default previous policy', async () => {
-    const { repository, manager, box } = fixture()
+    const { repository, box, setValues, execute } = fixture()
     box.outboundEnabled = false
     box.outboundAllowNet = null as any
-    manager.update.mockRejectedValueOnce(new Error('database failed'))
+    execute.mockRejectedValueOnce(new Error('database failed'))
     const apply = jest.fn().mockResolvedValue(undefined)
     const policy = { mode: 'enabled' as const, allow_net: ['*.example.com'] }
     await expect(repository.replaceOutbound('box1', 'org1', policy, apply)).rejects.toThrow('database failed')
-    expect(manager.update).toHaveBeenCalledWith(expect.anything(), 'box1', {
+    expect(setValues[0]).toEqual({
       outboundEnabled: true,
       outboundAllowNet: ['*.example.com'],
+      updatedAt: expect.any(Function),
     })
     expect(apply).toHaveBeenLastCalledWith(expect.anything(), { mode: 'disabled', allow_net: [] })
   })
 
   it('reports an uncertain live policy when rollback also fails', async () => {
-    const { repository, manager } = fixture()
-    manager.update.mockRejectedValue(new Error('database failed'))
+    const { repository, execute } = fixture()
+    execute.mockRejectedValue(new Error('database failed'))
     const apply = jest.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('runner gone'))
     await expect(repository.replaceOutbound('box1', 'org1', { mode: 'enabled', allow_net: [] }, apply)).rejects.toThrow(
       'live policy is uncertain',
@@ -123,3 +142,4 @@ describe('outbound policy persistence', () => {
     expect(apply).not.toHaveBeenCalled()
   })
 })
+

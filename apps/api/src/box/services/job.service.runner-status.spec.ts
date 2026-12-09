@@ -490,23 +490,30 @@ describe('JobService.updateRunnerJobStatus', () => {
   })
 
   it('rejects queued waiters and stops scheduling when the module is destroyed', async () => {
-    const { jobRepository, service } = makeService([], null)
-    jobRepository.query.mockImplementation(
-      () => new Promise(() => undefined), // a flush that never settles
-    )
-    const first = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS)
-    const queued = updateRunnerJobStatus(service, missingJobId, 'runner-1', JobStatus.IN_PROGRESS)
+    // Fake timers make the timer-count assertion meaningful; the flush's
+    // pending query never settles, so nothing advances timers here.
+    jest.useFakeTimers()
+    try {
+      const { jobRepository, service } = makeService([], null)
+      jobRepository.query.mockImplementation(
+        () => new Promise(() => undefined), // a flush that never settles
+      )
+      const first = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS)
+      const queued = updateRunnerJobStatus(service, missingJobId, 'runner-1', JobStatus.IN_PROGRESS)
 
-    service.onModuleDestroy()
+      service.onModuleDestroy()
 
-    await expect(queued).rejects.toBeInstanceOf(ServiceUnavailableException)
-    expect(jest.getTimerCount()).toBe(0)
-    expect(
-      (service as unknown as { pendingRunnerStatusUpdates: Map<string, unknown> }).pendingRunnerStatusUpdates.size,
-    ).toBe(0)
-    // The in-flight flush still owns the first waiter (settled by the flush);
-    // attach a no-op handler so its eventual fate stays unhandled-rejection-free.
-    await expect(first).rejects.toBeInstanceOf(ServiceUnavailableException)
+      await expect(queued).rejects.toBeInstanceOf(ServiceUnavailableException)
+      expect(jest.getTimerCount()).toBe(0)
+      expect(
+        (service as unknown as { pendingRunnerStatusUpdates: Map<string, unknown> }).pendingRunnerStatusUpdates.size,
+      ).toBe(0)
+      // The in-flight flush still owns the first waiter (settled by the flush);
+      // attach a no-op handler so its eventual fate stays unhandled-rejection-free.
+      await expect(first).rejects.toBeInstanceOf(ServiceUnavailableException)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('strips NUL code points so one invalid value cannot fail the batch', async () => {
