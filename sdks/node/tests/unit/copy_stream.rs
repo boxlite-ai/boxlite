@@ -1,0 +1,259 @@
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use boxlite::BoxliteError;
+use boxlite_shared::BoxByteStream;
+use futures::StreamExt;
+use napi::bindgen_prelude::Buffer;
+use tokio::sync::{Notify, oneshot};
+
+use super::{COPY_IN_CHANNEL_CAPACITY, JsCopyInWriter, JsCopyOutStream};
+
+#[tokio::test]
+async fn copy_in_writer_streams_chunks_and_closes_cleanly() {
+    let (done_tx, done_rx) = oneshot::channel();
+    let writer = JsCopyInWriter::from_consumer(move |mut stream| async move {
+        let mut received = Vec::new();
+        while let Some(item) = stream.next().await {
+            received.extend_from_slice(&item.unwrap());
+        }
+        done_tx.send(received).unwrap();
+        Ok(())
+    });
+
+    writer
+        .write(Buffer::from(b"hello ".to_vec()))
+        .await
+        .unwrap();
+    writer.write(Buffer::from(Vec::new())).await.unwrap();
+    writer.write(Buffer::from(b"world".to_vec())).await.unwrap();
+    writer.close().await.unwrap();
+    // Repeated close is idempotent.
+    writer.close().await.unwrap();
+
+    assert_eq!(done_rx.await.unwrap(), b"hello world");
+    let err = writer
+        .write(Buffer::from(b"late".to_vec()))
+        .await
+        .unwrap_err();
+    assert!(err.reason.contains("invalid state"));
+}
+
+#[tokio::test]
+async fn copy_in_writer_enforces_backpressure_and_aborts_unblocking_write() {
+    let release = Arc::new(Notify::new());
+    let release_clone = Arc::clone(&release);
+    let (err_tx, err_rx) = oneshot::channel();
+
+    let writer = Arc::new(JsCopyInWriter::from_consumer(
+        move |mut stream| async move {
+            release_clone.notified().await;
+            while let Some(item) = stream.next().await {
+                if let Err(err) = item {
+                    let _ = err_tx.send(err.kind());
+                    return Err(BoxliteError::Internal(err.to_string()));
+                }
+            }
+            Ok(())
+        },
+    ));
+
+    for i in 0..COPY_IN_CHANNEL_CAPACITY {
+        writer.write(Buffer::from(vec![i as u8])).await.unwrap();
+    }
+
+    let writer_for_write = Arc::clone(&writer);
+    let blocked_write =
+        tokio::spawn(async move { writer_for_write.write(Buffer::from(vec![99])).await });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !blocked_write.is_finished(),
+        "write past bounded capacity should block under backpressure"
+    );
+
+    release.notify_one();
+    writer.abort().await.unwrap();
+    // Repeated abort is idempotent.
+    writer.abort().await.unwrap();
+
+    let write_err = blocked_write.await.unwrap().unwrap_err();
+    assert!(write_err.reason.contains("invalid state"));
+    assert_eq!(err_rx.await.unwrap(), io::ErrorKind::BrokenPipe);
+
+    let close_err = writer.close().await.unwrap_err();
+    assert!(close_err.reason.contains("invalid state"));
+}
+
+#[tokio::test]
+async fn copy_in_writer_surfaces_early_consumer_error_on_write_and_close() {
+    let writer = JsCopyInWriter::from_consumer(|stream| async move {
+        drop(stream);
+        Err(BoxliteError::InvalidArgument(
+            "overwrite=false rejected".into(),
+        ))
+    });
+
+    tokio::task::yield_now().await;
+    let err = writer
+        .write(Buffer::from(b"payload".to_vec()))
+        .await
+        .unwrap_err();
+    assert!(err.reason.contains("overwrite=false rejected"));
+
+    let close_err = writer.close().await.unwrap_err();
+    assert!(close_err.reason.contains("invalid state"));
+    writer.abort().await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_in_writer_surfaces_consumer_error_on_close() {
+    let writer = JsCopyInWriter::from_consumer(|mut stream| async move {
+        while stream.next().await.is_some() {}
+        Err(BoxliteError::Storage("corrupt tar archive".into()))
+    });
+
+    writer
+        .write(Buffer::from(b"bad-tar".to_vec()))
+        .await
+        .unwrap();
+    let err = writer.close().await.unwrap_err();
+    assert!(err.reason.contains("corrupt tar archive"));
+
+    let second = writer.close().await.unwrap_err();
+    assert!(second.reason.contains("invalid state"));
+}
+
+#[tokio::test]
+async fn copy_in_writer_drop_without_close_delivers_abort_error() {
+    let (err_tx, err_rx) = oneshot::channel();
+    let writer = JsCopyInWriter::from_consumer(move |mut stream| async move {
+        while let Some(item) = stream.next().await {
+            if let Err(err) = item {
+                let _ = err_tx.send(err.kind());
+                return Err(BoxliteError::Internal(err.to_string()));
+            }
+        }
+        Ok(())
+    });
+
+    writer
+        .write(Buffer::from(b"partial".to_vec()))
+        .await
+        .unwrap();
+    drop(writer);
+
+    assert_eq!(err_rx.await.unwrap(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_in_writer_abort_and_drop_never_signal_clean_eof_on_empty_channel() {
+    for use_drop in [false, true] {
+        for _ in 0..50 {
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let (outcome_tx, outcome_rx) = oneshot::channel();
+            let writer = JsCopyInWriter::from_consumer(move |mut stream| async move {
+                let _ = ready_tx.send(());
+                let outcome = match stream.next().await {
+                    Some(Err(err)) => Ok(err.kind()),
+                    Some(Ok(_)) => Err("unexpected data chunk"),
+                    None => Err("unexpected clean EOF"),
+                };
+                let _ = outcome_tx.send(outcome);
+                Ok(())
+            });
+            ready_rx.await.unwrap();
+            if use_drop {
+                drop(writer);
+            } else {
+                writer.abort().await.unwrap();
+            }
+            assert_eq!(outcome_rx.await.unwrap(), Ok(io::ErrorKind::BrokenPipe));
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_in_writer_concurrent_close_never_returns_ok_on_consumer_failure() {
+    let gate = Arc::new(Notify::new());
+    let gate_clone = Arc::clone(&gate);
+    let writer = Arc::new(JsCopyInWriter::from_consumer(
+        move |mut stream| async move {
+            while stream.next().await.is_some() {}
+            gate_clone.notified().await;
+            Err(BoxliteError::Storage("extract failed".into()))
+        },
+    ));
+
+    let w1 = Arc::clone(&writer);
+    let w2 = Arc::clone(&writer);
+    let t1 = tokio::spawn(async move { w1.close().await });
+    let t2 = tokio::spawn(async move { w2.close().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gate.notify_one();
+
+    let r1 = t1.await.unwrap();
+    let r2 = t2.await.unwrap();
+    assert!(r1.is_err(), "first close must fail on consumer error");
+    assert!(
+        r2.is_err(),
+        "concurrent close must not report Ok on consumer error"
+    );
+}
+
+#[tokio::test]
+async fn copy_out_stream_reads_chunks_skips_empty_and_handles_eof() {
+    let items: Vec<io::Result<Vec<u8>>> = vec![
+        Ok(Vec::new()),
+        Ok(b"chunk-1".to_vec()),
+        Ok(Vec::new()),
+        Ok(b"chunk-2".to_vec()),
+    ];
+    let stream = JsCopyOutStream::new(Box::pin(futures::stream::iter(items)));
+
+    assert_eq!(
+        stream.next().await.unwrap().as_deref(),
+        Some(&b"chunk-1"[..])
+    );
+    assert_eq!(
+        stream.next().await.unwrap().as_deref(),
+        Some(&b"chunk-2"[..])
+    );
+    assert!(stream.next().await.unwrap().is_none());
+    assert!(stream.next().await.unwrap().is_none());
+    stream.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_out_stream_error_is_terminal() {
+    let items: Vec<io::Result<Vec<u8>>> = vec![
+        Ok(b"first".to_vec()),
+        Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated")),
+        Ok(b"unreachable".to_vec()),
+    ];
+    let stream = JsCopyOutStream::new(Box::pin(futures::stream::iter(items)));
+
+    assert_eq!(stream.next().await.unwrap().as_deref(), Some(&b"first"[..]));
+    let err = stream.next().await.err().expect("expected stream error");
+    assert!(err.reason.contains("truncated"));
+    assert!(stream.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn copy_out_stream_close_interrupts_pending_next_and_is_idempotent() {
+    let pending: BoxByteStream = Box::pin(futures::stream::pending());
+    let stream = Arc::new(JsCopyOutStream::new(pending));
+
+    let reader = Arc::clone(&stream);
+    let next_task = tokio::spawn(async move { reader.next().await });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!next_task.is_finished());
+
+    stream.close().await.unwrap();
+    stream.close().await.unwrap();
+
+    assert!(next_task.await.unwrap().unwrap().is_none());
+    assert!(stream.next().await.unwrap().is_none());
+}

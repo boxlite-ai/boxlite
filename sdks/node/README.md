@@ -343,6 +343,40 @@ await box.stop();
 at creation. Local metadata reports `true` or `false`; a REST server that omits
 the field produces `undefined`.
 
+### Streaming File Copy
+
+Stream raw tar archives into or out of a container without buffering the whole
+payload on disk or in memory. `SimpleBox.copyInStream()` accepts Node.js
+`Readable`, Web `ReadableStream<Uint8Array>`, `AsyncIterable<Uint8Array>`, or
+`Iterable<Uint8Array>`, and aborts automatically if the source stream throws.
+`SimpleBox.copyOutStream()` yields `Buffer` chunks and closes the native pull
+stream in `finally` on EOF, early `break`, or error.
+
+```typescript
+import { createReadStream, createWriteStream } from "node:fs";
+import { SimpleBox } from "@boxlite-ai/boxlite";
+
+await using box = new SimpleBox({ image: "alpine:latest" });
+
+// Upload a tar stream into /root
+await box.copyInStream(createReadStream("archive.tar"), "/root", {
+  overwrite: true,
+});
+
+// Download /root/output as a tar stream
+const out = createWriteStream("output.tar");
+for await (const chunk of box.copyOutStream("/root/output")) {
+  out.write(chunk);
+}
+out.end();
+```
+
+For low-level `JsBox` handles, use `box.openCopyIn()` (`JsCopyInWriter` with
+bounded 4-chunk backpressure, `write()`, `close()`, `abort()`) and
+`box.copyOutStream()` (`JsCopyOutStream` with `next()` and `close()`), or pass
+the `JsBox` to the exported `copyInStream()` / `copyOutStream()` helpers. See
+the [Node.js streaming copy reference](../../docs/reference/nodejs/README.md#streaming-file-copy).
+
 ### Guest SSH Control
 
 `JsBox` and `SimpleBox` expose `box.ssh` to configure, observe, and disable

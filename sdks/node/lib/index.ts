@@ -59,6 +59,8 @@ export type {
   JsImageRegistry,
   JsImageRegistryAuth,
   JsBoxInfo,
+  JsCopyInWriter,
+  JsCopyOutStream,
   JsExportOptions,
   JsNetworkInfo,
   JsOptions,
@@ -104,7 +106,13 @@ class BoxliteWithBagRest extends (nativeBoxlite as unknown as {
 export const JsBoxlite = BoxliteWithBagRest as unknown as BoxliteConstructor;
 export { BoxliteRestOptions } from "./options.js";
 export type * from "./agents.js";
-export type { CopyOptions } from "./copy.js";
+export {
+  copyInStream,
+  copyOutStream,
+  type ByteReadableStream,
+  type CopyOptions,
+  type CopyStreamInput,
+} from "./copy.js";
 
 // Credential abstraction: structural `Credential` interface + concrete
 // `ApiKeyCredential` class.

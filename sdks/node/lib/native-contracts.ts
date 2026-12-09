@@ -787,6 +787,17 @@ export interface JsExportOptions {
   includeMemory?: boolean;
 }
 
+export interface JsCopyInWriter {
+  write(chunk: Buffer): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+}
+
+export interface JsCopyOutStream {
+  next(): Promise<Buffer | null>;
+  close(): Promise<void>;
+}
+
 export interface JsBox {
   readonly agents: Agents;
   readonly id: string;
@@ -833,6 +844,14 @@ export interface JsBox {
     hostDest: string,
     options?: CopyOptions | null,
   ): Promise<void>;
+  openCopyIn(
+    containerDest: string,
+    options?: CopyOptions | null,
+  ): Promise<JsCopyInWriter>;
+  copyOutStream(
+    containerSrc: string,
+    options?: CopyOptions | null,
+  ): Promise<JsCopyOutStream>;
 }
 
 export interface JsGetOrCreateResult {

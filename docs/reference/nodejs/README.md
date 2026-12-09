@@ -9,6 +9,7 @@ Complete API reference for the BoxLite Node.js/TypeScript SDK.
 
 - [Runtime Management](#runtime-management)
 - [Box Handle](#box-handle)
+- [Streaming File Copy](#streaming-file-copy)
 - [Network Tunnels](#network-tunnels)
 - [Guest SSH Control](#guest-ssh-control)
 - [Command Execution](#command-execution)
@@ -352,6 +353,10 @@ Handle to a running or stopped box.
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `metrics()` | `() => Promise<JsBoxMetrics>` | Get resource metrics |
 | `export()` | `(dest: string, options?: JsExportOptions \| null) => Promise<string>` | Export a `.boxlite` archive and return its path |
+| `copyIn()` | `(hostPath: string, containerDest: string, options?: CopyOptions \| null) => Promise<void>` | Copy a host file or directory into the container |
+| `copyOut()` | `(containerSrc: string, hostDest: string, options?: CopyOptions \| null) => Promise<void>` | Copy a container file or directory to the host |
+| `openCopyIn()` | `(containerDest: string, options?: CopyOptions \| null) => Promise<JsCopyInWriter>` | Open a push-based tar writer for streaming uploads |
+| `copyOutStream()` | `(containerSrc: string, options?: CopyOptions \| null) => Promise<JsCopyOutStream>` | Open a pull-based tar stream for streaming downloads |
 
 `JsExportOptions` has one optional field, `includeMemory?: boolean`. Exports
 are disk-only by default. On an embedded runtime, `{ includeMemory: true }`
@@ -420,6 +425,69 @@ bindings captured when this handle started or reattached the box; REST metadata
 reads fetch the current server record. A newly loaded local running box has no
 live binding data yet, so box, get, or list info may report
 `publishedPorts === null` until an operation requiring live state reattaches it.
+
+---
+
+## Streaming file copy
+
+Streaming copy transfers raw tar archives directly between JavaScript and the
+container through push/pull native handles, keeping memory bounded without
+calling JS iterators from Tokio worker threads.
+
+### Native handles (`JsBox`)
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `box.openCopyIn()` | `(containerDest: string, options?: CopyOptions \| null) => Promise<JsCopyInWriter>` | Start a streaming tar upload into `containerDest` |
+| `box.copyOutStream()` | `(containerSrc: string, options?: CopyOptions \| null) => Promise<JsCopyOutStream>` | Start a streaming tar download from `containerSrc` |
+
+#### `JsCopyInWriter`
+
+Bounded by a 4-chunk internal channel for backpressure. Dropping an unclosed
+writer or calling `abort()` signals cancellation immediately so a truncated
+archive is never committed as a clean EOF.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `write()` | `(chunk: Buffer) => Promise<void>` | Push tar bytes (waits under backpressure; surfaces early backend errors) |
+| `close()` | `() => Promise<void>` | Signal EOF and wait for container extraction to finish |
+| `abort()` | `() => Promise<void>` | Cancel the upload with a terminal stream error (idempotent) |
+
+#### `JsCopyOutStream`
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `next()` | `() => Promise<Buffer \| null>` | Pull the next non-empty tar chunk, or `null` at EOF / after `close()` |
+| `close()` | `() => Promise<void>` | Interrupt any pending read and release the underlying transfer (idempotent) |
+
+### High-level wrappers (`SimpleBox` and standalone helpers)
+
+`SimpleBox` methods and the standalone `copyInStream(box, ...)` /
+`copyOutStream(box, ...)` functions accept `CopyStreamInput`
+(`AsyncIterable<Uint8Array> | Iterable<Uint8Array> | ByteReadableStream`,
+covering Node.js `Readable` and Web `ReadableStream<Uint8Array>`):
+
+- `copyInStream(stream, containerDest, options?)`: converts `Uint8Array` views
+  (preserving `byteOffset`/`byteLength`), writes chunks, calls `close()` at EOF,
+  and calls `abort()` automatically if the source stream or a write throws.
+- `copyOutStream(containerSrc, options?)`: returns an `AsyncGenerator<Buffer>`
+  that always calls `close()` in `finally` on EOF, early `break`, or error.
+
+REST uploads reject `overwrite: false` without sending data to the server
+(surfacing the error on `write()` or `close()`); local downloads honor
+`followSymlinks`.
+
+```typescript
+import { createReadStream } from "node:fs";
+import { SimpleBox } from "@boxlite-ai/boxlite";
+
+await using box = new SimpleBox({ image: "alpine:latest" });
+await box.copyInStream(createReadStream("payload.tar"), "/root");
+
+for await (const chunk of box.copyOutStream("/root/payload.txt")) {
+  process.stdout.write(chunk);
+}
+```
 
 ---
 
@@ -667,6 +735,10 @@ interface SimpleBoxOptions {
 | `exec()` | `(cmd, ...args) => Promise<ExecResult>` | Execute and wait (variadic) |
 | `exec()` | `(cmd, args[], env?, options?) => Promise<ExecResult>` | Execute with `ExecOptions` (set `sync: true` for bounded synchronous fast path) |
 | `executions()` | `() => Executions` | Live session namespace; an uncreated box lists nothing |
+| `copyIn()` | `(hostPath: string, containerDest: string, options?: CopyOptions) => Promise<void>` | Copy a host file or directory into the container |
+| `copyOut()` | `(containerSrc: string, hostDest: string, options?: CopyOptions) => Promise<void>` | Copy a container file or directory to the host |
+| `copyInStream()` | `(stream: CopyStreamInput, containerDest: string, options?: CopyOptions) => Promise<void>` | Stream raw tar bytes into the container (auto-aborts on error) |
+| `copyOutStream()` | `(containerSrc: string, options?: CopyOptions) => AsyncGenerator<Buffer>` | Stream raw tar bytes out of the container (auto-closes in `finally`) |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `[Symbol.asyncDispose]()` | `() => Promise<void>` | Async disposal |
 
