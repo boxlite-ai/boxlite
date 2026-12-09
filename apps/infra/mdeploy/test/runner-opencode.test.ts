@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import openCode from '../runner-image/opencode.json' with { type: 'json' }
-import { checkRunnerOpenCode, RUNNER_OPENCODE } from '../stack/runner-opencode.ts'
+import { checkRunnerOpenCode, renderStagedOpenCodePolicy, RUNNER_OPENCODE } from '../stack/runner-opencode.ts'
 
 const installer = fileURLToPath(new URL('../runner-image/install-opencode.sh', import.meta.url))
 const license = fileURLToPath(new URL('../runner-image/opencode.LICENSE', import.meta.url))
@@ -55,7 +55,7 @@ const fixture = (t: TestContext) => {
       ],
       { encoding: 'utf8' },
     )
-  return { bootCheck, bytes, destination, executable, run }
+  return { archive, bin, bootCheck, bytes, destination, executable, run }
 }
 
 test('build-time provisioning installs a read-only executable accepted by the offline boot check', (t) => {
@@ -93,3 +93,44 @@ for (const [variable, reason] of [
     assert.match(boot.stderr, /Managed OpenCode .* is unavailable/)
   })
 }
+
+test('dev host policy retries an unavailable archive and reuses the verified install', (t) => {
+  const f = fixture(t)
+  const bucket = 'boxlite-dev-artifacts'
+  const scripts = renderStagedOpenCodePolicy(bucket)
+  const archiveHash = digest(readFileSync(f.archive))
+  const policy = (phase: 'validate' | 'enforce') =>
+    scripts[phase]
+      .replaceAll('/opt/boxlite/agents/opencode', f.destination)
+      .replaceAll(openCode.archiveSha256, archiveHash)
+      .replaceAll(openCode.executableSha256, digest(f.bytes))
+  writeFileSync(
+    join(f.bin, 'gcloud'),
+    `#!/bin/sh
+[ "$1 $2" = "storage cp" ] || exit 2
+[ "$3" = "gs://${bucket}/runner/opencode/${openCode.version}/${archiveHash}.tar.gz" ] || exit 3
+cp -- "$ARCHIVE_FIXTURE" "$4"
+`,
+    { mode: 0o755 },
+  )
+  writeFileSync(join(f.bin, 'logger'), '#!/bin/sh\nprintf "%s\\n" "$*"\n', { mode: 0o755 })
+  const runPolicy = (phase: 'validate' | 'enforce', archive = f.archive) =>
+    spawnSync('bash', ['-c', policy(phase)], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${f.bin}:${process.env.PATH}`, ARCHIVE_FIXTURE: archive },
+    })
+  const missing = join(f.destination, 'missing.tar.gz')
+  assert.equal(runPolicy('validate').status, 101)
+  const failed = runPolicy('enforce', missing)
+  assert.equal(failed.status, 100, failed.stderr)
+  assert.match(failed.stdout, /unavailable.*retry/)
+  assert.equal(runPolicy('validate').status, 101)
+
+  const installed = runPolicy('enforce')
+  assert.equal(installed.status, 100, installed.stderr)
+  assert.match(installed.stdout, /Installed managed OpenCode/, installed.stderr)
+  assert.deepEqual(readFileSync(f.executable), f.bytes)
+  assert.equal(statSync(f.executable).mode & 0o777, 0o555)
+  assert.equal(runPolicy('validate').status, 100)
+  assert.equal(runPolicy('enforce', missing).stdout, '')
+})
