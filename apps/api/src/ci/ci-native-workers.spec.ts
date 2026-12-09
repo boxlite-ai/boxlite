@@ -2,7 +2,7 @@
 import { billingAdmission } from '../box/services/billing-admission'
 import { inspectJournal } from '@boxlite-ai/ci-listener/testing'
 import { testCapacity } from '@boxlite-ai/ci-listener/testing'
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { createServer, Server } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { Header } from 'tar'
@@ -17,9 +17,11 @@ import {
   ExecutionJournal,
   ExecutionLease,
   scopeKey,
+  verifyWebhook,
   parseResourceLabels,
 } from '@boxlite-ai/ci-listener'
 import { BoxDto } from '../box/dto/box.dto'
+import { CiNativeHost } from './ci-native-host'
 import { CiNativeState } from './ci-native-state'
 import { CiNativeWorkers } from './ci-native-workers'
 import { CiSettingsService } from './ci-settings.service'
@@ -256,14 +258,14 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       { image: 'runner:test', cpus: 2, memoryMiB: 2048, labels: ['boxlite'] },
     )
   }
-  async function forDelivery() {
+  async function forDelivery(githubRunnerId = 7) {
     const value = await created()
     value.row = await journal.advance(lease, value.row.record.key, value.row.record.version, {
       runner: { phase: 'requested', id: null },
       effect: { id: randomUUID(), kind: 'runner-register' },
     })
     value.row = await journal.advance(lease, value.row.record.key, value.row.record.version, {
-      runner: { phase: 'known', id: 7 },
+      runner: { phase: 'known', id: githubRunnerId },
     })
     value.row = await journal.advance(lease, value.row.record.key, value.row.record.version, {
       delivery: 'requested',
@@ -837,6 +839,64 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     await expect(backend.workers.create(config)).rejects.toMatchObject({ rejectedCreationEffect: row.value.effect!.id })
     expect(jest.mocked(platform.create).mock.calls.length).toBe(before)
     await expect(backend.workers.get(config.name)).rejects.toBeInstanceOf(ConfirmedWorkerCreationRejected)
+  })
+  it('links an admitted assignment to the original runner and returns its run in the inventory', async () => {
+    const first = await forDelivery(71)
+    const second = await forDelivery(72)
+    const host = new CiNativeHost(db, store, workers, store.registry, { get: () => undefined } as any)
+    const secret = Buffer.alloc(32, 1)
+    const deliver = (status: string, name: string, runner: number, run: number, repository = 'repo') => {
+      const raw = Buffer.from(
+        JSON.stringify({
+          action: status,
+          installation: { id: 10 },
+          repository: { id: 30, name: repository, private: false, owner: { id: 20, login: 'Owner' } },
+          workflow_job: {
+            id: run + 100,
+            run_id: run,
+            status,
+            labels: ['boxlite'],
+            runner_id: runner,
+            runner_name: name,
+          },
+        }),
+      )
+      const signature = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex')
+      const verified = verifyWebhook({ raw, signature, delivery: randomUUID(), event: 'workflow_job' }, secret)!
+      return { ...verified, application: app }
+    }
+    await host.accept(deliver('queued', first.config.name, 71, 1000))
+    await host.accept(deliver('in_progress', second.config.name, 71, 1001))
+    await host.accept(deliver('completed', second.config.name, 72, 1002, '..'))
+    expect((await workers.list(org, 1, 25)).items.map((item) => item.githubRun)).toEqual([null, null])
+
+    // A worker can take a different run from the one that woke the scheduler.
+    const completed = deliver('completed', second.config.name, 72, 1000)
+    const recordRun = workers.recordRun.bind(workers)
+    const failure = jest.spyOn(workers, 'recordRun').mockImplementationOnce(async (...args) => {
+      await recordRun(...args)
+      throw new Error('simulated transaction failure')
+    })
+    try {
+      await expect(host.accept(completed)).rejects.toThrow('simulated transaction failure')
+      expect((await workers.list(org, 1, 25)).items.map((item) => item.githubRun)).toEqual([null, null])
+    } finally {
+      failure.mockRestore()
+    }
+    expect(await host.accept(completed)).toBe('stored')
+    expect(await host.accept(completed)).toBe('duplicate')
+    await host.accept(deliver('in_progress', first.config.name, 71, 1003))
+    await host.accept(deliver('completed', first.config.name, 71, 1004))
+    const { items } = await workers.list(org, 1, 25)
+    expect(items.find((item) => item.id === first.box.box_id)?.githubRun).toEqual({
+      repository: 'Owner/repo',
+      id: 1003,
+    })
+    expect(items.find((item) => item.id === second.box.box_id)?.githubRun).toEqual({
+      repository: 'Owner/repo',
+      id: 1000,
+    })
+    expect((await workers.list(randomUUID(), 1, 25)).items).toEqual([])
   })
   it('lists only original CI Box IDs within their original organization and uses the safe Box DTO', async () => {
     const first = await created()

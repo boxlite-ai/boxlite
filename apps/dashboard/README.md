@@ -1184,7 +1184,10 @@ local Chrome and the mock preview, so it is a manual check and not part of `make
 Primary navigation places **CI** in **Applications**, after Infrastructure, in both
 the sidebar and mobile menu. CI uses rail destinations on desktop and tabs on mobile.
 **Runners** (`/dashboard/ci`)
-lists actual JIT Boxes, with state, image, resources and links to Box details.
+lists actual JIT Boxes with state, resources and links to Box details.
+The **GitHub Run** column opens the assigned workflow run in a new tab. It shows
+`owner/repo:run_id ↗` after a signed job event identifies the original runner.
+A Box without a verified assignment shows an em dash.
 Resources shows vCPU, RAM in GiB and configured disk capacity in GiB.
 It uses Box socket events and three-second polling during transitions, with a
 five-second fallback during socket loss or errors and ten-second refresh for
