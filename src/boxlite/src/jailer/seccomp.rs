@@ -554,4 +554,53 @@ mod tests {
         );
         assert_eq!(libc::WEXITSTATUS(status), 0);
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn test_vmm_filter_allows_checkpoint_rmdir_syscall() {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
+        let filters = deserialize_binary(&bytes[..]).expect("deserialize embedded filter");
+        let vmm_filter = get_filter(&filters, SeccompRole::Vmm).expect("vmm filter present");
+        let scratch = tempfile::tempdir().unwrap();
+        let transient = scratch.path().join("transient");
+        std::fs::create_dir(&transient).unwrap();
+        let path = std::ffi::CString::new(transient.as_os_str().as_encoded_bytes()).unwrap();
+
+        // fork() so a SIGSYS from the `trap` default action kills only the child.
+        // SAFETY: standard fork before applying seccomp filter in the child process.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            if apply_filter(vmm_filter).is_err() {
+                // SAFETY: child exits immediately on filter setup failure.
+                unsafe { libc::_exit(2) };
+            }
+            // SAFETY: `path` is a valid NUL-terminated CString pointing to an existing directory.
+            let ret = unsafe { libc::syscall(libc::SYS_rmdir, path.as_ptr()) };
+            // SAFETY: child exits immediately without unwinding across fork.
+            unsafe { libc::_exit(i32::from(ret == -1)) };
+        }
+
+        let mut status = 0;
+        loop {
+            // SAFETY: `pid` is a valid child process ID and `status` is writable.
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if waited == pid {
+                break;
+            }
+            // SAFETY: `__errno_location()` is valid on Linux after a failed syscall.
+            assert!(
+                waited == -1 && unsafe { *libc::__errno_location() } == libc::EINTR,
+                "waitpid failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        assert!(
+            libc::WIFEXITED(status),
+            "child killed by signal {} (SIGSYS=31)",
+            libc::WTERMSIG(status)
+        );
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        assert!(!transient.exists());
+    }
 }
