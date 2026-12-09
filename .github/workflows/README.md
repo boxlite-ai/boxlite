@@ -62,7 +62,8 @@ RELEASE VERSION PULL REQUEST            release-dependency-audit (title-selected
 
 BUILD + CACHE (weekly)                  build-runtime
 
-PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the draft for the tag
+PRODUCT RELEASE (version PR merged)     start-product-release → tag merged commit → dispatch mbuild-release
+                                        mbuild-release creates or selects the draft for the tag
                                         ├─ build-runtime · build-wheels · build-node · build-c
                                         │                                              ├─ build-go
                                         │                                              └─ build-runner-binary
@@ -119,6 +120,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
+| `start-product-release.yml` | merged PR to main | — | Tags the verified version at the merged commit and dispatches product publication. |
 | `mbuild-release.yml` | dispatch | — | Owns product builds, GHCR publication, dev acceptance, draft attachment, package publication and approved prod deployment. Also dispatches individual component builds and publications. |
 | `e2e-local.yml` | push, `pull_request_target`, dispatch | — | VM-based tests on a self-hosted GCP VM runner. Needs `/dev/kvm`; PRs need the `e2e-local` label |
 | `build-box-images.yml` | PR, push, dispatch | — | Builds changed flavors for both arches; shared inputs and manual runs build every flavor |
@@ -127,7 +129,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 Longer treatments live with their subject rather than here: [E2E local
 runbook](../../docs/contributing/development/e2e-local.md), [deployment](../../apps/infra/docs/deployment.md).
 
-Set `TAG` to the existing stable version tag and start the product release from `main`.
+A merged version PR starts publication automatically. For manual recovery, verify the existing tag and check the [release runbook](../../apps/infra/docs/release.md#release-runbook) before dispatching from `main`.
 
 ```sh
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"

@@ -1,10 +1,12 @@
 ## TL;DR
 
-Start `mbuild-release` on `main` to build a draft release, test its files on dev and publish the verified version.
+Merge the version PR to build a draft release, test its files on dev and publish the verified version.
 
 ## Release runbook
 
-Prod checks that the stable tag's commit is reachable from `main`. Merge the version bump and tag its commit on `main`. The tag must match the stable workspace version in `Cargo.toml`.
+Merge a PR titled `chore(release): bump version to X.Y.Z` into `main`. **Start product release** compares the full title suffix with the stable workspace version in the merged commit’s `Cargo.toml`. It creates `vX.Y.Z` at that commit and dispatches `mbuild-release` on `main` with the tag.
+
+An existing tag stops automatic dispatch. After an interrupted run, verify that the tag points to the PR’s merge result and look for the matching `publish vX.Y.Z` in the [release runs](https://github.com/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml). Use the following manual dispatch only if the tag matches and the release run is missing.
 
 ```bash
 TAG=v0.15.0

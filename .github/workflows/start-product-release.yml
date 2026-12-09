@@ -1,0 +1,68 @@
+name: Start product release
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    if: github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      is-release: ${{ steps.pr.outputs.is-release }}
+      version: ${{ steps.pr.outputs.version }}
+    steps:
+      # Base-context checkout supplies only the trusted classifier, including for fork PRs.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/is-release-pr
+      - id: pr
+        uses: ./.github/actions/is-release-pr
+
+  start:
+    needs: classify
+    if: needs.classify.outputs.is-release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Tag the merged version and start publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          VERSION: ${{ needs.classify.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          part='(0|[1-9][0-9]*)'
+          stable="^${part}[.]${part}[.]${part}$"
+          if [[ ! "$MERGE_SHA" =~ ^[0-9a-f]{40}$ || ! "$VERSION" =~ $stable ]]; then
+            echo "::error::Expected a merge commit SHA and a stable X.Y.Z in the release PR title."
+            exit 1
+          fi
+
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$MERGE_SHA" |
+            python3 -c '
+          import os, sys, tomllib
+          manifest = tomllib.load(sys.stdin.buffer)
+          if manifest["workspace"]["package"]["version"] != os.environ["VERSION"]:
+              sys.exit("Release PR version differs from the merged Cargo.toml")
+          '
+
+          tag="v$VERSION"
+          # Only the run that creates this ref may dispatch, even when two runs race.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" --silent \
+            -f ref="refs/tags/$tag" -f sha="$MERGE_SHA"
+          if ! gh workflow run mbuild-release.yml --repo "$GITHUB_REPOSITORY" --ref main -f command=publish -f tag="$tag"; then
+            echo "::error::Created $tag. Check the mbuild-release run history before dispatching this tag manually."
+            exit 1
+          fi
