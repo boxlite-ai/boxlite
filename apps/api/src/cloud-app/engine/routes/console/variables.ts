@@ -1,3 +1,4 @@
+import { assertDeploymentAllowed } from '../../billing'
 /** Console API: variable and secret-reference edits (each save is one apply deployment), copying variables, backups, the org secret list. */
 import { appSecretNames, orgSecretNames, secretValue, setAppSecret } from '../../orgs'
 import { buffer } from 'node:stream/consumers'
@@ -103,6 +104,7 @@ export function consoleVariableRoutes(api: Hono, k: ConsoleKit): void {
     const app = await appOf(c)
     const env = await envOf(c, app)
     const a = await json(c, actionSchema)
+    if (a.type !== 'createBackup') assertDeploymentAllowed(app.org_id, env, 'apply')
     switch (a.type) {
       case 'setVariable':
         await applyConfig(app, env, `Set ${a.name}`, (m) => {

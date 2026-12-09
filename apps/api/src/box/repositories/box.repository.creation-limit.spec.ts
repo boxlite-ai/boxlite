@@ -31,8 +31,12 @@ function makeEntityManager(currentCount = 0) {
         insert: () => builder,
         into: () => builder,
         values: () => builder,
+        update: jest.fn().mockReturnThis(),
+        set: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
         returning: () => builder,
         getQueryAndParameters: async () => ['INSERT INTO box DEFAULT VALUES RETURNING id, "createdAt"', []],
+        execute: jest.fn(async () => ({ affected: 1, raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }] })),
       }
       return builder
     }),
@@ -315,7 +319,11 @@ describe('BoxRepository creation admission', () => {
       Box,
       expect.objectContaining({ where: expect.objectContaining({ organizationId }) }),
     )
-    expect(entityManager.update).toHaveBeenCalledTimes(1)
+    // The conditional Box update runs through the queryBuilder (monotonic
+    // updatedAt stamp + RETURNING) inside the same admission transaction.
+    const builder = entityManager.createQueryBuilder.mock.results.at(-1)?.value
+    expect(builder.set).toHaveBeenCalled()
+    expect(builder.execute).toHaveBeenCalledTimes(1)
     expect(entityManager.upsert).toHaveBeenCalledTimes(1)
   })
 

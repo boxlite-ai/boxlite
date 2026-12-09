@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { billingAdmission } from '../services/billing-admission'
+import { VolumeService } from '../services/volume.service'
+import { Context } from '../../common/context/context'
 import { ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3'
 import { VolumeState } from '../enums/volume-state.enum'
 import { VolumeManager } from './volume.manager'
@@ -91,6 +94,45 @@ describe('VolumeManager S3 client setup', () => {
 })
 
 describe('VolumeManager pending volume selection', () => {
+  it('provisions an accepted volume after the owner goes negative', async () => {
+    const repository = { findOne: jest.fn(async () => null), save: jest.fn(async (v) => v) }
+    const config = { get: jest.fn(() => 'gcs') }
+    const service = new VolumeService(
+      repository as never,
+      {} as never,
+      { assertOrganizationIsNotSuspended: jest.fn() } as never,
+      config as never,
+      {} as never,
+      {} as never,
+    )
+    const org = { id: 'a' } as never
+    const volume = await service.create(org, { name: 'first' }, Context.user())
+    expect(volume.state).toBe(VolumeState.PENDING_CREATE)
+    const manager = new VolumeManager(
+      repository as never,
+      { get: jest.fn() } as never,
+      { setex: jest.fn() } as never,
+      {} as never,
+      {} as never,
+    )
+    const create = jest.fn()
+    Object.assign(manager, { bucketStore: { create } })
+    billingAdmission.replace(['a'])
+    try {
+      await manager['handlePendingCreate'](volume, 'lock')
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(create).toHaveBeenCalledWith(
+        volume.getBucketName(),
+        expect.objectContaining({ VolumeId: volume.id, OrganizationId: 'a' }),
+      )
+      expect(repository.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: volume.id, state: VolumeState.READY }),
+      )
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
+
   it('leaves object-storage rows pending when this instance has no bucket store', async () => {
     const objectStorage = { id: 'object-1', state: VolumeState.PENDING_DELETE }
     const filestore = { id: 'filestore-1', state: VolumeState.PENDING_DELETE, instance: 'ml-scratch' }

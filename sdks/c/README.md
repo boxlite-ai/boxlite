@@ -536,13 +536,21 @@ void boxlite_runtime_free(CBoxliteRuntime* runtime);
 
 #### Runtime directory mounts (release candidate)
 
-Call `boxlite_box_mount_add`, `boxlite_box_mount_remove`, `boxlite_box_mount_list`,
-or `boxlite_box_mount_get` on a native Box and drain the runtime for the `CBoxMountCb`
-result: JSON for add, list and get (JSON `null` for an absent target or a completed
-removal), or a typed error. Both pointers are borrowed until the callback returns.
+Call `boxlite_box_mount_add` for a host directory or
+`boxlite_box_mount_add_managed_volume` for a local volume selected by id or name.
+Its `sub_path` argument mounts one existing directory of the volume; pass NULL
+for the whole volume.
+Use `boxlite_box_mount_remove`, `boxlite_box_mount_list`, and `boxlite_box_mount_get`
+for either source. Drain the runtime for the `CBoxMountCb` result: JSON for add,
+list and get (JSON `null` for an absent target or a completed removal), or a typed
+error. Both pointers are borrowed until the callback returns.
 A NULL callback, NULL input string, or invalid UTF-8 returns `InvalidArgument` without
 a callback; a retained Box handle answers `Stopped` synchronously after runtime
 shutdown or closure.
+Input strings are required and copied before returning. Mount JSON contains
+`source`, `target`, `read_only`, and `state`. Volume entries have an empty `source`
+and `managed_volume` containing the volume id; a mount of one directory of a
+volume also carries `sub_path`.
 
 For a local Box with a custom kernel, pass `"native-vmm,custom-kernel"` to
 `boxlite_runtime_new_experimental`. Mount states, lazy removal and REST sources follow the

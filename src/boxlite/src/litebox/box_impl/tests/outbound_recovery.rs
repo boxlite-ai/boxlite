@@ -73,6 +73,11 @@ async fn outbound_recovery_replaces_legacy_rules_installed_at_boot() {
 }
 
 #[tokio::test]
+async fn outbound_recovery_replaces_unrepresentable_rules_installed_at_boot() {
+    replace_installed_rules(vec!["*.".to_string()], false).await;
+}
+
+#[tokio::test]
 async fn outbound_recovery_replaces_large_rules_installed_at_boot() {
     let rules = vec!["api.example.com".to_string(); 18_000];
     assert!(serde_json::to_vec(&rules).unwrap().len() > 256 * 1024);

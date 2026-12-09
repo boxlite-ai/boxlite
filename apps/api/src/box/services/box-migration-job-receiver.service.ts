@@ -17,6 +17,7 @@ import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { getMigrateJobLockKey } from '../utils/lock-key.util'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 
 /** The jobs a migration hands out, and the only ones this receiver answers for. */
 const MIGRATION_JOB_TYPES: ReadonlySet<JobType> = new Set([
@@ -220,12 +221,15 @@ export class BoxMigrationJobReceiver {
         //  compares against, and this is the last step that reads it: past the
         //  commit point the migration only discards what it left behind, and a
         //  re-drain re-copies the box's own `updatedAt` when it claims the row.
-        await entityManager
+        const movedUpdate = await entityManager
           .createQueryBuilder()
           .update(Box)
-          .set({ runnerId: targetRunnerId })
+          .set({ runnerId: targetRunnerId, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
           .where('id = :id', { id: box.id })
+          .returning(['updatedAt'])
           .execute()
+        box.runnerId = targetRunnerId
+        box.updatedAt = movedUpdate.raw[0]?.updatedAt ?? box.updatedAt
 
         await this.updateMigration(entityManager, box.id, BoxMigrationState.PENDING_IMPORT, {
           state: BoxMigrationState.PENDING_DISCARD_EXPORTED,
@@ -239,10 +243,17 @@ export class BoxMigrationJobReceiver {
 
     if (moved) {
       //  The cached box still names the runner that no longer serves it.
-      this.boxLookupCacheInvalidationService.invalidate({
+      await this.boxLookupCacheInvalidationService.invalidate({
         id: moved.id,
         organizationId: moved.organizationId,
         name: moved.name,
+        runnerId: moved.runnerId,
+        state: moved.state,
+        desiredState: moved.desiredState,
+        pending: moved.pending,
+        autoResume: moved.autoResume,
+        autoStop: moved.autoStop,
+        updatedAt: moved.updatedAt,
       })
     }
   }
