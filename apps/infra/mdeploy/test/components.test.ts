@@ -324,7 +324,10 @@ test('AWS adapter refuses a scoped request before identity resolution or SST spa
   await assert.rejects(target.run({ components: 'api', log: () => {} }), /AWS\/SST does not support/)
 })
 
-for (const [label, components, images, runner, error] of [
+for (const [label, components, images, runner, error, pendingDisk] of [
+  ['pending runner disk, API only', 'api', allImages, runnerPins, undefined, true],
+  ['pending runner disk, Runner only', 'runner', allImages, runnerPins, /pending runner VM or disk/, true],
+  ['pending runner disk, full deployment', 'api+runner', allImages, runnerPins, /pending runner VM or disk/, true],
   ['old manifest, Runner only', 'runner', oldImages, runnerPins, undefined],
   ['old manifest, full deployment', 'api+runner', oldImages, runnerPins, /missing a digest for secret-server/],
   ['old manifest, API only', 'api', oldImages, runnerPins, undefined],
@@ -469,7 +472,10 @@ for (const [label, components, images, runner, error] of [
         }
         const unexpected = async () => assert.fail('unexpected engine operation')
         return {
-          exportStack: async () => ({ deployment: { resources } }),
+          exportStack: async () => ({ deployment: {
+            resources,
+            pending_operations: pendingDisk ? [{ resource: resources.find(r => r.urn.endsWith('::gcp:compute/disk:Disk::RunnerData'))! }] : [],
+          } }),
           setAllConfig: async () => {},
           preview: intent === 'diff' ? execute : unexpected,
           up: intent === 'deploy' ? execute : unexpected,
