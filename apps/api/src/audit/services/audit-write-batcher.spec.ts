@@ -397,6 +397,14 @@ describe('AuditWriteBatcher', () => {
     delegated.batcher.onApplicationShutdown()
   })
 
+  it('stays fully inert when asynchronous writes are disabled', async () => {
+    const { batcher, query } = setup(undefined, { 'audit.asyncWritesEnabled': false })
+
+    batcher.insert(audit('00000000-0000-4000-8000-000000000019'))
+    await batcher.onApplicationShutdown()
+    expect(query).not.toHaveBeenCalled()
+  })
+
   it('strips NUL bytes from user-controlled audit fields before writing', async () => {
     const firstInsert = deferred<unknown>()
     const insertStarted = deferred()

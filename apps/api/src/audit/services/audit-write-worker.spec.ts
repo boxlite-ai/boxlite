@@ -237,6 +237,18 @@ describe('AuditWriteWorker', () => {
     await writer.onApplicationShutdown()
   })
 
+  it('spawns no worker when asynchronous writes are disabled', async () => {
+    const writer = new AuditWriteWorker(
+      configWith({
+        'audit.asyncWritesEnabled': false,
+        'audit.writeBatchingEnabled': true,
+        'audit.consumerThreadEnabled': true,
+      }),
+    )
+    expect(Worker).not.toHaveBeenCalled()
+    await writer.onApplicationShutdown()
+  })
+
   it('rejects queued commands when posting to the worker throws', async () => {
     const { worker, writer } = setup()
     worker.postMessage.mockImplementationOnce(() => {
