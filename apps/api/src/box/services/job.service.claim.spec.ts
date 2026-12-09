@@ -181,9 +181,13 @@ describe('JobService.findJobsForRunner', () => {
       skip: 0,
       take: 100,
     })
+    // The IN_PROGRESS listing feeds the startup recovery replay, which must not
+    // claim a direct dispatch whose POST may still be in flight: rows still in
+    // the direct-dispatching state stay invisible, while every claimed row —
+    // however fresh — replays normally after a restart.
     await service.findJobsForRunner(runnerId, status, 2, 100)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status },
+      where: { runnerId, status, directDispatching: false },
       order: { createdAt: 'DESC' },
       skip: 100,
       take: 100,
@@ -197,8 +201,22 @@ describe('JobService.findJobsForRunner', () => {
       status,
     })
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status, id: MoreThan(cursor) },
+      where: { runnerId, status, id: MoreThan(cursor), directDispatching: false },
       order: { id: 'ASC' },
+      skip: 0,
+      take: 100,
+    })
+  })
+
+  it('lists other statuses without the direct-dispatching exclusion', async () => {
+    const repository = { findAndCount: jest.fn().mockResolvedValue([[], 0]) }
+    const service = new JobService(repository as any, { find: async () => [] } as any, {} as any, {} as any)
+
+    await service.findJobsForRunner('runner-1', JobStatus.PENDING)
+
+    expect(repository.findAndCount).toHaveBeenLastCalledWith({
+      where: { runnerId: 'runner-1', status: JobStatus.PENDING },
+      order: { createdAt: 'DESC' },
       skip: 0,
       take: 100,
     })

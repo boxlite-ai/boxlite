@@ -48,6 +48,128 @@ function makeService(transactionalJob: Job) {
   return { entityManager, jobRepository, jobStateHandlerService, service }
 }
 
+describe('JobService rejected direct job failure', () => {
+  it('marks FAILED with timestamps and a stripped secret, without completion handling', async () => {
+    const job = makeJob(JobStatus.IN_PROGRESS)
+    job.type = JobType.CREATE_BOX
+    job.payload = '{"image":"alpine","secretCredential":{"token":"private"}}'
+    // makeJob builds a plain object; the entity method is what the strip reads.
+    ;(job as any).getPayload = () => JSON.parse(job.payload)
+    const { entityManager, jobStateHandlerService, service } = makeService(job)
+
+    const result = await service.failJobWithoutCompletion('job-1', 'Runner returned HTTP 500')
+
+    expect(result.status).toBe(JobStatus.FAILED)
+    expect(result.errorMessage).toBe('Runner returned HTTP 500')
+    expect(result.completedAt).toBeInstanceOf(Date)
+    expect(JSON.parse(result.payload as string).secretCredential).toBeUndefined()
+    expect(entityManager.save).toHaveBeenCalledTimes(1)
+    // The sync loop's catch owns the Box error transition; firing completion
+    // handling here would write it a second time and double-release the lock.
+    expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+  })
+
+  it('conflicts when the job already reached a terminal state', async () => {
+    // FAILED→FAILED is the same-status pass-through; a terminal status rejects
+    // the transition outright.
+    const { service } = makeService(makeJob(JobStatus.COMPLETED))
+
+    await expect(service.failJobWithoutCompletion('job-1', 'Runner returned HTTP 500')).rejects.toThrow(
+      ConflictException,
+    )
+  })
+})
+
+describe('JobService recovery listing', () => {
+  it('excludes direct-dispatching rows from the IN_PROGRESS startup listing', async () => {
+    const findAndCount = jest.fn().mockResolvedValue([[], 0])
+    const service = new JobService({ findAndCount } as any, {} as any, {} as any, {} as any)
+
+    await service.findJobsForRunner('runner-1', JobStatus.IN_PROGRESS)
+
+    // A claimed row of any type replays normally after a restart, however
+    // fresh; only a dispatch whose POST may still be in flight stays hidden.
+    expect(findAndCount.mock.calls[0][0].where.directDispatching).toBe(false)
+    expect(findAndCount.mock.calls[0][0].where.updatedAt).toBeUndefined()
+  })
+
+  it('lists other statuses without the direct-dispatching exclusion', async () => {
+    const findAndCount = jest.fn().mockResolvedValue([[], 0])
+    const service = new JobService({ findAndCount } as any, {} as any, {} as any, {} as any)
+
+    await service.findJobsForRunner('runner-1', JobStatus.PENDING)
+
+    expect(findAndCount.mock.calls[0][0].where.directDispatching).toBeUndefined()
+  })
+})
+
+describe('JobService direct dispatch state', () => {
+  it('clears direct-dispatching only on the matching dispatching row', async () => {
+    const query = jest.fn().mockResolvedValue([[], 0])
+    const service = new JobService({ query } as any, {} as any, {} as any, {} as any)
+
+    await service.markDirectCreateAccepted('job-1', 'runner-1')
+
+    const [sql, params] = query.mock.calls[0]
+    expect(sql).toContain('"directDispatching"=false')
+    expect(sql).toContain("j.status='IN_PROGRESS'")
+    expect(sql).toContain('j."directDispatching"=true')
+    expect(params[0]).toBe('job-1')
+    expect(params[1]).toBe('runner-1')
+  })
+})
+
+describe('JobService direct CREATE_BOX creation', () => {
+  it('inserts IN_PROGRESS once with start timestamps and does not notify Redis', async () => {
+    const insert = jest.fn(async (job: Job) => job)
+    const redis = { lpush: jest.fn() }
+    const service = new JobService({ insert } as any, {} as any, redis as any, {} as any)
+    const job = await (service.createJob as any)(
+      null,
+      JobType.CREATE_BOX,
+      'runner-1',
+      ResourceType.BOX,
+      'box-1',
+      { image: 'alpine' },
+      { direct: true },
+    )
+
+    expect(insert).toHaveBeenCalledTimes(1)
+    expect(insert).toHaveBeenCalledWith(job)
+    expect(job.status).toBe(JobStatus.IN_PROGRESS)
+    expect(job.directDispatching).toBe(true)
+    expect(job.startedAt).toBeInstanceOf(Date)
+    expect(job.updatedAt).toEqual(job.startedAt)
+    expect(job.getPayload()).toEqual({ image: 'alpine' })
+    expect(redis.lpush).not.toHaveBeenCalled()
+  })
+})
+
+describe('JobService direct CREATE_BOX requeue', () => {
+  it('returns the requeued IN_PROGRESS job to PENDING with startedAt cleared', async () => {
+    const query = jest.fn().mockResolvedValue([[{ id: 'job-1' }], 1])
+    const service = new JobService({ query } as any, {} as any, {} as any, {} as any)
+
+    await expect(service.requeueDirectCreateJob('job-1', 'runner-1')).resolves.toBe(true)
+
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][1]).toEqual(['job-1', 'runner-1', expect.any(Date)])
+    const sql = query.mock.calls[0][0] as string
+    expect(sql).toContain("status='PENDING'")
+    expect(sql).toContain('"startedAt"=NULL')
+    expect(sql).toContain('"directDispatching"=false')
+    expect(sql).toContain("j.status='IN_PROGRESS'")
+    expect(sql).toContain('j."runnerId"=$2')
+  })
+
+  it('reports nothing requeued when the job left IN_PROGRESS', async () => {
+    const query = jest.fn().mockResolvedValue([[], 0])
+    const service = new JobService({ query } as any, {} as any, {} as any, {} as any)
+
+    await expect(service.requeueDirectCreateJob('job-1', 'runner-1')).resolves.toBe(false)
+  })
+})
+
 describe('JobService creation diagnostics', () => {
   it('logs the job, runner, resource and database code without logging its payload', async () => {
     const failure = Object.assign(new Error('insert failed'), {

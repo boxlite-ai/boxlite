@@ -76,7 +76,8 @@ export class JobService implements OnModuleDestroy {
   /**
    * Create a job within the provided transaction manager
    * With a manager, the transaction owner must call notifyRunner after commit.
-   * With null, insertion commits before this method notifies the runner.
+   * With null, queued insertion commits before this method notifies the runner.
+   * Direct CREATE_BOX insertion starts IN_PROGRESS and leaves dispatch to the caller.
    * @template T The JobType enum value - ensures compile-time type safety for resourceType and payload
    */
   @WithInstrumentation('box.job_create')
@@ -87,6 +88,7 @@ export class JobService implements OnModuleDestroy {
     resourceType: ResourceTypeForJobType<T>,
     resourceId: string,
     payload?: string | Record<string, any>,
+    options: { direct?: boolean } = {},
   ): Promise<Job> {
     // Use provided manager if available, otherwise use default repository
     const repo = manager ? manager.getRepository(Job) : this.jobRepository
@@ -97,15 +99,23 @@ export class JobService implements OnModuleDestroy {
     const encodedPayload = typeof payload === 'string' ? payload : payload ? JSON.stringify(payload) : undefined
 
     try {
+      const now = new Date()
       const job = new Job({
         type,
         runnerId,
         resourceType,
         resourceId,
-        status: JobStatus.PENDING,
+        status: options.direct ? JobStatus.IN_PROGRESS : JobStatus.PENDING,
         payload: encodedPayload,
         traceContext,
       })
+      if (options.direct) {
+        job.startedAt = now
+        job.updatedAt = now
+        // IN_PROGRESS at insert, but invisible to the startup recovery listing
+        // until the dispatch resolves; see directDispatching on the entity.
+        job.directDispatching = true
+      }
 
       await repo.insert(job)
 
@@ -114,7 +124,7 @@ export class JobService implements OnModuleDestroy {
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      if (!manager) await this.notifyRunner(runnerId, job.id)
+      if (!manager && !options.direct) await this.notifyRunner(runnerId, job.id)
 
       return job
     } catch (error) {
@@ -161,6 +171,51 @@ export class JobService implements OnModuleDestroy {
         // Job is still in DB, runner will pick it up via fallback polling
       }
     })
+  }
+
+  /**
+   * Requeues a direct-created CREATE_BOX whose dispatch provably never reached the
+   * runner: IN_PROGRESS returns to PENDING with startedAt cleared, so the long-poll
+   * chain can claim it again. Returns false when the job is no longer IN_PROGRESS on
+   * this runner and must not be requeued.
+   */
+  async requeueDirectCreateJob(jobId: string, runnerId: string): Promise<boolean> {
+    const [rows] = (await this.jobRepository.query(
+      `UPDATE job AS j
+       SET status='PENDING',
+           "startedAt"=NULL,
+           "directDispatching"=false,
+           "updatedAt"=$3,
+           version=j.version+1
+       WHERE j.id=$1
+         AND j."runnerId"=$2
+         AND j.status='IN_PROGRESS'
+       RETURNING j.id`,
+      [jobId, runnerId, new Date()],
+    )) as [Job[], number]
+    return rows.length > 0
+  }
+
+  /**
+   * Returns a dispatched CREATE_BOX to ordinary claimed semantics once the
+   * intake has answered 202 (or the outcome stayed ambiguous): the row leaves
+   * the direct dispatching state, so a startup scan that runs from here on
+   * replays it like any other IN_PROGRESS job; one that already ran skips it,
+   * see findJobsForRunner. Fails silently — the stale sweep or the terminal
+   * callback still owns a row that changed underneath us.
+   */
+  async markDirectCreateAccepted(jobId: string, runnerId: string): Promise<void> {
+    await this.jobRepository.query(
+      `UPDATE job AS j
+       SET "directDispatching"=false,
+           "updatedAt"=$3,
+           version=j.version+1
+       WHERE j.id=$1
+         AND j."runnerId"=$2
+         AND j.status='IN_PROGRESS'
+         AND j."directDispatching"=true`,
+      [jobId, runnerId, new Date()],
+    )
   }
 
   async findOne(jobId: string): Promise<Job | null> {
@@ -344,6 +399,52 @@ export class JobService implements OnModuleDestroy {
     }
 
     return updatedJob
+  }
+
+  /**
+   * Marks a job FAILED under the same transactional transition guard as
+   * updateJobStatus, but does not fire the completion handlers. The direct
+   * dispatch rejection surfaces through the sync loop's catch, which already
+   * writes the Box error state and releases its lock, so exactly one writer
+   * owns that transition; firing handleJobCompletion here would race it on the
+   * Box row and the state-change lock. The FAILED row still clears the box's
+   * incomplete-job slot on its own, because that slot is keyed on the job's
+   * completedAt.
+   */
+  async failJobWithoutCompletion(jobId: string, errorMessage: string): Promise<Job> {
+    const failedJob = await this.jobRepository.manager.transaction(async (manager) => {
+      const job = await manager.findOne(Job, {
+        where: { id: jobId },
+        lock: { mode: 'pessimistic_write' },
+      })
+      if (!job) {
+        throw new NotFoundException(`Job with ID ${jobId} not found`)
+      }
+
+      if (!this.isValidStatusTransition(job.status, JobStatus.FAILED)) {
+        throw new ConflictException(`Invalid job status transition from ${job.status} to FAILED for job ${jobId}`)
+      }
+
+      job.status = JobStatus.FAILED
+      if (errorMessage) {
+        job.errorMessage = errorMessage
+      }
+      if (!job.completedAt) {
+        job.completedAt = new Date()
+        if (job.type === JobType.CREATE_BOX) {
+          const payload = job.getPayload()
+          if (payload?.secretCredential) {
+            delete payload.secretCredential
+            job.payload = JSON.stringify(payload)
+          }
+        }
+      }
+
+      return manager.save(Job, job)
+    })
+    this.logger.debug(`Marked job ${jobId} FAILED without completion handling`)
+
+    return failedJob
   }
 
   /**
@@ -643,8 +744,28 @@ export class JobService implements OnModuleDestroy {
     limit = 100,
     afterId?: string,
   ): Promise<PaginatedList<JobDto>> {
+    // IN_PROGRESS is only listed for the startup recovery replay (the poll
+    // claims through PENDING). A direct dispatch whose POST may still be in
+    // flight stays invisible to it: claiming such a row would race the intake,
+    // and the secret-bearing recovery path would fail a healthy create. Every
+    // dispatch exit clears directDispatching, so once the dispatch has
+    // resolved the row replays normally after a restart, however fresh.
+    //
+    // Accepted trade-off: the replay lists once per runner process, so a scan
+    // that runs while the flag is still set skips that row for good. It takes
+    // a runner replaced inside the dispatch window (the 10s POST timeout plus
+    // the clearing UPDATE), or a flag that never clears because the API
+    // process died before the dispatch exit or that UPDATE failed. The job
+    // then converges through the callback or the stale-job sweep instead of a
+    // replay.
+    const recoveryListing = status === JobStatus.IN_PROGRESS
     const [jobs, total] = await this.jobRepository.findAndCount({
-      where: { runnerId, ...(status && { status }), ...(afterId && { id: MoreThan(afterId) }) },
+      where: {
+        runnerId,
+        ...(status && { status }),
+        ...(afterId && { id: MoreThan(afterId) }),
+        ...(recoveryListing && { directDispatching: false }),
+      },
       order: afterId ? { id: 'ASC' } : { createdAt: 'DESC' },
       skip: afterId ? 0 : (page - 1) * limit,
       take: limit,

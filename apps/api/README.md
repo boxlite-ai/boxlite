@@ -2207,6 +2207,53 @@ not move the recorded completion time. It is never earlier than `startedAt`, whi
 API instance with a skewed clock may have recorded, so job durations are never negative.
 The jsonb guard is `pg_input_is_valid`, the reason for the PostgreSQL 16 floor above.
 
+## Direct CREATE_BOX dispatch
+
+`RUNNER_DIRECT_CREATE_ENABLED=true` lets a fresh CREATE_BOX skip the runner's long-poll.
+It defaults to false and has no organization override. Only an ordinary fresh CREATE_BOX
+assigned to a READY v2 runner whose latest heartbeat declares `direct-create-v1` and that
+has an `apiUrl` is dispatched directly: the API inserts the job as `IN_PROGRESS` and POSTs
+it to the runner's authenticated `POST /internal/jobs/:jobId/direct-create`, which
+registers the job ID and starts it in the background before answering 202. Every other
+job type, checkpoint recovery, unsupported runners, and the disabled configuration keep
+`PENDING` insertion, Redis notification and long-poll claiming.
+
+The direct POST is not retried by the API. A rejection the runner itself answered — a
+status other than 202, 404, 502, 503, and 504 — marks the job FAILED under the same
+transactional transition guard as completion handling, which frees the box's incomplete-job
+slot at once so the create can be retried; the Box error state is written exactly once, by
+the sync loop's catch, and the error that reaches the tenant-visible box error reason
+carries neither internal identifiers nor the raw AxiosError. If persisting the FAILED row
+itself fails, the job stays
+`IN_PROGRESS` and the create call resolves, leaving convergence to the callback or the
+stale-job sweep. A failure that provably left no intake behind — a connection that was
+never established
+(refused, unresolvable, unroutable, failed TLS handshake or certificate verification), or
+the runner answering 404 (route missing, e.g. a rolled-back binary) or 503 (stopping, or
+direct-create capacity full) — returns the job to `PENDING` with a warn log
+(`box.direct_create_fallback`) and the normal Redis notification, so the long-poll chain
+takes it over. A timeout, reset, or gateway 502/504 after the request left the API is
+ambiguous: the runner may already be executing, so the job is left `IN_PROGRESS` for the
+stale-job sweep or runner recovery rather than risk a second native Create, and the Box
+simply advances to `CREATING` and converges through the callback or the sweep — the
+create call does not fail the Box. A running runner deduplicates repeats by job ID and
+re-sends only an unconfirmed terminal callback without repeating native Create; that
+cache is process-local and bounded, and the startup `IN_PROGRESS` replay registers
+through the same cache, so a restart can never re-execute a job the intake accepted.
+The dispatch itself stays out of the replay's way: a direct row is inserted with the
+internal `directDispatching` flag set, `GET /jobs?status=IN_PROGRESS` (the replay's
+only data source) excludes flagged rows, and every dispatch exit clears the flag — the
+intake's 202, an ambiguous outcome, the fallback requeue in the same UPDATE as
+`PENDING`. Once the dispatch has resolved, the row replays normally after a restart,
+however fresh it is, and the stale-job sweep still covers every `IN_PROGRESS` row.
+The replay lists once per runner process, which is the accepted trade-off: a runner
+that starts while a dispatch is still unresolved — the 10s request timeout plus the
+clearing UPDATE, or for good when the API process dies before the dispatch exit or
+that UPDATE fails — never replays that row, which then converges through the
+callback or the sweep.
+Turning the switch off affects only new jobs. The job completes through the same
+callback as polled work, so completion handling and recovery are unchanged.
+
 ## Box creation and readiness
 
 `POST /v1/{prefix}/boxes` returns the persisted Box identity with HTTP 201 without
