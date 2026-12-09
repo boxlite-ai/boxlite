@@ -15,6 +15,8 @@
 //! - Caller-controlled GuestSession creation
 
 mod handler;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_spawn;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod mount_control;
 mod shim;
@@ -27,7 +29,7 @@ pub(crate) use handler::SharedVmmHandler;
 pub use handler::VmmHandler;
 pub use shim::{ShimController, ShimHandler};
 #[cfg(test)]
-pub(crate) use spawn::SpawnedShim;
+pub(crate) use spawn::{SpawnedChild, SpawnedShim};
 
 /// Raw metrics collected from Box processes.
 #[derive(Clone, Debug, Default)]
