@@ -25,14 +25,13 @@ type Config struct {
 	// rather than a signed token, so there is no way to check a caller without
 	// asking, and no point starting without somewhere to ask.
 	BoxliteApiUrl string `envconfig:"BOXLITE_API_URL" validate:"required,url"`
-	// UpstreamHosts are the registries this proxy will pull from. The upstream
-	// arrives in the request path, so without a list the caller chooses what
-	// this process connects to.
+	// UpstreamHosts permits anonymous pulls to these registries. Other
+	// registries require a matching organization credential.
 	UpstreamHosts []string `envconfig:"REGISTRY_PROXY_UPSTREAM_HOSTS" default:"ghcr.io,docker.io,quay.io,gcr.io,us.gcr.io,eu.gcr.io,asia.gcr.io" validate:"required,min=1"`
 	// SecretStore is where the passwords organizations registered are read
 	// from: gcp for Secret Manager, file for SecretDir on a local stack. The
-	// API writes them under the same two names. Unset leaves every pull
-	// anonymous.
+	// API writes them under the same two names. Unset permits only pulls
+	// allowed by the anonymous upstream list.
 	SecretStore string `envconfig:"REGISTRY_SECRET_STORE" validate:"omitempty,oneof=gcp file"`
 	SecretDir   string `envconfig:"REGISTRY_SECRET_DIR" validate:"required_if=SecretStore file"`
 	// CredentialTTL is how long a verified caller is taken on trust before the

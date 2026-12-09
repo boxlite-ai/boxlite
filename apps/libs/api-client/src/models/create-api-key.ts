@@ -20,9 +20,9 @@ export interface CreateApiKey {
      */
     'name': string;
     /**
-     * The list of organization resource permissions explicitly assigned to the API key
+     * When omitted, requests all non-App permissions and the App Hosting permissions enabled for the organization. The caller must be allowed to grant every requested permission.
      */
-    'permissions': Array<CreateApiKeyPermissionsEnum>;
+    'permissions'?: Array<CreateApiKeyPermissionsEnum>;
     /**
      * When the API key expires
      */
@@ -39,11 +39,6 @@ export const CreateApiKeyPermissionsEnum = {
     READ_VOLUMES: 'read:volumes',
     WRITE_VOLUMES: 'write:volumes',
     DELETE_VOLUMES: 'delete:volumes',
-    WRITE_REGIONS: 'write:regions',
-    DELETE_REGIONS: 'delete:regions',
-    READ_RUNNERS: 'read:runners',
-    WRITE_RUNNERS: 'write:runners',
-    DELETE_RUNNERS: 'delete:runners',
     READ_AUDIT_LOGS: 'read:audit_logs',
     READ_IMAGES: 'read:images',
     DELETE_IMAGES: 'delete:images',
@@ -51,6 +46,11 @@ export const CreateApiKeyPermissionsEnum = {
     WRITE_IMAGES: 'write:images',
     READ_MEMBERS: 'read:members',
     WRITE_MEMBERS: 'write:members',
+    READ_APPS: 'read:apps',
+    WRITE_APPS: 'write:apps',
+    DELETE_APPS: 'delete:apps',
+    WRITE_SECRETS: 'write:secrets',
+    READ_SECRETS: 'read:secrets',
     UNKNOWN_DEFAULT_OPEN_API: '11184809',
 } as const;
 

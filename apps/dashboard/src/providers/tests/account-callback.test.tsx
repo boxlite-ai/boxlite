@@ -41,6 +41,8 @@ describe('account callback contract', () => {
     await callback({ state: { returnTo: 'https://evil.example/dashboard' } } as User)
     expect(window.location.pathname).toBe('/dashboard')
     expect(getSignInIntent()).toBeNull()
+    await callback({ state: { returnTo: '/dashboard?referral-code=7KMNP4XZQ2' } } as User)
+    expect(window.location.pathname + window.location.search).toBe('/dashboard?referral-code=7KMNP4XZQ2')
     sessionStorage.setItem(ORGANIZATION_SESSION_KEY, 'renewal organization')
     await callback({ state: { returnTo: '/dashboard/keys?tab=active' } } as User)
     expect(window.location.pathname + window.location.search).toBe('/dashboard/keys?tab=active')

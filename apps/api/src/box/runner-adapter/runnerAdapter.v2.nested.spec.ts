@@ -35,7 +35,7 @@ describe('V2 optional nesting contract', () => {
     const allowed = await resolveNestedVirtualization(
       'org',
       {
-        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(true),
+        readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(true),
       },
       adapter,
       50,

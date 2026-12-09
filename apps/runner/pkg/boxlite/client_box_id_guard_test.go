@@ -44,8 +44,8 @@ func TestCreateRejectsTraversalShapedBoxId(t *testing.T) {
 		if !strings.Contains(err.Error(), "invalid box id") {
 			t.Fatalf("Create with id %q: expected the box id guard error, got %q", id, err)
 		}
-		if strings.Contains(err.Error(), "invalid filestore volume id") {
-			t.Fatalf("Create with id %q: reached volume mount work (volume id guard) although the box-id guard should have rejected it", id)
+		if strings.Contains(err.Error(), "invalid volume id") {
+			t.Fatalf("Create with id %q: reached volume mount work (volume shape guard) although the box-id guard should have rejected it", id)
 		}
 	}
 }
@@ -60,14 +60,14 @@ func TestCreateAdmitsWellFormedBoxId(t *testing.T) {
 	c.homeDir = t.TempDir()
 
 	// A well-formed box id passes the guard, so the failure must come from
-	// the later mount work — here the volume-id guard. That contrast is what
-	// proves the guard is what rejected the ids above.
+	// the later mount work — here the volume shape guard. That contrast is
+	// what proves the guard is what rejected the ids above.
 	_, _, err := c.Create(context.Background(), createDtoWithBadVolumeId("abc123def456"))
 	if err == nil {
-		t.Fatal("expected the volume-id guard error once the guard admits the id, got nil")
+		t.Fatal("expected the volume shape guard error once the guard admits the id, got nil")
 	}
-	if !strings.Contains(err.Error(), "invalid filestore volume id") {
-		t.Fatalf("expected the volume-id guard error after the guard admitted the id, got %q", err)
+	if !strings.Contains(err.Error(), "invalid volume id") {
+		t.Fatalf("expected the volume shape guard error after the guard admitted the id, got %q", err)
 	}
 }
 

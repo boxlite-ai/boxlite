@@ -47,6 +47,7 @@ import {
   type UpgradeOneRequest,
 } from './upgrade-runners.ts'
 import { encodeUpgradePayload, renderPolicyScripts } from '../stack/runner-upgrade.ts'
+import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import { RUNNER_PORT, runnerNamePrefix, runnerPolicyBatches } from '../stack/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { zoneIn } from '../stack/providers/gcp/index.ts'
@@ -371,8 +372,30 @@ export const updateRunners = async ({
       ) {
         throw new RunnerUpdateError(`${batch.name} does not match the canary rollout; run mdeploy before runner:update`)
       }
-      if (!Array.isArray(policy.osPolicies) || !policy.osPolicies.some((item: any) => item.id === 'runner-binary')) {
-        throw new RunnerUpdateError(`${batch.name} has no runner-binary policy; run mdeploy before runner:update`)
+      const binaryPolicies = policy.osPolicies?.filter(
+        (item: { id: string }) => item.id === ENROLLED_RUNNER_POLICY || item.id === 'runner-binary',
+      )
+      const binaryPolicy = binaryPolicies?.length === 1 ? binaryPolicies[0] : undefined
+      const resources = binaryPolicy?.resourceGroups?.flatMap(
+        (group: { resources: { id: string }[] }) => group.resources,
+      )
+      const swaps = resources?.filter((resource: { id: string }) => resource.id === 'swap-binary')
+      if (swaps?.length !== 1) {
+        throw new RunnerUpdateError(`${batch.name} needs exactly one swap-binary resource; run mdeploy before runner:update`)
+      }
+      // The deployed group may also enroll the host before starting the binary.
+      const scripts = renderPolicyScripts({
+        identity: binary.identity,
+        binary,
+        port: RUNNER_PORT,
+        allowDowngrade,
+        requireServingVersion: resources.some(
+          (resource: { id: string }) => resource.id === 'converge-unit-environment',
+        ),
+      })
+      swaps[0].exec = {
+        validate: { interpreter: 'NONE', script: scripts.validate },
+        enforce: { interpreter: 'NONE', script: scripts.enforce },
       }
       return policy.osPolicies
     })
@@ -381,16 +404,10 @@ export const updateRunners = async ({
       upgradeFleetOverPolicy({
         targets: batch.hosts.map((host) => host.target),
         identity: binary.identity,
-        scripts: renderPolicyScripts({
-          identity: binary.identity,
-          binary,
-          port: RUNNER_PORT,
-          allowDowngrade,
-        }),
         project: scope.project as string,
         zone,
         assignment: batch.name,
-        existingPolicies: deployed[index],
+        osPolicies: deployed[index],
         run,
         sleep,
         log,

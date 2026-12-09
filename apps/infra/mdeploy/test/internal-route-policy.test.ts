@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { output } from '@pulumi/pulumi'
+import { all, output } from '@pulumi/pulumi'
 import { awsApiProvider } from '../stack/providers/aws/api.ts'
 import { denyPublicInternalRoutes } from '../stack/providers/aws/internal-route-policy.ts'
 
 test('AWS API synthesis attaches the deny policy to the service ALB', () => {
   const globals = globalThis as any
-  const previous = { aws: globals.aws, sst: globals.sst, $app: globals.$app }
+  const previous = { aws: globals.aws, sst: globals.sst, $app: globals.$app, $util: globals.$util }
   const resources = new Map<string, any>()
   class Resource {
     arn = output('generated-acl-arn')
@@ -30,6 +30,7 @@ test('AWS API synthesis attaches the deny policy to the service ALB', () => {
   }
   try {
     globals.$app = { stage: 'dev' }
+    globals.$util = { all }
     globals.aws = {
       wafv2: { WebAcl: Resource, WebAclAssociation: Resource },
       iam: { Role: Resource, RolePolicy: Resource },
@@ -126,6 +127,11 @@ test('ingress policies attach to public backends while GCP internal routing pres
   assert.ok(expression)
   const argument = expression.match(/\('([^']+)'\)/)![1]
   for (const [path, denied] of [
+    ['/api/apps/auth/start', false],
+    ['/api/apps/auth/callback/google', false],
+    ['/api/internal/apps/auth/start', true],
+    ['/api/internal/apps/auth/callback/google', true],
+    ['/api/internal/apps/ingress/env', true],
     ['/internal/v1/credentials/introspect', true],
     ['/api/%69NTERNAL/v1/credentials/introspect', true],
     ['/internal', true],

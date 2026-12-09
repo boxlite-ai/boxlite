@@ -22,6 +22,7 @@ import { BoxModule } from '../box/box.module'
 import { AuthModule } from '../auth/auth.module'
 import { ApiKeyModule } from '../api-key/api-key.module'
 import { OrganizationModule } from '../organization/organization.module'
+import { UsageModule } from '../usage/usage.module'
 import { UserModule } from '../user/user.module'
 import { BoxliteMeController } from './boxlite-me.controller'
 import { BoxliteConfigController } from './boxlite-config.controller'
@@ -31,6 +32,7 @@ import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { BoxliteVolumeController } from './boxlite-volume.controller'
 import { BoxliteImageController } from './boxlite-image.controller'
 import { ImageModule } from '../image/image.module'
+import { BoxliteSecretController } from './boxlite-secret.controller'
 import { BoxliteRegistryController } from './boxlite-registry.controller'
 import { RegistryModule } from '../registry/registry.module'
 import { BoxliteMemberController } from './boxlite-member.controller'
@@ -40,6 +42,8 @@ import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { RequestReplayModule } from './request-replay.module'
 import { AuditModule } from '../audit/audit.module'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
+import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.interceptor'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 
 @Module({
   imports: [
@@ -48,6 +52,7 @@ import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
     ApiKeyModule,
     OrganizationModule,
     UserModule,
+    UsageModule,
     ImageModule,
     RegistryModule,
     AuditModule,
@@ -66,12 +71,15 @@ import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
     BoxliteBoxController,
     BoxliteProxyController,
     BoxliteVolumeController,
+    BoxliteSecretController,
     BoxliteRegistryController,
     BoxliteImageController,
     BoxliteMemberController,
     BoxliteInvitationController,
   ],
   providers: [
+    RunnerProxyAgents,
+    BoxReadinessInterceptor,
     BoxliteWsProxyService,
     CommerceBoxLimitService,
     CiConnectService,
@@ -84,6 +92,6 @@ import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
     CiSecretsService,
     CiWebhookService,
   ],
-  exports: [BoxliteWsProxyService],
+  exports: [BoxliteWsProxyService, CommerceBoxLimitService],
 })
 export class BoxliteRestModule {}

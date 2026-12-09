@@ -751,7 +751,7 @@ async fn outbound_revision_restart_at_capacity_requires_verified_process_identit
             rebooted
                 .live
                 .set(LiveState::new(
-                    Box::new(InfoTestHandler(0)),
+                    std::sync::Arc::new(std::sync::Mutex::new(Box::new(InfoTestHandler(0)))),
                     original.guest_session.clone(),
                     Some(Box::new(backend.clone())),
                     None,

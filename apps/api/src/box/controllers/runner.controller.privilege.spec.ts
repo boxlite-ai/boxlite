@@ -5,6 +5,7 @@
 
 import { RunnerController } from './runner.controller'
 import { RunnerHealthcheckDto } from '../dto/runner-health.dto'
+import { UnauthorizedException } from '@nestjs/common'
 
 describe('RunnerController privilege heartbeat', () => {
   it.each([undefined, false, true])(
@@ -52,5 +53,33 @@ describe('RunnerController privilege heartbeat', () => {
       { nestedVirtualizationEnabled: undefined, capabilities: ['filestore'] },
       undefined,
     )
+  })
+})
+
+describe('RunnerController authenticated identity', () => {
+  const stored = { id: 'runner-1', apiKey: 'svc_current', region: 'region-1' }
+
+  function identityHarness() {
+    const findOneFullUncachedOrFail = jest.fn().mockResolvedValue(stored)
+    const controller = Object.create(RunnerController.prototype) as RunnerController
+    Object.assign(controller, { runnerService: { findOneFullUncachedOrFail } })
+    return { controller, findOneFullUncachedOrFail }
+  }
+
+  it('reads the stored row uncached and returns it to the key that authenticated', async () => {
+    const { controller, findOneFullUncachedOrFail } = identityHarness()
+
+    await expect(
+      controller.getInfoForAuthenticatedRunner({ runnerId: 'runner-1', runner: { apiKey: 'svc_current' } } as any),
+    ).resolves.toBe(stored)
+    expect(findOneFullUncachedOrFail).toHaveBeenCalledWith('runner-1')
+  })
+
+  it('rejects a key rotated in place instead of handing the replacement to the old key', async () => {
+    const { controller } = identityHarness()
+
+    await expect(
+      controller.getInfoForAuthenticatedRunner({ runnerId: 'runner-1', runner: { apiKey: 'svc_previous' } } as any),
+    ).rejects.toBeInstanceOf(UnauthorizedException)
   })
 })

@@ -1,0 +1,26 @@
+name: Identify the release pull request
+description: Match the title of the PR that owns this event or merge queue entry.
+outputs:
+  is-release:
+    description: Whether the PR has the release version title prefix.
+    value: ${{ steps.classify.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - id: classify
+      uses: actions/github-script@v8
+      with:
+        result-encoding: string
+        script: |
+          let title
+          if (context.eventName === 'pull_request') {
+            title = context.payload.pull_request.title
+          } else if (context.eventName === 'merge_group') {
+            const ref = context.payload.merge_group.head_ref
+            const match = /^refs\/heads\/gh-readonly-queue\/.+\/pr-([1-9]\d*)-[0-9a-f]{40}$/.exec(ref)
+            if (!match) throw new Error('Cannot identify the pull request from the merge queue ref')
+            const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(match[1]) })
+            title = data.title
+          }
+          if (typeof title !== 'string' || !title.length) throw new Error('Missing pull request title')
+          return title.toLowerCase().startsWith('chore(release): bump version to ')

@@ -9,8 +9,24 @@ import { ApiBearerAuth, ApiTags, ApiExcludeController } from '@nestjs/swagger'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
 import { AuthContext as AuthCtx } from '../common/interfaces/auth-context.interface'
+import { OrganizationResourcePermission as Permission } from '../organization/enums/organization-resource-permission.enum'
+import { hasOrganizationResourcePermissions } from '../organization/guards/organization-resource-action.guard'
 import { OrganizationService } from '../organization/services/organization.service'
+import { OrganizationUserService } from '../organization/services/organization-user.service'
+import { SystemRole } from '../user/enums/system-role.enum'
 import { PrincipalDto } from './dto/principal.dto'
+
+const ORGANIZATION_SCOPE_PERMISSIONS: Record<string, Permission[]> = {
+  'box:read': [],
+  'box:write': [Permission.WRITE_BOXES],
+  'box:exec': [Permission.WRITE_BOXES],
+  'box:delete': [Permission.DELETE_BOXES],
+  'image:read': [Permission.READ_IMAGES],
+  'image:write': [Permission.WRITE_IMAGES],
+  'volume:read': [Permission.READ_VOLUMES],
+  'volume:write': [Permission.WRITE_VOLUMES],
+  'volume:delete': [Permission.DELETE_VOLUMES],
+}
 
 /**
  * `GET /v1/me` — identity for the calling credential.
@@ -28,11 +44,22 @@ import { PrincipalDto } from './dto/principal.dto'
 @UseGuards(CombinedAuthGuard)
 @ApiBearerAuth()
 export class BoxliteMeController {
-  constructor(private readonly organizationService: OrganizationService) {}
+  constructor(
+    private readonly organizationService: OrganizationService,
+    private readonly organizationUserService: OrganizationUserService,
+  ) {}
 
   @Get('me')
   async getMe(@AuthContext() ctx: AuthCtx): Promise<PrincipalDto> {
     const pathPrefix = await this.resolvePathPrefix(ctx)
+    const organizationUser =
+      pathPrefix && ctx.role !== SystemRole.ADMIN
+        ? ((await this.organizationUserService.findOneCached(pathPrefix, ctx.userId)) ?? undefined)
+        : undefined
+    const subject = { role: ctx.role, apiKey: ctx.apiKey, organizationUser }
+    const scopes = Object.entries(ORGANIZATION_SCOPE_PERMISSIONS)
+      .filter(([, permissions]) => hasOrganizationResourcePermissions(subject, permissions))
+      .map(([scope]) => scope)
 
     const principalType: 'user' | 'service_account' = ctx.apiKey ? 'service_account' : 'user'
 
@@ -42,21 +69,7 @@ export class BoxliteMeController {
       email: ctx.email || undefined,
       display_name: undefined,
       path_prefix: pathPrefix,
-      // TODO: source scopes from ctx.apiKey?.scopes once the ApiKey entity
-      // has a `scopes` column. For now grant the full set used by the OpenAPI
-      // spec's documented scope vocabulary.
-      scopes: [
-        'box:read',
-        'box:write',
-        'box:exec',
-        'box:delete',
-        'image:read',
-        'image:write',
-        'volume:read',
-        'volume:write',
-        'volume:delete',
-        'me:read',
-      ],
+      scopes: [...scopes, 'me:read'],
       // Source of truth for key expiry is ApiKey.expiresAt — the same column the
       // dashboard's `/api-keys` list renders. Returning a hardcoded null here let
       // clients believe a soon-to-expire key was permanent (P1-2). `null` stays

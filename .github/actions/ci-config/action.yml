@@ -2,6 +2,9 @@ name: Load CI configuration
 description: Read shared versions and platform matrices without a separate runner job.
 
 inputs:
+  spec_platform:
+    description: Select all, linux-x64, or except-linux-x64.
+    default: all
   full-matrix:
     description: Test every version on every platform; false keeps all versions on Linux x64 and the latest elsewhere.
     default: 'true'
@@ -41,6 +44,7 @@ runs:
     - id: config
       shell: bash
       env:
+        SPEC_PLATFORM: ${{ inputs.spec_platform }}
         FULL_MATRIX: ${{ inputs.full-matrix }}
       run: |
         case "$FULL_MATRIX" in
@@ -48,7 +52,13 @@ runs:
           *) echo "::error::full-matrix must be true or false"; exit 1 ;;
         esac
         config="$GITHUB_ACTION_PATH/../../ci-config.json"
-        jq -r 'to_entries[] | "\(.key)=\(.value | if type == "string" then . else tojson end)"' "$config" >> "$GITHUB_OUTPUT"
+        case "${SPEC_PLATFORM:-all}" in
+          all|linux-x64|except-linux-x64) ;;
+          *) echo "::error::Unknown spec_platform: $SPEC_PLATFORM"; exit 1 ;;
+        esac
+        platforms=$(jq -ce --arg scope "${SPEC_PLATFORM:-all}" '[.platforms[] | select($scope == "all" or
+          (($scope == "linux-x64") == (.target == "linux-x64-gnu")))] | select(length > 0)' "$config")
+        jq -r --argjson platforms "$platforms" '.platforms = $platforms | to_entries[] | "\(.key)=\(.value | if type == "string" then . else tojson end)"' "$config" >> "$GITHUB_OUTPUT"
         for sdk in python node; do
           matrix=$(jq -c --arg sdk "$sdk" --arg full "$FULL_MATRIX" '
             .[$sdk + "-versions"] as $versions

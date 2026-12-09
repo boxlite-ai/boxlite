@@ -63,7 +63,7 @@ describe('CI connect HTTP authorization boundary', () => {
     }
     const organizationService = { findOne: async (id: string) => (id === org ? { id } : null) }
     const memberService = {
-      findOne: async (_: string, id: string) => ({ role: id.startsWith('member') ? 'member' : 'owner' }),
+      findOneCached: async (_: string, id: string) => ({ role: id.startsWith('member') ? 'member' : 'owner' }),
     }
     const guard = new OrganizationActionGuard(organizationService as any, memberService as any, new Reflector())
     ;(guard as any).redis = redis

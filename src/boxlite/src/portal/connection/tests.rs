@@ -1,8 +1,10 @@
 use super::connect_unix;
 use boxlite_shared::{Ssh, SshClient, SshControlRequest, SshControlResponse, SshServer};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
@@ -10,12 +12,68 @@ struct Control;
 
 #[tonic::async_trait]
 impl Ssh for Control {
+    type WatchUsageStream =
+        futures::stream::BoxStream<'static, Result<boxlite_shared::SshUsageResponse, Status>>;
+
+    async fn watch_usage(
+        &self,
+        request: Request<boxlite_shared::SshUsageRequest>,
+    ) -> Result<Response<Self::WatchUsageStream>, Status> {
+        let batch = self.take_usage(request).await?.into_inner();
+        use futures::StreamExt;
+        Ok(Response::new(
+            futures::stream::iter([Ok(batch)])
+                .chain(futures::stream::pending())
+                .boxed(),
+        ))
+    }
+
+    async fn take_usage(
+        &self,
+        _: Request<boxlite_shared::SshUsageRequest>,
+    ) -> Result<Response<boxlite_shared::SshUsageResponse>, Status> {
+        Ok(Response::new(boxlite_shared::SshUsageResponse::default()))
+    }
+
     async fn control(
         &self,
         _: Request<SshControlRequest>,
     ) -> Result<Response<SshControlResponse>, Status> {
         Ok(Response::new(SshControlResponse::default()))
     }
+}
+
+fn spawn_ssh_server(path: &Path) -> (oneshot::Sender<()>, JoinHandle<()>) {
+    if path.exists() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let listener = UnixListener::bind(path).unwrap();
+    spawn_ssh_server_with_first(listener, None)
+}
+
+fn spawn_ssh_server_with_first(
+    listener: UnixListener,
+    first_stream: Option<UnixStream>,
+) -> (oneshot::Sender<()>, JoinHandle<()>) {
+    let incoming =
+        futures::stream::unfold((first_stream, listener), |(first, listener)| async move {
+            let item = match first {
+                Some(stream) => Ok(stream),
+                None => listener.accept().await.map(|(stream, _)| stream),
+            };
+            Some((item, (None, listener)))
+        });
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(SshServer::new(Control))
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    (stop, server)
 }
 
 async fn assert_connects_when_listener_appears(path: PathBuf) {
@@ -27,29 +85,52 @@ async fn assert_connects_when_listener_appears(path: PathBuf) {
     tokio::time::sleep(Duration::from_millis(100)).await;
     tokio::time::resume();
 
-    if path.exists() {
-        std::fs::remove_file(&path).unwrap();
-    }
-    let listener = UnixListener::bind(&path).unwrap();
-    let incoming = futures::stream::unfold(listener, |listener| async {
-        Some((listener.accept().await.map(|(stream, _)| stream), listener))
-    });
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(SshServer::new(Control))
-            .serve_with_incoming_shutdown(incoming, async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
-    });
+    let (stop, server) = spawn_ssh_server(&path);
 
     let channel = tokio::time::timeout(Duration::from_secs(2), connection)
         .await
         .expect("listener readiness must complete promptly")
         .unwrap()
         .expect("a listener appearing within the connection deadline must connect");
+    SshClient::new(channel)
+        .control(SshControlRequest::default())
+        .await
+        .expect("the recovered connection must carry a real RPC");
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unix_connect_retries_with_initial_1ms_backoff() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("control.sock");
+    let connect_path = path.clone();
+    let started = Instant::now();
+    let connection = tokio::spawn(async move { connect_unix(&connect_path).await });
+
+    // Virtual time advances only after runnable work has drained, so connect_unix
+    // hits NotFound and enters its 1ms backoff sleep before the listener binds.
+    tokio::time::sleep(Duration::from_micros(500)).await;
+    let listener = UnixListener::bind(&path).unwrap();
+    let (first_stream, _) = tokio::time::timeout(Duration::from_millis(5), listener.accept())
+        .await
+        .expect("connect_unix must retry and connect before 5ms")
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1) && elapsed < Duration::from_millis(10),
+        "expected 1ms-scale initial backoff recovery, got {elapsed:?}"
+    );
+
+    // Resume time for tonic's HTTP/2 I/O handshake, matching the other RPC tests.
+    tokio::time::resume();
+    let (stop, server) = spawn_ssh_server_with_first(listener, Some(first_stream));
+
+    let channel = tokio::time::timeout(Duration::from_secs(2), connection)
+        .await
+        .expect("listener readiness must complete promptly")
+        .unwrap()
+        .expect("a listener appearing before 1ms retry must connect");
     SshClient::new(channel)
         .control(SshControlRequest::default())
         .await

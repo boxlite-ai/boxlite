@@ -601,6 +601,13 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
             RuntimeEvent::AgentCompletion(dispatch) | RuntimeEvent::AgentSubscription(dispatch) => {
                 dispatch()
             }
+            RuntimeEvent::Mounts {
+                cb,
+                user_data,
+                result,
+            } => {
+                crate::mounts::dispatch_mounts(result, cb, user_data);
+            }
             RuntimeEvent::AgentCreate {
                 callback,
                 user_data,
@@ -643,6 +650,11 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
                 result,
             } => dispatch_get_or_create_event(result, user_data, cb),
             RuntimeEvent::BoxExport {
+                cb,
+                user_data,
+                result,
+            }
+            | RuntimeEvent::SshUsage {
                 cb,
                 user_data,
                 result,
@@ -782,6 +794,11 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
                 user_data,
                 result,
             } => dispatch_handle_event::<crate::CExecutionInfoList>(result, user_data, cb),
+            RuntimeEvent::SyncExec {
+                cb,
+                user_data,
+                result,
+            } => dispatch_handle_event::<crate::CSyncExecResult>(result, user_data, cb),
             RuntimeEvent::Metrics {
                 cb,
                 user_data,

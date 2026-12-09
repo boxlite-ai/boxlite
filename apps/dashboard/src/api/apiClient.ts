@@ -5,6 +5,7 @@
  */
 
 import type { FirstRunUseCase } from '@/lib/first-run'
+import { REFERRAL_CODE_HEADER } from '@/lib/referral'
 import type {
   CiSettings,
   CiConnectInput,
@@ -37,12 +38,18 @@ import {
   NetworkMode,
   User,
 } from '@boxlite-ai/api-client'
-import axios, { AxiosError, AxiosInstance } from 'axios'
+import axios, { AxiosError, AxiosInstance, type AxiosRequestConfig } from 'axios'
 import { BoxliteError } from './errors'
 import { couponClaimReceipt, CouponClaimUnconfirmedError, type CouponClaimReceipt } from './coupon-claim'
 import type { DomainList, HeldDomain, CustomDomain, CustomDomainList } from './domain-types'
+import type { SecretPage, SecretSpec } from './secret-types'
 import type { Checkpoint, CheckpointPage } from './checkpoint-types'
 import { readTunnelDescriptor, tunnelOperationError, TunnelRequestError, type TunnelDescriptor } from './tunnel'
+
+export interface VolumeStorageCapabilities {
+  object_storage_enabled?: boolean
+  filestore_enabled?: boolean
+}
 
 // A burst of in-flight requests can all 401 at once when the access token goes
 // invalid; this in-page guard ensures at most one re-login redirect per page
@@ -137,9 +144,28 @@ export class ApiClient {
     if (response.status !== 204) throw new BoxliteError('Feedback save was not confirmed')
   }
 
-  public async register(turnstileToken: string): Promise<User> {
-    return (await this.http.post<User>('/auth/register', { turnstileToken }, { ...this.v1Config(), timeout: 30_000 }))
-      .data
+  public async requestExperimentalFeature(organizationId: string, feature: string): Promise<void> {
+    const response = await this.http.post(
+      `/organizations/${encodeURIComponent(organizationId)}/experimental-feature-requests`,
+      { feature },
+      { ...this.v1Config(), timeout: 10_000 },
+    )
+    if (response.status !== 204) throw new BoxliteError('Feature request was not confirmed')
+  }
+
+  public async register(turnstileToken: string, referralCode?: string): Promise<User> {
+    const config = this.v1Config()
+    return (
+      await this.http.post<User>(
+        '/auth/register',
+        { turnstileToken },
+        {
+          ...config,
+          headers: { ...config.headers, ...(referralCode && { [REFERRAL_CODE_HEADER]: referralCode }) },
+          timeout: 30_000,
+        },
+      )
+    ).data
   }
   public async getCiRepositories(
     organization: string,
@@ -280,6 +306,10 @@ export class ApiClient {
     return (await this.http.get('/v1/config', this.v1Config())).data.capabilities
   }
 
+  public async getVolumeStorageCapabilities(): Promise<VolumeStorageCapabilities> {
+    return (await this.http.get('/v1/config', this.v1Config())).data.capabilities
+  }
+
   public async listCheckpoints(org: string): Promise<Checkpoint[]> {
     const checkpoints: Checkpoint[] = []
     const seen = new Set<string>()
@@ -394,7 +424,8 @@ export class ApiClient {
       accessToken: accessToken,
     })
 
-    const axiosInstance = axios.create({ headers: activityHeaders })
+    const axiosInstance = axios.create({ baseURL: config.apiUrl, headers: activityHeaders })
+    axiosInstance.defaults.headers.common.Authorization = `Bearer ${accessToken}`
     axiosInstance.interceptors.request.use((request) => {
       request.headers?.delete?.('User-Agent')
       if (request.headers) {
@@ -425,19 +456,33 @@ export class ApiClient {
         if (error instanceof AxiosError && error.message.includes('timeout of')) {
           errorMessage = 'Operation timed out'
         } else {
-          errorMessage = error.response?.data?.message || error.response?.data || error.message || String(error)
+          errorMessage =
+            error.response?.data?.error?.message ||
+            error.response?.data?.message ||
+            error.response?.data ||
+            error.message ||
+            String(error)
         }
 
         // The envelope's machine-readable `code` is what the UI branches on; the
         // message is only for display. A rejection the API describes (say, an
         // unverified email) must not be flattened into an anonymous error here.
-        const responseCode = error?.response?.data?.code
+        const responseCode = error?.response?.data?.error?.code ?? error?.response?.data?.code
+        const responseBoxId = error?.response?.data?.boxId
+        const responseStatus = error?.response?.data?.statusCode
         const retryAfter = Number(error?.response?.headers?.['retry-after'])
 
         throw BoxliteError.fromString(String(errorMessage), {
           cause: error instanceof Error ? error : undefined,
           code: typeof responseCode === 'string' ? responseCode : undefined,
           retryAfterSeconds: Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+          statusCode:
+            typeof responseStatus === 'number'
+              ? responseStatus
+              : typeof error?.response?.status === 'number'
+                ? error.response.status
+                : undefined,
+          boxId: typeof responseBoxId === 'string' && responseBoxId.length > 0 ? responseBoxId : undefined,
         })
       },
     )
@@ -464,6 +509,7 @@ export class ApiClient {
         basePath: config.analyticsApiUrl,
         accessToken: accessToken,
         baseOptions: {
+          baseURL: config.analyticsApiUrl,
           headers: {
             Authorization: `Bearer ${accessToken}`,
           },
@@ -518,6 +564,32 @@ export class ApiClient {
     // state, not an error, while the redirect navigates the page away. Reached
     // only on a successfully-started re-auth.
     return new Promise<never>(() => {})
+  }
+
+  private secretRequest(organizationId: string) {
+    if (!organizationId) throw new Error('Select an organization')
+    const config = this.v1Config()
+    return { ...config, headers: { ...config.headers, 'X-BoxLite-Organization-ID': organizationId }, timeout: 30_000 }
+  }
+
+  public async listOrganizationSecrets(organizationId: string, pageToken?: string, signal?: AbortSignal) {
+    return (
+      await this.http.get<SecretPage>('/v1/secrets', {
+        ...this.secretRequest(organizationId),
+        params: { pageSize: 100, pageToken },
+        signal,
+      })
+    ).data
+  }
+
+  public async createOrganizationSecret(organizationId: string, spec: SecretSpec) {
+    const response = await this.http.post('/v1/secrets', spec, this.secretRequest(organizationId))
+    if (response.status !== 201) throw new Error('Secret creation was not confirmed')
+  }
+
+  public async deleteOrganizationSecret(organizationId: string, id: string) {
+    const response = await this.http.delete(`/v1/secrets/${encodeURIComponent(id)}`, this.secretRequest(organizationId))
+    if (response.status !== 204) throw new Error('Secret deletion was not confirmed')
   }
 
   public async listDomains(organizationId: string): Promise<DomainList> {
@@ -687,6 +759,34 @@ export class ApiClient {
     return `/v1/${encodeURIComponent(organizationId)}/boxes/${encodeURIComponent(boxId)}${suffix}`
   }
 
+  /** App requests use the selected organization and the dashboard's existing bearer/session recovery. */
+  public cloudApps(organizationId: string, onForbidden?: () => void) {
+    const request = <T>(path: string, options: AxiosRequestConfig = {}) => {
+      if (!organizationId) throw new Error('No organization selected')
+      return this.http
+        .request<T>({
+          ...options,
+          ...this.v1Config(),
+          headers: { ...options.headers, ...this.v1Config().headers },
+          url: `/v1/${encodeURIComponent(organizationId)}${path}`,
+        })
+        .catch((error) => {
+          const status = error?.cause?.response?.status ?? error?.response?.status
+          if (status === 403) onForbidden?.()
+          throw error
+        })
+    }
+    return {
+      get: <T = unknown>(path: string, options?: AxiosRequestConfig) => request<T>(path, { ...options, method: 'GET' }),
+      post: <T = unknown>(path: string, data?: unknown, options?: AxiosRequestConfig) =>
+        request<T>(path, { ...options, method: 'POST', data }),
+      put: <T = unknown>(path: string, data?: unknown, options?: AxiosRequestConfig) =>
+        request<T>(path, { ...options, method: 'PUT', data }),
+      delete: <T = unknown>(path: string, options?: AxiosRequestConfig) =>
+        request<T>(path, { ...options, method: 'DELETE' }),
+    }
+  }
+
   /** `/v1` is spec-first and outside the generated client; same instance, so the same 401 handling. */
   private v1Config() {
     return { baseURL: this.config.basePath, headers: { Authorization: `Bearer ${this.config.accessToken}` } }
@@ -695,6 +795,7 @@ export class ApiClient {
   public setAccessToken(accessToken: string) {
     this.config.accessToken = accessToken
     this._billingApi.setAccessToken(accessToken)
+    this.http.defaults.headers.common.Authorization = `Bearer ${accessToken}`
   }
 
   public get boxApi() {
@@ -775,12 +876,6 @@ export class ApiClient {
   }
 
   public get axiosInstance() {
-    return axios.create({
-      baseURL: this.config.basePath,
-      headers: {
-        ...activityHeaders,
-        Authorization: `Bearer ${this.config.accessToken}`,
-      },
-    })
+    return this.http
   }
 }

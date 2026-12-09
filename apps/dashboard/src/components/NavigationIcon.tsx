@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { CheckpointGlyph } from './CheckpointGlyph'
 import {
+  AgentApp,
   BookOpen,
   Building2,
   Container,
@@ -8,6 +9,7 @@ import {
   Github,
   Globe,
   HardDrive,
+  KeyRound,
   Layers,
   Play,
   Server,
@@ -18,9 +20,11 @@ import './NavigationIcon.css'
 
 const GLYPHS = {
   box: Container,
+  app: AgentApp,
   images: Layers,
   volume: HardDrive,
   domain: Globe,
+  secret: KeyRound,
   ci: Play,
   registry: Server,
   github: Github,

@@ -18,7 +18,7 @@ use crate::runtime::rt_impl::{RuntimeImpl, SharedRuntimeImpl};
 use crate::runtime::types::ContainerID;
 use crate::vmm::VmmKind;
 
-use super::{MountRequest, MountState};
+use super::{MountOptions, MountState};
 
 const WORK: &str = "/work";
 
@@ -101,8 +101,8 @@ impl Fixture {
         )
     }
 
-    pub(crate) fn request(&self) -> MountRequest {
-        MountRequest {
+    pub(crate) fn request(&self) -> MountOptions {
+        MountOptions {
             source: self.source.clone(),
             target: WORK.into(),
             read_only: false,
@@ -173,7 +173,7 @@ async fn paused_unsupported_and_unsafe_changes_are_refused() {
 
     let mut fx = Fixture::new(BoxStatus::Stopped);
     for target in ["/", "relative", "/a/../b"] {
-        let request = MountRequest {
+        let request = MountOptions {
             target: target.into(),
             ..fx.request()
         };
@@ -182,7 +182,7 @@ async fn paused_unsupported_and_unsafe_changes_are_refused() {
             Err(BoxliteError::InvalidArgument(_))
         ));
     }
-    let request = MountRequest {
+    let request = MountOptions {
         source: fx.source.join("missing"),
         ..fx.request()
     };
@@ -216,7 +216,7 @@ async fn an_added_source_is_refused_once_it_is_a_link_in_any_spelling() {
         let fx = Fixture::new(BoxStatus::Stopped);
         let real = fx._home.path().join("real");
         std::fs::create_dir(&real).unwrap();
-        let request = MountRequest {
+        let request = MountOptions {
             source: PathBuf::from(format!("{}{slash}", fx.source.display())),
             ..fx.request()
         };
@@ -242,7 +242,7 @@ async fn a_source_that_overlaps_a_delivered_directory_is_refused() {
     for directory in [&parent, &child, &sibling] {
         std::fs::create_dir_all(directory).unwrap();
     }
-    let add = |source: &Path, target: &str| MountRequest {
+    let add = |source: &Path, target: &str| MountOptions {
         source: source.into(),
         target: target.into(),
         read_only: false,
@@ -278,7 +278,7 @@ async fn a_target_at_or_around_the_containers_own_mounts_is_refused() {
     let bx = fx.handle();
     // The target is normalized first; the full matrix lives with the shared helper.
     for target in ["/dev/", "/tmp/work"] {
-        let request = MountRequest {
+        let request = MountOptions {
             target: target.into(),
             ..fx.request()
         };
@@ -290,7 +290,7 @@ async fn a_target_at_or_around_the_containers_own_mounts_is_refused() {
     }
 
     // A path that only shares the spelling is another directory.
-    let beside = MountRequest {
+    let beside = MountOptions {
         target: "/tmpwork".into(),
         ..fx.request()
     };
@@ -313,7 +313,7 @@ async fn a_target_with_a_mount_below_it_is_refused() {
     );
     let bx = fx.handle();
     // Applied after the box's own mounts, the directory would cover this one.
-    let request = MountRequest {
+    let request = MountOptions {
         target: "/work".into(),
         ..fx.request()
     };
@@ -325,7 +325,7 @@ async fn a_target_with_a_mount_below_it_is_refused() {
     assert_eq!(bx.mount_get(Path::new("/work")).await.unwrap(), None);
 
     // Below that mount, nothing is covered.
-    let request = MountRequest {
+    let request = MountOptions {
         target: "/work/inner/deeper".into(),
         ..fx.request()
     };
@@ -347,7 +347,7 @@ async fn a_target_below_a_file_the_box_was_created_with_is_refused() {
     let bx = fx.handle();
     // The file's mount leaves no path to mount a directory at.
     for target in ["/config/cache", "/config/deeper/still"] {
-        let request = MountRequest {
+        let request = MountOptions {
             target: target.into(),
             ..fx.request()
         };
@@ -360,7 +360,7 @@ async fn a_target_below_a_file_the_box_was_created_with_is_refused() {
     }
 
     // A path that only shares the spelling is another directory.
-    let request = MountRequest {
+    let request = MountOptions {
         target: "/config-cache".into(),
         ..fx.request()
     };

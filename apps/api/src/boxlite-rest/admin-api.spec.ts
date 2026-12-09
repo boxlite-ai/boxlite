@@ -79,7 +79,7 @@ describe('Admin API HTTP contract', () => {
   let app: INestApplication
   let principal: any
   const members = {
-    findOne: jest.fn(async (org: string, user: string) =>
+    findOneCached: jest.fn(async (org: string, user: string) =>
       org === 'org-1' && ['owner', 'member'].includes(user) ? { role: user, organizationId: org, userId: user } : null,
     ),
     findPage: jest.fn(async () => [member]),
@@ -261,6 +261,9 @@ describe('Admin API HTTP contract', () => {
   it('rejects invalid idempotency keys before invoking the service', async () => {
     expect((await call('POST', '/organizations/invites', payload, { 'Idempotency-Key': 'invalid' })).status).toBe(400)
     expect(invites.create).not.toHaveBeenCalled()
+  })
+  it.each(['/organizations/users', '/organizations/invites'])('accepts pageSize 1000 for %s', async (path) => {
+    expect((await call('GET', path + '?pageSize=1000')).status).toBe(200)
   })
   it.each(['0', '1001', '1.5', 'bad'])('rejects pageSize %s', async (size) => {
     expect((await call('GET', `/organizations/users?pageSize=${size}`)).status).toBe(400)

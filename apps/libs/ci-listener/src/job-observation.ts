@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import { Json, StateCorrupt } from './state/database'
-import { IngressTransaction, StateChange } from './state/store'
+import { Json, StateCorrupt, StateRecord } from './state/database'
+import { StateChange } from './state/store'
 import { object, positive } from './execution/model'
 import type { WakeHint } from './webhook'
 
@@ -12,11 +12,11 @@ export interface JobObservation {
 const rank = { queued: 0, in_progress: 1, completed: 2 }
 export class JobIdentityConflict extends Error {}
 
-export async function recordJobObservation(
-  tx: IngressTransaction,
+export function jobObservationChanges(
+  prior: StateRecord | undefined,
   hint: WakeHint,
   supplied: JobObservation,
-): Promise<StateChange[]> {
+): StateChange[] {
   if (!hint.job) throw new StateCorrupt()
   if (
     !['queued', 'in_progress', 'completed'].includes(supplied.status) ||
@@ -29,7 +29,6 @@ export async function recordJobObservation(
   if (observation.runner !== null && !positive(observation.runner)) throw new StateCorrupt()
   const jobId = hint.job.id
   const factKey = `job-fact/${hint.installationId}/${jobId}`
-  const [prior] = await tx.read([factKey])
   let previous: JobObservation | undefined
   if (prior) {
     const value = prior.payload

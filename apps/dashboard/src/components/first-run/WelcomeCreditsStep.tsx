@@ -159,6 +159,7 @@ export default function WelcomeCreditsStep({
             <AsciiButton
               variant="primary"
               className="flex h-12 items-center justify-between px-5 font-display text-body"
+              data-console-action="start_quickstart_click"
               onClick={onContinue}
             >
               Start quickstart <ArrowRightIcon aria-hidden className="size-4" />
@@ -168,6 +169,7 @@ export default function WelcomeCreditsStep({
               variant="primary"
               disabled={busy}
               className="flex h-12 items-center justify-between px-5 font-display text-body"
+              data-console-action="verify_card_click"
               onClick={() => {
                 setCheckoutStarted(true)
                 void connectCard()
@@ -193,6 +195,7 @@ export default function WelcomeCreditsStep({
             {(checkoutStarted || wallet.isError) && (
               <button
                 type="button"
+                data-console-action="check_card_status_click"
                 onClick={refreshCard}
                 disabled={wallet.isFetching || paymentMethods.isFetching}
                 className="mt-3 text-meta text-muted-foreground underline-offset-4 hover:underline disabled:opacity-40"
@@ -245,7 +248,12 @@ export default function WelcomeCreditsStep({
                     aria-describedby={couponError ? 'welcome-promo-error' : undefined}
                     className="h-11 min-w-0 flex-1 border border-border bg-background px-3 font-mono text-body outline-none focus:border-foreground disabled:opacity-50"
                   />
-                  <AsciiButton type="submit" disabled={busy} className="h-11 px-4 font-display text-body">
+                  <AsciiButton
+                    type="submit"
+                    disabled={busy}
+                    className="h-11 px-4 font-display text-body"
+                    data-console-action="redeem_click"
+                  >
                     Redeem
                   </AsciiButton>
                 </div>
@@ -264,6 +272,7 @@ export default function WelcomeCreditsStep({
               <button
                 type="button"
                 disabled={busy}
+                data-console-action="welcome_back_to_use_case_click"
                 onClick={onBack}
                 className="py-2 text-body text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:opacity-40"
               >
@@ -271,6 +280,7 @@ export default function WelcomeCreditsStep({
               </button>
               <button
                 type="button"
+                data-console-action="explore_boxlite_click"
                 onClick={onContinue}
                 className="flex items-center gap-2 py-2 text-body underline-offset-4 hover:underline"
               >

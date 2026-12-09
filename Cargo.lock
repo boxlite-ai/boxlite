@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-c"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "boxlite",
  "boxlite-test-utils",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-cli"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -638,7 +638,9 @@ dependencies = [
  "comfy-table",
  "dialoguer",
  "dirs 6.0.0",
+ "flate2",
  "futures",
+ "glob",
  "gtmpl",
  "gtmpl_value",
  "nix 0.30.1",
@@ -646,10 +648,12 @@ dependencies = [
  "openidconnect",
  "percent-encoding",
  "predicates",
+ "regex",
  "reqwest",
  "rpassword",
  "rstest",
  "russh",
+ "rustls",
  "secrecy",
  "serde",
  "serde_json",
@@ -663,12 +667,14 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.29.0",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "tower-http",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
  "ulid",
  "url",
+ "uuid",
  "webbrowser",
 ]
 
@@ -683,22 +689,19 @@ dependencies = [
 
 [[package]]
 name = "boxlite-guest"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
  "boxlite-shared",
  "bytes",
- "clap",
  "futures",
  "hyper-util",
  "libcontainer",
  "nix 0.29.0",
  "oci-spec 0.9.0",
  "procfs",
- "rayon",
- "rtnetlink",
  "russh",
  "russh-sftp",
  "rustix 1.1.4",
@@ -719,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-hypervisor"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -730,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-node"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "boxlite",
  "boxlite-shared",
@@ -738,6 +741,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -745,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-python"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "boxlite",
  "futures",
@@ -758,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-shared"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "futures",
  "nix 0.29.0",
@@ -777,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-shim"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "boxlite",
  "boxlite-shared",
@@ -813,10 +817,11 @@ dependencies = [
 
 [[package]]
 name = "boxlite-vmm"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "bitflags 2.11.1",
  "boxlite-hypervisor",
+ "caps",
  "imago",
  "libc",
  "linux-loader",
@@ -853,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "bubblewrap-sys"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "num_cpus",
 ]
@@ -1685,7 +1690,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2fsprogs-sys"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "num_cpus",
 ]
@@ -2508,6 +2513,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-range-header"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3131,8 +3142,8 @@ dependencies = [
  "libcgroups",
  "libseccomp",
  "nc",
- "netlink-packet-core 0.8.1",
- "netlink-packet-route 0.26.0",
+ "netlink-packet-core",
+ "netlink-packet-route",
  "netlink-sys",
  "nix 0.29.0",
  "oci-spec 0.9.0",
@@ -3150,14 +3161,14 @@ dependencies = [
 
 [[package]]
 name = "libgvproxy-sys"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "libkrun-sys"
-version = "0.15.0"
+version = "0.16.2"
 dependencies = [
  "libc",
  "num_cpus",
@@ -3353,6 +3364,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
+name = "mime_guess"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
+dependencies = [
+ "mime",
+ "unicase",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3512,36 +3533,11 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
 name = "netlink-packet-core"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72724faf704479d67b388da142b186f916188505e7e0b26719019c525882eda4"
-dependencies = [
- "anyhow",
- "byteorder",
- "netlink-packet-utils",
-]
-
-[[package]]
-name = "netlink-packet-core"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3463cbb78394cb0141e2c926b93fc2197e473394b761986eca3b9da2c63ae0f4"
 dependencies = [
  "paste",
-]
-
-[[package]]
-name = "netlink-packet-route"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74c171cd77b4ee8c7708da746ce392440cb7bcf618d122ec9ecc607b12938bf4"
-dependencies = [
- "anyhow",
- "byteorder",
- "libc",
- "log",
- "netlink-packet-core 0.7.0",
- "netlink-packet-utils",
 ]
 
 [[package]]
@@ -3553,33 +3549,7 @@ dependencies = [
  "bitflags 2.11.1",
  "libc",
  "log",
- "netlink-packet-core 0.8.1",
-]
-
-[[package]]
-name = "netlink-packet-utils"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ede8a08c71ad5a95cdd0e4e52facd37190977039a4704eb82a283f713747d34"
-dependencies = [
- "anyhow",
- "byteorder",
- "paste",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "netlink-proto"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72452e012c2f8d612410d89eea01e2d9b56205274abb35d53f60200b2ec41d60"
-dependencies = [
- "bytes",
- "futures",
- "log",
- "netlink-packet-core 0.7.0",
- "netlink-sys",
- "thiserror 2.0.18",
+ "netlink-packet-core",
 ]
 
 [[package]]
@@ -3589,10 +3559,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd6c30ed10fa69cc491d491b85cc971f6bdeb8e7367b7cde2ee6cc878d583fae"
 dependencies = [
  "bytes",
- "futures-util",
  "libc",
  "log",
- "tokio",
 ]
 
 [[package]]
@@ -3627,17 +3595,6 @@ dependencies = [
  "libc",
  "memoffset 0.7.1",
  "pin-utils",
-]
-
-[[package]]
-name = "nix"
-version = "0.27.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eb04e9c688eff1c89d72b407f168cf79bb9e867a9d3323ed6c01519eb9cc053"
-dependencies = [
- "bitflags 2.11.1",
- "cfg-if",
- "libc",
 ]
 
 [[package]]
@@ -5217,24 +5174,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtnetlink"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b684475344d8df1859ddb2d395dd3dac4f8f3422a1aa0725993cb375fc5caba5"
-dependencies = [
- "futures",
- "log",
- "netlink-packet-core 0.7.0",
- "netlink-packet-route 0.19.0",
- "netlink-packet-utils",
- "netlink-proto",
- "netlink-sys",
- "nix 0.27.1",
- "thiserror 1.0.69",
- "tokio",
-]
-
-[[package]]
 name = "rtoolbox"
 version = "0.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6520,8 +6459,12 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.29.0",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -6755,12 +6698,20 @@ checksum = "d4e6559d53cc268e5031cd8429d05415bc4cb4aefc4aa5d6cc35fbf5b924a1f8"
 dependencies = [
  "bitflags 2.11.1",
  "bytes",
+ "futures-core",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
+ "http-range-header",
+ "httpdate",
  "iri-string",
+ "mime",
+ "mime_guess",
+ "percent-encoding",
  "pin-project-lite",
+ "tokio",
+ "tokio-util",
  "tower 0.5.3",
  "tower-layer",
  "tower-service",
@@ -6906,6 +6857,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.4",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.10.6",
  "thiserror 2.0.18",
 ]

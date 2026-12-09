@@ -18,19 +18,21 @@ concurrency:
 jobs:
   audit:
     name: Release dependency audit
-    # Skip the job, not the workflow, so other PRs satisfy the required check
-    # without a runner. Merge queues rely on the PR's preflight before admission.
-    if: >-
-      ${{ github.event_name == 'pull_request' &&
-          startsWith(github.event.pull_request.title, 'chore(release): bump version to ') }}
-    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    runs-on: boxlite
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - id: release
+        uses: ./.github/actions/is-release-pr
+      - uses: ./.github/actions/setup-boxlite-runner
+        if: &release-pr steps.release.outputs.is-release == 'true'
       - uses: actions/setup-node@v4
+        if: *release-pr
         with:
           node-version: '22'
       - name: Audit application production dependencies
+        if: *release-pr
         run: make audit:apps

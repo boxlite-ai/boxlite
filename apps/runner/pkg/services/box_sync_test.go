@@ -56,14 +56,33 @@ func TestBoxStartedAt(t *testing.T) {
 }
 
 // stubBoxReader serves a fixed set of boxes to the sync loop.
+func TestSSHUsageReceivesOnlySuccessfulBoxSyncInventory(t *testing.T) {
+	r := &stubBoxReader{infos: []sdkboxlite.BoxInfo{{ID: "native", Name: "CloudBox1234", PID: 42}}}
+	var snapshots [][]sdkboxlite.BoxInfo
+	service := &BoxSyncService{boxlite: r, observeInventory: func(boxes []sdkboxlite.BoxInfo) {
+		snapshots = append(snapshots, boxes)
+	}}
+	if _, err := service.GetLocalContainerStates(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.listErr = context.Canceled
+	if _, err := service.GetLocalContainerStates(t.Context()); err == nil {
+		t.Fatal("expected inventory error")
+	}
+	if len(snapshots) != 1 || len(snapshots[0]) != 1 || snapshots[0][0].ID != "native" || snapshots[0][0].Name != "CloudBox1234" {
+		t.Fatalf("subscription inventories: %#v", snapshots)
+	}
+}
+
 type stubBoxReader struct {
+	listErr error
 	infos   []sdkboxlite.BoxInfo
 	pending map[string]blclient.PulledImage
 	cleared []string
 }
 
 func (r *stubBoxReader) ListInfo(context.Context) ([]sdkboxlite.BoxInfo, error) {
-	return r.infos, nil
+	return r.infos, r.listErr
 }
 
 func (r *stubBoxReader) PendingImageReport(boxId string) (blclient.PulledImage, bool) {
@@ -321,6 +340,34 @@ func TestPerformSyncStaysQuietWhenStatesAgreeAndNothingIsOwed(t *testing.T) {
 
 	if _, sent := api.updates["/box/box-1/state"]; sent {
 		t.Error("matching states with nothing owed must not push a state update")
+	}
+}
+
+// A configured-but-never-booted local record folds into Creating. When that
+// snapshot is stale — the box has since booted and the control plane already
+// says STARTED — reporting it would walk the box back to CREATING, leave
+// desiredState at STARTED, and the pending invariant would then block destroy.
+// A box that is up now was never creating; a real runtime exit (STOPPED,
+// ERROR) must still be reported, so only Creating is held back.
+func TestPerformSyncDoesNotRegressStartedBoxToCreating(t *testing.T) {
+	api := &runnerAPIStub{
+		startedBoxes:      []map[string]any{remoteBox("box-1", apiclient.BOXSTATE_STARTED)},
+		transitionalBoxes: []map[string]any{},
+	}
+	server := httptest.NewServer(api.handler(t))
+	defer server.Close()
+
+	reader := &stubBoxReader{
+		infos: []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateConfigured}},
+	}
+
+	service := newSyncServiceForTest(server, reader)
+	if err := service.PerformSync(context.Background()); err != nil {
+		t.Fatalf("PerformSync: %v", err)
+	}
+
+	if state := api.updates["/box/box-1/state"]; state != "" {
+		t.Fatalf("stale configured snapshot regressed started box to %q", state)
 	}
 }
 

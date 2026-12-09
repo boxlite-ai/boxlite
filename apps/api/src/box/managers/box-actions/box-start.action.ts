@@ -8,6 +8,7 @@ import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { BoxRepository } from '../../repositories/box.repository'
 import { Box } from '../../entities/box.entity'
 import { BoxState } from '../../enums/box-state.enum'
+import { Runner } from '../../entities/runner.entity'
 import { DONT_SYNC_AGAIN, BoxAction, SYNC_AGAIN, SyncState } from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
@@ -15,12 +16,18 @@ import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
 import { OrganizationService } from '../../../organization/services/organization.service'
 import { TypedConfigService } from '../../../config/typed-config.service'
 import { LockCode, RedisLockProvider } from '../../common/redis-lock.provider'
-import { WithSpan } from '../../../common/decorators/otel.decorator'
+import { WithMetric, WithSpan } from '../../../common/decorators/otel.decorator'
 import { BoxActivityService } from '../../services/box-activity.service'
 import { CuratedImagePinService } from '../../../image/services/curated-image-pin.service'
 import { boxImageIsOrgOwned } from '../../utils/image-ownership.util'
 import { boxVolumeForDispatch } from '../../utils/box-volume.util'
 import { FilestoreInstanceResolver } from '../../services/filestore-instance.resolver'
+import {
+  probeVolumeMountOptions,
+  requiresVolumeMountOptions,
+  VOLUME_MOUNT_OPTIONS_CAPABILITY,
+  VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
+} from '../../utils/runner-volume-mount-options'
 
 import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtualization-policy'
 
@@ -41,6 +48,7 @@ export class BoxStartAction extends BoxAction {
     super(runnerService, runnerAdapterFactory, boxRepository, redisLockProvider)
   }
 
+  @WithMetric('box.start_action')
   @WithSpan()
   async run(box: Box, lockCode: LockCode): Promise<SyncState> {
     switch (box.state) {
@@ -86,6 +94,11 @@ export class BoxStartAction extends BoxAction {
     const image = boxImageIsOrgOwned(box) ? box.image : await this.curatedImagePins.refFor(runner.id, box.image)
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
+
+    if ((await this.admitVolumeMountOptions(box, runner, runnerAdapter, lockCode, false)) !== 'allowed') {
+      return DONT_SYNC_AGAIN
+    }
+
     await runnerAdapter.createBox(
       this.withVolumes(box, volumes),
       image,
@@ -118,6 +131,10 @@ export class BoxStartAction extends BoxAction {
     }
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
+
+    if ((await this.admitVolumeMountOptions(box, runner, runnerAdapter, lockCode, true)) !== 'allowed') {
+      return DONT_SYNC_AGAIN
+    }
 
     let volumes: Box['volumes']
     try {
@@ -162,6 +179,57 @@ export class BoxStartAction extends BoxAction {
         }
       }),
     )
+  }
+
+  /**
+   * One owner for the repeated start admission sequence. `warnBlocked` keeps
+   * the stopped-restart signal without letting the two start paths drift.
+   */
+  private async admitVolumeMountOptions(
+    box: Box,
+    runner: Runner,
+    runnerAdapter: {
+      runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[]; capabilitiesKnown?: boolean }>
+    },
+    lockCode: LockCode,
+    warnBlocked: boolean,
+  ): Promise<'allowed' | 'retry' | 'blocked'> {
+    if (!requiresVolumeMountOptions(box.volumes)) return 'allowed'
+
+    const admission = await this.mountOptionsAdmission(
+      runner,
+      runnerAdapter,
+      this.configService.getOrThrow('runnerHealthTimeout') * 1000,
+    )
+    if (admission === 'blocked') {
+      if (warnBlocked) {
+        this.logger.warn(`Runner ${runner.id} cannot start box ${box.id}: missing ${VOLUME_MOUNT_OPTIONS_CAPABILITY}`)
+      }
+      await this.updateBoxState(box, BoxState.ERROR, lockCode, undefined, VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
+    }
+    return admission
+  }
+
+  /**
+   * The live probe is the decision, for both directions of staleness: a
+   * stored row can lag a runner upgrade (stale-lacking — the box must not
+   * be condemned to ERROR while the runner now supports the mounts), and it
+   * can outlive a downgrade (stale-supporting — the probe must not trust
+   * it). A supported probe allows the start; an unsupported probe keeps the
+   * ERROR transition; a failed or timed-out probe stays retryable.
+   */
+  private async mountOptionsAdmission(
+    runner: Runner,
+    runnerAdapter: {
+      runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[]; capabilitiesKnown?: boolean }>
+    },
+    timeoutMs: number,
+  ): Promise<'allowed' | 'blocked' | 'retry'> {
+    const probe = await probeVolumeMountOptions(runnerAdapter, timeoutMs)
+    if (probe.status === 'supported') return 'allowed'
+    if (probe.status === 'unsupported') return 'blocked'
+    this.logger.warn(`Runner ${runner.id} mount-options probe failed; start will be retried: ${probe.error.message}`)
+    return 'retry'
   }
 
   private withVolumes(box: Box, volumes: Box['volumes']): Box {

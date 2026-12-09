@@ -1,0 +1,6 @@
+{
+  "name": "shared-contracts",
+  "$schema": "../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "shared",
+  "projectType": "library"
+}
