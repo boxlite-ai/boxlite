@@ -53,6 +53,12 @@ class FileTransferTests(unittest.TestCase):
         path = self.root / 'calls.jsonl'
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    def call_ops(self):
+        return [
+            (c['tool'], c['arguments'].get('operationId') if c['tool'] == 'write_api_endpoint' else None)
+            for c in self.calls()
+        ]
+
     def fault(self, name):
         (self.root / 'fault').write_text(name)
 
@@ -76,7 +82,15 @@ class FileTransferTests(unittest.TestCase):
                              transfer_archive.Archive.snapshot(self.source).tree())
             transfer.download(client, 'box-1', '/workspace/fresh/.', self.destination)
         self.assertEqual(transfer_archive.Archive.snapshot(self.destination).tree(), transfer_archive.Archive.snapshot(self.source).tree())
-        self.assertEqual([c['tool'] for c in self.calls()], ['uploadFiles', 'downloadFiles'])
+        self.assertEqual(
+            self.call_ops(),
+            [
+                ('write_api_endpoint', 'createFileUpload'),
+                ('write_api_endpoint', 'appendFileUploadChunk'),
+                ('write_api_endpoint', 'completeFileUpload'),
+                ('downloadFiles', None),
+            ],
+        )
         self.assertEqual(self.calls()[-1]['arguments'], {'box_id': 'box-1', 'path': '/workspace/fresh/.'})
 
     def test_empty_unexpected_or_error_acknowledgments_never_report_success(self):
@@ -297,11 +311,12 @@ class FileTransferTests(unittest.TestCase):
         self.assertEqual(len(base64.b64decode(transfer.pack_source(directory))), largest_record)
         with source.open('ab') as stream:
             stream.write(b'x')
+        self.fault('501')
         with self.client() as client, patch.object(os, 'fdopen', wraps=os.fdopen) as open_stream:
             with self.assertRaisesRegex(ValueError, '8 MiB'):
                 transfer.upload(client, 'box-1', directory, '/workspace/data')
             open_stream.assert_not_called()
-        self.assertFalse(self.calls())
+        self.assertEqual(self.call_ops(), [('write_api_endpoint', 'createFileUpload')])
 
     def test_download_gnu_sparse_files_preserves_extents_and_logical_size(self):
         def sparse_entry(name, size, offset, data, extent_size=None):
@@ -531,6 +546,390 @@ class FileTransferTests(unittest.TestCase):
                 archive.add(*second)
         with self.assertRaises(ValueError):
             transfer_archive.Archive.decode(b'truncated')
+
+    def test_iter_tar_chunks_matches_snapshot_encode_and_respects_bounds(self):
+        (self.source / '.hidden').write_bytes(b'secret-fixture')
+        (self.source / 'alias').symlink_to('.hidden')
+        custom_dir = self.source / 'restricted'
+        custom_dir.mkdir()
+        custom_dir.chmod(0o700)
+        custom_file = custom_dir / 'script.sh'
+        custom_file.write_bytes(b'#!/bin/sh\necho hi\n')
+        custom_file.chmod(0o500)
+        single = self.root / 'single.bin'
+        single.write_bytes(b'single-file-payload-' * 600)
+        single.chmod(0o500)
+
+        for target in (self.source, single):
+            expected = transfer_archive.Archive.snapshot(target).encode()
+            for chunk_size in (512, 4096, 65536):
+                with self.subTest(target=target.name, chunk_size=chunk_size):
+                    with patch.object(tempfile, 'TemporaryFile', side_effect=AssertionError('temp file forbidden')), \
+                            patch.object(tempfile, 'NamedTemporaryFile', side_effect=AssertionError('temp file forbidden')), \
+                            patch.object(tempfile, 'mkstemp', side_effect=AssertionError('temp file forbidden')), \
+                            patch.object(tempfile, 'mkdtemp', side_effect=AssertionError('temp dir forbidden')):
+                        chunks = list(transfer_archive.iter_tar_chunks(target, chunk_size=chunk_size))
+                    self.assertTrue(chunks)
+                    self.assertTrue(all(len(chunk) == chunk_size for chunk in chunks[:-1]))
+                    self.assertTrue(0 < len(chunks[-1]) <= chunk_size)
+                    self.assertEqual(b''.join(chunks), expected)
+
+        for invalid in (0, -1, 1.5, '1024', True, False):
+            with self.subTest(invalid_chunk_size=invalid), self.assertRaises(ValueError):
+                list(transfer_archive.iter_tar_chunks(single, chunk_size=invalid))
+            with self.subTest(invalid_max_bytes=invalid), self.assertRaises(ValueError):
+                list(transfer_archive.iter_tar_chunks(single, max_bytes=invalid))
+
+        expected_single = transfer_archive.Archive.snapshot(single).encode()
+        with self.assertRaisesRegex(ValueError, 'exceeds'):
+            list(transfer_archive.iter_tar_chunks(single, chunk_size=4096, max_bytes=len(expected_single) - 1))
+        self.assertEqual(
+            b''.join(transfer_archive.iter_tar_chunks(single, chunk_size=4096, max_bytes=len(expected_single))),
+            expected_single,
+        )
+
+    def test_streaming_chunked_upload_supports_over_8mib_and_server_chunk_sizes(self):
+        big_dir = self.root / 'big-src'
+        big_dir.mkdir()
+        big_file = big_dir / 'large.bin'
+        with big_file.open('wb') as stream:
+            stream.write(b'HEAD' * 1024)
+            stream.seek(9 * 1024 * 1024)
+            stream.write(b'TAIL' * 31)
+        big_size = big_file.stat().st_size
+        self.assertGreater(big_size, 8 * 1024 * 1024)
+
+        with self.client() as client:
+            result = transfer.upload(client, 'box-1', big_dir, '/workspace/big')
+        self.assertEqual(result['status'], 'completed')
+
+        ops = self.call_ops()
+        self.assertEqual(ops[0], ('write_api_endpoint', 'createFileUpload'))
+        self.assertEqual(ops[-1], ('write_api_endpoint', 'completeFileUpload'))
+        append_calls = [
+            c['arguments']['arguments']
+            for c in self.calls()
+            if c['tool'] == 'write_api_endpoint' and c['arguments'].get('operationId') == 'appendFileUploadChunk'
+        ]
+        self.assertGreaterEqual(len(append_calls), 9)
+        expected_offset = 0
+        for index, args in enumerate(append_calls):
+            self.assertEqual(args['Upload-Offset'], expected_offset)
+            raw_chunk = base64.b64decode(args['body_base64'], validate=True)
+            self.assertLessEqual(len(raw_chunk), transfer_archive.DEFAULT_CHUNK_SIZE)
+            if index < len(append_calls) - 1:
+                self.assertEqual(len(raw_chunk), transfer_archive.DEFAULT_CHUNK_SIZE)
+            expected_offset += len(raw_chunk)
+        complete_args = self.calls()[-1]['arguments']['arguments']
+        self.assertEqual(complete_args['body']['total_bytes'], expected_offset)
+
+        decoded = transfer_archive.Archive.decode((self.root / 'uploaded.tar').read_bytes())
+        self.assertEqual(decoded.files['large.bin'], big_file.read_bytes())
+
+        # Test server-supplied chunk_size_bytes (< 1 MiB, > 1 MiB capped to 1 MiB, and text-only ack).
+        medium_dir = self.root / 'medium-src'
+        medium_dir.mkdir()
+        medium_file = medium_dir / 'medium.bin'
+        medium_file.write_bytes(b'M' * (1_500_000))
+        for fault_name, expected_first_chunk in (
+            ('chunk-size-256k', 256 * 1024),
+            ('chunk-size-2m', transfer_archive.DEFAULT_CHUNK_SIZE),
+            ('append-text-only', transfer_archive.DEFAULT_CHUNK_SIZE),
+        ):
+            with self.subTest(fault=fault_name):
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                (self.root / 'uploaded.tar').unlink(missing_ok=True)
+                self.fault(fault_name)
+                with self.client() as client:
+                    transfer.upload(client, 'box-1', medium_dir, '/workspace/medium')
+                chunks = [
+                    base64.b64decode(c['arguments']['arguments']['body_base64'], validate=True)
+                    for c in self.calls()
+                    if c['tool'] == 'write_api_endpoint' and c['arguments'].get('operationId') == 'appendFileUploadChunk'
+                ]
+                self.assertGreater(len(chunks), 1)
+                self.assertTrue(all(len(chunk) == expected_first_chunk for chunk in chunks[:-1]))
+                self.assertEqual(
+                    transfer_archive.Archive.decode((self.root / 'uploaded.tar').read_bytes()).files['medium.bin'],
+                    medium_file.read_bytes(),
+                )
+
+        # Invalid chunk_size_bytes triggers cancelFileUpload and never completes or falls back.
+        for bad_fault in ('chunk-size-0', 'chunk-size-bool'):
+            with self.subTest(fault=bad_fault):
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                self.fault(bad_fault)
+                with self.client() as client, self.assertRaisesRegex(transfer_hosts.TransferError, 'chunk_size_bytes'):
+                    transfer.upload(client, 'box-1', medium_dir, '/workspace/medium')
+                self.assertEqual(
+                    self.call_ops(),
+                    [('write_api_endpoint', 'createFileUpload'), ('write_api_endpoint', 'cancelFileUpload')],
+                )
+
+    def test_upload_offset_mismatch_or_malformed_ack_cancels_without_fallback(self):
+        self.fault('offset-mismatch')
+        with self.client() as client, self.assertRaisesRegex(transfer_hosts.TransferError, 'upload_offset'):
+            transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+        self.assertEqual(
+            self.call_ops(),
+            [
+                ('write_api_endpoint', 'createFileUpload'),
+                ('write_api_endpoint', 'appendFileUploadChunk'),
+                ('write_api_endpoint', 'cancelFileUpload'),
+            ],
+        )
+
+        for ack_reply in (
+            {'structuredContent': {'upload_offset': True}, 'isError': False},
+            {'structuredContent': {'upload_offset': '123'}, 'isError': False},
+            {'structuredContent': {}, 'isError': False},
+            {'content': [{'type': 'text', 'text': 'not-json'}], 'isError': False},
+        ):
+            recorded = []
+
+            class MockClient:
+                def call(self, tool, arguments):
+                    op = arguments.get('operationId') if tool == 'write_api_endpoint' else tool
+                    recorded.append(op)
+                    if op == 'createFileUpload':
+                        return {'structuredContent': {'upload_id': 'u-1', 'chunk_size_bytes': 1048576}, 'isError': False}
+                    if op == 'appendFileUploadChunk':
+                        return ack_reply
+                    if op == 'cancelFileUpload':
+                        return {'content': [{'type': 'text', 'text': 'HTTP 204'}], 'isError': False}
+                    raise AssertionError(f'Unexpected call: {tool} {arguments}')
+
+            with self.subTest(ack_reply=ack_reply), self.assertRaises(transfer_hosts.TransferError):
+                transfer.upload(MockClient(), 'box-1', self.source, '/workspace/fresh')
+            self.assertEqual(recorded, ['createFileUpload', 'appendFileUploadChunk', 'cancelFileUpload'])
+
+    def test_iter_tar_chunks_aborts_on_toctou_size_change_and_inode_replacement(self):
+        target = self.root / 'mutating.bin'
+        target.write_bytes(b'A' * 4096)
+        real_read = os.read
+        mutated = False
+
+        def mutate_during_read(fd, size):
+            nonlocal mutated
+            data = real_read(fd, size)
+            if not mutated and data.startswith(b'AAAA'):
+                mutated = True
+                with target.open('ab') as stream:
+                    stream.write(b'EXTRA')
+            return data
+
+        with patch.object(os, 'read', mutate_during_read), \
+                self.assertRaisesRegex(ValueError, '^Source changed while being read$'):
+            list(transfer_archive.iter_tar_chunks(target, chunk_size=1024))
+
+        # Replace file between pass-1 and pass-2 with a different inode but identical size and timestamps.
+        swap_dir = self.root / 'swap-dir'
+        swap_dir.mkdir()
+        swap_file = swap_dir / 'same.bin'
+        swap_file.write_bytes(b'X' * 2048)
+        real_open_relative = transfer_archive._open_relative_file
+        swapped = False
+
+        def swap_inode(source_path, single_file, rel_name):
+            nonlocal swapped
+            if not swapped and rel_name == 'same.bin':
+                swapped = True
+                st = swap_file.stat()
+                replacement = swap_dir / 'same.bin.new'
+                replacement.write_bytes(b'Y' * st.st_size)
+                os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+                replacement.replace(swap_file)
+                self.assertNotEqual(swap_file.stat().st_ino, st.st_ino)
+            return real_open_relative(source_path, single_file, rel_name)
+
+        with patch.object(transfer_archive, '_open_relative_file', swap_inode), \
+                self.assertRaisesRegex(ValueError, '^Source changed while being read$'):
+            list(transfer_archive.iter_tar_chunks(swap_dir, chunk_size=1024))
+
+    def test_upload_aborts_on_toctou_and_cancels_without_fallback(self):
+        toctou_file = self.root / 'toctou.bin'
+        toctou_file.write_bytes(b'B' * 4096)
+        real_read = os.read
+        mutated = False
+
+        def mutate_during_upload(fd, size):
+            nonlocal mutated
+            data = real_read(fd, size)
+            if not mutated and data.startswith(b'BBBB'):
+                mutated = True
+                with toctou_file.open('ab') as stream:
+                    stream.write(b'CHANGED')
+            return data
+
+        with patch.object(os, 'read', mutate_during_upload), self.client() as client:
+            with self.assertRaisesRegex(ValueError, '^Source changed while being read$'):
+                transfer.upload(client, 'box-1', toctou_file, '/workspace/toctou.bin')
+        self.assertEqual(
+            self.call_ops(),
+            [('write_api_endpoint', 'createFileUpload'), ('write_api_endpoint', 'cancelFileUpload')],
+        )
+
+    def test_unavailable_chunk_upload_falls_back_to_legacy_without_cancel(self):
+        for fault_name in (
+            '501',
+            'unknown-op',
+            '501-text',
+            '501-json-text',
+            '501-top-code-structured',
+            '501-top-code-text',
+        ):
+            with self.subTest(fault=fault_name):
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                (self.root / 'uploaded.tar').unlink(missing_ok=True)
+                self.fault(fault_name)
+                with self.client() as client:
+                    result = transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+                self.assertEqual(result['status'], 'completed')
+                self.assertEqual(
+                    self.call_ops(),
+                    [('write_api_endpoint', 'createFileUpload'), ('uploadFiles', None)],
+                )
+                self.assertEqual(
+                    transfer_archive.Archive.decode((self.root / 'uploaded.tar').read_bytes()).tree(),
+                    transfer_archive.Archive.snapshot(self.source).tree(),
+                )
+
+    def test_upload_never_falls_back_on_refusal_or_post_first_chunk_failure(self):
+        for fault_name in ('403', '404', '409', '429'):
+            with self.subTest(create_fault=fault_name):
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                self.fault(fault_name)
+                with self.client() as client, self.assertRaises(transfer_hosts.TransferError) as error:
+                    transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+                self.assertNotIn('private detail', str(error.exception))
+                self.assertEqual(self.call_ops(), [('write_api_endpoint', 'createFileUpload')])
+
+        multi_dir = self.root / 'multi-chunk'
+        multi_dir.mkdir()
+        (multi_dir / 'two-chunks.bin').write_bytes(b'C' * (1_200_000))
+        for fault_name in ('append2-501', 'append2-409', 'append2-500'):
+            with self.subTest(append2_fault=fault_name):
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                self.fault(fault_name)
+                with self.client() as client, self.assertRaises(transfer_hosts.TransferError):
+                    transfer.upload(client, 'box-1', multi_dir, '/workspace/multi')
+                self.assertEqual(
+                    self.call_ops(),
+                    [
+                        ('write_api_endpoint', 'createFileUpload'),
+                        ('write_api_endpoint', 'appendFileUploadChunk'),
+                        ('write_api_endpoint', 'appendFileUploadChunk'),
+                        ('write_api_endpoint', 'cancelFileUpload'),
+                    ],
+                )
+
+    def test_upload_validates_local_source_before_session_and_handles_cancel_or_complete_failures(self):
+        missing = self.root / 'does-not-exist'
+        with self.client() as client, self.assertRaises(FileNotFoundError):
+            transfer.upload(client, 'box-1', missing, '/workspace/missing')
+        self.assertEqual(self.calls(), [])
+
+        fifo_path = self.root / 'named.pipe'
+        os.mkfifo(fifo_path)
+        with self.client() as client, self.assertRaisesRegex(ValueError, 'regular files, directories and symbolic links'):
+            transfer.upload(client, 'box-1', fifo_path, '/workspace/pipe')
+        self.assertEqual(self.calls(), [])
+
+        nested_fifo_dir = self.root / 'dir-with-fifo'
+        nested = nested_fifo_dir / 'sub'
+        nested.mkdir(parents=True)
+        (nested / 'ok.txt').write_text('hello')
+        os.mkfifo(nested / 'pipe')
+        with self.client() as client, self.assertRaisesRegex(ValueError, 'regular files, directories and symbolic links'):
+            transfer.upload(client, 'box-1', nested_fifo_dir, '/workspace/dir-with-fifo')
+        self.assertEqual(self.calls(), [])
+
+        # cancelFileUpload failure must not mask the original upload exception.
+        self.fault('offset-mismatch-cancel-fail')
+        with self.client() as client, self.assertRaisesRegex(transfer_hosts.TransferError, 'upload_offset'):
+            transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+        self.assertEqual(
+            self.call_ops(),
+            [
+                ('write_api_endpoint', 'createFileUpload'),
+                ('write_api_endpoint', 'appendFileUploadChunk'),
+                ('write_api_endpoint', 'cancelFileUpload'),
+            ],
+        )
+
+        # completeFileUpload failure must not cancel or fall back to uploadFiles.
+        for fault_name in ('complete-fail', 'complete-202'):
+            with self.subTest(complete_fault=fault_name):
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                self.fault(fault_name)
+                with self.client() as client, self.assertRaises(transfer_hosts.TransferError):
+                    transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+                self.assertEqual(
+                    self.call_ops(),
+                    [
+                        ('write_api_endpoint', 'createFileUpload'),
+                        ('write_api_endpoint', 'appendFileUploadChunk'),
+                        ('write_api_endpoint', 'completeFileUpload'),
+                    ],
+                )
+
+    def test_tool_result_top_level_code_priority_and_unhashable_code(self):
+        for detail in ({'code': ['unexpected']}, {'error': {'code': ['unexpected']}}):
+            for reply in (
+                {'structuredContent': detail},
+                {'content': [{'type': 'text', 'text': json.dumps(detail)}]},
+            ):
+                with self.subTest(reply=reply), self.assertRaisesRegex(
+                    transfer_hosts.TransferError, 'completion is unknown'
+                ):
+                    transfer_hosts.tool_result('write_api_endpoint', {'isError': True, **reply})
+
+        not_found = {'statusCode': 404, 'code': 'upload_not_found', 'message': 'private detail'}
+        for reply in (
+            {'structuredContent': not_found},
+            {'content': [{'type': 'text', 'text': json.dumps(not_found)}]},
+        ):
+            with self.subTest(not_found_reply=reply), self.assertRaisesRegex(
+                transfer_hosts.TransferError, 'Upload session not found or expired'
+            ) as error:
+                transfer_hosts.tool_result('write_api_endpoint', {'isError': True, **reply})
+            self.assertNotIn('private detail', str(error.exception))
+
+    def test_iter_tar_chunks_keeps_stream_sink_buffer_bounded(self):
+        large = self.root / 'stream-bounded.bin'
+        total_size = 2 * 1024 * 1024 + 34567
+        with large.open('wb') as stream:
+            stream.write(b'S' * 4096)
+            stream.seek(1024 * 1024)
+            stream.write(b'M' * 4096)
+            stream.seek(total_size - 4096)
+            stream.write(b'E' * 4096)
+        expected_bytes = large.read_bytes()
+
+        original_write = transfer_archive._StreamSink.write
+        for chunk_size in (262144, transfer_archive.DEFAULT_CHUNK_SIZE):
+            peak_buf = 0
+            chunk_count = 0
+            out_tar = self.root / f'streamed-{chunk_size}.tar'
+
+            def tracking_write(sink_self, data):
+                nonlocal peak_buf
+                written = original_write(sink_self, data)
+                if len(sink_self.buf) > peak_buf:
+                    peak_buf = len(sink_self.buf)
+                return written
+
+            with self.subTest(chunk_size=chunk_size), \
+                    patch.object(transfer_archive._StreamSink, 'write', tracking_write):
+                with out_tar.open('wb') as output:
+                    for chunk in transfer_archive.iter_tar_chunks(large, chunk_size=chunk_size):
+                        self.assertTrue(0 < len(chunk) <= chunk_size)
+                        output.write(chunk)
+                        chunk_count += 1
+            self.assertGreater(chunk_count, 2)
+            self.assertLessEqual(peak_buf, chunk_size + transfer_archive.STREAM_READ_SIZE)
+            decoded = transfer_archive.Archive.decode(out_tar.read_bytes())
+            self.assertEqual(decoded.files[large.name], expected_bytes)
 
 
 if __name__ == '__main__':

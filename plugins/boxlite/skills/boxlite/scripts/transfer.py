@@ -3,13 +3,14 @@
 import argparse
 import base64
 import binascii
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
 import sys
 
-from transfer_archive import Archive
-from transfer_hosts import CodexHost, TransferError
+from transfer_archive import Archive, DEFAULT_CHUNK_SIZE, iter_prepared_tar_chunks, prepare_tar_stream
+from transfer_hosts import ChunkUploadUnavailableError, CodexHost, TransferError, tool_result
 
 
 def pack_source(source):
@@ -17,32 +18,114 @@ def pack_source(source):
     return base64.b64encode(archive).decode('ascii')
 
 
-def upload(client, box, source, destination):
-    result = client.call('uploadFiles', {'box_id': box, 'path': destination,
-                                        'body_base64': pack_source(source)})
+def _parse_json_result(result, error_message):
+    value = result.get('structuredContent')
+    if value is None:
+        content = result.get('content', [])
+        if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                or content[0].get('type') != 'text' or not isinstance(content[0].get('text'), str)):
+            raise TransferError(error_message)
+        try:
+            value = json.loads(content[0]['text'])
+        except ValueError:
+            raise TransferError(error_message) from None
+    if not isinstance(value, dict):
+        raise TransferError(error_message)
+    return value
+
+
+def _require_http_204(result, operation):
     content = result.get('content')
     # The existing server represents a successful, empty REST upload response as HTTP 204.
     if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
             or content[0].get('type') != 'text' or content[0].get('text') != 'HTTP 204'):
-        raise TransferError('uploadFiles returned no HTTP 204 acknowledgment; completion is unknown')
+        raise TransferError(f'{operation} returned no HTTP 204 acknowledgment; completion is unknown')
+
+
+def _write_api(client, operation_id, arguments):
+    return tool_result(
+        'write_api_endpoint',
+        client.call('write_api_endpoint', {'operationId': operation_id, 'arguments': arguments}),
+    )
+
+
+def _upload_legacy(client, box, source, destination):
+    result = tool_result('uploadFiles', client.call('uploadFiles', {'box_id': box, 'path': destination,
+                                                                    'body_base64': pack_source(source)}))
+    _require_http_204(result, 'uploadFiles')
     return {'operation': 'upload', 'status': 'completed', 'box_id': box, 'destination': destination}
+
+
+def upload(client, box, source, destination):
+    plan = prepare_tar_stream(source)
+    try:
+        session_result = _write_api(
+            client,
+            'createFileUpload',
+            {'box_id': box, 'body': {'path': destination, 'overwrite': True}},
+        )
+    except ChunkUploadUnavailableError:
+        return _upload_legacy(client, box, source, destination)
+
+    session = _parse_json_result(session_result, 'createFileUpload returned malformed session metadata')
+    upload_id = session.get('upload_id')
+    if not isinstance(upload_id, str) or not upload_id:
+        raise TransferError('createFileUpload returned an invalid upload_id')
+
+    completing = False
+    try:
+        raw_chunk_size = session.get('chunk_size_bytes')
+        if raw_chunk_size is None:
+            chunk_size = DEFAULT_CHUNK_SIZE
+        elif not isinstance(raw_chunk_size, int) or isinstance(raw_chunk_size, bool) or raw_chunk_size <= 0:
+            raise TransferError('createFileUpload returned an invalid chunk_size_bytes')
+        else:
+            chunk_size = min(raw_chunk_size, DEFAULT_CHUNK_SIZE)
+
+        offset = 0
+        for chunk in iter_prepared_tar_chunks(plan, chunk_size):
+            append_result = _write_api(
+                client,
+                'appendFileUploadChunk',
+                {
+                    'box_id': box,
+                    'upload_id': upload_id,
+                    'Upload-Offset': offset,
+                    'body_base64': base64.b64encode(chunk).decode('ascii'),
+                },
+            )
+            ack = _parse_json_result(append_result, 'appendFileUploadChunk returned malformed offset acknowledgment')
+            next_offset = ack.get('upload_offset')
+            expected_offset = offset + len(chunk)
+            if not isinstance(next_offset, int) or isinstance(next_offset, bool) or next_offset != expected_offset:
+                raise TransferError('appendFileUploadChunk returned an unexpected upload_offset; upload aborted')
+            offset = expected_offset
+
+        completing = True
+        complete_result = _write_api(
+            client,
+            'completeFileUpload',
+            {
+                'box_id': box,
+                'upload_id': upload_id,
+                'body': {'total_bytes': offset},
+            },
+        )
+        _require_http_204(complete_result, 'completeFileUpload')
+        return {'operation': 'upload', 'status': 'completed', 'box_id': box, 'destination': destination}
+    except BaseException:
+        if not completing:
+            with suppress(Exception):
+                _write_api(client, 'cancelFileUpload', {'box_id': box, 'upload_id': upload_id})
+        raise
 
 
 def download(client, box, source, destination):
     if os.path.lexists(destination):
         raise TransferError('Choose a new local download directory; the destination already exists')
     result = client.call('downloadFiles', {'box_id': box, 'path': source})
-    value = result.get('structuredContent')
-    if value is None:
-        content = result.get('content', [])
-        if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
-                or content[0].get('type') != 'text' or not isinstance(content[0].get('text'), str)):
-            raise TransferError('MCP download did not return its archive object')
-        try:
-            value = json.loads(content[0]['text'])
-        except ValueError:
-            raise TransferError('MCP download returned malformed archive metadata') from None
-    if not isinstance(value, dict) or not isinstance(value.get('base64'), str):
+    value = _parse_json_result(result, 'MCP download did not return its archive object')
+    if not isinstance(value.get('base64'), str):
         raise TransferError('MCP download is missing archive bytes')
     save_archive(value['base64'], destination)
     return {'operation': 'download', 'status': 'completed', 'box_id': box,
