@@ -327,6 +327,24 @@ const runnerDiskExpansionFrom = (environment: Environment): Record<string, strin
   }
 }
 
+/**
+ * The aggressive pool warmup: the API holds every connection up to
+ * `DB_POOL_MAX` instead of only its floor. On for the two traffic-bearing
+ * stages and off everywhere else, unless the stage says otherwise. The API
+ * cannot make that call itself — every deployed stage reports
+ * `ENVIRONMENT=production` — so the default is decided from the stage name
+ * here. A value that is neither true nor false is refused rather than read as
+ * off, which is how a typo'd switch would stay closed forever.
+ */
+const aggressiveWarmupFrom = (environment: Environment, stage: string): Record<string, string> => {
+  const set = optional(environment, 'DB_POOL_AGGRESSIVE_WARMUP_ENABLED')
+  return {
+    DB_POOL_AGGRESSIVE_WARMUP_ENABLED: String(
+      set === null ? stage === 'stage' || stage === 'prod' : flag(environment, 'DB_POOL_AGGRESSIVE_WARMUP_ENABLED'),
+    ),
+  }
+}
+
 function filestoreProjectsFrom(raw: string | undefined, home: Cloud): string[] {
   if (home !== 'gcp' || !raw) return []
 
@@ -449,6 +467,7 @@ export const apiEnvironmentFrom = ({
       ...statusSyncFrom(environment, delivered, stage),
       ...systemImagesFrom(environment),
       ...runnerDiskExpansionFrom(environment),
+      ...aggressiveWarmupFrom(environment, stage),
       ...(optional(environment, 'POSTHOG_HOST')
         ? { POSTHOG_HOST: optional(environment, 'POSTHOG_HOST') as string }
         : {}),

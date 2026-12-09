@@ -136,6 +136,8 @@ for (const home of ['aws', 'gcp'] as const) {
     ['POSTHOG_CONSENT_BACKLOG_LIMIT', undefined],
     ['POSTHOG_CONSENT_BACKLOG_LIMIT', '250'],
     ...[undefined, '1', '3', '63'].map((minimum) => ['PLATFORM_SUBDOMAIN_MIN_LENGTH', minimum] as const),
+    ['DB_POOL_WARMUP_IDLE_PING_MS', undefined],
+    ['DB_POOL_WARMUP_IDLE_PING_MS', '300000'],
   ] as const) {
     test(`${home} delivers ${key} ${value ?? '(unset)'} from the stage group`, () => {
       const path = new URL('../../mstage.env.json', import.meta.url)
@@ -989,4 +991,44 @@ test('a disk-expansion switch that is neither true nor false is refused at the d
   // strict equality, so a typo'd switch stays closed with nothing saying why.
   // Refused here, where the stage can still be told.
   assert.throws(() => assemble({ ...base, RUNNER_DISK_EXPANSION_ENABLED: 'True' }), /must be true or false/)
+})
+
+/*
+ * The aggressive pool warmup holds every connection up to the API's ceiling,
+ * so it follows the traffic-bearing stages. The API cannot tell stages apart
+ * (every deployed stage reports ENVIRONMENT=production), which is why the
+ * default is decided here rather than at the service's boot.
+ */
+test('the aggressive pool warmup defaults on for stage and prod and off everywhere else', () => {
+  for (const [stage, expected] of [
+    ['dev', 'false'],
+    ['dev2', 'false'],
+    ['stage', 'true'],
+    ['prod', 'true'],
+  ] as const) {
+    const { environment } = apiEnvironmentFrom({
+      environment: base,
+      declaration: groups([]),
+      region: 'us-east-1',
+      stage,
+      home: 'aws',
+    })
+    assert.equal(environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, expected, stage)
+  }
+})
+
+test('a stage overrides the aggressive pool warmup default in either direction', () => {
+  const deliver = (stage: string, value: string) =>
+    apiEnvironmentFrom({
+      environment: { ...base, DB_POOL_AGGRESSIVE_WARMUP_ENABLED: value },
+      declaration: groups([]),
+      region: 'us-east-1',
+      stage,
+      home: 'gcp',
+    }).environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED
+
+  assert.equal(deliver('prod', 'false'), 'false')
+  assert.equal(deliver('dev', 'true'), 'true')
+  // Read as off forever if it passed through: the API compares strict equality.
+  assert.throws(() => deliver('stage', 'True'), /DB_POOL_AGGRESSIVE_WARMUP_ENABLED must be true or false/)
 })

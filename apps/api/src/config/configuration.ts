@@ -64,7 +64,12 @@ function optionalCount(value: string | undefined, name: string, minimum: number)
   return parsed
 }
 
-function databasePool(): { max: number; min: number; idleTimeoutMillis: number } {
+function databasePool(): {
+  max: number
+  min: number
+  idleTimeoutMillis: number
+  warmup: { enabled: boolean; idlePingMillis: number }
+} {
   const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
   // The floor stays 0 unless a deployment opts in: stages on small tiers
   // (a 25-50 connection default) cannot afford an accidental 20-connection
@@ -80,12 +85,21 @@ function databasePool(): { max: number; min: number; idleTimeoutMillis: number }
   if (idleTimeoutMillis > 2_147_483_647) {
     throw new Error('DB_POOL_IDLE_TIMEOUT_MS exceeds the Node.js timer limit')
   }
+  // Checked with the switch off too: a malformed number is wrong in every state.
+  const idlePingMillis =
+    optionalCount(process.env.DB_POOL_WARMUP_IDLE_PING_MS, 'DB_POOL_WARMUP_IDLE_PING_MS', 1_000) ?? 120_000
+  const enabled = process.env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED === 'true'
   return {
     max: effectiveMax,
-    min: Math.min(min, effectiveMax),
+    // pg-pool evicts an idle client only while the pool holds more than the
+    // floor, so a floor at the ceiling is what keeps every connection open.
+    min: enabled ? effectiveMax : Math.min(min, effectiveMax),
     idleTimeoutMillis,
+    warmup: { enabled, idlePingMillis },
   }
 }
+
+export type DatabasePoolSettings = ReturnType<typeof databasePool>
 
 function organizationInvitationTtlSeconds(): number {
   const name = 'ORGANIZATION_INVITATION_TTL_SECONDS'

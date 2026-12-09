@@ -1,0 +1,321 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (c) 2026 BoxLite AI
+ */
+
+import { Logger } from '@nestjs/common'
+import { poolClientOptions, DatabasePoolWarmup } from './database-pool-warmup'
+
+type FakeClient = {
+  query: jest.Mock<Promise<unknown>, unknown[]>
+  release: jest.Mock<void, unknown[]>
+  on: jest.Mock<void, unknown[]>
+  removeListener: jest.Mock<void, unknown[]>
+  connection: { stream: { destroy: jest.Mock<void> } }
+}
+
+/**
+ * The slice of pg-pool the warmup depends on: the most recently released
+ * client is handed out first, a full pool queues instead of connecting, and a
+ * client released with an error leaves the pool.
+ */
+function fakePool(max: number) {
+  const clients: FakeClient[] = []
+  const idle: FakeClient[] = []
+  const releaseListeners: Array<(error: Error | undefined, client: FakeClient) => void> = []
+  const state = {
+    /** Connect attempts to refuse from now on. */
+    refusing: 0,
+    /** Connect attempts beyond this many that never settle. */
+    stallAfter: Number.POSITIVE_INFINITY,
+    attempts: 0,
+    answer: (): Promise<unknown> => Promise.resolve(),
+  }
+  const drop = (client: FakeClient) => {
+    const index = clients.indexOf(client)
+    if (index >= 0) clients.splice(index, 1)
+    const idleIndex = idle.indexOf(client)
+    if (idleIndex >= 0) idle.splice(idleIndex, 1)
+  }
+  const connect = jest.fn((): Promise<FakeClient> => {
+    state.attempts += 1
+    const reusable = idle.pop()
+    if (reusable) return Promise.resolve(reusable)
+    if (clients.length >= max) return new Promise(() => {})
+    if (state.refusing > 0) {
+      state.refusing -= 1
+      return Promise.reject(new Error('connection refused'))
+    }
+    if (state.attempts > state.stallAfter) return new Promise(() => {})
+    const client: FakeClient = {
+      query: jest.fn(() => state.answer()),
+      release: jest.fn((err?: Error | boolean) => {
+        if (err) return drop(client)
+        idle.push(client)
+        for (const listener of releaseListeners) listener(undefined, client)
+      }),
+      on: jest.fn(),
+      removeListener: jest.fn(),
+      connection: { stream: { destroy: jest.fn(() => drop(client)) } },
+    }
+    clients.push(client)
+    return Promise.resolve(client)
+  })
+  const pool = {
+    max,
+    clients,
+    idle,
+    connect,
+    state,
+    waitingCount: 0,
+    get idleCount(): number {
+      return idle.length
+    },
+    get totalCount(): number {
+      return clients.length
+    },
+    on: jest.fn((event: string, listener: (error: Error | undefined, client: FakeClient) => void) => {
+      if (event === 'release') releaseListeners.push(listener)
+    }),
+  }
+  return pool
+}
+
+function build(pool: ReturnType<typeof fakePool>, overrides: Record<string, unknown> = {}) {
+  const values: Record<string, unknown> = {
+    'database.pool.max': pool.max,
+    'database.pool.connectionTimeoutMillis': 5000,
+    'database.pool.warmup.enabled': true,
+    'database.pool.warmup.idlePingMillis': 120_000,
+    ...overrides,
+  }
+  const config = { get: jest.fn((key: string) => values[key]) }
+  const warmup = new DatabasePoolWarmup({ isInitialized: true, driver: { master: pool } } as never, config as never)
+  return { warmup, config }
+}
+
+async function idleClients(pool: ReturnType<typeof fakePool>, count: number) {
+  const held: FakeClient[] = []
+  for (let index = 0; index < count; index += 1) {
+    held.push(await pool.connect())
+  }
+  for (const client of held) client.release()
+}
+
+describe('pool client options', () => {
+  const settings = { max: 25, min: 20, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 5000 }
+
+  it('hands pg-pool exactly the four knobs while the warmup is off', () => {
+    expect(poolClientOptions({ ...settings, warmup: { enabled: false, idlePingMillis: 120_000 } })).toEqual({
+      max: 25,
+      min: 20,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5000,
+    })
+  })
+
+  it('turns on TCP keepalive only under the warmup', () => {
+    expect(poolClientOptions({ ...settings, warmup: { enabled: true, idlePingMillis: 120_000 } })).toEqual({
+      max: 25,
+      min: 20,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 60_000,
+    })
+  })
+})
+
+describe('DatabasePoolWarmup', () => {
+  let clock: { now: number }
+  let warn: jest.SpyInstance
+
+  beforeEach(() => {
+    clock = { now: 1_700_000_000_000 }
+    jest.spyOn(Date, 'now').mockImplementation(() => clock.now)
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+    jest.restoreAllMocks()
+  })
+
+  it('does nothing while the warmup is off', () => {
+    const pool = fakePool(4)
+    const setIntervalSpy = jest.spyOn(global, 'setInterval')
+    const { warmup } = build(pool, { 'database.pool.warmup.enabled': false })
+
+    warmup.onApplicationBootstrap()
+
+    expect(pool.on).not.toHaveBeenCalled()
+    expect(setIntervalSpy).not.toHaveBeenCalled()
+  })
+
+  it('does nothing when connections are skipped', () => {
+    const pool = fakePool(4)
+    const setIntervalSpy = jest.spyOn(global, 'setInterval')
+    const { warmup } = build(pool, { skipConnections: true })
+
+    warmup.onApplicationBootstrap()
+
+    expect(pool.on).not.toHaveBeenCalled()
+    expect(setIntervalSpy).not.toHaveBeenCalled()
+  })
+
+  it('remembers each release and stops ticking at shutdown', () => {
+    const pool = fakePool(4)
+    const timer = { unref: jest.fn() }
+    jest.spyOn(global, 'setInterval').mockReturnValue(timer as never)
+    const clearIntervalSpy = jest.spyOn(global, 'clearInterval').mockImplementation(() => undefined)
+    const { warmup } = build(pool)
+
+    warmup.onApplicationBootstrap()
+
+    expect(pool.on).toHaveBeenCalledWith('release', expect.any(Function))
+    expect(timer.unref).toHaveBeenCalledTimes(1)
+    warmup.onApplicationShutdown()
+    expect(clearIntervalSpy).toHaveBeenCalledWith(timer)
+  })
+
+  it('fills the pool to its ceiling in rounds before it releases anything', async () => {
+    const pool = fakePool(12)
+    const { warmup } = build(pool)
+
+    await warmup.warmAtBoot()
+
+    expect(pool.connect).toHaveBeenCalledTimes(12)
+    expect(pool.totalCount).toBe(12)
+    expect(pool.idleCount).toBe(12)
+    for (const client of pool.clients) {
+      expect(client.query).toHaveBeenCalledWith({ text: 'SELECT 1', query_timeout: 5000 })
+      expect(client.release).toHaveBeenCalledWith()
+    }
+    // The sixth connection opens only once the first round of five has answered.
+    expect(pool.connect.mock.invocationCallOrder[5]).toBeGreaterThan(pool.clients[4].query.mock.invocationCallOrder[0])
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('stops at a refused connection and reports how many it lost', async () => {
+    const pool = fakePool(12)
+    pool.state.refusing = 1
+    const { warmup } = build(pool)
+
+    await warmup.warmAtBoot()
+
+    expect(pool.connect).toHaveBeenCalledTimes(5)
+    expect(pool.totalCount).toBe(4)
+    expect(pool.idleCount).toBe(4)
+    expect(warn).toHaveBeenCalledWith('PG pool warmup: 1/12 connections failed')
+  })
+
+  it('leaves the connections to a request that is already waiting', async () => {
+    const pool = fakePool(12)
+    pool.waitingCount = 1
+    const { warmup } = build(pool)
+
+    await warmup.warmAtBoot()
+
+    expect(pool.connect).not.toHaveBeenCalled()
+  })
+
+  it('gives up at the deadline and returns what it holds', async () => {
+    jest.useFakeTimers()
+    const pool = fakePool(12)
+    pool.state.stallAfter = 5
+    const { warmup } = build(pool)
+
+    const boot = warmup.warmAtBoot()
+    await jest.advanceTimersByTimeAsync(30_000)
+    await boot
+
+    expect(warn).toHaveBeenCalledWith('PG pool warmup exceeded 30000ms; continuing startup')
+    expect(pool.totalCount).toBe(5)
+    expect(pool.idleCount).toBe(5)
+    // The stalled batch is still in flight, so a tick must not stack onto it.
+    const issued = pool.connect.mock.calls.length
+    await warmup.tick()
+    expect(pool.connect).toHaveBeenCalledTimes(issued)
+  })
+
+  it('refills what was lost since the last tick', async () => {
+    const pool = fakePool(6)
+    const { warmup } = build(pool)
+    await idleClients(pool, 3)
+
+    await warmup.tick()
+
+    expect(pool.totalCount).toBe(6)
+    expect(pool.idleCount).toBe(6)
+    expect(pool.clients).toHaveLength(6)
+  })
+
+  it('pings the five longest-idle connections once they age past the threshold', async () => {
+    const pool = fakePool(7)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    const released: FakeClient[] = []
+    for (let index = 0; index < 7; index += 1) {
+      released.push(await pool.connect())
+    }
+    // One connection released every ten seconds, so idle times are distinct.
+    for (const client of released) {
+      client.release()
+      clock.now += 10_000
+    }
+    clock.now += 130_000
+
+    await warmup.tick()
+
+    const pinged = pool.clients.filter((client) => client.query.mock.calls.length > 0)
+    expect(pinged).toEqual(pool.clients.slice(0, 5))
+    expect(pool.clients[0].query).toHaveBeenCalledWith({ text: 'SELECT 1', query_timeout: 5000 })
+    expect(pool.clients[5].query).not.toHaveBeenCalled()
+    expect(pool.clients[6].query).not.toHaveBeenCalled()
+    expect(pool.idleCount).toBe(7)
+
+    // Ten seconds on, only the two left out are due again.
+    clock.now += 10_000
+    await warmup.tick()
+    expect(pool.clients.slice(5).map((client) => client.query.mock.calls.length)).toEqual([1, 1])
+    expect(pool.clients.slice(0, 5).map((client) => client.query.mock.calls.length)).toEqual([1, 1, 1, 1, 1])
+  })
+
+  it('discards a connection that stops answering and replaces it on the next tick', async () => {
+    const pool = fakePool(4)
+    const { warmup } = build(pool)
+    warmup.onApplicationBootstrap()
+    await idleClients(pool, 4)
+    clock.now += 130_000
+    const dead = pool.clients[0]
+    dead.query.mockRejectedValue(new Error('Query read timeout'))
+
+    await warmup.tick()
+
+    expect(dead.connection.stream.destroy).toHaveBeenCalledTimes(1)
+    expect(dead.release).toHaveBeenCalledWith(true)
+    expect(pool.totalCount).toBe(3)
+    expect(warn).toHaveBeenCalledWith('PG pool warmup discarded 1 unresponsive connections')
+
+    clock.now += 10_000
+    await warmup.tick()
+    expect(pool.totalCount).toBe(4)
+  })
+
+  it('skips a tick that would overlap a slow one', async () => {
+    const pool = fakePool(4)
+    const waiters: Array<(value: unknown) => void> = []
+    let released = false
+    pool.state.answer = () => (released ? Promise.resolve() : new Promise((resolve) => waiters.push(resolve)))
+    const { warmup } = build(pool)
+
+    const slow = warmup.tick()
+    await warmup.tick()
+    expect(pool.connect).toHaveBeenCalledTimes(4)
+
+    released = true
+    for (const waiter of waiters.splice(0)) waiter(undefined)
+    await slow
+    expect(pool.idleCount).toBe(4)
+  })
+})

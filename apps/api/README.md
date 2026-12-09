@@ -796,6 +796,22 @@ first requests do not pay fresh physical-connection setup. Warmup is skipped ent
 `skipConnections` is enabled or the floor is `0`, logs failures, and bounds the startup wait
 to 30 seconds before proceeding to `listen()`.
 
+`DB_POOL_AGGRESSIVE_WARMUP_ENABLED=true` holds the pool at its ceiling instead of its floor: the floor
+becomes `DB_POOL_MAX`, and the boot warmup fills to the ceiling in rounds of five connections. Each
+opened connection stays checked out until it has answered `SELECT 1` and the fill ends, because
+pg-pool hands a released client to the next caller and the pool would never grow. `DatabasePoolWarmup`
+then ticks every ten seconds to replace what was lost and to `SELECT 1` the five longest-idle
+connections that have been idle for `DB_POOL_WARMUP_IDLE_PING_MS` (default 120 seconds). A ping gets
+`DB_POOL_CONNECTION_TIMEOUT_MS` to answer; one that does not has its socket destroyed before it is
+returned as broken. A fill opens five connections at a time and holds what it opened until it ends,
+stepping aside between rounds while requests are queued for a connection; it stops at the first
+refused connection so a recovering primary is not pressed. A probe checks the idle connections out
+for a moment and keeps at most five across a query. Pooled sockets turn on TCP keepalive with a
+60-second idle delay: neither the Node client (`keepAlive: false` by default) nor the server
+(`tcp_keepalives_idle` at its operating-system default) keeps an idle flow alive by itself, and a flow
+idle for 350 seconds is forgotten by the network on current AWS instance types. With the switch off
+none of this runs and the pool keeps only its `DB_POOL_MIN` floor.
+
 `JobController` routes authenticate through `RunnerAuthGuard` alone. The guard resolves the
 bearer token itself via `ApiKeyStrategy.validateRunner(token)`, which skips the
 user API-key lookup path entirely and reads a 60-second, 10,000-entry in-process LRU of runner
