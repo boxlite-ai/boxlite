@@ -678,6 +678,12 @@ export class JobService implements OnModuleDestroy {
         [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1)))],
       )) as [Array<Job & { previousStatus: JobStatus }>, number]
     } catch (error) {
+      // A batch whose statement failed is invisible otherwise: the runner
+      // callback still answered success, so without this line the lost updates
+      // surface only as missing job transitions.
+      this.logger.error(
+        `Failed to flush runner status update batch: ${error instanceof Error ? error.message : String(error)} (${rows.length} rows)`,
+      )
       for (const waiter of waiters) waiter.reject(error)
       return
     }
