@@ -121,6 +121,11 @@ return size`
 
 const RESERVATION_GRACE_MS = 5 * 60 * 1000
 const RECONCILE_BATCH_SIZE = 200
+// The request-path evals (acquire, trackCommitted, release) must outlive no
+// longer than this: a connected-but-silent Redis never rejects its eval, and
+// acquire sits on the create request path. Aligned with the catalog-epoch read
+// deadline in image-resolver.service.ts.
+const QUOTA_EVAL_TIMEOUT_MS = 1000
 const excludedStates = new Set<BoxState>(BOX_CREATION_LIMIT_EXCLUDED_STATES)
 
 type AdmissionResult = [status: number, count: number]
@@ -199,7 +204,7 @@ export class BoxCreationQuotaService {
     if (!this.enabled || organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) return
     const keys = this.keys(organizationId)
     try {
-      const tracked = (await this.redis.eval(
+      const tracked = (await this.evalBounded<number>(
         TRACK_ACTIVE,
         3,
         keys.count,
@@ -350,7 +355,7 @@ export class BoxCreationQuotaService {
   private async acquire(organizationId: string, boxId: string, limit: number): Promise<AdmissionResult> {
     const keys = this.keys(organizationId)
     try {
-      return (await this.redis.eval(
+      return (await this.evalBounded<AdmissionResult>(
         ACQUIRE,
         3,
         keys.count,
@@ -362,6 +367,9 @@ export class BoxCreationQuotaService {
         randomUUID(),
       )) as AdmissionResult
     } catch (error) {
+      // A deadline failure already answers the caller with the unavailable
+      // error and must keep its "not responding" message.
+      if (error instanceof BoxCreationAdmissionUnavailableError) throw error
       this.logger.warn(`Redis box quota is unavailable for ${organizationId}: ${this.errorMessage(error)}`)
       throw new BoxCreationAdmissionUnavailableError('Redis box quota is unavailable', 5)
     }
@@ -369,7 +377,30 @@ export class BoxCreationQuotaService {
 
   private async release(organizationId: string, boxId: string): Promise<void> {
     const keys = this.keys(organizationId)
-    await this.redis.eval(RELEASE, 2, keys.count, keys.boxes, boxId)
+    await this.evalBounded<number>(RELEASE, 2, keys.count, keys.boxes, boxId)
+  }
+
+  /** Bound a request-path eval with a deadline. A connected-but-silent Redis
+   * never rejects its eval, so acquire would hang the create request (and
+   * trackCommitted/release the caller's committed write) until Redis answers.
+   * The deadline rejects the wait, not the script — the eval may still commit
+   * server-side — so callers treat a timeout exactly like a failed eval: the
+   * organization is marked dirty and reconciliation repairs the count. */
+  private async evalBounded<T>(script: string, numKeys: number, ...args: string[]): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return (await Promise.race([
+        this.redis.eval(script, numKeys, ...args) as Promise<T>,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5)),
+            QUOTA_EVAL_TIMEOUT_MS,
+          )
+        }),
+      ])) as T
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private async releaseObserved(

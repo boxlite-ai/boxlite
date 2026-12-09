@@ -117,6 +117,53 @@ describe('BoxCreationQuotaService', () => {
     expect(persist).not.toHaveBeenCalled()
   })
 
+  /**
+   * A Redis that stays connected but never answers does not reject its eval,
+   * so the request-path evals need their own deadline: without one a hung
+   * acquire would stall the create that asked for it (and trackCommitted the
+   * committed write that reported it). The deadline answers the same
+   * unavailable error a failed eval does — the script may still commit
+   * server-side, so the organization stays dirty for reconciliation.
+   */
+  it('answers the unavailable error when a silent Redis stalls the acquire eval', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis } = makeService()
+      redis.eval.mockReturnValue(new Promise(() => undefined))
+      const persist = jest.fn()
+
+      const running = service.run(organizationId, 'box-1', 10, persist)
+      const assertion = expect(running).rejects.toMatchObject({
+        message: 'Box creation quota is not responding',
+        retryAfterSeconds: 5,
+      })
+      await jest.advanceTimersByTimeAsync(1_000)
+
+      await assertion
+      expect(persist).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('keeps the committed write alive when a silent Redis stalls the tracking eval', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis } = makeService()
+      redis.eval.mockReturnValue(new Promise(() => undefined))
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+      const tracking = service.trackCommitted(organizationId, 'box-1')
+      await jest.advanceTimersByTimeAsync(1_000)
+      await tracking
+
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Failed to track committed Box box-1'))
+      expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('releases the reservation when the persistence callback fails before commit', async () => {
     const { service, redis, dataSource } = makeService()
     const failure = new Error('duplicate box name')
