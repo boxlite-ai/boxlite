@@ -221,7 +221,9 @@ Under the Runtime operation lock, compare against the acknowledged candidate rev
 ```mermaid
 flowchart LR
     A[Confirmed application and failed SQLite write] --> B{Standalone write with a matching confirmed predecessor?}
-    B -->|Yes, with policy preserved| C[Record and conditionally apply restoration]
+    B -->|Yes, with policy preserved| C{Can SQLite durably reserve restoration?}
+    C -->|Yes| E[Conditionally apply restoration]
+    C -->|Writer busy| D
     B -->|Trusted write or missing proof| D[Retain pending intent and report uncertainty]
 ```
 
@@ -249,6 +251,27 @@ It reports `persisted`, optional `observed`, overall `application_state`, option
 The durable policy, revision, pending attempts, and VM identity come from one SQLite row version.
 Neither this status call nor `outbound_snapshot` acquires the mutating Box operation lock, so reads remain available during a pending update.
 Both calls leave pending records and policy unchanged.
+
+Both calls read committed state through a separate SQLite connection. Status discards a backend reply when its VM run changed or the watcher observed its exit, including before the stop state commits.
+
+```mermaid
+sequenceDiagram
+    participant R as Runtime status
+    participant S as SQLite
+    participant G as gvproxy
+    participant W as Exit watcher
+    R->>S: Read committed policy and run A
+    R->>G: Read live policy
+    W->>W: Record exit of run A
+    G-->>R: Return observation
+    R->>W: Check run A under watcher lock
+    W-->>R: Exit known even if stop write is pending
+    Note over R,S: Return uncertain without the live observation
+```
+
+Outbound persistence does not wait for a busy SQLite writer. Before dispatch, contention can reject the update. After acknowledgement, an unsuccessful policy commit and restoration reservation leave the original intent available for reconciliation and report an uncertain outcome.
+
+On a recovered running Box, outbound replacement uses the VM's existing network control socket without attaching the guest lifecycle.
 
 Overall `confirmed` requires an exact policy/revision match, a confirmed backend phase, and no durable pending attempt.
 A pending backend phase remains `pending`; any mismatch or unresolved attempt is `uncertain`.

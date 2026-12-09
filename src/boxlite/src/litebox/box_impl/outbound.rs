@@ -115,9 +115,47 @@ impl PendingOutbound {
 }
 
 impl BoxImpl {
-    pub(super) fn persisted_outbound(&self) -> BoxliteResult<OutboundSnapshot> {
-        let (state, control) = self.runtime.box_manager.outbound_state(&self.config.id)?;
+    pub(super) async fn persisted_outbound(&self) -> BoxliteResult<OutboundSnapshot> {
+        let (state, control) = self.read_committed_outbound().await?;
         Ok(self.snapshot_from_state(&state, control.as_ref()))
+    }
+
+    async fn read_committed_outbound(&self) -> BoxliteResult<(BoxState, Option<OutboundControl>)> {
+        let runtime = self.runtime.clone();
+        let id = self.config.id.clone();
+        tokio::task::spawn_blocking(move || runtime.box_manager.outbound_state(&id))
+            .await
+            .map_err(|error| {
+                BoxliteError::Internal(format!("outbound state read failed: {error}"))
+            })?
+    }
+
+    async fn outbound_observation_is_current(&self, state: &BoxState) -> BoxliteResult<bool> {
+        let runtime = self.runtime.clone();
+        let id = self.config.id.clone();
+        let run = BoxRun::from_state(state);
+        let started_at = state.started_at;
+        let pid = state.pid;
+        tokio::task::spawn_blocking(move || {
+            let check = |exited| {
+                if exited {
+                    return Ok(false);
+                }
+                match runtime.box_manager.outbound_state(&id) {
+                    Ok((current, _)) => Ok(current.status == BoxStatus::Running
+                        && current.pid == pid
+                        && current.started_at == started_at),
+                    Err(BoxliteError::NotFound(_)) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            };
+            match run {
+                Some(run) => runtime.watchers.with_exit_observation(&id, run, check),
+                None => check(false),
+            }
+        })
+        .await
+        .map_err(|error| BoxliteError::Internal(format!("outbound run check failed: {error}")))?
     }
 
     fn snapshot_from_state(
@@ -138,7 +176,7 @@ impl BoxImpl {
     pub(super) async fn read_outbound_status(&self) -> BoxliteResult<OutboundStatus> {
         // GET must remain readable while an updater owns the operation lock.
         // Policy/control come from one SQLite row version; no reconciliation occurs here.
-        let (state, control) = self.runtime.box_manager.outbound_state(&self.config.id)?;
+        let (state, control) = self.read_committed_outbound().await?;
         let mut status = OutboundStatus {
             persisted: self.snapshot_from_state(&state, control.as_ref()),
             pending_revision: control
@@ -153,7 +191,7 @@ impl BoxImpl {
             status.observation_error = Some("box is not running".into());
             return Ok(status);
         }
-        let backend = if let Some(live) = self.live.get() {
+        if self.live.initialized() {
             let cached = self.state.read();
             if cached.status != BoxStatus::Running
                 || cached.pid != state.pid
@@ -163,26 +201,8 @@ impl BoxImpl {
                     Some("Box handle belongs to an earlier VM; use runtime.get()".into());
                 return Ok(status);
             }
-            live.network.clone()
-        } else if matches!(
-            self.config.options.network,
-            crate::runtime::options::NetworkSpec::Disabled
-        ) {
-            None
-        } else {
-            let config = crate::net::NetworkBackendConfig {
-                outbound_disabled: status.persisted.policy.mode
-                    == crate::runtime::options::NetworkMode::Disabled,
-                allow_net: status.persisted.policy.allow_net.clone(),
-                socket_path: self.layout.net_backend_socket_path(),
-                secrets: self.config.options.secrets.clone(),
-                ca_dir: self.layout.ca_dir(),
-                rate_limit: self.config.options.advanced.network_rate_limit,
-            };
-            self.runtime.network_factory.create(&config).map(Arc::from)
-        };
-        let backend = backend
-            .ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))?;
+        }
+        let backend = self.running_outbound_backend(&status.persisted)?;
         let observation =
             tokio::time::timeout(STATUS_READBACK_TIMEOUT, backend.outbound_snapshot())
                 .await
@@ -195,6 +215,11 @@ impl BoxImpl {
             Err(error @ BoxliteError::Unsupported(_)) => return Err(error),
             Err(error) => status.observation_error = Some(error.to_string()),
             Ok(observed) => {
+                if !self.outbound_observation_is_current(&state).await? {
+                    status.observation_error =
+                        Some("box run ended or changed during outbound observation".into());
+                    return Ok(status);
+                }
                 status.application_state = match observed.application_state {
                     OutboundApplicationState::Pending => OutboundApplicationState::Pending,
                     OutboundApplicationState::Confirmed
@@ -211,13 +236,41 @@ impl BoxImpl {
         Ok(status)
     }
 
+    /// The network control socket belongs to the VM and can be used without
+    /// attaching the guest lifecycle to a newly recovered handle.
+    fn running_outbound_backend(
+        &self,
+        persisted: &OutboundSnapshot,
+    ) -> BoxliteResult<Arc<dyn NetworkBackend>> {
+        let backend = if let Some(live) = self.live.get() {
+            live.network.clone()
+        } else if matches!(
+            self.config.options.network,
+            crate::runtime::options::NetworkSpec::Disabled
+        ) {
+            None
+        } else {
+            let config = crate::net::NetworkBackendConfig {
+                outbound_disabled: persisted.policy.mode
+                    == crate::runtime::options::NetworkMode::Disabled,
+                allow_net: persisted.policy.allow_net.clone(),
+                socket_path: self.layout.net_backend_socket_path(),
+                secrets: self.config.options.secrets.clone(),
+                ca_dir: self.layout.ca_dir(),
+                rate_limit: self.config.options.advanced.network_rate_limit,
+            };
+            self.runtime.network_factory.create(&config).map(Arc::from)
+        };
+        backend.ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
+    }
+
     pub(super) async fn replace_outbound_control(
         &self,
         candidate: OutboundSnapshot,
         expected: Option<OutboundRevision>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         candidate.policy.validate()?;
-        self.with_operation(self.replace_outbound_locked(candidate, expected))
+        self.with_operation_lock(self.replace_outbound_locked(candidate, expected))
             .await
     }
 
@@ -226,22 +279,24 @@ impl BoxImpl {
         candidate: OutboundSnapshot,
         expected: Option<OutboundRevision>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
-        if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
+        let (state, mut stored) = self.read_committed_outbound().await?;
+        self.refresh_cached_state(&state)?;
+        if self.shutdown_token.is_cancelled()
+            || state.status != BoxStatus::Running
+            || BoxRun::from_state(&state)
+                .is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run))
+        {
             return Err(BoxliteError::InvalidState(
                 "outbound policy updates require a running box".into(),
             ));
         }
-        let live = self.ensure_booted_locked().await?;
-        let backend = live
-            .network
-            .as_deref()
-            .ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))?;
-        let (state, mut stored) = self.runtime.box_manager.outbound_state(&self.config.id)?;
+        let mut previous = self.snapshot_from_state(&state, stored.as_ref());
+        let backend = self.running_outbound_backend(&previous)?;
+        let backend = backend.as_ref();
         let process = state
             .pid
             .zip(state.started_at)
             .map(|(pid, started_at)| OutboundProcess { pid, started_at });
-        let mut previous = self.snapshot_from_state(&state, stored.as_ref());
         let (mut observed, bounded_retry) = match backend.outbound_recovery_status().await {
             Ok(value) => value,
             Err(BoxliteError::Unsupported(_)) if expected.is_none() && stored.is_none() => {
@@ -488,7 +543,11 @@ impl BoxImpl {
         control.retain_reachable(&candidate.revision);
         let applied_control = control.clone();
         control.reserve(&restoration, process, false);
-        self.save_outbound_attempts(Some(&control))?;
+        if let Err(error) = self.save_outbound_attempts(Some(&control)) {
+            return Err(BoxliteError::InvalidState(format!(
+                "outbound persistence failed ({persistence_error}); restoration intent could not be saved ({error}); application is uncertain"
+            )));
+        }
         let result = backend.replace_outbound_snapshot(&restoration).await;
         if matches!(
             &result,

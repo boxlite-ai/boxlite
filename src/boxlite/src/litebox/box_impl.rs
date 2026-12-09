@@ -1959,7 +1959,7 @@ impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
     }
 
     async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshot> {
-        self.persisted_outbound()
+        self.persisted_outbound().await
     }
 
     async fn replace_outbound_snapshot(
@@ -2386,13 +2386,22 @@ mod tests {
         gate: Arc<StartGate>,
         configure: impl FnOnce(&mut LiveState),
     ) -> StartFixture {
+        running_box_for_start_test_with_runtime(gate, |_| {}, configure).await
+    }
+
+    async fn running_box_for_start_test_with_runtime(
+        gate: Arc<StartGate>,
+        configure_runtime: impl FnOnce(&mut RuntimeImpl),
+        configure_live: impl FnOnce(&mut LiveState),
+    ) -> StartFixture {
         let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
-        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        let mut runtime = RuntimeImpl::new_for_test(BoxliteOptions {
             home_dir: temp_dir.path().to_path_buf(),
             image_registries: vec![],
             ..Default::default()
         })
         .expect("create runtime");
+        configure_runtime(Arc::get_mut(&mut runtime).expect("new runtime has one owner"));
         let (guest_session, server) = start_stub_guest(gate).await;
 
         let id = BoxIDMint::mint();
@@ -2452,7 +2461,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             None,
         );
-        configure(&mut live);
+        configure_live(&mut live);
         assert!(box_impl.live.set(live).is_ok(), "install live state");
 
         StartFixture {
