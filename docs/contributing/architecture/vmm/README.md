@@ -40,6 +40,26 @@ omitted. `KRUN_USE_THP=1` only takes effect on **Linux x86_64 (non-TEE)** hosts,
 and THP backing depends on the host kernel (on managed hosts, pairing it with
 `transparent_hugepage/defrag=defer` or `never` is recommended).
 
+## libkrun checkpoint FFI
+
+The libkrun backend exposes checkpoint/restore primitives across three layers:
+
+| Layer | File | Symbols |
+| --- | --- | --- |
+| C ABI bindings | `src/deps/libkrun-sys/src/lib.rs` | `krun_pause`, `krun_resume`, `krun_save_checkpoint`, `krun_build_from_checkpoint` |
+| Safe context wrapper | `src/boxlite/src/vmm/krun/context.rs` | `KrunContext::pause`, `KrunContext::resume`, `KrunContext::save_checkpoint`, `KrunContext::build_from_checkpoint` |
+| Errno status helper | `src/boxlite/src/vmm/krun/mod.rs` | `check_errno_status` |
+
+- **Threading and lifecycle:**
+  - `pause`, `resume`, and `save_checkpoint` must be called synchronously from a host thread other than the `start_enter` thread.
+  - `build_from_checkpoint` only registers the checkpoint path before `start_enter`; opening the checkpoint file is deferred until VM startup.
+  - If `save_checkpoint` fails with a storage error while paused (for example `EEXIST` or an I/O error), the VM remains paused and the caller must explicitly call `resume` or terminate the VM; calling it while unpaused returns `EBUSY` (leaving the VM running), and calling it on an unstarted context fails with `EAGAIN` without creating an output file.
+- **Error mapping (`check_errno_status`):**
+  - Negative return codes preserve the raw OS errno via `std::io::Error::from_raw_os_error`: `EAGAIN` (not started), `EBUSY` (concurrent operation in flight or VM not paused), `EEXIST` (destination file already exists), `EINVAL` (empty or invalid path), `ENOTSUP` (unsupported platform or configuration, such as Linux arm64, TEE, or nested virtualization), and `ESHUTDOWN` (VM permanently stopped after a fatal checkpoint transition; caller must tear down the process). `i32::MIN` falls back to `ErrorKind::Other`.
+- **Path encoding:**
+  - Paths are passed to the C ABI as raw Unix bytes via `OsStrExt::as_bytes`, supporting non-UTF-8 paths. Paths containing an interior NUL byte are rejected before invoking FFI with `ErrorKind::InvalidInput` (`raw_os_error() == None`).
+- **Verification:** `src/boxlite/tests/krun_checkpoint_abi.rs`.
+
 ## Scope
 
 - **In scope:**
