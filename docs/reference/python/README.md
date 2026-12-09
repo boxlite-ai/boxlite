@@ -378,6 +378,8 @@ Handle to a running or stopped box.
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `metrics()` | `() -> BoxMetrics` | Get resource usage metrics (async) |
+| `open_copy_in()` | `async (container_dest: str, options: CopyOptions \| None = None) -> CopyInWriter` | Open a streaming push writer for `container_dest` |
+| `copy_out_stream()` | `async (container_src: str, options: CopyOptions \| None = None) -> CopyOutStream` | Open an async byte-chunk stream from `container_src` |
 | `export()` | `async (*, dest: str, options: ExportOptions \| None = None) -> str` | Export a `.boxlite` archive and return its path |
 
 `await box.export(dest="backup.boxlite", options=ExportOptions(include_memory=False))`
@@ -466,6 +468,54 @@ Detailed state information for a box.
 | `Stopping` | Box is shutting down |
 | `Stopped` | Box is stopped |
 | `Failed` | Box encountered an error |
+
+---
+
+### `boxlite.CopyInWriter`
+
+Push writer returned by `await box.open_copy_in(container_dest, options=None)`. Streams a tar archive byte stream to be extracted into `container_dest` (a container rootfs path) through a bounded backpressure buffer without staging the full archive to disk or memory.
+
+#### Methods
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `write()` | `async (data: bytes) -> None` | Push a tar archive `bytes` chunk into the upload stream |
+| `close()` | `async () -> None` | Send clean EOF and wait for extraction to finish |
+| `abort()` | `async () -> None` | Stop the upload and prevent a clean EOF commit (does not guarantee rollback of already extracted entries) |
+
+Supports `async with`: normal exit calls `await close()`; exiting on exception or dropping an unclosed writer aborts the upload. Note that REST backends reject `overwrite=False`.
+
+#### Example
+
+```python
+async with await box.open_copy_in("/app/upload") as writer:
+    await writer.write(tar_chunk_1)
+    await writer.write(tar_chunk_2)
+```
+
+---
+
+### `boxlite.CopyOutStream`
+
+Async tar archive byte-chunk stream returned by `await box.copy_out_stream(container_src, options=None)`. Streams archive chunks out of the box without staging to disk or buffering the whole archive in memory.
+
+#### Methods & Protocols
+
+| Interface | Signature | Description |
+|-----------|-----------|-------------|
+| Async iteration | `async for chunk in stream:` | Yield tar archive `bytes` chunks until EOF |
+| `close()` | `async () -> None` | Release the underlying stream early or after reading |
+
+#### Example
+
+```python
+stream = await box.copy_out_stream("/app/output")
+try:
+    async for chunk in stream:
+        process(chunk)
+finally:
+    await stream.close()
+```
 
 ---
 
@@ -781,8 +831,15 @@ SimpleBox(
 |--------|-----------|-------------|
 | `start()` | `() -> Self` | Explicitly start the box (async) |
 | `exec()` | `(cmd, *args, env=None, user=None, timeout=None, cwd=None, sync=False, max_output_bytes=None) -> ExecResult` | Execute command and wait (async); set `sync=True` for bounded synchronous fast path |
+| `copy_in_stream()` | `async (stream: AsyncIterable[bytes] \| Iterable[bytes], container_dest: str, *, overwrite: bool = True) -> None` | Stream byte chunks into `container_dest` without staging to disk or buffering in memory |
+| `copy_out_stream()` | `(container_src: str, *, follow_symlinks: bool = False) -> AsyncIterator[bytes]` | Return an async iterator yielding `bytes` chunks from `container_src` |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `shutdown()` | `() -> None` | Shutdown and release resources |
+
+**Streaming copy semantics:**
+
+- `copy_in_stream()` streams a tar archive from an `AsyncIterable[bytes]` or `Iterable[bytes]` into a rootfs directory `container_dest` (`overwrite=True` by default; REST rejects `overwrite=False`; single `bytes`/`str` raises `TypeError`). It calls `close()` on EOF and `abort()` on exception or cancellation (stopping further transfer without guaranteeing rollback of already extracted entries).
+- `copy_out_stream()` returns an `AsyncIterator[bytes]` yielding tar archive chunks (`follow_symlinks=False` by default). Use `contextlib.aclosing(...)` when breaking out of iteration early so the underlying stream closes promptly.
 
 #### Example
 
@@ -1122,9 +1179,18 @@ with SyncBoxlite.rest(BoxliteRestOptions.from_env()) as runtime:
     print(runtime.images.registries.list())
 ```
 
+#### `SyncBox`
+
+`SyncBox` wraps `Box` for synchronous callers:
+
+- `copy_in_stream(stream: Iterable[bytes], container_dest: str, options: CopyOptions | None = None) -> None` — stream tar archive chunks into rootfs path `container_dest` (calls `abort()` on error, `close()` on EOF; `abort()` stops transfer without guaranteeing rollback of already extracted entries).
+- `copy_out_stream(container_src: str, options: CopyOptions | None = None) -> Iterator[bytes]` — return a synchronous `Iterator[bytes]` yielding tar archive chunks (wrap in `contextlib.closing(...)` if breaking early).
+- `exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` — bounded synchronous execution.
+
 #### `SyncSimpleBox`
 
 ```python
+from contextlib import closing
 from boxlite import SyncSimpleBox
 
 with SyncSimpleBox(image="python:slim") as box:
@@ -1133,9 +1199,16 @@ with SyncSimpleBox(image="python:slim") as box:
 
     sync_res = box.exec("echo", "Hello!", timeout=10.0, sync=True, max_output_bytes=4096)
     print(sync_res.exit_code, sync_res.stdout)
+
+    # Streaming tar copy (sync)
+    box.copy_in_stream([tar_chunk_1, tar_chunk_2], "/app/upload", overwrite=True)
+    with closing(box.copy_out_stream("/app/logs", follow_symlinks=False)) as out:
+        for chunk in out:
+            process(chunk)
 ```
 
-`SyncSimpleBox.exec(..., sync=True, max_output_bytes=...) -> ExecResult` and `SyncBox.exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` provide bounded synchronous execution (`timeout_secs`/`timeout` in `0.1..=300.0`, default `30.0`; `max_output_bytes` in `1024..=10485760`, default `1048576`).
+- `SyncSimpleBox.copy_in_stream` / `copy_out_stream` mirror `SimpleBox` synchronously (`overwrite=True`, `follow_symlinks=False`; REST rejects `overwrite=False`; wrap `copy_out_stream` in `contextlib.closing(...)` on early `break`).
+- `SyncSimpleBox.exec(..., sync=True, max_output_bytes=...) -> ExecResult` and `SyncBox.exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` provide bounded synchronous execution (`timeout_secs`/`timeout` in `0.1..=300.0`, default `30.0`; `max_output_bytes` in `1024..=10485760`, default `1048576`).
 
 #### `SyncCodeBox`
 

@@ -480,6 +480,17 @@ Handle to a running or stopped box.
 - `metrics() -> BoxMetrics`
   Get box resource usage metrics (async)
 
+- `open_copy_in(container_dest: str, options: CopyOptions | None = None) -> CopyInWriter`
+  Open a streaming push writer to extract a tar archive byte stream into `container_dest` (async).
+  `CopyInWriter` uses bounded backpressure buffering, exposes `await write(data: bytes)`,
+  `await close()`, and `await abort()`, and supports `async with` (`close()` on normal exit,
+  `abort()` on exception or drop if unclosed; `abort()` stops transfer without guaranteeing
+  rollback of already extracted entries).
+
+- `copy_out_stream(container_src: str, options: CopyOptions | None = None) -> CopyOutStream`
+  Open an async tar archive byte-chunk stream from `container_src` (async). `CopyOutStream`
+  supports `async for chunk in stream:` and `await stream.close()`.
+
 **Example:**
 
 ```python
@@ -605,6 +616,17 @@ Context manager for basic execution with automatic cleanup.
   - `sync`: If `True`, use the synchronous non-interactive fast path (default: `False`)
   - `max_output_bytes`: Per-stream capture limit in bytes when `sync=True` (`1024..=10485760`, default: `1048576`; raises `ValueError` if set when `sync=False`)
   - Low-level bounded synchronous execution is also available via `Box.exec_sync(...)` and `SyncBox.exec_sync(...)`
+
+- `copy_in_stream(stream: AsyncIterable[bytes] | Iterable[bytes], container_dest: str, *, overwrite: bool = True) -> None`
+  Stream a tar archive byte stream into `container_dest` (rootfs path) without staging to disk or buffering in memory (async)
+  - `stream`: Async or sync iterable of tar `bytes` chunks (passing a single `bytes` or `str` raises `TypeError`)
+  - `overwrite`: Overwrite existing files at destination (default: `True`; REST backends reject `overwrite=False`)
+  - Calls `close()` on EOF and `abort()` on error/cancellation (stops transfer; does not guarantee rollback of already extracted entries)
+
+- `copy_out_stream(container_src: str, *, follow_symlinks: bool = False) -> AsyncIterator[bytes]`
+  Return an async iterator yielding tar archive `bytes` chunks from `container_src` without disk staging
+  - `follow_symlinks`: Follow symlinks when archiving (default: `False`)
+  - Use `contextlib.aclosing(...)` when breaking out of iteration early so the underlying stream closes promptly
 
 **Example:**
 
@@ -749,6 +771,37 @@ stdout = execution.stdout()
 async for line in stdout:
     if "ERROR" in line:
         print(f"Alert: {line}")
+```
+
+Stream tar archives into and out of a container rootfs directory without staging the full payload to disk or buffering it in memory:
+
+```python
+from contextlib import aclosing, closing
+
+# Async streaming copy with SimpleBox
+async with boxlite.SimpleBox(image="alpine:latest") as box:
+
+    async def tar_chunks():
+        yield tar_chunk_1
+        yield tar_chunk_2
+
+    await box.copy_in_stream(tar_chunks(), "/app/upload", overwrite=True)
+
+    async with aclosing(box.copy_out_stream("/app/logs", follow_symlinks=False)) as out:
+        async for chunk in out:
+            process(chunk)
+
+# Low-level push writer with Box
+async with await low_level_box.open_copy_in("/app/upload") as writer:
+    await writer.write(tar_chunk_1)
+    await writer.write(tar_chunk_2)
+
+# Sync streaming copy with SyncSimpleBox
+with boxlite.SyncSimpleBox(image="alpine:latest") as box:
+    box.copy_in_stream([tar_chunk_1, tar_chunk_2], "/app/upload")
+    with closing(box.copy_out_stream("/app/logs")) as out:
+        for chunk in out:
+            process(chunk)
 ```
 
 ### Error Handling
