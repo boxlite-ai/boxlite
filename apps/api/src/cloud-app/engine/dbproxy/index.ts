@@ -85,17 +85,13 @@ function track(ctx: Ctx, app: AppRow, env: EnvRow, actor: string, role: 'reader'
         // Registered before anything is awaited: a short session closes before its Activity row exists.
         runs.set(key, created)
         created.writes = (async () => {
-          await ctx.store.recordActivity(app.id, env.name, actor, 'db.proxy', {
+          // The insert answers with its own row. Looking the row up afterwards
+          // would race another run of this app: each would take the latest one.
+          created.activityId = await ctx.store.recordActivity(app.id, env.name, actor, 'db.proxy', {
             role,
             session,
             started_at: new Date(started).toISOString(),
           })
-          const row = (await ctx.store.get<{ id: number }>(
-            'SELECT id FROM activity WHERE app_id = ? AND action = ? ORDER BY id DESC LIMIT 1',
-            app.id,
-            'db.proxy',
-          ))!
-          created.activityId = row.id
           console.log(`[db-proxy] ${app.name}/${env.name} ${role} session ${session} opened by ${actor}`)
         })().catch((error: unknown) => {
           // Without a row there is nothing to record: the next connection of the run creates one.

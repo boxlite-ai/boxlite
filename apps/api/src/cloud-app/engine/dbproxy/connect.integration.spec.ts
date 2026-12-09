@@ -210,6 +210,27 @@ describeDatabase('PostgreSQL sessions over the App WebSocket endpoint', () => {
     }
     expect(await closedActivity('test-session-slow-update')).toMatchObject(closedReader)
   })
+  // Sessions that start together race the control plane on two fronts: the
+  // first connection's row is still being inserted when the others arrive, and
+  // a row found by "latest of this app" belongs to whichever run inserted last.
+  it('records every session of a burst that starts together', async () => {
+    const sessions = Array.from({ length: 16 }, (_, index) => `burst-session-${index}`)
+    await Promise.all(sessions.map((session) => carryQueries('reader', session)))
+    for (const session of sessions) {
+      expect(await closedActivity(session)).toMatchObject(closedReader)
+    }
+  }, 120_000)
+  it('records one session that a connection pool opens at once', async () => {
+    const shared = 'burst-session-shared'
+    await Promise.all(Array.from({ length: 16 }, () => carryQueries('reader', shared)))
+    expect(await closedActivity(shared)).toMatchObject({
+      role: 'reader',
+      connections: 16,
+      open: 0,
+      refused: 32,
+      statements: 112,
+    })
+  }, 120_000)
   it('releases the environment connection budget when idle WebSockets disconnect before login', async () => {
     const headers = { authorization: 'Bearer test-member' }
     const connections: WebSocket[] = []
