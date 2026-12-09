@@ -285,3 +285,25 @@ fn a_plug_request_through_the_queue_maps_the_slot_and_answers_ack() {
     assert_eq!(mem.status().plugged_mib, 2);
     assert!(view.memory().address_in_range(GuestAddress(block(0))));
 }
+
+#[test]
+fn set_target_reclaims_retained_empty_slots_after_failed_unplug() {
+    let view = view();
+    let window = HotplugWindow::plan(&[(GuestAddress(0), 0x1_0000)], 256, 1 << 36, 16).unwrap();
+    let memory = HotplugMemory::new(Arc::new(MockVm::failing_at(&[1])), view.clone(), window);
+    let mut registry = crate::control::ControlRegistry::default();
+    let mut mem = VirtioMem::new(memory, registry.register_memory().unwrap());
+    mem.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem.activate(context(&view, Arc::default())).unwrap();
+
+    mem.set_target(128).unwrap();
+    assert_eq!(mem.handle(PLUG, block(0), 1), (ACK, 0));
+    assert_eq!(mem.handle(UNPLUG, block(0), 1), (ACK, 0));
+    assert_eq!(mem.memory.retained_empty_mapped_bytes(), SLOT_SIZE);
+    assert_eq!(mem.status().mapped_mib, 128);
+    assert_eq!(mem.status().plugged_mib, 0);
+
+    mem.set_target(0).unwrap();
+    assert_eq!(mem.memory.retained_empty_mapped_bytes(), 0);
+    assert_eq!(mem.status().mapped_mib, 0);
+}

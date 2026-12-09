@@ -860,15 +860,18 @@ fn http_memory_reaches_the_handler_and_rejects_invalid_bodies() {
     );
     assert!(bad_field.contains("invalid_input"), "{bad_field}");
 
-    let wrong_route_body = serde_json::to_vec(&ControlOp::Memory {
-        target_mib: Some(128),
-    })
-    .unwrap();
-    let wrong_route = raw_http(&path, "POST", MOUNT_PATH, &wrong_route_body);
-    assert!(
-        wrong_route.contains("expected a mount operation"),
-        "{wrong_route}"
-    );
+    #[cfg(feature = "native")]
+    {
+        let wrong_route_body = serde_json::to_vec(&ControlOp::Memory {
+            target_mib: Some(128),
+        })
+        .unwrap();
+        let wrong_route = raw_http(&path, "POST", MOUNT_PATH, &wrong_route_body);
+        assert!(
+            wrong_route.contains("expected a mount operation"),
+            "{wrong_route}"
+        );
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

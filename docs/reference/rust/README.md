@@ -1102,6 +1102,9 @@ pub struct BoxOptions {
     /// Memory in MiB (default: 512)
     pub memory_mib: Option<u32>,
 
+    /// Total VM memory ceiling in MiB for native Linux x86_64 online resize
+    pub max_memory_mib: Option<u32>,
+
     /// Requested virtual root disk capacity in GiB at creation.
     /// The copy-on-write disk is sparsely allocated.
     pub disk_size_gb: Option<u64>,

@@ -4557,16 +4557,23 @@ mod tests {
             max_memory_mib: Some(512),
             ..Default::default()
         };
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        if cfg!(all(
+            feature = "native",
+            target_os = "linux",
+            target_arch = "x86_64"
+        )) {
             invalid.advanced.engine = Some(crate::vmm::VmmKind::Native);
         }
-        assert!(
-            RuntimeBackend::create(&local, invalid.into_entries(), Some("bad-mem".into()))
-                .await
-                .is_err()
-        );
+        let err = RuntimeBackend::create(&local, invalid.into_entries(), Some("bad-mem".into()))
+            .await
+            .err()
+            .expect("invalid max_memory_mib must be rejected");
+        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+        #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
+        assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
 
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         {
             let mut opts = BoxOptions {
                 memory_mib: Some(512),
