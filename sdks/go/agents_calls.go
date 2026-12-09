@@ -40,13 +40,13 @@ func agentJSONCall[T any, P comparable](ctx context.Context, h *agentHandle[P], 
 }
 
 func (a *Agents) Create(ctx context.Context, agent string, options AgentCreateOptions) (*Agent, error) {
-	return a.CreateWithPresence(ctx, agent, AgentCreateOptionsWithPresence{
+	return a.createWithPresence(ctx, agent, agentCreateOptionsWithPresence{
 		Cwd: nonemptyAgentString(options.Cwd), Config: options.Config.withPresence(), IdempotencyKey: options.IdempotencyKey,
 	})
 }
 
-// CreateWithPresence preserves explicitly supplied empty options during creation.
-func (a *Agents) CreateWithPresence(ctx context.Context, agent string, options AgentCreateOptionsWithPresence) (*Agent, error) {
+// createWithPresence preserves explicitly supplied empty options during creation.
+func (a *Agents) createWithPresence(ctx context.Context, agent string, options agentCreateOptionsWithPresence) (*Agent, error) {
 	defer runtime.KeepAlive(a)
 	if err := agentContextError(ctx); err != nil {
 		return nil, err
@@ -89,6 +89,75 @@ func (a *Agents) Get(ctx context.Context, agentID string) (*Agent, error) {
 	return agentFromResult(agentCall[*agentSession](ctx, h, func(p *C.struct_CAgents, token C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.go_agent_get(p, id, token, e)
 	}, func(h *agentSession) { h.release() }))
+}
+
+// List returns one page of root sessions. Pass the returned token to continue.
+func (a *Agents) List(ctx context.Context, options AgentListOptions) (*AgentListPage, error) {
+	defer runtime.KeepAlive(a)
+	if err := agentContextError(ctx); err != nil {
+		return nil, err
+	}
+	h, err := a.namespace()
+	if err != nil {
+		return nil, err
+	}
+	var args agentArguments
+	defer args.free()
+	opts := args.listOptions(options)
+	if args.err != nil {
+		return nil, args.err
+	}
+	return agentJSONCall(ctx, h, func(p *C.struct_CAgents, token C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.go_agents_list(p, &opts, token, e)
+	}, parseListPage[AgentListPage])
+}
+
+// ListTurns returns a page of submitted work, including queued inputs.
+func (a *Agent) ListTurns(ctx context.Context, options AgentListOptions) (*AgentTurnListPage, error) {
+	defer runtime.KeepAlive(a)
+	var args agentArguments
+	defer args.free()
+	opts := args.listOptions(options)
+	if args.err != nil {
+		return nil, args.err
+	}
+	return agentJSONCall(ctx, agentSessionOf(a), func(p *C.struct_CAgent, token C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.go_agent_list_turns(p, &opts, token, e)
+	}, parseListPage[AgentTurnListPage])
+}
+
+func (args *agentArguments) listOptions(options AgentListOptions) C.struct_CAgentListOptions {
+	return C.struct_CAgentListOptions{page_size: C.uint32_t(options.PageSize), page_token: args.string(options.PageToken, "page token", true)}
+}
+
+func parseListPage[T any](data []byte) (*T, error) {
+	var page T
+	if err := decodeAgentRecord(data, &page); err != nil {
+		return nil, err
+	}
+	return &page, nil
+}
+
+// Delete removes the agent session using the adapter's deletion policy.
+func (a *Agents) Delete(ctx context.Context, agentID string) error {
+	defer runtime.KeepAlive(a)
+	if err := agentContextError(ctx); err != nil {
+		return err
+	}
+	var args agentArguments
+	defer args.free()
+	id := args.string(agentID, "agent_id", false)
+	if args.err != nil {
+		return args.err
+	}
+	h, err := a.namespace()
+	if err != nil {
+		return err
+	}
+	_, err = agentCall[[]byte](ctx, h, func(p *C.struct_CAgents, token C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.go_agents_delete(p, id, token, e)
+	}, nil)
+	return err
 }
 
 func (s *Agent) Close(ctx context.Context, options AgentControlOptions) error {
@@ -170,24 +239,24 @@ func (s *Agent) Respond(ctx context.Context, requestID string, response AgentRes
 }
 
 func (s *Agent) State() (*AgentState, error) {
-	value, err := s.StateWithPresence()
+	value, err := s.stateWithPresence()
 	return value.legacy(), err
 }
 
-// StateWithPresence retrieves one native snapshot with nullable fields intact.
-func (s *Agent) StateWithPresence() (*AgentStateWithPresence, error) {
+// stateWithPresence retrieves one native snapshot with nullable fields intact.
+func (s *Agent) stateWithPresence() (*agentStateWithPresence, error) {
 	defer runtime.KeepAlive(s)
 	return agentGetter(agentSessionOf(s), func(p *C.struct_CAgent, j **C.char, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.boxlite_agent_state(p, j, e)
 	}, parseAgentStateWithPresence)
 }
 func (s *Agent) Config() (*AgentConfig, error) {
-	value, err := s.ConfigWithPresence()
+	value, err := s.configWithPresence()
 	return value.legacy(), err
 }
 
-// ConfigWithPresence retrieves one native snapshot with nullable fields intact.
-func (s *Agent) ConfigWithPresence() (*AgentConfigWithPresence, error) {
+// configWithPresence retrieves one native snapshot with nullable fields intact.
+func (s *Agent) configWithPresence() (*agentConfigWithPresence, error) {
 	defer runtime.KeepAlive(s)
 	return agentGetter(agentSessionOf(s), func(p *C.struct_CAgent, j **C.char, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.boxlite_agent_config(p, j, e)
@@ -200,12 +269,12 @@ func (s *Agent) Capabilities() (*AgentCapabilities, error) {
 	}, parseAgentCapabilities)
 }
 func (t *AgentTurn) State() (*AgentTurnState, error) {
-	value, err := t.StateWithPresence()
+	value, err := t.stateWithPresence()
 	return value.legacy(), err
 }
 
-// StateWithPresence retrieves one native snapshot with nullable fields intact.
-func (t *AgentTurn) StateWithPresence() (*AgentTurnStateWithPresence, error) {
+// stateWithPresence retrieves one native snapshot with nullable fields intact.
+func (t *AgentTurn) stateWithPresence() (*agentTurnStateWithPresence, error) {
 	defer runtime.KeepAlive(t)
 	return agentGetter(agentTurnOf(t), func(p *C.struct_CAgentTurn, j **C.char, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.boxlite_agent_turn_state(p, j, e)

@@ -170,6 +170,11 @@ from .agents import (  # noqa: F401 - re-exported through __all__ below
     AgentSteeringReceipt,
     AgentTurn,
     AgentTurnState,
+    AgentListOptions,
+    AgentListPage,
+    AgentSummary,
+    AgentTurnListPage,
+    AgentTurnSummary,
     AgentWaitOptions,
 )
 
@@ -191,6 +196,11 @@ __all__.extend(
         "AgentSteeringReceipt",
         "AgentTurn",
         "AgentTurnState",
+        "AgentListOptions",
+        "AgentListPage",
+        "AgentSummary",
+        "AgentTurnListPage",
+        "AgentTurnSummary",
         "AgentWaitOptions",
         "Agents",
     ]

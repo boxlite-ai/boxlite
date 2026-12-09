@@ -33,8 +33,8 @@ type agentResultRecord struct {
 	Error     *string         `json:"error"`
 }
 
-func (r agentResultRecord) value() *AgentResultWithPresence {
-	return &AgentResultWithPresence{
+func (r agentResultRecord) value() *agentResultWithPresence {
+	return &agentResultWithPresence{
 		TurnID: r.TurnID, Status: agentTurnStatus(r.Status), Outcome: r.Outcome, Text: r.Text,
 		Data: agentRaw(r.Data), Artifacts: agentSlice(r.Artifacts), Usage: agentRaw(r.Usage), Error: r.Error,
 	}
@@ -85,7 +85,7 @@ func (r agentSnapshotRecord) receipts() []AgentSteeringReceipt {
 	return receipts
 }
 
-func parseAgentStateWithPresence(data []byte) (*AgentStateWithPresence, error) {
+func parseAgentStateWithPresence(data []byte) (*agentStateWithPresence, error) {
 	var record struct {
 		agentSnapshotRecord
 		ActiveTurnID  *string  `json:"active_turn_id"`
@@ -104,13 +104,13 @@ func parseAgentStateWithPresence(data []byte) (*AgentStateWithPresence, error) {
 	default:
 		status = AgentUnknown
 	}
-	return &AgentStateWithPresence{
+	return &agentStateWithPresence{
 		ID: record.ID, Status: status, Cursor: record.Cursor, ActiveTurnID: record.ActiveTurnID,
 		QueuedTurnIDs: agentSlice(record.QueuedTurnIDs), Requests: requests, Steering: record.receipts(),
 	}, nil
 }
 
-func parseAgentTurnStateWithPresence(data []byte) (*AgentTurnStateWithPresence, error) {
+func parseAgentTurnStateWithPresence(data []byte) (*agentTurnStateWithPresence, error) {
 	var record struct {
 		agentSnapshotRecord
 		AgentID string             `json:"agent_id"`
@@ -123,7 +123,7 @@ func parseAgentTurnStateWithPresence(data []byte) (*AgentTurnStateWithPresence, 
 	if err != nil {
 		return nil, err
 	}
-	state := &AgentTurnStateWithPresence{
+	state := &agentTurnStateWithPresence{
 		ID: record.ID, AgentID: record.AgentID, Status: agentTurnStatus(record.Status), Cursor: record.Cursor,
 		Requests: requests, Steering: record.receipts(),
 	}
@@ -155,7 +155,7 @@ func agentStringValue[T ~string](s *T) T {
 	return *s
 }
 
-func (r *AgentResultWithPresence) legacy() *AgentResult {
+func (r *agentResultWithPresence) legacy() *AgentResult {
 	if r == nil {
 		return nil
 	}
@@ -166,7 +166,7 @@ func (r *AgentResultWithPresence) legacy() *AgentResult {
 	}
 }
 
-func (s *AgentStateWithPresence) legacy() *AgentState {
+func (s *agentStateWithPresence) legacy() *AgentState {
 	if s == nil {
 		return nil
 	}
@@ -176,7 +176,7 @@ func (s *AgentStateWithPresence) legacy() *AgentState {
 	}
 }
 
-func (s *AgentTurnStateWithPresence) legacy() *AgentTurnState {
+func (s *agentTurnStateWithPresence) legacy() *AgentTurnState {
 	if s == nil {
 		return nil
 	}
@@ -220,12 +220,12 @@ func eventDecodeError(reason string) error {
 	return &AgentEventDecodeError{cause: Error{Code: ErrInternal, Message: "agent event: " + reason}}
 }
 
-func parseAgentEventWithPresence(data []byte) (*AgentEventWithPresence, error) {
+func parseAgentEventWithPresence(data []byte) (*agentEventWithPresence, error) {
 	var fields map[string]json.RawMessage
 	if !utf8.Valid(data) || json.Unmarshal(data, &fields) != nil || fields == nil {
 		return nil, eventDecodeError("expected a valid UTF-8 JSON object")
 	}
-	event := &AgentEventWithPresence{}
+	event := &agentEventWithPresence{}
 	for _, f := range []struct {
 		name     string
 		dest     any
@@ -255,7 +255,7 @@ func parseAgentEventWithPresence(data []byte) (*AgentEventWithPresence, error) {
 	return event, nil
 }
 
-func (e *AgentEventWithPresence) legacy() *AgentEvent {
+func (e *agentEventWithPresence) legacy() *AgentEvent {
 	if e == nil {
 		return nil
 	}

@@ -245,8 +245,8 @@ func (a *Agent) Events(ctx context.Context, options AgentEventsOptions) (AgentEv
 	return stream, nil
 }
 
-// EventsWithPresence preserves a supplied resume cursor and optional fields in incoming events.
-func (a *Agent) EventsWithPresence(ctx context.Context, options AgentEventsOptionsWithPresence) (AgentEventStreamWithPresence, error) {
+// eventsWithPresence preserves a supplied resume cursor and optional fields in incoming events.
+func (a *Agent) eventsWithPresence(ctx context.Context, options agentEventsOptionsWithPresence) (agentEventStreamWithPresence, error) {
 	stream, err := a.openEvents(ctx, options.After)
 	if err != nil {
 		return nil, err
@@ -268,8 +268,8 @@ func (t *AgentTurn) Events(ctx context.Context, options AgentEventsOptions) (Age
 	return stream, nil
 }
 
-// EventsWithPresence preserves a supplied resume cursor and optional fields in incoming events.
-func (t *AgentTurn) EventsWithPresence(ctx context.Context, options AgentEventsOptionsWithPresence) (AgentEventStreamWithPresence, error) {
+// eventsWithPresence preserves a supplied resume cursor and optional fields in incoming events.
+func (t *AgentTurn) eventsWithPresence(ctx context.Context, options agentEventsOptionsWithPresence) (agentEventStreamWithPresence, error) {
 	stream, err := t.openEvents(ctx, options.After)
 	if err != nil {
 		return nil, err
@@ -301,7 +301,7 @@ func (s *agentSubscription) readContextErrorLocked(ctx context.Context) error {
 
 type agentPresenceStream struct{ *agentEventStream }
 
-func (stream *agentPresenceStream) Next(ctx context.Context) (*AgentEventWithPresence, error) {
+func (stream *agentPresenceStream) Next(ctx context.Context) (*agentEventWithPresence, error) {
 	return stream.nextWithPresence(ctx)
 }
 
@@ -310,7 +310,7 @@ func (stream *agentEventStream) Next(ctx context.Context) (*AgentEvent, error) {
 	return event.legacy(), err
 }
 
-func (stream *agentEventStream) nextWithPresence(ctx context.Context) (*AgentEventWithPresence, error) {
+func (stream *agentEventStream) nextWithPresence(ctx context.Context) (*agentEventWithPresence, error) {
 	defer runtime.KeepAlive(stream)
 	if ctx == nil {
 		return nil, agentJSONError(ErrInvalidArgument, "nil context")

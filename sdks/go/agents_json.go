@@ -10,8 +10,8 @@ import (
 	"unicode/utf8"
 )
 
-// AgentConfigWithPresence retains an explicitly empty model, reasoning or instructions.
-type AgentConfigWithPresence struct {
+// agentConfigWithPresence retains an explicitly empty model, reasoning or instructions.
+type agentConfigWithPresence struct {
 	Model        *string         `json:"model,omitempty"`
 	Reasoning    *string         `json:"reasoning,omitempty"`
 	Instructions *string         `json:"instructions,omitempty"`
@@ -22,14 +22,14 @@ type AgentConfigWithPresence struct {
 	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
 }
 
-func (c AgentConfig) withPresence() AgentConfigWithPresence {
-	return AgentConfigWithPresence{
+func (c AgentConfig) withPresence() agentConfigWithPresence {
+	return agentConfigWithPresence{
 		Model: nonemptyAgentString(c.Model), Reasoning: nonemptyAgentString(c.Reasoning), Instructions: nonemptyAgentString(c.Instructions),
 		Tools: c.Tools, MCP: c.MCP, Permissions: c.Permissions, Limits: c.Limits, OutputSchema: c.OutputSchema,
 	}
 }
 
-func (c *AgentConfigWithPresence) legacy() *AgentConfig {
+func (c *agentConfigWithPresence) legacy() *AgentConfig {
 	if c == nil {
 		return nil
 	}
@@ -39,12 +39,12 @@ func (c *AgentConfigWithPresence) legacy() *AgentConfig {
 	}
 }
 
-func (c *AgentConfigWithPresence) normalize() {
+func (c *agentConfigWithPresence) normalize() {
 	c.Tools, c.MCP = agentSlice(c.Tools), agentSlice(c.MCP)
 	c.Permissions, c.Limits, c.OutputSchema = agentRaw(c.Permissions), agentRaw(c.Limits), agentRaw(c.OutputSchema)
 }
 
-func (config AgentConfigWithPresence) encode() ([]byte, error) {
+func (config agentConfigWithPresence) encode() ([]byte, error) {
 	for _, group := range [][]string{{agentStringValue(config.Model), agentStringValue(config.Reasoning), agentStringValue(config.Instructions)}, config.Tools, config.MCP} {
 		for _, value := range group {
 			if !utf8.ValidString(value) {
@@ -61,8 +61,8 @@ func (config AgentConfigWithPresence) encode() ([]byte, error) {
 	return json.Marshal(config)
 }
 
-func parseAgentConfigWithPresence(data []byte) (*AgentConfigWithPresence, error) {
-	var record AgentConfigWithPresence
+func parseAgentConfigWithPresence(data []byte) (*agentConfigWithPresence, error) {
+	var record agentConfigWithPresence
 	if err := decodeAgentRecord(data, &record); err != nil {
 		return nil, err
 	}

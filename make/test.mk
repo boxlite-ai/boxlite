@@ -812,11 +812,11 @@ test\:apps\:github-ci-runner: _ensure-apps-deps
 
 test\:apps\:runner: dev\:go
 	@echo "🧪 Running runner Go tests..."
-	@cd apps/runner && go test -tags boxlite_dev $(GOTEST_RACE) ./... $(GOTEST_FILTER)
+	@cd apps/runner && go test -tags boxlite_dev,boxlite_runner $(GOTEST_RACE) ./... $(GOTEST_FILTER)
 
 PHONY_TARGETS += test\:integration\:runner test\:integration\:runner\:agents
 test\:integration\:runner: dev\:go
-	@cd apps/runner && go test -count=1 -tags boxlite_dev,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
+	@cd apps/runner && go test -count=1 -tags boxlite_dev,boxlite_runner,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
 
 test\:integration\:runner\:agents: dev\:go $(if $(WITH_LOCAL_REGISTRY),_local-registry)
 	@test -f "$$BOXLITE_TEST_OPENCODE_BINARY" || { echo "Set BOXLITE_TEST_OPENCODE_BINARY to the guest OpenCode 2.2.2 executable" >&2; exit 1; }

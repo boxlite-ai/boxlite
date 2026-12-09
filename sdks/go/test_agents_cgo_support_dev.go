@@ -37,7 +37,7 @@ func testAgentNativeRejectedSend(ctx context.Context, agent *Agent) (*agentTurnH
 }
 
 // A null native argument produces a real C getter error without transferring JSON.
-func testAgentNativeRejectedGetter(agent *Agent) (*AgentStateWithPresence, error) {
+func testAgentNativeRejectedGetter(agent *Agent) (*agentStateWithPresence, error) {
 	return agentGetter(agent.native, func(_ *C.struct_CAgent, json **C.char, err *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.boxlite_agent_state(nil, json, err)
 	}, parseAgentStateWithPresence)

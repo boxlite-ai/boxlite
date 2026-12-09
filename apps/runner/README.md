@@ -20,6 +20,17 @@ as `{"text":"Review the change"}`. OpenCode uses queue mode. On success the
 runner returns 201 with the turn snapshot. Follow its `Location` with GET to
 read the turn under the same Box and agent.
 
+Use `GET /v1/boxes/{boxId}/agents` to find a session by title and ID. A
+GET of `/v1/boxes/{boxId}/agents/{agentId}/turns` returns input previews,
+statuses and turn IDs. Both collections accept `pageSize` (1–1,000, default
+100) and `pageToken`. Pass `next_page_token` from a response to the same
+collection to continue. A final page omits the token.
+
+`DELETE /v1/boxes/{boxId}/agents/{agentId}` returns 204 after the adapter
+confirms removal. OpenCode interrupts active execution and deletes child
+sessions. If the connection fails during deletion, GET the session to check
+the outcome before retrying.
+
 Agent POST routes accept up to 2 MiB of JSON, including whitespace.
 Requests that exceed the limit return HTTP 413 with `resource_exhausted`.
 When authentication or input validation rejects an HTTP/1 request with a
@@ -122,8 +133,8 @@ Box on stop/start. Creation replay adopts the existing choice. Local runtime
 compatibility checks, kernel and privileged settings retain their main behavior.
 A nested Box can fail to start if its host later cannot provide that capability.
 
-There is no private Runner start bridge, start-option ABI or Runner-only SDK build
-tag. Runner tests cover creation/replay and optional fallback without booting VMs;
+Nested virtualization uses the ordinary Go SDK start options.
+Runner tests cover creation/replay and optional fallback without booting VMs;
 real VM/L2 and cross-Runner reconstruction require separate qualification.
 
 Cloud stages deliver process settings through

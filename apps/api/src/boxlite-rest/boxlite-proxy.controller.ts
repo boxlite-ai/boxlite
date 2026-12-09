@@ -123,47 +123,62 @@ export class BoxliteProxyController {
     private readonly tunnelService: TunnelService,
   ) {}
 
-  @AgentRoute('', AuditAction.CREATE_AGENT)
+  @AgentRoute(Get, '')
+  listAgents(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute(Get, '/:agentId/turns')
+  listAgentTurns(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute(Delete, '/:agentId', AuditAction.DELETE_AGENT)
+  deleteAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute(Post, '', AuditAction.CREATE_AGENT)
   createAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute('/:agentId')
+  @AgentRoute(Get, '/:agentId')
   getAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute('/:agentId/close', AuditAction.CLOSE_AGENT)
+  @AgentRoute(Post, '/:agentId/close', AuditAction.CLOSE_AGENT)
   closeAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute('/:agentId/turns', AuditAction.SEND_AGENT_TURN)
+  @AgentRoute(Post, '/:agentId/turns', AuditAction.SEND_AGENT_TURN)
   sendAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute('/:agentId/turns/:turnId')
+  @AgentRoute(Get, '/:agentId/turns/:turnId')
   getAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute('/:agentId/events')
+  @AgentRoute(Get, '/:agentId/events')
   getAgentEvents(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute('/:agentId/requests/:requestId/respond', AuditAction.RESPOND_AGENT_REQUEST)
+  @AgentRoute(Post, '/:agentId/requests/:requestId/respond', AuditAction.RESPOND_AGENT_REQUEST)
   respondAgentRequest(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute('/:agentId/turns/:turnId/steer', AuditAction.STEER_AGENT_TURN)
+  @AgentRoute(Post, '/:agentId/turns/:turnId/steer', AuditAction.STEER_AGENT_TURN)
   steerAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute('/:agentId/turns/:turnId/interrupt', AuditAction.INTERRUPT_AGENT_TURN)
+  @AgentRoute(Post, '/:agentId/turns/:turnId/interrupt', AuditAction.INTERRUPT_AGENT_TURN)
   interruptAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
   }

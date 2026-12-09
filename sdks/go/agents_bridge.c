@@ -24,6 +24,15 @@ enum BoxliteErrorCode go_agent_create(struct CAgents *agents, const char *name, 
 enum BoxliteErrorCode go_agent_get(struct CAgents *agents, const char *id, uintptr_t token, CBoxliteError *error) {
     return boxlite_agents_get(agents, id, agent_created, (void *)token, error);
 }
+enum BoxliteErrorCode go_agents_list(struct CAgents *handle, const struct CAgentListOptions *options, uintptr_t token, CBoxliteError *error) {
+    return boxlite_agents_list(handle, options, agent_json, (void *)token, error);
+}
+enum BoxliteErrorCode go_agent_list_turns(struct CAgent *handle, const struct CAgentListOptions *options, uintptr_t token, CBoxliteError *error) {
+    return boxlite_agent_list_turns(handle, options, agent_json, (void *)token, error);
+}
+enum BoxliteErrorCode go_agents_delete(struct CAgents *agents, const char *id, uintptr_t token, CBoxliteError *error) {
+    return boxlite_agents_delete(agents, id, agent_done, (void *)token, error);
+}
 enum BoxliteErrorCode go_agent_close(struct CAgent *agent, const struct CAgentControlOptions *options, uintptr_t token, CBoxliteError *error) {
     return boxlite_agent_close(agent, options, agent_done, (void *)token, error);
 }

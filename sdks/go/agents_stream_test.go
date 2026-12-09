@@ -258,16 +258,16 @@ func TestAgentStreamsWithPresenceThroughREST(t *testing.T) {
 	empty, turnID, expired := "", "turn1", "expired"
 	for _, tc := range []struct {
 		name      string
-		open      func(context.Context, AgentEventsOptionsWithPresence) (AgentEventStreamWithPresence, error)
+		open      func(context.Context, agentEventsOptionsWithPresence) (agentEventStreamWithPresence, error)
 		after     *string
 		query     url.Values
 		eventTurn [2]*string
 	}{
-		{"agent omits cursor", agent.EventsWithPresence, nil, url.Values{}, [2]*string{nil, &empty}},
-		{"turn sends empty cursor", turn.EventsWithPresence, &empty, url.Values{"after": {""}, "turn_id": {"turn1"}}, [2]*string{&turnID, &turnID}},
+		{"agent omits cursor", agent.eventsWithPresence, nil, url.Values{}, [2]*string{nil, &empty}},
+		{"turn sends empty cursor", turn.eventsWithPresence, &empty, url.Values{"after": {""}, "turn_id": {"turn1"}}, [2]*string{&turnID, &turnID}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stream, err := tc.open(ctx, AgentEventsOptionsWithPresence{After: tc.after})
+			stream, err := tc.open(ctx, agentEventsOptionsWithPresence{After: tc.after})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -285,7 +285,7 @@ func TestAgentStreamsWithPresenceThroughREST(t *testing.T) {
 					t.Fatalf("event %d = %+v", i, event)
 				}
 			}
-			failed, err := tc.open(ctx, AgentEventsOptionsWithPresence{After: &expired})
+			failed, err := tc.open(ctx, agentEventsOptionsWithPresence{After: &expired})
 			checkAgentError(t, failed, err, ErrUnsupported)
 			query := receiveAgent(t, selectors)
 			if query.Get("after") != expired || query.Get("turn_id") != tc.query.Get("turn_id") {

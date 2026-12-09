@@ -15,9 +15,13 @@ operation availability.
 
 ### Hosted API
 
-The hosted API exposes the nine Agent operations to organizations with the
-`agent_api` feature flag (off by default). All nine require `write:boxes`.
+The hosted API exposes twelve Agent operations to organizations with the
+`agent_api` feature flag (off by default). Each operation requires `write:boxes`.
 Cloud JSON requests have a 100 KB limit.
+
+Fetching each list page refreshes the Box's activity timestamp. Discovery,
+turn history and deletion wait for automatic resume when enabled. A stopped
+Box with automatic resume disabled returns HTTP 409 before the Runner receives the call.
 
 Keep the events subscription open
 while a turn runs to keep the Box active for AutoStop. Disconnecting stops
@@ -32,14 +36,15 @@ unknown outcome. Check the agent or turn state before submitting more work.
 | Purpose | Rust | Python | Node.js | Go |
 |---|---|---|---|---|
 | Namespace | `box.agents()` | `box.agents` | `box.agents` | `box.Agents()` |
-| Agents | `agents.create/get`, `agent.close` | Same | Same | `Create/Get`, `Close` |
+| Agents | `agents.create/get/list/delete`, `agent.close` | Same | Same | `Create/Get/List/Delete`, `Close` |
+| Turn history | `agent.list_turns` | Same | `agent.listTurns` | `agent.ListTurns` |
 | Work | `agent.send/get_turn`, `turn.wait` | Same | `send/getTurn`, `wait` | `Send/GetTurn`, `Wait` |
 | Events | `agent.events`, `turn.events` | Same | Same | `Events` |
 | Interaction | `turn.steer/interrupt`, `agent.requests/respond` | Same | Same | `Steer/Interrupt`, `Requests/Respond` |
 | Read-only state | `agent.state/config/capabilities()`, `turn.state()` | Properties | Properties | `State/Config/Capabilities()` |
 
 Read the agent ID directly with Rust's `agent.id()`, Go's `agent.ID()`, or C's
-`boxlite_agent_id`. Go and C also expose the implementation name.
+`boxlite_agent_id`. Save the ID to reopen the same conversation after a program restart.
 
 Python exposes both async and synchronous handles, including `SimpleBox`,
 `SyncBox` and `SyncSimpleBox`. Node exposes the namespace on native `JsBox`
@@ -47,9 +52,10 @@ and `SimpleBox`. Each SDK retains its error conventions.
 
 ### Failure contract
 
-Rust, Python, Node.js, the CLI, C and Go support the operations listed in
-[OpenCode on a local runtime](#opencode-on-a-local-runtime). Rust and C can also use
-these operations over the Box REST API. Go agent calls use the same C transport.
+Rust, Python, Node.js, C and Go support the operations listed in
+[OpenCode on a local runtime](#opencode-on-a-local-runtime). The
+[CLI commands](#cli-commands) cover creation, inspection and control.
+SDKs using a REST runtime send their calls to the Box REST API.
 
 | SDK | Error behavior |
 |---|---|
@@ -115,6 +121,9 @@ read receives it. Plain `next()` has no per-read cancellation.
 |---|---|
 | `agents.create` | Starts OpenCode's managed service on first use and creates a session. Only `cwd` and `config.model` (`provider/model`) are accepted |
 | `agents.get` | Reads a session by its `ses_…` ID, starting the service again after a Box restart |
+| `agents.list` | Lists root sessions in this Box, most recently updated first. Each summary has an ID, optional title and creation timestamp |
+| `agent.list_turns` | Lists queued user inputs and submissions in the newest 1,000 history messages, newest submission first. Each summary has an ID, creation timestamp, status and the first 120 Unicode code points of the input |
+| `agents.delete` | Permanently deletes the selected OpenCode session and its children. OpenCode interrupts active work and waits for it to become idle before removal. Deleting a missing session returns `NotFound` |
 | `agent.send` | Admits the text with `queue` delivery under a BoxLite-chosen `msg_…` ID. A lost response is retried once with that ID; a second failure is a `Network` error naming the ID to read with `get_turn` |
 | `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input |
 | `turn.wait` | Polls every 500 ms. A timeout, an `unknown` turn, or a completed, cancelled or failed turn without a recorded result returns `InvalidState`; it never interrupts |
@@ -188,6 +197,14 @@ In SDK calls, keep identifiers and message text positional; group optional argum
 | `AgentControlOptions` | close, respond, steer, interrupt | retry key |
 | `AgentWaitOptions` | `turn.wait` | timeout |
 | `AgentEventsOptions` | both `events` methods | cursor |
+| `AgentListOptions` | `agents.list`, `agent.list_turns` | page size, continuation token |
+
+Discovery returns up to 100 records by default. Set a page size from 1 to
+1,000 and pass the returned continuation to the same collection in the same
+Box. An empty collection returns an empty list. The final page omits
+`next_page_token` on the wire. Pages reflect live sessions and turns, so
+submissions, deletion and history eviction can change later pages.
+Open a summary with `agents.get(id)` or `agent.get_turn(id)` to act on it.
 
 Rust/Go accept option structs; Python accepts dataclass instances; Node accepts typed
 objects. Python/Node may omit the options argument. Rust/Go use default/zero-valued
@@ -208,7 +225,7 @@ TypeScript types are exported from the package; Go types use the `Agent` prefix.
 
 These records define SDK data types. The
 [REST design](../contributing/investigations/2026-10-28-agent-rest-api-design.md)
-maps them to nine HTTP operations, including snapshot reads, resumable events,
+describes the initial nine HTTP operations, including snapshot reads, resumable events,
 steering and typed replies. It also defines cached getter behavior and retry
 headers. The Rust REST client forwards create, snapshot, turn, and control calls
 to an existing server. Response config accepts additional fields and validates
@@ -224,7 +241,7 @@ connection without cancelling the turn. Agent writes return redirects as errors
 and make one attempt. A turn result is valid for `wait()` only when its status
 matches a `completed`, `failed`, or `cancelled` turn snapshot. An `unknown`
 turn returns `InvalidState` even when the server includes a result.
-The Runner serves all nine Agent routes. See the
+The Runner serves these routes plus agent discovery, turn history and session deletion. See the
 [Runner request examples](../../apps/runner/README.md#agent-turns-and-event-streams).
 Standalone `boxlite serve` omits Agent route registration.
 
@@ -242,31 +259,30 @@ Go's agent converters read the core's snake_case JSON fields. With `State()`
 and `Events()`, nullable strings become empty strings. A null turn result
 becomes nil, and a zero capability limit remains a pointer to zero.
 
-Use `CreateWithPresence` to pass an explicit empty cwd or config string.
-`ConfigWithPresence()` preserves optional model, reasoning and instructions.
-On an agent or turn, `StateWithPresence()` reads one snapshot and preserves
-nullable fields as pointers. For example, an empty completed answer has
-a non-nil `Result.Text` pointing to `""`.
+Use the ID from the handle to reopen the session in a later process.
 
 ```go
-agent, err := box.Agents().CreateWithPresence(ctx, "opencode",
-    boxlite.AgentCreateOptionsWithPresence{})
+agent, err := box.Agents().Create(ctx, "opencode", boxlite.AgentCreateOptions{})
 if err != nil {
     return err
 }
 id := agent.ID()
 ```
 
-This example uses OpenCode's default configuration. OpenCode rejects explicit
-instructions, including an empty string. The SDK preserves presence for
-adapters that accept the option.
+Go captures the ID when create or get returns. It remains readable after runtime
+shutdown. A nil or zero-value Go agent returns an empty string.
+C callers release the owned UTF-8 string from `boxlite_agent_id` with
+`boxlite_free_string`. A remote ID containing U+0000 fails C-string conversion
+during handle adoption, even if remote creation has already succeeded.
 
-Go captures `ID()` and `Implementation()` on create or get. Both remain
-readable after runtime shutdown. A nil or zero-value agent returns empty strings.
-C callers receive owned UTF-8 from `boxlite_agent_id` and
-`boxlite_agent_implementation` and release each string with `boxlite_free_string`.
-A remote identity containing U+0000 cannot be represented by these C getters.
-Go then returns a local adoption error even if the remote agent already exists.
+Runner preserves field presence according to the Agent wire contract:
+
+| Field | Omitted or null | Explicit value |
+| --- | --- | --- |
+| Creation config `model`, `reasoning`, `instructions` | Use the adapter default | Forward the string, including `""`. OpenCode rejects explicit instructions. |
+| Creation option `cwd` | Omission uses the default. JSON null is invalid. | Forward the supplied directory, including an empty string. |
+| Snapshot `cursor` and `active_turn_id` | Both keys are required. Each can be null. | Preserve each string independently, including `""`. |
+| Event `data` | The key is required. JSON null is a valid payload. | Preserve the JSON value, including zero, false and nested nulls. |
 
 Empty record arrays remain non-nil empty slices. Optional `json.RawMessage` data
 normalizes absent or top-level null to nil; false, zero, empty collections and
@@ -310,10 +326,9 @@ are released, including results already buffered when cancellation wins.
 
 ### Go event streams
 
-Use `EventsWithPresence(ctx, AgentEventsOptionsWithPresence{After: cursor})`
-on an agent or turn to distinguish a live subscription (nil) from an explicitly
-supplied cursor. The adapter decides whether replay is available. Its stream
-preserves `Cursor` and `TurnID` independently, including empty strings.
+Go's `AgentEventsOptions.After` uses the empty string for a live subscription.
+The hosted endpoint distinguishes an omitted cursor from an explicitly empty
+one. The adapter determines whether a supplied cursor supports replay.
 
 Open events before sending work: `agent.Events(ctx, AgentEventsOptions{})` waits
 for native `on_open`. Opening errors return a nil stream. The opening context
@@ -384,8 +399,8 @@ returns `InvalidArgument`.
 
 | Purpose | C entry points |
 |---|---|
-| Agents | `boxlite_agents_create`, `boxlite_agents_get`, `boxlite_agent_close` |
-| Work | `boxlite_agent_send`, `boxlite_agent_get_turn`, `boxlite_agent_turn_wait` |
+| Agents | `boxlite_agents_create`, `boxlite_agents_get`, `boxlite_agents_list`, `boxlite_agents_delete`, `boxlite_agent_close` |
+| Work | `boxlite_agent_send`, `boxlite_agent_get_turn`, `boxlite_agent_list_turns`, `boxlite_agent_turn_wait` |
 | Events | `boxlite_agent_events`, `boxlite_agent_turn_events` |
 | Interaction | `boxlite_agent_turn_steer`, `boxlite_agent_turn_interrupt`, `boxlite_agent_requests`, `boxlite_agent_respond` |
 | Getters | `boxlite_agent_state/config/capabilities`, `boxlite_agent_turn_state` |

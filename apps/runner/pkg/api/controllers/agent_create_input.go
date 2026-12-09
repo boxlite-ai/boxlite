@@ -52,6 +52,8 @@ func readAgentConfig(raw json.RawMessage) (boxlite.AgentConfigWithPresence, erro
 	if err != nil {
 		return config, err
 	}
+	// AgentConfigInput treats null like omission. An empty string is an explicit
+	// configuration value and must reach the adapter for validation.
 	for key, dest := range map[string]**string{"model": &config.Model, "reasoning": &config.Reasoning, "instructions": &config.Instructions} {
 		if value := fields[key]; value != nil && json.Unmarshal(value, dest) != nil {
 			return config, fmt.Errorf("%s must be a string or null", key)

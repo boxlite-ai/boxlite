@@ -410,6 +410,15 @@ impl ApiClient {
         if let Some(key) = key {
             builder = builder.header("Idempotency-Key", key);
         }
+        self.agent_no_content(builder).await
+    }
+
+    pub(crate) async fn delete_agent(&self, path: &str) -> BoxliteResult<()> {
+        self.agent_no_content(self.agent_writes.delete(self.url(path)))
+            .await
+    }
+
+    async fn agent_no_content(&self, builder: RequestBuilder) -> BoxliteResult<()> {
         let builder = self.authorize(builder).await?;
         let mut response = builder.send().await.map_err(transport_error)?;
         let status = response.status();

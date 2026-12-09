@@ -25,10 +25,10 @@ type AgentCreateOptions struct {
 	IdempotencyKey string
 }
 
-// AgentCreateOptionsWithPresence distinguishes an omitted cwd from an empty cwd.
-type AgentCreateOptionsWithPresence struct {
+// agentCreateOptionsWithPresence distinguishes an omitted cwd from an empty cwd.
+type agentCreateOptionsWithPresence struct {
 	Cwd            *string
-	Config         AgentConfigWithPresence
+	Config         agentConfigWithPresence
 	IdempotencyKey string
 }
 
@@ -146,8 +146,8 @@ type AgentResult struct {
 	Error     string
 }
 
-// AgentResultWithPresence retains nullable result fields.
-type AgentResultWithPresence struct {
+// agentResultWithPresence retains nullable result fields.
+type agentResultWithPresence struct {
 	TurnID    string
 	Status    AgentTurnStatus
 	Outcome   *AgentOutcome
@@ -168,8 +168,8 @@ type AgentState struct {
 	Steering      []AgentSteeringReceipt
 }
 
-// AgentStateWithPresence retains the cursor and active turn ID independently.
-type AgentStateWithPresence struct {
+// agentStateWithPresence retains the cursor and active turn ID independently.
+type agentStateWithPresence struct {
 	ID            string
 	Status        AgentStatus
 	Cursor        *string
@@ -189,13 +189,13 @@ type AgentTurnState struct {
 	Steering []AgentSteeringReceipt
 }
 
-// AgentTurnStateWithPresence retains nullable cursor and result fields.
-type AgentTurnStateWithPresence struct {
+// agentTurnStateWithPresence retains nullable cursor and result fields.
+type agentTurnStateWithPresence struct {
 	ID       string
 	AgentID  string
 	Status   AgentTurnStatus
 	Cursor   *string
-	Result   *AgentResultWithPresence
+	Result   *agentResultWithPresence
 	Requests []AgentRequest
 	Steering []AgentSteeringReceipt
 }
@@ -217,8 +217,8 @@ type AgentEvent struct {
 	Data    json.RawMessage
 }
 
-// AgentEventWithPresence retains nullable cursor and turn ID fields.
-type AgentEventWithPresence struct {
+// agentEventWithPresence retains nullable cursor and turn ID fields.
+type agentEventWithPresence struct {
 	Cursor  *string
 	AgentID string
 	TurnID  *string
@@ -226,12 +226,12 @@ type AgentEventWithPresence struct {
 	Data    json.RawMessage
 }
 
-// AgentEventsOptionsWithPresence distinguishes live events (nil) from an explicit cursor.
-type AgentEventsOptionsWithPresence struct{ After *string }
+// agentEventsOptionsWithPresence distinguishes live events (nil) from an explicit cursor.
+type agentEventsOptionsWithPresence struct{ After *string }
 
-// AgentEventStreamWithPresence reads one subscription and preserves nullable event fields.
-type AgentEventStreamWithPresence interface {
-	Next(context.Context) (*AgentEventWithPresence, error)
+// agentEventStreamWithPresence reads one subscription and preserves nullable event fields.
+type agentEventStreamWithPresence interface {
+	Next(context.Context) (*agentEventWithPresence, error)
 	Close() error
 }
 
@@ -246,6 +246,35 @@ type Agents struct {
 	mu     sync.Mutex
 	box    *Box
 	native *agentNamespace
+}
+
+// AgentListOptions selects a page. Zero size and an empty token request the first page with the adapter default.
+type AgentListOptions struct {
+	PageSize  uint32
+	PageToken string
+}
+
+type AgentSummary struct {
+	ID        string    `json:"id"`
+	Title     *string   `json:"title"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type AgentListPage struct {
+	Agents        []AgentSummary `json:"agents"`
+	NextPageToken string         `json:"next_page_token,omitempty"`
+}
+
+type AgentTurnSummary struct {
+	ID           string          `json:"id"`
+	InputPreview string          `json:"input_preview"`
+	CreatedAt    time.Time       `json:"created_at"`
+	Status       AgentTurnStatus `json:"status"`
+}
+
+type AgentTurnListPage struct {
+	Turns         []AgentTurnSummary `json:"turns"`
+	NextPageToken string             `json:"next_page_token,omitempty"`
 }
 
 // Agent represents an agent session. Pass the *Agent returned by the SDK.
@@ -264,8 +293,8 @@ func (a *Agent) ID() string {
 	return a.id
 }
 
-// Implementation returns the adapter name captured with the session ID.
-func (a *Agent) Implementation() string {
+// adapterName returns the adapter name captured with the session ID.
+func (a *Agent) adapterName() string {
 	if a == nil {
 		return ""
 	}

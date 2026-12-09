@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
-import { applyDecorators, Get, Post, type RawBodyRequest } from '@nestjs/common'
+import { applyDecorators, Delete, Get, Post, type RawBodyRequest } from '@nestjs/common'
 import { RequireFlagsEnabled } from '@openfeature/nestjs-sdk'
 import type { NextFunction, Request, Response } from 'express'
 import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
@@ -11,10 +11,10 @@ import { FeatureFlags } from '../common/constants/feature-flags'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 
-export function AgentRoute(suffix: string, action?: AuditAction) {
+export function AgentRoute(route: typeof Get | typeof Post | typeof Delete, suffix: string, action?: AuditAction) {
   const path = `:boxId/agents${suffix}`
   return applyDecorators(
-    action ? Post(path) : Get(path),
+    route(path),
     RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES]),
     RequireFlagsEnabled({ flags: [{ flagKey: FeatureFlags.AGENT_API, defaultValue: false }] }),
     ...(action
@@ -78,7 +78,9 @@ export function createAgentProxy() {
         }
         const requestId = res.getHeader('X-Request-Id') ?? req.get('X-Request-Id')
         const message =
-          req.method === 'POST' ? 'Runner unavailable; operation outcome is unknown' : 'Runner unavailable'
+          req.method === 'POST' || req.method === 'DELETE'
+            ? 'Runner unavailable; operation outcome is unknown'
+            : 'Runner unavailable'
         res.status(503).json({
           error: { type: 'UpstreamUnavailableError', code: 'upstream_unavailable', message, request_id: requestId },
         })

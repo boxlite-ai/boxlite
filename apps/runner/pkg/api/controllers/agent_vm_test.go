@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -317,4 +318,133 @@ func (vm *agentTestVM) createAgent(t *testing.T, ctx context.Context) (string, s
 		t.Fatalf("get agent: HTTP %d resource=%+v decode=%v", get.StatusCode, observed, err)
 	}
 	return resource.ID, location
+}
+
+// Seed a native child to verify root discovery and recursive deletion via Runner.
+func (vm *agentTestVM) createNativeChild(t *testing.T, ctx context.Context, parentID string) string {
+	t.Helper()
+	password, err := vm.box.Exec(ctx, "/usr/local/bin/opencode", "service", "get", "password")
+	if err != nil || password.ExitCode != 0 {
+		t.Fatalf("read fixture service credential: %v", err)
+	}
+	network, err := vm.box.Network()
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		tunnel, err := network.Tunnel(ctx, &net.TCPAddr{Port: 47096}, boxlite.DefaultTunnelOptions())
+		if err != nil {
+			return nil, err
+		}
+		defer tunnel.Close()
+		return tunnel.Connect(ctx)
+	}}
+	defer transport.CloseIdleConnections()
+	body, err := json.Marshal(map[string]any{"parentID": parentID, "model": map[string]string{"providerID": "fake", "id": "fake-model"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/api/session", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.SetBasicAuth("opencode", strings.TrimSpace(password.Stdout))
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var child struct{ Data struct{ ID, ParentID string } }
+	if err := json.NewDecoder(resp.Body).Decode(&child); err != nil || resp.StatusCode/100 != 2 || child.Data.ParentID != parentID || child.Data.ID == "" {
+		t.Fatalf("native child: HTTP %d, decode %v", resp.StatusCode, err)
+	}
+	return child.Data.ID
+}
+
+func TestAgentVMLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	vm := newAgentTestVM(t, ctx)
+	defer vm.releaseModel()
+	call := func(method, path, input string, status int, value any) {
+		t.Helper()
+		response, err := vm.request(ctx, method, path, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		if err != nil || response.StatusCode != status {
+			t.Fatalf("%s %s: %d %s %v", method, path, response.StatusCode, body, err)
+		}
+		if value != nil {
+			if err := json.Unmarshal(body, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	otherID, otherPath := vm.createAgent(t, ctx)
+	childPath := vm.collection + "/" + vm.createNativeChild(t, ctx, otherID)
+	var first, second boxlite.AgentListPage
+	call("GET", vm.collection+"?pageSize=1", "", 200, &first)
+	if len(first.Agents) != 1 || first.NextPageToken == "" {
+		t.Fatalf("first page: %+v", first)
+	}
+	call("GET", vm.collection+"?pageSize=1&pageToken="+url.QueryEscape(first.NextPageToken), "", 200, &second)
+	if len(second.Agents) != 1 || second.NextPageToken != "" {
+		t.Fatalf("second page: %+v", second)
+	}
+	ids := map[string]bool{first.Agents[0].ID: true, second.Agents[0].ID: true}
+	if !ids[vm.agentID] || !ids[otherID] {
+		t.Fatalf("listed agents: %v", ids)
+	}
+	var running, queued, toDelete, childTurn struct{ ID string }
+	call("POST", vm.agentPath+"/turns", `{"text":"wait-for-observer"}`, 201, &running)
+	select {
+	case <-vm.waiting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	call("POST", vm.agentPath+"/turns", `{"text":"second input"}`, 201, &queued)
+	var turns boxlite.AgentTurnListPage
+	call("GET", vm.agentPath+"/turns?pageSize=1", "", 200, &turns)
+	if len(turns.Turns) != 1 || turns.Turns[0].ID != queued.ID || turns.Turns[0].InputPreview != "second input" || turns.Turns[0].Status != boxlite.AgentTurnQueued || turns.NextPageToken == "" {
+		t.Fatalf("queued page: %+v", turns)
+	}
+	waitStatus := func(path, status string) {
+		t.Helper()
+		for {
+			var state struct{ Status string }
+			call("GET", path, "", 200, &state)
+			if state.Status == status {
+				return
+			}
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+	}
+	call("POST", otherPath+"/turns", `{"text":"wait-for-observer"}`, 201, &toDelete)
+	waitStatus(otherPath+"/turns/"+toDelete.ID, "running")
+	call("POST", childPath+"/turns", `{"text":"wait-for-observer"}`, 201, &childTurn)
+	waitStatus(childPath+"/turns/"+childTurn.ID, "running")
+	call("DELETE", otherPath, "", 204, nil)
+	call("GET", otherPath, "", 404, nil)
+	call("GET", childPath, "", 404, nil)
+	vm.releaseModel()
+	waitStatus(vm.agentPath+"/turns/"+queued.ID, "completed")
+	var older boxlite.AgentTurnListPage
+	call("GET", vm.agentPath+"/turns?pageSize=1&pageToken="+url.QueryEscape(turns.NextPageToken), "", 200, &older)
+	if len(older.Turns) != 1 || older.Turns[0].ID != running.ID || older.NextPageToken != "" {
+		t.Fatalf("page after delivery: %+v", older)
+	}
+	call("DELETE", vm.agentPath, "", 204, nil)
+	var empty boxlite.AgentListPage
+	call("GET", vm.collection, "", 200, &empty)
+	if empty.Agents == nil || len(empty.Agents) != 0 {
+		t.Fatalf("after delete: %+v", empty)
+	}
 }
