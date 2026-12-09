@@ -329,19 +329,19 @@ for mounts and `custom-kernel` when reopening a Box that uses a custom kernel:
 
 ```bash
 export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
-boxlite mount add dev --source /srv/projects/demo --box-path /workspace --read-only
-boxlite mount add dev --volume data --target /data
+boxlite mount add dev --type bind --source /srv/projects/demo --box-path /workspace --read-only
+boxlite mount add dev --type volume --source data --target /data
 boxlite mount ls dev
 boxlite mount inspect dev --box-path /workspace --format json
 boxlite mount rm dev --box-path /workspace
 ```
 
 None of these commands starts a stopped Box, and `mount` appears in help only with
-`native-vmm` enabled. `--volume` names a local volume by id or name, and `--sub-path`
-mounts one existing directory of it instead of the whole volume, for example
-`boxlite mount add dev --volume data --sub-path team/backend --target /work`.
+`native-vmm` enabled. `--type volume` takes a local volume by id or name in `--source`,
+and `--sub-path` mounts one existing directory of it instead of the whole volume, for
+example `boxlite mount add dev --type volume --source data --sub-path team/backend --target /work`.
 A volume mounts at one target of a Box, so remove the mount at `/data` first.
-With `--url`, `--source` names a directory on the server host and `--volume` a
+With `--url`, `--type bind` names a directory on the server host and `--type volume` a
 volume in the server's local volume store.
 See the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount) for flags,
 mount states and errors.

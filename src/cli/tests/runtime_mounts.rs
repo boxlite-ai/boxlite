@@ -128,6 +128,8 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
         "mount",
         "add",
         &id,
+        "--type",
+        "bind",
         "--source",
         source.to_str().unwrap(),
         "--box-path",
@@ -157,7 +159,9 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
     let added = output(
         &home.path,
         None,
-        &["mount", "add", &id, "--volume", "data", "--target", "/data"],
+        &[
+            "mount", "add", &id, "--type", "volume", "--source", "data", "--target", "/data",
+        ],
     )
     .await;
     let added = String::from_utf8(added).unwrap();
@@ -242,7 +246,9 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
     let added = output(
         &home_path,
         remote,
-        &["mount", "add", &id, "--volume", "data", "--target", "/data"],
+        &[
+            "mount", "add", &id, "--type", "volume", "--source", "data", "--target", "/data",
+        ],
     )
     .await;
     let added = String::from_utf8(added).unwrap();

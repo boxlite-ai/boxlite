@@ -1274,19 +1274,19 @@ completion until opted in.
 
 ```bash
 export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
-boxlite mount add mybox --source /srv/project --box-path /work --read-only
-boxlite mount add mybox --volume data --box-path /data
+boxlite mount add mybox --type bind --source /srv/project --box-path /work --read-only
+boxlite mount add mybox --type volume --source data --box-path /data
 boxlite mount ls mybox --format json
 boxlite mount inspect mybox --box-path /work --format json
 boxlite mount rm mybox --box-path /work
 ```
 
-`add` requires exactly one of `--source HOST_DIR` or `--volume VOLUME` and a
-`--target CONTAINER_PATH` (`--box-path` is also accepted). A volume selector accepts a local volume's ID or
-name. Both sources together, or neither, fail during argument parsing.
-`--sub-path SUB_PATH` mounts one directory of `--volume` instead of the whole
-volume. It needs `--volume`, so `--source` with `--sub-path` fails during
-argument parsing. The directory must be relative and contain neither `..` nor a
+`add` requires `--type TYPE`, `--source SOURCE` and a `--target CONTAINER_PATH`
+(`--box-path` is also accepted). `--type volume` takes a local volume's ID or name
+in `--source`; `--type bind` takes a host directory. `--sub-path SUB_PATH` mounts
+one directory of the volume instead of the whole volume. It needs `--type volume`,
+so `--type bind` with `--sub-path` fails before the mount is requested. The directory
+must be relative and contain neither `..` nor a
 symbolic link; a malformed one fails with `InvalidArgument`. A missing directory
 fails with `NotFound`, a symbolic link or a non-directory component with
 `InvalidArgument`, and any other filesystem error, such as an unreadable
@@ -1297,7 +1297,7 @@ of its directories in place of the whole-volume mount:
 ```bash
 boxlite exec mybox -- mkdir -p /data/team/backend
 boxlite mount rm mybox --box-path /data
-boxlite mount add mybox --volume data --sub-path team/backend --target /backend
+boxlite mount add mybox --type volume --source data --sub-path team/backend --target /backend
 ```
 
 Mounts are writable by default; `--read-only` denies writes. `rm` and `inspect`
