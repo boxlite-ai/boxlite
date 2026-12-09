@@ -173,12 +173,22 @@ describe('JobService.updateRunnerJobStatus', () => {
       resourceId: 'box-2',
     }
     const tracer = tracerProvider.getTracer('job-status-test')
-    const requestContexts = [first, second].map((job, index) => {
-      const span = tracer.startSpan(`box.create_${index + 1}`)
+    // The saved (job.traceContext) and the request (caller) traces must use
+    // different trace IDs: a regression that forwards the caller's context
+    // instead of restoring the saved one would otherwise still pass.
+    const savedContexts = [first, second].map((_job, index) => {
+      const span = tracer.startSpan(`saved_job_${index + 1}`)
+      const savedContext = trace.setSpan(ROOT_CONTEXT, span)
+      return { savedContext, savedTraceId: span.spanContext().traceId }
+    })
+    first.traceContext = {}
+    propagation.inject(savedContexts[0].savedContext, first.traceContext)
+    second.traceContext = {}
+    propagation.inject(savedContexts[1].savedContext, second.traceContext)
+    const requestContexts = [first, second].map((_job, index) => {
+      const span = tracer.startSpan(`status_request_${index + 1}`)
       const requestContext = trace.setSpan(ROOT_CONTEXT, span)
-      job.traceContext = {}
-      propagation.inject(requestContext, job.traceContext)
-      return { requestContext, traceId: span.spanContext().traceId }
+      return { requestContext, requestTraceId: span.spanContext().traceId }
     })
     const completionTraceIds = new Map<string, string | undefined>()
     const { service, jobStateHandlerService } = makeService([first, second], null)
@@ -194,13 +204,16 @@ describe('JobService.updateRunnerJobStatus', () => {
       ),
     )
 
+    // The completion handlers observed exactly the saved job trace IDs —
+    // never the caller's request traces.
     expect(completionTraceIds).toEqual(
       new Map([
-        [first.id, requestContexts[0].traceId],
-        [second.id, requestContexts[1].traceId],
+        [first.id, savedContexts[0].savedTraceId],
+        [second.id, savedContexts[1].savedTraceId],
       ]),
     )
-    expect(requestContexts[0].traceId).not.toBe(requestContexts[1].traceId)
+    expect(savedContexts[0].savedTraceId).not.toBe(requestContexts[0].requestTraceId)
+    expect(savedContexts[1].savedTraceId).not.toBe(requestContexts[1].requestTraceId)
   })
 
   it('hides a job owned by another runner as NotFound', async () => {
@@ -248,10 +261,19 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(conflict.jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
   })
 
+  const disableBatching = (): (() => void) => {
+    const previous = process.env.JOB_STATUS_BATCH_FLUSH_ENABLED
+    process.env.JOB_STATUS_BATCH_FLUSH_ENABLED = 'false'
+    return () => {
+      if (previous === undefined) delete process.env.JOB_STATUS_BATCH_FLUSH_ENABLED
+      else process.env.JOB_STATUS_BATCH_FLUSH_ENABLED = previous
+    }
+  }
+
   it('still flushes one update per statement when JOB_STATUS_BATCH_FLUSH_ENABLED is false', async () => {
     const storedJob = makeJob(JobStatus.IN_PROGRESS)
     const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
-    process.env.JOB_STATUS_BATCH_FLUSH_ENABLED = 'false'
+    const restoreEnv = disableBatching()
     try {
       const { jobRepository, jobStateHandlerService, service } = makeService([returnedRow], storedJob)
 
@@ -263,26 +285,31 @@ describe('JobService.updateRunnerJobStatus', () => {
       expect(JSON.parse(params[0])).toHaveLength(1)
       expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(updated)
     } finally {
-      delete process.env.JOB_STATUS_BATCH_FLUSH_ENABLED
+      restoreEnv()
     }
   })
 
-  it('runs one statement per concurrent update when batching is disabled', async () => {
-    process.env.JOB_STATUS_BATCH_FLUSH_ENABLED = 'false'
+  it('runs one statement per concurrent update when batching is disabled, without a shared gate', async () => {
+    const restoreEnv = disableBatching()
     try {
       const { jobRepository, service } = makeService([], null)
+      // Hold the first statement open: the second must start while it is still
+      // pending, proving the kill switch bypasses any shared serialization.
+      let releaseFirst!: (value: [Job[], number]) => void
+      const firstQuery = new Promise<[Job[], number]>((resolve) => (releaseFirst = resolve))
+      const readyRow = { ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS, version: 2 }
       jobRepository.query
-        .mockResolvedValueOnce([[{ ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS }], 1])
-        .mockResolvedValueOnce([[{ ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS }], 1])
+        .mockImplementationOnce(() => firstQuery)
+        .mockImplementationOnce(() => Promise.resolve([[readyRow], 1]))
 
-      await Promise.all([
-        updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS),
-        updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS),
-      ])
+      const first = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS)
+      const second = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS)
 
       expect(jobRepository.query).toHaveBeenCalledTimes(2)
+      releaseFirst([[readyRow as unknown as Job], 1])
+      await Promise.all([first, second])
     } finally {
-      delete process.env.JOB_STATUS_BATCH_FLUSH_ENABLED
+      restoreEnv()
     }
   })
 
@@ -526,16 +553,19 @@ describe('JobService.updateRunnerJobStatus', () => {
     }
   })
 
-  it('strips NUL code points so one invalid value cannot fail the batch', async () => {
+  it('strips NUL code points and lone surrogates so one invalid value cannot fail the batch', async () => {
     const returnedRow = { ...makeJob(JobStatus.FAILED), status: JobStatus.FAILED, version: 2 }
     const { jobRepository, service } = makeService([returnedRow], null)
 
     await expect(
-      updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.FAILED, 'boom\0', '{"a":"x\0y"}'),
+      updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.FAILED, 'boom\0\ud800', '{"a":"x\0y\udfff"}'),
     ).resolves.toMatchObject({ status: JobStatus.FAILED })
 
     const [, params] = jobRepository.query.mock.calls[0]
-    expect(JSON.parse(params[0])[0]).toMatchObject({ errorMessage: 'boom', resultMetadata: '{"a":"xy"}' })
+    // \ud800/\udfff are unpaired surrogates: JSON.stringify would emit them as
+    // escapes that PostgreSQL jsonb rejects — toWellFormed() turns them into
+    // U+FFFD replacement characters.
+    expect(JSON.parse(params[0])[0]).toMatchObject({ errorMessage: 'boom\ufffd', resultMetadata: '{"a":"xy\ufffd"}' })
   })
 
   it('classifies every unmatched job with one read instead of one per row', async () => {

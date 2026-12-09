@@ -372,14 +372,20 @@ export class JobService implements OnModuleDestroy {
     // PostgreSQL stores canonical lowercase UUIDs; normalizing keeps the
     // pending map, the batch input and the RETURNING matches in one casing.
     const jobId = rawJobId.toLowerCase()
-    // PostgreSQL jsonb rejects NUL code points, and one invalid value would
-    // fail the whole batch statement, so strip them on entry.
+    // PostgreSQL jsonb rejects NUL code points and lone UTF-16 surrogates, and
+    // one invalid value would fail the whole batch statement, so normalize
+    // both text fields to well-formed Unicode and strip NULs on entry.
+    const sanitize = (value: string): string =>
+      value
+        .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '�')
+        .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '�')
+        .replace(/\0/g, '')
     const update: RunnerStatusUpdate = {
       jobId,
       runnerId,
       status,
-      errorMessage: errorMessage?.replace(/\0/g, ''),
-      resultMetadata: resultMetadata?.replace(/\0/g, ''),
+      errorMessage: errorMessage === undefined ? undefined : sanitize(errorMessage),
+      resultMetadata: resultMetadata === undefined ? undefined : sanitize(resultMetadata),
     }
 
     if (!this.batchFlushEnabled) {
@@ -457,18 +463,22 @@ export class JobService implements OnModuleDestroy {
   // One statement carries at most one row per job: a contiguous leading prefix
   // of identical-payload (same runner) retries joins that row's waiters, while
   // everything after the first differing entry stays queued in arrival order
-  // so sequential transitions apply in order across flushes.
+  // so sequential transitions apply in order across flushes. Jobs whose
+  // updates were not served this round rotate to the tail so a backlog on
+  // early jobs cannot starve later ones.
   private takeRunnerStatusBatch(): { rows: RunnerStatusUpdate[]; waiters: PendingRunnerStatusUpdate[] } {
     const rows: RunnerStatusUpdate[] = []
     const waiters: PendingRunnerStatusUpdate[] = []
-    for (const [jobId, queued] of this.pendingRunnerStatusUpdates) {
+    // Snapshot the entries: re-queuing a remainder below mutates the map, and
+    // a delete+re-insert would be revisited by live iteration.
+    for (const [jobId, queued] of [...this.pendingRunnerStatusUpdates]) {
       if (rows.length >= JOB_STATUS_BATCH_MAX_SIZE) break
       let split = 1
       while (split < queued.length && sameRunnerStatusPayload(queued[split], queued[0])) split += 1
       const joined = queued.slice(0, split)
       const remaining = queued.slice(split)
+      this.pendingRunnerStatusUpdates.delete(jobId)
       if (remaining.length > 0) this.pendingRunnerStatusUpdates.set(jobId, remaining)
-      else this.pendingRunnerStatusUpdates.delete(jobId)
       rows.push(queued[0])
       waiters.push(...joined)
     }
@@ -495,6 +505,12 @@ export class JobService implements OnModuleDestroy {
       now,
     }))
     let updatedRows: Job[]
+    // A locked job row blocks this whole statement until the lock frees.
+    // Job-row writers are all short-lived transactions (this flush, the
+    // completion follow-up update, and the single-job internal update), so the
+    // stall is bounded to their duration; if a long-held job-row lock ever
+    // shows up in practice, isolate locked rows with a FOR UPDATE SKIP LOCKED
+    // pre-selection inside a transaction and leave their waiters queued.
     try {
       ;[updatedRows] = (await this.jobRepository.query(
         `WITH input AS (
