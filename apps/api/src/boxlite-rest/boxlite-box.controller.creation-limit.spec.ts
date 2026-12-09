@@ -165,7 +165,7 @@ describe('BoxliteBoxController creation limit', () => {
     }
     const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
     boxService.create.mockResolvedValue(creatingBox)
-    boxStateWaiter.waitForStarted.mockImplementation(async (_id, _org, _timeout, _onStarted, signal) => {
+    boxStateWaiter.waitForStarted.mockImplementation(async (_id, _org, _timeout, _onStarted, _snapshot, signal) => {
       await new Promise((_, reject) =>
         signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), {
           once: true,
@@ -177,7 +177,11 @@ describe('BoxliteBoxController creation limit', () => {
       controller.createBox(authContext as never, { image: 'boxlite/base' } as never, Context.user()),
     ).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
     expect(speculativeAdmission.reject).toHaveBeenCalledWith(creatingBox, failure)
-    expect(boxStateWaiter.waitForStarted.mock.calls[0][4].aborted).toBe(true)
+    // The speculative wait gets the same create snapshot as the plain path, so
+    // the abort signal follows it instead of occupying its slot.
+    const [, , , , snapshot, signal] = boxStateWaiter.waitForStarted.mock.calls[0]
+    expect(snapshot).toEqual({ id: creatingBox.id, state: BoxState.CREATING, errorReason: undefined })
+    expect(signal.aborted).toBe(true)
   })
 
   it('skips deferred admission for a warm-pool claim persisted as admitted', async () => {
