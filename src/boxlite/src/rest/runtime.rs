@@ -347,6 +347,11 @@ impl<S> crate::CreateBoxOptions<S> {
     /// types (`CreateBoxRequest::from_options`), in `boxlite serve`
     /// (`src/cli/src/commands/serve/types.rs`), and in the spec.
     fn sanitize_remote(&self) -> BoxliteResult<()> {
+        if self.max_memory_mib.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "online memory resize requires the local native VMM".into(),
+            ));
+        }
         // The server validates CPU quota support on its execution host.
         self.cpu_count()?;
         self.advanced.validate_privileged_capability_conflict()?;
@@ -2657,6 +2662,51 @@ mod tests {
 
         assert!(matches!(error, BoxliteError::Unsupported(_)));
         assert!(error.to_string().contains("local runtime"));
+    }
+
+    #[tokio::test]
+    async fn create_rejects_max_memory_mib_in_rest_mode() {
+        let options = BoxliteRestOptions::new("http://localhost:1");
+        let runtime = RestRuntime::new(&options).expect("failed to create REST runtime");
+        let box_options = BoxOptions {
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
+            .await
+            .err()
+            .expect("REST max_memory_mib must be rejected before network I/O");
+
+        assert!(matches!(error, BoxliteError::Unsupported(_)));
+        assert!(error.to_string().contains("local native VMM"));
+    }
+
+    #[tokio::test]
+    async fn get_or_create_rejects_max_memory_mib_in_rest_mode() {
+        let options = BoxliteRestOptions::new("http://localhost:1");
+        let runtime = RestRuntime::new(&options).expect("failed to create REST runtime");
+        let box_options = BoxOptions {
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        let entries = box_options.into_entries();
+
+        let sanitize_err = entries
+            .sanitize_remote()
+            .expect_err("sanitize_remote must reject max_memory_mib");
+        assert!(matches!(sanitize_err, BoxliteError::Unsupported(_)));
+
+        let error = RuntimeBackend::get_or_create(&runtime, entries, Some("resize".to_string()))
+            .await
+            .err()
+            .expect("REST get_or_create must reject max_memory_mib before lookup");
+
+        assert!(
+            matches!(error, BoxliteError::Unsupported(_)),
+            "expected Unsupported, got: {error:?}"
+        );
+        assert!(error.to_string().contains("local native VMM"));
     }
 
     fn images_on(port: u16) -> crate::runtime::ImageHandle {

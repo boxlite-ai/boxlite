@@ -854,8 +854,10 @@ async fn memory_resize_enforces_address_space_limit_during_growth() {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: `limit` is a valid, stack-allocated `libc::rlimit` struct for `RLIMIT_AS`.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) }, 0);
     limit.rlim_cur = (4 << 30).min(limit.rlim_max);
+    // SAFETY: `limit` was populated by `getrlimit` and clamps `rlim_cur` to `rlim_max`.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
 
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
@@ -902,10 +904,14 @@ async fn memory_resize_enforces_address_space_limit_during_growth() {
     })
     .catch_unwind()
     .await;
-    runtime.remove(bx.id().as_str(), true).await.unwrap();
+    let cleanup = runtime.remove(bx.id().as_str(), true).await;
     if let Err(panic) = scenario {
+        if let Err(error) = cleanup {
+            eprintln!("box cleanup failed: {error}");
+        }
         std::panic::resume_unwind(panic);
     }
+    cleanup.unwrap();
 }
 
 #[tokio::test]
@@ -944,7 +950,7 @@ async fn memory_resize_preserves_runtime_mounts_across_restart() {
 
         let mount = bx
             .mount()
-            .add(boxlite::MountRequest {
+            .add(boxlite::MountOptions {
                 source: source.path().to_owned(),
                 target: "/resize-mount".into(),
                 read_only: true,
@@ -1009,11 +1015,9 @@ async fn online_memory_resize_preserves_workload_limit_and_restores_completed_ta
         .catch_unwind()
         .await;
     if let Err(panic) = scenario {
-        let cleanup = native_runtime(&home).remove(&box_id, true).await;
-        assert!(
-            cleanup.is_ok(),
-            "cleanup failed after scenario failure: {cleanup:?}"
-        );
+        if let Err(error) = native_runtime(&home).remove(&box_id, true).await {
+            eprintln!("cleanup failed after scenario failure: {error}");
+        }
         std::panic::resume_unwind(panic);
     }
 }
@@ -1043,6 +1047,10 @@ async fn exercise_native_memory_resize(
         512 << 20
     );
     assert_eq!(grown.completed_mib, 1024);
+    assert_eq!(
+        shell_output(&bx, read_workload_limit).await.trim(),
+        workload_limit
+    );
 
     let pin_hotplug_page = r#"
 import ctypes, mmap, os, struct, time
@@ -1127,7 +1135,7 @@ assert os.read(reader, page)[0] == ord('x')
     // Keep a writer active across the shrink and verify all data written.
     let writer = bx.exec(boxlite::BoxCommand::new("sh").args([
         "-c",
-        "set -e; dd if=/dev/zero of=/resize-io bs=1M count=8; while ! test -f /tmp/io-finish; do dd if=/dev/zero of=/resize-io bs=1M count=1 conv=notrunc; touch /tmp/io-ready; sleep 0.1; done; sync",
+        "set -e; tr '\\0' 'B' < /dev/zero | head -c 1048576 > /tmp/io-block; tr '\\0' 'A' < /dev/zero | head -c 8388608 > /resize-io; while ! test -f /tmp/io-finish; do dd if=/tmp/io-block of=/resize-io bs=1M count=1 conv=notrunc; touch /tmp/io-ready; sleep 0.1; done; sync",
     ])).await.unwrap();
     shell_output(
         &bx,
@@ -1158,7 +1166,7 @@ assert os.read(reader, page)[0] == ord('x')
     assert_eq!(mapped_hotplug_mib(home, &bx).await, 0);
     shell_output(&bx, "touch /tmp/io-finish").await;
     assert_eq!(writer.wait().await.unwrap().exit_code, 0);
-    shell_output(&bx, "size=$(wc -c </resize-io); test \"$size\" -eq 8388608; test \"$(sha256sum /resize-io | cut -d' ' -f1)\" = \"$(head -c \"$size\" /dev/zero | sha256sum | cut -d' ' -f1)\"").await;
+    shell_output(&bx, "size=$(wc -c </resize-io); test \"$size\" -eq 8388608 && test \"$(sha256sum /resize-io | cut -d' ' -f1)\" = \"$({ tr '\\0' 'B' < /dev/zero | head -c 1048576; tr '\\0' 'A' < /dev/zero | head -c 7340032; } | sha256sum | cut -d' ' -f1)\"").await;
     assert_eq!(
         shell_output(&bx, read_workload_limit).await.trim(),
         workload_limit
