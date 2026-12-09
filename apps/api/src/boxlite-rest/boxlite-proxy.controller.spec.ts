@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { billingAdmission } from '../box/services/billing-admission'
 import { EventEmitter } from 'node:events'
 import { ForbiddenException, HttpStatus, Logger, NotFoundException, RequestMethod } from '@nestjs/common'
 import { HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants'
@@ -33,6 +34,7 @@ function makeHarness() {
   const boxService = {
     findOneByIdOrName: jest.fn().mockResolvedValue({
       id: 'box-uuid',
+      organizationId: 'org-1',
       runnerId: 'runner-1',
       autoResume: true,
       state: 'started',
@@ -61,6 +63,75 @@ function makeHarness() {
 }
 
 describe('BoxliteProxyController', () => {
+  afterEach(() => billingAdmission.replace([]))
+
+  it.each(['started', 'stopped'])('declines guest work on a %s Box before activity or dispatch', async (state) => {
+    const { controller, boxService, autoResume, proxyHandler } = makeHarness()
+    billingAdmission.replace(['org-1'])
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box',
+      organizationId: 'org-1',
+      runnerId: 'runner',
+      state,
+      autoResume: true,
+    })
+    const response = new EventEmitter()
+    await expect(
+      controller.proxyExec(activeAuth as never, 'box', { method: 'POST' } as never, response as never, jest.fn()),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      },
+    })
+    expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+    expect(autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
+  it('refuses a file request whose readiness may have started the Box as not retryable', async () => {
+    const { controller, autoResume, proxyHandler } = makeHarness()
+    autoResume.ensureReady.mockImplementationOnce(async () => billingAdmission.replace(['org-1']))
+
+    const request = { method: 'GET', url: '/files' }
+    const error = await controller
+      .proxyFiles(activeAuth as never, 'box', request as never, {} as never, jest.fn())
+      .catch((error: unknown) => error)
+    expect(error).toMatchObject({ response: { code: 'insufficient_balance' } })
+    expect(hasNoEffect(error)).toBe(false)
+    expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
+  it.each(['started', 'stopped'])('signals a %s execution only if it can proceed without a wake', async (state) => {
+    const { controller, boxService, autoResume, proxyHandler } = makeHarness()
+    billingAdmission.replace(['org-1'])
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box',
+      runnerId: 'runner',
+      organizationId: 'org-1',
+      state,
+      desiredState: state,
+      autoResume: true,
+    })
+    const signal = controller.proxyExecSignal(
+      activeAuth as never,
+      'box',
+      'exec',
+      {} as never,
+      new EventEmitter() as never,
+      jest.fn(),
+    )
+    if (state === 'started') {
+      await signal
+      expect(proxyHandler).toHaveBeenCalledTimes(1)
+    } else {
+      await expect(signal).rejects.toMatchObject({ response: { code: 'insufficient_balance' } })
+      expect(proxyHandler).not.toHaveBeenCalled()
+    }
+    expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+    expect(autoResume.ensureReady).not.toHaveBeenCalled()
+  })
+
   it('refuses stopped exec when auto-resume is disabled', async () => {
     const { controller, boxService, autoResume, proxyHandler } = makeHarness()
     boxService.findOneByIdOrName.mockResolvedValue({
@@ -496,6 +567,7 @@ describe('BoxliteProxyController', () => {
     const { controller, boxService } = makeHarness()
     boxService.findOneByIdOrName.mockResolvedValue({
       id: 'box-uuid',
+      organizationId: 'org-1',
       runnerId: 'runner-1',
       autoResume: true,
       autoStop: 1,
@@ -508,6 +580,13 @@ describe('BoxliteProxyController', () => {
     // autoStop=1 → the heartbeat must fire within the window, not at its end.
     jest.advanceTimersByTime(500)
     expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+
+    billingAdmission.replace(['org-1'])
+    jest.advanceTimersByTime(1_000)
+    expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+    billingAdmission.replace([])
+    jest.advanceTimersByTime(500)
+    expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(3)
 
     res.emit('close')
   })

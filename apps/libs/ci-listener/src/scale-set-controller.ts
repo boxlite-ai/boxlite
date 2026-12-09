@@ -734,6 +734,7 @@ export class ScaleSetController {
               log.during('acquire', () =>
                 start.session.withToken(async (refreshed) => {
                   if (refreshed && !(await permitChargedRetry(charged)).permitted) return []
+                  if (!this.host.creationReady(lane.label)) return []
                   const accepted = await start.session.acquire(ids, signal)
                   log.emit({ event: 'ci-scale-set-acquired', attempted: ids.length, accepted: accepted.length })
                   return accepted

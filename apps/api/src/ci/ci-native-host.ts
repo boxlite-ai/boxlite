@@ -3,6 +3,7 @@ import { ForbiddenException, Injectable, Logger, ServiceUnavailableException } f
 import { DataSource, QueryFailedError } from 'typeorm'
 import {
   DEFAULT_RUNNER_LABELS,
+  selectRunnerLabels,
   decodeScope,
   scopeKey,
   AppDeliveryRecovery,
@@ -34,6 +35,13 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { CiGitHubService } from './ci-github.service'
 import { CiNativeState, CiNativeAuthority } from './ci-native-state'
 import { CiNativeWorkers } from './ci-native-workers'
+import { billingAdmission } from '../box/services/billing-admission'
+import { INSUFFICIENT_BALANCE_CODE, INSUFFICIENT_BALANCE_MESSAGE } from '../box/errors/insufficient-balance.error'
+
+function creationRejection(organization: string) {
+  if (billingAdmission.isBlocked(organization))
+    return { code: INSUFFICIENT_BALANCE_CODE, message: INSUFFICIENT_BALANCE_MESSAGE }
+}
 
 type Binding = {
   id: string
@@ -265,6 +273,7 @@ export class CiNativeHost implements ListenerHost {
       { kind: 'app', app: app.appSource(), installation: { ...scope.installation, permissions: {}, suspended: false } },
       {
         workers,
+        creationRejection: () => creationRejection(scope.organization),
         rejectUndispatchedCreate: workers.rejectUndispatchedCreate,
         authorize: async (current, operation, signal) => {
           signal?.throwIfAborted()
@@ -357,7 +366,11 @@ export class CiNativeHost implements ListenerHost {
           return work(tx)
         }),
     })
-    const result = await new ListenerInbox(new ListenerState(database, this.store.namespace)).receive(captured)
+    const result = await new ListenerInbox(new ListenerState(database, this.store.namespace)).receive(
+      captured,
+      (labels) =>
+        organization && selectRunnerLabels(labels, DEFAULT_RUNNER_LABELS) ? creationRejection(organization) : undefined,
+    )
     const { installationId, repositoryId, job } = captured.hint
     const { jobTiming, observation } = captured
     if (organization && job && jobTiming && observation) {

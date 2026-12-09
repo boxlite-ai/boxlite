@@ -460,6 +460,8 @@ The default polling deadline is two minutes. Network waits occur outside SQL tra
 
 A failed admission or repository discovery leaves original allocations eligible for cleanup. Rediscovering a scope invalidates pending drain decisions before they can close an undispatched worker.
 
+Hosted CI checks the installation owner's local billing state at webhook admission, before reserving capacity, and before creating a Runner Box. An accepted webhook still returns 204. The workflow job's `job-fact/<installation>/<job>` stores `rejection.code` and `rejection.message` on a billing refusal. Replayed deliveries and repository scans leave that job settled. A refused reservation releases quota and stores the same reason in `worker-rejection/<worker>` once the listener confirms that creation never happened. Other organizations and new jobs after a top-up can continue to reserve capacity.
+
 An idle poll with pending acquisitions reconciles them against statistics for that set. An explicit zero acquired and zero assigned releases the hold. A missing acquired count preserves it.
 
 When the listener withdraws an undispatched reservation, it marks the Box and runner absent and returns quota in the same transaction.

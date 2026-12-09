@@ -1,3 +1,4 @@
+import { supervisorBillingHeaders } from './billing'
 import type { EnvRow } from './db'
 import type { BoxUsage } from '@boxlite-ai/cloud-app-shared'
 import { requestJson } from './http'
@@ -104,7 +105,10 @@ export interface SupervisorClient {
 }
 
 export class HttpSupervisorClient implements SupervisorClient {
-  constructor(private readonly tunnelHeaders?: TunnelHeaders) {}
+  constructor(
+    private readonly tunnelHeaders?: TunnelHeaders,
+    private readonly proxyKey?: string,
+  ) {}
   private headers(boxUrl: string, secret: string, signal?: AbortSignal): Promise<Record<string, string>> {
     return supervisorControlHeaders(boxUrl, secret, this.tunnelHeaders, signal)
   }
@@ -114,7 +118,10 @@ export class HttpSupervisorClient implements SupervisorClient {
     const { body } = await requestJson<SupervisorHealth>('supervisor', {
       method: 'GET',
       url: `${boxUrl}/.boxlite/sv/health`,
-      headers: await this.headers(boxUrl, secret, deadline),
+      headers: {
+        ...(await this.headers(boxUrl, secret, deadline)),
+        ...supervisorBillingHeaders(boxUrl, 'GET', '/.boxlite/sv/health', this.proxyKey),
+      },
       signal: deadline,
       redirect: 'manual',
     })
@@ -125,7 +132,11 @@ export class HttpSupervisorClient implements SupervisorClient {
     await requestJson('supervisor', {
       method: 'POST',
       url: `${boxUrl}/.boxlite/sv/deploy`,
-      headers: await this.headers(boxUrl, secret),
+      headers: {
+        ...(await this.headers(boxUrl, secret)),
+        ...supervisorBillingHeaders(boxUrl, 'POST', '/.boxlite/sv/deploy', this.proxyKey),
+      },
+      redirect: 'manual',
       body: { deployment: release },
       timeoutMs: 30_000,
     })
@@ -135,7 +146,11 @@ export class HttpSupervisorClient implements SupervisorClient {
     await requestJson('supervisor', {
       method: 'POST',
       url: `${boxUrl}/.boxlite/sv/activate`,
-      headers: await this.headers(boxUrl, secret),
+      headers: {
+        ...(await this.headers(boxUrl, secret)),
+        ...supervisorBillingHeaders(boxUrl, 'POST', '/.boxlite/sv/activate', this.proxyKey),
+      },
+      redirect: 'manual',
       body: { deployment: release },
       timeoutMs: 30_000,
     })

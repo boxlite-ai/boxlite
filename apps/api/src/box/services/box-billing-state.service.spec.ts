@@ -3,6 +3,7 @@
 
 import axios, { AxiosError } from 'axios'
 import { CronExpression } from '@nestjs/schedule'
+import { StopBatch, COLLECTION_LOCK, STOP_LOCK } from './billing-snapshots'
 import { SCHEDULE_CRON_OPTIONS } from '@nestjs/schedule/dist/schedule.constants'
 import { QueryFailedError } from 'typeorm'
 import { Context } from '../../common/context/context'
@@ -50,11 +51,53 @@ function makeService(
       checkpoint.value = value
     }),
   }
-  const locks = { acquireLease: jest.fn().mockResolvedValue(lease) }
-  const service = new BoxBillingStateService(config as never, boxes as never, boxService as never, locks as never)
+  let batch: StopBatch | null = null
+  let completed: string | undefined
+  const snapshots = {
+    nextPollAt: jest.fn().mockResolvedValue(0),
+    admission: jest.fn().mockResolvedValue(null),
+    publish: jest.fn(async (_lease, published: StopBatch) => {
+      batch = published
+    }),
+    pendingBatch: jest.fn(async () => (batch?.id === completed ? null : batch)),
+    currentBatchId: jest.fn(async () => batch?.id),
+  }
+  const pollLease = { ...lease, release: jest.fn().mockResolvedValue(undefined), publish: jest.fn() }
+  const stopLease = Object.assign(lease, {
+    publish: jest.fn(async ({ completedBatch }) => {
+      completed = completedBatch
+    }),
+  })
+  const locks = {
+    acquireLease: jest.fn(async (key: string): Promise<any> => (key === STOP_LOCK ? stopLease : pollLease)),
+  }
+  const service = new BoxBillingStateService(
+    config as never,
+    boxes as never,
+    boxService as never,
+    locks as never,
+    snapshots as never,
+  )
   const logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }
   Object.assign(service, { logger })
-  return { service, settings, boxes, boxService, ownership, lease, locks, logger, checkpoint }
+  async function cycle() {
+    await service.reconcile()
+    if (await snapshots.pendingBatch()) await service.sweep()
+  }
+  return {
+    service,
+    cycle,
+    pollLease,
+    snapshots,
+    settings,
+    boxes,
+    boxService,
+    ownership,
+    lease,
+    locks,
+    logger,
+    checkpoint,
+  }
 }
 
 beforeEach(() => {
@@ -69,13 +112,13 @@ describe('BoxBillingStateService', () => {
     const harness = makeService([box(), box('box-2', 'org-2')])
     get.mockResolvedValue({ data: [state(), state('org-2')] })
 
-    await harness.service.reconcile()
+    await harness.cycle()
 
     expect(get.mock.calls.map(([url]) => url)).toEqual(['https://service.test/internal/billing-states'])
     expect(get).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({
-        timeout: 2_000,
+        timeout: 10_000,
         maxRedirects: 0,
         headers: { authorization: 'Bearer service-token' },
         signal: expect.any(AbortSignal),
@@ -87,7 +130,7 @@ describe('BoxBillingStateService', () => {
 
   it('does no work without a configured URL', async () => {
     const harness = makeService(undefined, { billingApiUrl: undefined })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.locks.acquireLease).not.toHaveBeenCalled()
     expect(get).not.toHaveBeenCalled()
     expect(harness.boxes.findRunningForStop).not.toHaveBeenCalled()
@@ -95,14 +138,14 @@ describe('BoxBillingStateService', () => {
 
   it('uses the internal base and preserves its path prefix', async () => {
     const harness = makeService(undefined, { 'usageExport.url': 'https://internal.test/gateway' })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(get.mock.calls.map(([url]) => url)).toEqual(['https://internal.test/gateway/internal/billing-states'])
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
   })
 
   it('gives background stops a bounded lock wait', async () => {
     const harness = makeService()
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxService.stop).toHaveBeenCalledWith(
       'box-1',
       'org-1',
@@ -118,7 +161,7 @@ describe('BoxBillingStateService', () => {
     harness.boxService.stop.mockRejectedValueOnce(
       new QueryFailedError('private query', ['private parameter'], Object.assign(new Error('private error'), { code })),
     )
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.logger.warn).toHaveBeenCalledWith(
       expect.objectContaining({ event: 'billing_stop_failed', boxId: 'box-1', reason }),
     )
@@ -128,13 +171,13 @@ describe('BoxBillingStateService', () => {
 
   it.each(['usageExport.url', 'usageExport.token'])('requires %s and recovers when restored', async (setting) => {
     const harness = makeService(undefined, { [setting]: undefined })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.locks.acquireLease).not.toHaveBeenCalled()
     expect(get).not.toHaveBeenCalled()
     expect(harness.logger.error).toHaveBeenCalledWith({ event: 'billing_poll_failed', reason: 'Error' })
     harness.settings['usageExport.url'] = 'https://service.test'
     harness.settings['usageExport.token'] = 'restored-token'
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(get).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ headers: { authorization: 'Bearer restored-token' } }),
@@ -142,9 +185,9 @@ describe('BoxBillingStateService', () => {
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
   })
 
-  it('schedules every 30 seconds without overlapping callbacks', () => {
-    expect(Reflect.getMetadata(SCHEDULE_CRON_OPTIONS, BoxBillingStateService.prototype.reconcile)).toEqual(
-      expect.objectContaining({ cronTime: CronExpression.EVERY_30_SECONDS, waitForCompletion: true }),
+  it('schedules the stop sweep every five seconds without overlapping callbacks', () => {
+    expect(Reflect.getMetadata(SCHEDULE_CRON_OPTIONS, BoxBillingStateService.prototype.sweep)).toEqual(
+      expect.objectContaining({ cronTime: CronExpression.EVERY_5_SECONDS, waitForCompletion: true }),
     )
   })
 
@@ -165,7 +208,7 @@ describe('BoxBillingStateService', () => {
         state(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION),
       ],
     })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxes.findRunningForStop).toHaveBeenCalledTimes(1)
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
     expect(harness.boxService.stop).toHaveBeenCalledWith(
@@ -200,9 +243,9 @@ describe('BoxBillingStateService', () => {
     'leaves %s organizations alone, including recovery on the next sweep',
     async (value) => {
       const harness = makeService()
-      await harness.service.reconcile()
+      await harness.cycle()
       get.mockResolvedValue({ data: [state('org-1', value)] })
-      await harness.service.reconcile()
+      await harness.cycle()
       expect(get).toHaveBeenCalledTimes(2)
       expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
       expect(harness.boxes.findRunningForStop).toHaveBeenCalledTimes(1)
@@ -211,8 +254,8 @@ describe('BoxBillingStateService', () => {
 
   it('resubmits a stop when the same Box is running in a later negative snapshot', async () => {
     const harness = makeService()
-    await harness.service.reconcile()
-    await harness.service.reconcile()
+    await harness.cycle()
+    await harness.cycle()
     expect(get).toHaveBeenCalledTimes(2)
     expect(harness.boxService.stop).toHaveBeenCalledTimes(2)
   })
@@ -222,10 +265,10 @@ describe('BoxBillingStateService', () => {
     harness.boxService.stop.mockImplementationOnce(async () => {
       get.mockResolvedValue({ data: [state('org-1', 'POSITIVE')] })
     })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(get).toHaveBeenCalledTimes(1)
     expect(harness.boxService.stop).toHaveBeenCalledTimes(2)
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(get).toHaveBeenCalledTimes(2)
     expect(harness.boxService.stop).toHaveBeenCalledTimes(2)
   })
@@ -237,7 +280,7 @@ describe('BoxBillingStateService', () => {
   ])('does not query Boxes for a $label snapshot', async ({ data }) => {
     const harness = makeService()
     get.mockResolvedValue({ data })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxes.findRunningForStop).not.toHaveBeenCalled()
     expect(harness.boxService.stop).not.toHaveBeenCalled()
     expect(harness.lease.release).toHaveBeenCalledTimes(1)
@@ -246,7 +289,7 @@ describe('BoxBillingStateService', () => {
   it.each([null, undefined, {}, 42])('rejects non-array response %j', async (data) => {
     const harness = makeService()
     get.mockResolvedValue({ data })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxes.findRunningForStop).not.toHaveBeenCalled()
     expect(harness.logger.error).toHaveBeenCalledWith(
       expect.objectContaining({ event: 'billing_state_failed', reason: 'invalid_response' }),
@@ -269,7 +312,7 @@ describe('BoxBillingStateService', () => {
   ])('skips malformed item %j without losing healthy organizations', async (invalid) => {
     const harness = makeService([box('healthy', 'healthy')])
     get.mockResolvedValue({ data: [invalid, state('healthy')] })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
     expect(harness.boxService.stop).toHaveBeenCalledWith('healthy', 'healthy', expect.any(Context))
     expect(harness.logger.error).toHaveBeenCalledWith(
@@ -279,11 +322,11 @@ describe('BoxBillingStateService', () => {
 
   it.each([401, 503, 500, undefined])('does not use a previous snapshot after HTTP %s failure', async (status) => {
     const harness = makeService()
-    await harness.service.reconcile()
+    await harness.cycle()
     get.mockRejectedValueOnce({ isAxiosError: true, code: 'ECONNABORTED', response: status ? { status } : undefined })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(get).toHaveBeenCalledTimes(3)
     expect(harness.boxService.stop).toHaveBeenCalledTimes(2)
     expect(harness.logger.error).toHaveBeenCalledWith(
@@ -294,7 +337,7 @@ describe('BoxBillingStateService', () => {
   it('isolates stop failures and keeps credentials and response bodies out of logs', async () => {
     const harness = makeService([box(), box('box-2')])
     harness.boxService.stop.mockRejectedValueOnce(new Error('private-error-message'))
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxService.stop).toHaveBeenCalledTimes(2)
     expect(harness.logger.warn).toHaveBeenCalledWith(
       expect.objectContaining({ event: 'billing_stop_failed', boxId: 'box-1', reason: 'Error' }),
@@ -305,7 +348,7 @@ describe('BoxBillingStateService', () => {
       response: { status: 401, data: 'private-response' },
       message: 'private-error-message',
     })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.logger.error).toHaveBeenCalledWith(expect.objectContaining({ reason: 'HTTP 401' }))
     expect(JSON.stringify(Object.values(harness.logger).flatMap((method) => method.mock.calls))).not.toMatch(
       /secret-token|private-response|private-error-message/,
@@ -318,23 +361,23 @@ describe('BoxBillingStateService', () => {
   ])('categorizes transport failure %# without exposing details', async (failure, reason) => {
     const harness = makeService()
     get.mockRejectedValueOnce(failure)
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.logger.error).toHaveBeenCalledWith(expect.objectContaining({ reason }))
     expect(JSON.stringify(harness.logger.error.mock.calls)).not.toContain('private details')
-    expect(harness.lease.release).toHaveBeenCalledTimes(1)
+    expect(harness.pollLease.release).toHaveBeenCalledTimes(1)
   })
 
   it('skips another lease owner and prevents local overlap while acquiring a lease', async () => {
     const harness = makeService()
     harness.locks.acquireLease.mockResolvedValueOnce(null)
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(get).not.toHaveBeenCalled()
-    const acquired = deferred<typeof harness.lease>()
+    const acquired = deferred<typeof harness.pollLease>()
     harness.locks.acquireLease.mockReturnValueOnce(acquired.promise)
-    const first = harness.service.reconcile()
-    const second = harness.service.reconcile()
+    const first = harness.cycle()
+    const second = harness.cycle()
     expect(harness.locks.acquireLease).toHaveBeenCalledTimes(2)
-    acquired.resolve(harness.lease)
+    acquired.resolve(harness.pollLease)
     await Promise.all([first, second])
     expect(get).toHaveBeenCalledTimes(1)
   })
@@ -344,7 +387,7 @@ describe('BoxBillingStateService', () => {
     const acquired = deferred<'OK'>()
     const redis = { set: jest.fn().mockReturnValueOnce(acquired.promise), eval: jest.fn().mockResolvedValue(1) }
     Object.assign(harness.service, { locks: new RedisLockProvider(redis as never) })
-    const run = harness.service.reconcile()
+    const run = harness.cycle()
     const operation = reason === 'shutdown' ? harness.service.beforeApplicationShutdown() : run
     let settled = false
     void operation.then(() => (settled = true))
@@ -356,7 +399,7 @@ describe('BoxBillingStateService', () => {
       expect(harness.boxService.stop).not.toHaveBeenCalled()
       if (reason === 'timeout') {
         redis.set.mockResolvedValueOnce(null)
-        await harness.service.reconcile()
+        await harness.cycle()
         expect(redis.set).toHaveBeenCalledTimes(2)
       }
     } finally {
@@ -370,7 +413,7 @@ describe('BoxBillingStateService', () => {
     expect(redis.eval).toHaveBeenCalledWith(
       expect.stringContaining("redis.call('del', KEYS[1])"),
       1,
-      'commerce-billing-state',
+      COLLECTION_LOCK,
       redis.set.mock.calls[0][1],
     )
   })
@@ -383,13 +426,13 @@ describe('BoxBillingStateService', () => {
     harness.lease.release.mockRejectedValueOnce(
       Object.assign(new Error('private release'), { name: 'LockOwnershipLostError' }),
     )
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.logger.error).toHaveBeenCalledWith({
       event: 'billing_lock_release_failed',
       reason: 'LockOwnershipLostError',
     })
-    expect(harness.logger.error).toHaveBeenCalledWith({ event: 'billing_poll_failed', reason: 'QueryFailedError' })
-    await harness.service.reconcile()
+    expect(harness.logger.error).toHaveBeenCalledWith({ event: 'billing_sweep_failed', reason: 'QueryFailedError' })
+    await harness.cycle()
     expect(harness.lease.release).toHaveBeenCalledTimes(2)
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
   })
@@ -403,14 +446,14 @@ describe('BoxBillingStateService', () => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
       )
     })
-    const run = harness.service.reconcile()
+    const run = harness.cycle()
     const signal = await requested.promise
     if (reason === 'lease loss') harness.ownership.abort()
     else await harness.service.beforeApplicationShutdown()
     await run
     expect(signal.aborted).toBe(true)
     expect(harness.boxService.stop).not.toHaveBeenCalled()
-    expect(harness.lease.release).toHaveBeenCalledTimes(1)
+    expect(harness.pollLease.release).toHaveBeenCalledTimes(1)
   })
 
   it('waits for an accepted stop after cancellation without submitting another', async () => {
@@ -421,13 +464,13 @@ describe('BoxBillingStateService', () => {
       started.resolve()
       return stopping.promise
     })
-    const run = harness.service.reconcile()
+    const run = harness.cycle()
     await started.promise
     const shutdown = harness.service.beforeApplicationShutdown()
     expect(harness.lease.release).not.toHaveBeenCalled()
     stopping.resolve()
     await Promise.all([run, shutdown])
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
     expect(harness.lease.release).toHaveBeenCalledTimes(1)
     expect(get).toHaveBeenCalledTimes(1)
@@ -447,7 +490,7 @@ describe('BoxBillingStateService', () => {
         jest.setSystemTime(EPOCH + elapsed)
         return [box()]
       })
-      await harness.service.reconcile()
+      await harness.cycle()
       expect(harness.boxService.stop).toHaveBeenCalledTimes(elapsed < 30_000 ? 1 : 0)
       if (elapsed >= 30_000)
         expect(harness.logger.warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'billing_snapshot_expired' }))
@@ -467,12 +510,12 @@ describe('BoxBillingStateService', () => {
       }
     }
     first.boxService.stop.mockImplementation(stop)
-    await first.service.reconcile()
+    await first.cycle()
     expect(first.boxService.stop).toHaveBeenCalledTimes(60)
 
     const successor = makeService(candidates, {}, first.checkpoint)
     successor.boxService.stop.mockImplementation(stop)
-    await successor.service.reconcile()
+    await successor.cycle()
 
     expect(successor.boxService.stop.mock.calls[0][0]).toBe(last.id)
     expect(get).toHaveBeenCalledTimes(2)
@@ -485,10 +528,10 @@ describe('BoxBillingStateService', () => {
     first.boxService.stop.mockImplementationOnce(async () => {
       jest.setSystemTime(EPOCH + 30_000)
     })
-    await first.service.reconcile()
+    await first.cycle()
 
     const successor = makeService([box('box-0'), box('box-2')], {}, first.checkpoint)
-    await successor.service.reconcile()
+    await successor.cycle()
 
     expect(successor.boxService.stop.mock.calls.map(([id]) => id)).toEqual(['box-2', 'box-0'])
   })
@@ -500,11 +543,11 @@ describe('BoxBillingStateService', () => {
     harness.boxService.stop.mockImplementationOnce(async () => {
       jest.setSystemTime(EPOCH + 30_000)
     })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
     expect(harness.lease.release).toHaveBeenCalledTimes(1)
     harness.boxes.findRunningForStop.mockResolvedValue([box('box-2')])
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(get).toHaveBeenCalledTimes(2)
     expect(harness.boxService.stop).toHaveBeenLastCalledWith('box-2', 'org-1', expect.any(Context))
     expect(harness.boxService.stop).toHaveBeenCalledTimes(2)
@@ -520,11 +563,11 @@ describe('BoxBillingStateService', () => {
     harness.boxService.stop.mockImplementation(async () => {
       jest.setSystemTime(EPOCH + Number(elapsed))
     })
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(harness.logger.log).toHaveBeenCalledWith(
-      expect.objectContaining({ event: 'billing_poll_completed', durationMs: elapsed, stopAcceptedCount: 1 }),
+      expect.objectContaining({ event: 'billing_sweep_completed', durationMs: elapsed, stopAcceptedCount: 1 }),
     )
-    expect(harness.logger.warn.mock.calls.some(([entry]) => entry.event === 'billing_poll_slow')).toBe(slow)
+    expect(harness.logger.warn.mock.calls.some(([entry]) => entry.event === 'billing_sweep_slow')).toBe(slow)
     expect(harness.lease.release).toHaveBeenCalledTimes(1)
   })
 
@@ -551,7 +594,7 @@ describe('BoxBillingStateService', () => {
     })
 
     await jest.advanceTimersByTimeAsync(30_000)
-    const first = harness.service.reconcile()
+    const first = harness.cycle()
     await captured.promise
     const newlyRunningAt = Date.now()
     sourceStates = [...sourceStates, state('new-org')]
@@ -562,7 +605,7 @@ describe('BoxBillingStateService', () => {
     expect(acceptedAt.has('new-box')).toBe(false)
 
     await jest.advanceTimersByTimeAsync(30_000)
-    await harness.service.reconcile()
+    await harness.cycle()
     expect(get).toHaveBeenCalledTimes(2)
     expect(harness.boxes.findRunningForStop).toHaveBeenCalledTimes(2)
     expect(harness.boxService.stop).toHaveBeenCalledTimes(2)
@@ -590,7 +633,7 @@ describe('BoxBillingStateService', () => {
         acceptedAt.push(Date.now())
       })
       await jest.advanceTimersByTimeAsync(30_000)
-      const run = harness.service.reconcile()
+      const run = harness.cycle()
       await jest.advanceTimersByTimeAsync(3_000)
       await run
       expect(get).toHaveBeenCalledTimes(1)
@@ -600,4 +643,97 @@ describe('BoxBillingStateService', () => {
       expect(Math.max(...acceptedAt) - EPOCH).toBeLessThan(300_000)
     },
   )
+})
+
+describe('Commerce completion-relative polling and admission refresh', () => {
+  it.each(['success', 'network failure', 'timeout'])(
+    'waits 30 seconds after %s while a slow stop holds its own lease',
+    async (outcome) => {
+      jest.useFakeTimers()
+      jest.setSystemTime(EPOCH)
+      const harness = makeService()
+      const times: number[] = []
+      const elapsed = outcome === 'timeout' ? 10_000 : 8_000
+      get.mockImplementation(async (_url, options) => {
+        times.push(Date.now())
+        await new Promise((resolve) => setTimeout(resolve, elapsed))
+        if (outcome === 'timeout') {
+          expect(options.timeout).toBe(elapsed)
+          throw new AxiosError('timeout', 'ECONNABORTED')
+        }
+        if (outcome === 'network failure') throw new AxiosError('disconnected', 'ECONNRESET')
+        return { data: [state()] }
+      })
+      await harness.service.onApplicationBootstrap()
+      await jest.advanceTimersByTimeAsync(elapsed)
+      const slow = deferred<void>()
+      harness.boxService.stop.mockImplementation(() => slow.promise)
+      const stopping = harness.service.sweep()
+      try {
+        await jest.advanceTimersByTimeAsync(29_999)
+        expect(times).toEqual([EPOCH])
+        await jest.advanceTimersByTimeAsync(1)
+        expect(times).toEqual([EPOCH, EPOCH + elapsed + 30_000])
+        if (outcome === 'success') expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
+      } finally {
+        slow.resolve()
+        await jest.advanceTimersByTimeAsync(elapsed)
+        await Promise.all([stopping, harness.service.beforeApplicationShutdown()])
+      }
+    },
+  )
+
+  it('loads admission on a replica without Commerce configuration and never starts its collector', async () => {
+    const { billingAdmission } = await import('./billing-admission')
+    const replica = makeService(undefined, {
+      billingApiUrl: undefined,
+      'usageExport.url': undefined,
+      'usageExport.token': undefined,
+    })
+    replica.snapshots.admission.mockResolvedValueOnce({ version: 'published', negativeOrganizationIds: ['blocked'] })
+    try {
+      await replica.service.onApplicationBootstrap()
+      expect(billingAdmission.isBlocked('blocked')).toBe(true)
+      expect(replica.locks.acquireLease).not.toHaveBeenCalled()
+      expect(get).not.toHaveBeenCalled()
+      replica.snapshots.admission.mockResolvedValueOnce('unchanged')
+      await replica.service.refresh()
+      expect(replica.snapshots.admission).toHaveBeenLastCalledWith('published')
+    } finally {
+      billingAdmission.replace([])
+      await replica.service.beforeApplicationShutdown()
+    }
+  })
+
+  it('loads a baseline on startup, keeps it across Redis errors, skips an unchanged version and permits recovery', async () => {
+    const { billingAdmission } = await import('./billing-admission')
+    const h = makeService(undefined, { disableCronJobs: true })
+    const reading = deferred<unknown>()
+    const replace = jest.spyOn(billingAdmission, 'replace')
+    try {
+      h.snapshots.admission.mockResolvedValueOnce(null)
+      await h.service.onApplicationBootstrap()
+      h.snapshots.admission.mockReturnValueOnce(reading.promise)
+      const first = h.service.refresh()
+      const overlap = h.service.refresh()
+      reading.resolve({ version: 'one', negativeOrganizationIds: ['org-1'] })
+      await Promise.all([first, overlap])
+      expect(replace).toHaveBeenCalledTimes(1)
+      expect(billingAdmission.isBlocked('org-1')).toBe(true)
+      expect(billingAdmission.isBlocked('org-2')).toBe(false)
+      h.snapshots.admission.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce('unchanged')
+      await h.service.refresh()
+      await h.service.refresh()
+      expect(h.snapshots.admission).toHaveBeenLastCalledWith('one')
+      expect(replace).toHaveBeenCalledTimes(1)
+      expect(billingAdmission.isBlocked('org-1')).toBe(true)
+      h.snapshots.admission.mockResolvedValueOnce({ version: 'two', negativeOrganizationIds: [] })
+      await h.service.refresh()
+      expect(billingAdmission.isBlocked('org-1')).toBe(false)
+    } finally {
+      replace.mockRestore()
+      billingAdmission.replace([])
+      await h.service.beforeApplicationShutdown()
+    }
+  })
 })
