@@ -10,8 +10,8 @@ from ..agents import (
     AgentEventsOptions,
     AgentListOptions,
     AgentListPage,
-    AgentTurnListPage,
     AgentSendOptions,
+    AgentTurnListPage,
     AgentWaitOptions,
 )
 from ._sync_base import SyncBase

@@ -13,10 +13,10 @@ import boxlite
 from boxlite import (
     AgentCreateOptions,
     AgentListOptions,
-    NotFoundError,
     AgentSendOptions,
     AgentWaitOptions,
     InvalidArgumentError,
+    NotFoundError,
     UnsupportedError,
 )
 
