@@ -100,7 +100,7 @@ impl SshConfig {
 
 /// Serializes control operations and retains timed-out cleanup until it finishes.
 pub(crate) struct SshManager {
-    usage: boxlite_shared::ssh_usage::SshUsageBuffer,
+    usage: Arc<boxlite_shared::ssh_usage::SshUsageBuffer>,
     guest: OnceLock<Weak<GuestServer>>,
     state: Mutex<SshState>,
     connection_permits: Arc<tokio::sync::Semaphore>,
@@ -123,7 +123,7 @@ use tests::ActivationGate;
 impl Default for SshManager {
     fn default() -> Self {
         Self {
-            usage: boxlite_shared::ssh_usage::SshUsageBuffer::default(),
+            usage: Arc::default(),
             guest: OnceLock::new(),
             state: Mutex::new(SshState::default()),
             connection_permits: Arc::new(tokio::sync::Semaphore::new(limits::MAX_CONNECTIONS)),

@@ -170,6 +170,7 @@ flowchart LR
     t_imgevent ==>|"fromVersionId, toVersionId"| t_imgver
 
     t_orguser -.->|"userId"| t_user
+    t_org -.->|"referredByOrganizationId"| t_org
     t_apikey -.->|"organizationId, userId"| t_org
     t_webhook -.->|"organizationId"| t_org
     t_audit -.->|"organizationId"| t_org
@@ -202,8 +203,8 @@ the most widely joined column in the system — is a bare `uuid` or
 
 The practical consequence: deleting an `organization` row cascades its roles,
 users, invitations, and role assignments, and leaves its boxes, API
-keys, audit entries, regions, volumes, and usage history pointing at an id
-that no longer resolves.
+keys, audit entries, regions, volumes, usage history, and the organizations it
+referred pointing at an id that no longer resolves.
 
 | From                                     | Column(s)                    | To                             | Enforcement | On delete |
 | ---------------------------------------- | ---------------------------- | ------------------------------ | ----------- | --------- |
@@ -225,6 +226,7 @@ that no longer resolves.
 | `image_tag_event`                        | `fromVersionId`              | `image_version.id`             | foreign key | `RESTRICT` |
 | `image_tag_event`                        | `toVersionId`                | `image_version.id`             | foreign key | `RESTRICT` |
 | `organization_user`                      | `userId`                     | `user.id`                      | application | — |
+| `organization`                           | `referredByOrganizationId`   | `organization.id`              | application | retained |
 | `api_key`                                | `organizationId`, `userId`   | `organization.id`, `user.id`   | application | — |
 | `webhook_initialization`                 | `organizationId`             | `organization.id`              | application | — |
 | `audit_log`                              | `organizationId`             | `organization.id`              | application | — |
@@ -272,7 +274,7 @@ state inline.
 | Column | Type | Notes |
 | ------ | ---- | ----- |
 | `id` | `uuid` | primary key |
-| `referralCode` | `character varying(10)` | nullable, unique (`organization_referral_code_uq`), retained for older API instances through the rollback window |
+| `referredByOrganizationId` | `uuid` | nullable; inviting organization ID resolved from `X-BoxLite-Referral-Code` when sign-up creates the default organization |
 | `name` | `character varying` | |
 | `createdBy` | `character varying` | |
 | `telemetryEnabled` | `boolean` | default `true` |
@@ -296,6 +298,9 @@ state inline.
 | `boxLimitedNetworkEgress` | `boolean` | default `false` |
 | `experimentalConfig` | `jsonb` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
+
+The partial index `organization_referred_by_organization_idx` covers organizations with
+a non-null `referredByOrganizationId`. Deleting the inviter preserves the recorded ID.
 
 ### `organization_activation_facts`
 

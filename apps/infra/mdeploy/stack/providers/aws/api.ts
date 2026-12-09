@@ -205,7 +205,15 @@ export const awsApiProvider =
         cluster: host.cluster,
         wait: true,
         image: request.image,
-        environment: { ...request.environment, CLOUD_APP_PROCESS_ROLE: 'worker', RUN_MIGRATIONS: 'false' },
+        // Same inheritance concern as the GCP worker: the stage's DB_POOL_MIN
+        // is meant for the API, and the worker polls lazily, so it must not
+        // retain a 20-connection floor against the same database.
+        environment: {
+          ...request.environment,
+          CLOUD_APP_PROCESS_ROLE: 'worker',
+          RUN_MIGRATIONS: 'false',
+          DB_POOL_MIN: '0',
+        },
         ssm: {
           ...request.secrets,
           [DATABASE_PASSWORD_VARIABLE]: dependencies.database.binding.passwordRef,

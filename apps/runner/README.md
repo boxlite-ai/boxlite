@@ -45,7 +45,7 @@ Cloud stages deliver process settings through
 
 ## SSH authentication evidence
 
-Runner builds set the Go build tag `boxlite_runner` to read accepted SSH sessions through a private native bridge. The collector polls running Cloud boxes and drains the Guest's bounded memory queue using the Runtime's existing session. Empty or stopped boxes stay stopped. Each observation contains only a stable event ID and timestamp.
+Runner builds use the Go build tag `boxlite_runner` to subscribe to accepted SSH authentications through a private native bridge. Each observation carries a stable event ID and timestamp. Collection uses an existing guest session and never boots a box.
 
 ## Regenerating the runner client
 
@@ -277,7 +277,7 @@ process inside a VM. The endpoints below split create / status / kill
 
 | Method   | Path                    | Controller              | Purpose                                                         |
 | -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
-| `POST`   | `exec`                  | `BoxliteExec`           | Create execution; returns `{execution_id}`                      |
+| `POST`   | `exec`                  | `BoxliteExec`           | Async execution (`201 {execution_id}`) or synchronous (`sync: true` → `200 SyncExecResponse`) |
 | `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
 | `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
 | `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
@@ -306,7 +306,8 @@ handle. Indentation = "calls".
 ```
 pkg/api/controllers/boxlite_exec.go
 ├─ BoxliteExec(ctx)                           POST /exec
-│  └─ ExecManager.Start(ctx, bx, ...)         spawns process + Wait goroutine
+│  ├─ (sync: false / default)                 ExecManager.Start(ctx, bx, ...) → 201 {execution_id}
+│  └─ (sync: true)                            validateSyncExec → Go SDK Cmd{Sync: true}.Exec → 200 SyncExecResponse (bypasses ExecManager)
 ├─ BoxliteGetExecution(ctx)                   GET /executions/:id (status)
 │  └─ ExecManager.Resolve(ctx, bx, id, boxID)  recover control; select on Done
 ├─ BoxliteExecKill(ctx)                       DELETE /executions/:id
@@ -348,6 +349,19 @@ pkg/boxlite/exec_manager.go
 ├─ execHandle (interface)                     Signal | Kill | ResizeTTY | Wait | Close
 └─ sdkExec (struct)                           adapter → *boxlite.Execution (FFI to Rust)
 ```
+
+When `POST /exec` sets `"sync": true`, `BoxliteExec` bypasses `ExecManager` and
+stream broadcasters altogether: it validates `command` (non-empty), `tty: false`,
+`stdin == nil`, `timeout_seconds` (`0.1`–`300.0`, default `30s`), and
+`max_output_bytes` (`1024`–`10485760`, default `1048576`) up front (`400`
+`InvalidArgumentError`), then executes `bx.Command(...)` with `Cmd{Sync: true}`
+directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
+signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
+`TimeoutError` (`timeout`), stopped boxes return `409` `StoppedError` (`stopped`),
+invalid-state boxes return `409` `InvalidStateError` (`invalid_state`), missing
+boxes return `404` `NotFoundError` (`not_found`), and all other SDK error codes
+map via the standard OpenAPI `ErrorModel` (`respondCopyError`, e.g., `400`
+`InvalidArgumentError`, `503` `UpstreamUnavailableError`, `500` `InternalError`).
 
 #### Timing spans
 
@@ -1198,7 +1212,7 @@ the Swagger UI (development only).
 | `POST`   | `/artifacts/tag`                             | Re-tag (deprecated)                                                                 |
 | `POST`   | `/artifacts/inspect`                         | Remote digest + size                                                                |
 | `GET`    | `/artifacts/logs`                            | Stream build log (`follow=true` polls until image exists)                           |
-| `POST`   | `/v1/boxes/:boxId/exec`                      | Create execution                                                                    |
+| `POST`   | `/v1/boxes/:boxId/exec`                      | Create async execution (`201`) or run synchronous execution with `sync: true` (`200`) |
 | `GET`    | `/v1/boxes/:boxId/executions`                | Live guest inventory (including main), without booting                              |
 | `GET`    | `/v1/boxes/:boxId/executions/:execId`        | Execution status                                                                    |
 | `DELETE` | `/v1/boxes/:boxId/executions/:execId`        | Kill + evict                                                                        |
@@ -1333,10 +1347,18 @@ Upgrade all Runners and matching native libraries before enabling fractional cre
 SSH usage collection is disabled by default. Set `BOXLITE_SSH_USAGE_ENABLED=true` to enable
 collection and reporting at Runner startup. The setting applies only to usage telemetry.
 
-When enabled, Runner drains accepted SSH authentication evidence only from running Cloud Boxes, using an independent native handle per read.
-Its background collector polls every five seconds, reads at most 64 Boxes per round with four workers,
-and applies a one-second deadline to each read. Larger inventories rotate between rounds.
-No read starts a VM. Older Guests are skipped with a diagnostic; the local SDK never uploads analytics automatically.
+The Go adapter is built with the `boxlite_runner` tag. Its private C reader calls
+the hidden Rust method `SshHandle::runner_watch_usage()` and receives a stream of `SshUsageBatch` values.
+
+BoxSync supplies its initial local inventory and subsequent successful snapshots. Runner opens one gRPC subscription per running Cloud box, using its public name for reporting. Repeated snapshots reuse the stream while the native ID, PID and start time match.
+
+The guest first sends buffered authentications and then wakes the stream when new evidence arrives. For example, with 64 idle boxes, 64 subscriptions wait without timed SSH reads. Guest memory holds up to 128 pending events; overflow, contention, a disconnected drain or guest exit can lose evidence.
+
+Subscriptions reconnect with bounded exponential backoff. A guest that lacks the streaming RPC is skipped for that run. The local SDK never uploads analytics automatically.
+
+Runner cancels streams on inventory removal, run replacement and shutdown.
+If a native ID reappears while its reader is closing, the replacement waits for that reader to return.
+Runner accepts a final batch from the retiring reader when the latest snapshot identifies the same run.
 
 The shared reporter uses the existing API URL and Runner token. It enqueues locally without waiting,
 then sends batches over its own HTTP transport. Full queues drop observations; shutdown cancels collection

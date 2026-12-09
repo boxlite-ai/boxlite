@@ -10,8 +10,13 @@ jest.mock('../box/services/runner.service', () => ({
 jest.mock('../region/services/region.service', () => ({
   RegionService: class RegionService {},
 }))
+jest.mock('../common/utils/cache-metrics.util', () => ({
+  recordApiModuleCacheAccess: jest.fn(),
+}))
 
 import { ApiKeyStrategy } from './api-key.strategy'
+import { CombinedAuthGuard } from './combined-auth.guard'
+import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 import { generateApiKeyHash } from '../common/utils/api-key'
 
 const jwtToken = 'eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJib3hsaXRlIn0.signature'
@@ -55,6 +60,10 @@ function createStrategy() {
 }
 
 describe('ApiKeyStrategy', () => {
+  beforeEach(() => {
+    jest.mocked(recordApiModuleCacheAccess).mockClear()
+  })
+
   it('translates historical cached grants without separating the revocation cache', async () => {
     const { strategy, mocks } = createStrategy()
     const key = `api-key:validation:${generateApiKeyHash('cached-key')}`
@@ -188,6 +197,96 @@ describe('ApiKeyStrategy', () => {
 
     expect(mocks.configService.getOrThrow).not.toHaveBeenCalled()
     expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+  })
+
+  it('does not treat the Passport done callback as runner-only mode', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      userId: 'owner',
+      organizationId: 'org-1',
+      name: 'key',
+      keyHash: 'hash',
+      permissions: ['write:boxes'],
+      expiresAt: null,
+    })
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+
+    // passport-http-bearer invokes the verify callback as _verify(token, done), and
+    // @nestjs/passport forwards every argument to validate(). A user key must still
+    // authenticate through that real seam, not only through direct validate(token) calls.
+    const principal = await new Promise((resolve, reject) => {
+      ;(strategy as any)._verify('user-key', (error: unknown, user: unknown) => (error ? reject(error) : resolve(user)))
+    })
+
+    expect(principal).toMatchObject({ userId: 'owner' })
+    expect(() => new CombinedAuthGuard().handleRequest(null, principal)).not.toThrow()
+    expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('user-key')
+    expect(mocks.runnerService.findByApiKey).not.toHaveBeenCalled()
+  })
+
+  it('authenticates runner-only requests without querying user API keys', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.runnerService.findByApiKey.mockResolvedValue({ id: 'runner-1', apiKey: 'runner-token' })
+
+    const context = await strategy.validateRunner('runner-token')
+
+    expect(context).toMatchObject({ role: 'runner', runnerId: 'runner-1' })
+    expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+    expect(mocks.runnerService.findByApiKey).toHaveBeenCalledTimes(1)
+    expect(jest.mocked(recordApiModuleCacheAccess)).toHaveBeenCalledWith('runner_auth', 'miss')
+    expect(jest.mocked(recordApiModuleCacheAccess)).not.toHaveBeenCalledWith('runner_auth', 'hit')
+  })
+
+  it('does not hand internal service keys out of the runner-only path', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.configService.get.mockImplementation((key: string) =>
+      key === 'billing.apiKey' ? 'billing-secret' : undefined,
+    )
+
+    await expect(strategy.validateRunner('billing-secret')).resolves.toBeNull()
+
+    // The only configuration the runner-only path may consult is its own cache switch.
+    expect(mocks.configService.get.mock.calls.map(([key]) => key)).toEqual(['runnerAuthCache.enabled'])
+    expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+  })
+
+  it('never records runner_auth cache metrics for ordinary user keys', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'owner',
+      name: 'user-key',
+      permissions: ['write:boxes'],
+      expiresAt: undefined,
+    })
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+
+    await strategy.validate('user-key')
+
+    expect(jest.mocked(recordApiModuleCacheAccess)).not.toHaveBeenCalled()
+  })
+
+  it('serves repeat runner tokens from the in-memory runner cache', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.runnerService.findByApiKey.mockResolvedValue({ id: 'runner-1', apiKey: 'runner-token' })
+
+    await strategy.validateRunner('runner-token')
+    await strategy.validateRunner('runner-token')
+
+    expect(mocks.runnerService.findByApiKey).toHaveBeenCalledTimes(1)
+    expect(jest.mocked(recordApiModuleCacheAccess).mock.calls).toEqual([
+      ['runner_auth', 'miss'],
+      ['runner_auth', 'hit'],
+    ])
+  })
+
+  it('reports no runner identity when the runner lookup fails', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.runnerService.findByApiKey.mockRejectedValue(new Error('runner store down'))
+
+    await expect(strategy.validateRunner('runner-token')).resolves.toBeNull()
+
+    expect(jest.mocked(recordApiModuleCacheAccess).mock.calls).toEqual([['runner_auth', 'miss']])
   })
 
   it('treats missing internal API-key config as optional for ordinary API-key lookup', async () => {

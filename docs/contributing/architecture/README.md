@@ -136,9 +136,13 @@ and [Darwin blocking semantics](https://github.com/apple-oss-distributions/xnu/b
 
 ### Per-box lifecycle ownership
 
+At startup, the native runtime attaches its existing exit watcher to each live
+shim it adopts. A client can observe the terminal state and guest exit code
+through `list_info()` without opening a box handle.
+
 `BoxImpl::with_operation` acquires the box's lifecycle write lock and refreshes
 persisted state before start/stop, implicit boot/adoption, outbound updates, resize,
-and watcher reports. Internal boot and attach helpers reuse that admission; they never
+and health reports. Internal boot and attach helpers reuse that admission; they never
 acquire a second lifecycle lock. An initialized handle cannot attach its old live
 resources to a different PID or `started_at`.
 
@@ -154,35 +158,106 @@ this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
 still permits a restart; attach-before-start still permits preparing a fresh box.
 
-Watcher observes processes and probes health without holding admission. It reports
+Recovery preserves the shim's OS start-time fingerprint when the PID file provides one.
+If the PID is reused, the watcher observes the original shim's exit and leaves the replacement process alone.
+
+Each native runtime registers one watcher per box ID, shim PID and run start time.
+A disconnected SSH usage subscription can release its SDK handle while the
+same watcher continues observing the shim.
+
+The first watched run
+starts one Tokio worker thread for that native runtime. All its watchers share the
+thread until runtime shutdown, even if the SDK caller's Tokio runtime exits.
+
+Fresh boot registers its health probe when it publishes Running. The probe opens
+and reuses its own gRPC channel on the watcher thread. Dropping the boot caller's
+Tokio runtime leaves both the shim observer and the health connection running.
+
+The startup guard keeps the VM controller until registration succeeds, so a
+registration error also stops a detached VM before marking the box Failed.
+
+An explicit stop cancels handle operations immediately and cancels observation
+after it persists the stop. If the stop future is dropped or the write fails,
+the watcher can still record the shim's exit under lifecycle admission.
+
+Polling uses `waitid(WNOWAIT)` to keep a child shim's PID reserved while stop
+holds admission and may signal it. A host that ignores `SIGCHLD` automatically reaps children.
+The original handler then accepts `ECHILD` only after confirming the PID is absent.
+
+At registration, the watcher opens the lifecycle lock for its run and keeps the handle.
+After observing an exit, it acquires that lock before reserving the child or reading the database.
+It holds the lock through the run identity check, terminal write and child reaping.
+
+Database retries release the lock during backoff and reacquire it using the same handle.
+A read-only lock file therefore still allows the watcher to record `Stopped` and reap its child.
+
+On natural exit the watcher persists the terminal state and then reaps the child.
+When a database read or write fails, the runtime retains the reservation during retries.
+Retries start after 250 ms and back off to 5 s.
+
+Shutdown can reap the reserved child while SQLite is unavailable.
+If another lifecycle operation still holds the lock, the exit report waits for that operation to finish before releasing the PID.
+
+Later stops for that run skip signalling its released PID. Recovery can
+reconcile the persisted state when the database is writable again.
+
+```text
+Watcher (holds box lock)             Runtime shutdown         Later stop (same run)
+Acquire lock → reserve observed child
+Read state or write Stopped → database error
+Release box lock → wait to retry
+                                     Cancel watcher
+                                     Reap reserved child
+                                                             Acquire box lock
+                                                             Skip shim signal
+                                                             Retry terminal write
+```
+
+After SIGKILL, a reattached handler waits for child reaping before reporting success.
+For a shim owned by another parent, it waits for process exit.
+
+The watcher observes processes and probes health without holding admission. It reports
 events through `RuntimeImpl::apply_box_observation` using a weak runtime reference;
-resolving an event does not arm another watcher. Successful observation resolution
+resolving an event does not arm another watcher.
+
+Successful observation resolution
 reuses the in-process handle cache without reading config/state; a cache miss loads them.
 For cached lookup failures, `None` confirms the box row is gone; other lookup errors
-remain retryable by health reporting. In particular, a missing entity lock while
+remain retryable by health reporting.
+
+In particular, a missing entity lock while
 the row still exists leaves health probing enabled; a later tick can persist its
 report after the lock is restored. A missing row stops health reporting instead.
-The state refresh under lifecycle admission remains the sole authority.
-`BoxImpl::apply_observation` acquires lifecycle write admission, checks
-PID/`started_at`, and applies the report:
-health persistence or shared stop finalization (exit records, cache invalidation,
-and the configured cleanup decision). The name distinguishes this state-changing commit phase
-from the watcher's process observation and health probing outside admission.
+
+Each observation uses the persisted state under lifecycle admission to identify the run by PID and `started_at`.
+Health reports acquire admission in `BoxImpl::apply_observation`.
+Exit reports carry the guard acquired by the watcher through facade lookup and stop finalization.
+
 Successful automatic removal is recorded on that handle, so a later `stop()` remains
 idempotent even after its row and lock are gone. Unrelated missing state is not
 treated as completed automatic removal.
 
-Stop finalization publishes its in-memory terminal state only after persistence
-succeeds (or the row is already gone). A failed write leaves the run identity
-retryable instead of making the handle appear to belong to an earlier VM.
+While waiting for lifecycle admission or retrying a failed exit write, the watcher
+holds a weak runtime reference, allowing the last SDK owner to release the runtime home.
+Once final teardown completes, the watcher can reap an observed child even if a lock handle survives.
+Exit writes use a short-lived SQLite connection with a zero busy timeout so metadata
+queries remain available while another writer holds a transaction.
 
-Natural exit commits the stopped state and releases lifecycle admission before
-waiting for disk admission to complete remove-on-stop cleanup. Under both admissions,
-it rechecks persisted stopped status, absent PID, remove-on-stop policy, incomplete
-removal, and lock identity before deletion. The watcher ignores `NotFound` and
-`Stopped` cleanup errors and warns on other errors, without retries. Cleanup runs
-in the exit callback's future; aborting the watcher can cancel it, with startup
-`recover_boxes` remaining the fallback.
+After committing `Stopped`, the watcher releases the lifecycle lock. For automatic
+removal, cleanup takes the disk lock, then reacquires the lifecycle lock using the
+same handle. Other operations holding that lock delay deletion until they release it.
+
+Under both locks, cleanup rechecks the persisted stopped status, absent PID,
+remove-on-stop policy, incomplete removal, and matching lock IDs before deletion.
+
+The watcher ignores `NotFound` and
+`Stopped` cleanup errors and warns on other errors, without retries.
+
+Cleanup runs
+in the exit callback's future.
+
+If the native runtime shuts down during cleanup,
+startup `recover_boxes` handles the remaining work.
 
 Explicit start keeps `Container.Start` background and cancellable. Outbound updates
 use the host network backend without awaiting that RPC: a pending container start
@@ -272,12 +347,28 @@ Box process takeover from the host application.
 - Clean process tree management
 - Enables jailer to sandbox the shim process
 
+Binary lookup via `find_binary` (`src/boxlite/src/util/binary_finder.rs`) uses a process-wide,
+env-keyed `BinaryPathCache` to avoid rescanning runtime directories on every launch. Cache hits
+re-verify `exists()`, and lookup errors are never cached (evicting any stale entry).
+
 ### Jailer (security isolation)
 
 Defense-in-depth sandbox around the shim process. The layers, platforms, and configuration are
 described in [Security](../../concepts/security.md).
 
+On Linux, `bwrap` user-namespace capability probing (`src/boxlite/src/jailer/bwrap.rs`) uses a
+double-checked lock to singleflight concurrent cold starts, caching only successful probes so
+failed probes remain retryable. Each probe runs in its own process group with a 5-second timeout;
+on timeout, the process group is killed and the direct child is reaped before releasing the lock
+with a retryable error so waiting callers can re-probe.
+
 **Source:** `src/boxlite/src/jailer/`
+
+On Linux (`bwrap`), `BwrapSandbox::apply` calls `canonicalize` once per `PathAccess` and shares
+successful results between `BwrapCommand::with_system_dirs_resolved` (falling back to
+`resolve_destination` on failures, with per-destination deduplication; `shim_plan.ro_binds` passes
+`None` for on-demand resolution) and `bind_mounts_resolved`, and omits `/etc/resolv.conf`,
+`/etc/hosts`, `/etc/nsswitch.conf`, and `/dev/net/tun` mounts when `network_enabled` is `false`.
 
 ### Portal (host-guest communication)
 
@@ -502,6 +593,7 @@ Defined in `src/shared/proto/boxlite/v1/service.proto`:
 
 ```protobuf
 service Guest {
+  rpc Bootstrap(GuestBootstrapRequest) returns (GuestBootstrapResponse);
   rpc Init(GuestInitRequest) returns (GuestInitResponse);
   rpc Ping(PingRequest) returns (PingResponse);
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
@@ -513,6 +605,7 @@ service Container {
 
 service Execution {
   rpc Exec(ExecRequest) returns (ExecResponse);
+  rpc ExecStream(ExecRequest) returns (stream ExecStreamResponse);
   rpc Attach(AttachRequest) returns (stream ExecOutput);
   rpc SendInput(stream ExecStdin) returns (SendInputAck);
   rpc Wait(WaitRequest) returns (WaitResponse);
@@ -523,11 +616,40 @@ service Execution {
 
 ### Execution streams and init exit status
 
+New command executions use the server-streaming `ExecStream` RPC so start,
+stdout/stderr output, and exit status share a single gRPC stream:
+
+1. `started` (`ExecResponse`) is always the first frame; if `started.error` is
+   set, the stream ends immediately without an `exit` frame.
+2. `output` (`ExecOutput`) carries stdout/stderr chunks; `output_finished`
+   (`ExecStreamOutputFinished`) closes both output channels independently of
+   process exit and may carry a non-empty `diagnostic` if output attachment or
+   streaming failed.
+3. `process_exited` (`WaitResponse`) is emitted as soon as the leader process
+   exits while output pipes remain open (for example, held by descendants),
+   delivering the exit status without waiting for pipe EOF.
+4. `exit` (`WaitResponse`) is the final frame once output has finished.
+
+If the guest returns `Code::Unimplemented` in response headers or before the
+`started` frame, the host falls back to `Exec` + `Attach` + `Wait` for legacy
+guests; if the stream ends at EOF or fails with any other error before
+`started`, `exec()` fails directly without replaying `Exec` or calling `Wait`.
+Once `started` arrives with an `execution_id`, `Exec` is never replayed and
+unknown `oneof` frames are ignored for forward compatibility; if the stream then
+ends at EOF or fails with a non-`Code::Unimplemented` transport error before an
+exit status is received, the host recovers the exit status via `Wait` by
+`execution_id`. Existing sessions (`Attach` / `Wait`) and dropping both output
+receivers on `ExecStream` release the single guest output reader lease while
+keeping `Wait` active.
+
 The host opens the `SendInput` stream only when stdin first receives data or its
 sender closes. Closing stdin without writing still sends an explicit EOF frame.
-Read-only attaches never open `SendInput`. The host drives stdin alongside `Wait`
-in one task, but a `Wait` result does not stop stdin forwarding: descendants may
-still be using stdin after the original process exits.
+Read-only attaches never open `SendInput`. The host drives stdin alongside
+`ExecStream` (or `Wait` on fallback/existing sessions) in one task: an
+already-open `SendInput` stream keeps forwarding to descendants holding stdin
+after the leader process exits (neither `ProcessExited` nor `Wait` stops it),
+whereas once output also closes and the guest moves the session to `Retained`, a
+lazily opened `SendInput` stream is rejected.
 
 Before starting a container command, the guest checks the init process's exit
 slot in memory. The reaper fills that slot before the exit action writes the
@@ -544,16 +666,21 @@ Host                              Guest (Box)
   │                                 │
   │◀─── ready notification ─────────│ (vsock connect to port 2696)
   │                                 │
-  │──── Guest.Init ────────────────▶│ (mounts, rootfs, network)
-  │◀─── GuestInitResponse ──────────│
+  │──── Guest.Bootstrap ───────────▶│ (volumes, network, OCI container setup)
+  │◀─── GuestBootstrapResponse ─────│ (container result, guest info, started flag)
   │                                 │
-  │──── Container.Init ────────────▶│ (OCI container setup)
-  │◀─── ContainerInitResponse ──────│
-  │                                 │
-  │──── Execution.Exec ────────────▶│ (run commands)
-  │◀─── streaming stdout/stderr ────│
+  │──── Execution.ExecStream ──────▶│ (run commands)
+  │◀─── started / output / exit ────│
   │                                 │
 ```
+
+`Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. It can
+also start init for a fresh boot with no user main command or published ports.
+Attach-before-start leaves init staged for a later `Container.Start`. The host
+falls back to the separate `Guest.Init` and `Container.Init` RPCs only when
+`Guest.Bootstrap` returns `Unimplemented`; it uses `Ping` on that path only if
+it needs to check a guest version or capability. Other bootstrap errors are
+reported without replaying initialization.
 
 ## SDK architecture
 
