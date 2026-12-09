@@ -800,13 +800,13 @@ to 30 seconds before proceeding to `listen()`.
 becomes `DB_POOL_MAX`, and the boot warmup fills to the ceiling in rounds of five connections. Each
 opened connection stays checked out until it has answered `SELECT 1` and the fill ends, because
 pg-pool hands a released client to the next caller and the pool would never grow. `DatabasePoolWarmup`
-then ticks every ten seconds to replace what was lost and to `SELECT 1` the five longest-idle
-connections that have been idle for `DB_POOL_WARMUP_IDLE_PING_MS` (default 120 seconds). A ping gets
-`DB_POOL_CONNECTION_TIMEOUT_MS` to answer; one that does not has its socket destroyed before it is
-returned as broken. A fill opens five connections at a time and holds what it opened until it ends,
-stepping aside between rounds while requests are queued for a connection; it stops at the first
-refused connection so a recovering primary is not pressed. A probe checks the idle connections out
-for a moment and keeps at most five across a query. Pooled sockets turn on TCP keepalive with a
+then ticks every ten seconds to replace what was lost. Once every `DB_POOL_WARMUP_IDLE_PING_MS`
+(default 120 seconds) it also takes every idle connection out at once, runs `SELECT 1` on each, and
+returns them; a ping gets two seconds to answer, and a connection that misses it has its socket
+destroyed before it is handed back as broken, to be replaced by a later tick. The round is skipped
+while requests are queued for a connection. A fill opens five connections at a time and holds what
+it opened until it ends, stepping aside between rounds while requests are queued; it stops at the
+first refused connection so a recovering primary is not pressed. Pooled sockets turn on TCP keepalive with a
 60-second idle delay: neither the Node client (`keepAlive: false` by default) nor the server
 (`tcp_keepalives_idle` at its operating-system default) keeps an idle flow alive by itself, and a flow
 idle for 350 seconds is forgotten by the network on current AWS instance types. With the switch off
