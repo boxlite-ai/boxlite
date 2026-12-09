@@ -622,6 +622,7 @@ function ciWorkerResources() {
 const configuration = {
   turnstile: turnstileConfig(),
   checkpoint: checkpointConfig(),
+  fileUploadChunksEnabled: process.env.FILE_UPLOAD_CHUNKS_ENABLED === 'true',
   customDomains: customDomainConfig(),
   cloudApps: cloudAppConfig(),
   production: process.env.NODE_ENV === 'production',

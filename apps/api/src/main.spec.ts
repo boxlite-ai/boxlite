@@ -120,6 +120,9 @@ describe('API bootstrap listener', () => {
     require('./main')
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
+    expect(app.enableCors).toHaveBeenCalledWith(
+      expect.objectContaining({ exposedHeaders: ['Upload-Offset', 'Location', 'Retry-After'] }),
+    )
     expect(app.setGlobalPrefix).toHaveBeenCalledWith('api', {
       exclude: ['internal/v1/credentials/introspect'],
     })
