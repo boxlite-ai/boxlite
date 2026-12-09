@@ -263,7 +263,7 @@ export const gcpProgram =
     })
 
     const { runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
-    const runnerZones = runnerZonesFromState({
+    const runnerZones = components === 'api' ? undefined : runnerZonesFromState({
       app, stage, region, fleet: stackEnvironment.runnerFleet,
       defaultZone: config.runners.runnerZone ?? zoneIn(region, zone),
       resources: await readResources(),
