@@ -15,6 +15,7 @@ import {
 import { json, type NextFunction, type Request, type RequestHandler, type Response, urlencoded } from 'express'
 import { decode } from 'iconv-lite'
 import { isAgentApiPath } from '../boxlite-rest/agent-path'
+import { isFileUploadRoute } from '../boxlite-rest/file-upload-http'
 import { MCP_ROUTE } from './mcp-auth-metadata'
 
 /**
@@ -47,7 +48,10 @@ export function useApiBodyParsers(app: INestApplication): void {
     (isAgentApiPath(req.path) ? parseAgentJson : parseJson)(req, res, next)
   for (const parse of [jsonByRoute, urlencoded({ extended: true })]) {
     app.use((req: Request, res: Response, next: NextFunction) =>
-      MCP_PATH.test(req.path) || CLOUD_APP_PATH.test(req.path) || POSTHOG_RELAY_PATH.test(req.path)
+      MCP_PATH.test(req.path) ||
+      CLOUD_APP_PATH.test(req.path) ||
+      POSTHOG_RELAY_PATH.test(req.path) ||
+      (req.method === 'PATCH' && isFileUploadRoute(req.path))
         ? next()
         : parse(req, res, next),
     )
