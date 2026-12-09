@@ -338,3 +338,80 @@ describe('Hosted replay error contract', () => {
     }
   })
 })
+
+describe('Box API chunked file upload contract', () => {
+  const uploadPaths = {
+    collection: '/{prefix}/boxes/{box_id}/file-uploads',
+    session: '/{prefix}/boxes/{box_id}/file-uploads/{upload_id}',
+    complete: '/{prefix}/boxes/{box_id}/file-uploads/{upload_id}/complete',
+  }
+
+  const uploadErrorCodes = [
+    'upload_timeout',
+    'box_stopped',
+    'upload_state_conflict',
+    'upload_not_found',
+    'upload_offset_mismatch',
+    'upload_append_in_progress',
+    'completion_in_progress',
+    'upload_total_mismatch',
+    'upload_chunk_too_large',
+    'incomplete_upload_chunk',
+    'invalid_media_type',
+    'upload_capacity',
+    'file_upload_chunks_unavailable',
+  ] as const
+
+  it('declares all five upload operations and capability switch', () => {
+    expect(spec.paths[uploadPaths.collection].post.operationId).toBe('createFileUpload')
+    expect(spec.paths[uploadPaths.session].get.operationId).toBe('getFileUpload')
+    expect(spec.paths[uploadPaths.session].patch.operationId).toBe('appendFileUploadChunk')
+    expect(spec.paths[uploadPaths.session].delete.operationId).toBe('cancelFileUpload')
+    expect(spec.paths[uploadPaths.complete].post.operationId).toBe('completeFileUpload')
+
+    const appendOp = spec.paths[uploadPaths.session].patch
+    expect(appendOp.parameters).toContainEqual(
+      expect.objectContaining({ name: 'Upload-Offset', in: 'header', required: true }),
+    )
+    expect(appendOp.requestBody.content['application/octet-stream']).toBeDefined()
+    expect(appendOp.responses['204'].headers['Upload-Offset']).toBeDefined()
+    expect(spec.paths[uploadPaths.collection].post.responses['201'].headers.Location).toBeDefined()
+    expect(spec.paths[uploadPaths.collection].post.responses['429'].headers['Retry-After']).toBeDefined()
+
+    const config = new BoxliteConfigController().getConfig()
+    expect(typeof config.capabilities.file_upload_chunks_enabled).toBe('boolean')
+    expect(validator('ServerConfig')(config)).toBe(true)
+  })
+
+  it.each(uploadErrorCodes)('accepts upload error code %s in ErrorModel', (code) => {
+    const validate = validator('ErrorModel')
+    expect(validate({ message: 'upload failed', type: 'ConflictError', code })).toBe(true)
+  })
+
+  it('rejects unknown error codes and validates upload session schemas', () => {
+    expect(validator('ErrorModel')({ message: 'x', type: 'ConflictError', code: 'unknown_upload_code' })).toBe(false)
+
+    const escape = (p: string) => p.replace(/~/g, '~0').replace(/\//g, '~1')
+    const validateGet = ajv.getSchema(
+      `box-api#/paths/${escape(uploadPaths.session)}/get/responses/200/content/application~1json/schema`,
+    )
+    if (!validateGet) throw new Error('Missing getFileUpload response schema')
+    expect(validateGet({ next_offset: 0, state: 'receiving' })).toBe(true)
+    expect(
+      validateGet({
+        next_offset: 1024,
+        state: 'failed',
+        error: { message: 'offset mismatch', type: 'ConflictError', code: 'upload_offset_mismatch' },
+      }),
+    ).toBe(true)
+    expect(validateGet({ next_offset: -1, state: 'receiving' })).toBe(false)
+    expect(validateGet({ next_offset: 0, state: 'invalid' })).toBe(false)
+
+    const validateComplete = ajv.getSchema(
+      `box-api#/paths/${escape(uploadPaths.complete)}/post/requestBody/content/application~1json/schema`,
+    )
+    if (!validateComplete) throw new Error('Missing completeFileUpload request schema')
+    expect(validateComplete({ total_bytes: 1 })).toBe(true)
+    expect(validateComplete({ total_bytes: 0 })).toBe(false)
+  })
+})

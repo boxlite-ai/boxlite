@@ -34,6 +34,7 @@ Complete API documentation for each SDK:
 | Surface | Documentation | Description |
 |---------|---------------|-------------|
 | **Box API** | [`openapi/box.openapi.yaml`](../../openapi/box.openapi.yaml) | The portable REST contract. Groups: configuration & discovery, authentication, volumes, boxes, box lifecycle, snapshot/portability, execution, files, network, metrics, images, registries |
+| **Hosted file upload sessions** | [Upload session protocol](../../apps/api/README.md#hosted-file-upload-sessions) | Ordered 1 MiB binary chunks with a queryable offset, explicit completion, and MCP dynamic meta-tool access (`write_api_endpoint` / `read_api_endpoint`) |
 | **Agent REST design** | [Agents and turns](../contributing/investigations/2026-10-28-agent-rest-api-design.md) | Nine proposed HTTP operations covering the agent SDK API; no server routes or OpenAPI paths are added yet |
 | **Admin API** | [`openapi/admin.openapi.yaml`](../../openapi/admin.openapi.yaml) | Cloud-only contract for organization members and invitations, 4 paths, meant for the CLI and SDKs, which do not call it yet. Shares the Box API's host and credentials, but uses the hosted service's flat error response; local servers do not serve it |
 | **Reference server** | [`openapi/reference-server/`](../../openapi/reference-server/README.md) | A partial implementation used as a client test fixture, not a conformance target |
@@ -62,7 +63,7 @@ Read each server's routes rather than either README — both under-report.
 `GET /config` does not close this gap: its feature flags (`tty_enabled`,
 `streaming_enabled`, `snapshots_enabled`, `clone_enabled`, `export_enabled`,
 `import_enabled`, `inbound_update_enabled`, `exec_user_enabled`,
-`sync_exec_enabled`) cover only some routes. There is no
+`sync_exec_enabled`, `file_upload_chunks_enabled`) cover only some routes. There is no
 flag at all for volumes, images or tunnel, and a flag can disagree with the
 routes — the reference server advertises `streaming_enabled: true` while
 serving no attach route.

@@ -58,6 +58,8 @@ type Seen = {
   params: Record<string, string>
   body: unknown
   query?: unknown
+  headers?: Record<string, unknown>
+  rawBody?: Buffer
   closed?: Promise<void>
 }
 
@@ -111,6 +113,39 @@ function setup() {
     seen.push({ user: req.user, params: {}, body: undefined, query: req.query })
     res.json({ items: [] })
   })
+  app.patch(
+    '/api/v1/boxes/:box_id/file-uploads/:upload_id',
+    passport.authenticate(MCP_DELEGATION_STRATEGY, { session: false }),
+    (req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer) => chunks.push(chunk))
+      req.on('end', () => {
+        const rawBody = Buffer.concat(chunks)
+        seen.push({
+          user: req.user,
+          params: req.params as Record<string, string>,
+          body: undefined,
+          headers: req.headers,
+          rawBody,
+        })
+        if (req.params.box_id === 'busy') {
+          res
+            .status(409)
+            .set('Retry-After', '1')
+            .set('X-Internal-Debug', 'omit-me')
+            .json({ error: { message: 'finishing', type: 'ConflictError', code: 'completion_in_progress' } })
+          return
+        }
+        const nextOffset = Number(req.headers['upload-offset'] ?? 0) + rawBody.length
+        res
+          .status(204)
+          .set('Upload-Offset', String(nextOffset))
+          .set('Location', `/api/v1/boxes/${req.params.box_id}/file-uploads/${req.params.upload_id}`)
+          .set('X-Internal-Debug', 'omit-me')
+          .end()
+      })
+    },
+  )
   const dispatcher = new McpDispatcher({ httpAdapter: { getInstance: () => app } } as never, delegation, {
     matchAttachPath: () => null,
   } as never)
@@ -250,5 +285,71 @@ describe('McpDispatcher', () => {
     expect(delegation.take(nonce)).toBe(caller)
     expect(delegation.take(nonce)).toBeUndefined()
     expect(delegation.take('guessed-nonce')).toBeUndefined()
+  })
+
+  it('forwards binary upload headers and captures only whitelisted response headers', async () => {
+    const { dispatcher, seen } = setup()
+    const appendChunk = catalog.get('appendFileUploadChunk') as McpOperation
+    const payload = Buffer.from('chunk-bytes')
+    const uploadId = '123e4567-e89b-12d3-a456-426614174000'
+
+    const ok = await dispatcher.call(
+      appendChunk,
+      { box_id: 'my-box', upload_id: uploadId, 'Upload-Offset': 128, body_base64: payload.toString('base64') },
+      mcpRequest({ userId: 'u' }),
+    )
+
+    expect(ok.status).toBe(204)
+    expect(ok.headers).toEqual({
+      'upload-offset': String(128 + payload.length),
+      location: `/api/v1/boxes/my-box/file-uploads/${uploadId}`,
+    })
+    expect(seen[0].headers?.['content-type']).toBe('application/octet-stream')
+    expect(seen[0].headers?.['content-length']).toBe(String(payload.length))
+    expect(seen[0].headers?.['upload-offset']).toBe('128')
+    expect(seen[0].headers?.['transfer-encoding']).toBeUndefined()
+    expect(seen[0].rawBody).toEqual(payload)
+
+    const busy = await dispatcher.call(
+      appendChunk,
+      { box_id: 'busy', upload_id: uploadId, 'Upload-Offset': 0, body_base64: payload.toString('base64') },
+      mcpRequest({ userId: 'u' }),
+    )
+    expect(busy.status).toBe(409)
+    expect(busy.headers).toEqual({ 'retry-after': '1' })
+  })
+
+  it.each(['not!valid', 'AAA', 'AA=A', 'AAAA\n', 'AB==', 'AAB='])(
+    'rejects malformed body_base64 %j before reaching the route',
+    async (bad) => {
+      const { dispatcher, seen } = setup()
+      const appendChunk = catalog.get('appendFileUploadChunk') as McpOperation
+
+      await expect(
+        dispatcher.call(
+          appendChunk,
+          { box_id: 'my-box', upload_id: '123e4567-e89b-12d3-a456-426614174000', 'Upload-Offset': 0, body_base64: bad },
+          mcpRequest({ userId: 'u' }),
+        ),
+      ).rejects.toBeInstanceOf(McpArgumentError)
+      expect(seen).toHaveLength(0)
+    },
+  )
+
+  it('rejects missing, non-string, or oversized body_base64 before reaching the route', async () => {
+    const { dispatcher, seen } = setup()
+    const appendChunk = catalog.get('appendFileUploadChunk') as McpOperation
+    const baseArgs = { box_id: 'my-box', upload_id: '123e4567-e89b-12d3-a456-426614174000', 'Upload-Offset': 0 }
+
+    for (const args of [
+      baseArgs,
+      { ...baseArgs, body_base64: 123 },
+      { ...baseArgs, body_base64: Buffer.alloc(MCP_MAX_BINARY_BYTES + 1).toString('base64') },
+    ]) {
+      await expect(dispatcher.call(appendChunk, args, mcpRequest({ userId: 'u' }))).rejects.toBeInstanceOf(
+        McpArgumentError,
+      )
+    }
+    expect(seen).toHaveLength(0)
   })
 })

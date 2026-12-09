@@ -16,10 +16,12 @@ import {
   Module,
   NestModule,
   Param,
+  Patch,
   Post,
   Put,
   Req,
   RequestMethod,
+  Res,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common'
@@ -28,7 +30,7 @@ import { Test } from '@nestjs/testing'
 import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY } from '@modelcontextprotocol/server'
 import { MCP_STRATEGY } from '@rekog/mcp-nest'
 import { ApiOperation, DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
-import type { Request } from 'express'
+import type { Request, Response } from 'express'
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import { resolve } from 'node:path'
@@ -52,6 +54,7 @@ import { setMcpOAuthScopes } from './mcp-oauth-policy'
 import { servedOperations } from './mcp-routes'
 import { McpTools } from './mcp-tools'
 import { cloudAppRequest } from '../cloud-app/cloud-app-http'
+import { validateFileUploadChunk } from '../boxlite-rest/file-upload-http'
 
 // `McpDispatcher` routes attach upgrades through `BoxliteWsProxyService`, whose
 // proxy dependency ships ESM that Jest does not transform.
@@ -111,6 +114,51 @@ class BoxRoute {
     for await (const chunk of req) bytes += (chunk as Buffer).length
     return { bytes }
   }
+
+  @Post(':boxId/file-uploads')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  createFileUpload(@Param('boxId') boxId: string, @Res() res: Response) {
+    if (boxId === 'capacity') {
+      res
+        .status(429)
+        .setHeader('Retry-After', '2')
+        .json({
+          error: { message: 'upload capacity exhausted', type: 'ResourceExhaustedError', code: 'upload_capacity' },
+        })
+      return
+    }
+    const uploadId = '123e4567-e89b-12d3-a456-426614174000'
+    const uploadUrl = `/api/v1/boxes/${boxId}/file-uploads/${uploadId}`
+    res.status(201).location(uploadUrl).json({ upload_id: uploadId, upload_url: uploadUrl, chunk_size_bytes: 1048576 })
+  }
+
+  @Get(':boxId/file-uploads/:uploadId')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  getFileUpload() {
+    return { next_offset: 5, state: 'receiving' }
+  }
+
+  @Patch(':boxId/file-uploads/:uploadId')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  async appendFileUploadChunk(@Req() req: Request, @Res() res: Response) {
+    validateFileUploadChunk(req)
+    let bytes = 0
+    for await (const chunk of req) bytes += (chunk as Buffer).length
+    const nextOffset = Number(req.headers['upload-offset']) + bytes
+    res.status(204).setHeader('Upload-Offset', String(nextOffset)).end()
+  }
+
+  @Post(':boxId/file-uploads/:uploadId/complete')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  completeFileUpload(@Res() res: Response) {
+    res.status(204).end()
+  }
+
+  @Delete(':boxId/file-uploads/:uploadId')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  cancelFileUpload(@Res() res: Response) {
+    res.status(204).end()
+  }
 }
 
 /** A non-MCP route that reads a JSON body, parsed by the default parsers. */
@@ -124,11 +172,7 @@ class EchoRoute {
 
 @Controller()
 class AppStreamRoute {
-  @Post([
-    'v1/:organizationId/apps',
-    'v1/:organizationId/apps/{*path}',
-    'internal/apps/ingress/:environmentId/{*path}',
-  ])
+  @Post(['v1/:organizationId/apps', 'v1/:organizationId/apps/{*path}', 'internal/apps/ingress/:environmentId/{*path}'])
   async receive(@Req() request: Request) {
     return { body: await cloudAppRequest(request, 'https://app.example.test/webhook').text() }
   }
@@ -598,5 +642,103 @@ describe('/mcp', () => {
     expect(served({ method: 'get', path: '/api/v1/boxes/{box_id}', webSocket: false })).toBe(true)
     expect(served({ method: 'post', path: '/mcp', webSocket: false })).toBe(true)
     expect(served({ method: 'get', path: '/api/v1/boxes', webSocket: false })).toBe(false)
+  })
+
+  it('runs the five chunked upload operations through MCP meta-tools with OAuth write:boxes', async () => {
+    const oauth = 'Bearer oauth:write:boxes'
+    const uploadId = '123e4567-e89b-12d3-a456-426614174000'
+
+    const created = await call(
+      'write_api_endpoint',
+      {
+        operationId: 'createFileUpload',
+        arguments: { box_id: 'my-box', body: { path: '/workspace', overwrite: true } },
+      },
+      oauth,
+    )
+    expect(created.status).toBe(200)
+    expect(created.json.result.isError).toBe(false)
+    expect(created.json.result.structuredContent).toEqual({
+      upload_id: uploadId,
+      upload_url: `/api/v1/boxes/my-box/file-uploads/${uploadId}`,
+      chunk_size_bytes: 1048576,
+    })
+
+    const appended = await call(
+      'write_api_endpoint',
+      {
+        operationId: 'appendFileUploadChunk',
+        arguments: {
+          box_id: 'my-box',
+          upload_id: uploadId,
+          'Upload-Offset': 0,
+          body_base64: Buffer.from('hello').toString('base64'),
+        },
+      },
+      oauth,
+    )
+    expect(appended.status).toBe(200)
+    expect(appended.json.result).toEqual({
+      content: [{ type: 'text', text: '{"upload_offset":5}' }],
+      structuredContent: { upload_offset: 5 },
+      isError: false,
+    })
+
+    const status = await call(
+      'read_api_endpoint',
+      { operationId: 'getFileUpload', arguments: { box_id: 'my-box', upload_id: uploadId } },
+      oauth,
+    )
+    expect(status.status).toBe(200)
+    expect(status.json.result.structuredContent).toEqual({ next_offset: 5, state: 'receiving' })
+
+    const completed = await call(
+      'write_api_endpoint',
+      {
+        operationId: 'completeFileUpload',
+        arguments: { box_id: 'my-box', upload_id: uploadId, body: { total_bytes: 5 } },
+      },
+      oauth,
+    )
+    expect(completed.status).toBe(200)
+    expect(completed.json.result).toEqual({ content: [{ type: 'text', text: 'HTTP 204' }], isError: false })
+
+    const cancelled = await call(
+      'write_api_endpoint',
+      { operationId: 'cancelFileUpload', arguments: { box_id: 'my-box', upload_id: uploadId } },
+      oauth,
+    )
+    expect(cancelled.status).toBe(200)
+    expect(cancelled.json.result).toEqual({ content: [{ type: 'text', text: 'HTTP 204' }], isError: false })
+  })
+
+  it('requires write:boxes for OAuth chunked upload operations and surfaces Retry-After on 429', async () => {
+    const uploadId = '123e4567-e89b-12d3-a456-426614174000'
+    for (const [tool, operationId, args] of [
+      ['write_api_endpoint', 'createFileUpload', { box_id: 'my-box', body: { path: '/workspace' } }],
+      ['read_api_endpoint', 'getFileUpload', { box_id: 'my-box', upload_id: uploadId }],
+      [
+        'write_api_endpoint',
+        'appendFileUploadChunk',
+        { box_id: 'my-box', upload_id: uploadId, 'Upload-Offset': 0, body_base64: Buffer.from('a').toString('base64') },
+      ],
+      ['write_api_endpoint', 'completeFileUpload', { box_id: 'my-box', upload_id: uploadId, body: { total_bytes: 1 } }],
+      ['write_api_endpoint', 'cancelFileUpload', { box_id: 'my-box', upload_id: uploadId }],
+    ] as const) {
+      const denied = await call(tool, { operationId, arguments: args }, 'Bearer oauth:read:volumes')
+      expect(denied.status).toBe(403)
+    }
+
+    const limited = await call(
+      'write_api_endpoint',
+      { operationId: 'createFileUpload', arguments: { box_id: 'capacity', body: { path: '/workspace' } } },
+      'Bearer oauth:write:boxes',
+    )
+    expect(limited.status).toBe(200)
+    expect(limited.json.result.isError).toBe(true)
+    expect(limited.json.result.structuredContent).toMatchObject({
+      error: { code: 'upload_capacity' },
+      retry_after: 2,
+    })
   })
 })
