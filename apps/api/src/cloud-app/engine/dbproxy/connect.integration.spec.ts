@@ -231,6 +231,45 @@ describeDatabase('PostgreSQL sessions over the App WebSocket endpoint', () => {
       statements: 112,
     })
   }, 120_000)
+  it('survives a failing Activity insert and lets the next connection record a fresh row', async () => {
+    const store = fixture.store
+    const recordActivity = store.recordActivity.bind(store)
+    let release!: () => void
+    const failed = new Promise<void>((r) => (release = r))
+    let inserts = 0
+    store.recordActivity = async (...args: Parameters<Store['recordActivity']>) => {
+      // The run's insert hangs while a second connection joins it; it then fails.
+      if (++inserts === 1) {
+        await failed
+        throw new Error('activity store down')
+      }
+      return recordActivity(...args)
+    }
+    // session.ts fires the tracker without awaiting it, so a failing write must be
+    // contained by the tracker's caller: an escaped rejection exits the Node process.
+    const rejections: unknown[] = []
+    const onRejected = (reason: unknown) => rejections.push(reason)
+    process.on('unhandledRejection', onRejected)
+    try {
+      await carryQueries('reader', 'failure-session-a')
+      await carryQueries('reader', 'failure-session-a')
+      release()
+      await carryQueries('reader', 'failure-session-b')
+    } finally {
+      store.recordActivity = recordActivity
+      process.off('unhandledRejection', onRejected)
+      await new Promise<void>((r) => setImmediate(r))
+      expect(rejections).toEqual([])
+    }
+    expect(
+      await fixture.store.all(
+        "SELECT id FROM activity WHERE app_id = ? AND action = 'db.proxy' AND detail->>'session' = ?",
+        appId,
+        'failure-session-a',
+      ),
+    ).toEqual([])
+    expect(await closedActivity('failure-session-b')).toMatchObject(closedReader)
+  })
   it('releases the environment connection budget when idle WebSockets disconnect before login', async () => {
     const headers = { authorization: 'Bearer test-member' }
     const connections: WebSocket[] = []

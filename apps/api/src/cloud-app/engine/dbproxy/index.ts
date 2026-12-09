@@ -7,7 +7,8 @@ import { principalStorage } from '../platform-principal'
  *
  * Activity: one row per proxy run (the CLI names it with `X-BoxLite-Proxy-Session`), action
  * `db.proxy`, detail `{role, session, started_at, ended_at, duration_ms, connections, open,
- * statements, refused}`, updated as its connections open and close.
+ * statements, refused}`, updated as its connections open and close. A run's writes are
+ * serialized; a failing write is logged, never surfaced as an unhandled rejection.
  */
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -95,6 +96,8 @@ function track(ctx: Ctx, app: AppRow, env: EnvRow, actor: string, role: 'reader'
           console.log(`[db-proxy] ${app.name}/${env.name} ${role} session ${session} opened by ${actor}`)
         })().catch((error: unknown) => {
           // Without a row there is nothing to record: the next connection of the run creates one.
+          // Connections that joined this run keep updating `activityId` 0, which touches nothing:
+          // their session detail is lost with the row.
           if (runs.get(key) === created) runs.delete(key)
           throw error
         })
@@ -202,7 +205,8 @@ export function handleDbConnect(ctx: Ctx, req: IncomingMessage, socket: Duplex, 
       typeof header === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(header)
         ? header
         : `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-    const t = track(ctx, app, env, actor, write ? 'owner' : 'reader', session)
+    const role = write ? 'owner' : 'reader'
+    const t = track(ctx, app, env, actor, role, session)
     let reached = false
     ws.on('close', () => {
       if (!reached) t.release()
@@ -212,11 +216,27 @@ export function handleDbConnect(ctx: Ctx, req: IncomingMessage, socket: Duplex, 
       write,
       main: env.name === 'main',
       login: (refresh) => appdb.loginUrl!(ownerUrl, write ? 'owner' : 'reader', { refresh }),
+      // session.ts fires both without awaiting: a failed Activity write must be logged here,
+      // or it reaches Node as an unhandled rejection, which exits the process.
       onOpen: async () => {
         reached = true
-        await t.onOpen()
+        await t
+          .onOpen()
+          .catch((err: unknown) =>
+            console.warn(
+              `[db-proxy] ${app.name}/${env.name} ${role} session ${session} opening not recorded: ${(err as Error)?.message ?? err}`,
+            ),
+          )
       },
-      onClose: async (stats) => await t.onClose(stats),
+      onClose: async (stats) => {
+        await t
+          .onClose(stats)
+          .catch((err: unknown) =>
+            console.warn(
+              `[db-proxy] ${app.name}/${env.name} ${role} session ${session} closing not recorded: ${(err as Error)?.message ?? err}`,
+            ),
+          )
+      },
     })
   })()
 }
