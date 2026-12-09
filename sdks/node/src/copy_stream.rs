@@ -60,7 +60,11 @@ impl JsCopyInWriter {
                 tokio::select! {
                     biased;
                     Ok(()) = cancel_rx.changed() => Some((Err(abort_err()), (rx, cancel_rx, true))),
-                    item = rx.recv() => item.map(|chunk| (chunk, (rx, cancel_rx, false))),
+                    item = rx.recv() => match item {
+                        Some(chunk) => Some((chunk, (rx, cancel_rx, false))),
+                        None if *cancel_rx.borrow() => Some((Err(abort_err()), (rx, cancel_rx, true))),
+                        None => None,
+                    },
                 }
             },
         ));
