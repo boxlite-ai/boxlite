@@ -64,14 +64,6 @@ func (a *BoxliteAdapter) Ping(ctx context.Context) error {
 	return a.client.Ping(ctx)
 }
 
-func (a *BoxliteAdapter) ExportBox(ctx context.Context, boxId, destDir string) (string, error) {
-	return a.client.ExportBox(ctx, boxId, destDir)
-}
-
-func (a *BoxliteAdapter) ImportBox(ctx context.Context, boxId, archivePath string) error {
-	return a.client.ImportBox(ctx, boxId, archivePath)
-}
-
 func (a *BoxliteAdapter) ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error) {
 	return a.client.ExportCheckpoint(ctx, boxId, destDir, kind)
 }
@@ -82,4 +74,11 @@ func (a *BoxliteAdapter) RestoreCheckpoint(ctx context.Context, request checkpoi
 
 func (a *BoxliteAdapter) RetireCheckpointTarget(ctx context.Context, target string) error {
 	return a.client.RetireCheckpointTarget(ctx, target)
+}
+
+func (a *BoxliteAdapter) CancelMigration(ctx context.Context, req checkpoint.RestoreRequest) error {
+	return a.client.CancelMigration(ctx, req)
+}
+func (a *BoxliteAdapter) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {
+	return a.client.DiscardMigrationSource(ctx, target, nativeID)
 }

@@ -52,8 +52,9 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	}
 
 	close(declared)
-	if got := <-declared; got != "filestore,direct-create-v1,volume-mount-options,sync-exec" {
-		t.Fatalf("poll capabilities = %q, want filestore,direct-create-v1,volume-mount-options,sync-exec", got)
+	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration"
+	if got := <-declared; got != want {
+		t.Fatalf("poll capabilities = %q, want %q", got, want)
 	}
 }
 
