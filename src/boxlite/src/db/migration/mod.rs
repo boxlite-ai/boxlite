@@ -7,6 +7,7 @@
 mod v10_to_v11;
 mod v11_to_v12;
 mod v12_to_v13;
+mod v13_to_v14;
 mod v2_to_v3;
 mod v3_to_v4;
 mod v4_to_v5;
@@ -89,5 +90,6 @@ fn all_migrations() -> Vec<Box<dyn Migration>> {
         Box::new(v10_to_v11::ImmutableArtifacts),
         Box::new(v11_to_v12::ColdMembers),
         Box::new(v12_to_v13::RunnerAccessOrder),
+        Box::new(v13_to_v14::ObjectVersions),
     ]
 }

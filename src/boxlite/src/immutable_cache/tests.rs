@@ -46,11 +46,11 @@ fn immutable_cache_checkpoint_evicts_and_registers_only_its_captured_generation(
     fs::remove_file(&disk).unwrap();
     drop(lease);
     cache
-        .record_checkpoint_source(&checkpoint, 43, &sha)
+        .record_checkpoint_source(&checkpoint, "43", &sha)
         .unwrap();
     assert!(
         cache
-            .record_checkpoint_source(&checkpoint, 44, &sha)
+            .record_checkpoint_source(&checkpoint, "44", &sha)
             .is_err()
     );
     fs::write(&disk, b"recent image").unwrap();
@@ -73,7 +73,7 @@ fn immutable_cache_checkpoint_evicts_and_registers_only_its_captured_generation(
     let member = cache.describe(&checkpoint).unwrap().unwrap();
     let receipt = member.source.clone().unwrap();
     let mut wrong = receipt.clone();
-    wrong.generation += 1;
+    wrong.object_version = "44".into();
     assert!(cache.evict_local(&member, &wrong).is_err());
     assert!(child.exists());
     let bytes = fs::metadata(&child).unwrap().blocks() * 512;
@@ -156,7 +156,7 @@ fn unbound_box_backing_chain_skips_remote_io_on_every_sweep() {
         scope: members[0].scope.clone(),
         digest: members[0].digest.clone(),
         uri: "gs://bucket/cache/one".into(),
-        generation: 19,
+        object_version: "19".into(),
         archive_sha: None,
     };
     for _ in 0..2 {
@@ -197,7 +197,7 @@ fn immutable_cache_protects_readers_and_rejects_corrupt_and_replaced_replicas() 
         scope: member.scope.clone(),
         digest: member.digest.clone(),
         uri: "gs://demo/cache/ext4".into(),
-        generation: 41,
+        object_version: "41".into(),
         archive_sha: None,
     };
     assert!(!cache.eligible(&member).unwrap());

@@ -57,8 +57,8 @@ pub(crate) async fn import_box(
     let cold = archive.cold_checkpoint;
     let _lease = tokio::task::spawn_blocking(move || {
         let lease = install_disks(&temp_path, &staging_clone, &cache, version.as_ref())?;
-        if let (Some(key), Some((generation, sha))) = (version.as_ref(), cold) {
-            cache.record_checkpoint_source(key, generation, &sha)?;
+        if let (Some(key), Some((object_version, sha))) = (version.as_ref(), cold) {
+            cache.record_checkpoint_source(key, &object_version, &sha)?;
         }
         Ok::<_, BoxliteError>(lease)
     })

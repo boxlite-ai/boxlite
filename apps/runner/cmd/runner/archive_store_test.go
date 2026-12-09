@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/boxlite-ai/runner/cmd/runner/config"
-	"github.com/boxlite-ai/runner/pkg/storage"
 )
 
 func TestArchiveStoreFactoryKeepsGCSIndependentFromS3(t *testing.T) {
@@ -20,14 +19,13 @@ func TestArchiveStoreFactoryKeepsGCSIndependentFromS3(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := archiveStore(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			scheme, ok := store.(*storage.SchemeArchiveStore)
-			if !ok || scheme.GCS == nil {
+			if store.GCS == nil {
 				t.Fatalf("factory did not configure GCS: %T", store)
 			}
-			if err := scheme.Check("gs://archives/box.boxlite"); err != nil {
+			if err := store.Check("gs://archives/box.boxlite"); err != nil {
 				t.Fatal(err)
 			}
-			if err := scheme.Check("s3://archives/box.boxlite"); (err == nil) != (name == "S3 available") {
+			if err := store.Check("s3://archives/box.boxlite"); (err == nil) != (name == "S3 available") {
 				t.Fatalf("S3 availability = %v", err)
 			}
 		})

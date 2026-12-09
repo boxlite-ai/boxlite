@@ -451,7 +451,7 @@ mod tests {
             scope: member.scope.clone(),
             digest: member.digest.clone(),
             uri: "gs://test/cache/oci".into(),
-            generation: 19,
+            object_version: "19".into(),
             archive_sha: None,
         };
         assert!(matches!(

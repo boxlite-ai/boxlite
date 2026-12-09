@@ -11,8 +11,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/boxlite-ai/runner/pkg/storage"
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,8 +111,8 @@ func (s *nativeArchiveStore) Upload(context.Context, string, string) error {
 func (s *nativeArchiveStore) Remove(context.Context, string) error {
 	return fmt.Errorf("unexpected removal")
 }
-func (s *nativeArchiveStore) DownloadWithGeneration(ctx context.Context, uri, path string) (int64, error) {
-	return 41, s.Download(ctx, uri, path)
+func (s *nativeArchiveStore) DownloadWithVersion(ctx context.Context, uri, path string) (string, error) {
+	return "41", s.Download(ctx, uri, path)
 }
 
 func (s *nativeArchiveStore) Download(_ context.Context, _ string, path string) error {
@@ -313,7 +317,7 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 				foreignHold := true
 				cold := testColdStore{
 					onProtect: func(_ context.Context, m sdk.RunnerCacheMember) (sdk.RunnerRecoveryRef, error) {
-						if m.Source == nil || m.Source.URI != ref.ArcPath || m.Source.Generation != 41 || *m.Source.ArchiveSHA != artifact.SHA256 {
+						if m.Source == nil || m.Source.URI != ref.ArcPath || m.Source.ObjectVersion != "41" || *m.Source.ArchiveSHA != artifact.SHA256 {
 							return sdk.RunnerRecoveryRef{}, fmt.Errorf("wrong checkpoint receipt")
 						}
 						if foreignHold {
@@ -322,7 +326,7 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 						return *m.Source, nil
 					},
 					onFetch: func(_ context.Context, m sdk.RunnerCacheMember, path string) error {
-						if m.Recovery.URI != ref.ArcPath || m.Recovery.Generation != 41 {
+						if m.Recovery.URI != ref.ArcPath || m.Recovery.ObjectVersion != "41" {
 							return fmt.Errorf("wrong download generation")
 						}
 						reads++
@@ -374,5 +378,86 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 				t.Fatalf("destroy did not resolve mapping: %#v %v", boxes, err)
 			}
 		})
+	}
+}
+
+// The endpoint is dedicated to this test. Each run uses its own versioned S3 bucket.
+func TestCheckpointNativeS3ColdRestore(t *testing.T) {
+	endpoint := os.Getenv("BOXLITE_TEST_MINIO_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("set BOXLITE_TEST_MINIO_ENDPOINT to a local disposable MinIO endpoint")
+	}
+	addr, err := url.Parse(endpoint)
+	if err != nil || addr.Scheme != "http" || addr.Hostname() != "127.0.0.1" {
+		t.Fatal("expected loopback MinIO endpoint")
+	}
+	ctx := t.Context()
+	bucket := "checkpoint-" + uuid.NewString()
+	raw, err := minio.New(addr.Host, &minio.Options{Region: "us-east-1", Creds: credentials.NewStaticV4("localtest", "local-test-password", "")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = raw.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = raw.EnableVersioning(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := storage.NewS3ArchiveStore(storage.S3ArchiveStoreConfig{EndpointUrl: endpoint, Region: "us-east-1", Bucket: bucket, AccessKeyId: "localtest", SecretAccessKey: "local-test-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := &storage.SchemeArchiveStore{S3: s3}
+	cold, err := registry.ColdStore("s3://" + bucket + "/cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	t.Cleanup(func() { _ = client.Close() })
+	capture := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64))
+	uri := "s3://" + bucket + "/archive.boxlite"
+	if err = s3.Upload(ctx, uri, capture.Path); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "import.boxlite")
+	version, err := registry.DownloadWithVersion(ctx, uri, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := rt.ImportCheckpoint(ctx, path, "child", uri, "capture", capture.SHA256, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	tier, err := openTier(ctx, rt, diskColdStore{store: cold}, filepath.Join(home, "work", "immutable-cache"), client.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.cacheTier = tier
+	freed, err := tier.sweep(ctx, 90, 80, func() (uint8, error) { return 95, nil })
+	if err != nil || freed == 0 {
+		t.Fatalf("S3 eviction: freed=%d err=%v", freed, err)
+	}
+	members, err := rt.LocalCacheMembers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 0 {
+		t.Fatal("evicted checkpoint still resident")
+	}
+	if err = cold.DeleteSource(ctx, storage.ColdObject{ObjectVersion: storage.ObjectVersion{URI: uri, ID: version}, SHA256: capture.SHA256}); err != nil {
+		t.Fatal(err)
+	}
+	if err = client.withCacheParent(ctx, b.ID(), sdk.CacheBound, func() error { _, err := b.Export(ctx, t.TempDir()); return err }); err != nil {
+		t.Fatalf("export after source release: %v", err)
+	}
+	members, err = rt.LocalCacheMembers()
+	if err != nil || len(members) != 1 || members[0].Recovery == nil || members[0].Recovery.ObjectVersion != version {
+		t.Fatalf("restored object version: %+v %v", members, err)
 	}
 }

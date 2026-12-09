@@ -83,7 +83,7 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 	}
 	capture := archive.Artifact
 	version := capture.SourceBoxID + "/" + capture.CheckpointID + "/" + capture.ExportJobID + "/" + capture.NormalizedKind()
-	bx, err := n.client.runtime.ImportCheckpoint(ctx, path, name, capture.ArcPath, version, capture.SHA256, archive.GCSGeneration)
+	bx, err := n.client.runtime.ImportCheckpoint(ctx, path, name, capture.ArcPath, version, capture.SHA256, archive.ObjectVersion)
 	if err != nil {
 		return "", err
 	}

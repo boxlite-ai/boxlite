@@ -100,7 +100,7 @@ func makeTierRuntime(t *testing.T) *tierRuntime {
 			t.Fatal(err)
 		}
 		rt.members[v] = sdk.RunnerCacheMember{Scope: v + ":source", Version: v, Digest: scopeHash(v), Path: path,
-			Recovery: &sdk.RunnerRecoveryRef{URI: "gs://test/" + v, Generation: 1}, Size: uint64(len(v))}
+			Recovery: &sdk.RunnerRecoveryRef{URI: "gs://test/" + v, ObjectVersion: "1"}, Size: uint64(len(v))}
 	}
 	return rt
 }

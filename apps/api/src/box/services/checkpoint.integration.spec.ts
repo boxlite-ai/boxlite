@@ -874,11 +874,22 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     const checkpoint = await readyCheckpoint()
     let liveGeneration = '41'
     const mutations: string[] = []
+    let metadata = {}
+    let metageneration = 1
     const bucket = jest.spyOn(Storage.prototype, 'bucket').mockReturnValue({
-      file: (_name: string, options?: { generation?: string }) => ({
-        getMetadata: async () => {
+      file: () => ({
+        getMetadata: async (options?: { generation: string }) => {
           if (options?.generation && options.generation !== liveGeneration) throw { code: 404 }
-          return [{ generation: liveGeneration, metageneration: '1' }]
+          return [{ generation: liveGeneration, metageneration: String(metageneration), metadata }]
+        },
+        setMetadata: async (
+          update: { metadata: Record<string, string> },
+          options: { generation: string; ifMetagenerationMatch: string },
+        ) => {
+          if (options.generation !== liveGeneration || options.ifMetagenerationMatch !== String(metageneration))
+            throw { code: 412 }
+          metadata = update.metadata
+          metageneration++
         },
         delete: async ({ ifGenerationMatch }: { ifGenerationMatch: string }) => {
           mutations.push(ifGenerationMatch ?? liveGeneration)

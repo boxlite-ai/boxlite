@@ -1097,15 +1097,19 @@ restore downloads the archive again.
 
 The native runtime retains the validated disk member in the same immutable cache as OCI image disks. Two Boxes restored from one capture use separate writable qcow2 children backed by the same read-only file. The source object URI and capture identity fix the version, so a later import with different disk bytes cannot replace its parent.
 
-To enable disk-pressure eviction, set `IMMUTABLE_CACHE_GCS_PREFIX` to a Runner-owned `gs://bucket/prefix` for image objects. Set `IMMUTABLE_CACHE_HIGH_PERCENT` and `IMMUTABLE_CACHE_LOW_PERCENT` to whole percentages with `0 < low < high <= 100`. Leaving the prefix unset keeps the local cache and its access order enabled.
+To enable disk-pressure eviction, set `IMMUTABLE_CACHE_PREFIX` to a Runner-owned `gs://bucket/prefix` or `s3://bucket/prefix` for image objects. Set `IMMUTABLE_CACHE_HIGH_PERCENT` and `IMMUTABLE_CACHE_LOW_PERCENT` to whole percentages with `0 < low < high <= 100`. Leaving the prefix unset keeps the local cache and its access order enabled.
 
 The Go Runner records successful uses by scope and disk digest. After upload, it checks for intervening use before asking the runtime to release the local replica.
 
 The Runner checks filesystem usage every minute. Its GCS identity needs image object create/read access and checkpoint object read/metadata-update access. Failed uploads or holds keep the local bytes available.
 
-The API pins the first observed generation in the existing checkpoint row before releasing the original reference. A retry after an API restart targets the same generation, including when the object name has been reused.
+For S3, enable bucket versioning and configure the Runner's existing S3 archive client. Permit versioned reads and deletes on managed data, conditional puts and reads on reference records, and image uploads. Keep managed versions and reference records outside blanket expiration policies.
 
-When a generation carries `boxlite-cold=1`, the API keeps the object and hold and sets `boxlite-original=0` using both generation and metageneration preconditions. Cold generations remain billable until a future cross-Runner reclamation policy releases them.
+The API pins the first observed object version before releasing the original reference. If a cold reference exists, the object remains available for restore. A retry after an API restart targets that same version, even when the object name has been reused.
+
+Cold uploads return a fixed recovery reference on success. Releasing the source or cold reference returns success once that reference is gone and any required physical deletion has completed.
+
+Conditional retries stay inside the GCS or S3 backend. Automatic cross-Runner cold-reference reclamation is deferred.
 
 `IMPORT_CHECKPOINT` downloads and verifies SHA-256, imports a candidate under an
 operation-specific native name, publishes its public-to-native identity mapping,

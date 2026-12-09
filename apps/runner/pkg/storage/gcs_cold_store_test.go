@@ -27,11 +27,11 @@ import (
 
 func TestGCSColdStoreRejectsInvalidImagePrefixes(t *testing.T) {
 	for _, prefix := range []string{"http://bucket/cache", "gs:///cache", "gs://bucket/../cache", "gs://user@bucket/cache", "gs://bucket/cache?token=1"} {
-		if _, err := NewGCSColdStore(prefix); err == nil {
+		if _, err := (&SchemeArchiveStore{GCS: &GCSArchiveStore{}}).ColdStore(prefix); err == nil {
 			t.Errorf("accepted prefix %q", prefix)
 		}
 	}
-	if _, err := NewGCSColdStore("gs://bucket/cache"); err != nil {
+	if _, err := (&SchemeArchiveStore{GCS: &GCSArchiveStore{}}).ColdStore("gs://bucket/cache"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -90,23 +90,23 @@ func TestGCSColdStoreCheckpointHoldSurvivesMetadataConflictAndRejectsOtherGenera
 	}))
 	defer server.Close()
 	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
-	store := &GCSColdStore{}
+	store := &gcsColdStore{objects: &GCSArchiveStore{}}
 	ctx := t.Context()
 	uri := "gs://bucket/capture"
-	if err := store.RetainCheckpoint(ctx, uri, 41, sha); err != nil {
+	if err := store.retainCheckpoint(ctx, ObjectVersion{uri, "41"}, sha); err != nil {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(t.TempDir(), "stage")
 	if err := os.WriteFile(dst, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.FetchCheckpoint(ctx, uri, 41, sha, dst); err != nil {
+	if err := store.download(ctx, ObjectVersion{uri, "41"}, sha, dst); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RetainCheckpoint(ctx, uri, 42, sha); err == nil {
+	if err := store.retainCheckpoint(ctx, ObjectVersion{uri, "42"}, sha); err == nil {
 		t.Fatal("retained an unrelated object generation")
 	}
-	if err := store.RetainCheckpoint(ctx, uri, 41, strings.Repeat("0", 64)); err == nil {
+	if err := store.retainCheckpoint(ctx, ObjectVersion{uri, "41"}, strings.Repeat("0", 64)); err == nil {
 		t.Fatal("retained the wrong archive bytes")
 	}
 }
@@ -131,8 +131,8 @@ func TestGCSColdStoreCheckpointLeavesForeignHoldWithItsOwner(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
-	store := &GCSColdStore{}
-	err := store.RetainCheckpoint(t.Context(), "gs://bucket/original", 41, hex.EncodeToString(sum[:]))
+	store := &gcsColdStore{objects: &GCSArchiveStore{}}
+	err := store.retainCheckpoint(t.Context(), ObjectVersion{"gs://bucket/original", "41"}, hex.EncodeToString(sum[:]))
 	if err == nil || patches.Load() != 0 {
 		t.Fatalf("foreign hold must stay untouched: patches=%d err=%v", patches.Load(), err)
 	}
@@ -220,36 +220,120 @@ func TestGCSColdStoreImagePinsGenerationAndValidatesExistingBytes(t *testing.T) 
 	defer server.Close()
 	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
 	ctx := t.Context()
-	store := GCSColdStore{imagePrefix: "gs://bucket/cache"}
+	store, err := (&SchemeArchiveStore{GCS: &GCSArchiveStore{}}).ColdStore("gs://bucket/cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := ColdObject{ImageScope: scope, SHA256: digest}
 	src := filepath.Join(t.TempDir(), "disk")
 	if err := os.WriteFile(src, actual, 0600); err != nil {
 		t.Fatal(err)
 	}
-	uri, g, err := store.PutImage(ctx, scope, digest, src)
-	if err != nil || g != 41 {
-		t.Fatalf("put: %s %d %v", uri, g, err)
+	ref, err := store.UploadCold(ctx, image, src)
+	if err != nil || ref.ID != "41" {
+		t.Fatalf("put: %+v %v", ref, err)
 	}
-	if _, g, err = store.PutImage(ctx, scope, digest, src); err != nil || g != 41 {
-		t.Fatalf("repeat: %d %v", g, err)
+	if ref, err = store.UploadCold(ctx, image, src); err != nil || ref.ID != "41" {
+		t.Fatalf("repeat: %+v %v", ref, err)
 	}
 	dst := filepath.Join(t.TempDir(), "staged")
 	if err = os.WriteFile(dst, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = store.FetchImage(ctx, uri, g, scope, digest, dst); err != nil {
+	image.ObjectVersion = ref
+	if err = store.DownloadCold(ctx, image, dst); err != nil {
 		t.Fatal(err)
 	}
 	restored, err := os.ReadFile(dst)
 	if err != nil || !bytes.Equal(restored, actual) {
 		t.Fatalf("restored %q: %v", restored, err)
 	}
-	if err = store.FetchImage(ctx, uri, 42, scope, digest, dst); err == nil {
+	image.ID = "42"
+	if err = store.DownloadCold(ctx, image, dst); err == nil {
 		t.Fatal("substituted a different generation")
 	}
 	mu.Lock()
 	data = bytes.Repeat([]byte{'x'}, len(data))
 	mu.Unlock()
-	if _, _, err = store.PutImage(ctx, scope, digest, src); err == nil {
+	if _, err = store.UploadCold(ctx, image, src); err == nil {
 		t.Fatal("trusted stale object metadata")
+	}
+}
+
+func TestGCSColdStoreReleasePreservesSourceAndGuardsFinalDelete(t *testing.T) {
+	var mu sync.Mutex
+	metadata := map[string]string{"boxlite-original": "1", "boxlite-cold": "1", "owner": "test"}
+	epoch := 1
+	held := true
+	deleted := false
+	conflict := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if deleted {
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"error":{"code":404}}`)
+			return
+		}
+		if r.Method != "GET" {
+			if r.URL.Query().Get("ifGenerationMatch") != "41" || r.URL.Query().Get("ifMetagenerationMatch") != fmt.Sprint(epoch) {
+				t.Error("mutation did not check both versions")
+			}
+			if conflict {
+				conflict = false
+				epoch++
+				w.WriteHeader(412)
+				fmt.Fprint(w, `{"error":{"code":412}}`)
+				return
+			}
+		}
+		switch r.Method {
+		case http.MethodPatch:
+			var update struct {
+				Metadata map[string]string `json:"metadata"`
+				Hold     bool              `json:"temporaryHold"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+				t.Error(err)
+			}
+			metadata = update.Metadata
+			held = update.Hold
+			epoch++
+		case http.MethodDelete:
+			if held || metadata["boxlite-deleting"] != "1" || metadata["owner"] != "test" {
+				t.Error("deleted without marking final release")
+			}
+			deleted = true
+			w.WriteHeader(204)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"generation": "41", "metageneration": fmt.Sprint(epoch), "metadata": metadata, "temporaryHold": held})
+	}))
+	defer server.Close()
+	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
+	store, err := (&SchemeArchiveStore{GCS: &GCSArchiveStore{}}).ColdStore("gs://bucket/cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := ColdObject{ObjectVersion: ObjectVersion{"gs://bucket/capture", "41"}, SHA256: strings.Repeat("a", 64)}
+	if err = store.DeleteCold(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if deleted || held || metadata["boxlite-original"] != "1" || metadata["boxlite-cold"] != "0" {
+		t.Error("deleting cold did not preserve source")
+	}
+	mu.Unlock()
+	if err = store.DeleteSource(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.DeleteSource(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !deleted {
+		t.Fatal("last release did not delete data")
 	}
 }

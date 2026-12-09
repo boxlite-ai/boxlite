@@ -129,7 +129,7 @@ pub unsafe extern "C" fn boxlite_runtime_import(
 struct RunnerCheckpointSource {
     scope: String,
     version: String,
-    cold: Option<(i64, String)>,
+    cold: Option<(String, String)>,
 }
 
 /// Imports bytes verified by the Runner under a control-plane capture identity.
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn boxlite_internal_runner_import_checkpoint(
     scope: *const c_char,
     version: *const c_char,
     archive_sha: *const c_char,
-    generation: i64,
+    object_version: *const c_char,
     cb: CRuntimeImportCb,
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
@@ -154,19 +154,20 @@ pub unsafe extern "C" fn boxlite_internal_runner_import_checkpoint(
                     "Empty checkpoint source identity".into(),
                 ));
             }
-            let cold = if generation > 0 {
+            let object_version = parse_required_string(object_version, "object version")?;
+            let cold = if !object_version.is_empty() {
                 let sha = parse_required_string(archive_sha, "archive SHA-256")?;
-                if !s.starts_with("gs://")
+                if !(s.starts_with("gs://") || s.starts_with("s3://"))
                     || sha.len() != 64
                     || !sha
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 {
                     return Err(BoxliteError::InvalidArgument(
-                        "Invalid GCS checkpoint receipt".into(),
+                        "Invalid checkpoint object version receipt".into(),
                     ));
                 }
-                Some((generation, sha))
+                Some((object_version, sha))
             } else {
                 None
             };

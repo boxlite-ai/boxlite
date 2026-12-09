@@ -7,7 +7,7 @@
 //! Each table has queryable columns for efficient filtering + JSON blob for full data.
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i32 = 13;
+pub const SCHEMA_VERSION: i32 = 14;
 
 /// Schema version tracking table.
 pub const SCHEMA_VERSION_TABLE: &str = r#"
@@ -165,11 +165,11 @@ CREATE TABLE IF NOT EXISTS immutable_box_parent (
 
 pub(crate) const IMMUTABLE_COLD_MEMBERS: &str = r#"
 CREATE TABLE IF NOT EXISTS immutable_checkpoint_source (
-    scope TEXT NOT NULL, version TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0), archive_sha TEXT NOT NULL,
+    scope TEXT NOT NULL, version TEXT NOT NULL, object_version TEXT NOT NULL CHECK(length(object_version)>0), archive_sha TEXT NOT NULL,
     PRIMARY KEY(scope,version), FOREIGN KEY(scope,version) REFERENCES immutable_artifact(scope,version)
 );
 CREATE TABLE IF NOT EXISTS immutable_cold_member (
-    scope TEXT NOT NULL, content TEXT NOT NULL, uri TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0), archive_sha TEXT,
+    scope TEXT NOT NULL, content TEXT NOT NULL, uri TEXT NOT NULL, object_version TEXT NOT NULL CHECK(length(object_version)>0), archive_sha TEXT,
     PRIMARY KEY(scope,content)
 );
 "#;

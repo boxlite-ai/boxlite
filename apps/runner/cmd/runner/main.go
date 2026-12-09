@@ -111,7 +111,16 @@ func run() int {
 	}
 	defer boxliteClient.Close()
 
-	stopCacheTier, err := boxliteClient.StartCacheTier(ctx, cfg.ImmutableCacheGCSPrefix, cfg.ImmutableCacheHigh, cfg.ImmutableCacheLow)
+	archives := archiveStore(cfg, logger)
+	var cold storage.ColdStore
+	if cfg.ImmutableCachePrefix != "" {
+		cold, err = archives.ColdStore(cfg.ImmutableCachePrefix)
+		if err != nil {
+			logger.Error("Invalid cold storage configuration", "error", err)
+			return 2
+		}
+	}
+	stopCacheTier, err := boxliteClient.StartCacheTier(ctx, cold, cfg.ImmutableCacheHigh, cfg.ImmutableCacheLow)
 	if err != nil {
 		logger.Error("Invalid immutable cache configuration", "error", err)
 		return 2
@@ -257,7 +266,7 @@ func run() int {
 			Logger:            logger,
 			Backend:           boxBackend,
 			Collector:         metricsCollector,
-			ArchiveStore:      archiveStore(cfg, logger),
+			ArchiveStore:      archives,
 			MigrateWorkDir:    migrationWorkDir(cfg, boxliteClient.HomeDir()),
 			CheckpointWorkDir: filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
 		})
@@ -408,7 +417,7 @@ func buildBoxliteClientConfig(cfg *config.Config, logger *slog.Logger) blclient.
 
 // archiveStore selects the transport per object URI. GCS initializes its ADC
 // client on first use, independently from optional S3 configuration.
-func archiveStore(cfg *config.Config, logger *slog.Logger) storage.ArchiveStore {
+func archiveStore(cfg *config.Config, logger *slog.Logger) *storage.SchemeArchiveStore {
 	return &storage.SchemeArchiveStore{GCS: &storage.GCSArchiveStore{}, S3: s3ArchiveStore(cfg, logger)}
 }
 

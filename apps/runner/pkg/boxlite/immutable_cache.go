@@ -38,25 +38,37 @@ type coldStore interface {
 	fetch(context.Context, sdk.RunnerCacheMember, string) error
 }
 
-type gcsColdBackend struct{ store *storage.GCSColdStore }
+type diskColdStore struct{ store storage.ColdStore }
 
-func (g gcsColdBackend) protect(ctx context.Context, m sdk.RunnerCacheMember) (sdk.RunnerRecoveryRef, error) {
-	if m.Source != nil && m.Source.ArchiveSHA != nil {
-		return *m.Source, g.store.RetainCheckpoint(ctx, m.Source.URI, m.Source.Generation, *m.Source.ArchiveSHA)
+func (g diskColdStore) protect(ctx context.Context, m sdk.RunnerCacheMember) (sdk.RunnerRecoveryRef, error) {
+	ref := sdk.RunnerRecoveryRef{Scope: m.Scope, Digest: m.Digest}
+	object := storage.ColdObject{SHA256: m.Digest}
+	if strings.HasPrefix(m.Scope, "image:") {
+		object.ImageScope = scopeHash(m.Scope)
+	} else if m.Source != nil && m.Source.ArchiveSHA != nil {
+		ref = *m.Source
+		object.ObjectVersion = storage.ObjectVersion{URI: ref.URI, ID: ref.ObjectVersion}
+		object.SHA256 = *ref.ArchiveSHA
+	} else {
+		return ref, fmt.Errorf("missing protected source for checkpoint member")
 	}
-	if !strings.HasPrefix(m.Scope, "image:") {
-		return sdk.RunnerRecoveryRef{}, fmt.Errorf("missing protected source for checkpoint member")
+	pinned, err := g.store.UploadCold(ctx, object, m.Path)
+	if err != nil {
+		return sdk.RunnerRecoveryRef{}, err
 	}
-	uri, generation, err := g.store.PutImage(ctx, scopeHash(m.Scope), m.Digest, m.Path)
-	return sdk.RunnerRecoveryRef{URI: uri, Generation: generation, Scope: m.Scope, Digest: m.Digest}, err
+	ref.URI, ref.ObjectVersion = pinned.URI, pinned.ID
+	return ref, nil
 }
 
-func (g gcsColdBackend) fetch(ctx context.Context, m sdk.RunnerCacheMember, path string) error {
+func (g diskColdStore) fetch(ctx context.Context, m sdk.RunnerCacheMember, path string) error {
 	r := m.Recovery
+	o := storage.ColdObject{ObjectVersion: storage.ObjectVersion{URI: r.URI, ID: r.ObjectVersion}, SHA256: m.Digest}
 	if r.ArchiveSHA != nil {
-		return g.store.FetchCheckpoint(ctx, r.URI, r.Generation, *r.ArchiveSHA, path)
+		o.SHA256 = *r.ArchiveSHA
+	} else {
+		o.ImageScope = scopeHash(m.Scope)
 	}
-	return g.store.FetchImage(ctx, r.URI, r.Generation, scopeHash(m.Scope), m.Digest, path)
+	return g.store.DownloadCold(ctx, o, path)
 }
 
 func scopeHash(scope string) string {
@@ -411,7 +423,7 @@ func (t *immutableTier) sweep(ctx context.Context, high, low uint8, usage func()
 			failures = errors.Join(failures, err)
 			continue
 		}
-		// A use that finished while GCS was busy still invalidates this candidate.
+		// A use that finished during remote protection still invalidates this candidate.
 		if !item.use.gate.TryLock() {
 			continue
 		}
@@ -441,17 +453,13 @@ func (t *immutableTier) sweep(ctx context.Context, high, low uint8, usage func()
 	return released, failures
 }
 
-func (c *Client) StartCacheTier(ctx context.Context, prefix string, high, low uint8) (func(), error) {
+func (c *Client) StartCacheTier(ctx context.Context, store storage.ColdStore, high, low uint8) (func(), error) {
 	var remote coldStore
-	if prefix != "" {
+	if store != nil {
 		if low == 0 || low >= high || high > 100 {
 			return nil, fmt.Errorf("immutable cache needs 0 < low < high <= 100 watermarks")
 		}
-		store, err := storage.NewGCSColdStore(prefix)
-		if err != nil {
-			return nil, err
-		}
-		remote = gcsColdBackend{store: store}
+		remote = diskColdStore{store: store}
 	}
 	worker, cancel := context.WithCancel(ctx)
 	tier, err := openTier(worker, c.runtime, remote, filepath.Join(c.homeDir, "work", "immutable-cache"), c.logger)

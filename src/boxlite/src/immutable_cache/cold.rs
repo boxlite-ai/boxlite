@@ -22,7 +22,7 @@ pub struct RecoveryRef {
     pub scope: String,
     pub digest: String,
     pub uri: String,
-    pub generation: i64,
+    pub object_version: String,
     pub archive_sha: Option<String>,
 }
 
@@ -60,14 +60,14 @@ impl ImmutableCache {
     pub(crate) fn record_checkpoint_source(
         &self,
         key: &ArtifactVersion,
-        generation: i64,
+        object_version: &str,
         sha: &str,
     ) -> BoxliteResult<()> {
         let count = db_err!(self.db.conn().execute(
-            "INSERT INTO immutable_checkpoint_source(scope, version, generation, archive_sha) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO immutable_checkpoint_source(scope, version, object_version, archive_sha) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(scope, version) DO UPDATE SET version = excluded.version
-             WHERE generation = excluded.generation AND archive_sha = excluded.archive_sha",
-            params![key.scope, key.version, generation, sha],
+             WHERE object_version = excluded.object_version AND archive_sha = excluded.archive_sha",
+            params![key.scope, key.version, object_version, sha],
         ))?;
         if count != 1 {
             return Err(version_conflict());
@@ -133,12 +133,12 @@ impl ImmutableCache {
 
     fn recovery(&self, scope: &str, digest: &str) -> BoxliteResult<Option<RecoveryRef>> {
         db_err!(self.db.conn().query_row(
-            "SELECT uri,generation,archive_sha FROM immutable_cold_member WHERE scope=?1 AND content=?2",
+            "SELECT uri,object_version,archive_sha FROM immutable_cold_member WHERE scope=?1 AND content=?2",
             params![scope,digest], |r| Ok(RecoveryRef {
                 scope: scope.to_owned(),
                 digest: digest.to_owned(),
                 uri: r.get(0)?,
-                generation: r.get(1)?,
+                object_version: r.get(1)?,
                 archive_sha: r.get(2)?,
             }),
         ).optional())
@@ -174,12 +174,12 @@ impl ImmutableCache {
             ("ext4", Some(("image", _))) => None,
             ("qcow2", Some(("checkpoint", uri))) => {
                 db_err!(self.db.conn().query_row(
-                    "SELECT generation,archive_sha FROM immutable_checkpoint_source WHERE scope=?1 AND version=?2",
+                    "SELECT object_version,archive_sha FROM immutable_checkpoint_source WHERE scope=?1 AND version=?2",
                     params![key.scope,key.version],|r| Ok(RecoveryRef {
                         scope: key.scope.clone(),
                         digest: member.content.0.clone(),
                         uri: uri.into(),
-                        generation: r.get(0)?,
+                        object_version: r.get(0)?,
                         archive_sha: Some(r.get(1)?),
                     }),
                 ).optional())?
@@ -280,8 +280,8 @@ impl ImmutableCache {
         }
         if receipt.scope != current.scope
             || receipt.digest != current.digest
-            || receipt.generation <= 0
-            || !receipt.uri.starts_with("gs://")
+            || receipt.object_version.is_empty()
+            || !(receipt.uri.starts_with("gs://") || receipt.uri.starts_with("s3://"))
             || (key.scope.starts_with("checkpoint:") && current.source.as_ref() != Some(receipt))
             || (key.scope.starts_with("image:") && receipt.archive_sha.is_some())
         {
@@ -319,9 +319,9 @@ impl ImmutableCache {
         }
         // Commit the exact recovery reference before unlink. A crash may leave both replicas.
         db_err!(self.db.conn().execute(
-            "INSERT INTO immutable_cold_member(scope,content,uri,generation,archive_sha) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(scope,content) DO UPDATE SET uri=excluded.uri,generation=excluded.generation,archive_sha=excluded.archive_sha",
-            params![key.scope,current.digest,receipt.uri,receipt.generation,receipt.archive_sha],
+            "INSERT INTO immutable_cold_member(scope,content,uri,object_version,archive_sha) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(scope,content) DO UPDATE SET uri=excluded.uri,object_version=excluded.object_version,archive_sha=excluded.archive_sha",
+            params![key.scope,current.digest,receipt.uri,receipt.object_version,receipt.archive_sha],
         ))?;
         fs::remove_file(&current.path)?;
         directory.sync_all()?;

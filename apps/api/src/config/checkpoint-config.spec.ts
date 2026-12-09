@@ -19,6 +19,12 @@ describe('checkpoint storage configuration', () => {
     })
   })
 
+  it('accepts a bucket-qualified S3 checkpoint prefix', () => {
+    expect(checkpointConfig({ CHECKPOINT_ARCHIVE_PREFIX: 's3://bucket/prefix' }).archivePrefix).toBe(
+      's3://bucket/prefix/',
+    )
+  })
+
   it('requires explicit rollout enablement in addition to provisioned storage', () => {
     const storage = { CHECKPOINT_ARCHIVE_PREFIX: 'gs://checkpoint-bucket/checkpoints' }
     expect(checkpointConfig(storage).enabled).toBe(false)
@@ -44,7 +50,7 @@ describe('checkpoint storage configuration', () => {
   })
 
   it.each([
-    's3://bucket/prefix',
+    's3://bucket/a//b',
     'gs:///prefix',
     'gs://bucket/a//b',
     'gs://bucket/../escape',

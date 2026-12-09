@@ -14,13 +14,13 @@ import (
 	"unsafe"
 )
 
-// RunnerRecoveryRef identifies the protected generation and, for checkpoint archives, its checksum.
+// RunnerRecoveryRef identifies the protected object version and, for checkpoint archives, its checksum.
 type RunnerRecoveryRef struct {
-	Scope      string  `json:"scope"`
-	Digest     string  `json:"digest"`
-	URI        string  `json:"uri"`
-	Generation int64   `json:"generation"`
-	ArchiveSHA *string `json:"archive_sha"`
+	Scope         string  `json:"scope"`
+	Digest        string  `json:"digest"`
+	URI           string  `json:"uri"`
+	ObjectVersion string  `json:"object_version"`
+	ArchiveSHA    *string `json:"archive_sha"`
 }
 
 // RunnerFileStamp binds eviction to the inode inspected by the native runtime.
