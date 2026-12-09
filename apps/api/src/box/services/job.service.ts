@@ -405,12 +405,26 @@ export class JobService {
     const updatedJob = Object.assign(Object.create(Job.prototype) as Job, returned)
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
-    // CREATE_BOX completion effects (the Box recovery/STARTED write) are
-    // conditional writes, so re-running them on a callback redelivery is a
-    // harmless no-op when they already landed — and a self-healing retry when
-    // the first attempt failed before them. Swallowing the redelivery here
-    // would strand a box whose recovery write failed once. Other job types
-    // keep the transition gate (their handlers are not verified idempotent).
+    // CREATE_BOX completion delivery here is deliberately at-least-once: every
+    // terminal callback re-runs the handler, because its Box effects (the
+    // recovery/STARTED write) are conditional writes. A callback redelivery
+    // after the effects landed is a harmless no-op (the CTE whitelist rejects
+    // the already-STARTED row before any event or outcome is emitted); a
+    // redelivery after a failed effect write is the retry that un-sticks the
+    // box — swallowing it turned a transient recovery-write failure permanent
+    // (the job row was already COMPLETED, the box stayed ERROR with STARTED
+    // intent, sync skips ERROR rows, and stalled-job recovery only sees
+    // IN_PROGRESS jobs, so nothing ever retried the write).
+    //
+    // Design history: an earlier revision skipped redeliveries
+    // (`previousStatus !== status`) to stop two CONCURRENT callbacks from
+    // double-dispatching this handler. That concurrency concern is now covered
+    // by `previous`'s FOR UPDATE instead — racing callbacks serialize, the
+    // loser re-reads the committed status, and its duplicate handler run
+    // no-ops against the conditional writes. Don't reintroduce the gate for
+    // CREATE_BOX; if duplicate dispatch noise ever matters for a new job
+    // type, gate THAT type only. Non-CREATE_BOX types keep the transition
+    // gate — their handlers are not verified idempotent.
     if (
       (status === JobStatus.COMPLETED || status === JobStatus.FAILED) &&
       (updatedJob.type === JobType.CREATE_BOX || previousStatus !== status)
