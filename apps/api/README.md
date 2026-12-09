@@ -806,10 +806,13 @@ out for a moment, returns all but the five longest-idle that have not answered i
 and runs `SELECT 1` on those five; once nothing idle is left unproven the cycle starts over, so a
 full cycle covers the pool and any connection rebuilt along the way. A ping gets two seconds to
 answer, and a connection that misses it has its socket destroyed before it is handed back as broken,
-to be replaced by a later tick. The batch is skipped while requests are queued for a connection. A
-fill opens five connections at a time and holds what it opened until it ends, stepping aside between
-rounds while requests are queued; it stops at the first refused connection so a recovering primary
-is not pressed. Pooled sockets turn on TCP keepalive with a
+to be replaced by a later tick. The batch is skipped while requests are queued for a connection, and a
+drain under way is returned untouched once a request queues or the shutdown starts. A
+fill opens five connections at a time and holds what it opened until it ends; pg-pool hands out an
+idle client before it opens one, so the fill checks the idle connections out only while the new ones
+are started and returns them without a query. It steps aside between rounds while requests are queued
+and stops at the first refused connection so a recovering primary is not pressed. Shutdown waits for a
+tick that still holds connections before the pool is ended. Pooled sockets turn on TCP keepalive with a
 60-second idle delay: neither the Node client (`keepAlive: false` by default) nor the server
 (`tcp_keepalives_idle` at its operating-system default) keeps an idle flow alive by itself, and a flow
 idle for 350 seconds is forgotten by the network on current AWS instance types. With the switch off

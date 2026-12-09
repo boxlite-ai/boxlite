@@ -176,7 +176,7 @@ the floor is retained.
 for the life of the process, not only the floor, so the idle timeout no longer applies. The deploy
 decides the default from the stage name, because every deployed stage reports `ENVIRONMENT=production`:
 `stage` and `prod` get `true`, every other stage gets `false`, and an explicit value in the stage store
-wins. Size `DB_POOL_MAX` first: the database must cover the API's maximum instance count times
+wins; a blank one counts as unset. Size `DB_POOL_MAX` first: the database must cover the API's maximum instance count times
 `DB_POOL_MAX`, twice over while a rollout runs two revisions. The worker never runs it; both providers
 force `false` for the worker alongside its `DB_POOL_MIN=0`.
 
