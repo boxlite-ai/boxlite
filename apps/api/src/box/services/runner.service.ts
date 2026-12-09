@@ -16,6 +16,8 @@ import {
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
+import { randomUUID } from 'crypto'
+import { trace } from '@opentelemetry/api'
 import { DataSource, FindOptionsWhere, In, MoreThanOrEqual, Not, Repository, UpdateResult } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Runner } from '../entities/runner.entity'
@@ -53,6 +55,16 @@ import { copyEntity } from '../../common/utils/entity-copy.util'
 /** Disk usage at or above this percentage is logged as critical pressure. */
 const RUNNER_DISK_CRITICAL_THRESHOLD = 90
 
+/** FNV-1a 32-bit; enough spread to decorrelate API replica starting offsets. */
+function fnv1a32(text: string): number {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return hash >>> 0
+}
+
 export class GetRunnerParams {
   regions?: string[]
   boxClass?: BoxClass
@@ -84,6 +96,13 @@ export class RunnerService {
   // A global epoch bounds memory and prevents any invalidated in-flight read
   // from repopulating a local cache. Unrelated loads may merely lose one fill.
   private runnerLookupGeneration = 0
+  /**
+   * POC: per-process monotonic counter for deterministic round-robin selection.
+   * Never reset on eligible-set changes; `% candidates.length` is taken at use
+   * time, so a counter value keeps stepping evenly over whatever set is current.
+   * Seeded lazily on first use from the instance identity.
+   */
+  private rrCounter: number | undefined
 
   constructor(
     @InjectRepository(Runner)
@@ -929,6 +948,13 @@ export class RunnerService {
     return runner
   }
 
+  /**
+   * Picks one runner from the eligible set via per-process round-robin (POC):
+   * candidates are ordered by id — a stable key, so the counter's index keeps
+   * pointing at the same runner while the eligible set is unchanged — and a
+   * monotonic counter steps through them, spreading assignment evenly within
+   * one API replica. The seeded start offset decorrelates replicas.
+   */
   @WithInstrumentation('box.runner_select')
   async getRandomAvailableRunner(params: GetRunnerParams): Promise<Runner> {
     const availableRunners = await this.findAvailableRunners(params)
@@ -937,10 +963,25 @@ export class RunnerService {
       throw new BadRequestError(NO_AVAILABLE_RUNNERS)
     }
 
-    // Get random runner from the best available runners
-    const randomIntFromInterval = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1) + min)
+    const candidates = availableRunners.sort((a, b) => (a.id < b.id ? -1 : 1))
+    const runner = candidates[this.nextRoundRobinIndex(candidates.length)]
+    trace.getActiveSpan()?.setAttribute('box.runner_id', runner.id)
 
-    return availableRunners[randomIntFromInterval(0, availableRunners.length - 1)]
+    return runner
+  }
+
+  /**
+   * First use seeds the counter from the instance identity, so replicas start
+   * at different offsets of the id-ordered candidate ring instead of all
+   * beginning on the same runner.
+   */
+  private nextRoundRobinIndex(size: number): number {
+    this.rrCounter ??=
+      (fnv1a32(process.env.CLOUDRUN_INSTANCE_ID ?? randomUUID()) ^ Math.floor(Math.random() * 0x100000000)) >>> 0
+    const index = this.rrCounter % size
+    this.rrCounter = (this.rrCounter + 1) >>> 0
+
+    return index
   }
 
   async getRunnerApiVersion(runnerId: string): Promise<string> {
