@@ -125,7 +125,11 @@ export class BoxCreationCompensationService {
     }
     const updated = await this.boxRepository.updateWhere(box.id, {
       updateData,
-      whereCondition: { pending: box.pending, state: box.state },
+      // Pin the desired state the scan read: the soft delete flips it to
+      // DESTROYED, so a second pass that read the row before the first commit
+      // matches nothing here and exits as a BoxConflictError instead of
+      // minting a second soft-delete name.
+      whereCondition: { pending: box.pending, state: box.state, desiredState: box.desiredState },
       lockTimeoutMs: COMPENSATION_LOCK_TIMEOUT_MS,
     })
     this.eventEmitter.emit(BoxEvents.DESTROYED, new BoxDestroyedEvent(updated))

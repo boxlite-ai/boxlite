@@ -5,6 +5,7 @@ import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxEvents } from '../constants/box-events.constants'
+import { BoxConflictError } from '../errors/box-conflict.error'
 
 function box(state: BoxState, pending: boolean) {
   return {
@@ -66,7 +67,9 @@ describe('BoxCreationCompensationService', () => {
 
     expect(boxRepository.updateWhere).toHaveBeenCalledWith(
       'box-1',
-      expect.objectContaining({ whereCondition: { pending: true, state: BoxState.ERROR } }),
+      expect.objectContaining({
+        whereCondition: { pending: true, state: BoxState.ERROR, desiredState: BoxDesiredState.STARTED },
+      }),
     )
     expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.DESTROYED, expect.anything())
   })
@@ -212,12 +215,29 @@ describe('BoxCreationCompensationService', () => {
 
     expect(boxRepository.updateWhere).toHaveBeenCalledWith(
       'box-1',
-      expect.objectContaining({ whereCondition: { pending: false, state: BoxState.STARTED } }),
+      expect.objectContaining({
+        whereCondition: { pending: false, state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED },
+      }),
     )
     expect(eventEmitter.emit).toHaveBeenCalledWith(
       BoxEvents.DESTROYED,
       expect.objectContaining({ box: expect.anything() }),
     )
+  })
+
+  it('surfaces a concurrent second pass as a logged conflict instead of a failed task', async () => {
+    // The soft delete flips desiredState to DESTROYED, so a second pass that
+    // read the row before the first commit matches nothing on the pinned
+    // whereCondition and updateWhere answers BoxConflictError. The drain logs
+    // it and the task still resolves, so the queue never poisons.
+    const { service, boxRepository, eventEmitter } = makeService()
+    boxRepository.updateWhere.mockRejectedValue(new BoxConflictError())
+    const error = jest.spyOn((service as any).logger, 'error').mockImplementation(() => undefined)
+
+    await expect(service.request('box-1')).resolves.toBeUndefined()
+
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('Failed to compensate rejected Box'))
+    expect(eventEmitter.emit).not.toHaveBeenCalled()
   })
 
   it('rejects expired pending admissions and releases their reservations', async () => {
