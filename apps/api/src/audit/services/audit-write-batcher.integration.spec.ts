@@ -141,27 +141,60 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
 
   it('restores connection timeouts before returning the connection to the shared pool', async () => {
     const log = audit()
+    if (!worker) {
+      // The batcher borrows the API pool; preset the session values it must restore.
+      await db.query("SELECT set_config('statement_timeout', '30s', false), set_config('lock_timeout', '2s', false)")
+    }
     await writer.insert(log)
 
-    expect(await db.query('SHOW statement_timeout')).toEqual([{ statement_timeout: '0' }])
-    expect(await db.query('SHOW lock_timeout')).toEqual([{ lock_timeout: '0' }])
+    const expected = worker
+      ? { statement_timeout: '0', lock_timeout: '0' }
+      : { statement_timeout: '30s', lock_timeout: '2s' }
+    expect(await db.query('SHOW statement_timeout')).toEqual([expect.objectContaining(expected)])
+    expect(await db.query('SHOW lock_timeout')).toEqual([expect.objectContaining(expected)])
   })
 
-  it('drops the atomic folded INSERT group without suppressing later audits', async () => {
+  it('isolates a poisoned INSERT row instead of dropping its valid batch mates', async () => {
     const valid = audit()
     const invalid = audit()
     invalid.action = null as unknown as string
-    const first = Promise.all([
-      writer.insert(valid),
-      writer.insert(invalid),
-      writer.completeHandler(valid.id, { statusCode: 201 }),
-      writer.completeHandler(invalid.id, { statusCode: 500 }),
-    ])
-    await expect(first).rejects.toThrow()
-    expect(await db.query('SELECT id FROM audit_log')).toEqual([])
+    const invalidInsert = expect(writer.insert(invalid)).rejects.toThrow()
+    const validInsert = writer.insert(valid)
+    const validComplete = writer.completeHandler(valid.id, { statusCode: 201 })
+    const invalidComplete = expect(writer.completeHandler(invalid.id, { statusCode: 500 })).rejects.toThrow()
+    await Promise.all([validInsert, validComplete, invalidInsert, invalidComplete])
+    expect(await db.query('SELECT id, "statusCode" FROM audit_log')).toEqual([{ id: valid.id, statusCode: 201 }])
 
     const later = audit()
     await Promise.all([writer.insert(later), writer.completeHandler(later.id, { statusCode: 200 })])
-    expect(await db.query('SELECT id, "statusCode" FROM audit_log')).toEqual([{ id: later.id, statusCode: 200 }])
+    expect(await db.query('SELECT id, "statusCode" FROM audit_log ORDER BY id')).toEqual([
+      { id: valid.id, statusCode: 201 },
+      { id: later.id, statusCode: 200 },
+    ])
+  })
+
+  it('keeps persisting audits after the database kills the checked-out connection', async () => {
+    if (!worker) return // the shared pool's client lifecycle belongs to the API's TypeORM pool
+    await writer.insert(audit())
+
+    const [backend] = await db.query("SELECT pid FROM pg_stat_activity WHERE application_name = 'boxlite-audit-worker'")
+    expect(backend).toBeDefined()
+    // Hold an exclusive lock so the worker's next INSERT waits, then kill its
+    // backend mid-statement instead of letting the lock timeout fire.
+    await db.query('BEGIN')
+    await db.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE')
+    const victim = audit()
+    const flushing = writer.insert(victim)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await db.query('SELECT pg_terminate_backend($1)', [backend.pid])
+    await db.query('ROLLBACK')
+    await expect(flushing).rejects.toThrow()
+    expect(await db.query('SELECT id FROM audit_log WHERE id = $1', [victim.id])).toEqual([])
+
+    const next = audit()
+    await Promise.all([writer.insert(next), writer.completeHandler(next.id, { statusCode: 200 })])
+    expect(await db.query('SELECT id, "statusCode" FROM audit_log WHERE id = $1', [next.id])).toEqual([
+      { id: next.id, statusCode: 200 },
+    ])
   })
 })

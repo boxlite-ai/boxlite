@@ -15,9 +15,12 @@ import { AuditWriteSink, AuditWriteSnapshot, AuditWriteTelemetryEvent } from './
 
 const MAX_OUTSTANDING = 2112
 const SHUTDOWN_MS = 5000
+const RESPAWN_BACKOFF_MS = 30_000
+const FAILED_INSERT_LIMIT = 1024
 
 type Pending = {
   commandType: string
+  id: string
   resolve: () => void
   reject: (error: Error) => void
 }
@@ -25,9 +28,13 @@ type Pending = {
 @Injectable()
 export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
   private readonly logger = new Logger(AuditWriteWorker.name)
-  private readonly worker?: Worker
+  private worker?: Worker
   private readonly pending = new Map<string, Pending>()
   private readonly pendingInserts = new Set<string>()
+  // Inserts that were rejected before crossing IPC never persisted a row, so
+  // their later completions must not cross either (they would execute doomed
+  // UPDATEs). Mirrors the latch the consumer keeps for SQL-failed inserts.
+  private readonly failedInserts = new Map<string, Error>()
   private readonly meter = metrics.getMeter('')
   private readonly dropped = this.meter.createCounter('audit_write_queue_dropped_total', {
     description: 'Audit commands dropped before durable completion',
@@ -54,40 +61,49 @@ export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
   private failed = false
   private shutdownPromise?: Promise<void>
   private resolveShutdown?: () => void
+  private respawnAttempts = 0
+  private respawnTimer?: NodeJS.Timeout
 
   constructor(private readonly configService: TypedConfigService) {
     const enabled =
       configService.get('audit.asyncWritesEnabled') &&
       configService.get('audit.writeBatchingEnabled') &&
-      configService.get('audit.consumerThreadEnabled')
+      configService.get('audit.consumerThreadEnabled') &&
+      // Bootstrap tools skip connections; they must not spawn a database worker.
+      !configService.get('skipConnections')
     if (enabled) {
-      const typescript = __filename.endsWith('.ts')
-      this.worker = new Worker(join(__dirname, typescript ? 'audit-write.worker.ts' : 'audit-write.worker.js'), {
-        workerData: { database: configService.get('database') },
-        ...(typescript
-          ? {
-              execArgv: ['--require', require.resolve('ts-node/register')],
-              env: {
-                ...process.env,
-                TS_NODE_PROJECT: join(__dirname, '../../../tsconfig.spec.json'),
-                TS_NODE_TRANSPILE_ONLY: 'true',
-              },
-            }
-          : {}),
-      })
-      this.worker.on('message', (message) => this.receive(message))
-      this.worker.on('error', (error) => this.fail(error))
-      this.worker.on('exit', () => {
-        if (!this.closing && !this.failed) this.fail(new Error('Audit worker exited unexpectedly'))
-        this.resolveShutdown?.()
-      })
       this.registerGauge('audit_write_queue_depth', 'Queued asynchronous audit commands', 'queueDepth')
       this.registerGauge(
         'audit_write_oldest_command_age_ms',
         'Age of the oldest queued asynchronous audit command',
         'oldestCommandAgeMs',
       )
+      this.spawn()
     }
+  }
+
+  private spawn(): void {
+    const typescript = __filename.endsWith('.ts')
+    this.failed = false
+    this.worker = new Worker(join(__dirname, typescript ? 'audit-write.worker.ts' : 'audit-write.worker.js'), {
+      workerData: { database: this.configService.get('database') },
+      ...(typescript
+        ? {
+            execArgv: ['--require', require.resolve('ts-node/register')],
+            env: {
+              ...process.env,
+              TS_NODE_PROJECT: join(__dirname, '../../../tsconfig.spec.json'),
+              TS_NODE_TRANSPILE_ONLY: 'true',
+            },
+          }
+        : {}),
+    })
+    this.worker.on('message', (message) => this.receive(message))
+    this.worker.on('error', (error) => this.fail(error))
+    this.worker.on('exit', () => {
+      if (!this.closing && !this.failed) this.fail(new Error('Audit worker exited unexpectedly'))
+      this.resolveShutdown?.()
+    })
   }
 
   insert(log: AuditLog): Promise<void> {
@@ -114,17 +130,29 @@ export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
     initial?: boolean,
   ): Promise<void> {
     if (!this.worker || this.closing || this.failed) {
+      const error = new Error('Audit worker is unavailable')
+      if (commandType === 'insert') this.rememberFailedInsert(id, error)
       this.dropped.add(1, { type: commandType, reason: 'worker_unavailable' })
-      return Promise.reject(new Error('Audit worker is unavailable'))
+      return Promise.reject(error)
     }
     const canFold = commandType === 'complete-handler' && this.pendingInserts.has(id)
-    if (this.pending.size >= MAX_OUTSTANDING && !canFold) {
-      this.dropped.add(1, { type: commandType, reason: 'ipc_full' })
-      return Promise.reject(new Error('Audit write queue full'))
+    if (!canFold) {
+      const failed = this.failedInserts.get(id)
+      if (failed && commandType !== 'insert') {
+        if (commandType.startsWith('complete')) this.failedInserts.delete(id)
+        this.dropped.add(1, { type: commandType, reason: 'insert_failed' })
+        return Promise.reject(failed)
+      }
+      if (this.pending.size >= MAX_OUTSTANDING) {
+        const error = new Error('Audit write queue full')
+        if (commandType === 'insert') this.rememberFailedInsert(id, error)
+        this.dropped.add(1, { type: commandType, reason: 'ipc_full' })
+        return Promise.reject(error)
+      }
     }
     return new Promise((resolve, reject) => {
       const requestId = `${++this.requestCounter}-${randomUUID()}`
-      this.pending.set(requestId, { commandType, resolve, reject })
+      this.pending.set(requestId, { commandType, id, resolve, reject })
       if (commandType === 'insert') this.pendingInserts.add(id)
       this.outbox.push({ requestId, commandType, id, log, update, initial })
       this.scheduleDispatch()
@@ -148,7 +176,10 @@ export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
       for (const command of commands) {
         const pending = this.pending.get(command.requestId)
         this.pending.delete(command.requestId)
-        if (command.commandType === 'insert') this.pendingInserts.delete(command.id)
+        if (command.commandType === 'insert') {
+          this.pendingInserts.delete(command.id)
+          this.rememberFailedInsert(command.id, error)
+        }
         this.dropped.add(1, { type: command.commandType, reason: 'ipc_error' })
         pending?.reject(error)
       }
@@ -160,7 +191,11 @@ export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
       const pending = this.pending.get(message.requestId)
       if (!pending) return
       this.pending.delete(message.requestId)
-      if (pending.commandType === 'insert') this.pendingInserts.delete(message.auditId)
+      this.respawnAttempts = 0
+      if (pending.commandType === 'insert') {
+        this.pendingInserts.delete(message.auditId)
+        if (message.error) this.rememberFailedInsert(message.auditId, new Error(message.error))
+      }
       if (message.error) pending.reject(new Error(message.error))
       else pending.resolve()
       return
@@ -193,18 +228,54 @@ export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
     if (this.failed) return
     this.failed = true
     this.logger.error('Audit write worker failed', error)
+    const worker = this.worker
+    this.worker = undefined
     const pending = [...this.pending.values()]
+    // Commands that died with the worker never persisted; latch their inserts
+    // so the completions fail fast after a respawn instead of executing
+    // guaranteed-zero-row UPDATEs.
+    pending.forEach((command) => {
+      if (command.commandType === 'insert') this.rememberFailedInsert(command.id, error)
+    })
     this.pending.clear()
     this.pendingInserts.clear()
     this.outbox = []
     this.dropped.add(pending.length, { reason: 'worker_error' })
     pending.forEach((command) => command.reject(error))
-    void this.worker?.terminate()
+    void worker?.terminate()
+    this.scheduleRespawn()
+  }
+
+  // A permanently dead worker silently disables auditing for the lifetime of
+  // the process; bring it back with capped backoff so a transient failure
+  // (thread crash, fatal pool error) only costs a bounded gap. In-flight
+  // commands are rejected, never replayed.
+  private scheduleRespawn(): void {
+    if (this.closing) return
+    const delay = Math.min(1000 * 2 ** this.respawnAttempts, RESPAWN_BACKOFF_MS)
+    this.respawnAttempts += 1
+    this.respawnTimer = setTimeout(() => {
+      this.respawnTimer = undefined
+      if (!this.closing) this.spawn()
+    }, delay)
+    this.respawnTimer.unref()
+  }
+
+  private rememberFailedInsert(id: string, error: Error): void {
+    if (this.failedInserts.size >= FAILED_INSERT_LIMIT) {
+      const oldest = this.failedInserts.keys().next().value
+      if (oldest !== undefined) this.failedInserts.delete(oldest)
+    }
+    this.failedInserts.set(id, error)
   }
 
   onApplicationShutdown(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise
     this.closing = true
+    if (this.respawnTimer) {
+      clearTimeout(this.respawnTimer)
+      this.respawnTimer = undefined
+    }
     if (!this.worker || this.failed) return Promise.resolve()
     const acknowledgement = new Promise<void>((resolve) => (this.resolveShutdown = resolve))
     let timer: ReturnType<typeof setTimeout> | undefined

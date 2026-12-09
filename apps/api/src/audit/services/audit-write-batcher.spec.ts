@@ -1,7 +1,28 @@
 import { Repository } from 'typeorm'
+import { metrics } from '@opentelemetry/api'
 import { AuditLog } from '../entities/audit-log.entity'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { AuditWriteBatcher } from './audit-write-batcher'
+
+jest.mock('@opentelemetry/api', () => ({
+  metrics: {
+    getMeter: jest.fn(() => ({
+      createCounter: jest.fn(() => ({ add: jest.fn() })),
+      createHistogram: jest.fn(() => ({ record: jest.fn() })),
+      createObservableGauge: jest.fn(() => ({ addCallback: jest.fn() })),
+    })),
+  },
+}))
+
+function lastMeter(): any {
+  return (metrics.getMeter as unknown as jest.Mock).mock.results.at(-1)!.value
+}
+
+function counterAdd(name: string): jest.Mock {
+  const create = lastMeter().createCounter as jest.Mock
+  const index = create.mock.calls.findIndex(([counterName]: [string]) => counterName === name)
+  return create.mock.results[index]!.value.add
+}
 
 function audit(id: string): AuditLog {
   return new AuditLog({ id, actorId: 'actor', actorEmail: '', action: 'create', createdAt: new Date(0) })
@@ -37,7 +58,7 @@ function setup(
   } as unknown as Repository<AuditLog>
   const defaults = { 'audit.asyncWritesEnabled': true, 'audit.writeBatchingEnabled': true }
   const config = {
-    get: (key: string) => key in configValues ? configValues[key] : (defaults as Record<string, boolean>)[key],
+    get: (key: string) => (key in configValues ? configValues[key] : (defaults as Record<string, boolean>)[key]),
   } as unknown as TypedConfigService
   return { batcher: new AuditWriteBatcher(repository, config), query, client, runner }
 }
@@ -158,7 +179,13 @@ describe('AuditWriteBatcher', () => {
 
       await jest.advanceTimersByTimeAsync(5000)
       await Promise.all([activeRejection, queuedRejection, shutdown])
+      expect(client.end).toHaveBeenCalled()
       expect(client.connection.stream.destroy).toHaveBeenCalled()
+      // Shutdown fail and the flush unwinding race on the same commands; each
+      // waiter is settled and counted exactly once.
+      expect(
+        counterAdd('audit_write_queue_dropped_total').mock.calls.reduce((total, [count]) => total + count, 0),
+      ).toBe(2)
     } finally {
       jest.useRealTimers()
     }
@@ -241,9 +268,9 @@ describe('AuditWriteBatcher', () => {
 
   it('rejects a completion command that carries no update payload', async () => {
     const { batcher } = setup()
-    await expect(
-      batcher.completeResponse('00000000-0000-4000-8000-000000000005', undefined as never),
-    ).rejects.toThrow('Completion command is missing its update payload')
+    await expect(batcher.completeResponse('00000000-0000-4000-8000-000000000005', undefined as never)).rejects.toThrow(
+      'Completion command is missing its update payload',
+    )
     await batcher.onApplicationShutdown()
   })
 
@@ -259,10 +286,14 @@ describe('AuditWriteBatcher', () => {
 
   it('logs a completed response without leaking the lease column', async () => {
     const logged: string[] = []
-    const { batcher, query } = setup(async (sql, params) => {
-      if (sql.includes('UPDATE audit_log')) return [[{ id: params?.[0], leaseExpiresAt: '2026-01-01', statusCode: 200 }], 1]
-      return []
-    }, { 'audit.consoleLogEnabled': true })
+    const { batcher, query } = setup(
+      async (sql, params) => {
+        if (sql.includes('UPDATE audit_log'))
+          return [[{ id: params?.[0], leaseExpiresAt: '2026-01-01', statusCode: 200 }], 1]
+        return []
+      },
+      { 'audit.consoleLogEnabled': true },
+    )
     const logSpy = jest.spyOn(batcher['logger'], 'log').mockImplementation((message: unknown) => {
       logged.push(String(message))
       return undefined
@@ -355,4 +386,155 @@ describe('AuditWriteBatcher', () => {
     await expect(batcher.completeResponse(ids[1], { statusCode: 200 })).rejects.toThrow('Audit initial INSERT failed')
     await batcher.onApplicationShutdown()
   }, 30_000)
+
+  it('registers queue gauges only when the API thread owns the queue', () => {
+    const owned = setup()
+    expect(lastMeter().createObservableGauge as jest.Mock).toHaveBeenCalledTimes(2)
+    owned.batcher.onApplicationShutdown()
+
+    const delegated = setup(undefined, { 'audit.consumerThreadEnabled': true })
+    expect(lastMeter().createObservableGauge as jest.Mock).not.toHaveBeenCalled()
+    delegated.batcher.onApplicationShutdown()
+  })
+
+  it('strips NUL bytes from user-controlled audit fields before writing', async () => {
+    const firstInsert = deferred<unknown>()
+    const insertStarted = deferred()
+    const { batcher, query } = setup(async (sql, params) => {
+      if (sql.includes('INSERT INTO audit_log')) {
+        insertStarted.resolve()
+        await firstInsert.promise
+        return []
+      }
+      return [[{ id: params?.[0] }], 1]
+    })
+    const log = new AuditLog({
+      ...audit('00000000-0000-4000-8000-000000000011'),
+      targetId: 'box-\0poison',
+      metadata: { name: 'bad\0value' },
+    })
+    const inserted = batcher.insert(log)
+    await insertStarted.promise
+
+    const completed = batcher.completeHandler(log.id, { targetId: 'fix\0target', metadata: { note: 'ok\0' } })
+    firstInsert.resolve([])
+    await Promise.all([inserted, completed, batcher.onApplicationShutdown()])
+
+    const insert = query.mock.calls.find(([sql]) => sql.includes('INSERT INTO audit_log'))!
+    expect(insert[1]).toEqual(expect.arrayContaining(['box-poison', { name: 'badvalue' }]))
+    const update = query.mock.calls.find(([sql]) => sql.includes('UPDATE audit_log'))!
+    expect(update[1]).toEqual(expect.arrayContaining(['fixtarget', { note: 'ok' }]))
+  })
+
+  it('isolates a poisoned row instead of failing its INSERT group', async () => {
+    const healthy = audit('00000000-0000-4000-8000-000000000012')
+    const poisoned = audit('00000000-0000-4000-8000-000000000013')
+    const { batcher, query } = setup(async (sql, params) => {
+      if (sql.includes('INSERT INTO audit_log') && (params as unknown[]).includes(poisoned.id)) {
+        throw Object.assign(new Error('invalid byte sequence'), { code: '22021' })
+      }
+      return []
+    })
+
+    const poisonedRejection = expect(batcher.insert(poisoned)).rejects.toThrow('invalid byte sequence')
+    await Promise.all([batcher.insert(healthy), poisonedRejection, batcher.onApplicationShutdown()])
+
+    const inserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO audit_log'))
+    expect(inserts).toHaveLength(3)
+    expect(inserts[0]![1]).toHaveLength(28)
+    // Row-by-row isolation preserves the batch order: the poisoned row is
+    // retried alone and fails by itself, the healthy one persists.
+    expect(inserts[1]![1]).toContain(poisoned.id)
+    expect(inserts[2]![1]).not.toContain(poisoned.id)
+  })
+
+  it('counts a folded lease renewal once when it fails', async () => {
+    const { batcher, query } = setup(async (sql) => {
+      if (sql.includes('SET "leaseExpiresAt"')) throw new Error('deadlock detected')
+      return []
+    })
+    const id = '00000000-0000-4000-8000-000000000014'
+    const first = expect(batcher.renewLease(id)).rejects.toThrow('deadlock detected')
+    const second = expect(batcher.renewLease(id)).rejects.toThrow('deadlock detected')
+
+    await Promise.all([first, second, batcher.onApplicationShutdown()])
+    const add = counterAdd('audit_write_queue_dropped_total')
+    expect(add).toHaveBeenCalledTimes(1)
+    expect(add.mock.calls[0]![0]).toBe(2)
+    expect(query.mock.calls.filter(([sql]) => sql.includes('SET "leaseExpiresAt"'))).toHaveLength(1)
+  })
+
+  it('rejects waiters with a message-only error that drops other tenants parameters', async () => {
+    const { batcher } = setup(async (sql) => {
+      if (sql.includes('INSERT INTO audit_log')) {
+        throw Object.assign(new Error('violates constraint'), {
+          parameters: ['tenant-a@example.test', 'tenant-b@example.test'],
+          query: 'INSERT INTO audit_log ...',
+        })
+      }
+      return []
+    })
+
+    let caught: unknown
+    try {
+      await batcher.insert(audit('00000000-0000-4000-8000-000000000015'))
+    } catch (error) {
+      caught = error
+    }
+    expect((caught as Error).message).toBe('violates constraint')
+    expect((caught as Record<string, unknown>).parameters).toBeUndefined()
+    expect((caught as Record<string, unknown>).query).toBeUndefined()
+    await batcher.onApplicationShutdown()
+  })
+
+  it('aborts the remaining groups after a connection-level failure', async () => {
+    const { batcher, query } = setup(async (sql) => {
+      if (sql.includes('INSERT INTO audit_log')) {
+        throw Object.assign(new Error('server closed the connection'), { code: 'ECONNRESET' })
+      }
+      if (sql.includes('SET "leaseExpiresAt"')) return [[{ id: '00000000-0000-4000-8000-000000000016' }], 1]
+      return []
+    })
+    const id = '00000000-0000-4000-8000-000000000016'
+    const insertRejection = expect(batcher.insert(audit(id))).rejects.toThrow('server closed the connection')
+    const leaseRejection = expect(batcher.renewLease(id)).rejects.toThrow('server closed the connection')
+
+    await Promise.all([insertRejection, leaseRejection, batcher.onApplicationShutdown()])
+    expect(query.mock.calls.filter(([sql]) => sql.includes('SET "leaseExpiresAt"'))).toHaveLength(0)
+  })
+
+  it('leaves the session untouched when the audit settings never applied', async () => {
+    const { batcher, client, query } = setup(async (sql) => {
+      if (sql.includes('current_setting')) throw new Error('current_setting failed')
+      return []
+    })
+
+    await expect(batcher.insert(audit('00000000-0000-4000-8000-000000000017'))).rejects.toThrow(
+      'current_setting failed',
+    )
+    expect(query.mock.calls.filter(([sql]) => sql.includes('set_config'))).toHaveLength(0)
+    expect(client.end).not.toHaveBeenCalled()
+    expect(client.connection.stream.destroy).not.toHaveBeenCalled()
+    await batcher.onApplicationShutdown()
+  })
+
+  it('discards a connection whose timeout restoration fails', async () => {
+    let setConfigs = 0
+    const { batcher, client, runner } = setup(async (sql) => {
+      if (sql.includes('current_setting')) return [{ statement_timeout: '30s', lock_timeout: '2s' }]
+      if (sql.includes('set_config')) {
+        setConfigs += 1
+        if (setConfigs > 1) throw new Error('restore failed')
+        return []
+      }
+      return []
+    })
+
+    await batcher.insert(audit('00000000-0000-4000-8000-000000000018'))
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(client.end).toHaveBeenCalled()
+    expect(client.connection.stream.destroy).toHaveBeenCalled()
+    expect(runner.release).toHaveBeenCalled()
+    await batcher.onApplicationShutdown()
+  })
 })

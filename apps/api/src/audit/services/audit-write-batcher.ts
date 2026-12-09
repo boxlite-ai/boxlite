@@ -18,6 +18,7 @@ const BATCH_SIZE = 64
 const IDLE_WAIT_MS = 50
 const SHUTDOWN_DRAIN_MS = 5000
 const FAILED_INSERT_LIMIT = 1024
+const NUL_PATTERN = /\0/g
 
 type Waiter = { resolve: () => void; reject: (error: Error) => void }
 type Command = {
@@ -25,6 +26,7 @@ type Command = {
   sequence: number
   enqueuedAt: number
   waiters: Waiter[]
+  settled?: boolean
   type: 'insert' | 'lease' | 'complete-handler' | 'complete-response'
   log?: AuditLog
   initial?: boolean
@@ -70,17 +72,21 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     private readonly auditLogRepository: Repository<AuditLog>,
     private readonly configService: TypedConfigService,
   ) {
-    this.meter
-      .createObservableGauge('audit_write_queue_depth', { description: 'Queued asynchronous audit commands' })
-      .addCallback((observation) => observation.observe(this.queue.length))
-    this.meter
-      .createObservableGauge('audit_write_oldest_command_age_ms', {
-        description: 'Age of the oldest queued asynchronous audit command',
-        unit: 'ms',
-      })
-      .addCallback((observation) =>
-        observation.observe(this.queue.length ? performance.now() - this.queue[0].enqueuedAt : 0),
-      )
+    // The resident worker owns these gauges when it carries the queue; a second
+    // registration on the same meter would observe a permanently empty API queue.
+    if (!this.configService.get('audit.consumerThreadEnabled')) {
+      this.meter
+        .createObservableGauge('audit_write_queue_depth', { description: 'Queued asynchronous audit commands' })
+        .addCallback((observation) => observation.observe(this.queue.length))
+      this.meter
+        .createObservableGauge('audit_write_oldest_command_age_ms', {
+          description: 'Age of the oldest queued asynchronous audit command',
+          unit: 'ms',
+        })
+        .addCallback((observation) =>
+          observation.observe(this.queue.length ? performance.now() - this.queue[0].enqueuedAt : 0),
+        )
+    }
     if (
       this.configService.get('audit.asyncWritesEnabled') &&
       this.configService.get('audit.writeBatchingEnabled') &&
@@ -233,7 +239,16 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
             this.logger.error(
               `Audit ${group[0].type} statement failed for ${commands.length} commands: ${error.message}`,
             )
-            this.fail(commands, error)
+            // A single poisoned row must not take its batch mates down: retry
+            // deterministic data/constraint failures row by row. Connection-level
+            // failures abort the rest of the flush — every later group would fail
+            // on the same dead client anyway.
+            if (commands.length > 1 && this.isRowLevelError(error)) {
+              await this.isolateRows(group[0].type, commands, query)
+            } else {
+              this.fail(commands, this.sanitizeError(error))
+              if (this.isFatalConnectionError(error)) throw error
+            }
           } finally {
             group.forEach((command) => remaining.delete(command))
             this.inflight = this.inflight.filter((command) => !group.includes(command))
@@ -241,9 +256,45 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
         }
       })
     } catch (cause) {
-      this.fail([...remaining], cause instanceof Error ? cause : new Error(String(cause)))
+      this.fail([...remaining], this.sanitizeError(cause instanceof Error ? cause : new Error(String(cause))))
     } finally {
       this.activeController = undefined
+    }
+  }
+
+  /** SQLSTATE classes for malformed data and constraint violations, safe to retry row by row. */
+  private isRowLevelError(error: Error): boolean {
+    const code = (error as { driverError?: { code?: unknown }; code?: unknown }).driverError?.code ?? error['code']
+    return typeof code === 'string' && /^(22|23)/.test(code)
+  }
+
+  /** Connection-class SQLSTATEs and transport errors where the client is no longer trustworthy. */
+  private isFatalConnectionError(error: Error): boolean {
+    const code = (error as { driverError?: { code?: unknown }; code?: unknown }).driverError?.code ?? error['code']
+    return (
+      (typeof code === 'string' && /^(08|57)/.test(code)) ||
+      ['ECONNRESET', 'EPIPE', 'ECONNREFUSED'].includes(code as string) ||
+      /terminating connection|connection terminated|server closed/i.test(error.message)
+    )
+  }
+
+  // Waiters reject with the message only: a driver error carries the parameters
+  // of the whole multi-row statement, including other tenants' audit fields.
+  private sanitizeError(cause: unknown): Error {
+    return cause instanceof Error ? new Error(cause.message) : new Error(String(cause))
+  }
+
+  private async isolateRows(type: Command['type'], commands: Command[], query: Query): Promise<void> {
+    for (const command of commands) {
+      try {
+        const { sql, params } = this.statement(type, [command])
+        this.succeed(type, [command], await query(sql, params))
+      } catch (cause) {
+        const error = cause instanceof Error ? cause : new Error(String(cause))
+        this.failures.add(1, { type })
+        this.report?.({ type: 'statement-failure', commandType: type })
+        this.fail([command], this.sanitizeError(error))
+      }
     }
   }
 
@@ -254,6 +305,10 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
       const prior = previous.get(command.id)
       if (command.type === 'lease' && !command.initial && prior?.type === 'lease' && !prior.initial) {
         command.waiters.push(...prior.waiters)
+        // Detach the folded command's waiters and settle it: a later failure
+        // must settle each waiter exactly once and count it exactly once.
+        prior.waiters = []
+        prior.settled = true
         skipped.add(prior)
         this.folded.add(1, { type: 'lease' })
         this.report?.({ type: 'folded', foldType: 'lease', count: 1 })
@@ -282,6 +337,24 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     })
   }
 
+  // PostgreSQL text and jsonb values cannot contain NUL. User-controlled audit
+  // fields (URL targets, metadata) can carry them, and one bad value used to
+  // poison the whole multi-row statement.
+  private static sanitizedText(value: unknown): unknown {
+    return typeof value === 'string' ? value.replace(NUL_PATTERN, '') : value
+  }
+
+  private static sanitizedMetadata(metadata: unknown): unknown {
+    if (typeof metadata === 'string') return metadata.replace(NUL_PATTERN, '')
+    if (Array.isArray(metadata)) return metadata.map((item) => AuditWriteBatcher.sanitizedMetadata(item))
+    if (metadata && typeof metadata === 'object') {
+      return Object.fromEntries(
+        Object.entries(metadata).map(([key, value]) => [key, AuditWriteBatcher.sanitizedMetadata(value)]),
+      )
+    }
+    return metadata
+  }
+
   private statement(type: Command['type'], commands: Command[]): { sql: string; params: unknown[] } {
     if (type === 'insert') {
       const logs = commands.map(({ log }) => {
@@ -290,18 +363,18 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
       })
       const params = logs.flatMap((log) => [
         log.id,
-        log.actorId,
-        log.actorEmail,
-        log.organizationId ?? null,
-        log.action,
-        log.targetType ?? null,
-        log.targetId ?? null,
+        AuditWriteBatcher.sanitizedText(log.actorId),
+        AuditWriteBatcher.sanitizedText(log.actorEmail),
+        AuditWriteBatcher.sanitizedText(log.organizationId ?? null),
+        AuditWriteBatcher.sanitizedText(log.action),
+        AuditWriteBatcher.sanitizedText(log.targetType ?? null),
+        AuditWriteBatcher.sanitizedText(log.targetId ?? null),
         log.statusCode ?? null,
-        log.errorMessage ?? null,
-        log.ipAddress ?? null,
-        log.userAgent ?? null,
-        log.source ?? null,
-        log.metadata ?? null,
+        AuditWriteBatcher.sanitizedText(log.errorMessage ?? null),
+        AuditWriteBatcher.sanitizedText(log.ipAddress ?? null),
+        AuditWriteBatcher.sanitizedText(log.userAgent ?? null),
+        AuditWriteBatcher.sanitizedText(log.source ?? null),
+        AuditWriteBatcher.sanitizedMetadata(log.metadata ?? null),
         log.createdAt,
       ])
       const values = commands.map((_, i) => `(${Array.from({ length: 14 }, (_, j) => `$${i * 14 + j + 1}`).join(',')})`)
@@ -330,11 +403,11 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     })
     const params = commands.flatMap((command, index) => [
       command.id,
-      updates[index].statusCode ?? null,
-      updates[index].errorMessage ?? null,
-      updates[index].targetId ?? null,
-      updates[index].organizationId ?? null,
-      updates[index].metadata ?? null,
+      AuditWriteBatcher.sanitizedText(updates[index].statusCode ?? null),
+      AuditWriteBatcher.sanitizedText(updates[index].errorMessage ?? null),
+      AuditWriteBatcher.sanitizedText(updates[index].targetId ?? null),
+      AuditWriteBatcher.sanitizedText(updates[index].organizationId ?? null),
+      AuditWriteBatcher.sanitizedMetadata(updates[index].metadata ?? null),
     ])
     return {
       sql: `UPDATE audit_log AS log SET "statusCode" = command.status_code,
@@ -354,6 +427,7 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
   private succeed(type: Command['type'], commands: Command[], result: any): void {
     if (type === 'insert') {
       for (const command of commands) {
+        command.settled = true
         command.waiters.forEach((waiter) => waiter.resolve())
         if (command.terminal && this.configService.get('audit.consoleLogEnabled')) {
           this.logger.log(`AUDIT_ENTRY: ${JSON.stringify(command.log)}`)
@@ -364,10 +438,12 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     const rows = Array.isArray(result?.[0]) ? result[0] : (result ?? [])
     const completed = new Set(rows.map((row) => row.id))
     for (const command of commands) {
+      if (command.settled) continue
       if (!completed.has(command.id)) {
         this.fail([command], new Error(type === 'lease' ? 'Pending audit lease lost' : 'Pending audit log not found'))
         continue
       }
+      command.settled = true
       command.waiters.forEach((waiter) => waiter.resolve())
       if (type.startsWith('complete') && this.configService.get('audit.consoleLogEnabled')) {
         const row = rows.find((row) => row.id === command.id)
@@ -379,6 +455,7 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
 
   private fail(commands: Command[], error: Error): void {
     for (const command of commands) {
+      if (command.settled) continue
       if (command.type === 'insert' && !command.terminal) {
         this.rememberFailedInsert(command.id, new Error('Audit initial INSERT failed', { cause: error }))
       }
@@ -398,6 +475,9 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
   }
 
   private drop(command: Command, error: Error): void {
+    // Shutdown and flush failures can race on the same command; settle once.
+    if (command.settled) return
+    command.settled = true
     this.dropped.add(command.waiters.length, { type: command.type })
     this.report?.({ type: 'dropped', commandType: command.type, count: command.waiters.length })
     command.waiters.forEach((waiter) => waiter.reject(error))
@@ -408,20 +488,32 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     const runner = this.auditLogRepository.manager.connection.createQueryRunner()
     let client: { end(): Promise<void>; connection: { stream: { destroy(): void } } } | undefined
     let timer: ReturnType<typeof setTimeout>
+    // Deliberate cancellation (deadline or shutdown abort) must go through the
+    // real client shutdown path; a bare stream destroy reads to pg as an
+    // unexpected disconnect and poisons the client.
+    let tornDown = false
+    const teardown = () => {
+      if (tornDown || !client) return
+      tornDown = true
+      void client.end().catch(() => undefined)
+      client.connection.stream.destroy()
+    }
+    const onAbort = () => teardown()
+    controller.signal.addEventListener('abort', onAbort, { once: true })
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         const error = new ServiceUnavailableException('Audit write deadline exceeded')
         controller.abort(error)
-        if (client) {
-          void client.end().catch(() => undefined)
-          client.connection.stream.destroy()
-        }
+        teardown()
         reject(error)
       }, AUDIT_WRITE_TIMEOUT_MS)
       timer.unref()
     })
     const work = (async () => {
       let previous = { statementTimeout: '0', lockTimeout: '0' }
+      // Only touch the session settings again if the audit ones were written;
+      // a failure before that must leave the connection exactly as found.
+      let mutated = false
       try {
         client = await runner.connect()
         controller.signal.throwIfAborted()
@@ -431,6 +523,7 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
           `${remaining}ms`,
           `${Math.min(remaining, 1000)}ms`,
         ])
+        mutated = true
         await operation(async (sql, params) => {
           controller.signal.throwIfAborted()
           remainingAuditTime(deadlineAt)
@@ -444,7 +537,7 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
         throw error
       } finally {
         try {
-          if (client && !controller.signal.aborted) {
+          if (client && mutated && !controller.signal.aborted) {
             // Session-local settings outlive the checkout on a shared pool, so
             // bring back whatever the connection had instead of assuming zeroes.
             await runner.query(
@@ -452,6 +545,13 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
               [previous.statementTimeout, previous.lockTimeout],
             )
           }
+        } catch (restoreError) {
+          // A shared connection whose timeouts could not be restored must not
+          // return to the pool looking healthy; kill it so the pool discards it.
+          this.logger.error(
+            `Failed to restore audit session timeouts, discarding the connection: ${restoreError?.['message'] ?? restoreError}`,
+          )
+          teardown()
         } finally {
           if (client) await runner.release()
         }
@@ -461,6 +561,7 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
       await Promise.race([work, deadline])
     } finally {
       clearTimeout(timer)
+      controller.signal.removeEventListener('abort', onAbort)
     }
   }
 
@@ -471,9 +572,9 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     const result = await runner.query(
       "SELECT current_setting('statement_timeout') AS statement_timeout, current_setting('lock_timeout') AS lock_timeout",
     )
-    const rows = (
-      Array.isArray((result as unknown[])?.[0]) ? (result as unknown[])[0] : (result ?? [])
-    ) as Array<Record<string, string | undefined>>
+    const rows = (Array.isArray((result as unknown[])?.[0]) ? (result as unknown[])[0] : (result ?? [])) as Array<
+      Record<string, string | undefined>
+    >
     const row = rows[0] ?? {}
     return { statementTimeout: row.statement_timeout ?? '0', lockTimeout: row.lock_timeout ?? '0' }
   }

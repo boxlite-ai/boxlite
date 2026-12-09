@@ -1871,8 +1871,9 @@ the usual age-based reconciliation. Completion stops renewal and conditionally u
 the still-pending, unexpired row, so a late response cannot overwrite an unknown result or
 recreate a published record. In synchronous mode, initial audit insertion and lease acquisition
 share one five-second deadline before the handler is called. Pre-handler acquisition failures
-and database timeouts return 503 without invoking the handler; unexpected audit failures return 500. Asynchronous acquisition and result-write failures log their cause and preserve the
-handler's result.
+and database timeouts return 503 without invoking the handler; unexpected audit failures return 500. Asynchronous mode enqueues the initial lease renewal with the batched INSERT, so the
+lease becomes effective when that flush lands rather than before the handler runs; asynchronous
+acquisition and result-write failures log their cause and preserve the handler's result.
 Deploy the additive lease-column migration before the API; all reconcilers must be
 upgraded before this protection applies. Remove new API writers before rolling back
 the column.
@@ -1969,10 +1970,24 @@ completion retains its pending-and-unexpired lease predicate.
 `AUDIT_WRITE_BATCHING_ENABLED=false` selects direct asynchronous writes without changing the
 business-response contract. A full queue drops the incoming command rather than blocking or
 writing directly; a completion that folds into a queued INSERT needs no additional slot.
-Statements are not retried. A failed initial INSERT suppresses later commands for that UUID;
-a failed completion after a successful INSERT remains reconcilable to unknown. Multi-row
-statements are individually atomic, so one invalid row can fail their whole folded group.
-Shutdown stops admission, drains for at most five seconds, and drops the remaining backlog.
+NUL bytes are stripped from audited text and metadata fields, since PostgreSQL rejects them
+and one user-controlled value used to poison its whole folded group. When a multi-row
+statement fails with a deterministic data or constraint SQLSTATE (`22xxx`/`23xxx`), the
+group retries row by row within the remaining flush deadline, so one poisoned row no longer
+drops its batch mates; the row that still fails suppresses later commands for its UUID.
+Connection-level failures abort the rest of that flush instead of retrying every group on
+a dead client. A failed initial INSERT suppresses later commands for that UUID; the API
+thread applies the same latch to inserts dropped before they cross IPC, and a failed
+completion after a successful INSERT remains reconcilable to unknown. Shutdown stops
+admission, drains for at most five seconds, and drops the remaining backlog once.
+
+An unexpected worker-thread failure rejects its in-flight commands without replaying them
+and respawns the worker with capped backoff (1 s doubling to 30 s), so auditing survives a
+transient thread crash instead of staying disabled until process restart. Waiters reject
+with the failure message only — driver errors carry the whole multi-row parameter list,
+including other tenants' audit fields. A shutdown abort and the flush deadline tear the
+checked-out client down through its real shutdown path, and a shared connection whose
+session-timeout restoration fails is killed rather than returned to the pool looking healthy.
 
 OpenTelemetry exposes `audit_write_queue_depth`, `audit_write_oldest_command_age_ms`,
 `audit_write_queue_dropped_total`, `audit_write_flush_size`, `audit_write_flush_duration_ms`,

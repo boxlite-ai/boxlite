@@ -6,6 +6,7 @@
 import { Logger } from '@nestjs/common'
 import { parentPort, workerData } from 'node:worker_threads'
 import { Pool, PoolClient } from 'pg'
+import { AUDIT_WRITE_TIMEOUT_MS } from '../audit-write-deadline'
 import { AuditLog } from '../entities/audit-log.entity'
 import { AuditWriteBatcher } from './audit-write-batcher'
 
@@ -21,16 +22,15 @@ const pool = new Pool({
   database: database.database,
   ssl: database.tls.enabled ? { rejectUnauthorized: database.tls.rejectUnauthorized } : undefined,
   max: 1,
-  connectionTimeoutMillis: database.pool.connectionTimeoutMillis,
+  // A connection attempt that outlives the flush deadline just piles up
+  // clients that the batcher will abandon anyway.
+  connectionTimeoutMillis: Math.min(
+    Number(database.pool.connectionTimeoutMillis ?? AUDIT_WRITE_TIMEOUT_MS),
+    AUDIT_WRITE_TIMEOUT_MS,
+  ),
   idleTimeoutMillis: database.pool.idleTimeoutMillis,
   application_name: 'boxlite-audit-worker',
   options: database.schema ? `-c search_path=${database.schema},public` : undefined,
-})
-// An idle client that dies (database restart, network blip) makes the pool emit
-// 'error'; unhandled, it would take the thread down and permanently disable
-// audit writes. The pool reconnects on the next checkout.
-pool.on('error', (error) => {
-  logger.error(`An idle audit pool client failed, reconnecting on next use: ${error.message}`)
 })
 
 const logger = new Logger('AuditWritePool')
@@ -112,6 +112,7 @@ port.on('message', (message) => {
     void consumer
       .onApplicationShutdown()
       .then(() => pool.end())
+      .catch((error) => logger.error(`Audit worker shutdown failed: ${error?.['message'] ?? error}`))
       .then(() => {
         port.postMessage({ kind: 'shutdown' })
         port.close()
@@ -143,7 +144,8 @@ function executeCommand(message: any): void {
         kind: 'result',
         requestId: message.requestId,
         auditId: message.id,
-        error: error instanceof Error ? error.message : String(error),
+        // An empty message would read as success on the API thread.
+        error: (error instanceof Error ? error.message : String(error)) || 'Audit write failed',
       }),
   )
 }

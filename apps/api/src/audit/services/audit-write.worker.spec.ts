@@ -121,7 +121,7 @@ describe('audit write worker entry', () => {
     expect(mockPoolCalls).toHaveLength(0)
   })
 
-  it('builds a single-connection pool from the handed database settings', () => {
+  it('builds a single-connection pool from the handed database settings', async () => {
     importWorker({ schema: 'audit_tenant', tls: { enabled: true, rejectUnauthorized: false } })
 
     expect(mockPoolCalls).toHaveLength(1)
@@ -138,7 +138,14 @@ describe('audit write worker entry', () => {
       application_name: 'boxlite-audit-worker',
       options: '-c search_path=audit_tenant,public',
     })
-    awaitShutdown()
+    await awaitShutdown()
+  })
+
+  it('caps the pool connection timeout at the audit write deadline', async () => {
+    importWorker({ pool: { connectionTimeoutMillis: 60_000, idleTimeoutMillis: 1000 } })
+
+    expect(mockPoolCalls.at(-1)![0]).toMatchObject({ connectionTimeoutMillis: 5000 })
+    await awaitShutdown()
   })
 
   it('answers metrics with the batcher snapshot', async () => {
@@ -147,7 +154,7 @@ describe('audit write worker entry', () => {
     await until(() => posted('snapshot').length > 0)
 
     expect(posted('snapshot')[0]).toEqual({ kind: 'snapshot', snapshot: { queueDepth: 0, oldestCommandAgeMs: 0 } })
-    awaitShutdown()
+    await awaitShutdown()
   })
 
   it('persists an INSERT command and reports a result without error', async () => {
@@ -161,7 +168,7 @@ describe('audit write worker entry', () => {
     expect(posted('result')[0]).toMatchObject({ kind: 'result', requestId: 'r1', auditId: 'id-1' })
     expect(posted('result')[0].error).toBeUndefined()
     expect(posted('telemetry').some((message) => message.event?.type === 'flush')).toBe(true)
-    awaitShutdown()
+    await awaitShutdown()
   })
 
   it('folds a completion into a queued INSERT and resolves both requests', async () => {
@@ -184,7 +191,7 @@ describe('audit write worker entry', () => {
       expect(message.error).toBeUndefined()
     }
     expect(posted('telemetry').some((message) => message.event?.type === 'folded')).toBe(true)
-    awaitShutdown()
+    await awaitShutdown()
   })
 
   it('reports an error result when a completion misses its row', async () => {
@@ -197,7 +204,7 @@ describe('audit write worker entry', () => {
 
     expect(posted('result')[0]).toMatchObject({ kind: 'result', requestId: 'r3', auditId: 'id-3' })
     expect(posted('result')[0].error).toContain('Pending audit log not found')
-    awaitShutdown()
+    await awaitShutdown()
   })
 
   it('renews a lease successfully when the row is still pending', async () => {
@@ -209,7 +216,7 @@ describe('audit write worker entry', () => {
     expect(posted('result')[0]).toMatchObject({ requestId: 'r4', auditId: 'id-4' })
     expect(posted('result')[0].error).toBeUndefined()
     expect(mockClient.query.mock.calls.some(([sql]) => String(sql).includes('SET "leaseExpiresAt"'))).toBe(true)
-    awaitShutdown()
+    await awaitShutdown()
   })
 
   it('relays statement failures as error results', async () => {
@@ -220,7 +227,26 @@ describe('audit write worker entry', () => {
 
     expect(posted('result')[0].error).toContain('audit relation missing')
     expect(mockClient.release).toHaveBeenCalled()
-    awaitShutdown()
+    await awaitShutdown()
+  })
+
+  it('never reports an empty error string as success', async () => {
+    importWorker()
+    mockClient.query.mockRejectedValue(new Error(''))
+    send({ kind: 'commands', commands: [{ requestId: 'r7', commandType: 'insert', id: 'id-7', log: audit('id-7') }] })
+    await until(() => posted('result').length > 0)
+
+    expect(posted('result')[0].error).toBe('Audit write failed')
+    await awaitShutdown()
+  })
+
+  it('still acknowledges shutdown when ending the pool fails', async () => {
+    importWorker()
+    mockPool.end.mockRejectedValueOnce(new Error('pool end failed'))
+    send({ kind: 'shutdown' })
+    await until(() => port.close.mock.calls.length > 0)
+
+    expect(posted('shutdown')).toHaveLength(1)
   })
 
   it('rejects an unknown command type', async () => {
@@ -229,7 +255,7 @@ describe('audit write worker entry', () => {
     await until(() => posted('result').length > 0)
 
     expect(posted('result')[0].error).toBe('Unknown audit command: explode')
-    awaitShutdown()
+    await awaitShutdown()
   })
 
   it('survives an idle pool client error and keeps accepting commands', async () => {
@@ -240,7 +266,7 @@ describe('audit write worker entry', () => {
     await until(() => posted('result').length > 0)
     expect(posted('result')[0]).toMatchObject({ requestId: 'r9', auditId: 'id-9' })
     expect(posted('result')[0].error).toBeUndefined()
-    awaitShutdown()
+    await awaitShutdown()
   })
 
   it('fails an in-flight flush when the checked-out client drops, then keeps serving', async () => {
@@ -254,7 +280,10 @@ describe('audit write worker entry', () => {
       }
       return { rows: [], rowCount: 0 }
     })
-    send({ kind: 'commands', commands: [{ requestId: 'r10', commandType: 'insert', id: 'id-10', log: audit('id-10') }] })
+    send({
+      kind: 'commands',
+      commands: [{ requestId: 'r10', commandType: 'insert', id: 'id-10', log: audit('id-10') }],
+    })
     await until(() => mockClient.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO audit_log')))
 
     mockClient.emit('error', new Error('server closed the connection'))
@@ -265,12 +294,15 @@ describe('audit write worker entry', () => {
 
     mockClient.query.mockReset()
     mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 })
-    send({ kind: 'commands', commands: [{ requestId: 'r11', commandType: 'insert', id: 'id-11', log: audit('id-11') }] })
+    send({
+      kind: 'commands',
+      commands: [{ requestId: 'r11', commandType: 'insert', id: 'id-11', log: audit('id-11') }],
+    })
     await until(() => posted('result').length > 1)
     expect(posted('result')[1]).toMatchObject({ requestId: 'r11', auditId: 'id-11' })
     expect(posted('result')[1].error).toBeUndefined()
     expect(mockClient.release).toHaveBeenLastCalledWith()
-    awaitShutdown()
+    await awaitShutdown()
   }, 15000)
 
   it('shuts the client down on the flush deadline, then keeps serving', async () => {
@@ -284,7 +316,10 @@ describe('audit write worker entry', () => {
       }
       return { rows: [], rowCount: 0 }
     })
-    send({ kind: 'commands', commands: [{ requestId: 'r12', commandType: 'insert', id: 'id-12', log: audit('id-12') }] })
+    send({
+      kind: 'commands',
+      commands: [{ requestId: 'r12', commandType: 'insert', id: 'id-12', log: audit('id-12') }],
+    })
     await until(() => mockClient.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO audit_log')), 200)
 
     await until(() => posted('result').length > 0, 1400)
@@ -298,7 +333,10 @@ describe('audit write worker entry', () => {
 
     mockClient.query.mockReset()
     mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 })
-    send({ kind: 'commands', commands: [{ requestId: 'r13', commandType: 'insert', id: 'id-13', log: audit('id-13') }] })
+    send({
+      kind: 'commands',
+      commands: [{ requestId: 'r13', commandType: 'insert', id: 'id-13', log: audit('id-13') }],
+    })
     await until(() => posted('result').length > 1)
     expect(posted('result')[1].error).toBeUndefined()
     // The shutdown handshake is verified by the dedicated test above; closing

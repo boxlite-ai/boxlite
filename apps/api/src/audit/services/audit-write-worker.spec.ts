@@ -23,9 +23,18 @@ function audit(id = '00000000-0000-4000-8000-000000000001'): AuditLog {
 }
 
 function setup() {
-  const worker = new MockWorker()
-  jest.mocked(Worker).mockImplementation(() => worker as never)
-  return { worker, writer: new AuditWriteWorker(config()) }
+  const workers: MockWorker[] = []
+  jest.mocked(Worker).mockImplementation(() => {
+    const instance = new MockWorker()
+    workers.push(instance)
+    return instance as never
+  })
+  const writer = new AuditWriteWorker(config())
+  return { workers, worker: workers[0]!, writer }
+}
+
+function configWith(values: Record<string, boolean>): TypedConfigService {
+  return { get: (key: string) => values[key] } as unknown as TypedConfigService
 }
 
 describe('AuditWriteWorker', () => {
@@ -117,6 +126,114 @@ describe('AuditWriteWorker', () => {
     await expect(writer.insert(audit('00000000-0000-4000-8000-000000000002'))).rejects.toThrow(
       'Audit worker is unavailable',
     )
+    await writer.onApplicationShutdown()
+  })
+
+  it('respawns the worker with capped backoff and keeps serving after a crash', async () => {
+    // queueMicrotask stays real so dispatches flush without timer advancement.
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] })
+    try {
+      const { workers, writer } = setup()
+      const first = expect(writer.insert(audit('00000000-0000-4000-8000-000000000001'))).rejects.toThrow(
+        'worker crashed',
+      )
+      await Promise.resolve()
+      workers[0]!.emit('error', new Error('worker crashed'))
+      await first
+
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(Worker).toHaveBeenCalledTimes(2)
+      const inserted = writer.insert(audit('00000000-0000-4000-8000-000000000002'))
+      await Promise.resolve()
+      const frame = workers[1]!.postMessage.mock.calls.at(-1)![0]
+      for (const command of frame.commands) {
+        workers[1]!.emit('message', { kind: 'result', requestId: command.requestId, auditId: command.id })
+      }
+      await inserted
+
+      // A result proves the worker is healthy again, so the backoff restarts.
+      const second = expect(writer.insert(audit('00000000-0000-4000-8000-000000000003'))).rejects.toThrow(
+        'crashed again',
+      )
+      await Promise.resolve()
+      workers[1]!.emit('error', new Error('crashed again'))
+      await second
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(Worker).toHaveBeenCalledTimes(3)
+
+      const shutdown = writer.onApplicationShutdown()
+      workers[2]!.emit('message', { kind: 'shutdown' })
+      await shutdown
+      expect(Worker).toHaveBeenCalledTimes(3)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('fast-fails completions whose INSERT never crossed IPC', async () => {
+    const { worker, writer } = setup()
+    const writes = []
+    for (let i = 0; i < 2112; i++) {
+      writes.push(writer.insert(audit(`00000000-0000-4000-8000-${String(i + 100).padStart(12, '0')}`)))
+    }
+    const dropped = expect(writer.insert(audit('00000000-0000-4000-8000-000000009999'))).rejects.toThrow('queue full')
+    await Promise.resolve()
+    await dropped
+    const framesBefore = worker.postMessage.mock.calls.length
+
+    await expect(writer.completeHandler('00000000-0000-4000-8000-000000009999', { statusCode: 201 })).rejects.toThrow(
+      'queue full',
+    )
+    expect(worker.postMessage.mock.calls.length).toBe(framesBefore)
+
+    for (const frame of worker.postMessage.mock.calls) {
+      for (const command of (frame[0] as { commands: { requestId: string; id: string }[] }).commands ?? []) {
+        worker.emit('message', { kind: 'result', requestId: command.requestId, auditId: command.id })
+      }
+    }
+    await Promise.all(writes)
+    const shutdown = writer.onApplicationShutdown()
+    worker.emit('message', { kind: 'shutdown' })
+    await shutdown
+  })
+
+  it('latches inserts dropped on an unavailable worker so their completions fail fast after recovery', async () => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] })
+    try {
+      const { workers, writer } = setup()
+      const rejection = expect(writer.insert(audit('00000000-0000-4000-8000-000000000004'))).rejects.toThrow(
+        'worker crashed',
+      )
+      await Promise.resolve()
+      workers[0]!.emit('error', new Error('worker crashed'))
+      await rejection
+
+      await jest.advanceTimersByTimeAsync(1000)
+      // The latch stores the rejection the insert actually saw.
+      await expect(writer.completeHandler('00000000-0000-4000-8000-000000000004', { statusCode: 201 })).rejects.toThrow(
+        'worker crashed',
+      )
+      // The latch settled the completion without crossing IPC to the respawned worker.
+      expect(workers[1]!.postMessage).not.toHaveBeenCalled()
+      const shutdown = writer.onApplicationShutdown()
+      workers[1]!.emit('message', { kind: 'shutdown' })
+      await shutdown
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('spawns no worker when the process skips connections', async () => {
+    const writer = new AuditWriteWorker(
+      configWith({
+        'audit.asyncWritesEnabled': true,
+        'audit.writeBatchingEnabled': true,
+        'audit.consumerThreadEnabled': true,
+        skipConnections: true,
+      }),
+    )
+    await expect(writer.insert(audit())).rejects.toThrow('Audit worker is unavailable')
+    expect(Worker).not.toHaveBeenCalled()
     await writer.onApplicationShutdown()
   })
 

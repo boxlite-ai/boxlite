@@ -51,10 +51,12 @@ databaseSuite.each([
     let terminalWrite: Promise<void>
     let markTerminalWrite: () => void
     let leaseAcquired: boolean
+    let latestLease: { ready: Promise<void> } | undefined
     let uploadReceived: Promise<void>
 
     beforeEach(async () => {
       leaseAcquired = false
+      latestLease = undefined
       terminalWrite = new Promise((resolve) => (markTerminalWrite = resolve))
       schema = `audit_response_${randomUUID().replaceAll('-', '')}`
       db = await new DataSource({
@@ -114,6 +116,7 @@ databaseSuite.each([
       jest.spyOn(service, 'leasePendingLog').mockImplementation((id, timeout, pending) => {
         const lease = acquire(id, timeout, pending)
         leaseAcquired = true
+        latestLease = lease
         return {
           signal: lease.signal,
           ready: lease.ready,
@@ -213,6 +216,9 @@ databaseSuite.each([
         if (!row) await new Promise((resolve) => setTimeout(resolve, 20))
       }
       expect(row).toBeDefined()
+      // Age the row only once its initial lease acquisition is durable, or the
+      // renewal could restore a fresh lease after the aging and break the race.
+      await latestLease?.ready.catch(() => undefined)
       await db.query('UPDATE audit_log SET "createdAt" = now() - interval \'40 minutes\' WHERE id = $1', [row!.id])
       return { id: row!.id, completed }
     }
