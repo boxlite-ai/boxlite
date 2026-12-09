@@ -88,7 +88,7 @@ import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { nanoid } from 'nanoid'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
-import { context as otelContext } from '@opentelemetry/api'
+import { context as otelContext, trace as otelTrace } from '@opentelemetry/api'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Job } from '../entities/job.entity'
@@ -289,6 +289,7 @@ export class BoxService {
       box.privileged ? { ...runnerParams, requiresPrivileged: true } : runnerParams,
     )
     box.runnerId = runner.id
+    otelTrace.getActiveSpan()?.setAttribute('box.runner_id', runner.id)
     return persist(runner)
   }
 
@@ -626,6 +627,7 @@ export class BoxService {
             })
       })
 
+      if (insertedBox.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', insertedBox.runnerId)
       recordBoxRequested('box.create', insertedBox, ctx)
 
       this.eventEmitter
@@ -688,6 +690,7 @@ export class BoxService {
     if (!warmPoolBox.runnerId) {
       throw new BoxError('Runner not found for warm pool box')
     }
+    otelTrace.getActiveSpan()?.setAttribute('box.runner_id', warmPoolBox.runnerId)
 
     // Resolve the name at persist time. A caller-provided name updates in one
     // shot (reusing the pre-fetched entity). A generated default falls back to
