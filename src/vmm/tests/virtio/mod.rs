@@ -243,8 +243,6 @@ fn restore_context_with(events: Arc<dyn EventRegistrar>, waker: Waker) -> Restor
         events,
         waker,
         sender: sender(),
-        event_idx: false,
-        indirect: false,
     }
 }
 

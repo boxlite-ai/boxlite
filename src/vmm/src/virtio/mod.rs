@@ -362,24 +362,6 @@ pub(crate) struct RestoreContext {
     pub(crate) waker: Waker,
     /// The run thread's sender for fatal device failures.
     pub(crate) sender: EventSender,
-    /// Whether `VIRTIO_RING_F_EVENT_IDX` was negotiated.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Read by device restore implementations in later stages."
-        )
-    )]
-    pub(crate) event_idx: bool,
-    /// Whether `VIRTIO_RING_F_INDIRECT_DESC` was negotiated.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Read by device restore implementations in later stages."
-        )
-    )]
-    pub(crate) indirect: bool,
 }
 
 impl RestoreContext {

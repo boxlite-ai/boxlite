@@ -2288,6 +2288,81 @@ fn pause_quiesce_unsupported_is_non_fatal_and_rolls_back_all_slots() {
 }
 
 #[test]
+fn pause_quiesce_unsupported_surfaces_rollback_resume_failure() {
+    // 1. A quiesces, B returns Unsupported, A fails rollback resume with Fatal ->
+    //    pause() surfaces A's PauseError::Device and emits DeviceFailed for A.
+    {
+        let mut rig = Rig::new();
+        let dev_a = rig.device("a", ok());
+        dev_a.device.lock().unwrap().resume_hook =
+            Some(Box::new(|| Err(DeviceError::Fatal("rollback fatal"))));
+        let dev_b = rig.device_with_shutdown(
+            "b",
+            ok(),
+            Some(Box::new(|| Err(DeviceError::Unsupported("dynamic mode")))),
+        );
+        dev_a.start();
+        dev_b.start();
+
+        assert_eq!(
+            rig.workers.pause(),
+            Err(PauseError::Device {
+                device: "a",
+                reason: "rollback fatal",
+            })
+        );
+        assert!(matches!(
+            rig.failure(),
+            Event::DeviceFailed(Error::VirtioDevice {
+                device: "a",
+                reason: "rollback fatal",
+            })
+        ));
+
+        // A is Failed (does not accept kicks), while B rolled back to Running.
+        dev_a.worker.kick(0);
+        thread::sleep(BLOCKED);
+        assert!(dev_a.seen.events().is_empty());
+        dev_b.worker.kick(1);
+        assert_eq!(dev_b.seen.wait_for(1), [kick(1)]);
+
+        let _ = rig.workers.shutdown();
+    }
+
+    // 2. A quiesces, B returns Unsupported, A fails rollback resume with NeedsReset ->
+    //    pause() surfaces A's PauseError::Device, halts A with NEEDS_RESET, keeps B Running.
+    {
+        let rig = Rig::new();
+        let dev_a = rig.device("a", ok());
+        dev_a.device.lock().unwrap().resume_hook =
+            Some(Box::new(|| Err(DeviceError::NeedsReset("rollback reset"))));
+        let dev_b = rig.device_with_shutdown(
+            "b",
+            ok(),
+            Some(Box::new(|| Err(DeviceError::Unsupported("dynamic mode")))),
+        );
+        dev_a.start();
+        dev_b.start();
+
+        assert_eq!(
+            rig.workers.pause(),
+            Err(PauseError::Device {
+                device: "a",
+                reason: "rollback reset",
+            })
+        );
+        assert_ne!(dev_a.interrupt.device_status() & NEEDS_RESET, 0);
+        dev_a.worker.kick(0);
+        thread::sleep(BLOCKED);
+        assert!(dev_a.seen.events().is_empty());
+        dev_b.worker.kick(1);
+        assert_eq!(dev_b.seen.wait_for(1), [kick(1)]);
+
+        let _ = rig.workers.shutdown();
+    }
+}
+
+#[test]
 fn resume_unsupported_is_fatal_for_quiesced_slot_and_keeps_healthy_slots_running() {
     let mut rig = Rig::new();
     let healthy = rig.device("healthy", ok());

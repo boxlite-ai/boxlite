@@ -282,6 +282,7 @@ pub(crate) struct MmioTransport {
     driver_features: u64,
     features_ok: bool,
     active: bool,
+    pristine: bool,
     queue_sel: u32,
     queues: Vec<QueueConfig>,
 }
@@ -336,6 +337,7 @@ impl MmioTransport {
             driver_features: 0,
             features_ok: false,
             active: false,
+            pristine: true,
             queue_sel: 0,
             queues,
         })
@@ -400,11 +402,11 @@ impl MmioTransport {
 
     /// Restores the transport (and active device) from a saved snapshot.
     ///
-    /// Requires the transport to be in its cold reset state (including a
-    /// pristine `config_generation`). If preparation, interrupt/device
-    /// restoration (including a device panic), or worker startup fails, worker
-    /// preparation and interrupt registers are rolled back and device reset is
-    /// attempted on a best-effort basis.
+    /// Requires the transport and its interrupt handle to be in their initial
+    /// unused cold state. If preparation, interrupt/device restoration
+    /// (including a device panic), or worker startup fails, worker preparation
+    /// and interrupt registers are rolled back and device reset is attempted on
+    /// a best-effort basis.
     #[cfg_attr(
         not(test),
         expect(
@@ -442,8 +444,6 @@ impl MmioTransport {
             "active transport requires device snapshot",
         ))?;
         let negotiated = state.driver_features & self.spec.features & !VIRTIO_F_VERSION_1;
-        let event_idx = state.driver_features & VIRTIO_F_EVENT_IDX != 0;
-        let indirect = state.driver_features & VIRTIO_F_INDIRECT_DESC != 0;
 
         self.device
             .lock()
@@ -460,6 +460,7 @@ impl MmioTransport {
         };
 
         let prev_interrupt = self.interrupt.save_state();
+        let prev_pristine = self.interrupt.is_pristine();
         if let Err(error) = self.interrupt.restore_state(state.interrupt) {
             self.worker.cancel_prepare();
             self.best_effort_device_reset();
@@ -473,8 +474,6 @@ impl MmioTransport {
             events: worker.events,
             waker: worker.waker,
             sender: self.sender.clone(),
-            event_idx,
-            indirect,
         };
 
         // Keep the device lock inside `catch_unwind` so a panic poisons the
@@ -492,12 +491,12 @@ impl MmioTransport {
             "restore_state panicked",
         ))));
         if let Err(error) = restore_result {
-            self.rollback_active_restore(prev_interrupt);
+            self.rollback_active_restore(prev_interrupt, prev_pristine);
             return Err(error);
         }
 
         if let Err(error) = self.worker.start() {
-            self.rollback_active_restore(prev_interrupt);
+            self.rollback_active_restore(prev_interrupt, prev_pristine);
             return Err(SnapshotError::Device(error));
         }
 
@@ -557,8 +556,10 @@ impl MmioTransport {
         state: &MmioTransportState,
     ) -> std::result::Result<Option<VirtQueues>, SnapshotError> {
         if self.active
+            || !self.pristine
             || self.status() != 0
             || self.features_ok
+            || !self.interrupt.is_pristine()
             || self.interrupt.interrupt_status() != 0
             || self.interrupt.config_generation() != 0
         {
@@ -680,6 +681,7 @@ impl MmioTransport {
         self.driver_features = state.driver_features;
         self.features_ok = state.features_ok;
         self.active = active;
+        self.pristine = false;
         self.queue_sel = state.queue_sel;
         self.queues = match state.queues {
             TransportQueues::Config(configs) => configs,
@@ -716,10 +718,10 @@ impl MmioTransport {
         }
     }
 
-    fn rollback_active_restore(&self, prev_interrupt: MmioInterruptState) {
+    fn rollback_active_restore(&self, prev_interrupt: MmioInterruptState, prev_pristine: bool) {
         self.worker.cancel_prepare();
         self.best_effort_device_reset();
-        self.interrupt.rollback_state(prev_interrupt);
+        self.interrupt.rollback_state(prev_interrupt, prev_pristine);
     }
 
     /// The offered features: the device's own, plus the transport-owned
@@ -778,6 +780,7 @@ impl MmioTransport {
 
     /// Writes one 4-byte control register.
     fn write_control(&mut self, offset: u64, value: u32) {
+        self.pristine = false;
         match offset {
             0x014 => self.device_features_sel = value,
             0x020 => self.write_driver_features(value),

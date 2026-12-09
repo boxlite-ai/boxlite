@@ -1086,8 +1086,6 @@ fn quiesce_succeeds_and_snapshots_are_explicitly_unsupported() {
                 events: h.registrar.clone(),
                 waker: Arc::new(|| {}),
                 sender: h._event_loop.sender(),
-                event_idx: false,
-                indirect: false,
             }
         ),
         Err(DeviceError::Unsupported("restore_state"))

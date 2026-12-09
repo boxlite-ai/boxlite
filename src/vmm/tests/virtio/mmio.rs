@@ -82,7 +82,6 @@ struct DeviceState {
     restore_panic: bool,
     save_queues_override: Option<Vec<QueueSnapshot>>,
     restored_snapshot: Option<DeviceSnapshot>,
-    restored_flags: Option<(bool, bool)>,
 }
 
 struct TransportDevice {
@@ -161,7 +160,6 @@ impl VirtioDevice for TransportDevice {
         state.features = 0;
         state.activation = None;
         state.restored_snapshot = None;
-        state.restored_flags = None;
         if let Some(error) = state.reset_error {
             return Err(error);
         }
@@ -215,7 +213,6 @@ impl VirtioDevice for TransportDevice {
             return Err(error);
         }
         state.restored_snapshot = Some(snapshot);
-        state.restored_flags = Some((ctx.event_idx, ctx.indirect));
         state.activation = Some(ctx.into_activation());
         Ok(())
     }
@@ -1203,10 +1200,6 @@ fn active_transport_snapshot_roundtrips_and_enforces_lifecycle_order() {
         ["set_features", "prepare", "restore_state", "start"]
     );
     assert_eq!(dst.state.lock().unwrap().features, 0b111);
-    assert_eq!(
-        dst.state.lock().unwrap().restored_flags,
-        Some((false, false))
-    );
     assert_eq!(dst.read(0x060), 0x3);
     assert_eq!(dst.read(0x0fc), 1);
     assert_eq!(
@@ -1693,6 +1686,39 @@ fn restore_state_rejects_reset_but_used_transport_with_nonzero_config_generation
     );
     assert!(dst.log.lock().unwrap().is_empty());
     assert_eq!(dst.read(0x0fc), 2);
+}
+
+#[test]
+fn restore_state_rejects_used_transport_after_256_config_interrupts_wrap_to_zero() {
+    let saved = active_state_with_features(0b111);
+    assert_eq!(saved.interrupt.config_generation, 1);
+
+    let mut dst = make(spec(0b111));
+    dst.negotiate();
+    dst.activate();
+    for _ in 0..256 {
+        dst.interrupt.raise_config();
+    }
+    assert_eq!(
+        dst.read(0x0fc),
+        0,
+        "u8 config_generation wraps back to 0 after 256 raises"
+    );
+    // Reset via Status=0 leaves active=false, status=0, features_ok=false, and config_generation=0.
+    dst.set_status(0);
+    assert_eq!(dst.status(), 0);
+    assert_eq!(dst.read(0x0fc), 0);
+
+    dst.state.lock().unwrap().log_set_features = true;
+    dst.log.lock().unwrap().clear();
+    assert_eq!(
+        dst.transport.restore_state(saved).err(),
+        Some(SnapshotError::InvalidState(
+            "transport is not in reset state"
+        ))
+    );
+    assert!(dst.log.lock().unwrap().is_empty());
+    assert_eq!(dst.status(), 0);
 }
 
 struct E2ePipeSource {

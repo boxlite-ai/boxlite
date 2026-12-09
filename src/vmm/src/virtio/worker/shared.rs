@@ -712,14 +712,22 @@ impl WorkerRuntime for SharedRuntime {
                         }
                     }
                 };
+                let mut rollback_error = None;
                 for prev in &slots[..idx] {
                     let skip = matches!(prev.lock().phase, Phase::Failed | Phase::Halted);
                     if !skip && let Err(resume_error) = prev.resume_device() {
-                        handle_device_hook_failure(&self.shared, prev, resume_error);
+                        let reason = handle_device_hook_failure(&self.shared, prev, resume_error);
+                        rollback_error.get_or_insert(PauseError::Device {
+                            device: prev.name,
+                            reason,
+                        });
                     }
                 }
                 rollback_paused_slots(&slots, &self.shared.waker);
-                return Err(pause_error);
+                return Err(match (pause_error, rollback_error) {
+                    (PauseError::Unsupported { .. }, Some(rollback_err)) => rollback_err,
+                    (primary, _) => primary,
+                });
             }
         }
 
