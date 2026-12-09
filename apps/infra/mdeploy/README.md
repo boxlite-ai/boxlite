@@ -218,11 +218,16 @@ The workflow uses the CLI default for a full preview or apply and passes an expl
 
 AWS/SST supports only `api+runner`; individual API/Runner selection fails before artifact preparation.
 GCP scoped updates require an existing workload and do not bootstrap a new stack.
+
 The first Cloud Apps deployment requires `api+runner` to create its worker and source-storage grants.
 Runner selection refuses changed host counts, labels or policy membership; reconcile those through a full deployment.
+
 Component routing handles each selection explicitly and checks exhaustiveness at compile time.
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.
 VMs, disks, proxy, database and other shared resources are outside the individual component targets.
+
+On GCP, API-only updates skip runner placement checks. Runner-only and full updates require any pending runner VM or disk operations to be reconciled.
+
 The API and Runner keep their existing environment groups and assembly; changing a store value alone does not update a running workload.
 For a configuration-only change, select its component and reuse the deployed artifact ref.
 
