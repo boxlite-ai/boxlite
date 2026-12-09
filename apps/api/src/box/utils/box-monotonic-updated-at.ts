@@ -35,4 +35,4 @@ export const EXEC_SNAPSHOT_PROJECTION: string[] = [
   'autoResume',
   'autoStop',
   'updatedAt',
-] as const
+]
