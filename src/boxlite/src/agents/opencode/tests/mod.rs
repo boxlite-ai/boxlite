@@ -315,7 +315,8 @@ async fn lifecycle_turn_token_orders_ties_and_is_scoped_to_the_session_and_box()
 
 #[tokio::test]
 async fn send_queues_text_under_a_minted_id_with_the_password() {
-    let password = uuid::Uuid::new_v4().to_string();
+    // The extra byte makes the Basic credentials require Base64 padding.
+    let password = format!("{}x", uuid::Uuid::new_v4());
     let (session, requests) = scripted_session_with_password(
         vec![ok(
             json!({ "data": { "type": "user", "delivery": "queue" } }),
