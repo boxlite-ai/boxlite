@@ -105,6 +105,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	}
 
 	if a.logRequests {
+		a.router.Use(controllers.PreserveFileUploadReadWriter)
 		a.router.Use(sloggin.New(a.logger))
 	}
 	a.router.Use(otelgin.Middleware("boxlite-runner"))
@@ -156,6 +157,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 		boxliteApi.POST("/:boxId/executions/:execId/resize", controllers.BoxliteExecResize)
 		boxliteApi.PUT("/:boxId/files", controllers.BoxliteFileUpload)
 		boxliteApi.GET("/:boxId/files", controllers.BoxliteFileDownload)
+		controllers.NewFileUploadSessions(ctx, controllers.PrepareBoxliteFileUpload).Register(boxliteApi)
 		boxliteApi.GET("/:boxId/metrics", controllers.BoxliteMetrics)
 		boxliteApi.PUT("/:boxId/network/outbound", controllers.BoxliteSetOutboundNetwork)
 		boxliteApi.POST("/:boxId/ssh", controllers.BoxliteSSHConfigure)
