@@ -96,7 +96,7 @@ export class Job {
    * callback for everything else. Polled jobs never set it.
    */
   @Column({ type: 'boolean', default: false })
-  directDispatching: boolean = false
+  directDispatching = false
 
   @Column({
     nullable: true,
