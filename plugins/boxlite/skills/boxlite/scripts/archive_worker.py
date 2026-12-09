@@ -1,4 +1,5 @@
 """Archive I/O for an authorized Claude transfer. File bytes use standard streams."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 import sys
 
 from transfer import TransferError, pack_source, save_archive
+from transfer_archive import iter_tar_chunks, prepare_tar_stream
 
 
 def saved_archive(receipt):
@@ -33,11 +35,35 @@ def saved_archive(receipt):
     return value['base64']
 
 
-def main(operation, path):
+def _parse_chunk_size(raw):
+    if isinstance(raw, bool):
+        raise ValueError('chunk_size must be a positive integer')
+    if isinstance(raw, int):
+        if raw <= 0:
+            raise ValueError('chunk_size must be a positive integer')
+        return raw
+    if not isinstance(raw, str) or not re.fullmatch(r'[1-9][0-9]*', raw):
+        raise ValueError('chunk_size must be a positive integer')
+    return int(raw)
+
+
+def main(operation, path, *extra):
     if not Path(path).is_absolute():
         raise TransferError('Use an absolute local path')
+    if operation == 'pack-chunks':
+        if len(extra) != 1:
+            raise TransferError('pack-chunks requires chunk_size')
+        chunk_size = _parse_chunk_size(extra[0])
+        for chunk in iter_tar_chunks(path, chunk_size):
+            sys.stdout.write(f'{len(chunk)} {base64.b64encode(chunk).decode("ascii")}\n')
+            sys.stdout.flush()
+        return
+    if extra:
+        raise TransferError('Unexpected archive arguments')
     if operation == 'pack':
         sys.stdout.write(pack_source(path))
+    elif operation == 'check-source':
+        prepare_tar_stream(path)
     elif operation == 'check':
         if os.path.lexists(path):
             raise TransferError('Choose a new local download directory; the destination already exists')
