@@ -625,6 +625,43 @@ lease with a live identity check on `State`, `PID`, and `StartedAt`, and
 upload session errors and retained failure messages to canonical HTTP error
 envelopes.
 
+#### Upload session state machine and backpressure
+
+[`fileUploadSession`](pkg/api/controllers/file_upload_sessions.go) streams
+ordered chunks into a single guest copy worker through an `io.Reader` backed by
+a bounded `4 × 1 MiB` queue (`fileUploadSlots = 4`, `fileUploadChunkBytes = 1 MiB`).
+
+- **Ordered single-writer intake:** `beginAppend` verifies the expected byte
+  offset and reserves a single in-flight append slot (`errUploadAppendBusy` on
+  concurrent append). When all four queue slots are occupied, `beginAppend`
+  blocks until the extractor finishes consuming a queued chunk or the request
+  or session context ends. `finishAppend` releases the append reservation,
+  ignores zero-byte releases without advancing the offset, rejects chunks larger
+  than `1 MiB`, appends the chunk, and lazily starts the background copy worker
+  on the first non-empty chunk.
+- **State transitions and completion:** Sessions start in `receiving` (which
+  can transition to `completing`, `cancelled`, or `failed`), and `completing`
+  (entered on `complete` with `total == offset > 0` and no active append)
+  transitions to `completed` or `failed`. Once `completing` drains the
+  queue, `Read` returns `io.EOF` so the guest extractor can finalize; repeated
+  `complete` calls during `completing` return `errUploadFinishing`, and terminal
+  results (including bounded retained errors) replay on subsequent checks.
+  `abort` transitions `receiving` to `cancelled` and is idempotent on
+  `cancelled`.
+- **Timeouts and slow-consumer progress:** A session tracks a 1-minute idle
+  window during `receiving`, a 2-minute finalizing window during `completing`,
+  a 15-minute hard lifetime cap (`hardExpiry`), and a 10-minute terminal
+  retention window. Each non-empty `Read` from the queue refreshes `nextExpiry`
+  for the active state (`+1m` while `receiving`, `+2m` while `completing`),
+  always capped at `hardExpiry`, so a slow guest extractor draining queued
+  chunks does not trigger a false idle timeout while the uploader waits on
+  backpressure.
+- **VM incarnation revocation:** `bindTarget` links the session to an
+  `UploadIncarnation` context and commit lock. Revocation or a failed
+  `checkBox` identity check cancels a `receiving` session or fails a
+  `completing` session with `errUploadBoxStopped`, ordering commits against box
+  teardown.
+
 ### 5. Per-box metrics
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
