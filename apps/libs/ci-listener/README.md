@@ -462,6 +462,9 @@ A failed admission or repository discovery leaves original allocations eligible 
 
 An idle poll with pending acquisitions reconciles them against statistics for that set. An explicit zero acquired and zero assigned releases the hold. A missing acquired count preserves it.
 
+When the listener withdraws an undispatched reservation, it marks the Box and runner absent and returns quota in the same transaction.
+Worker recovery removes the allocation and its memberships. The listener can acknowledge the persisted target even if recovery finishes first.
+
 A completed long poll can carry an older capacity estimate. The listener rechecks the current policy and charges shared quota before acquiring offers.
 
 Ten assigned jobs with ten reserved slots and no workers in flight dispatch ten Box creates in one pass. Each worker commits its create intent before calling the Box service. The next pass counts those starts toward the target. The same transaction advances the scope activity version using its locked, current membership count.

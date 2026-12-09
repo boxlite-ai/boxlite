@@ -1418,8 +1418,37 @@ for (const storage of ['sqlite', 'postgres'])
               }
               return fixture.fetch(input, options)
             })
-            fixture.publish(1, 0, [123])
-            await until(() => fixture.acknowledged.includes(1))
+            if (scenario.includes('redelivery')) {
+              const advance = ExecutionJournal.prototype.advance
+              const withdrawal = jest.spyOn(ExecutionJournal.prototype, 'advance').mockImplementation(async function (
+                this: ExecutionJournal,
+                ...args
+              ) {
+                const row = await advance.apply(this, args)
+                if (args[3].box?.phase === 'absent' && args[3].runner?.phase === 'absent') {
+                  // Let worker recovery finish deleting this reservation before the listener resumes.
+                  await until(() =>
+                    observe.mock.calls.some(
+                      ([e]) => e.event === 'ci-worker-released' && e.allocation === row.record.key,
+                    ),
+                  )
+                }
+                return row
+              })
+              try {
+                fixture.publish(1, 0, [123])
+                await until(() => fixture.acknowledged.includes(1) || fixture.sessions.length > 2)
+                expect(fixture.acknowledged).toEqual([1])
+                expect(fixture.sessions).toHaveLength(2)
+                expect(await journal.used(scope.organization)).toBe(0)
+                expect(observe).toHaveBeenCalledWith(expect.objectContaining({ event: 'ci-worker-released' }))
+              } finally {
+                withdrawal.mockRestore()
+              }
+            } else {
+              fixture.publish(1, 0, [123])
+              await until(() => fixture.acknowledged.includes(1))
+            }
             expect(refreshes).toBe(1)
             expect(fixture.acquired).toEqual(paused ? [] : [[123]])
             expect(attempts).toBe(paused ? 1 : 2)

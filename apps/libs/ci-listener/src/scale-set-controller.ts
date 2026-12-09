@@ -340,7 +340,6 @@ export class ScaleSetController {
         [check],
       )
       this.host.releaseSupply(absent)
-      await this.journal.release(this.lease, candidate.key, absent.record.version)
     }
   }
   private async retrySlots(id: number, assigned: number, held: number) {
