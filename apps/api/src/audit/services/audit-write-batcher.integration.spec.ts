@@ -150,8 +150,8 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
     const expected = worker
       ? { statement_timeout: '0', lock_timeout: '0' }
       : { statement_timeout: '30s', lock_timeout: '2s' }
-    expect(await db.query('SHOW statement_timeout')).toEqual([expect.objectContaining(expected)])
-    expect(await db.query('SHOW lock_timeout')).toEqual([expect.objectContaining(expected)])
+    expect(await db.query('SHOW statement_timeout')).toEqual([{ statement_timeout: expected.statement_timeout }])
+    expect(await db.query('SHOW lock_timeout')).toEqual([{ lock_timeout: expected.lock_timeout }])
   })
 
   it('isolates a poisoned INSERT row instead of dropping its valid batch mates', async () => {
@@ -167,8 +167,11 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
 
     const later = audit()
     await Promise.all([writer.insert(later), writer.completeHandler(later.id, { statusCode: 200 })])
-    expect(await db.query('SELECT id, "statusCode" FROM audit_log ORDER BY id')).toEqual([
+    // UUID ordering is unrelated to insertion order; assert per row instead.
+    expect(await db.query('SELECT id, "statusCode" FROM audit_log WHERE id = $1', [valid.id])).toEqual([
       { id: valid.id, statusCode: 201 },
+    ])
+    expect(await db.query('SELECT id, "statusCode" FROM audit_log WHERE id = $1', [later.id])).toEqual([
       { id: later.id, statusCode: 200 },
     ])
   })
