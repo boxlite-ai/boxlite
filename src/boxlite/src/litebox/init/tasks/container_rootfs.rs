@@ -147,7 +147,7 @@ async fn run_container_rootfs(
             }
             RootfsSpec::Checkpoint(_) => return Err(checkpoint_unsupported()),
         };
-        let image_config = image.load_config().await?;
+        let image_config = image.load_config_shared().await?;
         let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
         if !env.is_empty() {
             container_image_config.merge_env(env.to_vec());
@@ -199,7 +199,7 @@ async fn run_container_rootfs(
         ));
     };
 
-    let image_config = image.load_config().await?;
+    let image_config = image.load_config_shared().await?;
     let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
 
     if !env.is_empty() {

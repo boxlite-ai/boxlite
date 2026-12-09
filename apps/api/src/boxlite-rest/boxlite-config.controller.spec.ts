@@ -89,10 +89,15 @@ describe('volume mount option capability discovery', () => {
     { readOnlyEnabled: false, typedMountsEnabled: true, expected: [false, true] },
     { readOnlyEnabled: true, typedMountsEnabled: true, expected: [true, true] },
   ])('advertises only explicitly enabled rollout flags: %j', ({ readOnlyEnabled, typedMountsEnabled, expected }) => {
-    const controller = new BoxliteConfigController(
-      createConfig({ readOnlyEnabled, typedMountsEnabled }),
-    )
+    const controller = new BoxliteConfigController(createConfig({ readOnlyEnabled, typedMountsEnabled }))
     expect(controller.getConfig().capabilities.volume_read_only_enabled).toBe(expected[0])
     expect(controller.getConfig().capabilities.typed_mounts_enabled).toBe(expected[1])
+  })
+})
+
+describe('exec capability discovery', () => {
+  it('advertises sync_exec_enabled: true', () => {
+    const controller = new BoxliteConfigController(createConfig({}))
+    expect(controller.getConfig().capabilities.sync_exec_enabled).toBe(true)
   })
 })

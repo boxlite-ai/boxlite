@@ -12,7 +12,10 @@ use crate::portal::interfaces::ContainerRootfsInitConfig;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{MountSpec, VolumeSpec};
 use crate::runtime::rt_impl::SharedRuntimeImpl;
-use crate::vmm::{PreparedKernel, controller::VmmHandler};
+use crate::vmm::{
+    PreparedKernel,
+    controller::{SharedVmmHandler, VmmHandler},
+};
 use crate::volumes::{ContainerMount, GuestVolumeManager, VolumeShare, classify_volume_share};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::io;
@@ -374,7 +377,7 @@ pub struct CleanupGuard {
     runtime: SharedRuntimeImpl,
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
-    handler: Option<Box<dyn VmmHandler>>,
+    handler: Option<SharedVmmHandler>,
     armed: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -411,17 +414,19 @@ impl CleanupGuard {
 
     /// Register handler for cleanup on failure.
     pub fn set_handler(&mut self, handler: Box<dyn VmmHandler>) {
-        self.handler = Some(handler);
+        self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
     }
 
-    /// Take ownership of handler (for success path).
-    pub fn take_handler(&mut self) -> Option<Box<dyn VmmHandler>> {
-        self.handler.take()
+    /// Hand the live state its controller while retaining rollback authority.
+    pub fn handler(&self) -> Option<SharedVmmHandler> {
+        self.handler.clone()
     }
 
     /// Get the PID of the VM subprocess, if a handler is registered.
     pub fn handler_pid(&self) -> Option<u32> {
-        self.handler.as_ref().map(|h| h.pid())
+        self.handler
+            .as_ref()
+            .map(|h| h.lock().unwrap_or_else(|e| e.into_inner()).pid())
     }
 
     /// Disarm the guard (call on success).
@@ -446,8 +451,8 @@ impl Drop for CleanupGuard {
         tracing::warn!(box_id = %self.box_id, reason = %reason, "Box initialization failed, cleaning up");
 
         // Stop handler if started
-        if let Some(ref mut handler) = self.handler
-            && let Err(e) = handler.stop()
+        if let Some(handler) = &self.handler
+            && let Err(e) = handler.lock().unwrap_or_else(|e| e.into_inner()).stop()
         {
             tracing::warn!("Failed to stop handler during cleanup: {}", e);
         }
@@ -585,6 +590,8 @@ impl InitPipelineContext {
 mod tests {
     use super::*;
     use crate::runtime::options::VolumeSpec;
+
+    mod rollback;
 
     #[test]
     fn resolve_volume_gets_owner_uid() {

@@ -84,6 +84,7 @@ async fn get_or_create_info_returns_canonical_path_and_exact_len() {
         layers: vec![],
         config_digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
             .to_string(),
+        verified_config: None,
         diff_ids: vec![],
     };
     let image = ImageObject::new(

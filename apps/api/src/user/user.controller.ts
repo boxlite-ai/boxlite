@@ -11,6 +11,7 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  HttpStatus,
   Logger,
   NotFoundException,
   Param,
@@ -22,7 +23,7 @@ import {
 import { User } from './user.entity'
 import { UserService } from './user.service'
 import { CreateUserDto } from './dto/create-user.dto'
-import { ApiOAuth2, ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger'
+import { ApiOAuth2, ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiHeader } from '@nestjs/swagger'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
 import { AuthContext as IAuthContext } from '../common/interfaces/auth-context.interface'
@@ -41,6 +42,9 @@ import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { Context } from '../common/context/context'
+import { CustomHeaders } from '../common/constants/header.constants'
+import { REFERRAL_REGISTRATION_ERRORS } from '../exceptions/referral-registration.exception'
+import { STATUS_CODES } from 'node:http'
 import { Request } from 'express'
 import { requestActor } from '../common/decorators/user-context.decorator'
 
@@ -49,6 +53,19 @@ function linkedAccountTargetId(provider: unknown, userId: unknown): string | nul
   return typeof provider === 'string' && provider.length > 0 && typeof userId === 'string' && userId.length > 0
     ? `${provider}|${userId}`
     : null
+}
+
+function ApiReferralErrors(status: HttpStatus, recovery: string) {
+  const errors = Object.entries(REFERRAL_REGISTRATION_ERRORS).filter(([, details]) => details.status === status)
+  const envelope = { statusCode: status, error: STATUS_CODES[status] }
+  const examples = Object.fromEntries(
+    errors.map(([code, { message }]) => [code, { value: { ...envelope, message, code } }]),
+  )
+  return ApiResponse({
+    status,
+    description: `${Object.keys(examples).join(', ')}. ${recovery}`,
+    content: { 'application/json': { schema: { type: 'object' }, examples } },
+  })
 }
 
 @ApiTags('users')
@@ -69,6 +86,9 @@ export class UserController {
     summary: 'Get authenticated user',
     operationId: 'getAuthenticatedUser',
   })
+  @ApiHeader(CustomHeaders.REFERRAL_CODE)
+  @ApiReferralErrors(HttpStatus.UNPROCESSABLE_ENTITY, 'Use a different referral code or continue without one.')
+  @ApiReferralErrors(HttpStatus.SERVICE_UNAVAILABLE, 'Retry with the same referral code later.')
   @ApiResponse({
     status: 200,
     description: 'User details',

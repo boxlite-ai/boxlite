@@ -8,6 +8,17 @@ pub(crate) struct SshInterface {
 }
 
 impl SshInterface {
+    pub(crate) async fn watch_usage(
+        &mut self,
+    ) -> Result<tonic::Streaming<proto::SshUsageResponse>, Box<tonic::Status>> {
+        Ok(self
+            .client
+            .watch_usage(proto::SshUsageRequest {})
+            .await
+            .map_err(Box::new)?
+            .into_inner())
+    }
+
     pub(crate) async fn take_usage(
         &mut self,
     ) -> Result<proto::SshUsageResponse, Box<tonic::Status>> {

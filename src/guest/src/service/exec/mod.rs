@@ -36,9 +36,10 @@ use crate::service::exec::registry::ExecutionLookup;
 use crate::service::exec::state::ExecutionExit;
 use crate::service::server::GuestServer;
 use boxlite_shared::{
-    constants::executor as executor_const, AttachRequest, ExecError, ExecOutput, ExecRequest,
-    ExecResponse, ExecStdin, Execution, KillRequest, KillResponse, ResizeTtyRequest,
-    ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
+    constants::executor as executor_const, exec_stream_response::Event as ExecStreamEvent,
+    AttachRequest, ExecError, ExecOutput, ExecRequest, ExecResponse, ExecStdin,
+    ExecStreamOutputFinished, ExecStreamResponse, Execution, KillRequest, KillResponse,
+    ResizeTtyRequest, ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
 };
 use futures::stream::{Stream, StreamExt as _};
 use std::future::Future;
@@ -121,12 +122,7 @@ impl GuestServer {
         exec_id: &str,
     ) -> Result<ExecutionExit, ExecutionError> {
         debug!(execution_id = %exec_id, "wait request");
-        match self.execution_lookup(exec_id).await? {
-            ExecutionLookup::Live(state) => Ok(state.wait_exit(exec_id).await),
-            ExecutionLookup::Retained { snapshot, .. } | ExecutionLookup::Tombstone(snapshot) => {
-                Ok(snapshot.exit)
-            }
-        }
+        Ok(wait_for_execution(self.execution_lookup(exec_id).await?, exec_id).await)
     }
 
     /// Signal the execution. `false` means the process had already exited.
@@ -219,6 +215,29 @@ impl Execution for GuestServer {
         Ok(Response::new(start_execution(self, req, None).await))
     }
 
+    type ExecStreamStream =
+        Pin<Box<dyn Stream<Item = Result<ExecStreamResponse, Status>> + Send + 'static>>;
+
+    async fn exec_stream(
+        &self,
+        request: Request<ExecRequest>,
+    ) -> Result<Response<Self::ExecStreamStream>, Status> {
+        let started = start_execution(self, request.into_inner(), None).await;
+        if started.error.is_some() {
+            return Ok(Response::new(Box::pin(futures::stream::iter([Ok(
+                exec_stream_frame(ExecStreamEvent::Started(started)),
+            )]))));
+        }
+
+        let id = started.execution_id.clone();
+        let lookup = self.execution_lookup(&id).await;
+        let output = self.attach_execution(&id).await;
+        let exit = async move { Ok(wait_for_execution(lookup?, &id).await.into()) };
+        Ok(Response::new(Box::pin(execution_frames(
+            started, output, exit,
+        ))))
+    }
+
     async fn list_executions(
         &self,
         _request: Request<boxlite_shared::ListExecutionsRequest>,
@@ -267,13 +286,7 @@ impl Execution for GuestServer {
         let exit = self
             .wait_execution(&request.into_inner().execution_id)
             .await?;
-        Ok(Response::new(WaitResponse {
-            exit_code: exit.exit_code,
-            signal: exit.signal,
-            timed_out: false,
-            duration_ms: 0,
-            error_message: exit.error_message,
-        }))
+        Ok(Response::new(exit.into()))
     }
 
     async fn kill(&self, request: Request<KillRequest>) -> Result<Response<KillResponse>, Status> {
@@ -311,6 +324,85 @@ impl Execution for GuestServer {
                 error: Some(reason.to_string()),
             },
         }))
+    }
+}
+
+async fn wait_for_execution(lookup: ExecutionLookup, exec_id: &str) -> ExecutionExit {
+    match lookup {
+        ExecutionLookup::Live(state) => state.wait_exit(exec_id).await,
+        ExecutionLookup::Retained { snapshot, .. } | ExecutionLookup::Tombstone(snapshot) => {
+            snapshot.exit
+        }
+    }
+}
+
+impl From<ExecutionExit> for WaitResponse {
+    fn from(exit: ExecutionExit) -> Self {
+        Self {
+            exit_code: exit.exit_code,
+            signal: exit.signal,
+            timed_out: false,
+            duration_ms: 0,
+            error_message: exit.error_message,
+        }
+    }
+}
+
+fn exec_stream_frame(event: ExecStreamEvent) -> ExecStreamResponse {
+    ExecStreamResponse { event: Some(event) }
+}
+
+fn execution_frames(
+    started: ExecResponse,
+    output: Result<mpsc::Receiver<Result<ExecOutput, Status>>, ExecutionError>,
+    exit: impl Future<Output = Result<WaitResponse, Status>> + Send,
+) -> impl Stream<Item = Result<ExecStreamResponse, Status>> + Send {
+    async_stream::stream! {
+        yield Ok(exec_stream_frame(ExecStreamEvent::Started(started)));
+        tokio::pin!(exit);
+        let mut exited = None;
+        let diagnostic = match output {
+            Ok(mut output) => loop {
+                tokio::select! {
+                    biased;
+                    result = &mut exit, if exited.is_none() => {
+                        let status = match result {
+                            Ok(status) => status,
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        };
+                        // Keep Wait independent of EOF, which a descendant
+                        // can hold open indefinitely. No early frame is needed
+                        // if the output receiver is already drained.
+                        if !(output.is_closed() && output.is_empty()) {
+                            yield Ok(exec_stream_frame(ExecStreamEvent::ProcessExited(status.clone())));
+                        }
+                        exited = Some(status);
+                    }
+                    next = output.recv() => match next {
+                        Some(Ok(event)) => yield Ok(exec_stream_frame(ExecStreamEvent::Output(event))),
+                        Some(Err(error)) => break format!("Attach stream error: {error}"),
+                        None => break String::new(),
+                    },
+                }
+            },
+            Err(error) => format!("Attach failed: {}", Status::from(error)),
+        };
+        // If exit was already reported, a clean final frame can also close
+        // the output channels. Send a separate marker when EOF comes first
+        // or when a diagnostic must be delivered.
+        if exited.is_none() || !diagnostic.is_empty() {
+            yield Ok(exec_stream_frame(ExecStreamEvent::OutputFinished(
+                ExecStreamOutputFinished { diagnostic },
+            )));
+        }
+        let status = match exited {
+            Some(status) => Ok(status),
+            None => exit.await,
+        };
+        yield status.map(|status| exec_stream_frame(ExecStreamEvent::Exit(status)));
     }
 }
 
@@ -1437,3 +1529,7 @@ mod container_id_path_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/exec_stream.rs"]
+mod exec_stream_tests;
