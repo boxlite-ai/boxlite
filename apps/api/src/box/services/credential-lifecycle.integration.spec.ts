@@ -273,7 +273,8 @@ import { BoxEvents } from '../constants/box-events.constants'
   })
 
   it('directly dispatches a visible secret-bearing IN_PROGRESS job after releasing the Box lock', async () => {
-    let atDispatch: { jobs: number; boxLocked: boolean } | undefined
+    let atDispatch: { jobs: number; boxLocked: boolean; directDispatching: boolean; listed: number } | undefined
+    let jobs: JobService
     let dispatchedJob: any
     let authorization: string | undefined
     let dispatchError: unknown
@@ -298,7 +299,11 @@ import { BoxEvents } from '../constants/box-events.constants'
               if (error.code !== '55P03') throw error
               boxLocked = true
             }
-            atDispatch = { jobs: count, boxLocked }
+            const [{ directDispatching }] = await observer.query('SELECT "directDispatching" FROM "job"')
+            // The POST is still in flight: the flag must keep the row out of the
+            // recovery listing, the startup replay's only data source.
+            const listed = await jobs.findJobsForRunner(binding.runnerId, JobStatus.IN_PROGRESS)
+            atDispatch = { jobs: count, boxLocked, directDispatching, listed: listed.total }
           } finally {
             await observer.rollbackTransaction()
             await observer.release()
@@ -314,7 +319,7 @@ import { BoxEvents } from '../constants/box-events.constants'
     try {
       const address = server.address() as AddressInfo
       const lpush = jest.fn()
-      const jobs = new JobService(
+      jobs = new JobService(
         db.getRepository(Job),
         {} as any,
         { lpush } as any,
@@ -339,7 +344,7 @@ import { BoxEvents } from '../constants/box-events.constants'
 
       expect(dispatchError).toBeUndefined()
       expect(authorization).toBe('Bearer runner-direct-key')
-      expect(atDispatch).toEqual({ jobs: 1, boxLocked: false })
+      expect(atDispatch).toEqual({ jobs: 1, boxLocked: false, directDispatching: true, listed: 0 })
       expect(dispatchedJob).toEqual(
         expect.objectContaining({
           type: JobType.CREATE_BOX,
@@ -359,6 +364,10 @@ import { BoxEvents } from '../constants/box-events.constants'
           startedAt: expect.any(Date),
           directDispatching: false,
         }),
+      )
+      // Back in the recovery listing, so a restart replays it.
+      expect(await jobs.findJobsForRunner(binding.runnerId, JobStatus.IN_PROGRESS)).toEqual(
+        expect.objectContaining({ total: 1 }),
       )
       expect(lpush).not.toHaveBeenCalled()
     } finally {
