@@ -219,7 +219,7 @@ export class BoxBillingStateService implements BeforeApplicationShutdown, OnAppl
     })
   }
 
-  @Cron(CronExpression.EVERY_SECOND, { name: STOP_LOCK, waitForCompletion: true })
+  @Cron(CronExpression.EVERY_5_SECONDS, { name: STOP_LOCK, waitForCompletion: true })
   async sweep(): Promise<void> {
     if (!this.config.get('billingApiUrl') || this.shutdown.signal.aborted || this.stopping) return this.stopping
     this.stopping = this.leased(STOP_LOCK, async (lease, signal) => {

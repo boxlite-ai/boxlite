@@ -185,9 +185,9 @@ describe('BoxBillingStateService', () => {
     expect(harness.boxService.stop).toHaveBeenCalledTimes(1)
   })
 
-  it('schedules an independent stop sweep without overlapping callbacks', () => {
+  it('schedules the stop sweep every five seconds without overlapping callbacks', () => {
     expect(Reflect.getMetadata(SCHEDULE_CRON_OPTIONS, BoxBillingStateService.prototype.sweep)).toEqual(
-      expect.objectContaining({ cronTime: CronExpression.EVERY_SECOND, waitForCompletion: true }),
+      expect.objectContaining({ cronTime: CronExpression.EVERY_5_SECONDS, waitForCompletion: true }),
     )
   })
 
