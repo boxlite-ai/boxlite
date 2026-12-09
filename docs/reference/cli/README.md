@@ -1285,7 +1285,7 @@ boxlite mount rm mybox --box-path /work
 (`--box-path` is also accepted). `--type volume` takes a local volume's ID or name
 in `--source`; `--type bind` takes a host directory. `--sub-path SUB_PATH` mounts
 one directory of the volume instead of the whole volume. It needs `--type volume`,
-so `--type bind` with `--sub-path` fails before the mount is requested. The directory
+so `--type bind` with `--sub-path` fails before any Box is resolved. The directory
 must be relative and contain neither `..` nor a
 symbolic link; a malformed one fails with `InvalidArgument`. A missing directory
 fails with `NotFound`, a symbolic link or a non-directory component with

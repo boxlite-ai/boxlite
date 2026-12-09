@@ -135,7 +135,8 @@ where
 }
 
 /// The request for `mount add`. `--sub-path` selects a directory of a volume,
-/// so it cannot accompany a host directory.
+/// so it cannot accompany a host directory. Built before the runtime is created,
+/// so a refused combination fails without any request.
 fn add_request(
     source_type: MountSourceType,
     source: &str,
@@ -164,40 +165,58 @@ fn add_request(
     }
 }
 
+/// What a `mount` subcommand does once its Box is resolved.
+enum Operation {
+    Add(MountOptions),
+    Remove(PathBuf),
+    List(OutputFormat),
+    Inspect(PathBuf, OutputFormat),
+}
+
 pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()> {
     global
         .experimental_features()
         .require(ExperimentalFeature::NativeVmm)?;
-    let box_id = match &args.command {
-        MountCommand::Add { box_id, .. }
-        | MountCommand::Rm { box_id, .. }
-        | MountCommand::Ls { box_id, .. }
-        | MountCommand::Inspect { box_id, .. } => box_id,
-    };
-    let runtime = global.create_runtime()?;
-    let handle = runtime
-        .get(box_id)
-        .await?
-        .ok_or_else(|| BoxliteError::NotFound(format!("box {box_id}")))?;
-    let mount = handle.mount();
-    match args.command {
+    let (box_id, operation) = match args.command {
         MountCommand::Add {
+            box_id,
             source_type,
             source,
             sub_path,
             box_path,
             read_only,
-            ..
-        } => {
-            let request = add_request(source_type, &source, sub_path, box_path, read_only)?;
+        } => (
+            box_id,
+            Operation::Add(add_request(
+                source_type,
+                &source,
+                sub_path,
+                box_path,
+                read_only,
+            )?),
+        ),
+        MountCommand::Rm { box_id, box_path } => (box_id, Operation::Remove(box_path)),
+        MountCommand::Ls { box_id, format } => (box_id, Operation::List(format)),
+        MountCommand::Inspect {
+            box_id,
+            box_path,
+            format,
+        } => (box_id, Operation::Inspect(box_path, format)),
+    };
+    let runtime = global.create_runtime()?;
+    let handle = runtime
+        .get(&box_id)
+        .await?
+        .ok_or_else(|| BoxliteError::NotFound(format!("box {box_id}")))?;
+    let mount = handle.mount();
+    match operation {
+        Operation::Add(request) => {
             let info = mount.add(request).await?;
             print_mounts(&Some(info), OutputFormat::Table)
         }
-        MountCommand::Rm { box_path, .. } => Ok(mount.remove(box_path).await?),
-        MountCommand::Ls { format, .. } => print_mounts(&mount.list().await?, format),
-        MountCommand::Inspect {
-            box_path, format, ..
-        } => print_mounts(&mount.get(box_path).await?, format),
+        Operation::Remove(target) => Ok(mount.remove(target).await?),
+        Operation::List(format) => print_mounts(&mount.list().await?, format),
+        Operation::Inspect(target, format) => print_mounts(&mount.get(target).await?, format),
     }
 }
 
@@ -320,6 +339,33 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(error.to_string(), "--sub-path requires --type volume");
+    }
+
+    #[test]
+    fn mount_add_refuses_a_sub_path_for_a_host_directory_before_resolving_the_box() {
+        let cli = crate::ssh_cloud_fixture::cli_executable();
+        Command::new(&cli)
+            .env("BOXLITE_EXPERIMENTAL", "native-vmm")
+            .args([
+                "--url",
+                "http://127.0.0.1:1",
+                "mount",
+                "add",
+                "missing-box",
+                "--type",
+                "bind",
+                "--source",
+                "/srv/data",
+                "--sub-path",
+                "team",
+                "--target",
+                "/work",
+            ])
+            .assert()
+            .failure()
+            .stderr(
+                contains("--sub-path requires --type volume").and(contains("missing-box").not()),
+            );
     }
 
     #[test]
