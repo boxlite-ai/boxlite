@@ -16,7 +16,9 @@ import { AuditWriteSink, AuditWriteSnapshot, AuditWriteTelemetryEvent } from './
 const QUEUE_CAPACITY = 2048
 const BATCH_SIZE = 64
 const IDLE_WAIT_MS = 50
-const SHUTDOWN_DRAIN_MS = 5000
+// Slightly under the API-side shutdown acknowledgement window so the worker
+// (or in-process drain) always acks before the API stops waiting.
+const SHUTDOWN_DRAIN_MS = 4500
 const FAILED_INSERT_LIMIT = 1024
 const NUL_PATTERN = /\0/g
 
@@ -234,23 +236,28 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
             }
           } catch (cause) {
             const error = cause instanceof Error ? cause : new Error(String(cause))
+            // Abort paths rethrow unsettled: withConnection maps timeout codes
+            // once and the outer catch settles every remaining command with
+            // the same mapped error instead of per-group driver messages.
+            if (this.shouldAbortFlush(error, controller)) throw error
             this.failures.add(1, { type: group[0].type })
             this.report?.({ type: 'statement-failure', commandType: group[0].type })
             this.logger.error(
               `Audit ${group[0].type} statement failed for ${commands.length} commands: ${error.message}`,
             )
             // A single poisoned row must not take its batch mates down: retry
-            // deterministic data/constraint failures row by row. Connection-level
-            // failures abort the rest of the flush — every later group would fail
-            // on the same dead client anyway.
+            // deterministic data/constraint failures row by row.
             if (commands.length > 1 && this.isRowLevelError(error)) {
-              await this.isolateRows(group[0].type, commands, query)
+              await this.isolateRows(group[0].type, commands, query, controller)
             } else {
               this.fail(commands, this.sanitizeError(error))
-              if (this.isFatalConnectionError(error)) throw error
             }
           } finally {
-            group.forEach((command) => remaining.delete(command))
+            // Settled commands leave `remaining` here; an aborted flush keeps
+            // its unsettled commands for the outer catch to settle once.
+            group.forEach((command) => {
+              if (command.settled) remaining.delete(command)
+            })
             this.inflight = this.inflight.filter((command) => !group.includes(command))
           }
         }
@@ -260,6 +267,18 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     } finally {
       this.activeController = undefined
     }
+  }
+
+  /**
+   * True when the flush must stop now: the deadline or shutdown abort fired, the
+   * statement hit its PostgreSQL deadline (mapped once by withConnection), or the
+   * connection is gone. Lock timeouts (55P03) end the flush for the same reason —
+   * the remaining budget cannot absorb another contended group.
+   */
+  private shouldAbortFlush(error: Error, controller: AbortController): boolean {
+    if (controller.signal.aborted || error instanceof ServiceUnavailableException) return true
+    const code = (error as { driverError?: { code?: unknown }; code?: unknown }).driverError?.code ?? error['code']
+    return this.isFatalConnectionError(error) || code === '57014' || code === '55P03'
   }
 
   /** SQLSTATE classes for malformed data and constraint violations, safe to retry row by row. */
@@ -284,13 +303,21 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     return cause instanceof Error ? new Error(cause.message) : new Error(String(cause))
   }
 
-  private async isolateRows(type: Command['type'], commands: Command[], query: Query): Promise<void> {
+  private async isolateRows(
+    type: Command['type'],
+    commands: Command[],
+    query: Query,
+    controller: AbortController,
+  ): Promise<void> {
     for (const command of commands) {
       try {
         const { sql, params } = this.statement(type, [command])
         this.succeed(type, [command], await query(sql, params))
       } catch (cause) {
         const error = cause instanceof Error ? cause : new Error(String(cause))
+        // A disconnect or deadline mid-fallback ends the flush; the outer
+        // catch settles the rest of the batch once.
+        if (this.shouldAbortFlush(error, controller)) throw error
         this.failures.add(1, { type })
         this.report?.({ type: 'statement-failure', commandType: type })
         this.fail([command], this.sanitizeError(error))
@@ -349,7 +376,12 @@ export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown 
     if (Array.isArray(metadata)) return metadata.map((item) => AuditWriteBatcher.sanitizedMetadata(item))
     if (metadata && typeof metadata === 'object') {
       return Object.fromEntries(
-        Object.entries(metadata).map(([key, value]) => [key, AuditWriteBatcher.sanitizedMetadata(value)]),
+        Object.entries(metadata).map(([key, value]) => [
+          // Request handlers can reflect user-controlled keys (env, webhook
+          // payloads); jsonb rejects NUL in keys just like in values.
+          key.replace(NUL_PATTERN, ''),
+          AuditWriteBatcher.sanitizedMetadata(value),
+        ]),
       )
     }
     return metadata

@@ -84,23 +84,41 @@ export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
 
   private spawn(): void {
     const typescript = __filename.endsWith('.ts')
+    let worker: Worker
+    try {
+      worker = new Worker(join(__dirname, typescript ? 'audit-write.worker.ts' : 'audit-write.worker.js'), {
+        workerData: { database: this.configService.get('database') },
+        ...(typescript
+          ? {
+              execArgv: ['--require', require.resolve('ts-node/register')],
+              env: {
+                ...process.env,
+                TS_NODE_PROJECT: join(__dirname, '../../../tsconfig.spec.json'),
+                TS_NODE_TRANSPILE_ONLY: 'true',
+              },
+            }
+          : {}),
+      })
+    } catch (cause) {
+      // Resource exhaustion or a missing bundle must not crash the API from a
+      // timer callback; stay failed and keep the capped backoff going.
+      this.logger.error('Failed to spawn the audit write worker, retrying with backoff', cause as Error)
+      this.scheduleRespawn()
+      return
+    }
     this.failed = false
-    this.worker = new Worker(join(__dirname, typescript ? 'audit-write.worker.ts' : 'audit-write.worker.js'), {
-      workerData: { database: this.configService.get('database') },
-      ...(typescript
-        ? {
-            execArgv: ['--require', require.resolve('ts-node/register')],
-            env: {
-              ...process.env,
-              TS_NODE_PROJECT: join(__dirname, '../../../tsconfig.spec.json'),
-              TS_NODE_TRANSPILE_ONLY: 'true',
-            },
-          }
-        : {}),
+    this.worker = worker
+    worker.on('message', (message) => {
+      if (this.worker !== worker) return
+      this.receive(message)
     })
-    this.worker.on('message', (message) => this.receive(message))
-    this.worker.on('error', (error) => this.fail(error))
-    this.worker.on('exit', () => {
+    worker.on('error', (error) => {
+      if (this.worker !== worker) return
+      this.fail(error)
+    })
+    worker.on('exit', () => {
+      // A terminated predecessor's late exit must not fail its replacement.
+      if (this.worker !== worker) return
       if (!this.closing && !this.failed) this.fail(new Error('Audit worker exited unexpectedly'))
       this.resolveShutdown?.()
     })
@@ -240,6 +258,9 @@ export class AuditWriteWorker implements AuditWriteSink, OnApplicationShutdown {
     this.pending.clear()
     this.pendingInserts.clear()
     this.outbox = []
+    // The queue died with the thread; stop the gauges reporting stale depth
+    // while the respawn backoff runs.
+    this.snapshot = { queueDepth: 0, oldestCommandAgeMs: 0 }
     this.dropped.add(pending.length, { reason: 'worker_error' })
     pending.forEach((command) => command.reject(error))
     void worker?.terminate()

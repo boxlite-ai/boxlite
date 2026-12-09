@@ -170,6 +170,77 @@ describe('AuditWriteWorker', () => {
     }
   })
 
+  it('ignores a terminated predecessor whose exit arrives after a respawn', async () => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] })
+    try {
+      const { workers, writer } = setup()
+      const first = expect(writer.insert(audit('00000000-0000-4000-8000-000000000001'))).rejects.toThrow(
+        'worker crashed',
+      )
+      await Promise.resolve()
+      workers[0]!.emit('error', new Error('worker crashed'))
+      await first
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(Worker).toHaveBeenCalledTimes(2)
+
+      // terminate() is asynchronous; the crashed thread's exit can arrive after
+      // the replacement spawned and must not fail it.
+      workers[0]!.emit('exit')
+      const inserted = writer.insert(audit('00000000-0000-4000-8000-000000000002'))
+      await Promise.resolve()
+      const frame = workers[1]!.postMessage.mock.calls.at(-1)![0]
+      for (const command of frame.commands) {
+        workers[1]!.emit('message', { kind: 'result', requestId: command.requestId, auditId: command.id })
+      }
+      await inserted
+
+      const shutdown = writer.onApplicationShutdown()
+      workers[1]!.emit('message', { kind: 'shutdown' })
+      await shutdown
+      expect(Worker).toHaveBeenCalledTimes(2)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('keeps the backoff going when a spawn attempt throws', async () => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] })
+    try {
+      const { workers, writer } = setup()
+      const first = expect(writer.insert(audit('00000000-0000-4000-8000-000000000001'))).rejects.toThrow(
+        'worker crashed',
+      )
+      await Promise.resolve()
+      workers[0]!.emit('error', new Error('worker crashed'))
+      await first
+
+      jest.mocked(Worker).mockImplementationOnce(() => {
+        throw new Error('EMFILE: too many open files')
+      })
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(Worker).toHaveBeenCalledTimes(2)
+      await expect(writer.insert(audit('00000000-0000-4000-8000-000000000002'))).rejects.toThrow(
+        'Audit worker is unavailable',
+      )
+
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(Worker).toHaveBeenCalledTimes(3)
+      const inserted = writer.insert(audit('00000000-0000-4000-8000-000000000003'))
+      await Promise.resolve()
+      const frame = workers[1]!.postMessage.mock.calls.at(-1)![0]
+      for (const command of frame.commands) {
+        workers[1]!.emit('message', { kind: 'result', requestId: command.requestId, auditId: command.id })
+      }
+      await inserted
+
+      const shutdown = writer.onApplicationShutdown()
+      workers[1]!.emit('message', { kind: 'shutdown' })
+      await shutdown
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('fast-fails completions whose INSERT never crossed IPC', async () => {
     const { worker, writer } = setup()
     const writes = []
@@ -179,6 +250,13 @@ describe('AuditWriteWorker', () => {
     const dropped = expect(writer.insert(audit('00000000-0000-4000-8000-000000009999'))).rejects.toThrow('queue full')
     await Promise.resolve()
     await dropped
+    // Settle one in-flight insert so the completion below no longer trips the
+    // MAX_OUTSTANDING gate — otherwise the queue-full fallback would reject it
+    // even without the latch, and the test would prove nothing.
+    const frame = worker.postMessage.mock.calls.at(-1)![0]
+    const settled = (frame as { commands: { requestId: string; auditId: string }[] }).commands[0]!
+    worker.emit('message', { kind: 'result', requestId: settled.requestId, auditId: settled.auditId })
+    await writes[0]
     const framesBefore = worker.postMessage.mock.calls.length
 
     await expect(writer.completeHandler('00000000-0000-4000-8000-000000009999', { statusCode: 201 })).rejects.toThrow(
@@ -186,8 +264,8 @@ describe('AuditWriteWorker', () => {
     )
     expect(worker.postMessage.mock.calls.length).toBe(framesBefore)
 
-    for (const frame of worker.postMessage.mock.calls) {
-      for (const command of (frame[0] as { commands: { requestId: string; id: string }[] }).commands ?? []) {
+    for (const call of worker.postMessage.mock.calls) {
+      for (const command of (call[0] as { commands: { requestId: string; id: string }[] }).commands ?? []) {
         worker.emit('message', { kind: 'result', requestId: command.requestId, auditId: command.id })
       }
     }

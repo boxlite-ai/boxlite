@@ -158,7 +158,7 @@ describe('AuditWriteBatcher', () => {
     expect(query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO audit_log'))).toHaveLength(2)
   })
 
-  it('drops in-flight and queued commands when shutdown draining exceeds five seconds', async () => {
+  it('drops in-flight and queued commands when the shutdown drain window expires', async () => {
     jest.useFakeTimers()
     try {
       const hanging = deferred<unknown>()
@@ -387,14 +387,14 @@ describe('AuditWriteBatcher', () => {
     await batcher.onApplicationShutdown()
   }, 30_000)
 
-  it('registers queue gauges only when the API thread owns the queue', () => {
+  it('registers queue gauges only when the API thread owns the queue', async () => {
     const owned = setup()
     expect(lastMeter().createObservableGauge as jest.Mock).toHaveBeenCalledTimes(2)
-    owned.batcher.onApplicationShutdown()
+    await owned.batcher.onApplicationShutdown()
 
     const delegated = setup(undefined, { 'audit.consumerThreadEnabled': true })
     expect(lastMeter().createObservableGauge as jest.Mock).not.toHaveBeenCalled()
-    delegated.batcher.onApplicationShutdown()
+    await delegated.batcher.onApplicationShutdown()
   })
 
   it('stays fully inert when asynchronous writes are disabled', async () => {
@@ -403,6 +403,97 @@ describe('AuditWriteBatcher', () => {
     batcher.insert(audit('00000000-0000-4000-8000-000000000019'))
     await batcher.onApplicationShutdown()
     expect(query).not.toHaveBeenCalled()
+  })
+
+  it('aborts the row-by-row fallback when the connection dies mid-isolation', async () => {
+    const first = audit('00000000-0000-4000-8000-000000000020')
+    const second = audit('00000000-0000-4000-8000-000000000021')
+    const leaseId = '00000000-0000-4000-8000-000000000022'
+    const { batcher, query } = setup(async (sql, params) => {
+      if (sql.includes('INSERT INTO audit_log')) {
+        const list = params as unknown[]
+        if (list.length > 14) throw Object.assign(new Error('invalid byte sequence'), { code: '22021' })
+        if (list.includes(second.id)) {
+          throw Object.assign(new Error('server closed the connection'), { code: 'ECONNRESET' })
+        }
+        return []
+      }
+      if (sql.includes('SET "leaseExpiresAt"')) return [[{ id: leaseId }], 1]
+      return []
+    })
+
+    const firstInsert = batcher.insert(first)
+    const secondRejection = expect(batcher.insert(second)).rejects.toThrow('server closed the connection')
+    const leaseRejection = expect(batcher.renewLease(leaseId)).rejects.toThrow('server closed the connection')
+    await Promise.all([firstInsert, secondRejection, leaseRejection, batcher.onApplicationShutdown()])
+
+    const insertCalls = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO audit_log'))
+    // The multi-row statement, the isolated healthy row, then the fallback stops
+    // at the disconnect instead of continuing row by row.
+    expect(insertCalls).toHaveLength(3)
+    expect(query.mock.calls.filter(([sql]) => sql.includes('SET "leaseExpiresAt"'))).toHaveLength(0)
+  })
+
+  it('settles a timed-out group and its batch mates with the mapped deadline error', async () => {
+    const { batcher, query } = setup(async (sql) => {
+      if (sql.includes('INSERT INTO audit_log')) {
+        throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+      }
+      if (sql.includes('SET "leaseExpiresAt"')) return [[{ id: '00000000-0000-4000-8000-000000000023' }], 1]
+      return []
+    })
+
+    const messages: string[] = []
+    const collect = async (promise: Promise<void>) => {
+      try {
+        await promise
+      } catch (error) {
+        messages.push((error as Error).message)
+      }
+    }
+    await Promise.all([
+      collect(batcher.insert(audit('00000000-0000-4000-8000-000000000023'))),
+      collect(batcher.insert(audit('00000000-0000-4000-8000-000000000024'))),
+      collect(batcher.renewLease('00000000-0000-4000-8000-000000000025')),
+      batcher.onApplicationShutdown(),
+    ])
+
+    expect(messages).toEqual([
+      'Audit database operation timed out',
+      'Audit database operation timed out',
+      'Audit database operation timed out',
+    ])
+    expect(query.mock.calls.filter(([sql]) => sql.includes('SET "leaseExpiresAt"'))).toHaveLength(0)
+  })
+
+  it('tears the client down when the shutdown drain aborts a second batch', async () => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] })
+    try {
+      const hanging = deferred<unknown>()
+      const secondBatchStarted = deferred()
+      const { batcher, client } = setup(async (sql) => {
+        if (sql.includes('INSERT INTO audit_log')) {
+          secondBatchStarted.resolve()
+          return hanging.promise
+        }
+        return []
+      })
+      const writes = Array.from({ length: 66 }, (_, i) =>
+        batcher.insert(audit(`00000000-0000-4000-8000-${String(i + 200).padStart(12, '0')}`)),
+      )
+      await secondBatchStarted.promise
+      const rejections = writes.map((write) => expect(write).rejects.toThrow('Audit shutdown drain deadline exceeded'))
+      const shutdown = batcher.onApplicationShutdown()
+
+      // SHUTDOWN_DRAIN_MS (4.5s) fires before this batch's own flush deadline
+      // (5s), so the teardown here comes from the abort listener.
+      await jest.advanceTimersByTimeAsync(4500)
+      expect(client.end).toHaveBeenCalled()
+      expect(client.connection.stream.destroy).toHaveBeenCalled()
+      await Promise.all([...rejections, shutdown])
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('strips NUL bytes from user-controlled audit fields before writing', async () => {
@@ -419,7 +510,7 @@ describe('AuditWriteBatcher', () => {
     const log = new AuditLog({
       ...audit('00000000-0000-4000-8000-000000000011'),
       targetId: 'box-\0poison',
-      metadata: { name: 'bad\0value' },
+      metadata: { name: 'bad\0value', 'bad\0key': 'kept' },
     })
     const inserted = batcher.insert(log)
     await insertStarted.promise
@@ -429,7 +520,7 @@ describe('AuditWriteBatcher', () => {
     await Promise.all([inserted, completed, batcher.onApplicationShutdown()])
 
     const insert = query.mock.calls.find(([sql]) => sql.includes('INSERT INTO audit_log'))!
-    expect(insert[1]).toEqual(expect.arrayContaining(['box-poison', { name: 'badvalue' }]))
+    expect(insert[1]).toEqual(expect.arrayContaining(['box-poison', { name: 'badvalue', badkey: 'kept' }]))
     const update = query.mock.calls.find(([sql]) => sql.includes('UPDATE audit_log'))!
     expect(update[1]).toEqual(expect.arrayContaining(['fixtarget', { note: 'ok' }]))
   })

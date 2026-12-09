@@ -180,19 +180,60 @@ databaseSuite.each([false, true])('audit write batching on PostgreSQL (worker: %
     if (!worker) return // the shared pool's client lifecycle belongs to the API's TypeORM pool
     await writer.insert(audit())
 
-    const [backend] = await db.query("SELECT pid FROM pg_stat_activity WHERE application_name = 'boxlite-audit-worker'")
-    expect(backend).toBeDefined()
-    // Hold an exclusive lock so the worker's next INSERT waits, then kill its
-    // backend mid-statement instead of letting the lock timeout fire.
-    await db.query('BEGIN')
-    await db.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE')
     const victim = audit()
-    const flushing = writer.insert(victim)
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    await db.query('SELECT pg_terminate_backend($1)', [backend.pid])
-    await db.query('ROLLBACK')
-    await expect(flushing).rejects.toThrow()
+    let backend: { pid: number } | undefined
+    await db.query('BEGIN')
+    try {
+      // Hold an exclusive lock so the worker's next INSERT waits, then kill its
+      // backend mid-statement instead of letting the lock timeout fire. The
+      // schema-scoped application_name and the Lock wait_event pin the victim:
+      // parallel suites run their own boxlite-audit-worker threads.
+      await db.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE')
+      const flushing = writer.insert(victim)
+      for (let attempt = 0; attempt < 100 && !backend; attempt++) {
+        ;[backend] = await db.query(
+          "SELECT pid FROM pg_stat_activity WHERE application_name LIKE $1 AND wait_event_type = 'Lock'",
+          [`boxlite-audit-worker:${schema}%`],
+        )
+        if (!backend) await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(backend).toBeDefined()
+      await db.query('SELECT pg_terminate_backend($1)', [backend!.pid])
+      await expect(flushing).rejects.toThrow()
+    } finally {
+      await db.query('ROLLBACK')
+    }
     expect(await db.query('SELECT id FROM audit_log WHERE id = $1', [victim.id])).toEqual([])
+
+    const next = audit()
+    await Promise.all([writer.insert(next), writer.completeHandler(next.id, { statusCode: 200 })])
+    expect(await db.query('SELECT id, "statusCode" FROM audit_log WHERE id = $1', [next.id])).toEqual([
+      { id: next.id, statusCode: 200 },
+    ])
+  })
+
+  it('maps a real PostgreSQL lock timeout to the audit deadline error and keeps serving', async () => {
+    if (!worker) return
+    await db.query('BEGIN')
+    let backend: { pid: number } | undefined
+    try {
+      await db.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE')
+      const blocked = writer.insert(audit())
+      for (let attempt = 0; attempt < 100 && !backend; attempt++) {
+        ;[backend] = await db.query(
+          "SELECT pid FROM pg_stat_activity WHERE application_name LIKE $1 AND wait_event_type = 'Lock'",
+          [`boxlite-audit-worker:${schema}%`],
+        )
+        if (!backend) await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(backend).toBeDefined()
+      // Hold the lock past the statement's lock_timeout, which withConnection
+      // derives from the remaining audit deadline (1s here).
+      await new Promise((resolve) => setTimeout(resolve, 1300))
+      await expect(blocked).rejects.toThrow('Audit database operation timed out')
+    } finally {
+      await db.query('ROLLBACK')
+    }
 
     const next = audit()
     await Promise.all([writer.insert(next), writer.completeHandler(next.id, { statusCode: 200 })])

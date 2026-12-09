@@ -135,7 +135,7 @@ describe('audit write worker entry', () => {
       max: 1,
       connectionTimeoutMillis: 1000,
       idleTimeoutMillis: 1000,
-      application_name: 'boxlite-audit-worker',
+      application_name: 'boxlite-audit-worker:audit_tenant',
       options: '-c search_path=audit_tenant,public',
     })
     await awaitShutdown()
@@ -143,7 +143,10 @@ describe('audit write worker entry', () => {
 
   it('caps the pool connection timeout at the audit write deadline', async () => {
     importWorker({ pool: { connectionTimeoutMillis: 60_000, idleTimeoutMillis: 1000 } })
+    expect(mockPoolCalls.at(-1)![0]).toMatchObject({ connectionTimeoutMillis: 5000 })
 
+    // pg reads 0 as "no timeout"; the deadline must still apply.
+    importWorker({ pool: { connectionTimeoutMillis: 0, idleTimeoutMillis: 1000 } })
     expect(mockPoolCalls.at(-1)![0]).toMatchObject({ connectionTimeoutMillis: 5000 })
     await awaitShutdown()
   })
@@ -339,10 +342,9 @@ describe('audit write worker entry', () => {
     })
     await until(() => posted('result').length > 1)
     expect(posted('result')[1].error).toBeUndefined()
-    // The shutdown handshake is verified by the dedicated test above; closing
-    // here is fire-and-forget because the pending r12 flush can outlive the
-    // five-second drain window inside this test's own lifecycle.
-    send({ kind: 'shutdown' })
+    // The query mock now resolves, so the drain finishes promptly and the
+    // handshake can be awaited like everywhere else.
+    await awaitShutdown()
   }, 20000)
 
   it('ends the pool and closes the port after an acknowledged shutdown', async () => {

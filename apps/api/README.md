@@ -1983,7 +1983,9 @@ admission, drains for at most five seconds, and drops the remaining backlog once
 
 An unexpected worker-thread failure rejects its in-flight commands without replaying them
 and respawns the worker with capped backoff (1 s doubling to 30 s), so auditing survives a
-transient thread crash instead of staying disabled until process restart. Waiters reject
+transient thread crash instead of staying disabled until process restart. The worker thread
+logs through the plain Nest logger — it runs outside the Nest application, so its (rare,
+error-level) lines bypass the Pino NDJSON pipeline and OTel spans. Waiters reject
 with the failure message only — driver errors carry the whole multi-row parameter list,
 including other tenants' audit fields. A shutdown abort and the flush deadline tear the
 checked-out client down through its real shutdown path, and a shared connection whose

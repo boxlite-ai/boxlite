@@ -23,13 +23,15 @@ const pool = new Pool({
   ssl: database.tls.enabled ? { rejectUnauthorized: database.tls.rejectUnauthorized } : undefined,
   max: 1,
   // A connection attempt that outlives the flush deadline just piles up
-  // clients that the batcher will abandon anyway.
-  connectionTimeoutMillis: Math.min(
-    Number(database.pool.connectionTimeoutMillis ?? AUDIT_WRITE_TIMEOUT_MS),
-    AUDIT_WRITE_TIMEOUT_MS,
-  ),
+  // clients that the batcher will abandon anyway; pg reads 0 as "no timeout".
+  connectionTimeoutMillis:
+    database.pool.connectionTimeoutMillis > 0
+      ? Math.min(Number(database.pool.connectionTimeoutMillis), AUDIT_WRITE_TIMEOUT_MS)
+      : AUDIT_WRITE_TIMEOUT_MS,
   idleTimeoutMillis: database.pool.idleTimeoutMillis,
-  application_name: 'boxlite-audit-worker',
+  // The schema suffix lets per-suite diagnostics (and integration tests)
+  // attribute connections to one application instance.
+  application_name: database.schema ? `boxlite-audit-worker:${database.schema}`.slice(0, 64) : 'boxlite-audit-worker',
   options: database.schema ? `-c search_path=${database.schema},public` : undefined,
 })
 
