@@ -139,8 +139,17 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
         // must not reopen compute billing: a late ADMITTED cannot resurrect a
         // period the stop already decided against.
         if (!box || box.state !== BoxState.STARTED || box.desiredState === BoxDesiredState.DESTROYED) return
-        await this.openUsagePeriodFor(box, BoxState.STARTED)
-        signal.throwIfAborted()
+        // The STARTED handler can open this transition's period first, when its
+        // live re-read sees the admission commit. Close before opening, in one
+        // transaction, so the hand-off neither gaps nor reaches the
+        // one-open-period index.
+        await this.boxUsagePeriodRepository.manager.transaction(async (transactionalEntityManager) => {
+          const transitionAt = new Date()
+          await this.closeUsagePeriod(box.id, transactionalEntityManager, transitionAt)
+          signal.throwIfAborted()
+          await this.openUsagePeriodFor(box, BoxState.STARTED, transactionalEntityManager, transitionAt)
+          signal.throwIfAborted()
+        })
       },
       `box ${event.box.id}`,
     )

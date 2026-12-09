@@ -535,6 +535,28 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
     expect(open[0].cpu).toBe(live.cpu)
   })
 
+  it('keeps billing open when the admitted event lands behind the STARTED handler', async () => {
+    // The STARTED handler re-reads the live row and opens billing; the ADMITTED
+    // event for the same transition is delivered after it and must leave one
+    // open period instead of tripping the one-open-period index.
+    await insertBox({ id: 'usage-admit', state: BoxState.STARTED, creationAdmission: 'admitted' })
+    const live = await dataSource.getRepository(Box).findOneByOrFail({ id: 'usage-admit' })
+    const staleSnapshot = { ...live, creationAdmission: 'pending' } as Box
+    const service = serviceForPersistedBox()
+
+    await service.handleBoxStateUpdate(new BoxStateUpdatedEvent(staleSnapshot, BoxState.CREATING, BoxState.STARTED))
+    await service.handleBoxAdmitted(new BoxCreatedEvent(live))
+
+    const [closed, reopened] = await periods.find({
+      where: { boxId: 'usage-admit' },
+      order: { startAt: 'ASC' },
+    })
+    // no gap and no overlap across the hand-off
+    expect(closed.endAt).not.toBeNull()
+    expect(reopened.startAt).toEqual(closed.endAt)
+    expect(reopened.endAt).toBeNull()
+  })
+
   it('closes a stray period whose box row was deleted outright', async () => {
     // cleanupDestroyedBoxes runs every second, so a box can vanish between the
     // reconcile candidate scan and the repair re-read. The open period left
