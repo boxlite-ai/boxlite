@@ -295,6 +295,41 @@ async fn outbound_rest_snapshot_reads_policy_and_strong_etag() {
 }
 
 #[tokio::test]
+async fn outbound_rest_snapshot_preserves_installed_hostname_spelling() {
+    let (handle, server) = peer(
+        200,
+        "ETag: \"rev-a\"\r\n",
+        r#"{"mode":"enabled","allow_net":["example.com."]}"#,
+    )
+    .await;
+    let snapshot = handle.outbound_snapshot().await.unwrap();
+    assert_eq!(snapshot.revision.as_str(), "rev-a");
+    assert_eq!(snapshot.policy.allow_net, ["example.com."]);
+    assert!(snapshot.policy.validate().is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn outbound_rest_status_preserves_installed_hostname_spelling() {
+    let policy = serde_json::json!({"mode":"enabled","allow_net":["example.com."]});
+    let body = serde_json::json!({
+        "persisted":{"policy":policy,"revision":"rev-a"},
+        "observed":{"policy":policy,"revision":"rev-a","application_state":"confirmed"},
+        "application_state":"confirmed"
+    })
+    .to_string();
+    let (handle, server) = peer(200, "", &body).await;
+    let status = handle.outbound_status().await.unwrap();
+    assert_eq!(
+        status.application_state,
+        OutboundApplicationState::Confirmed
+    );
+    assert_eq!(status.persisted.policy.allow_net, ["example.com."]);
+    assert_eq!(status.observed.unwrap().snapshot, status.persisted);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn outbound_rest_status_preserves_uncertainty_and_validates_confirmation() {
     let policy = serde_json::json!({"mode":"enabled","allow_net":[]});
     for (phase, pending, observed_revision, observed_phase, succeeds) in [

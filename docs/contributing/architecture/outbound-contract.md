@@ -121,7 +121,7 @@ Before dispatch, persist the complete pending candidate, its expected revision a
 
 Cloud commits the reservation before reacquiring the Box row lock in a second transaction. Under that lock, verify the exact reservation and assigned Runner before dispatch. Hold the lock through the remote CAS, any readback used to confirm application, and the transaction that writes the policy and revision.
 
-To authorize later compensation, read the live predecessor and Runtime boot through the assigned Runner under the dispatch lock immediately before sending the CAS. Missing proof leaves compensation unavailable.
+To authorize later compensation, read the confirmed predecessor through the assigned Runner under the dispatch lock immediately before sending the CAS. Use the Runtime boot when the Runner reports it. For revision-only Runners, require a non-initial predecessor that matches the policy and revision committed in Cloud.
 
 Runtime can admit a trusted recovery write while the observed active snapshot is pending or uncertain. It passes the same expected revision to gvproxy for comparison under the backend lock. Confirm the outcome only after the exact candidate is live and durable.
 
@@ -221,7 +221,9 @@ Under the Runtime operation lock, compare against the acknowledged candidate rev
 ```mermaid
 flowchart LR
     A[Confirmed application and failed SQLite write] --> B{Standalone write with a matching confirmed predecessor?}
-    B -->|Yes, with policy preserved| C[Record and conditionally apply restoration]
+    B -->|Yes, with policy preserved| C{Can SQLite durably reserve restoration?}
+    C -->|Yes| E[Conditionally apply restoration]
+    C -->|Writer busy| D
     B -->|Trusted write or missing proof| D[Retain pending intent and report uncertainty]
 ```
 
@@ -243,6 +245,8 @@ A versioned call, or a Box already using versioned state, cannot silently fall b
 The Rust REST backend carries `outbound_snapshot`, `outbound_status`, and conditional replacement through the same typed NetworkHandle API.
 The policy GET decodes user policy and one strong ETag; the separate status GET retains durable/live comparison and pending evidence.
 A response claiming confirmation must contain matching durable and completed live snapshots with no pending attempt.
+
+Both reads accept the installed policy forms understood by gvproxy and return the original rule spelling. For example, an installed `example.com.` survives a snapshot or status read. New writes still require the standard hostname form `example.com`.
 
 Internal replacement uses `PUT /boxes/{id}/network/outbound/snapshot`, one expected token in `If-Match`, and the candidate in `X-Boxlite-Outbound-Revision`.
 Only policy enters the JSON request body.
@@ -379,13 +383,13 @@ See the [application and recovery timing](#application-and-recovery-timing) for 
 
 `OutboundCommitUnknown` distinguishes an unacknowledged commit from an error inside the transaction callback.
 Recovery reads through a new primary transaction before deciding whether restoration is allowed.
-A matching durable candidate settles the operation. Restoration requires the original owner and confirmed live predecessor in the same Runtime boot under the dispatch lock.
+A matching durable candidate settles the operation. If publication failed, the same Runner must confirm the acknowledged candidate in both its live and persisted snapshots before Cloud reserves restoration. A boot-aware restoration uses the same Runtime boot as its original dispatch.
 
 PostgreSQL sends command completion after execution. TypeORM marks a transaction inactive after it receives the commit response. [PostgreSQL protocol](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-SIMPLE-QUERY) · [TypeORM QueryRunner](https://github.com/typeorm/typeorm/blob/0.3.31/src/driver/postgres/PostgresQueryRunner.ts#L180-L195)
 
-Proven failed persistence may reserve the previous policy with a fresh revision and apply it conditionally against the acknowledged candidate.
-Restoration failure preserves its own pending evidence and returns failure.
-A successful restoration repairs state but does not make the original failed replacement successful.
+Proven failed persistence may reserve the previous policy with a fresh revision and apply it conditionally against the acknowledged candidate. A conclusive refusal with confirmed readback can retire the restoration reservation while preserving the original candidate. Ambiguous refusal retains both.
+
+After a confirmed restoration and a lost publication response, reread the primary under the Box row lock. Committed restoration returns the original update error. If publication is uncertain, preserve the recovery state so a later update can settle the exact confirmed restoration without dispatching it again.
 
 Box details shows the last committed Cloud policy. During replacement, the coordinator compares Runtime persistence and live backend state before it finalizes a pending candidate.
 
@@ -496,6 +500,27 @@ It reports `persisted`, optional `observed`, overall `application_state`, option
 The durable policy, revision, pending attempts, and VM identity come from one SQLite row version.
 Neither this status call nor `outbound_snapshot` acquires the mutating Box operation lock, so reads remain available during a pending update.
 Both calls leave pending records and policy unchanged.
+
+Both calls read committed state through a separate SQLite connection. Status discards a backend reply when its VM run changed or the watcher observed its exit, including before the stop state commits.
+
+```mermaid
+sequenceDiagram
+    participant R as Runtime status
+    participant S as SQLite
+    participant G as gvproxy
+    participant W as Exit watcher
+    R->>S: Read committed policy and run A
+    R->>G: Read live policy
+    W->>W: Record exit of run A
+    G-->>R: Return observation
+    R->>W: Check run A under watcher lock
+    W-->>R: Exit known even if stop write is pending
+    Note over R,S: Return uncertain without the live observation
+```
+
+Outbound persistence does not wait for a busy SQLite writer. Before dispatch, contention can reject the update. After acknowledgement, an unsuccessful policy commit and restoration reservation leave the original intent available for reconciliation and report an uncertain outcome.
+
+On a recovered running Box, outbound replacement uses the VM's existing network control socket without attaching the guest lifecycle.
 
 Overall `confirmed` requires an exact policy/revision match, a confirmed backend phase, and no durable pending attempt.
 A pending backend phase remains `pending`; any mismatch or unresolved attempt is `uncertain`.
@@ -624,7 +649,7 @@ sequenceDiagram
     R->>T: Read outbound status
     T->>S: Read active snapshot and application state
     S-->>T: Observed backend status
-    T-->>R: Persisted and observed policy with Runtime boot identity
+    T-->>R: Persisted and observed policy with boot identity when available
     R-->>C: Pre-dispatch status
     Note over C,R: Missing confirmation rules out compensation
     C->>R: Request replacement with expected revision and boot identity when supported
@@ -658,15 +683,20 @@ sequenceDiagram
                 C->>D: Read durable state under a fresh primary transaction and lock
                 alt Candidate already committed
                     Note over C,D: Keep committed candidate
-                else Failed publication, matching owner, and confirmed live predecessor in the same Runtime boot
+                else Failed publication with matching Runner and confirmed predecessor
+                    C->>R: Confirm the acknowledged candidate in both snapshots
                     C->>D: Commit restoration intent with a fresh revision
                     C->>D: Reacquire row lock and verify restoration and Runner
                     Note over C,D: Retain the lock through restore, readback, and persistence
-                    C->>R: Restore using the acknowledged revision and Runtime boot
+                    C->>R: Restore using the acknowledged revision and boot when supported
                     R->>T: Apply restoration through Runtime control
                     T->>S: Compare and apply restoration
                     C->>D: Finalize after exact restoration confirmation
-                else Ownership, predecessor, or boot proof is missing
+                    opt Publication response is lost
+                        C->>D: Read the primary before settling the restoration
+                        Note over C,D: Preserve pending intent if publication remains uncertain
+                    end
+                else Ownership, predecessor, or candidate proof is missing
                     Note over C,D: Preserve uncertainty
                 end
             end

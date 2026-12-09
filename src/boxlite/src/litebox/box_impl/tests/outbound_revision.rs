@@ -19,6 +19,8 @@ enum Reply {
     DelayedRestoration,
     NicFailure,
     Held,
+    HeldStatus,
+    AppliedThenHeld,
     Unsupported,
     ReadError,
     NoStatus,
@@ -36,6 +38,14 @@ struct RevisionBackend {
     bounded_retry: Arc<AtomicBool>,
     entered: Arc<Notify>,
     legacy_calls: Arc<AtomicUsize>,
+}
+
+struct RevisionBackendFactory(RevisionBackend);
+
+impl NetworkBackendFactory for RevisionBackendFactory {
+    fn create(&self, _: &NetworkBackendConfig) -> Option<Box<dyn NetworkBackend>> {
+        Some(Box::new(self.0.clone()))
+    }
 }
 
 fn snapshot(revision: &str, mode: NetworkMode) -> OutboundSnapshot {
@@ -64,7 +74,14 @@ impl NetworkBackend for RevisionBackend {
         match reply {
             Reply::Unsupported => return Err(BoxliteError::Unsupported("old backend".into())),
             Reply::ReadError => return Err(BoxliteError::Network("backend unavailable".into())),
-            Reply::NoStatus => return std::future::pending().await,
+            Reply::NoStatus => {
+                self.entered.notify_one();
+                return std::future::pending().await;
+            }
+            Reply::HeldStatus => {
+                self.entered.notify_one();
+                self.release.acquire().await.unwrap().forget();
+            }
             _ => {}
         }
         Ok(self.observed.lock().unwrap().clone())
@@ -133,28 +150,34 @@ impl NetworkBackend for RevisionBackend {
                 "timeout while remote work remains queued".into(),
             ));
         }
-        let mut observed = self.observed.lock().unwrap();
-        if observed.snapshot.revision != *replacement.expected() {
-            return Ok(OutboundReplaceOutcome::PreconditionFailed);
-        }
-        if matches!(reply, Reply::NicFailure) {
-            // A failed enable keeps the disabled predecessor, while a failed
-            // disable publishes its candidate before the driver operation.
-            if replacement.candidate().policy.mode == NetworkMode::Disabled {
-                observed.snapshot = replacement.candidate().clone();
-                *self.reply.lock().unwrap() = Reply::Ack;
+        {
+            let mut observed = self.observed.lock().unwrap();
+            if observed.snapshot.revision != *replacement.expected() {
+                return Ok(OutboundReplaceOutcome::PreconditionFailed);
             }
-            observed.application_state = OutboundApplicationState::Uncertain;
-            return Err(BoxliteError::Network("NIC transition failed".into()));
+            if matches!(reply, Reply::NicFailure) {
+                // A failed enable keeps the disabled predecessor, while a failed
+                // disable publishes its candidate before the driver operation.
+                if replacement.candidate().policy.mode == NetworkMode::Disabled {
+                    observed.snapshot = replacement.candidate().clone();
+                    *self.reply.lock().unwrap() = Reply::Ack;
+                }
+                observed.application_state = OutboundApplicationState::Uncertain;
+                return Err(BoxliteError::Network("NIC transition failed".into()));
+            }
+            observed.snapshot = replacement.candidate().clone();
+            observed.application_state = if matches!(reply, Reply::Pending) {
+                OutboundApplicationState::Pending
+            } else {
+                OutboundApplicationState::Confirmed
+            };
+            if self.advance_after_ack.swap(false, Ordering::SeqCst) {
+                observed.snapshot = snapshot("newer-live", NetworkMode::Enabled);
+            }
         }
-        observed.snapshot = replacement.candidate().clone();
-        observed.application_state = if matches!(reply, Reply::Pending) {
-            OutboundApplicationState::Pending
-        } else {
-            OutboundApplicationState::Confirmed
-        };
-        if self.advance_after_ack.swap(false, Ordering::SeqCst) {
-            observed.snapshot = snapshot("newer-live", NetworkMode::Enabled);
+        if matches!(reply, Reply::AppliedThenHeld) {
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
         }
         match reply {
             Reply::LostAck | Reply::Pending => {
@@ -188,9 +211,11 @@ async fn fixture(reply: Reply) -> (StartFixture, RevisionBackend) {
         entered: Default::default(),
         legacy_calls: Default::default(),
     };
-    let fixture = running_box_for_start_test_with_live(Arc::new(StartGate::default()), |live| {
-        live.network = Some(Arc::new(backend.clone()))
-    })
+    let fixture = running_box_for_start_test_with_runtime(
+        Arc::new(StartGate::default()),
+        |runtime| runtime.network_factory = Arc::new(RevisionBackendFactory(backend.clone())),
+        |live| live.network = Some(Arc::new(backend.clone())),
+    )
     .await;
     *backend.probe.lock().unwrap() = Some((
         fixture.box_impl.runtime.layout.db_dir().join("boxlite.db"),
@@ -443,7 +468,7 @@ async fn outbound_revision_preserves_cloud_intent_after_persistence_failure() {
         candidate
     );
     assert_eq!(
-        bx.persisted_outbound().unwrap().revision.as_str(),
+        bx.persisted_outbound().await.unwrap().revision.as_str(),
         "initial"
     );
     assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
@@ -668,7 +693,7 @@ async fn outbound_revision_keeps_applied_identity_if_restoration_exceeds_wire_li
         bx.replace_outbound_snapshot(next).await.unwrap(),
         OutboundReplaceOutcome::PreconditionFailed
     );
-    assert_eq!(bx.persisted_outbound().unwrap(), candidate);
+    assert_eq!(bx.persisted_outbound().await.unwrap(), candidate);
     assert!(control(bx).unwrap().pending.is_none());
 }
 
@@ -694,6 +719,7 @@ async fn outbound_revision_can_advance_when_failed_enables_fill_history() {
     }
     bx.update_outbound(disabled.policy.clone()).await.unwrap();
 
+    let persisted = bx.persisted_outbound().await.unwrap();
     let calls = backend.calls.lock().unwrap();
     assert_eq!(
         calls.len(),
@@ -703,7 +729,7 @@ async fn outbound_revision_can_advance_when_failed_enables_fill_history() {
     assert_eq!(calls[17].expected(), &disabled.revision);
     assert_eq!(calls[17].candidate().policy, disabled.policy);
     assert_eq!(calls[18].expected(), &calls[17].candidate().revision);
-    assert_eq!(bx.persisted_outbound().unwrap(), *calls[18].candidate());
+    assert_eq!(persisted, *calls[18].candidate());
 }
 
 #[tokio::test]
@@ -726,12 +752,13 @@ async fn outbound_revision_at_capacity_can_replace_an_oversized_installed_policy
     let replacement = snapshot("unused", NetworkMode::Disabled).policy;
     bx.update_outbound(replacement.clone()).await.unwrap();
 
+    let persisted = bx.persisted_outbound().await.unwrap();
     let calls = backend.calls.lock().unwrap();
     assert_eq!(calls.len(), 18);
     assert_eq!(calls[16].expected().as_str(), "initial");
     assert_eq!(calls[16].candidate().policy, replacement);
     assert_eq!(calls[17].expected(), &calls[16].candidate().revision);
-    assert_eq!(bx.persisted_outbound().unwrap(), *calls[17].candidate());
+    assert_eq!(persisted, *calls[17].candidate());
 }
 
 #[tokio::test]
@@ -788,13 +815,14 @@ async fn outbound_revision_reuses_the_reserved_identity_for_a_bounded_retry() {
 
     *backend.reply.lock().unwrap() = Reply::Ack;
     bx.update_outbound(proposed).await.unwrap();
+    let persisted = bx.persisted_outbound().await.unwrap();
     let calls = backend.calls.lock().unwrap();
     assert_eq!(calls.len(), 18);
     for retry in &calls[16..] {
         assert_eq!(retry.expected(), reserved.expected());
         assert_eq!(retry.candidate(), reserved.candidate());
     }
-    assert_eq!(bx.persisted_outbound().unwrap(), *reserved.candidate());
+    assert_eq!(persisted, *reserved.candidate());
     assert!(control(bx).unwrap().pending.is_none());
 }
 
@@ -912,7 +940,7 @@ async fn outbound_revision_restart_at_capacity_requires_verified_process_identit
             .await
             .unwrap();
         assert_eq!(
-            rebooted.persisted_outbound().unwrap().policy,
+            rebooted.persisted_outbound().await.unwrap().policy,
             disabled.policy
         );
     }
@@ -946,7 +974,7 @@ async fn outbound_revision_waits_for_an_eligible_restoration() {
         "exact readback of B cannot settle it while a queued restoration expects B",
     );
     assert_eq!(
-        bx.persisted_outbound().unwrap().revision.as_str(),
+        bx.persisted_outbound().await.unwrap().revision.as_str(),
         "initial"
     );
     let late = backend.late.lock().unwrap().take().unwrap();
@@ -957,7 +985,7 @@ async fn outbound_revision_waits_for_an_eligible_restoration() {
         bx.replace_outbound_snapshot(next).await.unwrap(),
         OutboundReplaceOutcome::PreconditionFailed,
     );
-    assert_eq!(bx.persisted_outbound().unwrap(), restored);
+    assert_eq!(bx.persisted_outbound().await.unwrap(), restored);
     assert_eq!(backend.calls.lock().unwrap().len(), 2);
 }
 
@@ -970,10 +998,12 @@ async fn outbound_revision_serializes_competing_writers_under_the_existing_lock(
         snapshot("rev-b", NetworkMode::Disabled),
     ));
     tokio::pin!(first);
-    assert!(futures::poll!(&mut first).is_pending());
-    tokio::time::timeout(Duration::from_secs(2), backend.entered.notified())
-        .await
-        .unwrap();
+    tokio::select! {
+        entered = tokio::time::timeout(Duration::from_secs(2), backend.entered.notified()) => {
+            entered.expect("first writer did not reach backend");
+        }
+        result = &mut first => panic!("first writer finished before its reply was released: {result:?}"),
+    }
     let second = bx.replace_outbound_snapshot(replacement(
         "initial",
         snapshot("rev-c", NetworkMode::Enabled),
@@ -1086,10 +1116,12 @@ async fn outbound_status_does_not_wait_for_a_pending_writer() {
         snapshot("rev-b", NetworkMode::Disabled),
     ));
     tokio::pin!(first);
-    assert!(futures::poll!(&mut first).is_pending());
-    tokio::time::timeout(Duration::from_secs(2), backend.entered.notified())
-        .await
-        .unwrap();
+    tokio::select! {
+        entered = tokio::time::timeout(Duration::from_secs(2), backend.entered.notified()) => {
+            entered.expect("first writer did not reach backend");
+        }
+        result = &mut first => panic!("first writer finished before its reply was released: {result:?}"),
+    }
     let status = tokio::time::timeout(Duration::from_secs(1), facade.outbound_status()).await;
     let persisted = tokio::time::timeout(Duration::from_secs(1), facade.outbound_snapshot()).await;
     backend.release.add_permits(1);
@@ -1216,12 +1248,259 @@ async fn outbound_status_does_not_boot_a_stopped_handle_or_use_an_older_live_epo
 }
 
 #[tokio::test]
+async fn outbound_status_discards_a_reply_after_the_vm_run_changes() {
+    let (fixture, backend) = fixture(Reply::HeldStatus).await;
+    let bx = &fixture.box_impl;
+    let read = bx.outbound_status();
+    tokio::pin!(read);
+    tokio::select! {
+        _ = backend.entered.notified() => {}
+        result = &mut read => panic!("status finished before the backend reply was released: {result:?}"),
+    }
+
+    let mut state = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+    state.started_at = state
+        .started_at
+        .map(|time| time + chrono::Duration::seconds(1));
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    backend.release.add_permits(1);
+
+    let status = read.await.unwrap();
+    assert_eq!(
+        status.application_state,
+        OutboundApplicationState::Uncertain
+    );
+    assert!(status.observed.is_none());
+}
+
+#[tokio::test]
+async fn outbound_status_omits_observation_when_exit_is_seen_before_the_stop_commit() {
+    let (fixture, backend) = fixture(Reply::HeldStatus).await;
+    let bx = &fixture.box_impl;
+    let mut child = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let run = {
+        let mut state = bx.state.write();
+        state.pid = Some(pid);
+        bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+        BoxRun::from_state(&state).unwrap()
+    };
+    *bx.live.get().unwrap().handler.lock().unwrap() = Box::new(InfoTestHandler(pid));
+    bx.watch_running_box().unwrap();
+
+    let locker = bx.runtime.box_locker(bx.id()).unwrap().unwrap();
+    let admission = LockGuard::new_async(locker.as_ref()).await;
+    let read = bx.outbound_status();
+    tokio::pin!(read);
+    tokio::select! {
+        _ = backend.entered.notified() => {}
+        result = &mut read => panic!("status finished before the backend reply was released: {result:?}"),
+    }
+    child.0.kill().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !bx.runtime.watchers.exit_observed(bx.id(), run) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("watcher did not observe the exit");
+    assert_eq!(
+        bx.runtime.box_manager.update_box(bx.id()).unwrap().status,
+        BoxStatus::Running
+    );
+
+    backend.release.add_permits(1);
+    let status = read.await.unwrap();
+    drop(admission);
+    assert_eq!(
+        status.application_state,
+        OutboundApplicationState::Uncertain
+    );
+    assert!(status.observed.is_none());
+}
+
+#[tokio::test]
+async fn outbound_status_reads_while_the_shared_connection_is_held() {
+    let (fixture, _) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let db = bx.runtime.box_manager.db();
+    let (held, acquired) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _connection = db.conn();
+        held.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(3)).is_ok()
+    });
+    acquired.await.unwrap();
+
+    let network = crate::litebox::NetworkHandle::new(bx.clone());
+    let status = network.outbound_status().await;
+    let persisted = network.outbound_snapshot().await;
+    let updated = network
+        .replace_outbound_snapshot(replacement(
+            "initial",
+            snapshot("rev-b", NetworkMode::Disabled),
+        ))
+        .await;
+    let _ = release.send(());
+    assert!(
+        holder.join().unwrap(),
+        "outbound operations waited for SQLite's shared connection"
+    );
+    assert_eq!(
+        status.unwrap().application_state,
+        OutboundApplicationState::Confirmed
+    );
+    assert_eq!(persisted.unwrap().revision.as_str(), "initial");
+    assert_eq!(updated.unwrap(), OutboundReplaceOutcome::Applied);
+}
+
+#[tokio::test]
+async fn outbound_revision_on_an_adopted_handle_avoids_guest_attachment_and_shared_sqlite() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let state = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+    let adopted = BoxImpl::new(
+        bx.config.clone(),
+        state,
+        bx.runtime.clone(),
+        bx.runtime.shutdown_token.child_token(),
+    );
+    let db = bx.runtime.box_manager.db();
+    let (held, acquired) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _connection = db.conn();
+        held.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(3)).is_ok()
+    });
+    acquired.await.unwrap();
+
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let result = adopted
+        .replace_outbound_snapshot(replacement("initial", candidate.clone()))
+        .await;
+    let _ = release.send(());
+    assert!(
+        holder.join().unwrap(),
+        "outbound admission waited for SQLite's shared connection"
+    );
+    assert_eq!(result.unwrap(), OutboundReplaceOutcome::Applied);
+    assert!(!adopted.live.initialized());
+    assert_eq!(adopted.outbound_snapshot().await.unwrap(), candidate);
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn outbound_status_returns_committed_policy_while_sqlite_rejects_a_busy_update() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let db = database(bx);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (release, released) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let released_by_test = released.recv_timeout(Duration::from_secs(3)).is_ok();
+        db.execute_batch("ROLLBACK").unwrap();
+        released_by_test
+    });
+
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let (observed, update) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(1), bx.outbound_status()),
+        bx.replace_outbound_snapshot(replacement("initial", candidate)),
+    );
+    let _ = release.send(());
+    assert!(
+        writer.join().unwrap(),
+        "outbound mutation waited for a busy SQLite writer"
+    );
+    let observed = observed
+        .expect("committed read should complete within one second")
+        .unwrap();
+    assert_eq!(
+        observed.application_state,
+        OutboundApplicationState::Confirmed
+    );
+    assert_eq!(
+        observed.persisted,
+        snapshot("initial", NetworkMode::Enabled)
+    );
+    assert!(matches!(update, Err(BoxliteError::Database(_))));
+    assert!(backend.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn outbound_revision_preserves_pending_intent_when_sqlite_is_busy_after_ack() {
+    let (fixture, backend) = fixture(Reply::AppliedThenHeld).await;
+    let bx = &fixture.box_impl;
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let update = bx.replace_outbound_control(candidate.clone(), OutboundWrite::Complete);
+    tokio::pin!(update);
+    tokio::select! {
+        _ = backend.entered.notified() => {}
+        result = &mut update => panic!("update finished before acknowledgement was released: {result:?}"),
+    }
+
+    let db = database(bx);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (release, released) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let released_by_test = released.recv_timeout(Duration::from_secs(3)).is_ok();
+        db.execute_batch("ROLLBACK").unwrap();
+        released_by_test
+    });
+    backend.release.add_permits(1);
+    let result = update.await;
+    let _ = release.send(());
+    assert!(
+        writer.join().unwrap(),
+        "outbound persistence waited for SQLite's busy writer"
+    );
+    assert!(
+        matches!(result, Err(BoxliteError::InvalidState(message)) if message.contains("application is uncertain")),
+        "an acknowledged change must report uncertainty when neither the policy nor its restoration intent can be written"
+    );
+    assert_eq!(
+        bx.persisted_outbound().await.unwrap().revision.as_str(),
+        "initial"
+    );
+    assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
+    assert_eq!(
+        backend.outbound_snapshot().await.unwrap().snapshot,
+        candidate
+    );
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+
+    *backend.reply.lock().unwrap() = Reply::Ack;
+    let next = snapshot("rev-c", NetworkMode::Enabled);
+    assert_eq!(
+        bx.replace_outbound_snapshot(replacement("rev-b", next.clone()))
+            .await
+            .unwrap(),
+        OutboundReplaceOutcome::Applied
+    );
+    assert_eq!(bx.persisted_outbound().await.unwrap(), next);
+    let calls = backend.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].candidate().revision.as_str(), "rev-c");
+}
+
+#[tokio::test]
 async fn outbound_status_bounds_a_backend_that_never_returns() {
-    let (fixture, _) = fixture(Reply::NoStatus).await;
+    let (fixture, backend) = fixture(Reply::NoStatus).await;
     tokio::time::pause();
     let status = fixture.box_impl.outbound_status();
     tokio::pin!(status);
-    assert!(futures::poll!(&mut status).is_pending());
+    tokio::select! {
+        biased;
+        _ = backend.entered.notified() => {}
+        result = &mut status => panic!("expected the backend read to remain in progress: {result:?}"),
+    }
     tokio::time::advance(Duration::from_secs(9)).await;
     assert!(futures::poll!(&mut status).is_pending());
     tokio::time::advance(Duration::from_secs(1)).await;

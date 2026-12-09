@@ -28,6 +28,7 @@ type Attempt = {
   confirmed: boolean
   adoptingImport?: true
   recoveringPrior?: true
+  restoring?: true
   restorationPolicy?: OutboundPolicy
 }
 type Reservation = { attempt: Attempt } | { completed: Box }
@@ -238,24 +239,52 @@ export class OutboundPolicyCoordinator {
         const needsOverflow = earlier.length === MAX_OUTBOUND_ATTEMPTS
         if (current.version === 2 || earlier.length > MAX_OUTBOUND_ATTEMPTS) throw cause
         if (needsOverflow && !this.restorationOverflowEnabled) throw cause
+        const status = await this.control(locked.box, locked.manager)
+          .then((control) => control.status())
+          .catch(() => null)
+        if (!status || status.boot_id !== attempt.pending.bootId || !completed(status, attempt.pending.candidate)) {
+          throw new ConflictException('Runner cannot confirm the outbound candidate; application is uncertain')
+        }
         await locked.write({
           ...current,
           version: needsOverflow ? 2 : 1,
           pending: restoration,
           earlier,
         })
-        return { attempt: { pending: restoration, previous: persisted, confirmed: false } }
+        return { attempt: { pending: restoration, previous: persisted, confirmed: false, restoring: true } }
       })
       if ('completed' in recovery) {
         if (!reconciling || sameOutboundPolicy(attempt.pending.candidate.policy, policy)) {
           return recovery.completed
         }
       } else {
-        if ('attempt' in recovery) await this.apply(id, organizationId, recovery.attempt)
+        await this.applyRestoration(id, organizationId, recovery.attempt)
         throw cause
       }
     }
     return this.replaceOnce(id, organizationId, policy, false)
+  }
+
+  private async applyRestoration(id: string, organizationId: string, restoration: Attempt): Promise<void> {
+    try {
+      await this.apply(id, organizationId, restoration)
+    } catch (cause) {
+      if (!restoration.confirmed) throw cause
+      // A new primary transaction distinguishes a committed restoration from pending publication.
+      const published = await this.store
+        .locked(
+          id,
+          organizationId,
+          async ({ box }) =>
+            box.runnerId === restoration.pending.runnerId &&
+            !outboundRecord(box).pending &&
+            sameOutboundSnapshot(persistedOutbound(box), restoration.pending.candidate),
+        )
+        .catch(() => false)
+      if (!published) {
+        throw new ConflictException('Outbound restoration publication could not be confirmed; application is uncertain')
+      }
+    }
   }
 
   private async reserve(
@@ -293,12 +322,14 @@ export class OutboundPolicyCoordinator {
         throw new ConflictException('Outbound reservation lost ownership before dispatch')
       }
       const control = await this.control(locked.box, locked.manager)
-      if (allowRestoration && pending.bootId) {
+      if (allowRestoration && (pending.bootId || pending.expected !== 'initial')) {
         // Reservation-time status can change before the dispatch transaction reclaims the Box.
         const predecessor = await control.status().catch(() => null)
         if (
-          predecessor?.boot_id === pending.bootId &&
+          predecessor &&
+          predecessor.boot_id === pending.bootId &&
           predecessor.persisted.revision === pending.expected &&
+          (pending.bootId || sameOutboundSnapshot(predecessor.persisted, attempt.previous)) &&
           completed(predecessor, predecessor.persisted)
         ) {
           attempt.restorationPolicy = predecessor.persisted.policy
@@ -320,6 +351,7 @@ export class OutboundPolicyCoordinator {
           if (
             attempt.recoveringPrior ||
             !status?.observed ||
+            (attempt.restoring && !completed(status, status.persisted)) ||
             status.pending_revision === pending.candidate.revision ||
             status.persisted.revision === pending.candidate.revision ||
             status.observed.revision === pending.candidate.revision

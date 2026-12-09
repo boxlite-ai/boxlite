@@ -13,12 +13,13 @@ pub(crate) mod migration;
 mod schema;
 pub(crate) mod snapshot;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -44,6 +45,7 @@ pub(crate) use db_err;
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    path: Arc<PathBuf>,
 }
 
 impl Database {
@@ -74,14 +76,29 @@ impl Database {
 
         Self::init_schema(&conn, db_path)?;
 
+        let path = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| db_path.to_path_buf(), PathBuf::from);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            path: Arc::new(path),
         })
     }
 
     /// Acquire the database connection.
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+
+    pub(crate) fn open_separate(
+        &self,
+        flags: OpenFlags,
+        busy_timeout: Duration,
+    ) -> BoxliteResult<Connection> {
+        let conn = db_err!(Connection::open_with_flags(self.path.as_path(), flags))?;
+        db_err!(conn.busy_timeout(busy_timeout))?;
+        Ok(conn)
     }
 
     /// Initialize database schema.

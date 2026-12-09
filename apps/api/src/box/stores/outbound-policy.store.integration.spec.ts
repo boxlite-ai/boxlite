@@ -1148,6 +1148,108 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(persistedOutbound(await readBox())).toEqual(restored.candidate)
   })
 
+  it('restores a confirmed non-initial predecessor on a revision-only Runner', async () => {
+    const predecessor = { revision: 'installed-a', policy: { mode: 'enabled' as const, allow_net: ['example.com'] } }
+    await store.locked(box.id, org, ({ write }) => write({ version: 1, revision: predecessor.revision }, predecessor))
+    live = predecessor
+    await refuseDisabledPublication(async () => {
+      await expect(coordinator.replace(box.id, org, candidate.policy)).rejects.toThrow(
+        'fixture refused disabled publication',
+      )
+    })
+
+    expect(writes).toHaveLength(2)
+    const [applied, restored] = writes
+    expect(restored.expected).toBe(`"${applied.candidate.revision}"`)
+    expect(restored.candidate.revision).not.toBe(predecessor.revision)
+    expect(restored.candidate.policy).toEqual(predecessor.policy)
+    expect(recoveryDispatches).toEqual([])
+    const durable = await readBox()
+    expect(persistedOutbound(durable)).toEqual(restored.candidate)
+    expect(outboundRecord(durable).pending).toBeUndefined()
+  })
+
+  it('retains the candidate when the assigned Runner cannot confirm it before restoration', async () => {
+    runtimeBoot = 'unconfirmed-candidate-boot'
+    onApply = async () => {
+      runtimePhase = 'uncertain'
+    }
+    await refuseDisabledPublication(async () => {
+      await expect(coordinator.replace(box.id, org, candidate.policy)).rejects.toThrow('application is uncertain')
+    })
+
+    expect(writes).toHaveLength(1)
+    const durable = await readBox()
+    expect(persistedOutbound(durable).revision).toBe('initial')
+    expect(outboundRecord(durable).pending?.candidate).toEqual(writes[0].candidate)
+  })
+
+  it.each(['confirmed', 'uncertain'] as const)(
+    'preserves acknowledged intent when restoration is refused and readback is %s',
+    async (phase) => {
+      runtimeBoot = 'refused-restoration-boot'
+      beforeCompare = () => {
+        if (writes.length === 2) {
+          live = { ...live, revision: 'raced-restoration' }
+          runtimePhase = phase
+        }
+      }
+      await refuseDisabledPublication(async () => {
+        await expect(coordinator.replace(box.id, org, candidate.policy)).rejects.toThrow(
+          phase === 'confirmed' ? 'precondition failed' : 'application is uncertain',
+        )
+      })
+
+      expect(writes).toHaveLength(2)
+      const durable = await readBox()
+      const record = outboundRecord(durable)
+      expect(persistedOutbound(durable).revision).toBe('initial')
+      if (phase === 'confirmed') {
+        expect(record.pending?.candidate).toEqual(writes[0].candidate)
+      } else {
+        expect(record.pending?.candidate).toEqual(writes[1].candidate)
+        expect(record.earlier?.map((attempt) => attempt.candidate)).toContainEqual(writes[0].candidate)
+      }
+    },
+  )
+
+  it.each(['before', 'after'] as const)(
+    'resolves restoration publication after a %s-COMMIT cut without another restoration dispatch',
+    async (fault) => {
+      runtimeBoot = 'restoration-publication-boot'
+      onApply = async () => {
+        if (writes.length === 2) proxy.arm(fault)
+      }
+      await refuseDisabledPublication(async () => {
+        await expect(coordinator.replace(box.id, org, candidate.policy)).rejects.toThrow(
+          fault === 'after' ? 'fixture refused disabled publication' : 'application is uncertain',
+        )
+      })
+
+      expect(writes).toHaveLength(2)
+      const restored = writes[1].candidate
+      const durable = await readBox()
+      if (fault === 'before') {
+        expect(persistedOutbound(durable).revision).toBe('initial')
+        expect(outboundRecord(durable).pending?.candidate).toEqual(restored)
+        expect(outboundRecord(durable).earlier?.map((attempt) => attempt.candidate)).toContainEqual(writes[0].candidate)
+        const restarted = new OutboundPolicyCoordinator(store, control)
+        const requested = { mode: 'enabled' as const, allow_net: ['next.example'] }
+        onApply = async () => {
+          expect(persistedOutbound(await readBox())).toEqual(restored)
+        }
+        expect(persistedOutbound(await restarted.replace(box.id, org, requested)).policy).toEqual(requested)
+        expect(writes).toHaveLength(3)
+        expect(writes[2]).toMatchObject({ expected: `"${restored.revision}"`, candidate: { policy: requested } })
+        expect(writes.filter(({ candidate }) => candidate.revision === restored.revision)).toHaveLength(1)
+      } else {
+        expect(persistedOutbound(durable)).toEqual(restored)
+        expect(outboundRecord(durable).pending).toBeUndefined()
+        expect(writes).toHaveLength(2)
+      }
+    },
+  )
+
   it('retains the fresh restoration intent when its HTTP application fails', async () => {
     runtimeBoot = 'publication-boot'
     onApply = async () => {

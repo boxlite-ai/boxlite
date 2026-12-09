@@ -67,7 +67,7 @@ impl ApiClient {
         let response = checked(response).await?;
         let revision = revision(&response)?;
         let policy: OutboundNetworkConfig = response.json().await.map_err(body_error)?;
-        policy.validate().map_err(uncertain)?;
+        policy.equivalent_gvproxy_policy().map_err(uncertain)?;
         Ok(OutboundSnapshot { policy, revision })
     }
 
@@ -82,9 +82,17 @@ impl ApiClient {
             .await
             .map_err(transport_error)?;
         let status: OutboundStatus = checked(response).await?.json().await.map_err(body_error)?;
-        status.persisted.policy.validate().map_err(uncertain)?;
+        status
+            .persisted
+            .policy
+            .equivalent_gvproxy_policy()
+            .map_err(uncertain)?;
         if let Some(observed) = &status.observed {
-            observed.snapshot.policy.validate().map_err(uncertain)?;
+            observed
+                .snapshot
+                .policy
+                .equivalent_gvproxy_policy()
+                .map_err(uncertain)?;
         }
         if status.application_state == OutboundApplicationState::Confirmed
             && (status.pending_revision.is_some()
