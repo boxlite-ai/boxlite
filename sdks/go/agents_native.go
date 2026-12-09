@@ -139,7 +139,7 @@ func agentIdentity(h *agentSession) (string, string, error) {
 	defer unlock()
 	var value *C.char
 	var cerr C.CBoxliteError
-	if C.boxlite_agent_id(ptr, &value, &cerr) != C.Ok {
+	if C.boxlite_internal_agent_id(ptr, &value, &cerr) != C.Ok {
 		return "", "", freeError(&cerr)
 	}
 	id := C.GoString(value)

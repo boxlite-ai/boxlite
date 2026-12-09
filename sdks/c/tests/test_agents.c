@@ -201,15 +201,11 @@ static void test_live_box_namespace(void) {
   }
   assert(agent_request.done && agent_request.error_code == Ok);
   assert(agent_request.agent != NULL);
-  char *id = NULL;
-  assert(boxlite_agent_id(agent_request.agent, &id, &error) == Ok);
   char *state = NULL;
   assert(boxlite_agent_state(agent_request.agent, &state, &error) == Ok);
   assert(state != NULL && strstr(state, "\"id\":\"ses_c_rest\"") != NULL);
   boxlite_free_string(state);
   boxlite_agent_free(agent_request.agent);
-  assert(strcmp(id, "ses_c_rest") == 0);
-  boxlite_free_string(id);
   boxlite_agents_free(agents);
   boxlite_box_free(request.box);
   boxlite_runtime_free(runtime);
@@ -303,9 +299,6 @@ int main(void) {
       boxlite_agent_turn_events(NULL, NULL, NULL, json_cb, NULL, &error),
       "turn.events");
   char *json = (char *)&callbacks;
-  CHECK_INVALID(boxlite_agent_id(NULL, &json, &error), "agent.id");
-  assert(json == NULL);
-  json = (char *)&callbacks;
   CHECK_INVALID(boxlite_agent_state(NULL, &json, &error), "agent.state");
   assert(json == NULL);
   json = (char *)&callbacks;

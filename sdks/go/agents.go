@@ -248,35 +248,6 @@ type Agents struct {
 	native *agentNamespace
 }
 
-// AgentListOptions selects a page. Zero size and an empty token request the first page with the adapter default.
-type AgentListOptions struct {
-	PageSize  uint32
-	PageToken string
-}
-
-type AgentSummary struct {
-	ID        string    `json:"id"`
-	Title     *string   `json:"title"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
-type AgentListPage struct {
-	Agents        []AgentSummary `json:"agents"`
-	NextPageToken string         `json:"next_page_token,omitempty"`
-}
-
-type AgentTurnSummary struct {
-	ID           string          `json:"id"`
-	InputPreview string          `json:"input_preview"`
-	CreatedAt    time.Time       `json:"created_at"`
-	Status       AgentTurnStatus `json:"status"`
-}
-
-type AgentTurnListPage struct {
-	Turns         []AgentTurnSummary `json:"turns"`
-	NextPageToken string             `json:"next_page_token,omitempty"`
-}
-
 // Agent represents an agent session. Pass the *Agent returned by the SDK.
 // Do not copy the Agent value.
 type Agent struct {
@@ -285,8 +256,8 @@ type Agent struct {
 	implementation string
 }
 
-// ID returns the session ID captured during Create or Get, including after shutdown.
-func (a *Agent) ID() string {
+// sessionID returns the identity captured during handle adoption.
+func (a *Agent) sessionID() string {
 	if a == nil {
 		return ""
 	}

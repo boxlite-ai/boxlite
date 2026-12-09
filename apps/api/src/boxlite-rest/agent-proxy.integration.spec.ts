@@ -10,7 +10,6 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { ExecutionContext, INestApplication, UnauthorizedException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
-import { OpenFeature, TypedInMemoryProvider } from '@openfeature/server-sdk'
 import { AUDIT_CONTEXT_KEY } from '../audit/decorators/audit.decorator'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
@@ -56,12 +55,6 @@ describe('hosted Agent proxy', () => {
   const lookup = jest.fn()
   const resume = jest.fn()
   const activity = jest.fn().mockResolvedValue(undefined)
-  const setFlag = (enabled: boolean) =>
-    OpenFeature.setProviderAndWait(
-      new TypedInMemoryProvider({
-        agent_api: { variants: { enabled }, defaultVariant: 'enabled', disabled: false },
-      }),
-    )
 
   beforeAll(async () => {
     runner = createServer(async (req, res) => {
@@ -114,8 +107,7 @@ describe('hosted Agent proxy', () => {
     await app.listen(0, '127.0.0.1')
     base = (await app.getUrl()) + '/api/v1/default/boxes/my-box/agents'
   })
-  beforeEach(async () => {
-    await setFlag(true)
+  beforeEach(() => {
     runnerToken = randomUUID()
     calls = 0
     activity.mockClear()
@@ -128,7 +120,6 @@ describe('hosted Agent proxy', () => {
     await app?.close()
     runner?.closeAllConnections()
     if (runner?.listening) await new Promise<void>((resolve) => runner.close(() => resolve()))
-    await OpenFeature.clearProviders()
   })
 
   it('keeps event streams off the connection pool used for Agent control requests', async () => {
@@ -148,9 +139,6 @@ describe('hosted Agent proxy', () => {
   })
 
   it.each([
-    ['GET', '?pageSize=2&pageToken=abc'],
-    ['GET', '/a%2Fb/turns?pageSize=1'],
-    ['DELETE', '/a%2Fb'],
     ['POST', ''],
     ['GET', '/a%2Fb'],
     ['POST', '/a%2Fb/close'],
@@ -188,21 +176,6 @@ describe('hosted Agent proxy', () => {
     expect(lookup).toHaveBeenCalledWith('my-box', 'org')
     expect(calls).toBe(1)
     expect(activity).toHaveBeenCalledWith('real-box', expect.any(Date))
-    await setFlag(false)
-    expect((await fetch(base + suffix, { method })).status).toBe(404)
-    expect(calls).toBe(1)
-  })
-
-  it.each(['', '/a/turns'])('refreshes Box activity on each page of agents%s', async (collection) => {
-    reply = (req, res) => res.end(JSON.stringify(req.url?.includes('pageToken') ? {} : { next_page_token: 'next' }))
-    const url = base + collection + '?pageSize=1'
-    const first = await (await fetch(url)).json()
-    expect(activity).toHaveBeenCalledTimes(1)
-    const second = await fetch(url + '&pageToken=' + encodeURIComponent(first.next_page_token))
-    expect(second.status).toBe(200)
-    await second.text()
-    expect(calls).toBe(2)
-    expect(activity).toHaveBeenCalledTimes(2)
   })
 
   it.each([false, true])('preserves JSON integers at runner precision (compressed: %s)', async (compressed) => {
@@ -248,10 +221,9 @@ describe('hosted Agent proxy', () => {
     expect(await res.text()).toBe(body)
   })
 
-  it('audits seven mutations on response completion', () => {
+  it('audits six mutations on response completion', () => {
     const actions = {
       createAgent: 'create_agent',
-      deleteAgent: 'delete_agent',
       closeAgent: 'close_agent',
       sendAgentTurn: 'send_agent_turn',
       respondAgentRequest: 'respond_agent_request',
@@ -264,12 +236,12 @@ describe('hosted Agent proxy', () => {
         completion: 'response',
       })
     }
-    for (const method of ['listAgents', 'listAgentTurns', 'getAgent', 'getAgentTurn', 'getAgentEvents']) {
+    for (const method of ['getAgent', 'getAgentTurn', 'getAgentEvents']) {
       expect(Reflect.getMetadata(AUDIT_CONTEXT_KEY, BoxliteProxyController.prototype[method])).toBeUndefined()
     }
   })
 
-  it('gates reads by permission, flag and Box readiness before dispatch', async () => {
+  it('gates reads by permission and Box readiness before dispatch', async () => {
     const anonymous = await fetch(base + '/a', { headers: { 'x-anonymous': 'yes' } })
     expect(anonymous.status).toBe(401)
     expect(await anonymous.json()).toMatchObject({ error: { code: 'unauthenticated' } })
@@ -291,12 +263,7 @@ describe('hosted Agent proxy', () => {
     expect(await res.json()).toMatchObject({ error: { code } })
     expect(calls).toBe(0)
   })
-  it.each([
-    ['GET', '/a'],
-    ['GET', ''],
-    ['GET', '/a/turns'],
-    ['DELETE', '/a'],
-  ])('awaits auto-resume before sending %s agents%s', async (method, suffix) => {
+  it('awaits auto-resume before sending an Agent request', async () => {
     lookup.mockResolvedValue({ ...running, state: 'stopped', desiredState: 'stopped', autoResume: true })
     const entered = deferred<void>()
     const ready = deferred<void>()
@@ -304,7 +271,7 @@ describe('hosted Agent proxy', () => {
       entered.resolve()
       return ready.promise
     })
-    const response = fetch(base + suffix, { method })
+    const response = fetch(base + '/a')
     try {
       await entered.promise
       expect(calls).toBe(0)
@@ -313,16 +280,6 @@ describe('hosted Agent proxy', () => {
     }
     expect((await response).status).toBe(200)
     expect(calls).toBe(1)
-  })
-  it.each([
-    ['GET', ''],
-    ['GET', '/a/turns'],
-    ['DELETE', '/a'],
-  ])('rejects %s agents%s for a stopped Box with resume disabled', async (method, suffix) => {
-    lookup.mockResolvedValue({ ...running, state: 'stopped', desiredState: 'stopped', autoResume: false })
-    expect((await fetch(base + suffix, { method })).status).toBe(409)
-    expect(resume).not.toHaveBeenCalled()
-    expect(calls).toBe(0)
   })
   it('preserves the status, body and headers of a runner rejection', async () => {
     const body = '{"error":{"code":"not_found","message":"unknown agent"}}'
@@ -387,12 +344,9 @@ describe('hosted Agent proxy', () => {
     upstream.destroy()
     await expect(stream.read()).rejects.toThrow()
   })
-  it.each([
-    ['POST', '/a/turns'],
-    ['DELETE', '/a'],
-  ])('reports uncertain %s once when the runner drops the connection', async (method, suffix) => {
+  it('reports uncertain submission once when the runner drops the connection', async () => {
     reply = (req) => req.socket.destroy()
-    const res = await fetch(base + suffix, { method })
+    const res = await fetch(base + '/a/turns', { method: 'POST' })
     expect(res.status).toBe(503)
     expect(await res.json()).toMatchObject({
       error: { code: 'upstream_unavailable', message: expect.stringContaining('unknown') },

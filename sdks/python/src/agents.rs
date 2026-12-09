@@ -2,7 +2,7 @@ use boxlite::{
     Agent, AgentTurn, Agents,
     agents::{
         AgentControlOptions, AgentCreateOptions, AgentEventStream, AgentEventsOptions,
-        AgentListOptions, AgentSendMode, AgentSendOptions, AgentWaitOptions, records,
+        AgentSendMode, AgentSendOptions, AgentWaitOptions, records,
     },
 };
 use futures::StreamExt;
@@ -106,33 +106,6 @@ impl PyAgents {
         })
     }
 
-    fn delete<'py>(&self, py: Python<'py>, agent_id: String) -> PyResult<Bound<'py, PyAny>> {
-        let agents = self.agents.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            agents.delete(&agent_id).await.map_err(map_err)
-        })
-    }
-
-    #[pyo3(signature = (page_size=None, page_token=None))]
-    fn list<'py>(
-        &self,
-        py: Python<'py>,
-        page_size: Option<u32>,
-        page_token: Option<String>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let handle = self.agents.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let page = handle
-                .list(AgentListOptions {
-                    page_size,
-                    page_token,
-                })
-                .await
-                .map_err(map_err)?;
-            serde_json::to_string(&page).map_err(|err| map_err(err.into()))
-        })
-    }
-
     fn get<'py>(&self, py: Python<'py>, agent_id: String) -> PyResult<Bound<'py, PyAny>> {
         let agents = self.agents.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -196,26 +169,6 @@ impl PyAgent {
                 .await
                 .map_err(map_err)?;
             Ok(PyAgentTurn { turn })
-        })
-    }
-
-    #[pyo3(signature = (page_size=None, page_token=None))]
-    fn list_turns<'py>(
-        &self,
-        py: Python<'py>,
-        page_size: Option<u32>,
-        page_token: Option<String>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let handle = self.agent.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let page = handle
-                .list_turns(AgentListOptions {
-                    page_size,
-                    page_token,
-                })
-                .await
-                .map_err(map_err)?;
-            serde_json::to_string(&page).map_err(|err| map_err(err.into()))
         })
     }
 

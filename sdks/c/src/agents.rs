@@ -81,25 +81,6 @@ pub struct CAgentSendOptions {
     pub idempotency_key: *const c_char,
 }
 
-/// Zero page_size uses the default of 100. A null page_token starts a listing.
-#[repr(C)]
-pub struct CAgentListOptions {
-    pub page_size: u32,
-    pub page_token: *const c_char,
-}
-
-unsafe fn list_options(
-    options: *const CAgentListOptions,
-) -> Result<boxlite::agents::AgentListOptions, BoxliteError> {
-    let Some(options) = (unsafe { options.as_ref() }) else {
-        return Ok(Default::default());
-    };
-    Ok(boxlite::agents::AgentListOptions {
-        page_size: (options.page_size != 0).then_some(options.page_size),
-        page_token: unsafe { optional_string(options.page_token, "page_token") }?,
-    })
-}
-
 /// Shared retry identity for close, reply, steering and interruption.
 #[repr(C)]
 #[derive(Debug)]
@@ -380,88 +361,6 @@ pub unsafe extern "C" fn boxlite_agents_get(
                     callback(agent, error, data as *mut c_void);
                 });
             },
-        );
-        BoxliteErrorCode::Ok
-    }
-}
-
-/// Read a page of sessions as callback-borrowed JSON.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_agents_list(
-    handle: *mut CAgents,
-    options: *const CAgentListOptions,
-    callback: CAgentJsonCb,
-    user_data: *mut c_void,
-    out_error: *mut CBoxliteError,
-) -> BoxliteErrorCode {
-    unsafe {
-        let (Some(handle), Some(callback)) = (handle.as_ref(), callback) else {
-            write_error(out_error, null_pointer_error("handle or callback"));
-            return BoxliteErrorCode::InvalidArgument;
-        };
-        let options = checked!(list_options(options), out_error);
-        let core = handle.core.clone();
-        let data = user_data as usize;
-        schedule(
-            handle.runtime.clone(),
-            handle.queue.clone(),
-            async move { Ok(serde_json::to_string(&core.list(options).await?)?) },
-            move |result| deliver_json(result, callback, data),
-        );
-        BoxliteErrorCode::Ok
-    }
-}
-
-/// Read a page of turns as callback-borrowed JSON.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_agent_list_turns(
-    handle: *mut CAgent,
-    options: *const CAgentListOptions,
-    callback: CAgentJsonCb,
-    user_data: *mut c_void,
-    out_error: *mut CBoxliteError,
-) -> BoxliteErrorCode {
-    unsafe {
-        let (Some(handle), Some(callback)) = (handle.as_ref(), callback) else {
-            write_error(out_error, null_pointer_error("handle or callback"));
-            return BoxliteErrorCode::InvalidArgument;
-        };
-        let options = checked!(list_options(options), out_error);
-        let core = handle.core.clone();
-        let data = user_data as usize;
-        schedule(
-            handle.runtime.clone(),
-            handle.queue.clone(),
-            async move { Ok(serde_json::to_string(&core.list_turns(options).await?)?) },
-            move |result| deliver_json(result, callback, data),
-        );
-        BoxliteErrorCode::Ok
-    }
-}
-
-/// Delete a session belonging to this Box, following native adapter semantics.
-/// out_error may be null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_agents_delete(
-    handle_arg: *mut CAgents,
-    agent_id_arg: *const c_char,
-    callback_arg: CAgentDoneCb,
-    user_data_arg: *mut c_void,
-    out_error: *mut CBoxliteError,
-) -> BoxliteErrorCode {
-    unsafe {
-        let (Some(handle), Some(callback)) = (handle_arg.as_ref(), callback_arg) else {
-            write_error(out_error, null_pointer_error("handle or callback"));
-            return BoxliteErrorCode::InvalidArgument;
-        };
-        let id = checked!(required_string(agent_id_arg, "agent_id"), out_error);
-        let core = handle.core.clone();
-        let data = user_data_arg as usize;
-        schedule(
-            handle.runtime.clone(),
-            handle.queue.clone(),
-            async move { core.delete(&id).await },
-            move |result| deliver(result, |_, error| callback(error, data as *mut c_void)),
         );
         BoxliteErrorCode::Ok
     }
@@ -1063,7 +962,7 @@ fn open_subscription(
 /// Provide a live agent, a writable out pointer, and a null or writable error pointer.
 /// A supplied output is cleared on failure, including an embedded NUL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_agent_id(
+pub unsafe extern "C" fn boxlite_internal_agent_id(
     agent: *mut CAgent,
     out: *mut *mut c_char,
     error: *mut CBoxliteError,

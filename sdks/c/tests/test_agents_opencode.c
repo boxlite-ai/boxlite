@@ -35,13 +35,10 @@ static void on_box(CBoxHandle *box, CBoxliteError *error, void *data) {
   record_error(s, error);
   s->done = 1;
 }
-static void on_agent_done(const CBoxliteError *error, void *data) {
+static void on_done(CBoxliteError *error, void *data) {
   Seen *s = data;
   record_error(s, error);
   s->done = 1;
-}
-static void on_done(CBoxliteError *error, void *data) {
-  on_agent_done(error, data);
 }
 static void on_wait(int exit_code, CBoxliteError *error, void *data) {
   Seen *s = data;
@@ -256,61 +253,7 @@ int main(int argc, char **argv) {
   drain_until(rt, &s.terminal);
   assert(s.terminal == 1 && s.terminal_error == Ok);
   boxlite_agent_turn_free(s.turn);
-  char *original_id = NULL;
-  assert(boxlite_agent_id(s.agent, &original_id, &error) == Ok);
   boxlite_agent_free(s.agent);
-  s.agent = NULL;
-  assert(boxlite_agents_create(agents, "opencode", NULL, on_agent, &s,
-                               &error) == Ok);
-  wait_ok(rt, &s);
-  char *other_id = NULL;
-  assert(boxlite_agent_id(s.agent, &other_id, &error) == Ok);
-  boxlite_agent_free(s.agent);
-  s.agent = NULL;
-  struct CAgentListOptions page = {.page_size = 1};
-  assert(boxlite_agents_list(agents, &page, on_json, &s, &error) == Ok);
-  wait_ok(rt, &s);
-  int first_is_original = strstr(s.result, original_id) != NULL;
-  assert(first_is_original || strstr(s.result, other_id));
-  const char *token_key = "\"next_page_token\":\"";
-  const char *start = strstr(s.result, token_key);
-  assert(start);
-  start += strlen(token_key);
-  const char *end = strchr(start, '"');
-  assert(end && end > start);
-  char *token = strndup(start, (size_t)(end - start));
-  assert(token);
-  page.page_token = token;
-  assert(boxlite_agents_list(agents, &page, on_json, &s, &error) == Ok);
-  wait_ok(rt, &s);
-  free(token);
-  assert(strstr(s.result, first_is_original ? other_id : original_id));
-  assert(!strstr(s.result, "next_page_token"));
-  assert(boxlite_agents_get(agents, original_id, on_agent, &s, &error) == Ok);
-  wait_ok(rt, &s);
-  assert(boxlite_agent_list_turns(s.agent, NULL, on_json, &s, &error) == Ok);
-  wait_ok(rt, &s);
-  assert(strstr(s.result, turn_id));
-  assert(strstr(s.result, "\"input_preview\":\"hello\""));
-  boxlite_agent_free(s.agent);
-  s.agent = NULL;
-  assert(boxlite_agents_delete(agents, original_id, on_agent_done, &s,
-                               &error) == Ok);
-  wait_ok(rt, &s);
-  assert(boxlite_agents_get(agents, original_id, on_agent, &s, &error) == Ok);
-  drain_until(rt, &s.done);
-  assert(!s.agent && s.code == NotFound);
-  s.done = 0;
-  assert(boxlite_agents_delete(agents, other_id, on_agent_done, &s, &error) ==
-         Ok);
-  wait_ok(rt, &s);
-  assert(boxlite_agents_list(agents, NULL, on_json, &s, &error) == Ok);
-  wait_ok(rt, &s);
-  assert(strstr(s.result, "\"agents\":[]"));
-  free(s.result);
-  s.result = NULL;
-  boxlite_free_string(original_id);
-  boxlite_free_string(other_id);
   boxlite_agents_free(agents);
   assert(boxlite_stop_box(s.box, on_done, &s, &error) == Ok);
   wait_ok(rt, &s);

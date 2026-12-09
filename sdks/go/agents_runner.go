@@ -17,6 +17,10 @@ type (
 	AgentTurnStateWithPresence     = agentTurnStateWithPresence
 )
 
+func (a *Agent) ID() string {
+	return a.sessionID()
+}
+
 func (a *Agent) Implementation() string {
 	return a.adapterName()
 }

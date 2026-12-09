@@ -8,10 +8,7 @@ from ..agents import (
     AgentControlOptions,
     AgentCreateOptions,
     AgentEventsOptions,
-    AgentListOptions,
-    AgentListPage,
     AgentSendOptions,
-    AgentTurnListPage,
     AgentWaitOptions,
 )
 from ._sync_base import SyncBase
@@ -55,14 +52,6 @@ class SyncAgents:
             box._runtime, box._sync(box._box.agents.create(agent, options))
         )
 
-    def list(self, options: AgentListOptions | None = None) -> AgentListPage:
-        box = self._box()
-        return box._sync(box._box.agents.list(options))
-
-    def delete(self, agent_id: str) -> None:
-        box = self._box()
-        box._sync(box._box.agents.delete(agent_id))
-
     def get(self, agent_id: str) -> SyncAgent:
         box = self._box()
         return SyncAgent(box._runtime, box._sync(box._box.agents.get(agent_id)))
@@ -85,9 +74,6 @@ class SyncAgent:
 
     def send(self, text: str, options: AgentSendOptions | None = None) -> SyncAgentTurn:
         return SyncAgentTurn(self._context, self._sync(self._agent.send(text, options)))
-
-    def list_turns(self, options: AgentListOptions | None = None) -> AgentTurnListPage:
-        return self._sync(self._agent.list_turns(options))
 
     def get_turn(self, turn_id: str) -> SyncAgentTurn:
         return SyncAgentTurn(self._context, self._sync(self._agent.get_turn(turn_id)))

@@ -61,9 +61,6 @@ func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, looku
 	agentResources().register(group, lookup)
 	const agent = "/:boxId/agents/:agentId"
 	const turn = agent + "/turns/:turnId"
-	group.GET("/:boxId/agents", lookup.listAgents)
-	group.GET(agent+"/turns", lookup.listAgentTurns)
-	group.DELETE(agent, lookup.deleteAgent)
 	group.POST(agent+"/close", lookup.control(closeAgent))
 	group.POST(agent+"/turns", lookup.send)
 	group.GET(turn, lookup.getTurn)
@@ -71,20 +68,6 @@ func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, looku
 	group.POST(turn+"/steer", lookup.steer)
 	group.POST(agent+"/requests/:requestId/respond", lookup.respond)
 	group.GET(agentEventsRoute, agentEventsHandler(shutdown, lookup.openEvents, agentHeartbeatInterval, agentWriteTimeout))
-}
-
-func (lookup agentBoxLookup) deleteAgent(c *gin.Context) {
-	ctx := c.Request.Context()
-	box, err := lookup(ctx, c.Param("boxId"))
-	if err == nil {
-		defer runtime.KeepAlive(box)
-		err = box.Agents().Delete(ctx, c.Param("agentId"))
-	}
-	if err != nil {
-		writeAgentError(c, err)
-		return
-	}
-	c.Status(http.StatusNoContent)
 }
 
 func (lookup agentBoxLookup) performControl(ctx context.Context, operation agentControlOperation, boxID, agentID, turnID string, options boxlite.AgentControlOptions) error {

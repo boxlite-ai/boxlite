@@ -15,16 +15,12 @@ operation availability.
 
 ### Hosted API
 
-The hosted API exposes twelve Agent operations to organizations with the
-`agent_api` feature flag (off by default). Enable this boolean flag for the test
-organization in the hosted API's PostHog project. The API evaluates it with
-the authenticated user ID and the `organization` group set to the organization ID.
-Each operation requires `write:boxes`.
+The hosted API exposes nine Agent operations. Each operation requires
+`write:boxes` and access to the Box in the caller's organization.
 Cloud JSON requests have a 100 KB limit.
 
-Fetching each list page refreshes the Box's activity timestamp. Discovery,
-turn history and deletion wait for automatic resume when enabled. A stopped
-Box with automatic resume disabled returns HTTP 409 before the Runner receives the call.
+Agent requests wait for automatic resume when enabled. A stopped Box with
+automatic resume disabled returns HTTP 409 before the Runner receives the call.
 
 Keep the events subscription open
 while a turn runs to keep the Box active for AutoStop. Disconnecting stops
@@ -39,15 +35,14 @@ unknown outcome. Check the agent or turn state before submitting more work.
 | Purpose | Rust | Python | Node.js | Go |
 |---|---|---|---|---|
 | Namespace | `box.agents()` | `box.agents` | `box.agents` | `box.Agents()` |
-| Agents | `agents.create/get/list/delete`, `agent.close` | Same | Same | `Create/Get/List/Delete`, `Close` |
-| Turn history | `agent.list_turns` | Same | `agent.listTurns` | `agent.ListTurns` |
+| Agents | `agents.create/get`, `agent.close` | Same | Same | `Create/Get`, `Close` |
 | Work | `agent.send/get_turn`, `turn.wait` | Same | `send/getTurn`, `wait` | `Send/GetTurn`, `Wait` |
 | Events | `agent.events`, `turn.events` | Same | Same | `Events` |
 | Interaction | `turn.steer/interrupt`, `agent.requests/respond` | Same | Same | `Steer/Interrupt`, `Requests/Respond` |
 | Read-only state | `agent.state/config/capabilities()`, `turn.state()` | Properties | Properties | `State/Config/Capabilities()` |
 
-Read the agent ID directly with Rust's `agent.id()`, Go's `agent.ID()`, or C's
-`boxlite_agent_id`. Save the ID to reopen the same conversation after a program restart.
+Rust exposes the session ID through `agent.id()`. The hosted create response
+contains the session ID and a `Location` header.
 
 Python exposes both async and synchronous handles, including `SimpleBox`,
 `SyncBox` and `SyncSimpleBox`. Node exposes the namespace on native `JsBox`
@@ -124,9 +119,6 @@ read receives it. Plain `next()` has no per-read cancellation.
 |---|---|
 | `agents.create` | Starts OpenCode's managed service on first use and creates a session. Only `cwd` and `config.model` (`provider/model`) are accepted |
 | `agents.get` | Reads a session by its `ses_…` ID, starting the service again after a Box restart |
-| `agents.list` | Lists root sessions in this Box, most recently updated first. Each summary has an ID, optional title and creation timestamp |
-| `agent.list_turns` | Lists queued user inputs and submissions in the newest 1,000 history messages, newest submission first. Each summary has an ID, creation timestamp, status and the first 120 Unicode code points of the input |
-| `agents.delete` | Permanently deletes the selected OpenCode session and its children. OpenCode interrupts active work and waits for it to become idle before removal. Deleting a missing session returns `NotFound` |
 | `agent.send` | Admits the text with `queue` delivery under a BoxLite-chosen `msg_…` ID. A lost response is retried once with that ID; a second failure is a `Network` error naming the ID to read with `get_turn` |
 | `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input |
 | `turn.wait` | Polls every 500 ms. A timeout, an `unknown` turn, or a completed, cancelled or failed turn without a recorded result returns `InvalidState`; it never interrupts |
@@ -200,14 +192,6 @@ In SDK calls, keep identifiers and message text positional; group optional argum
 | `AgentControlOptions` | close, respond, steer, interrupt | retry key |
 | `AgentWaitOptions` | `turn.wait` | timeout |
 | `AgentEventsOptions` | both `events` methods | cursor |
-| `AgentListOptions` | `agents.list`, `agent.list_turns` | page size, continuation token |
-
-Discovery returns up to 100 records by default. Set a page size from 1 to
-1,000 and pass the returned continuation to the same collection in the same
-Box. An empty collection returns an empty list. The final page omits
-`next_page_token` on the wire. Pages reflect live sessions and turns, so
-submissions, deletion and history eviction can change later pages.
-Open a summary with `agents.get(id)` or `agent.get_turn(id)` to act on it.
 
 Rust/Go accept option structs; Python accepts dataclass instances; Node accepts typed
 objects. Python/Node may omit the options argument. Rust/Go use default/zero-valued
@@ -244,7 +228,7 @@ connection without cancelling the turn. Agent writes return redirects as errors
 and make one attempt. A turn result is valid for `wait()` only when its status
 matches a `completed`, `failed`, or `cancelled` turn snapshot. An `unknown`
 turn returns `InvalidState` even when the server includes a result.
-The Runner serves these routes plus agent discovery, turn history and session deletion. See the
+The Runner serves all nine Agent routes. See the
 [Runner request examples](../../apps/runner/README.md#agent-turns-and-event-streams).
 Standalone `boxlite serve` omits Agent route registration.
 
@@ -261,22 +245,6 @@ cannot be converted, subsequent reads report the same error.
 Go's agent converters read the core's snake_case JSON fields. With `State()`
 and `Events()`, nullable strings become empty strings. A null turn result
 becomes nil, and a zero capability limit remains a pointer to zero.
-
-Use the ID from the handle to reopen the session in a later process.
-
-```go
-agent, err := box.Agents().Create(ctx, "opencode", boxlite.AgentCreateOptions{})
-if err != nil {
-    return err
-}
-id := agent.ID()
-```
-
-Go captures the ID when create or get returns. It remains readable after runtime
-shutdown. A nil or zero-value Go agent returns an empty string.
-C callers release the owned UTF-8 string from `boxlite_agent_id` with
-`boxlite_free_string`. A remote ID containing U+0000 fails C-string conversion
-during handle adoption, even if remote creation has already succeeded.
 
 Runner preserves field presence according to the Agent wire contract:
 
@@ -402,8 +370,8 @@ returns `InvalidArgument`.
 
 | Purpose | C entry points |
 |---|---|
-| Agents | `boxlite_agents_create`, `boxlite_agents_get`, `boxlite_agents_list`, `boxlite_agents_delete`, `boxlite_agent_close` |
-| Work | `boxlite_agent_send`, `boxlite_agent_get_turn`, `boxlite_agent_list_turns`, `boxlite_agent_turn_wait` |
+| Agents | `boxlite_agents_create`, `boxlite_agents_get`, `boxlite_agent_close` |
+| Work | `boxlite_agent_send`, `boxlite_agent_get_turn`, `boxlite_agent_turn_wait` |
 | Events | `boxlite_agent_events`, `boxlite_agent_turn_events` |
 | Interaction | `boxlite_agent_turn_steer`, `boxlite_agent_turn_interrupt`, `boxlite_agent_requests`, `boxlite_agent_respond` |
 | Getters | `boxlite_agent_state/config/capabilities`, `boxlite_agent_turn_state` |

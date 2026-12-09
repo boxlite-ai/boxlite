@@ -11,8 +11,6 @@
 //! [`AgentBackend`]; `Agents::create` maps the implementation name to it.
 
 mod install;
-mod lifecycle;
-pub use lifecycle::*;
 mod opencode;
 /// Shared JSON conversion for agent API consumers.
 pub mod records;
@@ -63,10 +61,6 @@ trait AgentBackend: Send + Sync + std::fmt::Debug {
     async fn send(&self, text: &str, options: &AgentSendOptions) -> BoxliteResult<AgentTurnState>;
 
     async fn turn(&self, turn_id: &str) -> BoxliteResult<AgentTurnState>;
-
-    async fn list_turns(&self, _options: &AgentListOptions) -> BoxliteResult<AgentTurnListPage> {
-        unsupported(self.adapter(), "agent.list_turns")
-    }
 
     async fn events(&self, options: &AgentEventsOptions) -> BoxliteResult<AgentEventStream>;
 
@@ -218,38 +212,6 @@ impl Agents {
         Ok(Agent::new(server.get_session(agent_id).await?))
     }
 
-    /// List root sessions in this Box, following an optional continuation.
-    pub async fn list(&self, options: AgentListOptions) -> BoxliteResult<AgentListPage> {
-        options.limit()?;
-        #[cfg(feature = "rest")]
-        if let Ok(remote) = Arc::clone(&self.box_backend)
-            .as_any_arc()
-            .downcast::<crate::rest::litebox::RestBox>()
-        {
-            return rest::list(&remote, &options).await;
-        }
-        self.opencode_server().await?.list(&options).await
-    }
-
-    /// Delete the session using its adapter's native lifecycle.
-    pub async fn delete(&self, agent_id: &str) -> BoxliteResult<()> {
-        #[cfg(feature = "rest")]
-        if let Ok(remote) = Arc::clone(&self.box_backend)
-            .as_any_arc()
-            .downcast::<crate::rest::litebox::RestBox>()
-        {
-            return rest::delete(&remote, agent_id).await;
-        }
-        self.require_local_runtime()?;
-        if !opencode::is_session_id(agent_id) {
-            return Err(BoxliteError::NotFound(format!(
-                "agent {agent_id} not found"
-            )));
-        }
-        let server = self.opencode_server().await?;
-        server.delete_session(agent_id).await
-    }
-
     /// Copy the agent binary at `host_file` into the Box and mount it, as the
     /// agent catalog will (design #2322). For tests until that catalog lands.
     #[cfg(feature = "test-support")]
@@ -323,12 +285,6 @@ impl Agent {
     pub async fn send(&self, text: &str, options: AgentSendOptions) -> BoxliteResult<AgentTurn> {
         let state = self.backend.send(text, &options).await?;
         Ok(self.turn(state))
-    }
-
-    /// List recognizable summaries of the agent's submitted work.
-    pub async fn list_turns(&self, options: AgentListOptions) -> BoxliteResult<AgentTurnListPage> {
-        options.limit()?;
-        self.backend.list_turns(&options).await
     }
 
     /// Look up a turn without executing it.

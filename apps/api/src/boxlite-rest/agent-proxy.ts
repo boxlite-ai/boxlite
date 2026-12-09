@@ -1,23 +1,20 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
 import type { Agent } from 'node:http'
-import { applyDecorators, Delete, Get, Post, type RawBodyRequest } from '@nestjs/common'
-import { RequireFlagsEnabled } from '@openfeature/nestjs-sdk'
+import { applyDecorators, Get, Post, type RawBodyRequest } from '@nestjs/common'
 import type { NextFunction, Request, Response } from 'express'
 import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
 import { Audit } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
-import { FeatureFlags } from '../common/constants/feature-flags'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 
-export function AgentRoute(route: typeof Get | typeof Post | typeof Delete, suffix: string, action?: AuditAction) {
+export function AgentRoute(route: typeof Get | typeof Post, suffix: string, action?: AuditAction) {
   const path = `:boxId/agents${suffix}`
   return applyDecorators(
     route(path),
     RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES]),
-    RequireFlagsEnabled({ flags: [{ flagKey: FeatureFlags.AGENT_API, defaultValue: false }] }),
     ...(action
       ? [
           Audit({
@@ -81,7 +78,7 @@ export function createAgentProxy() {
         }
         const requestId = res.getHeader('X-Request-Id') ?? req.get('X-Request-Id')
         const message =
-          req.method === 'POST' || req.method === 'DELETE'
+          req.method === 'POST'
             ? 'Runner unavailable; operation outcome is unknown'
             : 'Runner unavailable'
         res.status(503).json({
