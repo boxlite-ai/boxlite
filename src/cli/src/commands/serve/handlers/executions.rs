@@ -4,14 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use boxlite::{BoxCommand, Execution, collect_sync_execution, validate_sync_exec};
 use futures::SinkExt;
 use futures::StreamExt;
 
-use super::super::types::{ExecRequest, ExecResponse, ResizeRequest, SignalRequest};
+use super::super::types::{
+    ExecRequest, ExecResponse, ResizeRequest, SignalRequest, SyncExecResponse,
+};
 use super::super::{
     ActiveExecution, AppState, MAIN_SESSION_ID_HEADER, RecoveredTerminal, SessionKind,
     build_box_command, error_from_boxlite, error_response, get_or_attach_main_session,
@@ -21,8 +25,21 @@ use super::super::{
 pub(in crate::commands::serve) async fn start_execution(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,
-    Json(req): Json<ExecRequest>,
+    request: Result<Json<ExecRequest>, JsonRejection>,
 ) -> Response {
+    let req = match request {
+        Ok(Json(req)) => req,
+        // A well-formed JSON body with invalid execution arguments (e.g. a
+        // negative output limit or a boolean timeout) is a wire-level 400.
+        Err(JsonRejection::JsonDataError(err)) => {
+            return error_from_boxlite(&boxlite::BoxliteError::InvalidArgument(err.body_text()));
+        }
+        Err(err) => return err.into_response(),
+    };
+    if req.sync {
+        return run_sync_execution(state, box_id, req).await;
+    }
+
     let litebox = match get_or_resume_box(&state, &box_id).await {
         Ok(b) => b,
         Err(resp) => return resp,
@@ -71,6 +88,77 @@ pub(in crate::commands::serve) async fn start_execution(
         }),
     )
         .into_response()
+}
+
+async fn run_sync_execution(state: Arc<AppState>, box_id: String, req: ExecRequest) -> Response {
+    if req.stdin.is_some() {
+        return error_from_boxlite(&boxlite::BoxliteError::InvalidArgument(
+            "stdin is not supported for synchronous exec".into(),
+        ));
+    }
+    let (timeout, limit) = match validate_sync_exec(
+        &req.command,
+        req.tty,
+        req.timeout_seconds,
+        req.max_output_bytes,
+    ) {
+        Ok(limits) => limits,
+        Err(err) => return error_from_boxlite(&err),
+    };
+    let litebox = match get_or_resume_box(&state, &box_id).await {
+        Ok(bx) => bx,
+        Err(resp) => return resp,
+    };
+    let _in_flight = state.track_sync_exec(litebox.id().as_ref()).await;
+    let mut cmd = BoxCommand::new(req.command)
+        .args(req.args)
+        .timeout(timeout + Duration::from_secs(5));
+    for (key, value) in req.env.into_iter().flatten() {
+        cmd = cmd.env(key, value);
+    }
+    if let Some(dir) = req.working_dir {
+        cmd = cmd.working_dir(dir);
+    }
+    if let Some(user) = req.user {
+        cmd = cmd.user(user);
+    }
+    finish_sync_execution(litebox.exec(cmd), timeout, limit).await
+}
+
+pub(in crate::commands::serve) async fn finish_sync_execution(
+    start: impl std::future::Future<Output = boxlite::BoxliteResult<Execution>>,
+    timeout: Duration,
+    limit: usize,
+) -> Response {
+    let mut execution = None;
+    let result = tokio::time::timeout(timeout, async {
+        let execution = execution.insert(start.await?);
+        collect_sync_execution(execution, limit).await
+    })
+    .await;
+    match result {
+        Ok(Ok(result)) => Json(SyncExecResponse {
+            exit_code: result.exit_code,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            stdout_truncated: result.stdout_truncated,
+            stderr_truncated: result.stderr_truncated,
+            error_message: result.error_message,
+        })
+        .into_response(),
+        Ok(Err(err)) => error_from_boxlite(&err),
+        Err(_) => {
+            if let Some(execution) = execution {
+                let _ = tokio::time::timeout(Duration::from_secs(1), execution.kill()).await;
+            }
+            error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "execution timed out",
+                "TimeoutError",
+                "timeout",
+            )
+        }
+    }
 }
 
 // `Response` carries axum's boxed body which is wide enough to trip

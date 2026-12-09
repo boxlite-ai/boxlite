@@ -6,16 +6,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 
 use crate::litebox::copy::CopyOptions;
 use crate::litebox::snapshot_mgr::SnapshotInfo;
 use crate::litebox::{
-    AttachOptions, BoxCommand, BoxTunnel, Execution, LiteBox, MountInfo, MountRequest, SshConfig,
-    SshStatus,
+    AttachOptions, BoxCommand, BoxTunnel, Execution, LiteBox, MountInfo, MountOptions, SshConfig,
+    SshStatus, SshUsageBatch, SyncExecResult,
 };
 use crate::metrics::{BoxMetrics, RuntimeMetrics};
 use crate::runtime::options::{
-    BoxArchive, BoxOptions, CloneOptions, ExportOptions, InboundNetworkConfig,
+    BoxArchive, CloneOptions, CreateBoxOptions, ExportOptions, InboundNetworkConfig,
     OutboundNetworkConfig, SnapshotOptions,
 };
 use crate::runtime::types::BoxInfo;
@@ -36,11 +37,15 @@ use super::id::BoxID;
 )]
 #[async_trait]
 pub(crate) trait RuntimeBackend: Send + Sync {
-    async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox>;
+    async fn create(
+        &self,
+        options: CreateBoxOptions,
+        name: Option<String>,
+    ) -> BoxliteResult<LiteBox>;
 
     async fn get_or_create(
         &self,
-        options: BoxOptions,
+        options: CreateBoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)>;
 
@@ -109,6 +114,12 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 
     async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution>;
 
+    async fn exec_sync(
+        &self,
+        command: BoxCommand,
+        max_output_bytes: Option<usize>,
+    ) -> BoxliteResult<SyncExecResult>;
+
     async fn list_executions(&self) -> BoxliteResult<Vec<crate::ExecutionInfo>>;
 
     async fn get_execution(&self, execution_id: &str) -> BoxliteResult<Execution>;
@@ -141,7 +152,7 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
     }
 
     /// Save a directory declaration and deliver it if the box is running.
-    async fn mount_add(&self, _request: MountRequest) -> BoxliteResult<MountInfo> {
+    async fn mount_add(&self, _options: MountOptions) -> BoxliteResult<MountInfo> {
         Err(unsupported_mounts())
     }
 
@@ -219,6 +230,20 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 
     /// Read the guest's SSH state without starting the box.
     async fn ssh_status(&self) -> BoxliteResult<SshStatus>;
+
+    async fn ssh_watch_usage(
+        &self,
+    ) -> BoxliteResult<BoxStream<'static, BoxliteResult<SshUsageBatch>>> {
+        Err(BoxliteError::Unsupported(
+            "SSH usage requires a local runtime".into(),
+        ))
+    }
+
+    async fn ssh_take_usage(&self) -> BoxliteResult<SshUsageBatch> {
+        Err(BoxliteError::Unsupported(
+            "SSH usage requires a local runtime".into(),
+        ))
+    }
 
     /// Stop the guest's SSH listener without starting the box.
     async fn ssh_disable(&self) -> BoxliteResult<SshStatus>;

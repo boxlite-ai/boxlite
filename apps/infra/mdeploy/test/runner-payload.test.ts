@@ -16,9 +16,9 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import {
   renderHostConvergence,
@@ -82,6 +82,20 @@ const verify = (manifest: (digest: string) => string, tarballName = TARBALL) => 
 
 test('bytes that match the manifest are accepted', digestsLocally, () => {
   const result = verify((digest) => `${digest}  ${TARBALL}\n`)
+  assert.equal(result.code, 0, result.out)
+  assert.match(result.out, /checksum verified/)
+})
+
+test('the checksum verifier treats the archive name and both local paths literally', digestsLocally, (t) => {
+  const tarballName = "Runner's release candidate.tar.gz"
+  const files = fixture((digest) => `${digest}  ${tarballName}\n`)
+  const directory = dirname(files.tarball)
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const tarball = join(directory, 'download "A".tar.gz')
+  const manifest = join(directory, 'checksums "A".txt')
+  renameSync(files.tarball, tarball)
+  renameSync(files.manifest, manifest)
+  const result = bash(verifyAgainstManifest({ tarballName, tarball, manifest }))
   assert.equal(result.code, 0, result.out)
   assert.match(result.out, /checksum verified/)
 })
@@ -158,7 +172,7 @@ const target = (overrides: Partial<UpgradeTarget> = {}): UpgradeTarget => ({
  */
 const guard = (current: string, wanted: string, { allowDowngrade = false } = {}) => {
   const payload = renderUpgradePayload(target({ identity: wanted, allowDowngrade }))
-  const fragment = payload.slice(payload.indexOf('live_is_newer() {'), payload.indexOf('WORK=$(mktemp -d)'))
+  const fragment = payload.slice(payload.indexOf('live_is_newer() {'), payload.indexOf('WORK=$(mktemp -d)', payload.indexOf('live_is_newer() {')))
   return bash(`TARGET="${wanted}"\nCURRENT="${current}"\nALLOW_DOWNGRADE="${allowDowngrade ? '1' : ''}"\n${fragment}\necho ok`)
 }
 
@@ -198,6 +212,21 @@ test('a host that is not serving is never newer, so an unhealthy one is repaired
   assert.match(guard('', '0.10.0').out, /ok/)
 })
 
+test('an enrolled release waits for the running version before deciding to downgrade', () => {
+  const payload = renderUpgradePayload(target({ requireServingVersion: true }))
+  const checks = payload.slice(payload.indexOf('CURRENT=$(probe_identity'), payload.indexOf('WORK=$(mktemp -d)', payload.indexOf('live_is_newer() {')))
+  for (const ready of [true, false]) {
+    const result = bash(`TARGET=0.10.0; ALLOW_DOWNGRADE=0; CURRENT=''; tries=0
+sleep() { tries=$((tries+1)); }
+probe_identity() { [[ ${ready} == true && $tries -gt 0 ]] && echo 0.11.0; }
+${checks}
+echo SWAPPING`)
+    assert.doesNotMatch(result.out, /SWAPPING/, 'missing identity permitted a release swap')
+    if (ready) assert.match(result.out, /refusing to downgrade/)
+    else assert.notEqual(result.code, 0)
+  }
+})
+
 test('the refusal is what --allow-downgrade lifts', () => {
   const forced = guard('0.10.0', '0.9.5', { allowDowngrade: true })
   assert.match(forced.out, /ok/)
@@ -232,7 +261,7 @@ test('the same rendered lines guard both install paths', () => {
     renderRunnerBoot({
       apiUrl: 'https://api.invalid/',
       otlpUrl: 'http://collector:4318',
-      binary: { tarballUrl: 'https://x/t.tar.gz', checksumUrl: 'https://x/t.tar.gz.sha256', tarballName: TARBALL, transport: 'https' },
+      binary: { identity: '0.10.0', tarballUrl: 'https://x/t.tar.gz', checksumUrl: 'https://x/t.tar.gz.sha256', tarballName: TARBALL, transport: 'https' },
       port: 3003,
       environment: {},
       platform: {
@@ -554,6 +583,7 @@ test('runner environment changes converge once and removal agrees with fresh boo
         otlpUrl: 'http://collector:4318',
         port: 3003,
         binary: {
+          identity: '0.10.0',
           tarballUrl: 'https://example.invalid/runner.tar.gz',
           checksumUrl: 'https://example.invalid/runner.tar.gz.sha256',
           tarballName: 'runner.tar.gz',

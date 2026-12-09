@@ -16,6 +16,7 @@ mod executions;
 mod images;
 mod info;
 mod metrics;
+mod mounts;
 mod network;
 mod options;
 mod registries;
@@ -34,6 +35,7 @@ pub use copy::JsCopyOptions;
 pub use domains::{JsDomain, JsDomainHandle, JsDomainList, JsDomainTarget};
 pub use exec::{
     JsExecResult, JsExecStderr, JsExecStdin, JsExecStdout, JsExecution, JsExecutionInfo,
+    JsSyncExecResult,
 };
 pub use executions::JsExecutions;
 pub use images::{
@@ -43,6 +45,7 @@ pub use info::{
     JsBoxInfo, JsBoxStateInfo, JsHealthState, JsHealthStatus, JsNetworkInfo, JsPublishedPort,
 };
 pub use metrics::{JsBoxMetrics, JsRuntimeMetrics};
+pub use mounts::{JsMountHandle, JsMountInfo, JsMountOptions};
 pub use network::{
     JsBoxConnection, JsBoxTunnel, JsNetworkHandle, JsSocketAddress, JsTunnelForwarder,
 };

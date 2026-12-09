@@ -5,8 +5,8 @@ use boxlite_shared::{
     ContainerAdvancedOptions as ProtoContainerAdvancedOptions,
     ContainerCapabilities as ProtoContainerCapabilities, ContainerClient,
     ContainerConfig as ProtoContainerConfig, ContainerDevice, ContainerInitErrorKind,
-    ContainerInitRequest, ContainerResources, DiskRootfs, LinuxOptions, MergedRootfs, MountOptions,
-    OverlayRootfs, RootfsInit, container_init_response,
+    ContainerInitRequest, ContainerInitResponse, ContainerResources, DiskRootfs, LinuxOptions,
+    MergedRootfs, MountOptions, OverlayRootfs, RootfsInit, container_init_response,
 };
 use tonic::transport::Channel;
 
@@ -112,24 +112,8 @@ impl From<ResolvedContainerSecurityConfig> for ContainerAdvancedConfig {
     }
 }
 
-/// Container service interface.
-pub struct ContainerInterface {
-    client: ContainerClient<Channel>,
-}
-
-impl ContainerInterface {
-    /// Create from a channel.
-    pub fn new(channel: Channel) -> Self {
-        Self {
-            client: ContainerClient::new(channel),
-        }
-    }
-
-    /// Create the container — rootfs, image config, mounts. Does **not** run
-    /// init; call [`Self::start`] for that. Creation and start are separate so
-    /// the host can attach to the main command in between. Returns the
-    /// container id on success.
-    pub async fn init(&mut self, config: ContainerInitConfig) -> BoxliteResult<String> {
+impl From<ContainerInitConfig> for ContainerInitRequest {
+    fn from(config: ContainerInitConfig) -> Self {
         let ContainerInitConfig {
             container_id,
             image,
@@ -174,22 +158,29 @@ impl ContainerInterface {
         let proto_mounts: Vec<BindMount> = mounts
             .into_iter()
             .map(|m| {
-                let (kind, subpath, record) = match m.payload {
+                let (kind, subpath, record, create_missing) = match m.payload {
                     crate::volumes::ContainerMountPayload::WholeDirectory => {
-                        (BindMountKind::WholeDirectory, String::new(), None)
+                        (BindMountKind::WholeDirectory, String::new(), None, false)
                     }
                     crate::volumes::ContainerMountPayload::SingleFile { file_name } => {
-                        (BindMountKind::SingleFile, file_name, None)
+                        (BindMountKind::SingleFile, file_name, None, false)
                     }
-                    crate::volumes::ContainerMountPayload::ManagedSubDirectory { sub_path } => {
-                        (BindMountKind::ManagedSubDirectory, sub_path, None)
-                    }
+                    crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+                        sub_path,
+                        create_missing,
+                    } => (
+                        BindMountKind::ManagedSubDirectory,
+                        sub_path,
+                        None,
+                        create_missing,
+                    ),
                     // The runtime mounts the directory as it mounts a whole
                     // directory; the guest records that mount under the key.
                     crate::volumes::ContainerMountPayload::RecordedDirectory { key, added } => (
                         BindMountKind::WholeDirectory,
                         String::new(),
                         Some((key, added)),
+                        false,
                     ),
                 };
                 BindMount {
@@ -205,6 +196,7 @@ impl ContainerInterface {
                         .map(|(key, _)| key.clone())
                         .unwrap_or_default(),
                     added: record.is_some_and(|(_, added)| added),
+                    create_missing,
                 }
             })
             .collect();
@@ -224,7 +216,7 @@ impl ContainerInterface {
             "Container configuration"
         );
 
-        let request = ContainerInitRequest {
+        Self {
             container_id: container_id.clone(),
             container_config: Some(proto_config),
             rootfs: Some(rootfs.into_proto()),
@@ -233,18 +225,46 @@ impl ContainerInterface {
             // Init's session id = container_id. The host declares it here so
             // `LiteBox::attach()` can address the main command with the same id
             // it sent, instead of both sides separately hard-coding it.
-            execution_id: container_id.clone(),
+            execution_id: container_id,
             devices,
             resources: Some(resources),
-        };
+        }
+    }
+}
 
+/// Container service interface.
+pub struct ContainerInterface {
+    client: ContainerClient<Channel>,
+}
+
+impl ContainerInterface {
+    /// Create from a channel.
+    pub fn new(channel: Channel) -> Self {
+        Self {
+            client: ContainerClient::new(channel),
+        }
+    }
+
+    /// Create the container without running init, returning its ID.
+    pub async fn init(
+        &mut self,
+        request: impl Into<ContainerInitRequest>,
+    ) -> BoxliteResult<String> {
+        let request = request.into();
+        let container_id = request.container_id.clone();
         let response = self
             .client
             .init(request)
             .await
             .map_err(map_container_init_status)?
             .into_inner();
+        Self::decode_init_response(&container_id, response)
+    }
 
+    pub(super) fn decode_init_response(
+        container_id: &str,
+        response: ContainerInitResponse,
+    ) -> BoxliteResult<String> {
         match response.result {
             Some(container_init_response::Result::Success(success)) => {
                 tracing::debug!(container_id = %success.container_id, "Container initialized");
@@ -392,7 +412,7 @@ impl ContainerInterface {
     }
 }
 
-fn map_container_init_status(status: tonic::Status) -> BoxliteError {
+pub(super) fn map_container_init_status(status: tonic::Status) -> BoxliteError {
     if status.code() == tonic::Code::InvalidArgument {
         return BoxliteError::InvalidArgument(status.message().to_owned());
     }
@@ -703,6 +723,7 @@ mod tests {
                     }),
                     mount(crate::volumes::ContainerMountPayload::ManagedSubDirectory {
                         sub_path: "team/backend".to_string(),
+                        create_missing: false,
                     }),
                 ],
                 ca_certs: Vec::new(),

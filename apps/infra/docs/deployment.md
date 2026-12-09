@@ -33,31 +33,21 @@ It defaults to a preview. Example: preview an open PR's merge result in `dev`:
 gh workflow run mdeploy-all.yml --ref main   -f stage=dev -f ref='#123' -f components=api+runner -f apply=false
 ```
 
-Replace `#123` with the intended PR, or use a full commit SHA. Review the resolved SHA, stage identity,
-artifact identities and complete resource diff. For a branch-contained SHA or release, reuse that ref with `apply=true`.
-For a PR, repeat `#123` and compare its newly resolved merge SHA with the preview before approving the Environment.
-A moved PR/base can change that merge SHA; a merge candidate outside the selected branch cannot be reapplied as a bare SHA.
+GitHub fixes the workflow commit at dispatch. All local action definitions, including nested composites, come from that checkout. Each job reads the pinned candidate from a separate directory.
 
-| Ref | Allowed stages | Artifact path |
+| Ref | Infrastructure and mstage declaration | Images and Runner |
 | --- | --- | --- |
-| Full SHA | `dev`, `stage` | Ensure commit images and runner build exist; the commit must belong to the selected workflow branch |
-| Open PR `#number` | `dev`, `stage` | Use the current open, mergeable PR's merge commit for images and runner build |
-| Stable `vX.Y.Z` tag | `stage` | Resolve to a commit on the selected branch; use commit images and runner build |
-| Published `vX.Y.Z` release | `dev`, `prod` | Version-qualified images and published runner release |
+| Empty or `HEAD` | Workflow commit | Build or reuse that commit |
+| Full SHA | Specified commit | Build or reuse that commit |
+| Open, mergeable PR into `main` | Merge SHA verified at resolve | Build or reuse that merge SHA |
+| Stable `vX.Y.Z` | Workflow commit | Import the published tag and commit’s verified digests |
 
-Dev/prod release dispatches run from `main`. Production accepts releases only. For a protected production apply:
+Dev and stage admit custom workflow branches for preview and apply. Prod verifies that the workflow runs from `main` and the stable tag's commit belongs to `main` before requesting production approval. Recheck the resolved SHA when starting a new run for a PR.
 
-```bash
-gh workflow run mdeploy-all.yml --ref main   -f stage=prod -f ref=vX.Y.Z -f components=api+runner -f apply=true -f confirm=true
-```
+The release manifest supplies the digests. API-only imports the API image and pins that same digest for the targeted API and CloudAppWorker services. A full deployment requires every image selected by its current declaration.
 
-Stage candidate dispatches may use a workflow branch and accept its full SHAs or open PR merge candidates.
-Stage also accepts stable tags as commit references: it resolves the tag once, then builds or reuses artifacts for that SHA.
-It does not require a GitHub Release or use its published Runner assets.
-Dev/prod published stable releases still run from `main`; RC inputs remain refused.
-Dev/prod import existing release images from GHCR; stage is an independent deployment target.
-Production requires a stable release on main and protected apply confirmation.
-Selections that include Runner also require its published tarball and checksum.
+For example, `v0.16.1` includes the API and Runner but predates the Secret Server image. A missing required image digest stops preview or apply before Backoffice can write mstage.
+
 Example stage preview after its prerequisites and artifacts are prepared:
 
 ```bash
@@ -65,11 +55,12 @@ gh workflow run mdeploy-all.yml --ref main -f stage=stage -f ref='<full-main-sha
 gh workflow run mdeploy-all.yml --ref main -f stage=stage -f ref='#123' -f components=api+runner -f apply=false
 ```
 
-Run a preview of the chosen ref first. On GCP, `components=api` deploys the API image and its existing API environment
-through a new Cloud Run revision; `components=runner` converges the binary and Runner environment through OS Policies.
+Run a preview of the chosen ref first. On GCP, `components=api` deploys the API image and environment
+to both the API and App Worker Cloud Run services; `components=runner` converges the binary and Runner environment through OS Policies.
 Both include the workload's required read grants and leave unrelated infrastructure outside the targets.
 The default `api+runner` retains full-stack deployment; AWS/SST supports only that selection for now.
 Individual selection requires existing workloads; Runner fleet changes require a full deployment.
+The first Cloud Apps deployment requires `api+runner` to create its worker and source-storage grants.
 Existing stage protection, configuration checks and per-stage queuing still apply; do not cancel a healthy apply to start another.
 
 Use the same public workflow for individual previews, after preparing the stage declaration:
@@ -80,7 +71,7 @@ gh workflow run mdeploy-all.yml --ref main -f stage=dev -f ref='<full-main-sha>'
 ```
 
 For environment changes alone, reuse the deployed component's ref; its existing env group remains the configuration source.
-The internal CLI receives `--components` from the workflow; no separate public deployment workflow is introduced.
+Single-component runs pass `--components api` or `--components runner` to the deployment CLI. Full deployments use the CLI default, including when selecting a historical infrastructure SHA. AWS rejects single-component requests before the Backoffice callback.
 
 Image releases are published to GHCR through [mbuild-release](../../../.github/workflows/mbuild-release.yml).
 Release deployment imports these existing images into the target stage's AR/ECR repository,
@@ -95,24 +86,25 @@ When the target Environment has required reviewers:
 
 | Path | Protected work | Approval rounds |
 | --- | --- | --- |
-| Commit or PR to dev/stage | Parallel per-artifact plan/build jobs, then a separate deploy job | 2 batches |
-| Published release to dev/prod | Verify release artifacts, import GHCR images and deploy in one job | 1 |
-| Stable tag to stage | Resolve as a commit and follow the commit path | 2 |
+| Commit or PR to dev/stage | Approve the selected builds, then approve the final deployment job | 2 |
+| Published release to any admitted stage | Verify release artifacts, prepare the environment, import and deploy in one job | 1 |
 
 Ref validation runs before either protected path.
 Both paths retain stage concurrency, image verification, scan policy, configuration fingerprint and protected-stage confirmation.
 The shared deployment action owns the apply checks; the shared image action also backs the reusable `mbuild` workflow.
 
-Commit image and Runner preparation run in separate matrix jobs, each checking only its selected artifact.
-Both jobs bind the target Environment; approve the preparation batch after both are awaiting review, then approve deployment separately.
-Approval covers jobs currently waiting: a queued or later job can require another review.
+1. **Approve the builds.** Image and Runner builds use separate jobs in the target Environment. When both are selected, wait for both to appear in **Review deployments** to approve them together.
+2. **Approve deployment.** After all selected builds succeed, the final job requests its own Environment approval. Once approved, it calls Backoffice to prepare mstage, then runs preview or apply.
+
+If a build fails or the final approval is rejected or cancelled, the mstage callback never runs. A stable tag uses one protected deployment job and one target Environment approval.
 
 The matrix permits two concurrent legs with separate artifact locks and keeps a successful sibling running when another fails.
 Deploy waits for the complete preparation matrix to succeed; commit routes do not depend on matrix output ordering.
 Rerunning a preparation leg repeats its checks and reuses existing artifacts.
 A failed import or build stops deployment.
 Apply is never automatically retried; inspect failed applies and any retained state lock before rerunning.
-The release pipeline's separate E2E workflow retains its own Environment gate.
+Release dev deployments keep the stage lock through cloud E2E. The result and both Environment approvals appear in the release run.
+Standalone dev/stage apply results go to dev Slack. Release and prod apply results go to #release. Each result links to the run.
 
 ### Caller attribution
 

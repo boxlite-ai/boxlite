@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { IsIn, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import { IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
 import { REPOSITORY_PREFIX } from '../../registry/dto/registry-credential.dto'
-import { credentialedRegistryHosts } from '../../registry/utils/registry-proxy.util'
+import { REGISTRY_HOSTNAME } from '../../registry/utils/registry-proxy.util'
 
 /**
  * A new registry login, in the box API's snake_case. The rules are the
@@ -14,7 +14,7 @@ import { credentialedRegistryHosts } from '../../registry/utils/registry-proxy.u
  * value, so no refusal repeats the password.
  */
 export class CreateRegistryDto {
-  @IsIn(credentialedRegistryHosts())
+  @Matches(REGISTRY_HOSTNAME, { message: 'registry_host must be a lowercase registry domain name' })
   registry_host: string
 
   @IsOptional()

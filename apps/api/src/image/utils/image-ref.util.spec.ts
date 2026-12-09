@@ -175,6 +175,16 @@ describe('image ref utilities', () => {
       )
     })
 
+    it('rejects a proxy repository name longer than the proxy can parse', () => {
+      const prefix = `${ORG}/registry.example.com/`
+      const repository = 'r'.repeat(255 - prefix.length)
+
+      expect(proxyRefOf(PROXY, ORG, parseImageRef(`registry.example.com/${repository}:v1`))).toBe(
+        `${PROXY}/${prefix}${repository}:v1`,
+      )
+      expect(() => proxyRefOf(PROXY, ORG, parseImageRef(`registry.example.com/${repository}r:v1`))).toThrow(/255/)
+    })
+
     it('reads a proxy ref back as the upstream ref it stands for', () => {
       const proxied = proxyRefOf(PROXY, ORG, parseImageRef('ghcr.io/acme/app:1.2'))
 

@@ -1,0 +1,576 @@
+//! Local App projects, source uploads and deployment plans.
+mod checkout;
+mod manifest;
+mod source;
+mod stream;
+
+use super::operations::{Deployment, Plan};
+use super::{Context, detailed_failure, failure, send};
+use anyhow::{Context as _, Result};
+use clap::{Args, Subcommand};
+use reqwest::RequestBuilder;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{self, IsTerminal, Read, Write},
+    path::Path,
+};
+
+use manifest::Diagnostics;
+use source::Source;
+pub(super) use stream::{events, follow};
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    /// Link this directory to a hosted App and initialize its manifest.
+    Init {
+        name: Option<String>,
+        /// Create the hosted App before linking this project.
+        #[arg(long, conflicts_with_all = ["pull", "clone"])]
+        create: bool,
+        /// Fetch the published manifest and back up the local one.
+        #[arg(long, conflicts_with = "no_agents_md")]
+        pull: bool,
+        /// Download the deployed source into a new project directory.
+        #[arg(long, conflicts_with_all = ["pull", "no_agents_md"])]
+        clone: bool,
+        /// Select a deployment number to clone.
+        #[arg(long, requires = "clone")]
+        deployment: Option<u64>,
+        /// Retrieve a particular published spec with --pull.
+        #[arg(long, requires = "pull")]
+        spec_version: Option<u64>,
+        /// Leave AGENTS.md untouched during project setup.
+        #[arg(long)]
+        no_agents_md: bool,
+    },
+    /// Upload, build and publish the current project.
+    Deploy(Deploy),
+}
+#[derive(Debug, Args, Default)]
+pub struct Apply {
+    /// Publish changes even when the platform has a newer spec version.
+    #[arg(long)]
+    force: bool,
+    /// Describe this change in the deployment history.
+    #[arg(short, long)]
+    message: Option<String>,
+    /// Use the same UUID when retrying a deployment (defaults to a fresh UUID).
+    #[arg(long)]
+    idempotency_key: Option<String>,
+}
+#[derive(Debug, Args, Default)]
+pub struct Deploy {
+    #[command(flatten)]
+    apply: Apply,
+    /// Validate this project without publishing it.
+    #[arg(long, conflicts_with_all = ["plan", "dry_run", "config_only", "request", "snapshot", "base_version", "detach", "force", "message", "idempotency_key"])]
+    check: bool,
+    /// Include platform checks when validating with --check.
+    #[arg(long, requires = "check")]
+    online: bool,
+    /// Show configuration changes and the source upload estimate.
+    #[arg(long, conflicts_with_all = ["dry_run", "config_only", "snapshot", "base_version", "detach", "message", "idempotency_key"])]
+    plan: bool,
+    /// Submit prepared REST JSON from a file or stdin (-), or plan it with --plan.
+    #[arg(long, conflicts_with_all = ["dry_run", "config_only", "snapshot", "base_version", "force", "message"])]
+    request: Option<String>,
+    /// Compare the local project with the environment without deploying.
+    #[arg(long,conflicts_with_all=["snapshot","base_version","idempotency_key","detach"])]
+    dry_run: bool,
+    /// Provision the manifest's resources without uploading code.
+    #[arg(long, conflicts_with = "snapshot")]
+    config_only: bool,
+    /// Use an existing source snapshot instead of uploading files.
+    #[arg(long)]
+    snapshot: Option<String>,
+    /// Specify the spec version this deployment was based on.
+    #[arg(long)]
+    base_version: Option<u64>,
+    /// Return as soon as the deployment is queued.
+    #[arg(long)]
+    detach: bool,
+    /// Show build and service log lines while following the deployment.
+    #[arg(short, long)]
+    verbose: bool,
+}
+impl Deploy {
+    pub(super) fn local_only(&self) -> bool {
+        self.check && !self.online
+    }
+}
+fn invalid(errors: &[Value], warnings: &[Value]) -> anyhow::Error {
+    let first = errors.first().cloned().unwrap_or_default();
+    let file = first["file"].as_str().unwrap_or("boxlite.toml");
+    let rule = first["rule"].as_str().unwrap_or("invalid_manifest");
+    let message = first["message"].as_str().unwrap_or("invalid project");
+    detailed_failure(
+        json!({"code":"invalid_manifest","message":format!("{} project error(s): {file}: {message} ({rule})",errors.len()),
+        "next":"fix the reported errors, then run boxlite app deploy --check","errors":errors,"warnings":warnings}),
+    )
+}
+
+fn read_manifest(dir: &Path, env: &str, d: &mut Diagnostics) -> Result<Option<Value>> {
+    match fs::read_to_string(dir.join("boxlite.toml")) {
+        Ok(text) => Ok(manifest::parse(&text, env, d)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            d.error(
+                "boxlite.toml",
+                "missing_manifest",
+                "boxlite.toml not found; run boxlite app init",
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+pub(super) fn manifest(env: &str) -> Result<Value> {
+    let mut diagnostics = Diagnostics::default();
+    let spec = read_manifest(Path::new("."), env, &mut diagnostics)?;
+    if !diagnostics.errors.is_empty() {
+        return Err(invalid(&diagnostics.errors, &diagnostics.warnings));
+    }
+    spec.context("empty App manifest")
+}
+struct Project {
+    spec: Value,
+    source: Source,
+    warnings: Vec<Value>,
+}
+impl Project {
+    fn read(ctx: &Context<'_>) -> Result<Self> {
+        let dir = Path::new(".");
+        let mut d = Diagnostics::default();
+        let spec = read_manifest(dir, &ctx.env, &mut d)?;
+        let mut source = Source::default();
+        if let Some(spec) = &spec
+            && d.errors.is_empty()
+        {
+            source = source::inventory(dir, spec, &mut d)?;
+        }
+        if !d.errors.is_empty() {
+            return Err(invalid(&d.errors, &d.warnings));
+        }
+        Ok(Self {
+            spec: spec.context("empty App manifest")?,
+            source,
+            warnings: d.warnings,
+        })
+    }
+    fn plan(&self, ctx: &Context<'_>, force: bool) -> Value {
+        let mut body = json!({"manifest":self.spec,"base_version":base_version(ctx),"migrations":self.source.migrations,"upload":{
+            "files":self.source.files.len(),"bytes":self.source.bytes,"warnings":self.warnings.iter().filter_map(|w|w["message"].as_str()).collect::<Vec<_>>() }});
+        if force {
+            body["force"] = json!(true);
+        }
+        body
+    }
+}
+fn base_version(ctx: &Context<'_>) -> u64 {
+    ctx.link.as_ref().map_or(0, |link| {
+        if ctx.env == link.env {
+            link.base_version
+        } else {
+            *link.base_versions.get(&ctx.env).unwrap_or(&0)
+        }
+    })
+}
+
+async fn response(builder: RequestBuilder) -> Result<Value> {
+    Ok(send(builder).await?.json().await?)
+}
+
+fn input(file: &str) -> Result<Vec<u8>> {
+    if file == "-" {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes)?;
+        Ok(bytes)
+    } else {
+        fs::read(file).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                failure(
+                    "not_found",
+                    format!("no such file: {file}"),
+                    "supply an existing file or - for stdin",
+                )
+            } else {
+                e.into()
+            }
+        })
+    }
+}
+fn json_input(file: &str) -> Result<Value> {
+    serde_json::from_slice(&input(file)?).context("expected JSON in the request file")
+}
+
+async fn start(ctx: &Context<'_>, files: Value) -> Result<Value> {
+    anyhow::ensure!(
+        files.is_array(),
+        "upload manifest must contain an array of files"
+    );
+    response(
+        ctx.api()
+            .await?
+            .create_upload(ctx.app()?)?
+            .json(&json!({"manifest":files})),
+    )
+    .await
+}
+
+async fn put(ctx: &Context<'_>, id: &str, digest: &str, bytes: Vec<u8>) -> Result<Value> {
+    anyhow::ensure!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "expected a SHA-256 from upload start"
+    );
+    response(
+        ctx.api()
+            .await?
+            .put_upload_file(ctx.app()?, id, digest)?
+            .header("content-type", "application/octet-stream")
+            .body(bytes),
+    )
+    .await
+}
+
+async fn complete(ctx: &Context<'_>, id: &str) -> Result<Value> {
+    response(
+        ctx.api()
+            .await?
+            .complete_upload(ctx.app()?, id)?
+            .json(&json!({})),
+    )
+    .await
+}
+
+async fn snapshot(ctx: &Context<'_>, project: &Project) -> Result<String> {
+    let started = start(ctx, json!(project.source.files)).await?;
+    let id = started["upload_id"]
+        .as_str()
+        .context("platform did not return an upload ID")?;
+    let files: HashMap<_, _> = project
+        .source
+        .files
+        .iter()
+        .map(|f| (&*f.sha256, &*f.path))
+        .collect();
+    let missing = started["missing"]
+        .as_array()
+        .context("upload response is missing the digest list")?;
+    for digest in missing {
+        let digest = digest.as_str().context("invalid upload digest")?;
+        let path = files
+            .get(digest)
+            .context("platform requested a file outside this upload")?;
+        put(ctx, id, digest, fs::read(path)?).await?;
+    }
+    complete(ctx, id).await?["snapshot_id"]
+        .as_str()
+        .map(str::to_owned)
+        .context("platform did not return a source snapshot")
+}
+
+async fn compare(ctx: &Context<'_>, project: &Project) -> Result<Value> {
+    let reply = start(ctx, json!(project.source.files)).await?;
+    let missing: HashSet<_> = reply["missing"]
+        .as_array()
+        .context("missing upload digest list")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut distinct = HashSet::new();
+    let mut count = 0;
+    let mut bytes = 0;
+    for f in &project.source.files {
+        if missing.contains(f.sha256.as_str()) {
+            count += 1;
+            if distinct.insert(&f.sha256) {
+                bytes += f.size;
+            }
+        }
+    }
+    Ok(
+        json!({"files":project.source.files.len(),"bytes":project.source.bytes,"new_files":count,"new_bytes":bytes}),
+    )
+}
+async fn plan(ctx: &Context<'_>, project: &Project, force: bool) -> Result<Value> {
+    let mut plan: Plan = send(
+        ctx.api()
+            .await?
+            .plan_deployment(ctx.app()?, &ctx.env)?
+            .json(&project.plan(ctx, force)),
+    )
+    .await?
+    .json()
+    .await?;
+    let mut warnings = project.warnings.clone();
+    warnings.append(&mut plan.warnings);
+    if !plan.errors.is_empty() {
+        return Err(invalid(&plan.errors, &warnings));
+    }
+    if !force && plan.stale {
+        return Err(detailed_failure(
+            json!({"code":"stale_base","message":"the environment changed after this project was linked",
+        "next":"run boxlite app init --pull to merge the online changes before deploying","base_version":base_version(ctx),"latest_version":plan.latest_version,"changes":plan.changes}),
+        ));
+    }
+    plan.warnings = warnings;
+    let mut plan = serde_json::to_value(plan)?;
+    plan["app"] = json!(ctx.app()?);
+    plan["environment"] = json!(ctx.env);
+    plan["base_version"] = json!(base_version(ctx));
+    Ok(plan)
+}
+async fn queue(ctx: &Context<'_>, body: &Value, key: Option<String>) -> Result<Deployment> {
+    let key = key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    Ok(send(
+        ctx.api()
+            .await?
+            .submit_deployment(ctx.app()?, &ctx.env)?
+            .header("idempotency-key", key)
+            .json(body),
+    )
+    .await?
+    .json()
+    .await?)
+}
+pub(super) fn diagnostic_project(ctx: &Context<'_>) -> Result<(Vec<Value>, Vec<Value>)> {
+    let project = Project::read(ctx)?;
+    Ok((project.warnings, project.source.migrations))
+}
+fn widens_access(changes: &[Value]) -> bool {
+    changes
+        .iter()
+        .any(|c| c["kind"] != "online_only" && c["path"] == "access" && c["to"] == "public")
+}
+async fn public_change(ctx: &Context<'_>, body: &Value) -> Result<bool> {
+    if ctx.yes {
+        return Ok(false);
+    }
+    let public = if let Some(toml) = body["manifest"].as_str() {
+        manifest::parse(toml, &ctx.env, &mut Diagnostics::default())
+            .is_some_and(|spec| spec["access"] == "public")
+    } else {
+        body["manifest"]["access"] == "public"
+    };
+    if !public {
+        return Ok(false);
+    }
+    let plan = response(
+        ctx.api()
+            .await?
+            .plan_deployment(ctx.app()?, &ctx.env)?
+            .json(body),
+    )
+    .await?;
+    Ok(plan["changes"]
+        .as_array()
+        .is_some_and(|changes| widens_access(changes)))
+}
+fn confirm(ctx: &Context<'_>, public: bool) -> Result<bool> {
+    if ctx.yes {
+        return Ok(true);
+    }
+    let action = if public {
+        "make the App publicly accessible"
+    } else {
+        "apply configuration"
+    };
+    if ctx.json || !io::stdin().is_terminal() {
+        return Err(failure(
+            "confirmation_required",
+            format!("confirmation required to {action}"),
+            "rerun the same command with --yes",
+        ));
+    }
+    eprint!("{action} for {}/{}? [y/N] ", ctx.app()?, ctx.env);
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+async fn deploy(ctx: &Context<'_>, opts: Deploy) -> Result<()> {
+    let project = Project::read(ctx)?;
+    if opts.dry_run {
+        let mut result = plan(ctx, &project, opts.apply.force).await?;
+        result["dry_run"] = json!(true);
+        if !opts.config_only {
+            result["upload"] = compare(ctx, &project).await?;
+        }
+        return ctx.print(&result);
+    }
+    let version = opts.base_version.unwrap_or_else(|| base_version(ctx));
+    let mut body = json!({"manifest":project.spec,"migrations":project.source.migrations,"base_version":version});
+    if opts.config_only {
+        let plan = plan(ctx, &project, opts.apply.force).await?;
+        let changes: Vec<_> = plan["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["kind"] != "online_only")
+            .collect();
+        if changes.is_empty() {
+            return ctx.print(&json!({"applied":false,"changes":[]}));
+        }
+        if !confirm(
+            ctx,
+            plan["changes"].as_array().is_some_and(|c| widens_access(c)),
+        )? {
+            return Ok(());
+        }
+        body["kind"] = json!("apply");
+        let mut paths = Vec::new();
+        for change in changes {
+            if let Some(root) = change["path"].as_str().and_then(|p| p.split('.').next())
+                && !paths.contains(&root)
+            {
+                paths.push(root);
+            }
+        }
+        body["message"] = json!(format!("Apply {}", paths.join(", ")));
+    } else {
+        if public_change(ctx, &body).await? && !confirm(ctx, true)? {
+            return Ok(());
+        }
+        body["kind"] = json!("deploy");
+        body["snapshot_id"] = json!(match opts.snapshot {
+            Some(id) => id,
+            None => snapshot(ctx, &project).await?,
+        });
+    }
+    if let Some(m) = opts.apply.message {
+        body["message"] = json!(m);
+    }
+    if opts.apply.force {
+        body["force"] = json!(true);
+    }
+    let queued = queue(ctx, &body, opts.apply.idempotency_key).await?;
+    if opts.detach {
+        return ctx.print(&json!(queued));
+    }
+    let number = queued.number;
+    if !ctx.json {
+        println!("Deployment #{number} started");
+    }
+    if let Some(mut finished) = follow(ctx, number, opts.verbose).await? {
+        if opts.config_only {
+            finished["applied"] = json!(true);
+            finished["serving"] = if finished["status"] == "live" {
+                match response(ctx.api().await?.get_environment(ctx.app()?, &ctx.env)?).await {
+                    Ok(env) => json!(!env["live_deployment"]["release"].is_null()),
+                    Err(_) => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+        } else {
+            if finished["status"] == "live"
+                && finished["build_warnings"].is_null()
+                && let Ok(details) = response(ctx.api().await?.get_deployment(
+                    ctx.app()?,
+                    &ctx.env,
+                    number,
+                )?)
+                .await
+            {
+                finished["build_warnings"] = details["build_warnings"].clone();
+            }
+            if finished["build_warnings"].is_null() {
+                finished["build_warnings"] = json!([]);
+            }
+        }
+        ctx.print(&finished)?;
+    }
+    Ok(())
+}
+
+pub async fn execute(cmd: ProjectCommand, ctx: &Context<'_>) -> Result<()> {
+    match cmd {
+        ProjectCommand::Init {
+            name,
+            create,
+            pull,
+            spec_version,
+            no_agents_md,
+            clone,
+            deployment,
+        } => {
+            if clone {
+                checkout::clone(ctx, name.as_deref(), deployment).await
+            } else if pull {
+                checkout::pull(ctx, name.as_deref(), spec_version).await
+            } else {
+                checkout::init(ctx, name.as_deref(), create, !no_agents_md).await
+            }
+        }
+        ProjectCommand::Deploy(opts) if opts.check => {
+            let online = opts.online;
+            let checked = Project::read(ctx)?;
+            let mut warnings = checked.warnings.clone();
+            if online {
+                let plan = response(
+                    ctx.api()
+                        .await?
+                        .plan_deployment(ctx.app()?, &ctx.env)?
+                        .json(&checked.plan(ctx, false)),
+                )
+                .await?;
+                warnings.extend(plan["warnings"].as_array().into_iter().flatten().cloned());
+                if let Some(errors) = plan["errors"].as_array().filter(|v| !v.is_empty()) {
+                    return Err(invalid(errors, &warnings));
+                }
+            }
+            ctx.print(&json!({"ok":true,"errors":[],"warnings":warnings}))
+        }
+        ProjectCommand::Deploy(opts) if opts.plan => {
+            let force = opts.apply.force;
+            if let Some(file) = opts.request {
+                let body = json_input(&file)?;
+                anyhow::ensure!(
+                    body.get("manifest").is_some(),
+                    "a plan request must contain a manifest"
+                );
+                return ctx.print(
+                    &response(
+                        ctx.api()
+                            .await?
+                            .plan_deployment(ctx.app()?, &ctx.env)?
+                            .json(&body),
+                    )
+                    .await?,
+                );
+            }
+            let project = Project::read(ctx)?;
+            let mut plan = plan(ctx, &project, force).await?;
+            plan["code"] = compare(ctx, &project).await?;
+            plan["upload"] =
+                json!({"files":project.source.files.len(),"bytes":project.source.bytes});
+            ctx.print(&plan)
+        }
+        ProjectCommand::Deploy(Deploy {
+            request: Some(file),
+            apply,
+            ..
+        }) => {
+            let idempotency_key = apply.idempotency_key;
+            let body = json_input(&file)?;
+            anyhow::ensure!(
+                matches!(body["kind"].as_str(), Some("deploy" | "apply"))
+                    && body.get("manifest").is_some(),
+                "provide a deploy or apply request with its manifest"
+            );
+            let public = public_change(ctx, &body).await?;
+            if (body["kind"] == "apply" || public) && !confirm(ctx, public)? {
+                return Ok(());
+            }
+            ctx.print(&json!(queue(ctx, &body, idempotency_key).await?))
+        }
+        ProjectCommand::Deploy(opts) => deploy(ctx, opts).await,
+    }
+}

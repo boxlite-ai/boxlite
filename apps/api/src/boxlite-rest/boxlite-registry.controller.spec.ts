@@ -118,8 +118,12 @@ describe('BoxliteRegistryController', () => {
       expect(await refusals({ ...BODY, repository_prefix: undefined })).toEqual([])
     })
 
+    it('accepts credentials for a custom registry hostname', async () => {
+      expect(await refusals({ ...BODY, registry_host: 'registry.example.com' })).toEqual([])
+    })
+
     it.each([
-      ['a registry no login is taken for', { registry_host: 'registry.example.com' }, 'registry_host'],
+      ['a URL in place of a registry hostname', { registry_host: 'https://registry.example.com' }, 'registry_host'],
       ['a prefix that is not whole path segments', { repository_prefix: 'acme' }, 'repository_prefix'],
       ['no username', { username: '' }, 'username'],
       ['no password', { password: '' }, 'password'],

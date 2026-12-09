@@ -13,6 +13,7 @@ import { RunnerAdapter, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './ru
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 import { memoryGiBOf } from '../utils/memory-allocation'
+import { toRunnerVolumes } from '../utils/runner-volume-mount-options'
 import { Job } from '../entities/job.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { JobType } from '../enums/job-type.enum'
@@ -21,7 +22,7 @@ import { ResourceType } from '../enums/resource-type.enum'
 import { JobService } from '../services/job.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerState } from '../enums/runner-state.enum'
-import { boxVolumeForDispatch } from '../utils/box-volume.util'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 /**
  * RunnerAdapterV2 implements RunnerAdapter for v2 runners.
@@ -64,6 +65,12 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     const fresh = report?.state === RunnerState.READY && age >= 0 && age <= 60_000
     return {
       nestedVirtualizationEnabled: fresh && report.nestedVirtualizationEnabled === true,
+      // The report row is the v2 healthcheck projection. Requiring freshness
+      // prevents a runner that stopped advertising mount options from staying
+      // eligible through a stale capability, while preserving "unknown" as
+      // retryable rather than collapsing it into explicit non-support.
+      capabilities: fresh ? (report.capabilities ?? []) : [],
+      capabilitiesKnown: fresh,
     }
   }
 
@@ -169,6 +176,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     throw error
   }
 
+  @WithInstrumentation('box.runner_create_dispatch')
   async createBox(
     box: Box,
     image: string,
@@ -207,7 +215,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       workingDir: box.workingDir,
       entrypoint: box.entrypoint,
       cmd: box.cmd,
-      volumes: box.volumes?.map(boxVolumeForDispatch),
+      volumes: toRunnerVolumes(box.volumes),
       secrets: box.secrets?.map((secret) => ({
         name: secret.name,
         ...(!enabled ? { value: secret.value } : {}),

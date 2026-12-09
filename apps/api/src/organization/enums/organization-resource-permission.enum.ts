@@ -25,15 +25,6 @@ export enum OrganizationResourcePermission {
   WRITE_VOLUMES = 'write:volumes',
   DELETE_VOLUMES = 'delete:volumes',
 
-  // regions
-  WRITE_REGIONS = 'write:regions',
-  DELETE_REGIONS = 'delete:regions',
-
-  // runners
-  READ_RUNNERS = 'read:runners',
-  WRITE_RUNNERS = 'write:runners',
-  DELETE_RUNNERS = 'delete:runners',
-
   // audit
   READ_AUDIT_LOGS = 'read:audit_logs',
 
@@ -54,4 +45,34 @@ export enum OrganizationResourcePermission {
   // Tenant membership, invitations and key revocation; appended to match the database enums.
   READ_MEMBERS = 'read:members',
   WRITE_MEMBERS = 'write:members',
+  READ_APPS = 'read:apps',
+  WRITE_APPS = 'write:apps',
+  DELETE_APPS = 'delete:apps',
+  WRITE_SECRETS = 'write:secrets',
+  READ_SECRETS = 'read:secrets',
+}
+
+const currentPermissions = new Set<string>(Object.values(OrganizationResourcePermission))
+
+export function isCurrentResourcePermission(value: string): value is OrganizationResourcePermission {
+  return currentPermissions.has(value)
+}
+
+// During a rolling deployment the database can still contain older enum labels.
+export const resourcePermissionColumnTransformer = {
+  from: (permissions: string[] | null) => permissions?.filter(isCurrentResourcePermission) ?? permissions,
+  to: (permissions: OrganizationResourcePermission[]) => permissions,
+}
+
+export const APP_HOSTING_PERMISSIONS = [
+  OrganizationResourcePermission.READ_APPS,
+  OrganizationResourcePermission.WRITE_APPS,
+  OrganizationResourcePermission.DELETE_APPS,
+]
+
+export function organizationAllowsPermission(
+  permission: OrganizationResourcePermission,
+  enabled: OrganizationResourcePermission[] = [],
+): boolean {
+  return !APP_HOSTING_PERMISSIONS.includes(permission) || enabled.includes(permission)
 }

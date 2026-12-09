@@ -125,6 +125,51 @@ others continue to provide protection.
 | Privilege dropping | Run as unprivileged uid/gid |
 | cgroups v2 | Limit CPU, memory, PIDs |
 
+Linux seccomp profiles are allowlists, so any syscall used by the VMM must be
+listed explicitly. The x86_64 profiles allow every syscall the virtio-fs
+passthrough issues for guest requests, from `renameat2`, `mknodat` and `syncfs`
+to `utimensat`, `fchownat` and `fallocate`; trapping one of them kills the VMM.
+ACCESS uses `faccessat2` with `AT_EACCESS` and only read, write and execute mode
+bits. `tests/seccomp_virtio_fs.rs` checks successful access and rejected arguments
+under the x86_64 filter, alongside the other syscall admission probes. The ARM64
+probe covers `renameat2` and `mknodat`; ARM64 hardware coverage is unverified.
+ARM64 profiles omit `syncfs`: native virtio-fs is x86_64-only, and libkrun does
+not dispatch SYNCFS.
+
+##### No-fork Linux spawn and atomic cgroup placement
+
+On Linux (`x86_64` and `aarch64`) with a Bubblewrap-only sandbox (or
+unsandboxed direct spawn), `ShimSpawner` spawns via raw
+`clone3(CLONE_VM | CLONE_VFORK | CLONE_INTO_CGROUP)` on a 64 KiB heap-allocated
+child stack and raw syscalls (`src/boxlite/src/vmm/controller/linux_spawn.rs`),
+avoiding `fork()` page-table duplication, `mmap_lock` contention, and TLB
+shootdowns under concurrent box startup. The spawn path introduces no symbols
+newer than `GLIBC_2.28` (matching the `manylinux_2_28` distribution floor, with
+zero `posix_spawn`, `close_range`, or `clone3` libc symbol dependencies).
+
+Kernel and cgroup behavior by case:
+
+- **Linux 5.7+ with writable cgroup v2**: `clone3` sets `CLONE_INTO_CGROUP` so
+  the child joins the box cgroup v2 directory atomically at clone time,
+  preventing `bwrap --unshare-pid` descendants from escaping the cgroup.
+- **Linux 5.3–5.6**: without a cgroup, `clone3(CLONE_VM | CLONE_VFORK)` runs
+  directly; with a cgroup, `CLONE_INTO_CGROUP` fails with `E2BIG` (or `ENOSYS`
+  on kernels older than 5.3) and falls back seamlessly to
+  `std::process::Command`, preserving `pre_exec` cgroup migration.
+- **Resource-limit exhaustion vs. best-effort cgroup degradation**: when
+  `pids.max` or memory limits cause `clone3` to fail with `EAGAIN` or `ENOMEM`,
+  spawn fails hard and never strips `CLONE_INTO_CGROUP` or retries without
+  cgroup containment. By contrast, when the cgroup directory cannot be opened
+  or is read-only, undelegated, or not a cgroup v2 directory (`EBADF`,
+  `EACCES`, `EROFS`, `ENODEV`, `EOPNOTSUPP`, `ENOENT`, `EINVAL`, `EPERM`),
+  spawn follows the runtime's best-effort cgroup policy and retries
+  `clone3(CLONE_VM | CLONE_VFORK)` without `CLONE_INTO_CGROUP` while logging a
+  warning.
+- **Other fallbacks**: seccomp-blocked `clone3` (`ENOSYS`/`EPERM`),
+  non-`x86_64`/`aarch64` architectures, and custom composite sandboxes fall
+  back seamlessly to `std::process::Command`. The public `Jail::command()`
+  contract and its `pre_exec` hook remain unchanged for direct callers.
+
 #### macOS Implementation
 
 | Mechanism | Purpose |
@@ -165,6 +210,8 @@ during upgrades, and reduces macOS per-inode code-signature validation overhead.
 | Memory | RLIMIT_AS | Prevent OOM |
 | CPU time | RLIMIT_CPU | Prevent CPU monopolization |
 
+At startup, the jailer sets both `RLIMIT_NOFILE` limits to `ResourceLimits.max_open_files` (default `65536` for virtio-fs inode FDs), clamped to the host process's inherited `rlim_max` when finite so constrained hosts and macOS do not fail with `EPERM`. Inside the guest, container `init` and `exec` processes (both TTY and non-TTY) set `RLIMIT_NOFILE` to `1048576` / `1048576`.
+
 At startup, the jailer sets both `RLIMIT_FSIZE` limits to the configured
 `ResourceLimits.max_file_size` in bytes. If the setting is absent, the shim
 inherits both limits from the host launcher.
@@ -176,13 +223,20 @@ that limit.
 
 ### Layer 4: Environment Sanitization
 
-**Mechanism**: Clear environment variables, close inherited FDs
+**Mechanism**: Clear environment variables, close inherited FDs, reset `SIGPIPE`, write `shim.pid`
 
 | Operation | Purpose |
 |-----------|---------|
-| Close FDs > 2 | Prevent leaking credentials, sockets |
+| Close FDs > 2 | Prevent leaking credentials, sockets (preserving explicit FDs such as watchdog FD 3) |
+| Reset `SIGPIPE` | Restore `SIG_DFL` before `execve` |
+| Write `shim.pid` | Record `<pid>`, `<start_time>`, and `services-mux-v1` before parent spawn returns |
 | Clear environment | Prevent leaking API keys, secrets |
 | Allowlist env vars | Keep only necessary vars (PATH, RUST_LOG) |
+
+On Linux, the no-fork `clone3` path performs `rlimit` enforcement (`prlimit64`),
+`shim.pid` creation, collision-safe low-FD remapping, extra-FD cleanup,
+session/process-group setup (`setsid` when detached, `setpgid` when attached),
+and `SIGPIPE` reset before `execve` without mutating the parent process.
 
 ## Platform Comparison
 

@@ -8,8 +8,11 @@ import { HttpStatus, RequestTimeoutException } from '@nestjs/common'
 import { BoxProgressPhase } from '../enums/box-progress-phase.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
+import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxStateWaiterService } from './box-state-waiter.service'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
+import { NotificationService } from '../../notification/services/notification.service'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
 
 function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => Promise<any>) {
   const subscriber = new EventEmitter() as any
@@ -38,9 +41,39 @@ describe('BoxStateWaiterService', () => {
     ])
   })
 
+  it('reuses the create snapshot while preserving the post-subscription fresh read', async () => {
+    const { waiter, subscriber, boxService } = makeWaiter()
+    const initial = { id: 'box-1', state: BoxState.CREATING }
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
+
+    subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
+    await expect(pending).resolves.toEqual({ id: 'box-1', state: BoxState.STARTED })
+  })
+
+  it('serves a create snapshot that already sits at the target through the fresh read', async () => {
+    const fresh = { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
+    const { waiter, subscriber, boxService } = makeWaiter()
+    boxService.findOneByIdOrName.mockResolvedValue(fresh)
+    const onReached = jest.fn()
+
+    const box = await waiter.waitForStarted('box-1', 'org-1', 30, onReached, {
+      id: 'box-1',
+      state: BoxState.STARTED,
+    })
+
+    expect(box).toBe(fresh)
+    expect(onReached).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(subscriber.subscribe).not.toHaveBeenCalled()
+  })
+
   it('returns the failed Box identity and a stable error code', async () => {
-    const { waiter } = makeWaiter(BoxState.ERROR)
-    ;(waiter as any).boxService.findOneByIdOrName.mockResolvedValue({
+    const { waiter, boxService } = makeWaiter(BoxState.ERROR)
+    boxService.findOneByIdOrName.mockResolvedValue({
       id: 'box-1',
       state: BoxState.ERROR,
       errorReason: 'runner has not declared filestore',
@@ -48,11 +81,72 @@ describe('BoxStateWaiterService', () => {
 
     const error = await waiter.waitForStarted('box-1', 'org-1', 1).catch((failure) => failure)
 
+    expect(error).toBeInstanceOf(BoxReadinessError)
+    expect(error.getStatus()).toBe(400)
     expect(error.getResponse()).toMatchObject({
       message: 'Box state transition failed: runner has not declared filestore',
       code: 'BOX_STATE_TRANSITION_FAILED',
       boxId: 'box-1',
     })
+  })
+
+  it.each(['state', 'desired state'])('observes the %s notification before dashboard enrichment', async (kind) => {
+    const { waiter, subscriber } = makeWaiter()
+    const onStarted = jest.fn()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 5, onStarted)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    let release!: () => void
+    const metadata = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const box = { id: 'box-1', state: BoxState.STARTED } as never
+    const emitter = { emitBoxStateUpdated: jest.fn(), emitBoxDesiredStateUpdated: jest.fn() }
+    const notifications = new NotificationService(
+      emitter as never,
+      {} as never,
+      {
+        toBoxDto: async () => {
+          await metadata
+          return { lastActivityAt: 'enriched' }
+        },
+      } as never,
+      { publish: async (channel: string, message: string) => subscriber.emit('message', channel, message) } as never,
+    )
+    const dispatch =
+      kind === 'state'
+        ? notifications.handleBoxStateUpdated({ box, oldState: BoxState.STARTING, newState: BoxState.STARTED })
+        : notifications.handleBoxDesiredStateUpdated({
+            box,
+            oldDesiredState: BoxDesiredState.STOPPED,
+            newDesiredState: BoxDesiredState.STARTED,
+          })
+    const notify = kind === 'state' ? emitter.emitBoxStateUpdated : emitter.emitBoxDesiredStateUpdated
+    try {
+      expect(onStarted).toHaveBeenCalledTimes(1)
+      expect(notify).not.toHaveBeenCalled()
+    } finally {
+      release()
+      await dispatch
+      await pending
+    }
+    expect(notify.mock.calls[0][0]).toEqual({ lastActivityAt: 'enriched' })
+  })
+
+  it('waits through checkpoint import and the stopped state until the Box starts', async () => {
+    const { waiter, subscriber, boxService } = makeWaiter(BoxState.RESTORING)
+    const started = jest.fn()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 5).then(started)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    const emit = (state: BoxState) =>
+      subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state } }))
+    emit(BoxState.STOPPED)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(boxService.toBoxDto).not.toHaveBeenCalled()
+    emit(BoxState.STARTED)
+    await pending
+    expect(started).toHaveBeenCalledWith({ id: 'box-1', state: BoxState.STARTED })
   })
 
   it('rejects instead of returning a non-target state on timeout', async () => {

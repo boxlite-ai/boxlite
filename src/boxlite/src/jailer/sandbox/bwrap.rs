@@ -3,9 +3,10 @@
 //! Implements the [`Sandbox`] trait using bubblewrap (bwrap) for
 //! namespace isolation, bind mounts, and environment sanitization.
 
-use super::{Sandbox, SandboxContext};
+use super::{PathAccess, Sandbox, SandboxContext};
 use crate::jailer::{bwrap, cgroup};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Linux sandbox using bubblewrap for namespace isolation.
@@ -59,15 +60,56 @@ impl Sandbox for BwrapSandbox {
         Ok(())
     }
 
+    fn name(&self) -> &'static str {
+        "bwrap"
+    }
+
     fn apply(&self, ctx: &SandboxContext, cmd: &mut Command) {
-        let binary = cmd.get_program().to_owned();
+        self.wrap_command(ctx, cmd);
+
+        // Add cgroup join as a pre_exec hook (async-signal-safe).
+        if let Some(cgroup_procs) = cgroup::build_cgroup_procs_path(ctx.id) {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = cgroup::add_self_to_cgroup_raw(&cgroup_procs);
+                    Ok(())
+                });
+            }
+        }
+    }
+}
+
+impl BwrapSandbox {
+    pub(crate) fn wrap_command(&self, ctx: &SandboxContext, cmd: &mut Command) {
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         let shim_plan =
-            crate::jailer::shim_cache::plan_bwrap_shim_mounts(std::path::Path::new(&binary));
+            crate::jailer::shim_cache::plan_bwrap_shim_mounts(Path::new(cmd.get_program()));
+        let bwrap_cmd = self.build_bwrap_command_with_plan(ctx, &shim_plan);
 
+        // Replace the command with bwrap-wrapped version.
+        *cmd = bwrap_cmd.build(&shim_plan.executable, &args);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_bwrap_command(
+        &self,
+        ctx: &SandboxContext,
+        cmd: &Command,
+    ) -> bwrap::BwrapCommand {
+        let shim_plan =
+            crate::jailer::shim_cache::plan_bwrap_shim_mounts(Path::new(cmd.get_program()));
+        self.build_bwrap_command_with_plan(ctx, &shim_plan)
+    }
+
+    fn build_bwrap_command_with_plan(
+        &self,
+        ctx: &SandboxContext,
+        shim_plan: &crate::jailer::shim_cache::BwrapShimMountPlan,
+    ) -> bwrap::BwrapCommand {
         let mut bwrap_cmd = bwrap::BwrapCommand::new();
 
         // =====================================================================
@@ -86,12 +128,23 @@ impl Sandbox for BwrapSandbox {
         // =====================================================================
         // System directories (read-only)
         // =====================================================================
-        bwrap_cmd
-            .ro_bind_if_exists("/usr", "/usr")
-            .ro_bind_if_exists("/lib", "/lib")
-            .ro_bind_if_exists("/lib64", "/lib64")
-            .ro_bind_if_exists("/bin", "/bin")
-            .ro_bind_if_exists("/sbin", "/sbin")
+        let paths: Vec<_> = ctx.writable_paths().chain(ctx.readonly_paths()).collect();
+        let resolved_paths: Vec<Option<PathBuf>> =
+            paths.iter().map(|pa| pa.path.canonicalize().ok()).collect();
+        let extra_destinations: Vec<(&Path, Option<&Path>)> = paths
+            .iter()
+            .zip(&resolved_paths)
+            .map(|(pa, resolved)| (pa.path.as_path(), resolved.as_deref()))
+            .chain(
+                shim_plan
+                    .ro_binds
+                    .iter()
+                    .map(|(_, dest)| (dest.as_path(), None)),
+            )
+            .collect();
+        bwrap_cmd.with_system_dirs_resolved(&extra_destinations);
+
+        if ctx.network_enabled {
             // DNS resolver config: gvproxy runs in this shim. It forwards the
             // guest's DNS queries to the host resolver, and it re-resolves
             // every `allow_net` hostname at connect time to decide where to
@@ -100,30 +153,34 @@ impl Sandbox for BwrapSandbox {
             // and allow-listed hosts neither resolve nor connect — the
             // allowlist silently blocks everything whenever the jailer is
             // enabled (#645).
-            .ro_bind_if_exists("/etc/resolv.conf", "/etc/resolv.conf")
-            .ro_bind_if_exists("/etc/hosts", "/etc/hosts")
-            .ro_bind_if_exists("/etc/nsswitch.conf", "/etc/nsswitch.conf");
+            bwrap_cmd
+                .ro_bind_if_exists("/etc/resolv.conf", "/etc/resolv.conf")
+                .ro_bind_if_exists("/etc/hosts", "/etc/hosts")
+                .ro_bind_if_exists("/etc/nsswitch.conf", "/etc/nsswitch.conf");
+        }
 
         // =====================================================================
         // Devices and special mounts
         // =====================================================================
         bwrap_cmd
             .with_dev()
-            .dev_bind_if_exists("/dev/kvm", "/dev/kvm")
-            .dev_bind_if_exists("/dev/net/tun", "/dev/net/tun")
-            .with_proc()
-            .tmpfs("/tmp");
+            .dev_bind_if_exists("/dev/kvm", "/dev/kvm");
+        if ctx.network_enabled {
+            bwrap_cmd.dev_bind_if_exists("/dev/net/tun", "/dev/net/tun");
+        }
+        bwrap_cmd.with_proc().tmpfs("/tmp");
 
         // =====================================================================
         // Bind all pre-computed paths (system dirs + user volumes)
         // =====================================================================
-        for pa in ctx.writable_paths() {
-            bwrap_cmd.bind(&pa.path, &pa.path);
-            tracing::debug!(path = %pa.path.display(), "bwrap: bind (rw)");
-        }
-        for pa in ctx.readonly_paths() {
-            bwrap_cmd.ro_bind(&pa.path, &pa.path);
-            tracing::debug!(path = %pa.path.display(), "bwrap: ro-bind");
+        for pa in bind_mounts_resolved(&paths, &resolved_paths) {
+            if pa.writable {
+                bwrap_cmd.bind(&pa.path, &pa.path);
+                tracing::debug!(path = %pa.path.display(), "bwrap: bind (rw)");
+            } else {
+                bwrap_cmd.ro_bind(&pa.path, &pa.path);
+                tracing::debug!(path = %pa.path.display(), "bwrap: ro-bind");
+            }
         }
         for (src, dest) in &shim_plan.ro_binds {
             bwrap_cmd.ro_bind(src, dest);
@@ -157,26 +214,129 @@ impl Sandbox for BwrapSandbox {
         if let Ok(rust_backtrace) = std::env::var("RUST_BACKTRACE") {
             bwrap_cmd.setenv("RUST_BACKTRACE", rust_backtrace);
         }
+        apply_thp_env(&mut bwrap_cmd, std::env::var_os("KRUN_USE_THP").as_deref());
+        apply_shim_timing_env(
+            &mut bwrap_cmd,
+            std::env::var_os("BOXLITE_SHIM_TIMING").as_deref(),
+        );
 
         bwrap_cmd.chdir("/");
+        bwrap_cmd
+    }
+}
 
-        // Replace the command with bwrap-wrapped version.
-        *cmd = bwrap_cmd.build(&shim_plan.executable, &args);
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
 
-        // Add cgroup join as a pre_exec hook (async-signal-safe).
-        if let Some(cgroup_procs) = cgroup::build_cgroup_procs_path(ctx.id) {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.pre_exec(move || {
-                    let _ = cgroup::add_self_to_cgroup_raw(&cgroup_procs);
-                    Ok(())
-                });
-            }
+/// Collapse redundant plain mounts per mode, emitting all writable mounts before
+/// all read-only mounts so read-only mounts always take precedence.
+#[cfg_attr(not(test), allow(dead_code))]
+fn bind_mounts<'a>(ctx: &'a SandboxContext<'_>) -> Vec<&'a PathAccess> {
+    let paths: Vec<_> = ctx.writable_paths().chain(ctx.readonly_paths()).collect();
+    let resolved: Vec<_> = paths.iter().map(|pa| pa.path.canonicalize().ok()).collect();
+    bind_mounts_resolved(&paths, &resolved)
+}
+
+fn bind_mounts_resolved<'a>(
+    paths: &[&'a PathAccess],
+    resolved: &[Option<PathBuf>],
+) -> Vec<&'a PathAccess> {
+    let plain = |i: usize| resolved[i].as_deref() == Some(paths[i].path.as_path());
+
+    // Keep alias-dependent mounts and any transitively overlapping mounts in
+    // their existing order so a sorted child cannot precede an opaque parent.
+    let mut opaque: Vec<_> = (0..paths.len()).map(|i| !plain(i)).collect();
+    while (0..paths.len()).fold(false, |changed, i| {
+        let overlaps = |j: usize| {
+            paths_overlap(&paths[i].path, &paths[j].path)
+                || resolved[j]
+                    .as_deref()
+                    .is_some_and(|t| paths_overlap(&paths[i].path, t))
+        };
+        if !opaque[i] && (0..paths.len()).any(|j| opaque[j] && overlaps(j)) {
+            opaque[i] = true;
+            true
+        } else {
+            changed
+        }
+    }) {}
+
+    // The same path mounted both read-write and read-only resolves to the
+    // writable grant: per-mount read-only enforcement belongs to the VMM, so
+    // a read-only twin must not strip the writable mount's host access.
+    let writable_plain: std::collections::HashSet<&Path> = (0..paths.len())
+        .filter(|&i| !opaque[i] && paths[i].writable)
+        .map(|i| paths[i].path.as_path())
+        .collect();
+
+    let mut plain_ro: Vec<_> = (0..paths.len())
+        .filter(|&i| {
+            !opaque[i] && !paths[i].writable && !writable_plain.contains(paths[i].path.as_path())
+        })
+        .map(|i| paths[i])
+        .collect();
+    plain_ro.sort_by_key(|pa| (pa.path.components().count(), &pa.path));
+
+    let mut kept_plain_ro: Vec<&PathAccess> = Vec::new();
+    for pa in plain_ro {
+        if !kept_plain_ro
+            .iter()
+            .any(|parent| pa.path.starts_with(&parent.path))
+        {
+            kept_plain_ro.push(pa);
         }
     }
 
-    fn name(&self) -> &'static str {
-        "bwrap"
+    let mut plain_rw: Vec<_> = (0..paths.len())
+        .filter(|&i| !opaque[i] && paths[i].writable)
+        .map(|i| paths[i])
+        .collect();
+    plain_rw.sort_by_key(|pa| (pa.path.components().count(), &pa.path));
+
+    let mut kept_plain_rw: Vec<&PathAccess> = Vec::new();
+    for pa in plain_rw {
+        if !kept_plain_rw
+            .iter()
+            .chain(kept_plain_ro.iter())
+            .any(|parent| pa.path.starts_with(&parent.path))
+        {
+            kept_plain_rw.push(pa);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(paths.len());
+    ordered.extend(
+        opaque
+            .iter()
+            .zip(paths.iter())
+            .filter_map(|(&is_opaque, &pa)| (is_opaque && pa.writable).then_some(pa)),
+    );
+    ordered.extend(kept_plain_rw);
+    ordered.extend(
+        opaque
+            .iter()
+            .zip(paths.iter())
+            .filter_map(|(&is_opaque, &pa)| (is_opaque && !pa.writable).then_some(pa)),
+    );
+    ordered.extend(kept_plain_ro);
+    ordered
+}
+
+/// Forward `KRUN_USE_THP=1` only when explicitly enabled on the host.
+fn apply_thp_env(bwrap_cmd: &mut bwrap::BwrapCommand, krun_use_thp: Option<&std::ffi::OsStr>) {
+    if krun_use_thp == Some(std::ffi::OsStr::new("1")) {
+        bwrap_cmd.setenv("KRUN_USE_THP", "1");
+    }
+}
+
+/// Forward `BOXLITE_SHIM_TIMING=1` only when explicitly enabled on the host.
+fn apply_shim_timing_env(
+    bwrap_cmd: &mut bwrap::BwrapCommand,
+    shim_timing: Option<&std::ffi::OsStr>,
+) {
+    if shim_timing == Some(std::ffi::OsStr::new("1")) {
+        bwrap_cmd.setenv("BOXLITE_SHIM_TIMING", "1");
     }
 }
 
@@ -273,7 +433,6 @@ mod tests {
 
     #[test]
     fn apply_mounts_symlinked_runtime_into_synthetic_shim_dir() {
-        use crate::jailer::sandbox::PathAccess;
         use crate::jailer::shim_cache::BWRAP_SANDBOX_SHIM_DIR;
         use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -389,4 +548,74 @@ mod tests {
             assert!(sibling_out.stdout.is_empty());
         }
     }
+
+    #[test]
+    fn apply_thp_env_forwards_only_explicit_one() {
+        use std::ffi::OsStr;
+
+        let build_args = |val: Option<&OsStr>| -> Vec<String> {
+            let mut bwrap_cmd = bwrap::BwrapCommand::new();
+            apply_thp_env(&mut bwrap_cmd, val);
+            bwrap_cmd.get_args().to_vec()
+        };
+
+        let enabled_args = build_args(Some(OsStr::new("1")));
+        assert!(
+            enabled_args
+                .windows(3)
+                .any(|w| w[0] == "--setenv" && w[1] == "KRUN_USE_THP" && w[2] == "1")
+        );
+
+        for disabled in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("true")),
+        ] {
+            let args = build_args(disabled);
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w[0] == "--setenv" && w[1] == "KRUN_USE_THP"),
+                "unexpected KRUN_USE_THP for {disabled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_shim_timing_env_forwards_only_explicit_one() {
+        use std::ffi::OsStr;
+
+        let build_args = |val: Option<&OsStr>| -> Vec<String> {
+            let mut bwrap_cmd = bwrap::BwrapCommand::new();
+            apply_shim_timing_env(&mut bwrap_cmd, val);
+            bwrap_cmd.get_args().to_vec()
+        };
+
+        let enabled_args = build_args(Some(OsStr::new("1")));
+        assert!(
+            enabled_args
+                .windows(3)
+                .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_SHIM_TIMING" && w[2] == "1")
+        );
+
+        for disabled in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("true")),
+        ] {
+            let args = build_args(disabled);
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_SHIM_TIMING"),
+                "unexpected BOXLITE_SHIM_TIMING for {disabled:?}"
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "tests/bwrap_mounts.rs"]
+mod bind_mounts_tests;

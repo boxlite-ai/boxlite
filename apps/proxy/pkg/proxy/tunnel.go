@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/boxlite-ai/common-go/pkg/featureusage"
 	common_proxy "github.com/boxlite-ai/common-go/pkg/proxy"
 )
 
@@ -59,6 +60,7 @@ func (p *Proxy) handleTunnelConnect(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	defer clientConn.Close()
+	p.featureUsage.Record(featureusage.Event{BoxID: boxID, Kind: featureusage.TunnelConnection})
 
 	if err := common_proxy.ProxyBidirectionalStream(request.Context(), clientConn, runnerConn); err != nil {
 		slog.WarnContext(request.Context(), "tunnel stream closed with error", "box", boxID, "port", port, "error", err)
@@ -71,16 +73,16 @@ func (p *Proxy) handleTunnelConnect(writer http.ResponseWriter, request *http.Re
 // legacy `<port>-<box>` authority runs them here.
 func (p *Proxy) admitTunnelConnect(writer http.ResponseWriter, request *http.Request) (string, uint16, bool) {
 	if hostname, isAppDomain := p.appDomainHost(request.Host); isAppDomain {
-		boxID, port, err := p.resolveAppDomain(request.Context(), hostname)
+		target, err := p.resolveAppDomain(request.Context(), hostname)
 		switch {
-		case errors.Is(err, errAppDomainNotFound):
+		case errors.Is(err, errAppDomainNotFound), err == nil && target.Type == "app":
 			http.Error(writer, "tunnel not found", http.StatusNotFound)
 			return "", 0, false
 		case err != nil:
 			http.Error(writer, "tunnel access unavailable", http.StatusBadGateway)
 			return "", 0, false
 		}
-		return boxID, port, true
+		return target.BoxID, target.Port, true
 	}
 
 	boxID, port, err := p.tunnelTarget(request)

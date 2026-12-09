@@ -1,4 +1,6 @@
 pub mod agent;
+pub mod api;
+pub mod app;
 pub mod attach;
 pub mod auth;
 pub mod checkpoint;
@@ -14,6 +16,7 @@ pub mod inspect;
 pub mod kill;
 pub mod list;
 pub mod logs;
+pub mod mount;
 pub mod network;
 pub mod pull;
 pub mod restart;

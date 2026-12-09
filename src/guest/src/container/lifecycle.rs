@@ -34,9 +34,17 @@ const DEFAULT_INIT_PTY: PtyConfig = PtyConfig {
     modes: Vec::new(),
 };
 
+/// Bit mask for SIGTERM (15) in `/proc/<pid>/status` hex signal masks.
+/// Linux signal masks are 0-indexed (`bit = signo - 1`, so SIGTERM = 15 -> bit 14 = `0x4000`).
+const SIGTERM_MASK: u64 = 1u64 << (nix::libc::SIGTERM as u32 - 1);
+
 #[cfg(test)]
 #[path = "tests/pty_init.rs"]
 mod pty_init_tests;
+
+#[cfg(test)]
+#[path = "tests/shutdown.rs"]
+mod shutdown_tests;
 
 /// OCI container
 ///
@@ -572,17 +580,19 @@ impl Container {
                     diagnostics.push(format!("PID: {}", pid));
 
                     // Try to get process state information
-                    #[cfg(target_os = "linux")]
-                    {
-                        if let Ok(proc) = procfs::process::Process::new(pid.as_raw()) {
-                            if let Ok(stat) = proc.stat() {
-                                if let Ok(state) = stat.state() {
-                                    diagnostics.push(format!("Process state: {:?}", state));
-                                }
+                    match std::fs::read(format!("/proc/{pid}/stat")) {
+                        Ok(stat) => {
+                            if let Some(state) =
+                                crate::service::exec::process_instance::stat_fields(&stat)
+                                    .and_then(|mut fields| fields.next())
+                            {
+                                diagnostics.push(format!("Process state: {state}"));
                             }
-                        } else {
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             diagnostics.push("Process: no longer exists (exited)".to_string());
                         }
+                        Err(_) => {}
                     }
                 } else {
                     diagnostics.push(
@@ -621,19 +631,26 @@ impl Container {
         result
     }
 
-    /// Gracefully shutdown the container.
+    /// Shutdown the container, using SIGTERM when init handles it or SIGKILL directly otherwise.
     ///
-    /// Sends SIGTERM first, waits for exit with timeout, then SIGKILL if needed.
-    /// Sets the `shutdown_called` flag to prevent double-kill in Drop.
+    /// Checks `/proc/<pid>/status` (`SigCgt` and `SigBlk`) for init: when `timeout_ms > 0`
+    /// and init catches or blocks `SIGTERM` (or `/proc/<pid>/status` cannot be read/parsed),
+    /// sends `SIGTERM`, polls up to `timeout_ms`, then sends `SIGKILL` if still running.
+    /// Otherwise skips `SIGTERM` and sends `SIGKILL` immediately.
+    /// Sets the `is_shutdown` flag to prevent double-kill in `Drop`.
     ///
     /// # Arguments
     ///
-    /// - `timeout_ms`: Maximum time to wait for graceful exit before SIGKILL
+    /// - `timeout_ms`: Maximum time to wait for graceful exit before `SIGKILL`
     ///
     /// # Returns
     ///
-    /// Ok(()) on successful shutdown, or if container was already stopped.
+    /// `Ok(())` on successful shutdown, or if the container was already stopped.
     pub fn shutdown(&self, timeout_ms: u64) -> BoxliteResult<()> {
+        self.shutdown_with(timeout_ms, true)
+    }
+
+    fn shutdown_with(&self, timeout_ms: u64, kill_all: bool) -> BoxliteResult<()> {
         self.is_shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -651,25 +668,37 @@ impl Container {
             return Ok(());
         }
 
-        // Step 1: Send SIGTERM
-        tracing::info!(container_id = %self.id, "Sending SIGTERM to container");
-        let sigterm = Signal::try_from(15).expect("SIGTERM (15) is a valid signal");
-        let _ = container.kill(sigterm, true);
+        let should_try_sigterm = timeout_ms > 0 && container.pid().is_none_or(pid_handles_sigterm);
 
-        // Step 2: Wait for graceful exit with timeout
-        let start = std::time::Instant::now();
-        while start.elapsed().as_millis() < timeout_ms as u128 {
-            if !self.is_running() {
-                tracing::info!(container_id = %self.id, "Container exited gracefully");
-                return Ok(());
+        if should_try_sigterm {
+            // Step 1: Send SIGTERM
+            tracing::info!(container_id = %self.id, "Sending SIGTERM to container");
+            let sigterm = Signal::try_from(15).expect("SIGTERM (15) is a valid signal");
+            let _ = container.kill(sigterm, kill_all);
+
+            // Step 2: Wait for graceful exit with timeout
+            let start = std::time::Instant::now();
+            while start.elapsed().as_millis() < timeout_ms as u128 {
+                if !self.is_running() {
+                    tracing::info!(container_id = %self.id, "Container exited gracefully");
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+
+            // Step 3: SIGKILL if still running
+            tracing::warn!(container_id = %self.id, "Container didn't exit gracefully, sending SIGKILL");
+        } else {
+            tracing::info!(
+                container_id = %self.id,
+                timeout_ms,
+                init_pid = ?container.pid(),
+                "Skipping SIGTERM wait: init does not handle SIGTERM or timeout is 0, sending SIGKILL"
+            );
         }
 
-        // Step 3: SIGKILL if still running
-        tracing::warn!(container_id = %self.id, "Container didn't exit gracefully, sending SIGKILL");
         let sigkill = Signal::try_from(9).expect("SIGKILL (9) is a valid signal");
-        let _ = container.kill(sigkill, true);
+        let _ = container.kill(sigkill, kill_all);
 
         Ok(())
     }
@@ -677,6 +706,58 @@ impl Container {
     fn container_state_path(&self) -> PathBuf {
         self.state_root.join(&self.id)
     }
+}
+
+/// Parse `/proc/<pid>/status` text and return whether SIGTERM is caught (`SigCgt`)
+/// or blocked (`SigBlk`). Returns `None` if either field is missing or invalid hex.
+fn parse_sigterm_handled(status: &str) -> Option<bool> {
+    let mut sigcgt: Option<u64> = None;
+    let mut sigblk: Option<u64> = None;
+
+    for line in status.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "SigCgt" => {
+                sigcgt = Some(u64::from_str_radix(val.trim(), 16).ok()?);
+            }
+            "SigBlk" => {
+                sigblk = Some(u64::from_str_radix(val.trim(), 16).ok()?);
+            }
+            _ => continue,
+        }
+        if sigcgt.is_some() && sigblk.is_some() {
+            break;
+        }
+    }
+
+    Some(((sigcgt? | sigblk?) & SIGTERM_MASK) != 0)
+}
+
+/// Read a `/proc/<pid>/status`-formatted file; returns `true` (conservative fallback)
+/// on I/O or parse failure so graceful SIGTERM shutdown is preserved when uncertain.
+fn pid_handles_sigterm_at(status_path: &Path) -> bool {
+    let content = match std::fs::read_to_string(status_path) {
+        Ok(c) => c,
+        Err(error) => {
+            tracing::debug!(path = %status_path.display(), %error, "Failed to read proc status, assuming SIGTERM is handled");
+            return true;
+        }
+    };
+
+    match parse_sigterm_handled(&content) {
+        Some(handled) => handled,
+        None => {
+            tracing::debug!(path = %status_path.display(), "Failed to parse SigCgt/SigBlk, assuming SIGTERM is handled");
+            true
+        }
+    }
+}
+
+/// Thin wrapper over `pid_handles_sigterm_at` for `/proc/{pid}/status`.
+fn pid_handles_sigterm(pid: nix::unistd::Pid) -> bool {
+    pid_handles_sigterm_at(&PathBuf::from(format!("/proc/{pid}/status")))
 }
 
 fn init_pipe_handle(

@@ -7,9 +7,15 @@ describe('response audit lease lifecycle', () => {
     jest.restoreAllMocks()
   })
 
-  function setup() {
+  function setup(consoleLogEnabled = false) {
     const query = jest.fn().mockResolvedValue([[{ id: 'audit' }], 1])
-    const service = new AuditService({} as never, { get: () => false } as never, {} as never, {} as never, {} as never)
+    const service = new AuditService(
+      {} as never,
+      { get: () => consoleLogEnabled } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    )
     // The deadline mechanism has its own database/connection tests; control writes at its boundary here.
     jest
       .spyOn(service as any, 'writeWithDeadline')
@@ -84,5 +90,17 @@ describe('response audit lease lifecycle', () => {
     expect(jest.getTimerCount()).toBe(0)
     await jest.advanceTimersByTimeAsync(120_000)
     expect(query).toHaveBeenCalledTimes(2)
+  })
+
+  it('logs the completed audit entry without its lease when console logging is enabled', async () => {
+    const { service, query } = setup(true)
+    query.mockResolvedValue([[{ id: 'audit', leaseExpiresAt: '2026-12-03T00:00:00Z' }], 1])
+    const log = jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined)
+    const lease = await service.keepPendingLogAlive('audit')
+
+    await lease.complete({ statusCode: 200 })
+
+    expect(log).toHaveBeenCalledTimes(1)
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('AUDIT_ENTRY: {"id":"audit"}'))
   })
 })

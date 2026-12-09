@@ -4,9 +4,12 @@
 import axios from 'axios'
 import { Logger } from '@nestjs/common'
 import { OrganizationBoxLimitsService } from './organization-box-limits.service'
+import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 
 jest.mock('axios')
+jest.mock('../../common/utils/cache-metrics.util', () => ({ recordApiModuleCacheAccess: jest.fn() }))
 const get = jest.mocked(axios.get)
+const recordCache = jest.mocked(recordApiModuleCacheAccess)
 const baseline = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
 const subscribed = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 }
 const organization = { id: 'org/1', ...baseline }
@@ -204,6 +207,43 @@ describe('OrganizationBoxLimitsService cache', () => {
     expect(await service.resolve(organization)).toEqual(subscribed)
     expect(get).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledTimes(1)
+  })
+
+  it('records a hit only after returning a validated unexpired entry', async () => {
+    jest.useFakeTimers()
+    redis.get.mockResolvedValue(JSON.stringify({ limits: subscribed, expiresAt: Date.now() + 1_000 }))
+
+    expect(await service.resolve(organization)).toEqual(subscribed)
+
+    expect(recordCache).toHaveBeenCalledTimes(1)
+    expect(recordCache).toHaveBeenCalledWith('commerce_box_resource_limits', 'hit')
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['missing', null],
+    ['expired', JSON.stringify({ limits: subscribed, expiresAt: 0 })],
+    ['malformed', 'not-json'],
+    [
+      'invalid limits',
+      JSON.stringify({ limits: { ...subscribed, maxDiskPerBox: 0 }, expiresAt: Number.MAX_SAFE_INTEGER }),
+    ],
+  ])('records a miss for a %s cached entry', async (_name, cached) => {
+    redis.get.mockResolvedValue(cached)
+
+    await service.resolve(organization)
+
+    expect(recordCache).toHaveBeenCalledWith('commerce_box_resource_limits', 'miss')
+    expect(recordCache).not.toHaveBeenCalledWith('commerce_box_resource_limits', 'hit')
+  })
+
+  it('records a miss when the Redis read fails', async () => {
+    redis.get.mockRejectedValue(new Error('cache unavailable'))
+
+    await service.resolve(organization)
+
+    expect(recordCache).toHaveBeenCalledTimes(1)
+    expect(recordCache).toHaveBeenCalledWith('commerce_box_resource_limits', 'miss')
   })
 
   it('bypasses a warm cache for administrator overrides or invalid configuration', async () => {

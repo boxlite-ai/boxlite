@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { otelSdk } from './tracing'
+import './tracing'
 import { SECRET_CREDENTIAL_PATH } from './box/controllers/secret-credential.controller'
 import { installCiWebhookBodyParser } from './ci/ci-webhook-body'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -23,6 +23,7 @@ import { TypedConfigService } from './config/typed-config.service'
 import { FailedAuthTrackerService } from './auth/failed-auth-tracker.service'
 import { DataSource, MigrationExecutor } from 'typeorm'
 import { getOpenApiConfig } from './openapi.config'
+import { setupPlatformSwagger } from './platform-swagger'
 import { AuditInterceptor } from './audit/interceptors/audit.interceptor'
 import { extname, join } from 'node:path'
 import { ApiKeyService } from './api-key/api-key.service'
@@ -46,6 +47,10 @@ import { CiListenerService } from './ci/ci-listener.service'
 import { RequestReplayInterceptor } from './boxlite-rest/request-replay.interceptor'
 import { RequestReplayPolicy } from './boxlite-rest/request-replay-policy'
 import { ReplayValidationPipe } from './common/replay-validation.pipe'
+import { captureRequestTiming } from './common/utils/request-timing.util'
+import { CloudAppService } from './cloud-app/cloud-app.service'
+import { CloudAppWebsocket } from './cloud-app/cloud-app-websocket'
+import { withRequestInstrumentation } from './common/decorators/otel.decorator'
 
 // https options
 const httpsEnabled = process.env.CERT_PATH && process.env.CERT_KEY_PATH
@@ -54,17 +59,42 @@ const httpsOptions: HttpsOptions = {
   key: process.env.CERT_KEY_PATH ? readFileSync(process.env.CERT_KEY_PATH) : undefined,
 }
 
-async function bootstrap() {
-  if (process.env.OTEL_ENABLED === 'true') {
-    await otelSdk.start()
+const POOL_WARMUP_TIMEOUT_MS = 30_000
+
+async function warmDatabasePool(app: INestApplication): Promise<void> {
+  const config = app.get(TypedConfigService)
+  // With the datasource left uninitialized there is nothing to warm, and every
+  // probe would just reject.
+  if (config.get('skipConnections')) return
+  const minimum = Math.max(0, config.get('database.pool.min') ?? 0)
+  if (minimum === 0) return
+  const dataSource = app.get(DataSource)
+  const warmup = Promise.allSettled(Array.from({ length: minimum }, () => dataSource.query('SELECT 1')))
+  let expire: NodeJS.Timeout
+  const deadline = new Promise<'timeout'>((resolve) => {
+    expire = setTimeout(() => resolve('timeout'), POOL_WARMUP_TIMEOUT_MS)
+  })
+  const outcome = await Promise.race([warmup, deadline])
+  clearTimeout(expire)
+  if (outcome === 'timeout') {
+    Logger.warn(`PG pool warmup exceeded ${POOL_WARMUP_TIMEOUT_MS}ms; continuing startup`, 'Bootstrap')
+    return
   }
+  const failed = outcome.filter((result) => result.status === 'rejected').length
+  if (failed > 0) Logger.warn(`PG pool warmup: ${failed}/${minimum} connections failed`, 'Bootstrap')
+}
+
+async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bufferLogs: true,
+    rawBody: true,
     httpsOptions: httpsEnabled ? httpsOptions : undefined,
     // `useApiBodyParsers` registers the parsers, so `/mcp` reads its body only
     // after authentication.
     bodyParser: false,
   })
+  app.use(captureRequestTiming)
+  if (process.env.OTEL_ENABLED === 'true') app.use(withRequestInstrumentation)
   installCiWebhookBodyParser(app)
   app.useLogger(app.get(PinoLogger))
   app.flushLogs()
@@ -148,20 +178,15 @@ async function bootstrap() {
   const globalPrefix = 'api'
   app.setGlobalPrefix(globalPrefix, { exclude: [...MCP_ROOT_ROUTES, SECRET_CREDENTIAL_PATH] })
 
-  // Built once: the Swagger UI serves it, and the MCP catalog reads the dashboard routes from it.
+  // MCP uses the scanned controller routes; Swagger also documents the Applet contract.
   const document = SwaggerModule.createDocument(app, getOpenApiConfig(configService.get('oidc.issuer')))
-  SwaggerModule.setup('api', app, () => document, {
-    swaggerOptions: {
-      initOAuth: {
-        clientId: configService.get('oidc.clientId'),
-        appName: 'BoxLite AI',
-        scopes: ['openid', 'profile', 'email'],
-        additionalQueryStringParams: {
-          audience: configService.get('oidc.audience'),
-        },
-      },
-    },
-  })
+  const specDirectory = process.env.BOXLITE_OPENAPI_DIR || join(__dirname, 'assets', 'openapi')
+  setupPlatformSwagger(
+    app,
+    document,
+    { clientId: configService.get('oidc.clientId'), audience: configService.get('oidc.audience') },
+    specDirectory,
+  )
 
   // Replace dashboard api url before serving
   if (configService.get('production')) {
@@ -199,7 +224,7 @@ async function bootstrap() {
     // MCP tools come from the v1 specs (bundled as assets) and the dashboard document,
     // limited to the routes this app registered, so init() runs first.
     await app.init()
-    const specDirectory = process.env.BOXLITE_OPENAPI_DIR || join(__dirname, 'assets', 'openapi')
+    await warmDatabasePool(app)
     const openapi = (name: string) => parseYaml(readFileSync(join(specDirectory, name), 'utf8'))
     const wsProxy = app.get(BoxliteWsProxyService)
     app.get(McpTools).register({
@@ -244,7 +269,20 @@ async function bootstrap() {
     // paths fall through to socket.io rather than destroying the socket out
     // from under it; everything else is unauthenticated traffic and gets
     // closed here.
+    const cloudApps = app.get(CloudAppService)
+    const cloudAppWebsocket = app.get(CloudAppWebsocket)
     httpServer.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
+      if (cloudAppWebsocket.matches(req.url)) {
+        void cloudAppWebsocket.upgrade(req, socket, head)
+        return
+      }
+      const appIngress = /^\/api\/internal\/apps\/ingress\/([^/?]+)/.exec(req.url || '')
+      if (appIngress) {
+        void cloudApps.upgradeIngress(req, socket, head, appIngress[1]).catch(() => {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+        })
+        return
+      }
       if (wsProxy.matchAttachPath(req.url)) {
         void wsProxy.upgrade(req, socket, head)
         return

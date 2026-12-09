@@ -112,7 +112,8 @@ unit suite also covers root publication rollback and OCI bookkeeping.
 | --- | --- | --- |
 | System mounts, hostname, agent limits | Agent bootstrap | `init.krun` |
 | Writable `/tmp`, `/var/tmp`, `/run` | Before the zygote fork | Existing async startup |
-| Sysctl hardening and zygote | Before Tokio | Before Tokio |
+| Zygote | Before Tokio | Before Tokio |
+| Sysctl hardening | `serve_after_bind` (after listener bind) | `serve_after_bind` (after listener bind) |
 | Reaper, loopback and RPC listener | Agent | Agent |
 | Fatal startup error, help, or panic | Sync and restart | Conventional process exit |
 
@@ -134,10 +135,22 @@ PID 1 uses `HOSTNAME`, defaulting to `localhost`, and matches libkrun's agent li
 `NPROC=4096/8192` and `NOFILE=1048576/1048576` (soft/hard).
 OCI workload limits remain independent.
 
-Loopback comes up before the RPC listener, including when external networking is disabled.
+Sysctl hardening and loopback configuration run in `serve_after_bind` after the RPC listener is bound and before RPCs are served, except for TCP listeners on `127.0.0.1`, which bring up loopback before binding; loopback is configured even when external networking is disabled.
 The zygote resets its inherited panic hook before creating container PID namespaces, so a child panic cannot acquire the guest-init reset policy.
 Failed fatal diagnostics do not abort the reset path; a rejected reset parks init for host cleanup.
 Successful container exit and host-driven Shutdown keep their existing exit-record and RPC ordering.
+
+## Container shutdown
+
+`Container::shutdown` inspects the container init process's `/proc/<pid>/status` signal masks before waiting on `SIGTERM`:
+
+- `SIGTERM` (signal 15, bit 14 / `0x4000`) is delivered to container PID 1 (`SIGNAL_UNKILLABLE` in its PID namespace) only when `SigCgt` or `SigBlk` has bit 14 set.
+- When neither `SigCgt` nor `SigBlk` handles `SIGTERM` (for example `SIG_DFL` or `SIG_IGN`), or when `timeout_ms == 0`, `Container::shutdown` skips `SIGTERM` and its polling loop and sends `SIGKILL` immediately.
+- `LibContainer::load` marks containers without a PID as `Stopped` (`!container.can_kill()`), so `Container::shutdown` returns `Ok(())` without signaling; if `/proc/<pid>/status` cannot be read or parsed for a running init, shutdown falls back conservatively to sending `SIGTERM` and waiting up to `timeout_ms`.
+- This check is based on container PID 1's signal disposition (after `ExecutionRegistry::shutdown_all` has already stopped managed exec processes); when `SIGTERM` is skipped, `Container::shutdown` sends `SIGKILL` directly to the container cgroup, so unmanaged descendants under a non-`exec` shell wrapper do not receive `SIGTERM`.
+- Guest `Shutdown` Step 2b (`exit_slot` -> `exit_file`, yielding exit code `137` on `SIGKILL`) and Step 3 (`sync()`) remain unchanged.
+
+Run `make test:unit:guest FILTER=container::lifecycle::shutdown_tests` on Linux to verify `/proc/<pid>/status` parsing and real-process shutdown behavior.
 
 ## Native qualification
 

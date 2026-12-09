@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
@@ -68,7 +70,7 @@ func TestCheckpointClientLifecycleRefusesCorruptJournalAndCancelledAdmission(t *
 				"stop":    func() error { return client.Stop(ctx, "target", false) },
 				"destroy": func() error { return client.Destroy(ctx, "target") },
 				"export":  func() error { _, err := client.ExportBox(ctx, "target", t.TempDir()); return err },
-				"capture": func() error { _, _, err := client.ExportCheckpoint(ctx, "target", t.TempDir()); return err },
+				"capture": func() error { _, err := client.ExportCheckpoint(ctx, "target", t.TempDir(), ""); return err },
 				"import":  func() error { return client.ImportBox(ctx, "target", "missing.boxlite") },
 			}
 			if scenario == "cancelled" {
@@ -88,7 +90,7 @@ func TestCheckpointClientLifecycleRefusesCorruptJournalAndCancelledAdmission(t *
 func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *testing.T) {
 	for _, scenario := range []string{"success", "already-present", "lookup-error", "import-error"} {
 		t.Run(scenario, func(t *testing.T) {
-			imports := 0
+			var imports atomic.Int32
 			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path == "/v1/config" {
@@ -107,7 +109,7 @@ func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *tes
 					}
 					return
 				}
-				imports++
+				imports.Add(1)
 				if r.Method != http.MethodPost || r.URL.Path != "/v1/boxes/import" || r.URL.Query().Get("name") != "target" {
 					t.Errorf("unexpected import: %s %s", r.Method, r.URL)
 				}
@@ -133,12 +135,12 @@ func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *tes
 			if scenario == "success" && (client.boxes["target"] == nil || client.boxes["target"].ID() != "accepted") {
 				t.Fatal("accepted native handle was not cached")
 			}
-			wantImports := 1
+			wantImports := int32(1)
 			if scenario == "already-present" || scenario == "lookup-error" {
 				wantImports = 0
 			}
-			if imports != wantImports {
-				t.Fatalf("native import count: got %d, want %d; result: %v", imports, wantImports, err)
+			if got := imports.Load(); got != wantImports {
+				t.Fatalf("native import count: got %d, want %d; result: %v", got, wantImports, err)
 			}
 		})
 	}
@@ -158,7 +160,7 @@ func TestCheckpointClientLifecycleUsesNativeRESTUnderTargetLease(t *testing.T) {
 	for _, action := range []string{"start", "stop", "export"} {
 		for _, scenario := range []string{"success", "lookup-error", "native-error"} {
 			t.Run(action+"/"+scenario, func(t *testing.T) {
-				nativeCalls := 0
+				var nativeCalls atomic.Int32
 				client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Content-Type", "application/json")
 					if r.URL.Path == "/v1/config" {
@@ -174,7 +176,7 @@ func TestCheckpointClientLifecycleUsesNativeRESTUnderTargetLease(t *testing.T) {
 						}
 						return
 					}
-					nativeCalls++
+					nativeCalls.Add(1)
 					if r.Method != http.MethodPost || r.URL.Path != "/v1/boxes/target/"+action {
 						t.Errorf("unexpected lifecycle request: %s %s", r.Method, r.URL)
 					}
@@ -212,12 +214,12 @@ func TestCheckpointClientLifecycleUsesNativeRESTUnderTargetLease(t *testing.T) {
 				if (err == nil) != (scenario == "success") {
 					t.Fatalf("%s: %v", scenario, err)
 				}
-				wantNative := 1
+				wantNative := int32(1)
 				if scenario == "lookup-error" {
 					wantNative = 0
 				}
-				if nativeCalls != wantNative {
-					t.Fatalf("native lifecycle calls: got %d, want %d; result: %v", nativeCalls, wantNative, err)
+				if got := nativeCalls.Load(); got != wantNative {
+					t.Fatalf("native lifecycle calls: got %d, want %d; result: %v", got, wantNative, err)
 				}
 			})
 		}
@@ -347,21 +349,64 @@ func TestCheckpointNativeAdapterImport(t *testing.T) {
 	}
 }
 
+func TestCheckpointClientExportKindAndSourceState(t *testing.T) {
+	for _, tc := range []struct{ kind, state, wantError string }{
+		{checkpoint.KindDisk, "running", "must be stopped"},
+		{checkpoint.KindFull, "stopped", "must be running"},
+		{checkpoint.KindFull, "running", ""},
+		{"invalid", "running", "invalid checkpoint kind"},
+	} {
+		t.Run(tc.kind+"/"+tc.state, func(t *testing.T) {
+			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v1/config" {
+					_, _ = io.WriteString(w, `{"capabilities":{"export_enabled":true}}`)
+					return
+				}
+				if r.Method != http.MethodGet || tc.kind == "invalid" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				_, _ = io.WriteString(w, checkpointWireBox("source", "source", tc.state, "alpine@sha256:"+strings.Repeat("a", 64)))
+			})
+			_, err := client.ExportCheckpoint(t.Context(), "source", t.TempDir(), tc.kind)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want error containing %q, got %v", tc.wantError, err)
+				}
+				return
+			}
+			// REST rejects IncludeMemory before issuing an export request. A disk
+			// export would POST to the server instead.
+			var nativeErr *sdk.Error
+			if !errors.As(err, &nativeErr) || nativeErr.Code != sdk.ErrUnsupported {
+				t.Fatalf("expected SDK to reject IncludeMemory over REST, got %v", err)
+			}
+		})
+	}
+}
+
 func TestCheckpointClientExportThroughNativeREST(t *testing.T) {
-	for _, scenario := range []string{"success", "lookup-error", "unrecorded-image", "export-error", "invalid-destination"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, tc := range []struct{ scenario, kind, wantError string }{
+		{"disk", checkpoint.KindDisk, ""},
+		{"default disk", "", ""},
+		{"lookup-error", checkpoint.KindDisk, "native operation rejected"},
+		{"unrecorded-image", checkpoint.KindDisk, "requires a recorded SHA-256 image build"},
+		{"export-error", checkpoint.KindDisk, "native operation rejected"},
+		{"invalid-destination", checkpoint.KindDisk, "failed to create export directory"},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
 			image := "alpine@sha256:" + strings.Repeat("a", 64)
 			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
 				case r.URL.Path == "/v1/config":
 					_, _ = io.WriteString(w, `{"capabilities":{"export_enabled":true}}`)
-				case scenario == "lookup-error" || (scenario == "export-error" && r.Method == http.MethodPost):
+				case tc.scenario == "lookup-error" || (tc.scenario == "export-error" && r.Method == http.MethodPost):
 					w.WriteHeader(http.StatusConflict)
 					_, _ = io.WriteString(w, `{"error":{"code":"invalid_state","message":"native operation rejected"}}`)
 				case r.Method == http.MethodGet:
 					selected := image
-					if scenario == "unrecorded-image" {
+					if tc.scenario == "unrecorded-image" {
 						selected = "alpine:latest"
 					}
 					_, _ = io.WriteString(w, checkpointWireBox("source", "source", "stopped", selected))
@@ -373,20 +418,22 @@ func TestCheckpointClientExportThroughNativeREST(t *testing.T) {
 				}
 			})
 			destination := t.TempDir()
-			if scenario == "invalid-destination" {
+			if tc.scenario == "invalid-destination" {
 				destination = filepath.Join(destination, "file")
 				if err := os.WriteFile(destination, []byte("existing file"), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			path, pinned, err := client.ExportCheckpoint(context.Background(), "source", destination)
-			if scenario == "success" {
-				data, readErr := os.ReadFile(path)
-				if err != nil || readErr != nil || string(data) != "captured disk" || pinned != image {
-					t.Fatalf("export: %q %q %v %v", path, pinned, err, readErr)
+			result, err := client.ExportCheckpoint(t.Context(), "source", destination, tc.kind)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || result != (checkpoint.CaptureResult{}) {
+					t.Fatalf("expected %q and no result, got %+v, %v", tc.wantError, result, err)
 				}
-			} else if err == nil {
-				t.Fatal("native export failure was swallowed")
+				return
+			}
+			data, readErr := os.ReadFile(result.ArchivePath)
+			if err != nil || readErr != nil || filepath.Dir(result.ArchivePath) != destination || string(data) != "captured disk" || result.PinnedImage != image || result.MemorySizeBytes != nil {
+				t.Fatalf("export: %+v %v %v", result, err, readErr)
 			}
 		})
 	}

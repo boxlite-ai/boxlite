@@ -8,13 +8,13 @@ Keep stage declarations in the ignored config file and application values in the
 
 ## Configuration ownership
 
-| Location | Owns | Committed? |
-| --- | --- | --- |
-| [`mstage.env.json`](../mstage.env.json) | App identity, build artifacts, required/optional environment groups, digest policy | Yes |
-| `.mstage.config.json` | Stage cloud, region/project/zone, login requirements, registry, scan policy, resource sizing and protection | No |
-| Encrypted stage store | Domains, feature settings, API keys and application secrets | No |
-| GitHub Environment variable | One stage declaration for CI, named `BOXLITE_MSTAGE_BOXLITE_APP_CONFIG` | No |
-| Bootstrap `.env` | Input to the retained AWS bootstrap/deployment path | No |
+| Location                                | Owns                                                                                                        | Committed? |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ---------- |
+| [`mstage.env.json`](../mstage.env.json) | App identity, build artifacts, required/optional environment groups, digest policy                          | Yes        |
+| `.mstage.config.json`                   | Stage cloud, region/project/zone, login requirements, registry, scan policy, resource sizing and protection | No         |
+| Encrypted stage store                   | Domains, feature settings, API keys and application secrets                                                 | No         |
+| GitHub Environment variable             | One stage declaration for CI, named `BOXLITE_MSTAGE_BOXLITE_APP_CONFIG`                                     | No         |
+| Bootstrap `.env`                        | Input to the retained AWS bootstrap/deployment path                                                         | No         |
 
 There is no separate `mbuild.config.json` or `mdeploy.config.json`. Both tools read the two mstage files.
 The loader walks up from the working directory; `MSTAGE_ENV_CONFIG` and `MSTAGE_CONFIG` can name explicit paths.
@@ -26,18 +26,18 @@ Copy `.mstage.config.example.json` to `.mstage.config.json` and edit the intende
 The example includes AWS `dev`/`prod` and GCP `dev2`; stage names do not select a cloud by themselves.
 The manual GitHub workflow accepts `dev` and `prod`, so use one of those names for a stage deployed through it.
 
-| Field | Meaning |
-| --- | --- |
-| `home` | Required: `gcp` or `aws` |
-| `region` | Deployment and registry region |
-| `project`, `zone` | GCP project and optional VM zone; choose a zone supporting the configured machine family |
-| `login` | Required/optional provider sessions for this stage |
-| `registry` | `artifact-registry` on GCP or `ecr` on AWS, repository and tag policy |
-| `scan` | Blocking severities and timeout for the registry's post-push image scan; `blockOn: "DISABLED"` explicitly disables that gate. mbuild's pre-build `yarn npm audit --severity high` of production dependencies still runs, so a high advisory blocks the build on every stage |
-| `protect` | Requires confirmation for protected operations; mdeploy refuses removal |
-| `promoteFrom` | Source stage whose artifacts bootstrap grants this stage access to |
-| `roleArn` | Optional AWS role to assume after resolving ambient credentials |
-| `deploy` | Database, cache, storage, ClickHouse, runner and alarm settings consumed by mdeploy |
+| Field             | Meaning                                                                                                                                                                                                                                                                     |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `home`            | Required: `gcp` or `aws`                                                                                                                                                                                                                                                    |
+| `region`          | Deployment and registry region                                                                                                                                                                                                                                              |
+| `project`, `zone` | GCP project and optional VM zone; choose a zone supporting the configured machine family                                                                                                                                                                                    |
+| `login`           | Required/optional provider sessions for this stage                                                                                                                                                                                                                          |
+| `registry`        | `artifact-registry` on GCP or `ecr` on AWS, repository and tag policy                                                                                                                                                                                                       |
+| `scan`            | Blocking severities and timeout for the registry's post-push image scan; `blockOn: "DISABLED"` explicitly disables that gate. mbuild's pre-build `yarn npm audit --severity high` of production dependencies still runs, so a high advisory blocks the build on every stage |
+| `protect`         | Requires confirmation for protected operations; mdeploy refuses removal                                                                                                                                                                                                     |
+| `promoteFrom`     | Source stage whose artifacts bootstrap grants this stage access to                                                                                                                                                                                                          |
+| `roleArn`         | Optional AWS role to assume after resolving ambient credentials                                                                                                                                                                                                             |
+| `deploy`          | Database, cache, storage, ClickHouse, runner and alarm settings consumed by mdeploy                                                                                                                                                                                         |
 
 Do not store passwords or API keys in this declaration: CI carries it as a variable, not a secret.
 AWS account identity comes from resolved credentials. GCP project identity is declared explicitly.
@@ -50,12 +50,12 @@ registration and requires no widget settings. To enable it, create a Cloudflare 
 for the actual Dashboard hostname. The API must reach `challenges.cloudflare.com`; the site does
 not need Cloudflare CDN proxying. Auth0 continues to authenticate Google, GitHub and email users.
 
-| API setting | Required/default | Delivery |
-| --- | --- | --- |
-| `TURNSTILE_SITEKEY` | Optional; nonempty enables protection | Ordinary API configuration; public through `/config` when enabled |
-| `TURNSTILE_SECRET_KEY` | Required when enabled | Server-side secret |
-| `TURNSTILE_EXPECTED_HOSTNAMES` | Required when enabled; comma-separated hostnames without scheme, port or path | Ordinary API configuration; private to the API |
-| `TURNSTILE_TIMEOUT_MS` | Positive integer milliseconds; `5000` | Optional API configuration |
+| API setting                    | Required/default                                                              | Delivery                                                          |
+| ------------------------------ | ----------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `TURNSTILE_SITEKEY`            | Optional; nonempty enables protection                                         | Ordinary API configuration; public through `/config` when enabled |
+| `TURNSTILE_SECRET_KEY`         | Required when enabled                                                         | Server-side secret                                                |
+| `TURNSTILE_EXPECTED_HOSTNAMES` | Required when enabled; comma-separated hostnames without scheme, port or path | Ordinary API configuration; private to the API                    |
+| `TURNSTILE_TIMEOUT_MS`         | Positive integer milliseconds; `5000`                                         | Optional API configuration                                        |
 
 The API validates enabled widget settings at startup. `/config` exposes only `turnstile.sitekey`
 and the fixed `turnstile.action=signup`; hostname allowlists, timeout and secret remain server-side.
@@ -133,19 +133,22 @@ read/modify/write operation, so concurrent writers can lose each other's changes
 
 Groups in `mstage.env.json` define what each consumer may receive:
 
-| Group | Consumer |
-| --- | --- |
-| `deploy` | Resource graph, public hosts, runner fleet and optional integrations |
-| `secret` | Optional marker for JSON secret references delivered to workloads |
-| `pulumi` | State passphrase input |
-| `api` | API runtime secrets and optional API integrations |
-| `proxy` | Proxy authentication and telemetry settings |
-| `otel-collector` | Collector authentication |
-| `runner` | Runner telemetry overrides |
+| Group            | Consumer                                                             |
+| ---------------- | -------------------------------------------------------------------- |
+| `deploy`         | Resource graph, public hosts, runner fleet and optional integrations |
+| `secret`         | Optional marker for JSON secret references delivered to workloads    |
+| `pulumi`         | State passphrase input                                               |
+| `api`            | API runtime secrets and optional API integrations                    |
+| `proxy`          | Proxy authentication and telemetry settings                          |
+| `otel-collector` | Collector authentication                                             |
+| `runner`         | Runner telemetry overrides                                           |
 
 `CHECKPOINTS_ENABLED` is an optional `api` key. After deploying a compatible runner,
 store `CHECKPOINTS_ENABLED=true` and redeploy the API to enable managed checkpoints.
-The API group forwards this value on AWS and GCP; an omitted key or `false` keeps
+`MEMORY_CHECKPOINTS_ENABLED` is an optional `api` key for full (memory + disk)
+checkpoints. Apply the database migrations and deploy memory-capable runners before
+storing `MEMORY_CHECKPOINTS_ENABLED=true` and redeploying the API. The API group
+forwards both values on AWS and GCP; an omitted key or `false` keeps the corresponding
 admission disabled. Changing the stage store alone does not update an existing API revision.
 
 An array group makes every key required. An object distinguishes `required` from `optional`.
@@ -156,6 +159,33 @@ The exact key list lives in the manifest; avoid maintaining a second list in a r
 
 Set `DB_POOL_MAX` in the stage store to limit the number of PostgreSQL connections per API instance.
 Redeploy the API to deliver the value, for example `25`, through the optional API environment group.
+
+`DB_POOL_MIN` opts an instance into a warm connection floor; it defaults to `0` (no retained
+connections and no boot warmup), which keeps small database tiers safe without configuration.
+Stages sized for it set both knobs, for example `DB_POOL_MIN=20` with `DB_POOL_MAX=25`, so
+freshly scaled-out instances absorb request bursts without paying a fresh PostgreSQL connection
+setup per request. Size the floor against the database's `max_connections` budget (per-instance
+floor × maximum instance count, plus the worker, which is always forced to `DB_POOL_MIN=0`).
+`DB_POOL_IDLE_TIMEOUT_MS` defaults to 30 seconds and bounds how long an idle connection above
+the floor is retained.
+
+For example, run this from `apps/infra` to store a warm floor of 20 for prod. The API reads the
+value on its next deployment.
+
+```bash
+npm run mstage env set -- DB_POOL_MIN=20 --stage prod
+```
+
+## PostHog consent backlog
+
+`POSTHOG_CONSENT_BACKLOG_LIMIT` is an optional API setting for AWS and GCP. It defaults to 1,000 messages per API instance and accepts positive whole numbers.
+Only events waiting on an analytics consent cache miss use a slot. Cache hits can send immediately. Each excess cold event increments `posthog_consent_backlog_dropped_total`.
+
+For example, run this from `apps/infra` to store a limit of 250 for dev. The API reads the value on its next deployment.
+
+```bash
+npm run mstage env set -- POSTHOG_CONSENT_BACKLOG_LIMIT=250 --stage dev
+```
 
 ## Invitation link lifetime
 
@@ -191,6 +221,71 @@ configured platform domain, subject to the existing format, reserved-name,
 availability and organization quota checks. The minimum applies only to new
 claims; existing names remain usable if it increases. The dashboard reads the
 minimum from the API, so no frontend setting is needed.
+
+## Cloud Apps
+
+Cloud Apps use the platform PostgreSQL database and organization resources. Their application
+databases use Neon. The API group declares `NEON_API_KEY`, `NEON_ORG_ID`, `NEON_REGION`,
+`NEON_PG_VERSION`, `NEON_DATABASE` and `NEON_ROLE`, plus the `CLOUD_APP_*` settings in
+`mstage.env.json`. `CLOUD_APP_SESSION_SECRET`, `CLOUD_APP_IDENTITY_PRIVATE_KEY`,
+`CLOUD_APP_OAUTH_CLIENTS` and `NEON_API_KEY` are secret references: store their values in the
+cloud secret manager and store `{"address":"projects/<project>/secrets/<name>/versions/<version>"}`
+in the GCP stage store. OAuth clients are a provider-keyed JSON object in the referenced secret.
+Register `https://<stage-api-host>/api/apps/auth/callback/<provider>` on each managed
+OAuth client before deployment. App owners can copy the same URL from the Dashboard's
+sign-in settings when configuring their own client.
+
+The OAuth start and callback routes share the API's anonymous rate limit when
+`RATE_LIMIT_ANONYMOUS_*` is configured. On GCP, Cloud Armor also applies a threshold
+of 120 requests per minute per client IP across those routes and returns HTTP `429`
+for excess requests.
+
+Every API and worker revision receives the same pinned secret versions.
+The session secret and RSA identity key references are required by the API and secret groups;
+preview and apply reject either missing key before creating a revision. Neon credentials remain
+optional for Apps that do not use a database.
+
+The deployment injects the stable API address as `CLOUD_APP_PUBLIC_URL`, the stage's user-domain
+suffix as `CLOUD_APP_DOMAIN`, and the existing storage bucket as `CLOUD_APP_SOURCE_BUCKET`.
+Source objects are stored under `cloud-apps/`; API/worker object permissions cover this prefix.
+`CLOUD_APP_SOURCE_BACKEND` selects GCS on GCP and S3 on AWS.
+
+`CloudAppWorker` uses the API image with `CLOUD_APP_PROCESS_ROLE=worker`. On GCP it has one
+Cloud Run instance with CPU available between requests and an internal-only endpoint. On AWS
+it is an ECS service with one task. The worker starts after the API, shares its database,
+cache and secret configuration, and runs with `RUN_MIGRATIONS=false`; the API role applies
+schema migrations. Deployment work, schedules and cleanup belong to the worker role.
+CPU and memory use the same provider defaults as the API; there is no separate worker sizing.
+The worker polls lazily, so both providers force `DB_POOL_MIN=0` for it after the inherited
+stage environment: the API's retained 20-connection floor is sized for the API's request
+front segment, and a second retained floor in the worker would double steady-state pool usage
+against the same database and exhaust small Cloud SQL tiers.
+
+Publish the API/proxy images with mbuild, inspect the dev mdeploy preview, then apply the
+reviewed commit using the shared deployment workflow. The API image includes the CLI,
+Supervisor and Agent artifacts; no standalone CP Box deployment is required.
+
+The first App deployment needs a shared random `CLOUD_APP_SESSION_SECRET` and an RSA private
+key in `CLOUD_APP_IDENTITY_PRIVATE_KEY` for RS256 end-user identity. Store both as pinned cloud
+secret references. A database-backed App also needs the official Neon API key, organization ID
+and region; an App OAuth login needs its provider client ID/secret in `CLOUD_APP_OAUTH_CLIENTS`.
+These credentials are separate from the dashboard's OIDC client. Source-bucket identity and
+permissions are supplied by mdeploy rather than an access key in the stage store.
+
+For a development branch already pushed to the repository, preview its reviewed commit through
+the existing federated CI workflow:
+
+```sh
+gh workflow run mdeploy-all.yml --ref codex/cloud-app-integration \
+  -f stage=dev -f ref=<full-commit-sha> -f components=api -f apply=false
+```
+
+CI builds API/proxy artifacts from that commit and uses the dev Environment's cloud identity.
+It cannot build an uncommitted local checkout. A local preview instead requires the gcloud CLI,
+its signed-in session and application-default credentials, plus the recovered dev stage
+declaration. `mstage env list --stage dev` prints configuration names without their values;
+use that before deciding which keys need provisioning. An unavailable credential store does
+not establish that a key is absent.
 
 ## Built-in images
 

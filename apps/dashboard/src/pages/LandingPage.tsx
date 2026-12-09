@@ -6,7 +6,9 @@
 import LoadingFallback from '@/components/LoadingFallback'
 import { AccountEntryLayout } from '@/components/SetupLayout'
 import { AsciiButton } from '@/components/ascii'
+import { RoutePath } from '@/enums/RoutePath'
 import { getSignInIntent, prepareSignIn, safeReturnTo } from '@/lib/auth-session'
+import { readReferralCode, REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Navigate, useLocation } from 'react-router-dom'
@@ -20,9 +22,13 @@ const LandingPage: React.FC = () => {
   const [failure, setFailure] = useState(false)
   const errorCode = (error?.innerError as { error?: string } | undefined)?.error
   const cancelled = errorCode === 'access_denied'
-  const returnTo = safeReturnTo(
-    location.state?.returnTo ?? intent?.returnTo ?? location.pathname + location.search + location.hash,
-  )
+  const params = new URLSearchParams(location.search)
+  const returnTo =
+    location.pathname === RoutePath.LANDING && params.has(REFERRAL_CODE_PARAM)
+      ? `${RoutePath.DASHBOARD}?${REFERRAL_CODE_PARAM}=${readReferralCode(params) ?? ''}`
+      : safeReturnTo(
+          location.state?.returnTo ?? intent?.returnTo ?? location.pathname + location.search + location.hash,
+        )
 
   const signIn = useCallback(
     async (chooseAccount = true) => {

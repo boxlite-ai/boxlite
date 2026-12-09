@@ -121,6 +121,8 @@ export function ConsoleTemplatePicker() {
                 type="button"
                 aria-label={`Select ${item.name}`}
                 aria-pressed={activeId === item.id}
+                data-console-action="quickstart_template_selected"
+                data-console-selection={item.id}
                 disabled={busy}
                 onClick={() => {
                   setSelection(item.id)
@@ -188,6 +190,7 @@ export function ConsoleTemplatePicker() {
             variant="primary"
             className="w-full justify-center py-2.5"
             disabled={!canCreate || busy || !validTemplateImage(image) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)}
+            data-console-action="quickstart_template_create_click"
             onClick={() => void deploy()}
           >
             {busy ? 'Creating Box…' : 'Create Box'}

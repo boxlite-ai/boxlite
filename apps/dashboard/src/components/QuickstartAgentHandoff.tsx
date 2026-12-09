@@ -465,6 +465,9 @@ Verify that the credentials are valid and authorized for this task before execut
             <button
               type="button"
               disabled={!handoff || !draft.ready || !request.trim() || copying}
+              data-console-action={
+                preparedRequest === request ? 'quickstart_prompt_copied' : 'quickstart_prompt_prepared'
+              }
               onClick={() => void (preparedRequest === request ? copy() : prepare())}
               className="rounded-none bg-foreground px-5 py-2.5 text-body font-medium text-background transition-opacity hover:opacity-85 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-35"
             >

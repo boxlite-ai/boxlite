@@ -76,7 +76,7 @@ Deploy BoxLite on Kubernetes:
 apiVersion: v1
 kind: Pod
 metadata:
-  name: boxlite-app
+  name: sandbox-worker
 spec:
   containers:
   - name: app

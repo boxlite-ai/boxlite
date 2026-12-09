@@ -41,6 +41,11 @@ service Guest {
   // MUST be called first after connection, before Container.Init
   rpc Init(GuestInitRequest) returns (GuestInitResponse);
 
+  // Initialize the guest and create its container, optionally starting init.
+  // Implementations support safe managed-volume subpaths and the container
+  // security and device fields of ContainerInitRequest.
+  rpc Bootstrap(GuestBootstrapRequest) returns (GuestBootstrapResponse);
+
   // Health check
   rpc Ping(PingRequest) returns (PingResponse);
 
@@ -79,12 +84,29 @@ service Ssh {
   // Apply supplied fields; absent fields retain their current desired values.
   // With neither field supplied, query live status without initialization or writes.
   rpc Control(SshControlRequest) returns (SshControlResponse);
+  // Drain bounded local authentication observations; never starts a Box.
+  rpc TakeUsage(SshUsageRequest) returns (SshUsageResponse);
+  // Stream pending and newly accepted authentications from the same bounded queue.
+  rpc WatchUsage(SshUsageRequest) returns (stream SshUsageResponse);
+}
+
+message SshUsageRequest {}
+message SshUsageEvent {
+  string id = 1;
+  uint64 occurred_at_ms = 2;
+}
+message SshUsageResponse {
+  repeated SshUsageEvent events = 1;
+  uint64 dropped_total = 2;
 }
 
 // Command execution
 service Execution {
   // Start execution immediately.
   rpc Exec(ExecRequest) returns (ExecResponse);
+
+  // Start execution, stream its output, and report its exit status.
+  rpc ExecStream(ExecRequest) returns (stream ExecStreamResponse);
 
   // Snapshot of live registered sessions, including the container init.
   rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
@@ -152,6 +174,20 @@ message GuestInitSuccess {}
 
 message GuestInitError {
   string reason = 1;
+}
+
+message GuestBootstrapRequest {
+  GuestInitRequest guest_init = 1;
+  ContainerInitRequest container_init = 2;
+  bool auto_start = 3;
+}
+
+message GuestBootstrapResponse {
+  string guest_version = 1;
+  bool safe_volume_sub_path = 2;
+  ContainerInitResponse container_init = 3;
+  bool started = 4;
+  string error = 5;
 }
 
 // Unified volume mount specification
@@ -489,6 +525,10 @@ message BindMount {
   // The directory was saved while the box was stopped: its target must be
   // empty and reached through no symbolic link, and its owner is not remapped.
   bool added = 9;
+  // Internal cloud-volume hint: create missing relative directories under the
+  // shared volume root before resolving them. Only a current host sets this,
+  // and only for read-write cloud mounts. It is not a public create flag.
+  bool create_missing = 10;
 }
 
 message ContainerInitResponse {
@@ -642,6 +682,26 @@ message ExecResponse {
 message ExecError {
   string reason = 1;
   string detail = 2;
+}
+
+message ExecStreamResponse {
+  oneof event {
+    // Always first. A start error ends the stream without an exit frame.
+    ExecResponse started = 1;
+    ExecOutput output = 2;
+    // Last on a successful start, after output has ended.
+    WaitResponse exit = 3;
+    // Optional early exit status: the leader exited but output may still be
+    // open in descendants. Identical to the final exit status.
+    WaitResponse process_exited = 4;
+    // Closes both output channels independently of process exit. A nonempty
+    // diagnostic reports an output failure without invalidating exit status.
+    ExecStreamOutputFinished output_finished = 5;
+  }
+}
+
+message ExecStreamOutputFinished {
+  string diagnostic = 1;
 }
 
 // Attach: output only

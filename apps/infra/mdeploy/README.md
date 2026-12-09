@@ -125,7 +125,8 @@ To test this PR's deployment program, dispatch the workflow with
 Runner hosts retain local box state and are protected against replacement. Boot-image, startup and
 attached-disk changes are ignored for existing hosts; binary and unit-environment updates have a separate path.
 
-Updates verify artifact checksums and readiness. Already-converged hosts need no restart;
+For a staged Runner, first boot and upgrades match the literal archive name in its sidecar and verify the SHA-256 before extraction.
+Updates also verify readiness. Already-converged hosts need no restart;
 release downgrade requires the explicit operator command. Follow [GCP runner convergence](../docs/gcp/runners.md)
 or [AWS runner convergence](../docs/aws/runners.md) for the update mechanism and its completion boundary.
 
@@ -164,9 +165,9 @@ Each stage declares `home`; that field selects credentials, store backend, engin
 There is no repository-wide cloud default. Read the separate [GCP](../docs/gcp/architecture.md) or
 [AWS](../docs/aws/architecture.md) architecture and operations guides for resource mappings and network paths.
 
-For the GCP `stage` environment, API, Collector and Registry Proxy declare the Service-level label `stage=stage`.
+For the GCP `stage` environment, the API, Collector, Registry Proxy and both Secret Server services declare the service-level label `stage=stage`.
 Backoffice uses this label to scope discovery within the shared dev project; labels do not provide IAM isolation.
-These declarations leave revision labels and all other environments unchanged. Service discovery requires deployment and Cloud Asset indexing.
+Service discovery requires deployment and Cloud Asset indexing.
 
 GCP workload service accounts keep the `<appShort>-<stage>-<artifact>-run` identity format and the 30-character limit.
 For `stage`, two artifact segments use shorter names:
@@ -184,6 +185,18 @@ the Proxy and ClickStack backend `healthChecks` fields take the health-check res
 These fields are not arrays, despite their plural names. Kubernetes, firewall and forwarding-rule port lists retain their separate array contracts.
 The provider-shape regressions inspect actual constructor inputs; a successful preview must also be checked for type warnings before apply.
 
+### Private registry upstreams
+
+On GCP stages with a registry proxy, an organization's matching credential
+allows private pulls from a custom HTTPS registry with a same-host Bearer token
+endpoint. Deploy the registry proxy before the API when enabling custom private
+registries.
+
+The optional `REGISTRY_PROXY_UPSTREAM_HOSTS` setting in the stage's `deploy`
+group controls anonymous pulls through the proxy. A nonempty value replaces the
+default hosts. Anonymous pulls that go directly through a Runner use the API's
+separate `BOXLITE_IMAGE_REGISTRY_ALLOWLIST`.
+
 ## CI orchestration
 
 [mdeploy-all.yml](../../../.github/workflows/mdeploy-all.yml) resolves the requested ref, ensures
@@ -192,16 +205,17 @@ exist in GHCR; the workflow imports their digests into the target stage's AR/ECR
 enforces that stage's scan policy before deployment. Missing GHCR images stop the run and print
 a manual `mbuild-release` dispatch command. Deployment never starts a release build.
 GCP imports and scans use `GCP_IMAGE_PUBLISHER`; the job restores `GCP_DEPLOYER` before image verification and apply.
-It is the public rollout entrypoint; the internal CLI receives the same `components` selection for preview and apply.
+The workflow uses the CLI default for a full preview or apply and passes an explicit component for a scoped deployment.
 
 | Selection | GCP deployment scope |
 | --- | --- |
-| `api` | Existing Cloud Run `Api` service and API Secret Manager read grants; image/env changes create a new revision |
+| `api` | Existing Cloud Run `Api` and `CloudAppWorker` services and API Secret Manager read grants; image/env changes create new revisions |
 | `runner` | Existing Runner OS Policy assignments and artifact-read grant; retains canary-before-fleet rollout and waits |
 | `api+runner` (default) | Full infrastructure graph, including shared resources and topology changes |
 
 AWS/SST supports only `api+runner`; individual API/Runner selection fails before artifact preparation.
 GCP scoped updates require an existing workload and do not bootstrap a new stack.
+The first Cloud Apps deployment requires `api+runner` to create its worker and source-storage grants.
 Runner selection refuses changed host counts, labels or policy membership; reconcile those through a full deployment.
 Component routing handles each selection explicitly and checks exhaustiveness at compile time.
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.
@@ -212,16 +226,26 @@ For a configuration-only change, select its component and reuse the deployed art
 Pulumi still evaluates the full inline program and validates its inputs, using recorded outputs for untargeted dependencies.
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
-Runner-only runs skip container-image verification; API-only release runs require a published release but not Runner attachments.
+On GCP, a Runner-only release plan validates the Runner manifest and archive digests and targets the Runner OS policies and artifact access grant.
+It can use a release that predates the Secret Server image. API-only checks the API digest. A full deployment checks all images selected for its stage and cloud before the mstage callback.
+
+For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
+On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
+For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
+For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 
-A commit or open PR merge commit is accepted for `dev` and `stage`; both may use candidate workflow branches.
-`prod` requires a published release; release dispatches run from `main`.
-Stage resolves stable tags to their commits and uses SHA-tagged images and a commit Runner build.
-Dev/prod release deployments import the existing version-qualified images from GHCR.
-Commit images and Runner artifacts each have a parallel plan/build matrix leg with isolated checkout and cloud credentials.
-Review both pending preparation jobs as one target Environment batch; commit deployment requires a separate approval.
-Published releases verify, import and deploy within one protected job, requiring one approval.
+Dev and stage accept a full SHA, an open mergeable PR into `main`, or `HEAD` (the workflow commit). Commit deployments run infrastructure and build the selected components at that resolved SHA. A stable version uses the workflow commit for infrastructure and pinned release artifacts in every stage. Prod requires the workflow on `main` and a release commit reachable from `main`. Dev and stage also admit custom workflow branches.
+
+The Runner archive version comes from the same commit as the build, including when the deployment workflow runs from another branch.
+Release deployments import the existing version-qualified images from GHCR.
+When the target GitHub Environment requires reviewers, a commit or PR has two approval stages.
+
+1. **Approve the selected builds.** Images and Runner artifacts have separate parallel jobs. When both are selected, wait until both jobs are pending to approve them together.
+2. **Approve deployment after all selected builds succeed.** The final job calls Backoffice to prepare mstage only after approval, then runs preview or apply.
+
+A failed build or a rejected or cancelled final approval prevents the mstage callback. A stable tag uses one protected deployment job and one target Environment approval for verification, import and deployment.
+
 The shared image and deployment actions preserve the same artifact and apply checks. Check actual environment reviewers and branch protections separately: source
 configuration is not evidence of the live GitHub settings.
 
@@ -287,3 +311,96 @@ so moving the helper preserves its check against the shared store's allowlist.
 
 Run `make test:apps:infra` from the repository root for tooling checks. A passing local test or
 preview is not live rollout proof; follow the [deployment verification](../docs/deployment.md#verify-the-result).
+## GCP Secret Server
+
+A full GCP `dev`, `stage` or `prod` deploy creates `boxlite_secrets` on the existing Cloud SQL instance and connects through
+the mounted Unix socket as `boxlite`. The database and generated 32-byte master key have Pulumi replacement protection.
+Write and fetch revisions receive pinned Secret Manager versions for `DATABASE_URL` and `SECRET_MASTER_KEY_BASE64`.
+The shared PostgreSQL account retains access to both databases. Each stage generates its own key. Both production
+roles run with `ENVIRONMENT=production` and Google authentication. They use the same `SECRET_MASTER_KEY_ID` and
+numbered `SECRET_MASTER_KEY_BASE64` version across revisions. Restore the database with the matching key ID and material.
+
+| Cloud Run role | Ingress and invoker | Application checks |
+| --- | --- | --- |
+| `write` | Internal, API service account | Google token audience and API email allowlist |
+| `fetch` | Internal, Runner service account | Full instance identity, project, service account and registered machine ID |
+
+In dev, stage and prod, Cloud Run keeps one instance of each service warm even when idle.
+Write and fetch scale independently with CPU usage and concurrent requests. Each revision can scale up to two instances.
+
+Both Secret Server roles attach to the stage's primary private subnet using its regional resource ID
+(`projects/<project>/regions/<region>/subnetworks/<name>`). Both callers use the private `run.app` DNS zone.
+Deployment selects the Cloud Run serving URL that matches
+the role's configured Google token audience. If Cloud Run omits that address, deployment stops before distributing it.
+The API receives the write URL. On full apply, once the VMs exist and any extra Runner registrations finish,
+the deployment host waits up to five minutes for `/api/health` on the public API. For each slot it reads
+the live GCE instance ID as a decimal string by project, zone and VM name using `gcloud compute instances describe`.
+It then uses the slot's token to read the UUID from `GET /api/runners/me` on the same origin, retrying briefly
+if the default Runner is still registering.
+It verifies the registered name and v2 API version and passes the complete `gcp_iit` map to the fetch revision.
+A missing identity, repeated UUID or failed lookup stops publication. A later full apply reads the current fleet
+again, including replacement VMs and re-registered Runners. The GCE OS Config policy distributes the verified
+fetch URL and the VM IDs from the ready Fetch revision serving all traffic. If an apply stops after discovery,
+a Runner-only retry uses the registry from the last completed Fetch rollout. A replacement VM needs a full apply to enroll.
+OS Config installs the URL and the host's own ID in `/etc/boxlite/secret-fetch.env` through a systemd drop-in.
+This can run before first boot finishes and survives the boot script rewriting `runner.env` on restart.
+The startup wrapper checks the ID against GCE metadata before launching the Runner. API registration
+can complete while the host waits. OS Config applies the environment before checking the binary. Release updates
+wait for the restarted Runner to report its current version before deciding whether to replace it.
+Existing VMs keep their original boot scripts and receive the settings during the full rollout.
+When only the enrollment ID needs installing, OS Config leaves a running Runner and its Boxes in place after
+verifying the process already uses the correct fetch URL. A waiting startup wrapper or changed runtime settings
+still require service activation.
+Use a full deploy to provision or change this registry; component previews and Runner-only updates do not run identity discovery.
+Set `SECRET_SERVER_ENABLED=true` in the API group to exercise forwarding and wait for Runner OS Config convergence before the E2E test.
+
+Cloud Run sends the write and fetch service logs to Cloud Logging in dev, stage and prod.
+To enable Secret Server alerts in an environment, set `SECRET_SERVER_INCIDENT_CHANNEL` in its deploy group to
+`projects/<stage-project-id>/notificationChannels/<id>` for its incident.io webhook channel.
+Leaving it unset or empty skips the three log-based metrics and their alert policies. Removing a previously configured
+channel removes those managed resources on the next full apply. Alerts cover decryption failures, API-confirmed replays
+and high successful fetch counts.
+The default volume threshold is 100 successful requests for one Runner in five minutes, summed across revisions.
+`SECRET_SERVER_FETCH_LIMIT` overrides that count. Fetch-side metrics start receiving events when the fetch handler is deployed.
+
+### Extra Runner registration
+
+Registration accepts HTTP 201 and 409. On GCP, every registration POST that returns 401 triggers a retry, including failures caused by an invalid admin key.
+AWS registration fails immediately on 401. Both providers fail immediately on 403.
+
+Retries wait 5, 10, then 20 seconds, followed by 30-second intervals. The five-minute deadline starts at the first POST for each Runner.
+Network errors, 429s and server errors share a four-attempt budget.
+
+### Verify a rollout
+
+1. Select the workflow branch and candidate ref. For a PR, review the resolved merge commit. For a stable release, review the workflow commit and the published artifact digests.
+   Every stage API-only candidate (tag, SHA or PR merge commit) must support the worker role and register CloudAppWorker.
+   The workflow checks the selected commit before building images. For example, `v0.16.1` passes and `v0.16.0` is refused.
+   For prod in Backoffice, select
+   `prod` and a published stable GitHub Release containing the production-capable Secret Server image. Use the same
+   release for preview and apply, with protected-stage confirmation on apply. Full rollbacks also need a compatible image.
+2. Preview `components=api+runner`. Check the plan for the dedicated database on the existing instance, the two internal services,
+   the per-service invokers and the secret references. Where alerts are enabled, check the incident channel on each policy.
+   Apply the reviewed revision using the same inputs.
+3. Keep `SECRET_SERVER_ENABLED` absent or `false` on the deployed API revision. From the corresponding authorized workload in the VPC,
+   request each service's `/ready` with a Google ID token for that service URL. Record only the status and revision.
+   Cross-call using the other workload's identity and a fresh token for the destination to verify IAM denial.
+4. Inspect the schema from an authorized SQL session with the query below. Both revisions complete startup only after running migrations
+   and reading back the encrypted canary. A second successful startup with the pinned key checks persistence.
+
+```sh
+gh workflow run mdeploy-all.yml --repo boxlite-ai/boxlite --ref "$DEPLOY_BRANCH" \
+  -f stage=dev -f ref="#$PR_NUMBER" -f components=api+runner -f apply=false
+gh workflow run mdeploy-all.yml --repo boxlite-ai/boxlite --ref main \
+  -f stage=stage -f ref="$RELEASE_TAG" -f components=api+runner -f apply=false
+```
+
+```sql
+SELECT current_database(), current_user,
+       (SELECT max(version_id) FROM goose_db_version WHERE is_applied) AS migration_version,
+       EXISTS (SELECT FROM key_verification_canary WHERE id = 1) AS canary_present;
+```
+
+Expect `boxlite_secrets`, `boxlite`, the image's migration version and `true`. Both authorized readiness requests return HTTP 200.
+Keep the Actions run, resolved SHA, revision names and status codes with the acceptance result.
+Run Box E2E after the write handler, fetch handler and v2 Runner are deployed to dev.

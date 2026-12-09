@@ -4,6 +4,11 @@ name: Config
 
 on:
   workflow_call:
+    inputs:
+      spec_platform:
+        description: Select all, linux-x64, or except-linux-x64.
+        type: string
+        default: all
     outputs:
       # === Platform/Matrix Configuration ===
       platforms:
@@ -49,3 +54,5 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/ci-config
         id: config
+        with:
+          spec_platform: ${{ inputs.spec_platform }}

@@ -9,18 +9,166 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::raw::c_int;
 
-use boxlite::{SshConfig, SshStatus};
+use boxlite::{BoxliteResult, SshConfig, SshStatus, SshUsageBatch};
+use futures::stream::BoxStream;
 
 use crate::CBoxHandle;
 use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
 use crate::event_queue::{
-    CBoxSshConfigureCb, CBoxSshDisableCb, CBoxSshEnableCb, CBoxSshStatusCb, OwnedFfiPtr,
-    RuntimeEvent, push_event,
+    CBoxSshConfigureCb, CBoxSshDisableCb, CBoxSshEnableCb, CBoxSshStatusCb, CBoxSshUsageCb,
+    OwnedFfiPtr, RuntimeEvent, push_event,
 };
 
 /// A rejected configure body reports this constant, mirroring the REST
 /// handler: serde's message can quote the caller's key material.
 const INVALID_CONFIG: &str = "invalid SSH configuration";
+
+type UsageStream = BoxStream<'static, BoxliteResult<SshUsageBatch>>;
+
+// The Go reader issues one next call at a time and drops the reader on cancellation.
+// A pending next owns the stream mutex until its batch has been delivered or aborted.
+pub struct RunnerSshUsageReader {
+    stream: std::sync::Arc<tokio::sync::Mutex<UsageStream>>,
+    pending: Option<tokio::task::AbortHandle>,
+}
+
+impl RunnerSshUsageReader {
+    pub(crate) fn new(stream: UsageStream) -> Self {
+        Self {
+            stream: std::sync::Arc::new(tokio::sync::Mutex::new(stream)),
+            pending: None,
+        }
+    }
+}
+
+/// Create a lazy private Runner stream. The caller owns the returned reader.
+///
+/// # Safety
+/// The box handle must be live for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_ssh_watch(
+    handle: *mut CBoxHandle,
+) -> *mut RunnerSshUsageReader {
+    use futures::{StreamExt, TryStreamExt};
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let ssh = handle.handle.ssh();
+    let stream = futures::stream::once(async move { ssh.runner_watch_usage().await })
+        .try_flatten()
+        .boxed();
+    Box::into_raw(Box::new(RunnerSshUsageReader::new(stream)))
+}
+
+/// Cancel the pending read, if any, and release the subscription.
+///
+/// # Safety
+/// The reader must be null or uniquely owned and freed exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_ssh_watch_free(reader: *mut RunnerSshUsageReader) {
+    if !reader.is_null() {
+        let reader = unsafe { Box::from_raw(reader) };
+        if let Some(task) = reader.pending {
+            task.abort();
+        }
+    }
+}
+
+/// Read the next batch from an open subscription using the normal drain queue.
+///
+/// # Safety
+/// The reader and box must be live. The sole owner serializes calls and keeps
+/// the callback valid as for boxlite_internal_runner_ssh_take_usage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_ssh_watch_next(
+    handle: *mut CBoxHandle,
+    reader: *mut RunnerSshUsageReader,
+    cb: CBoxSshUsageCb,
+    user_data: *mut c_void,
+    out_error: *mut FFIError,
+) -> BoxliteErrorCode {
+    use futures::StreamExt;
+    let cb = crate::unwrap_cb_or_return!(cb, out_error);
+    let (Some(handle), Some(reader)) = (unsafe { handle.as_ref() }, unsafe { reader.as_mut() })
+    else {
+        unsafe { write_error(out_error, null_pointer_error("SSH usage reader")) };
+        return BoxliteErrorCode::InvalidArgument;
+    };
+    let stream = reader.stream.clone();
+    reader.pending =
+        Some(submit_usage_batch(
+            handle,
+            cb,
+            user_data as usize,
+            async move {
+                stream.lock().await.next().await.unwrap_or_else(|| {
+                    Err(boxlite::BoxliteError::Rpc("SSH usage stream ended".into()))
+                })
+            },
+        ));
+    BoxliteErrorCode::Ok
+}
+
+/// Drain accepted SSH authentication evidence from an existing local guest.
+/// Never starts a box or sends analytics. The guest RPC has a one-second budget.
+/// REST runtimes and guests without this RPC report Unsupported asynchronously.
+///
+/// # Safety
+///
+/// `handle` must be a live box handle and `cb` must be non-null. The callback
+/// owns the returned JSON and must free it with `boxlite_free_string`.
+/// The error is borrowed during the callback. `user_data` and `cb` must remain
+/// valid until dispatch or queue disposal, as for `boxlite_box_ssh_status`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_ssh_take_usage(
+    handle: *mut CBoxHandle,
+    cb: CBoxSshUsageCb,
+    user_data: *mut c_void,
+    out_error: *mut FFIError,
+) -> BoxliteErrorCode {
+    let cb = crate::unwrap_cb_or_return!(cb, out_error);
+    if handle.is_null() {
+        unsafe { write_error(out_error, null_pointer_error("handle")) };
+        return BoxliteErrorCode::InvalidArgument;
+    }
+    let handle = unsafe { &*handle };
+    let lite = handle.handle.clone();
+    submit_usage_batch(handle, cb, user_data as usize, async move {
+        lite.ssh().runner_take_usage().await
+    });
+    BoxliteErrorCode::Ok
+}
+
+fn submit_usage_batch(
+    handle: &CBoxHandle,
+    cb: crate::event_queue::CBoxSshUsageFn,
+    user_data: usize,
+    read: impl std::future::Future<Output = BoxliteResult<SshUsageBatch>> + Send + 'static,
+) -> tokio::task::AbortHandle {
+    let queue = handle.queue.clone();
+    handle
+        .tokio_rt
+        .spawn(async move {
+            let result = read.await.and_then(|batch| {
+                let json = serde_json::to_string(&batch).map_err(|_| {
+                    boxlite::BoxliteError::Internal("SSH usage serialization failed".into())
+                })?;
+                CString::new(json).map_err(|_| {
+                    boxlite::BoxliteError::Internal("SSH usage serialization failed".into())
+                })
+            });
+            push_event(
+                &queue,
+                RuntimeEvent::SshUsage {
+                    cb,
+                    user_data,
+                    result,
+                },
+            )
+            .await;
+        })
+        .abort_handle()
+}
 
 /// Guest SSH listener state as observed by one call; carries no credentials.
 ///

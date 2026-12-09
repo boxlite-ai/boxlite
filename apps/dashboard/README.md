@@ -3,6 +3,10 @@
 The web console at `app.boxlite.ai`. A Vite + React app, built and tested
 through Nx as the `dashboard` project.
 
+From `apps/`, `npm run start:dev` starts the local console at
+`http://localhost:3000` and proxies `/api` to the dev control plane. An unset or
+empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
+
 ## Create Box sizing
 
 New Box presents six named presets from 0.125 to 4 vCPU, retaining the existing
@@ -57,11 +61,83 @@ benefits table. Unknown tiers or configurations beyond those limits do not get a
 plan-specific quote. View plans opens a separate tab, preserving the mounted create
 draft without storing environment variables or triggering payment or creation.
 
+## App hosting
+
+See the [UI walkthrough and screenshots](app-hosting-ui.md) for the current mock experience.
+
+Every organization sees **Applications → Applet**. The App list and the early access
+page both use **Applet** as their title. If the organization lacks `read:apps`,
+both the menu and direct App links open the early access page.
+Select **Get early access** to ask the BoxLite team to contact you at your
+account email. Backoffice grants access separately.
+
+Members with effective `read:apps` go directly to the App list or the linked App
+and environment. In an invited organization, members who lack App read permission
+see a prompt to contact their organization administrator.
+Creating and editing Apps requires effective `write:apps`. Deleting an entire
+App requires effective `delete:apps`. API key creation offers the App scopes
+enabled for the organization that the current member can grant.
+
+In mock mode, `/dashboard/apps?appHosting=enabled` opens the sample Apps list
+directly. Use `?appHosting=restricted` to try the early access request. With
+`VITE_MOCK_MULTIPLE_ORGANIZATIONS=true`, select **Research Collective** to try
+the request flow for an uninvited organization.
+
+App hosting uses the Console's shared resource headings, buttons and type scale.
+UI text uses Inter; code, URLs, paths and technical values use Commit Mono.
+Applications appear in a responsive card grid. Each card opens its detail page;
+the open-app and menu actions are independent. Screenshots use a neutral app
+BoxLite illustration until loaded, including when the preview request fails.
+App names identify applications; their platform address is assigned automatically
+using an environment identifier, not the app name. Mock addresses also use generated IDs.
+Detail actions use shared Console buttons, and secondary screens use keyboard-accessible
+segmented tabs. App detail spacing uses a single 16px rhythm between identity,
+primary navigation and content; tab wrappers add no extra vertical margins. The early-access illustration follows the idea → code → hosted app flow in a
+4.8-second entrance sequence, then settles. Undeployed cards show an unassembled outline Box and draft window, distinct from the
+filled cloud-app illustration used when a deployed app has no screenshot.
+Card illustrations occupy the central 64% of the preview area, leaving a quiet
+margin around the artwork; actual screenshots fill the preview area.
+Card placeholders stay static;
+reduced-motion preferences disable the sequence. The early access page reuses the
+agent handoff logos to show compatible coding agents below the product description.
+
+**Applet** appears immediately after CI in Applications. It uses the same OIDC session,
+organization switcher and resource permissions. Its management requests go to
+`/api/v1/{organizationId}/apps` through the shared `ApiClient`; the App detail
+projection is `GET /apps/{appId}/view` within that organization namespace.
+Deployments, environments, services, authentication, database, volumes,
+variables and logs remain within the selected organization and environment.
+
+The Apps list, App details and environment list show the URL after the environment's
+first healthy deployment. The BoxLite preview URL uses none of the organization's
+platform-domain allowance. To attach a name the organization holds, open the
+environment's **Domains** tab and choose **Bind domain**.
+
+Deleting an active App moves it to **Recently deleted** for seven days. Choose
+**Restore** to bring it back, or **Delete** beside Restore to remove it permanently
+before the retention period ends. Enter the App name to confirm. Permanent deletion
+removes the App's Boxes, volumes, database project and stored source. Its name
+becomes available again when cleanup finishes.
+
+The App overview gives your coding agent the organization URL, App name and
+environment. Install the [BoxLite CLI](../../docs/reference/cli/README.md#installation--verification). Run the `boxlite auth login` command in the
+instructions to sign in with your account or an organization key. Then run
+`boxlite app init --app <name> --env <environment>` in the project directory.
+To create an organization key for deployments, open **API Keys → New API key →
+Adjust permissions** and select Apps read and write access.
+
+App query keys include the organization. Switching organizations resets open
+forms and takes the user back from App details to the App list.
+Mutations retain their originating organization and environment, so a late
+response refreshes only that scope. Source archives, exports and previews use
+the platform bearer, and opening a private App uses a one-time browser ticket.
+No separate console login, cookie client or production mock backend is required.
+
 ## New-account email policy
 
-First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. Without
-public `turnstile` settings, the console loads business providers directly and the
-API keeps automatic local registration.
+First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. The
+console loads business providers directly for ordinary sign-ins when no public
+`turnstile` settings are present. The API then handles automatic local registration.
 
 With verification enabled, the console checks `GET /users/me` after OIDC sign-in,
 before loading organizations or connecting notifications. A `registration_required`
@@ -111,6 +187,18 @@ background refresh; decisions are scoped to identity and organization. Local dis
 still uses the existing policy. Cross-browser completion remains a separate server
 contract and is not inferred from a saved use case.
 
+### Product analytics preferences
+
+The Welcome organization form offers an optional PostHog analytics checkbox next to the Terms of Service and Privacy Policy acknowledgment. A user without an existing grant can leave it unchecked and continue. Checking it saves the account's grant and locks the Welcome checkbox. To withdraw consent, use Privacy Preferences in Settings. Collection starts after an explicit grant. Earlier visits and interactions are discarded.
+
+Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change **Product analytics**. Each choice covers the signed-in account and organizations it created. A member’s interaction also requires the organization creator’s grant. The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
+
+Console analytics sends up to two requests at once and holds up to 16 additional events in memory during rapid interaction. Each queued event keeps its original page and occurrence time. A full queue drops new events. A consent change, an account or organization switch, or leaving the Console clears unsent events.
+
+The Dashboard uses the last confirmed consent while a preference is saving. If the save fails, the preference control shows an error. Once the API confirms a withdrawal, collection stops across the account’s organizations in the Console.
+
+See the [Settings switch](review-assets/product-analytics/settings.png).
+
 ## Managed checkpoints
 
 **Boxes → Checkpoints** lists reusable disk archives captured from eligible stopped Boxes.
@@ -130,6 +218,13 @@ Capture, restoration and deletion require Box-write permission; read-only member
 Queries and dialogs stay scoped to the selected organization, so old results cannot affect a new selection.
 API, SDK and CLI recovery remain separate. The mock preview supports capture, restoration and deletion.
 See [Checkpoint controls and recovery](#checkpoint-controls-and-recovery) for request states.
+
+## Managed volumes
+
+**Volumes → New Volume** selects Standard storage by default in the shared themed selector. Performance storage
+is labeled `Performance (Low-Latency IO) · Contact to apply` and offered only when the API advertises `filestore_enabled`;
+unsupported deployments keep the option disabled. The API assigns the underlying Filestore instance. Creation and
+Box failures retain the server reason plus non-sensitive HTTP status, error code and Box ID when available.
 
 ## SSH access
 
@@ -354,6 +449,13 @@ in `src/mocks`, with no backend and no login. Its `VITE_BASE_API_URL` must end i
 `/api`: `ConfigProvider` appends routes to that base directly, while the
 handlers are mounted under `VITE_API_URL`. When the two disagree, `/config`
 goes unanswered and the console never leaves its loading screen.
+
+The Apps preview includes a live `demo-shop` and a draft `starter`. Create an App
+or open its detail tabs to explore it. Deleting an App moves it to **Recently
+deleted**. Choose **Restore** there or **Undo** in the notification to bring it
+back, or choose **Delete** to permanently remove it from the current preview.
+Reloading the preview resets the sample data. Runtime operations require
+the Cloud Apps API.
 
 The image catalog mock answers the way the API does, so the console can be
 judged against real refusals rather than happy paths: a tenant image is listed
@@ -589,9 +691,15 @@ where it has to be right. It is built per registry: GitHub, Docker Hub, Quay
 and each Container Registry host get their own steps (where to make the token,
 which scope, what the username is), and the scope a credential will cover is
 shown as it is typed (`ghcr.io/acme/*`), with an unterminated prefix completed
-rather than refused. The registries offered are the API's default
-`REGISTRY_PROXY_UPSTREAM_HOSTS`; a stack configured with others needs
-`PROVIDERS` changed with it.
+rather than refused.
+
+Select a provider from **Presets** or type a hostname in
+**Registry**. For a custom registry, enter its lowercase domain name and the
+username and pull token it issued. The registry must use HTTPS and serve its
+Bearer token endpoint on the same host.
+
+The **Connect a registry** link on a Box with a failed private pull opens the
+form with the registry hostname filled in, including custom hostnames.
 
 Refusals are named in the reader's terms: a duplicate says which scope already
 has a credential, and a removal refused because boxes pull through it names
@@ -624,14 +732,39 @@ duplicates, updates with fixed scope, write permissions, and refusals named by b
 
 ## Console API key permissions and expiration
 
-**New API key** defaults to **Operate boxes** (`write:boxes`) and **30 days**.
-The Access selector offers Operate boxes, Manage box lifecycle (adds Box deletion),
-and Use boxes with volumes (adds Volume read and write). A preset requires every
-scope in its bundle; unavailable presets explain the missing capabilities.
+**New API key** defaults to **All available permissions** and **30 days**.
+This selects every grant the signed-in member can choose in the current
+organization.
 
-**All available permissions** explicitly selects every supported permission the
-current member can grant in this organization; it does not change the default.
-The overall summary and resource groups show selected/available counts, such as
+The Console includes new schema permissions when it is built with the updated
+API client.
+
+To issue a narrower key, select **Operate boxes**, **Manage box lifecycle** or
+**Use boxes with volumes**. Each of these presets requires every scope in its
+bundle, and an unavailable preset lists the missing scopes.
+
+**Adjust permissions** shows each grant in its resource group. Permissions
+without a dedicated group appear under **Other permissions**. Manual changes
+select **Custom access**, and technical scope identifiers are available in
+expandable details.
+
+A permissions refresh keeps the draft grants. If the available set changes,
+reselect **All available permissions** to update the selection.
+
+Empty and revoked selections block creation. Creation also waits for permissions
+to load, and a refresh is available after a failure.
+
+Permissions apply across the organization.
+
+Each named option shows its permission count. Selecting a valid preset displays
+**This preset includes N permissions** and its constituent permission labels without
+opening advanced settings. For example, **Use boxes with volumes · 3 permissions**
+includes Operate boxes, View volumes, and Manage volumes. Switching presets replaces
+the selected bundle; it does not accumulate permissions from earlier choices.
+Preset previews: [desktop](../../docs/contributing/investigations/assets/api-key-access-presets/desktop.png)
+and [390px viewport](../../docs/contributing/investigations/assets/api-key-access-presets/narrow.png).
+
+Custom access and All available permissions summaries, plus resource groups, show selected/available counts, such as
 **13/13 permissions selected** and **3/3 selected**. Implicit Box reading is excluded.
 
 Manual complete selections also show **All available permissions selected**.
@@ -644,18 +777,13 @@ Loading and errors hide stale counts.
 Selection completeness previews: [before](../../docs/contributing/investigations/assets/api-key-all-permissions/before.png),
 [all selected](../../docs/contributing/investigations/assets/api-key-all-permissions/after.png),
 and [390px viewport](../../docs/contributing/investigations/assets/api-key-all-permissions/narrow.png).
-
-Adjust permissions opens resource groups for independent choices within the
-signed-in member's available scopes. Manual changes mark the choice Custom access;
-technical scope identifiers live in expandable details. Deleting Boxes and member management require explicit selection.
-
-Without
-Box-write permission the form starts with no selection; empty or revoked selections
-cannot be submitted. Permission loading and failures block creation and failures
-provide refresh. Permissions apply across the selected organization, not a single Box.
-
 Box reading is implicit and cannot be disabled in this form. Managing image aliases
 includes alias deletion; using an image does not automatically require catalog access.
+
+The Apps group offers independent read, write and delete access. For example,
+`boxlite app status` needs read access and `boxlite app deploy` also needs write
+access. Permission labels and the key inventory summarize these grants with the
+same Apps group.
 
 Users can explicitly select **No expiration**, 90 days or one year. Existing keys
 and Quickstart defaults are unchanged. A successful creation displays the returned
@@ -766,30 +894,39 @@ See [Cloud sandbox sizes](../../docs/guides/resource-limits.md#cloud-sandbox-siz
 
 **Domains** is a primary navigation page alongside Images and Volumes. It lists
 the selected organization's full hostnames and Box/port, App, or unbound targets.
-The filter matches hostnames and target names/IDs. Request domain lives in the
-resource toolbar; each row can copy its full hostname with explicit clipboard
-feedback. Empty, filtered-empty, permission and load-error states are distinct.
-Associated with links Box targets to their existing details page. App targets
-remain text because the console has no App details route; unbound targets show —.
+The filter matches hostnames and target names/IDs.
+
+Request domain lives in the resource toolbar, and each row can copy its full
+hostname with explicit clipboard feedback. Empty, filtered-empty, permission
+and load-error states are distinct.
+
+Associated with links Box targets to their details page and displays the App and
+environment for App targets. Unbound targets show —.
 The page and request dialog use the shared console buttons and square surfaces.
-Use **Request domain** to enter a short name and preview the full hostname; a
-successful request holds the name without binding it. Quota and Box write
-permission apply. Bind acquired full hostnames through the CLI or SDK; binding
-does not request names, and App binding remains reserved. Unbinding retains
-ownership and consumes the same quota slot.
+
+Use **Request domain** to enter a short name and reserve the full hostname shown
+in the dialog. For an App, open the
+environment's **Domains** tab and choose **Bind domain**. Unbinding retains
+ownership and keeps the name in the organization's allowance.
 
 The request dialog explains reservation versus binding; the list has no separate
 connection-help footer. Successful requests clear filtering and show a reservation confirmation.
 Late results from a previous organization invalidate that organization's cache
 without showing a success notification in the current organization.
 
-The **Managed domain** tab lists only platform hostnames, including its filter, count and allowance.
+The **Managed domain** tab lists platform hostnames and the organization's allowance.
+New organizations can hold one platform hostname by default, and names acquired
+with **Request domain** count toward that allowance. BoxLite App preview URLs use
+no domain allowance.
+
+Organizations retain their stored allowances and existing names on upgrade.
 **Custom domain** includes draft and replaced configurations.
 Its separate one-domain allowance excludes replaced configurations.
 
 Both tabs use underline navigation and the same Domain, Target type, Associated with, Port and Actions columns.
-Actions copies the hostname; select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
-Binding and unbinding use the CLI or SDK.
+Actions copies the hostname. Select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
+
+Bind and unbind Box targets through the CLI or SDK.
 
 Deploy the API returning domain `kind` before this dashboard version.
 
@@ -1250,11 +1387,43 @@ Checkpoints belongs to the Boxes group. Primary and secondary labels align; text
 
 Hovering the compact logo temporarily expands the sidebar. Keyboard users activate Expand navigation to open it; focusing a rail link shows its tooltip. Pin keeps it open; leaving a preview restores the compact rail without changing routes. Only one compact tooltip can be visible, and tooltips clear when labels expand. Selected icon effects respect reduced motion.
 
+Compact Boxes, Images, and Management icons are disclosure buttons. Clicking
+one opens a small nonmodal popover beside that icon without navigating or
+expanding the rail. Boxes offers All Boxes and Checkpoints; Images offers Image
+library and Private registries; Management offers Billing and Organization.
+Only one group popover is open at a time. A quiet background marks the open
+trigger, while current-section emphasis remains tied to the actual route.
+
+Escape, another trigger click, outside interaction, or selecting a destination
+closes the popover. Escape restores trigger focus. Tab from the last child closes
+the popover and focuses the next rail control; Shift+Tab from the first child
+focuses the previous rail control. The sidebar handles these boundaries because
+the shared popover primitive loops Tab even in nonmodal mode.
+Destinations are ordinary links supporting modified clicks and new tabs.
+When sidebar labels are visible, Boxes/Images retain direct parent links with
+separate disclosure arrows, and Management retains inline disclosure.
+These actions preserve the saved layout preference and 64px compact reservation.
+Only explicit Expand, Pin, and Collapse controls change the saved preference;
+existing preferences are restored as-is on reload.
+
+Preview activation cancels pending dismissal. Pointer exit closes the preview
+after 150ms unless a keyboard-focused child still needs it; focus exit permits
+closing once the pointer is outside. Escape dismisses the preview and restores
+focus to its activating entry. Parent navigation does not dismiss the overlay,
+so child links remain reachable with pointer and keyboard. Group disclosure
+remains independent from the saved layout and current route.
+
+Compact navigation on the CI mock page: [automatic pinning before the fix](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-before.png), then the independent [Boxes](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-boxes.png), [Images](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-images.png), and [Management](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-management.png) popovers. Each popup preserves the CI route, compact reservation, and saved collapsed preference.
+The sidebar regression suite covers compact group disclosure, child navigation,
+modified child clicks, persistence, hover preview, and Escape focus restoration.
+The Management trigger remains mounted across compact and hover-preview layouts
+so Escape restores focus to the same gear after an inline disclosure.
+
 Desktop mock examples: [expanded navigation](../../docs/contributing/investigations/assets/console-navigation/topic02-navigation-dark.png) and [temporary hover preview](../../docs/contributing/investigations/assets/console-navigation/topic02-hover-dark.png). Captured at 1440 × 900 from the navigation topic preview; the accompanying Tab changes are delivered separately.
 
-In the compact rail, an active parent link includes its current child in its
-accessible name, such as “Boxes, current section: Checkpoints”. The parent is
-not marked as the current page when its destination differs from the current route.
+In the compact rail, an active group button describes its current child with
+`aria-description`, such as “Current section: Checkpoints”. Group buttons are
+disclosures; only the matching destination link is marked as the current page.
 
 ## Tabs and selection feedback
 
@@ -1469,7 +1638,8 @@ The server remains responsible for authorizing every organization API request.
 Switching validates membership without changing the current permission context,
 saves the session, then performs a full document navigation. This discards in-memory
 query state and connections. Resource lists retain their section without query/hash;
-Box and Image details return to their lists. Settings and billing switches land on
+Box, Image and App details return to their lists. In Applet, the destination shows
+the selected organization's Apps or its access request page. Settings and billing switches land on
 Boxes, avoiding a destination that may require permissions the new member lacks.
 Non-list pages ask before discarding edits or terminal connections. Running Boxes
 continue running. This conservative route warning is not general form-dirty tracking;
@@ -1481,6 +1651,27 @@ Email verification waits for organization selection and does not replay the toke
 when React effects rerun. GitHub CI authorization callbacks save the authenticated
 user’s organization session before returning to Connects, including attempts started
 before the session selection rollout. Storage failure keeps a retry action on the callback.
+
+### Referral links
+
+Organization owners can copy their link from **Organization → General** when
+Billing is configured. The Console reads the organization's code from Billing
+and builds the link on the current Console origin with `referral-code`.
+The copy button copies the full URL, including any part hidden by truncation.
+
+The Console carries `referral-code` through the sign-in return path and checks the
+account before loading organizations. The first account check and any required
+Turnstile registration send `X-BoxLite-Referral-Code`. Commerce resolves the code
+and the API records the inviter on the new user's default organization.
+The Console clears the parameter once the account is confirmed. A temporary
+lookup failure keeps the link available to retry. A rejected code offers a
+choice to continue without the referral.
+
+Referral links include `utm_medium=referral`, `utm_campaign=ambassador-program`,
+and the lowercase code as `utm_content`. Selecting X, YouTube, Discord, LinkedIn,
+Threads, Telegram, or Reddit puts the channel in `utm_source`. The default
+BoxLite choice omits `utm_source`. The channel buttons collapse into a dropdown
+when the link column is narrow.
 
 ### Local organization review
 
@@ -1612,3 +1803,33 @@ and action wiring, not guest connectivity.
 ## Subscription cancellation
 
 Owners can cancel from Billing Overview or the Plans current-plan card using one shared dialog with optional feedback. See [subscription cancellation](docs/subscription-cancellation.md) for the request contract, retry behavior, release dependency and local mock review instructions.
+
+## Organization secrets
+
+Open **Infrastructure → Secrets** to manage credentials for the selected organization.
+Members with `read:secrets` can page through names and allowed hosts. Expand a row for
+its immutable ID, request header templates and guest placeholder. System
+administrators can manage organization secrets with the same access as the API.
+
+With `write:secrets`, choose **Create secret**. Give it a name of 1–64 ASCII
+letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
+asks you to correct spaces anywhere in the name before submitting. Names such
+as `registry-pull` and `registry_pull` conflict within the same organization.
+
+Enter the value in the masked field and supply at least one host and one header. For example, a template of
+`Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
+Each template takes one literal `{value}`.
+
+Closing the form, creating the secret or
+switching organizations clears the draft. Saved records show routing metadata.
+
+To remove a secret, choose **Delete** on its row and confirm the name.
+A Box that references the secret prevents removal, even while stopped. Destroy the
+referencing Box before retrying.
+
+After an interrupted creation or deletion, the Dashboard refreshes the organization's
+readable list. Check it before retrying an interrupted creation. Retrying an open
+delete confirmation targets the originally selected ID.
+
+In `start:mock`, Secrets are managed in the browser for the current session. The
+mock stores routing metadata and discards the entered credential value.
