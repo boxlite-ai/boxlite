@@ -1919,9 +1919,17 @@ an enclosing transaction and supports retry after partial completion. Deploy the
 schema and workers before enabling speculative traffic. Rollback must drain or
 retain ownership of pending/rejected work.
 
+Disabling `BOX_CREATION_QUOTA_REDIS_ENABLED` also stops tracking and
+reconciliation, and the quota keys carry no TTL. Boxes created or destroyed
+meanwhile are not counted, so a re-enable trusts the stored counts until the
+per-minute pass rebuilds every ready organization from PostgreSQL. Re-enable
+behind a hard ceiling only after flushing `box:quota:*`: the next admission then
+initializes from PostgreSQL instead of the stored count.
+
 Run `make test:apps:api TEST_FILES='speculative-create-admission|box-creation|creation-admission|create-exec-defaults|box.service|boxlite-proxy.controller|boxlite-ws-proxy.service|notification.service|webhook-event-handler'`.
 Set loopback `DB_*` and `REDIS_*` for the real PostgreSQL/Redis quota and migration
-suites.
+suites. The quota suite takes Redis logical database 15 and flushes it, because the
+scheduled reconciliation repairs every ready organization in the database it sees.
 
 ## Mutation auditing
 
