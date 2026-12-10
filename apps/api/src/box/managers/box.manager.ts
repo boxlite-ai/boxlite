@@ -424,6 +424,23 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           }
         } catch (error) {
           if (error instanceof BoxConflictError) {
+            // A job-fenced action INSERTs its job against the committed
+            // snapshot, so a competing commit that lands first (the speculative
+            // finalize moving updatedAt forward) makes the fenced INSERT miss
+            // and surface here as a conflict. Breaking would leave the box
+            // without its job until the slow sync-states fallback; a live read
+            // under the lock re-arms the action with the current row instead —
+            // the same pattern the v0 create fallback uses. Other conflicts,
+            // and non-fenced syncs, keep the break.
+            if (fenceCommittedCreate || fenceCommittedDestroy) {
+              this.logger.warn(
+                `Box ${boxId} lost a job-fenced race during sync, retrying with the live row`,
+              )
+              const live = await this.boxRepository.findWithCheckpointState(boxId)
+              if (live.checkpointState?.activeJobId) return
+              box = live.box
+              continue
+            }
             this.logger.warn(`Box ${boxId} was modified by another operation during sync, skipping error transition`)
             break
           }

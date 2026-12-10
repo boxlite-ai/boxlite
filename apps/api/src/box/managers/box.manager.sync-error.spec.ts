@@ -7,6 +7,8 @@ import { Logger } from '@nestjs/common'
 import { QueryFailedError } from 'typeorm'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxManager } from './box.manager'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxCreatedEvent } from '../events/box-create.event'
@@ -196,6 +198,43 @@ describe('BoxManager sync errors', () => {
 
     expect(boxRepository.findWithCheckpointState).not.toHaveBeenCalled()
     expect(start.run).toHaveBeenCalledWith(box, expect.anything(), true)
+  })
+
+  /**
+   * A competing commit (the speculative finalize moving updatedAt forward)
+   * makes the job-fenced INSERT miss and reject with a conflict. Breaking
+   * there leaves the Box without its job until the slow sync-states fallback,
+   * so a fenced sync re-arms the action from the live row under the lock.
+   */
+  it('retries a job-fenced sync from the live row when the committed snapshot loses its race', async () => {
+    const { manager, boxRepository, start } = makeManager(new Error('unused'))
+    const committed = { ...BOX, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STARTED, pending: true }
+    const live = {
+      ...committed,
+      updatedAt: new Date('2026-12-10T00:00:01.000Z'),
+      creationAdmission: BoxCreationAdmission.ADMITTED,
+    }
+    boxRepository.findWithCheckpointState.mockResolvedValue({ box: live, checkpointState: null })
+    start.run.mockRejectedValueOnce(new BoxConflictError()).mockResolvedValueOnce(DONT_SYNC_AGAIN)
+    const event = new BoxCreatedEvent(committed as never, { checkpointState: null })
+
+    await (manager as any).handleBoxCreatedEvent(event)
+
+    expect(boxRepository.findWithCheckpointState).toHaveBeenCalledTimes(1)
+    expect(start.run).toHaveBeenCalledTimes(2)
+    expect(start.run).toHaveBeenLastCalledWith(live, expect.anything(), true)
+    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+  })
+
+  it('keeps breaking on a conflict from a sync without a job fence', async () => {
+    const { manager, boxRepository, start } = makeManager(new Error('unused'))
+    start.run.mockRejectedValue(new BoxConflictError())
+
+    await manager.syncInstanceState(BOX.id)
+
+    expect(boxRepository.findWithCheckpointState).toHaveBeenCalledTimes(1)
+    expect(start.run).toHaveBeenCalledTimes(1)
+    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
   })
 
   /** Only an UNKNOWN fresh create has a CREATE_BOX INSERT fence. */
