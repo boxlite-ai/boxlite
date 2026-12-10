@@ -360,6 +360,22 @@ export function withRequestInstrumentation(
   const parent = propagation.extract(ROOT_CONTEXT, request.headers)
   const timing = requestTiming(request)
   const preRouteDurationMs = Math.max(0, performance.now() - timing.monotonicStart)
+  const span = getTracer().startSpan(
+    method,
+    {
+      kind: SpanKind.SERVER,
+      startTime: timing.requestedAt,
+      attributes: {
+        'http.request.method': method,
+        'http.request.pre_route.duration_ms': preRouteDurationMs,
+        'url.scheme': request.socket?.encrypted ? 'https' : 'http',
+        ...(request.httpVersion ? { 'network.protocol.version': request.httpVersion } : {}),
+      },
+    },
+    parent,
+  )
+  // A child of the SERVER span: an unpropagated request must not emit two
+  // unrelated traceIds for the same connection.
   const preRouteSpan = getTracer().startSpan(
     'http.request_pre_route',
     {
@@ -370,22 +386,9 @@ export function withRequestInstrumentation(
         'http.request.pre_route.duration_ms': preRouteDurationMs,
       },
     },
-    parent,
+    trace.setSpan(parent, span),
   )
   preRouteSpan.end()
-  const span = getTracer().startSpan(
-    method,
-    {
-      kind: SpanKind.SERVER,
-      attributes: {
-        'http.request.method': method,
-        'http.request.pre_route.duration_ms': preRouteDurationMs,
-        'url.scheme': request.socket?.encrypted ? 'https' : 'http',
-        ...(request.httpVersion ? { 'network.protocol.version': request.httpVersion } : {}),
-      },
-    },
-    parent,
-  )
   const histogram = (serverRequestHistogram ??= getMeter().createHistogram('http.server.request.duration', {
     description: 'Duration of inbound HTTP requests',
     unit: 's',

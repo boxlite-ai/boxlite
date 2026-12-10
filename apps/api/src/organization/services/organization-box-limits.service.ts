@@ -80,8 +80,12 @@ export class OrganizationBoxLimitsService {
   ): Promise<PerBoxLimits> {
     const cached = await this.getCachedLimits(cacheKey)
     if (cached) {
-      this.localLimits.set(organizationId, cached)
-      return cached
+      // The L1 entry must not outlive the shared grant it came from: it
+      // inherits the cache record's remaining window instead of opening a
+      // fresh local TTL (which would serve a grant Commerce may already have
+      // revoked).
+      this.localLimits.set(organizationId, cached.limits, cached.expiresAt - Date.now())
+      return cached.limits
     }
 
     const { data } = await axios.get<unknown>(
@@ -95,7 +99,7 @@ export class OrganizationBoxLimitsService {
   }
 
   @WithInstrumentation('commerce.box_resource_limits_cache_read')
-  private async getCachedLimits(cacheKey: string): Promise<PerBoxLimits | undefined> {
+  private async getCachedLimits(cacheKey: string): Promise<{ limits: PerBoxLimits; expiresAt: number } | undefined> {
     try {
       const cached = await this.withCacheTimeout(this.redis.get(cacheKey))
       if (cached === null) {
@@ -112,7 +116,7 @@ export class OrganizationBoxLimitsService {
         return undefined
       }
       recordApiModuleCacheAccess('commerce_box_resource_limits', 'hit')
-      return limits
+      return { limits, expiresAt: record.expiresAt }
     } catch {
       recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
       this.logger.warn(`Unable to read Box resource limit cache for ${cacheKey}; checking Commerce`)

@@ -171,20 +171,24 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
   })
 
   afterAll(async () => {
-    if (redis) {
-      const orgKeys = [organizationId, otherOrganizationId].flatMap((id) => Object.values(keys(id)))
-      if (redis.status === 'ready') await redis.del(...orgKeys)
-      redis.disconnect()
-    }
-    if (lockRedis) {
-      await lockRedis.del(runLockKey).catch(() => undefined)
-      lockRedis.disconnect()
-    }
-    if (dataSource?.isInitialized) {
-      try {
+    try {
+      if (redis) {
+        const orgKeys = [organizationId, otherOrganizationId].flatMap((id) => Object.values(keys(id)))
+        if (redis.status === 'ready') await redis.del(...orgKeys).catch(() => undefined)
+      }
+      if (lockRedis) {
+        await lockRedis.del(runLockKey).catch(() => undefined)
+      }
+      if (dataSource?.isInitialized) {
         if (ownsSchema) await dataSource.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
-      } finally {
-        await dataSource.destroy()
+      }
+    } finally {
+      // A failed cleanup step must not strand the connections, the run lock,
+      // or the schema: every teardown releases in the finally block.
+      redis?.disconnect()
+      lockRedis?.disconnect()
+      if (dataSource?.isInitialized) {
+        await dataSource.destroy().catch(() => undefined)
       }
     }
   })

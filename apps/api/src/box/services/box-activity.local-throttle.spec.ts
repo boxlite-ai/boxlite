@@ -12,7 +12,7 @@ describe('BoxActivityService local pre-throttle', () => {
   afterEach(() => jest.restoreAllMocks())
 
   function setup() {
-    const redis = { zadd: jest.fn().mockResolvedValue(1) }
+    const redis = { zadd: jest.fn().mockResolvedValue(1), pttl: jest.fn().mockResolvedValue(-2) }
     const locks = { lock: jest.fn().mockResolvedValue(true) }
     const config = { getOrThrow: jest.fn().mockReturnValue(5) }
     const service = new BoxActivityService(redis as never, {} as never, locks as never, config as never)
@@ -68,17 +68,40 @@ describe('BoxActivityService local pre-throttle', () => {
     expect(locks.lock).toHaveBeenCalledTimes(2)
   })
 
-  it('arms the local window even when the Redis lease is not acquired', async () => {
+  it('arms the local window with only the lease remaining life when the lease is not acquired', async () => {
+    let now = 1_000
+    jest.spyOn(Date, 'now').mockImplementation(() => now)
     const { service, redis, locks } = setup()
-    locks.lock.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    locks.lock.mockResolvedValue(false)
+    redis.pttl.mockResolvedValue(3_000)
+
+    await service.updateLastActivityAt('box', new Date(1))
+    // The holder's lease outlives the update by 3s: a heartbeat within that
+    // remaining window is suppressed locally instead of racing the holder —
+    // without opening a fresh full TTL window on top of it.
+    now += 2_999
+    await service.updateLastActivityAt('box', new Date(2))
+    // Past the holder's expiry the throttle retries the remote path.
+    now += 2
+    await service.updateLastActivityAt('box', new Date(3))
+
+    expect(redis.pttl).toHaveBeenCalledTimes(2)
+    expect(locks.lock).toHaveBeenCalledTimes(2)
+    expect(redis.zadd).not.toHaveBeenCalled()
+  })
+
+  it('arms nothing locally when the lease is not acquired and the lock key is gone', async () => {
+    const { service, redis, locks } = setup()
+    locks.lock.mockResolvedValue(false)
+    redis.pttl.mockResolvedValue(-2)
 
     await service.updateLastActivityAt('box', new Date(1))
     await service.updateLastActivityAt('box', new Date(2))
 
-    // The lock-failed update recorded nothing, but it still opens the full
-    // local window (accepted telemetry tradeoff): the next heartbeat within
-    // the window is suppressed here instead of racing the holder's lease.
-    expect(locks.lock).toHaveBeenCalledTimes(1)
+    // A missing lease has no remaining window to stand in for: the local
+    // throttle stays un-armed and every update stays retryable.
+    expect(redis.pttl).toHaveBeenCalledTimes(2)
+    expect(locks.lock).toHaveBeenCalledTimes(2)
     expect(redis.zadd).not.toHaveBeenCalled()
   })
 

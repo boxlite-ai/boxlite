@@ -123,7 +123,13 @@ export class BoxActivityService {
       signal.throwIfAborted()
     }
     if (!acquired) {
-      return { leaseDeadline }
+      // Another instance holds the throttle lease: the local window must
+      // cover only the lease's remaining life, not a fresh full TTL — arming
+      // a full window would suppress updates past the lease's expiry, up to
+      // 2x the configured throttle. A missing or expiring PTTL arms nothing
+      // and leaves the update retryable.
+      const remainingMs = await this.redis.pttl(lockKey)
+      return { leaseDeadline: remainingMs > 0 ? Date.now() + remainingMs : Date.now() }
     }
     await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
     return { leaseDeadline }

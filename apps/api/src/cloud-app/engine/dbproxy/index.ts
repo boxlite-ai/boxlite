@@ -116,12 +116,21 @@ function track(ctx: Ctx, app: AppRow, env: EnvRow, actor: string, role: 'reader'
       run.open--
       run.statements += stats.statements
       run.refused += stats.refused
-      await write(run, detail(run))
-      if (!run.open) {
-        run.timer = setTimeout(() => {
-          if (runs.get(key) === run) runs.delete(key)
-        }, SESSION_LINGER_MS)
-        run.timer.unref()
+      try {
+        await write(run, detail(run))
+      } finally {
+        // The linger timer must arm even when the write fails: a throw here
+        // would otherwise leak the run entry forever. A prior timer (armed by
+        // an earlier close) is cleared before re-arming, and the callback only
+        // deletes the run while no connection is left open — a close that
+        // overlapped a re-open must not orphan a live run.
+        if (run.timer) clearTimeout(run.timer)
+        if (!run.open) {
+          run.timer = setTimeout(() => {
+            if (!run.open && runs.get(key) === run) runs.delete(key)
+          }, SESSION_LINGER_MS)
+          run.timer.unref()
+        }
       }
     },
     /** A connection that never reached the database still frees its slot. */

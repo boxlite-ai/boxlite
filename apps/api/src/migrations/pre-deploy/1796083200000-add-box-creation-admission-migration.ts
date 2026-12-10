@@ -59,10 +59,18 @@ export class AddBoxCreationAdmission1796083200000 implements MigrationInterface 
       )
     }
     await queryRunner.query('DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"')
-    await queryRunner.query(`ALTER TABLE "box"
+    // Bound the ACCESS EXCLUSIVE wait the column DROP takes on the hot box
+    // table, mirroring up(): a rollback must not queue behind long-running
+    // transactions either.
+    await queryRunner.query(`SET lock_timeout = '5s'`)
+    try {
+      await queryRunner.query(`ALTER TABLE "box"
       DROP CONSTRAINT IF EXISTS "box_creation_admission_check",
       DROP COLUMN IF EXISTS "creationAdmissionUpdatedAt",
       DROP COLUMN IF EXISTS "creationAdmissionReason",
       DROP COLUMN IF EXISTS "creationAdmission"`)
+    } finally {
+      await queryRunner.query('RESET lock_timeout')
+    }
   }
 }

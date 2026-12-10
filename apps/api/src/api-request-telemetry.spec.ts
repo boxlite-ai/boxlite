@@ -270,7 +270,10 @@ describe('API request telemetry', () => {
       expect(preRoute).toBeDefined()
       expect(preRoute?.spanContext().traceId).toBe(root.spanContext().traceId)
       expect(preRoute?.kind).toBe(SpanKind.INTERNAL)
-      expect(preRoute?.endTime[0]).toBeLessThanOrEqual(root.startTime[0])
+      // The pre-route span is a child of the SERVER span, so an unpropagated
+      // request emits one trace, not two unrelated traceIds.
+      expect(preRoute?.parentSpanContext?.spanId).toBe(root.spanContext().spanId)
+      expect(root.startTime[0]).toBeLessThanOrEqual(preRoute!.startTime[0])
       expect(root.attributes['http.request.pre_route.duration_ms']).toEqual(expect.any(Number))
     },
   )
