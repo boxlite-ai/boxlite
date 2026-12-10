@@ -208,12 +208,16 @@ export const awsApiProvider =
         // Same inheritance concern as the GCP worker: the stage's DB_POOL_MIN
         // and aggressive warmup are meant for the API, and the worker polls
         // lazily, so it must not hold connections against the same database.
+        // API_CLUSTER_WORKERS=0 keeps it a single process: the worker is one
+        // instance by design (scaling: min 1, max 1), and its CPU would
+        // otherwise fork workers it has no use for.
         environment: {
           ...request.environment,
           CLOUD_APP_PROCESS_ROLE: 'worker',
           RUN_MIGRATIONS: 'false',
           DB_POOL_MIN: '0',
           DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false',
+          API_CLUSTER_WORKERS: '0',
         },
         ssm: {
           ...request.secrets,

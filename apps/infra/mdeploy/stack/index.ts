@@ -22,7 +22,7 @@
  */
 
 import type { Api, ApiCapability, ApiDependencies, ApiProvider } from './api.ts'
-import { API_PORT, publicHostsFor } from './api.ts'
+import { API_PORT, assertApiClusterCapacity, publicHostsFor } from './api.ts'
 import type { AlarmProvider, AlarmSubjects } from './alarms.ts'
 import type { Cache, CacheProvider } from './cache.ts'
 import { CACHE_PASSWORD_VARIABLE, cacheEnvironment } from './cache.ts'
@@ -502,6 +502,11 @@ export const deployStack = ({
      */
     injected: [DATABASE_PASSWORD_VARIABLE, CACHE_PASSWORD_VARIABLE, CLICKHOUSE_PASSWORD_VARIABLE],
   })
+
+  // The runtime derives its worker count from the instance shape, so the
+  // shape has to be able to hold the answer; refusing here names the two
+  // fixes instead of a deployment that clamps itself to one core in silence.
+  assertApiClusterCapacity({ instance: config.api?.instance, environment: apiEnvironment })
 
   const api: Api = providers.api({
     network,

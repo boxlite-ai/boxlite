@@ -141,3 +141,84 @@ describe('database pool sizing', () => {
     expect(() => pool({ [name]: value })).toThrow(name)
   })
 })
+
+describe('per-instance pool budget under cluster', () => {
+  const names = ['DB_POOL_MAX', 'DB_POOL_MIN', 'DB_POOL_AGGRESSIVE_WARMUP_ENABLED', 'WORKER_COUNT'] as const
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]))
+
+  afterEach(() => {
+    for (const name of names) {
+      if (original[name] === undefined) delete process.env[name]
+      else process.env[name] = original[name]
+    }
+    jest.resetModules()
+  })
+
+  function pool(values: Record<string, string | undefined>): { max: number; min: number } {
+    for (const name of names) {
+      const value = values[name]
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    jest.resetModules()
+    return require('./configuration').configuration.database.pool
+  }
+
+  it('leaves a single process exactly the budget, and a worker count always arrives from the primary', () => {
+    expect(pool({})).toMatchObject({ max: 10, min: 10 })
+    expect(pool({ DB_POOL_MAX: '25', DB_POOL_MIN: '20', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' })).toMatchObject({
+      max: 25,
+      min: 20,
+    })
+    expect(pool({ WORKER_COUNT: '1', DB_POOL_MAX: '25', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' })).toMatchObject({
+      max: 25,
+      min: 0,
+    })
+  })
+
+  it('splits a configured budget across workers by rounding up', () => {
+    // 25 across two workers is 13 each: the instance may hold one connection
+    // more than its budget, and no worker may hold less than an even share.
+    expect(
+      pool({ WORKER_COUNT: '2', DB_POOL_MAX: '25', DB_POOL_MIN: '20', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' }),
+    ).toMatchObject({ max: 13, min: 10 })
+    expect(
+      pool({ WORKER_COUNT: '4', DB_POOL_MAX: '25', DB_POOL_MIN: '20', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' }),
+    ).toMatchObject({ max: 7, min: 5 })
+    expect(
+      pool({ WORKER_COUNT: '3', DB_POOL_MAX: '10', DB_POOL_MIN: '0', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' }),
+    ).toMatchObject({ max: 4, min: 0 })
+  })
+
+  it('splits the unset default budget of ten the same way', () => {
+    expect(pool({ WORKER_COUNT: '2', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' })).toMatchObject({ max: 5, min: 0 })
+    expect(pool({ WORKER_COUNT: '8', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' })).toMatchObject({ max: 2, min: 0 })
+  })
+
+  it('keeps the aggressive warmup holding the per-worker ceiling', () => {
+    expect(pool({ WORKER_COUNT: '2', DB_POOL_MAX: '25', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true' })).toMatchObject({
+      max: 13,
+      min: 13,
+      warmup: { enabled: true },
+    })
+  })
+
+  it('treats an unreadable worker count as a single process', () => {
+    expect(pool({ WORKER_COUNT: 'abc', DB_POOL_MAX: '25' })).toMatchObject({ max: 25 })
+    expect(pool({ WORKER_COUNT: '0', DB_POOL_MAX: '25' })).toMatchObject({ max: 25 })
+  })
+
+  it('still refuses a malformed budget at boot, whatever the worker count', () => {
+    expect(() => pool({ WORKER_COUNT: '2', DB_POOL_MAX: 'abc' })).toThrow('DB_POOL_MAX')
+    expect(() => pool({ WORKER_COUNT: '2', DB_POOL_MAX: '0' })).toThrow('DB_POOL_MAX')
+    expect(() => pool({ WORKER_COUNT: '2', DB_POOL_MIN: '2.5' })).toThrow('DB_POOL_MIN')
+  })
+
+  it('gates the cluster worker count by the same budget the pool splits', () => {
+    const { instancePoolBudget } = require('./pool-budget')
+    expect(instancePoolBudget({ DB_POOL_MAX: '25' })).toBe(25)
+    expect(instancePoolBudget({})).toBe(10)
+    expect(instancePoolBudget({ DB_POOL_MIN: '30' })).toBe(30)
+    expect(instancePoolBudget({ DB_POOL_MAX: 'abc' })).toBe(10)
+  })
+})

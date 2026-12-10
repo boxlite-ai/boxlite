@@ -692,12 +692,17 @@ export const gcpApiProvider =
               // floor off rather than trusting every stage to unset
               // DB_POOL_MIN for this service. The aggressive warmup, which
               // would hold the worker's whole ceiling, goes with it.
+              //
+              // API_CLUSTER_WORKERS=0 keeps it a single process: the worker is
+              // one instance by design (scaling: min 1, max 1), and its CPU
+              // would otherwise fork workers it has no use for.
               values: {
                 ...request.environment,
                 CLOUD_APP_PROCESS_ROLE: 'worker',
                 RUN_MIGRATIONS: 'false',
                 DB_POOL_MIN: '0',
                 DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false',
+                API_CLUSTER_WORKERS: '0',
               },
               addresses,
             }),

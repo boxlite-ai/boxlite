@@ -5,6 +5,53 @@ The NestJS control-plane service. See the
 the other services and [service interfaces](../../docs/contributing/architecture/platform/api.md)
 for its interfaces.
 
+## Cluster mode (node:cluster)
+
+An instance may run one primary plus N workers so a multi-core container can use all of its
+CPU. `src/main.ts` only picks the role; `src/cluster/` holds the machinery and
+`src/bootstrap.ts` the application the workers (and the single process) run.
+
+**Roles.** CLI modes (`--migration-run`, `--migration-revert`, `--create-admin-api-key`) always
+execute in the entry process and never fork. In a forked worker `runWorker` waits for the
+primary's release, then boots the application. The entry process otherwise rewrites the
+dashboard bundle once (a per-instance task, never a per-worker one) and either boots the
+application itself (single process) or supervises as the primary: it spawns one init child
+(`node main.js --migration-run`) for migrations, forks the workers, runs the heartbeat and
+ready watchdogs, and orchestrates shutdown. The primary loads none of the application, so it
+holds no database pool, Redis client, Kafka consumer or OTEL exporter.
+
+**Worker count.** `API_CLUSTER_WORKERS` is the only switch. Unset (or `auto`) derives the
+count from the container's cgroup CPU quota, clamped by a memory gate
+(`floor((0.9 × memoryMiB − 128) / 1152)`) and by the pool budget; every clamp logs a warning
+and an unreadable CPU quota means a single process — the host's core count is never guessed.
+`0` and `1` both disable forking; an integer ≥ 2 is a debugging override that skips the
+derivation; anything else warns and runs single. The worker count, the heartbeat cadence
+(5 s), the watchdog deadlines (30 s heartbeat, 120 s ready, 120 s init), the shutdown grace
+(8 s) and the worker drain deadline (6 s) are code constants in
+`src/cluster/cluster-config.ts`, not environment variables.
+
+**Resources.** `DB_POOL_MAX` and `DB_POOL_MIN` are per-instance budgets: each worker gets
+`ceil(budget / workers)` (a budget of 25 across two workers is 13 per worker), and a single
+process gets the budget unchanged. Workers get `--max-old-space-size` from
+`floor64(((0.9 × memMiB − 128) / N) − 640)` when the cgroup memory limit is readable.
+Workers beyond index 0 run with `DISABLE_CRON_JOBS=true`; `@Cron` stays on worker 0 and
+`@Interval` hooks run everywhere. Migrations only ever run in the primary's init child
+(`migrationsRun` is hard-false inside workers).
+
+**Lifecycle.** Any worker that crashes, stops answering heartbeats, or never reports ready
+takes the whole container down with exit code 1, exactly as a single process would. On
+SIGTERM the primary gives workers `8 s` to drain; each worker drains in-flight requests for
+`6 s`, then cuts the connections that went idle after the shutdown began and exits 0. The
+deployment validation (`apps/infra/mdeploy`) refuses a multi-core instance whose memory
+cannot hold one worker per CPU unless `API_CLUSTER_WORKERS=0`/`1` says cluster is off, and
+both providers pin `API_CLUSTER_WORKERS=0` on the single-instance `CloudAppWorker` service.
+Rollback is the platform's revision rollback, or redeploying with `API_CLUSTER_WORKERS=1`.
+
+**Tests.** `cluster-config.spec.ts` and `cgroup-limits.util.spec.ts` cover the derivation
+and the cgroup parsing; `cluster-process.spec.ts` forks real children and runs the real
+primary and worker modules inside them (crash propagation, release handshake, init failure
+and timeout, both watchdogs, SIGTERM drain).
+
 ## Development runtime
 
 API development and tests require Node.js 22.14+ within the 22.x line, or 24.10+,

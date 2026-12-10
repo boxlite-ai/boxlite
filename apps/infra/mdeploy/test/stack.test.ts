@@ -357,12 +357,14 @@ test('parsed stage sizes reach the API and runner providers', () => {
     config.path,
     JSON.stringify({
       ...settings,
-      api: { minInstances: 0, instance: { cpu: 2, memoryMiB: 2048 } },
+      // 4096 MiB: two CPUs must be able to hold two cluster workers, which
+      // the deploy now refuses to do with a memory ceiling that clamps to one.
+      api: { minInstances: 0, instance: { cpu: 2, memoryMiB: 4096 } },
       runners: { ...config.runners, dataDiskGb: 2048 },
     }),
   )
   deployStack({ providers, config: sizedConfig, inputs: inputs() })
-  assert.deepEqual(seen.api.request.instance, { cpu: 2, memoryMiB: 2048 })
+  assert.deepEqual(seen.api.request.instance, { cpu: 2, memoryMiB: 4096 })
   assert.equal(seen.api.request.minInstances, 0)
   assert.equal(seen.runners.request.dataDiskGb, 2048)
 })

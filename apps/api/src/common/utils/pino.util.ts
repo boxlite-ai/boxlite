@@ -123,3 +123,22 @@ export function getPinoTransport(
       }
   }
 }
+
+/**
+ * Names the cluster worker that wrote a line.
+ *
+ * Under cluster, one instance is N processes sharing one log stream, and the
+ * pid that would otherwise distinguish them churns on every container
+ * restart. The primary sets `WORKER_INDEX`; a single process sets nothing and
+ * gains no field.
+ */
+// Shared across calls and never mutated: pino copies mixin results onto the
+// log line, and the single-process path would otherwise allocate on every line.
+const NO_WORKER_FIELDS: Record<string, unknown> = Object.freeze({})
+
+export function workerLogMixin(): Record<string, unknown> {
+  const index = process.env.WORKER_INDEX
+  if (index === undefined) return NO_WORKER_FIELDS
+  const parsed = Number(index)
+  return Number.isInteger(parsed) ? { worker: parsed } : { worker: index }
+}

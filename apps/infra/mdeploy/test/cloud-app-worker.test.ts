@@ -109,6 +109,7 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
   assert.equal(env.RUN_MIGRATIONS.value, 'false')
   assert.equal(env.DB_POOL_MIN.value, '0')
   assert.equal(env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED.value, 'false')
+  assert.equal(env.API_CLUSTER_WORKERS.value, '0')
   assert.equal(env.NEON_API_KEY.value, undefined)
   assert.deepEqual(env.NEON_API_KEY.valueSource.secretKeyRef, { secret: 'neon', version: '1' })
   const grant = created.get('ApiCapability0')!

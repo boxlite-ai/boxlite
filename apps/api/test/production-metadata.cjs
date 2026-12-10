@@ -25,6 +25,11 @@ test('production API bundle has valid PostgreSQL entity metadata', { timeout: 15
   // An unresolved promise holds bootstrap here without keeping Node alive.
   const create = t.mock.method(NestFactory, 'create', () => new Promise(() => {}))
   require('../../dist/apps/api/main.js')
+  // The entry dispatches through a dynamic import — the primary's role must
+  // stay free of the application's modules — so Nest creation lands a
+  // microtask after require returns, inside the bootstrap chunk.
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
   assert.equal(create.mock.callCount(), 1, 'The production entrypoint must reach Nest application creation')
 
   const entities = [...new Set(getMetadataArgsStorage().tables.map((table) => table.target))]

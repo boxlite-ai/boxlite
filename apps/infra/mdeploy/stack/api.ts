@@ -134,3 +134,55 @@ export type ApiProvider = (request: ApiRequest) => Api
 
 /** The port the container listens on. The same on both clouds. */
 export const API_PORT = 3000
+
+export class ApiCapacityError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ApiCapacityError'
+  }
+}
+
+/**
+ * MiB reserved for the primary process, and the footprint one worker may not
+ * go under. Mirrors the runtime gate constants in
+ * `apps/api/src/cluster/cluster-config.ts` (`PRIMARY_RESERVED_MIB`,
+ * `PER_WORKER_MINIMUM_MIB`, `MEMORY_SAFETY_FACTOR`) — the two must change
+ * together: the runtime gate clamps, this one refuses the deploy.
+ */
+const PRIMARY_RESERVED_MIB = 128
+const PER_WORKER_MINIMUM_MIB = 1152
+/** The share of the instance's memory the API budgets itself for. */
+const MEMORY_SAFETY_FACTOR = 0.9
+
+/**
+ * The instance must be able to hold one cluster worker per configured CPU.
+ *
+ * The API forks as many workers as its container has vCPUs, and each worker
+ * needs a floor of memory to live in; a stage that halves the memory of a
+ * multi-core instance would not fail at deploy time — it would start, read
+ * its cgroup, clamp itself to one worker, and quietly keep paying for cores
+ * it never uses. Running the runtime's own memory gate here makes the CPU
+ * count the single input: a stage wanting the old single-process behavior
+ * says so with `API_CLUSTER_WORKERS=0` (or `1`), and the check steps aside.
+ */
+export const assertApiClusterCapacity = ({
+  instance,
+  environment,
+}: {
+  instance?: { cpu: number; memoryMiB: number }
+  environment: Record<string, unknown>
+}): void => {
+  if (!instance || instance.cpu < 2) return
+  const override =
+    typeof environment.API_CLUSTER_WORKERS === 'string' ? environment.API_CLUSTER_WORKERS.trim() : undefined
+  if (override === '0' || override === '1') return
+  const allowed = Math.floor(
+    (MEMORY_SAFETY_FACTOR * instance.memoryMiB - PRIMARY_RESERVED_MIB) / PER_WORKER_MINIMUM_MIB,
+  )
+  if (allowed >= instance.cpu) return
+  throw new ApiCapacityError(
+    `api.instance ${instance.cpu} CPUs need memory for ${instance.cpu} workers: ` +
+      `floor((0.9 × ${instance.memoryMiB}MiB − 128MiB) / ${PER_WORKER_MINIMUM_MIB}MiB) = ${allowed}. ` +
+      'Raise instance.memoryMiB so every core can hold a worker, or set API_CLUSTER_WORKERS=0 in the api environment to keep a single process',
+  )
+}

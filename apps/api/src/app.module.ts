@@ -54,9 +54,15 @@ import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
 import { CloudAppModule } from './cloud-app/cloud-app.module'
+import { isClusterWorker } from './cluster/cluster-config'
+import { workerLogMixin } from './common/utils/pino.util'
 
 function typeOrmModuleOptions(configService: TypedConfigService) {
-  const shouldRunMigrations = configService.get('runMigrations') || !configService.getOrThrow('production')
+  // Cluster workers never migrate: the primary runs the batch once, in its
+  // init child, before any worker is released. N workers booting concurrently
+  // would race on the same migrations.
+  const shouldRunMigrations =
+    !isClusterWorker() && (configService.get('runMigrations') || !configService.getOrThrow('production'))
   return {
     type: 'postgres' as const,
     host: configService.getOrThrow('database.host'),
@@ -100,6 +106,10 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
             hooks: {
               logMethod: swapMessageAndObject,
             },
+            // One field, so a log line names the worker that wrote it: under
+            // cluster the instance is N processes sharing one stream, and
+            // pid-flavoured fields are unstable across a container restart.
+            mixin: workerLogMixin,
             quietReqLogger: true,
             transport: getPinoTransport(isProduction, logConfig),
           },

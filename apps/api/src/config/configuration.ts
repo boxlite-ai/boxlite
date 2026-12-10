@@ -11,6 +11,7 @@ import { checkpointConfig } from './checkpoint-config'
 import { customDomainConfig } from './custom-domain-config'
 import { secretServerConfig } from './secret-server-config'
 import { cloudAppConfig } from './cloud-app-config'
+import { instancePoolBudget } from './pool-budget'
 
 /**
  * A whole number at least 1, or a hard failure.
@@ -72,19 +73,37 @@ function redisPingInterval(): number {
   return interval
 }
 
+/**
+ * How many cluster workers share this process's configuration, as the primary
+ * set on fork. Anything unreadable — including a single process, where the
+ * primary never spoke — is one.
+ */
+function clusterWorkerCount(): number {
+  const parsed = Number(process.env.WORKER_COUNT?.trim())
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 1
+}
+
 function databasePool(): {
   max: number
   min: number
   idleTimeoutMillis: number
   warmup: { enabled: boolean }
 } {
-  const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
-  // The floor stays 0 unless a deployment opts in: stages on small tiers
-  // (a 25-50 connection default) cannot afford an accidental 20-connection
-  // floor, and pg's own ceiling default is 10. Sized stages raise both knobs
-  // through their stage store (for example DB_POOL_MIN=20, DB_POOL_MAX=25).
-  const min = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 0
-  const effectiveMax = max ?? Math.max(10, min)
+  // Fail the boot on a malformed knob even though the budget below reads the
+  // environment leniently: a typo'd ceiling must stop the deploy, not quietly
+  // shrink the pool. The lenient read is the cluster gate's, which must not
+  // refuse a primary boot over a knob it does not own.
+  optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
+  const configuredMin = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 0
+  const budget = instancePoolBudget(process.env)
+  // DB_POOL_MAX and DB_POOL_MIN size the pool for the whole instance: every
+  // cluster worker holds an equal share rounded up, so the instance holds the
+  // instance's budget however many workers it runs (a budget of 25 across two
+  // workers is 13 each, one more than the budget in total). One worker is the
+  // single process, whose values are exactly the budget.
+  const workers = clusterWorkerCount()
+  const max = Math.ceil(budget / workers)
+  const floor = Math.ceil(Math.min(configuredMin, budget) / workers)
   const idleTimeoutMillis = optionalCount(process.env.DB_POOL_IDLE_TIMEOUT_MS, 'DB_POOL_IDLE_TIMEOUT_MS', 0) ?? 30_000
   // The idle timeout parks clients on a setTimeout, and Node clamps delays
   // past the 32-bit timer limit down to 1ms — a huge configured timeout would
@@ -95,10 +114,10 @@ function databasePool(): {
   }
   const enabled = process.env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED !== 'false'
   return {
-    max: effectiveMax,
+    max,
     // pg-pool evicts an idle client only while the pool holds more than the
     // floor, so a floor at the ceiling is what keeps every connection open.
-    min: enabled ? effectiveMax : Math.min(min, effectiveMax),
+    min: enabled ? max : floor,
     idleTimeoutMillis,
     warmup: { enabled },
   }

@@ -78,6 +78,7 @@ test('AWS worker overrides the inherited warm floor and warmup and stays a singl
     assert.equal(worker.environment.DB_POOL_MIN, '0')
     assert.equal(worker.environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, 'false')
     assert.equal(worker.environment.CLOUD_APP_PROCESS_ROLE, 'worker')
+    assert.equal(worker.environment.API_CLUSTER_WORKERS, '0')
     assert.deepEqual(worker.scaling, { min: 1, max: 1 })
   } finally {
     Object.assign(globals, previous)
