@@ -94,8 +94,9 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
   }
 
   /**
-   * Runs ahead of the pool's own shutdown, which belongs to a module farther
-   * from the root and so ends the pool after this hook: a run still holding
+   * Runs in the `beforeApplicationShutdown` phase, which Nest completes for
+   * every module before any `onApplicationShutdown` hook fires, and TypeORM
+   * ends the pool from its own `onApplicationShutdown`: a run still holding
    * clients would keep `pool.end()` waiting for its probe to time out.
    */
   async beforeApplicationShutdown(): Promise<void> {
@@ -106,6 +107,9 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
 
   /** Fills the pool to its ceiling; `listen()` should not wait longer than the timeout. */
   async warmAtBoot(): Promise<void> {
+    // A tick that started during app.init owns the pool, and its fill reaches
+    // the ceiling too, so the boot fill defers to it instead of stacking on.
+    if (this.busy || this.lifecycle.signal.aborted) return
     const target = this.config.get('database.pool.max')
     const deadline = new AbortController()
     let expire: NodeJS.Timeout | undefined
@@ -178,12 +182,13 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
       for (const client of held.splice(0)) this.release(client)
     }
     signal.addEventListener('abort', releaseHeld, { once: true })
+    this.lifecycle.signal.addEventListener('abort', releaseHeld, { once: true })
     try {
       // A waiter means a request needs a connection now; leave the rest to it.
       while (!signal.aborted && !this.lifecycle.signal.aborted && pool.waitingCount === 0) {
         const deficit = Math.min(CONCURRENCY, target - pool.totalCount)
-        if (deficit <= 0) break
-        const opening = await this.start(pool, deficit)
+        if (!(deficit > 0)) break
+        const opening = await this.start(pool, deficit, target, signal)
         // A refused checkout means the pool is closing; there is nothing to fill.
         if (!opening) break
         const opened = await Promise.allSettled(opening)
@@ -197,6 +202,7 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
       }
     } finally {
       signal.removeEventListener('abort', releaseHeld)
+      this.lifecycle.signal.removeEventListener('abort', releaseHeld)
       releaseHeld()
     }
     return results
@@ -208,11 +214,24 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
    * so the idle connections are checked out while the new ones are started and
    * returned untouched before any of them answers; only microtasks run in
    * between, so no request finds the pool empty. Nothing is started when an
-   * idle client cannot be checked out: the pool is closing.
+   * idle client cannot be checked out: the pool is closing. A request that
+   * starts waiting, or a shutdown, while the drain runs gets the borrowed idle
+   * clients back immediately and nothing is opened, and the deficit is
+   * recomputed so a pool that reached its ceiling meanwhile opens nothing.
    */
-  private async start(pool: Pool, count: number): Promise<Promise<PoolClient>[] | undefined> {
+  private async start(
+    pool: Pool,
+    count: number,
+    target: number,
+    signal: AbortSignal,
+  ): Promise<Promise<PoolClient>[] | undefined> {
     const idle: PoolClient[] = []
+    let steppedAside = false
     while (pool.idleCount > 0) {
+      if (pool.waitingCount > 0 || signal.aborted || this.lifecycle.signal.aborted) {
+        steppedAside = true
+        break
+      }
       try {
         idle.push(await this.checkout(pool))
       } catch {
@@ -220,8 +239,17 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
         return undefined
       }
     }
+    if (steppedAside || pool.waitingCount > 0 || signal.aborted || this.lifecycle.signal.aborted) {
+      this.returnOldestFirst(idle)
+      return undefined
+    }
     // Nothing is idle now, so each of these opens a connection.
-    const opening = Array.from({ length: count }, () => this.open(pool))
+    const spawn = Math.min(count, target - pool.totalCount)
+    if (!(spawn > 0)) {
+      this.returnOldestFirst(idle)
+      return undefined
+    }
+    const opening = Array.from({ length: spawn }, () => this.open(pool))
     this.returnOldestFirst(idle)
     return opening
   }
@@ -242,7 +270,10 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
       try {
         client = await this.checkout(pool)
       } catch {
-        break
+        // A refused checkout means the pool is closing; hand back what the
+        // drain holds instead of probing a partial batch.
+        this.returnOldestFirst(idle)
+        return
       }
       idle.push(client)
     }

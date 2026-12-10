@@ -810,8 +810,10 @@ to be replaced by a later tick. The batch is skipped while requests are queued f
 drain under way is returned untouched once a request queues or the shutdown starts. A
 fill opens five connections at a time and holds what it opened until it ends; pg-pool hands out an
 idle client before it opens one, so the fill checks the idle connections out only while the new ones
-are started and returns them without a query. It steps aside between rounds while requests are queued
-and stops at the first refused connection so a recovering primary is not pressed. Shutdown waits for a
+are started and returns them without a query. It steps aside while requests are queued — between
+rounds, and during the checkout drain, where it hands back what it borrowed — stops at the first
+refused connection so a recovering primary is not pressed, and the boot fill defers to a tick that is
+still running. Shutdown waits for a
 tick that still holds connections before the pool is ended. Pooled sockets turn on TCP keepalive with a
 60-second idle delay: neither the Node client (`keepAlive: false` by default) nor the server
 (`tcp_keepalives_idle` at its operating-system default) keeps an idle flow alive by itself, and a flow
