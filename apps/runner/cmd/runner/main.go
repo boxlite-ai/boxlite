@@ -28,6 +28,7 @@ import (
 	"github.com/boxlite-ai/runner/internal/metrics"
 	"github.com/boxlite-ai/runner/internal/sshusage"
 	"github.com/boxlite-ai/runner/pkg/api"
+	"github.com/boxlite-ai/runner/pkg/api/controllers"
 	rundto "github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/backend"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
@@ -221,9 +222,13 @@ func run() int {
 	intake, stopIntake := context.WithCancel(ctx)
 	defer stopIntake()
 	pollerDone := make(chan struct{})
+	var executorService *executor.Executor
+	var pollerService *poller.Service
+	var healthcheckService *healthcheck.Service
 
 	if cfg.ApiVersion == 2 {
-		healthcheckService, err := healthcheck.NewService(&healthcheck.HealthcheckServiceConfig{
+		var err error
+		healthcheckService, err = healthcheck.NewService(&healthcheck.HealthcheckServiceConfig{
 			Interval:           cfg.HealthcheckInterval,
 			Timeout:            cfg.HealthcheckTimeout,
 			Collector:          metricsCollector,
@@ -243,12 +248,7 @@ func run() int {
 			return 2
 		}
 
-		go func() {
-			logger.Info("Starting healthcheck service")
-			healthcheckService.Start(ctx)
-		}()
-
-		executorService, err := executor.NewExecutor(intake, &executor.ExecutorConfig{
+		executorService, err = executor.NewExecutor(intake, &executor.ExecutorConfig{
 			Logger:            logger,
 			Backend:           boxBackend,
 			Collector:         metricsCollector,
@@ -261,7 +261,7 @@ func run() int {
 			return 2
 		}
 
-		pollerService, err := poller.NewService(&poller.PollerServiceConfig{
+		pollerService, err = poller.NewService(&poller.PollerServiceConfig{
 			PollTimeout:  cfg.PollTimeout,
 			PollLimit:    cfg.PollLimit,
 			Capabilities: rundto.CompiledCapabilities(),
@@ -272,24 +272,27 @@ func run() int {
 			logger.Error("Failed to create poller service", "error", err)
 			return 2
 		}
-
-		go func() {
-			defer close(pollerDone)
-			logger.Info("Starting poller service")
-			pollerService.Start(ctx, intake)
-		}()
 	} else {
 		close(pollerDone)
 	}
 
+	// A typed-nil *executor.Executor wrapped in the interface is non-nil, so
+	// only hand the route the executor when one exists; otherwise a v1 runner
+	// would register direct-create and panic instead of answering 404.
+	var directCreateExecutor controllers.DirectCreateExecutor
+	if executorService != nil {
+		directCreateExecutor = executorService
+	}
+
 	apiServer := api.NewApiServer(api.ApiServerConfig{
-		Logger:      logger,
-		ApiPort:     cfg.ApiPort,
-		ApiToken:    cfg.ApiToken,
-		TLSCertFile: cfg.TLSCertFile,
-		TLSKeyFile:  cfg.TLSKeyFile,
-		EnableTLS:   cfg.EnableTLS,
-		LogRequests: cfg.ApiLogRequests,
+		Logger:               logger,
+		ApiPort:              cfg.ApiPort,
+		ApiToken:             cfg.ApiToken,
+		TLSCertFile:          cfg.TLSCertFile,
+		TLSKeyFile:           cfg.TLSKeyFile,
+		EnableTLS:            cfg.EnableTLS,
+		LogRequests:          cfg.ApiLogRequests,
+		DirectCreateExecutor: directCreateExecutor,
 	})
 
 	apiServerErrChan := make(chan error)
@@ -298,6 +301,35 @@ func run() int {
 		err := apiServer.Start(ctx)
 		apiServerErrChan <- err
 	}()
+
+	// The healthcheck report advertises READY and the compiled capabilities, so
+	// it must not go out before the direct-create intake is reachable: a POST
+	// to an unbound port would fall back to the long-poll chain on a runner
+	// that is seconds away from serving it directly.
+	//
+	// The direct-create intake must also be reachable before the startup
+	// IN_PROGRESS replay runs: a POST the intake accepts registers in the
+	// shared job dedupe cache, so the replay can never re-execute or mis-kill
+	// it. A bind failure stays fatal, as before.
+	err = startAfterIntakeReady(apiServer.Ready(), apiServerErrChan, func() {
+		if cfg.ApiVersion != 2 {
+			return
+		}
+		go func() {
+			logger.Info("Starting healthcheck service")
+			healthcheckService.Start(ctx)
+		}()
+
+		go func() {
+			defer close(pollerDone)
+			logger.Info("Starting poller service")
+			pollerService.Start(ctx, intake)
+		}()
+	})
+	if err != nil {
+		logger.Error("API server error", "error", err)
+		return 1
+	}
 
 	interruptChannel := make(chan os.Signal, 1)
 	signal.Notify(interruptChannel, os.Interrupt, syscall.SIGTERM)
@@ -333,6 +365,21 @@ func run() int {
 		logger.Info("Shutdown complete")
 		return 143
 	}
+}
+
+// startAfterIntakeReady runs start — the healthcheck loop and the job poller —
+// only once the API listener is bound, and gives up with the server's error
+// when binding fails. Direct CREATE_BOX dispatch relies on that order: READY is
+// never advertised, and the startup IN_PROGRESS replay never lists, before the
+// intake can answer.
+func startAfterIntakeReady(ready <-chan struct{}, serverErr <-chan error, start func()) error {
+	select {
+	case <-ready:
+	case err := <-serverErr:
+		return err
+	}
+	start()
+	return nil
 }
 
 // Stop both workers before the Runner closes the native BoxLite client.

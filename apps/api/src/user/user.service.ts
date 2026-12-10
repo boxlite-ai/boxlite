@@ -26,6 +26,19 @@ import { UserAlreadyExistsException } from './user-already-exists.exception'
 import { CommerceInternalClient } from '../commerce/commerce-internal.client'
 import { CommerceUnavailableError } from '../commerce/commerce.errors'
 import { ReferralRegistrationException } from '../exceptions/referral-registration.exception'
+import { ApiKey } from '../api-key/api-key.entity'
+import { TypedConfigService } from '../config/typed-config.service'
+import {
+  apiKeyUserChangedCacheKey,
+  apiKeyValidationCacheKey,
+  apiKeyValidationCacheKeyLegacy,
+} from '../common/utils/api-key'
+
+// The tombstone fence skips user-cache and validation-entry refills only
+// while it stands, so it must outlive the entries a pre-change request could
+// have written: userCacheTtlSeconds, and never less than the 60-second
+// principal layer every replica holds in front of the shared entry.
+const API_KEY_USER_CHANGED_MIN_TTL_MS = 60_000
 
 function registrationExceptionType(error: unknown): string {
   if (error instanceof ReferralRegistrationException) {
@@ -45,6 +58,7 @@ export class UserService {
     private readonly dataSource: DataSource,
     private readonly commerce: CommerceInternalClient,
     @Optional() @InjectRedis() private readonly redis?: Redis,
+    @Optional() private readonly configService?: TypedConfigService,
   ) {}
 
   /**
@@ -183,6 +197,11 @@ export class UserService {
       throw new NotFoundException(`User with ID ${userId} not found.`)
     }
 
+    // The validation entry stores the role and email next to the key for three
+    // hours; a change to either must not wait for that TTL.
+    const roleChanged = !!updateUserDto.role && updateUserDto.role !== user.role
+    const emailChanged = !!updateUserDto.email && updateUserDto.email !== user.email
+
     if (updateUserDto.name) {
       user.name = updateUserDto.name
     }
@@ -207,7 +226,16 @@ export class UserService {
     }
 
     const saved = await this.userRepository.save(user)
+    // The tombstone precedes every delete below: on one Redis connection it
+    // reaches the server first, so no delete can be undone by an in-flight
+    // fill — including the DEL of the user cache the fill fence guards.
+    if (roleChanged || emailChanged) {
+      this.writeUserChangedTombstone(userId)
+    }
     await this.invalidateAuthenticationCache(userId)
+    if (roleChanged || emailChanged) {
+      await this.invalidateApiKeyValidationEntries(userId)
+    }
     return saved
   }
 
@@ -221,5 +249,50 @@ export class UserService {
     await this.redis.del(`api-key:user:${userId}`).catch((error) => {
       this.logger.warn(`Could not evict cached user ${userId}: ${error}`)
     })
+  }
+
+  /**
+   * The shared validation entry answers authentication with the cached role and
+   * email for its full TTL, and a role or email change has already tombstoned
+   * refills before this runs (see update), so deleting the entries of every
+   * key the user owns right after the write commits leaves no entry the
+   * pre-change values can return through. The entries go by plain DEL, like
+   * the deletion path — the keys themselves stay valid, and
+   * no instance invalidates its 60-second local principal layer, so every
+   * replica, including the one that made the change, serves its previous
+   * entry until that layer expires.
+   */
+  private async invalidateApiKeyValidationEntries(userId: string): Promise<void> {
+    if (!this.redis) return
+    try {
+      const keys = await this.dataSource.getRepository(ApiKey).find({ where: { userId }, select: ['keyHash'] })
+      if (keys.length === 0) return
+      await this.redis.del(
+        keys.flatMap((key) => [apiKeyValidationCacheKey(key.keyHash), apiKeyValidationCacheKeyLegacy(key.keyHash)]),
+      )
+    } catch (error) {
+      this.logger.warn(`Could not evict cached validation entries of user ${userId}: ${error}`)
+    }
+  }
+
+  /**
+   * Issued before the deletes above: on one Redis connection the tombstone
+   * reaches the server first, so no delete can be undone by an in-flight
+   * fill. Fire-and-forget — a failed tombstone only widens the stale window
+   * to the entries' TTL, and must not fail the update. The TTL outlives the
+   * user-cache entries the fill fence protects: a fence that expires first
+   * would let a later refill republish what the change deleted.
+   */
+  private writeUserChangedTombstone(userId: string): void {
+    if (!this.redis) return
+    const userCacheTtlSeconds = this.configService?.get('apiKey.userCacheTtlSeconds') ?? 60
+    const ttlMs = Math.max(API_KEY_USER_CHANGED_MIN_TTL_MS, userCacheTtlSeconds * 1_000)
+    try {
+      this.redis.set(apiKeyUserChangedCacheKey(userId), '1', 'PX', ttlMs).catch((error) => {
+        this.logger.warn(`Could not tombstone the user change for ${userId}: ${error}`)
+      })
+    } catch (error) {
+      this.logger.warn(`Could not tombstone the user change for ${userId}: ${error}`)
+    }
   }
 }

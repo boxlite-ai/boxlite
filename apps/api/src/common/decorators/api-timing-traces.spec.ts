@@ -14,6 +14,8 @@ import {
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { EventEmitter } from 'node:events'
 import { Context } from '../context/context'
+import { Singleflight } from '../utils/singleflight.util'
+import { TtlLruCache } from '../utils/ttl-lru-cache.util'
 import { BoxService } from '../../box/services/box.service'
 import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
 import { RunnerService } from '../../box/services/runner.service'
@@ -292,18 +294,23 @@ describe('API timing trace relationships', () => {
       eventEmitter: { emit: jest.fn() },
       findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       findOneByIdOrName: BoxService.prototype.findOneByIdOrName,
+      loadOneByIdOrName: (BoxService.prototype as unknown as { loadOneByIdOrName: () => unknown }).loadOneByIdOrName,
       updateLastActivityAt: BoxService.prototype.updateLastActivityAt,
       ensureStartedForProxy: BoxService.prototype.ensureStartedForProxy,
     }
     const autoResume = Object.assign(Object.create(BoxAutoResumeService.prototype), {
       boxService,
       boxStateWaiter: {},
+      organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
       redisLockProvider: { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) },
     })
     const runnerService = Object.assign(Object.create(RunnerService.prototype), {
       runnerRepository: {
         findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
       },
+      lookupSingleflight: new Singleflight(),
+      runnerLookupCache: new TtlLruCache<string, { apiUrl: string; apiKey: string }>(10_000, 3_000),
+      runnerApiVersionCache: new TtlLruCache<string, string>(10_000, 60 * 60 * 1000),
     })
     const controller = new BoxliteProxyController(
       boxService as any,
@@ -348,8 +355,6 @@ describe('API timing trace relationships', () => {
         'box_exec_http_duration',
         'box_lookup_duration',
         'box_auto_resume_duration',
-        'box_auto_resume_start_duration',
-        'box_proxy_start_duration',
         'box_runner_lookup_duration',
       ]),
     )
@@ -357,9 +362,11 @@ describe('API timing trace relationships', () => {
     expectSpanParent('box.runner_proxy_setup', 'box.exec.http')
     expect(finishedSpans().some((span) => span.name === 'box.activity_update')).toBe(false)
     expect(await histogramPoints('box_activity_update_duration')).toHaveLength(0)
+    // A STARTED box takes the auto-resume fast path: nothing to start, so the
+    // start spans (and their parentage) never exist for this request.
+    expect(finishedSpans().some((span) => span.name === 'box.auto_resume_start')).toBe(false)
+    expect(finishedSpans().some((span) => span.name === 'box.proxy_start')).toBe(false)
     expectSpanParent('box.auto_resume', 'box.runner_proxy_setup')
-    expectSpanParent('box.auto_resume_start', 'box.auto_resume')
-    expectSpanParent('box.proxy_start', 'box.auto_resume_start')
     expectSpanParent('box.runner_lookup', 'box.runner_proxy_setup')
     expect(finishedSpans().find((span) => span.name === 'box.lookup')?.parentSpanContext?.spanId).toBe(
       finishedSpans()

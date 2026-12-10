@@ -7,6 +7,7 @@
 import { Injectable } from '@nestjs/common'
 import { Box } from '../../entities/box.entity'
 import { BoxState } from '../../enums/box-state.enum'
+import { BoxDesiredState } from '../../enums/box-desired-state.enum'
 import { DONT_SYNC_AGAIN, BoxAction, SyncState, SYNC_AGAIN, BoxActionResult } from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
@@ -27,7 +28,7 @@ export class BoxDestroyAction extends BoxAction {
   }
 
   @WithSpan()
-  async run(box: Box, lockCode: LockCode): Promise<BoxActionResult> {
+  async run(box: Box, lockCode: LockCode, fenceCommittedSnapshot = false): Promise<BoxActionResult> {
     if (box.state === BoxState.DESTROYED) {
       return { syncState: DONT_SYNC_AGAIN }
     }
@@ -42,6 +43,14 @@ export class BoxDestroyAction extends BoxAction {
     if (runner.state !== RunnerState.READY) {
       return result(DONT_SYNC_AGAIN)
     }
+    if (fenceCommittedSnapshot && runner.apiVersion !== '2') {
+      const live = await this.boxRepository.findWithCheckpointState(box.id)
+      Object.assign(box, live.box)
+      if (live.checkpointState?.activeJobId || box.desiredState !== BoxDesiredState.DESTROYED) {
+        return result(DONT_SYNC_AGAIN)
+      }
+      return this.run(box, lockCode)
+    }
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
@@ -55,7 +64,8 @@ export class BoxDestroyAction extends BoxAction {
 
       const needsTransition = box.state !== BoxState.DESTROYING
       if (needsTransition || boxInfo.failedDestroyJob) {
-        await runnerAdapter.destroyBox(box.id)
+        if (fenceCommittedSnapshot) await runnerAdapter.destroyBox(box.id, box)
+        else await runnerAdapter.destroyBox(box.id)
         if (needsTransition) await this.updateBoxState(box, BoxState.DESTROYING, lockCode)
       }
 

@@ -17,6 +17,7 @@ import {
 } from 'typeorm'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxSecret, BoxVolume } from '../dto/box.dto'
 import { nanoid } from 'nanoid'
@@ -36,11 +37,13 @@ import {
 @Index('box_runner_state_idx', ['runnerId', 'state'])
 @Index('box_organizationid_idx', ['organizationId'])
 @Index('box_creation_quota_idx', { synchronize: false })
+@Index('box_creation_admission_cleanup_idx', { synchronize: false })
 @Index('box_app_environment_idx', ['organizationId', 'appId', 'environmentId'])
 @Check(
   'box_app_owner',
   '(app_id IS NULL AND environment_id IS NULL) OR (app_id IS NOT NULL AND environment_id IS NOT NULL)',
 )
+@Check('box_creation_admission_check', `"creationAdmission" IN ('pending', 'admitted', 'rejected')`)
 @Index('box_region_idx', ['region'])
 @Index('box_resources_idx', ['cpu', 'mem', 'disk', 'gpu'])
 @Index('box_runner_state_desired_idx', ['runnerId', 'state', 'desiredState'], {
@@ -164,6 +167,13 @@ export class Box {
   @Column({ default: false, type: 'boolean' })
   recoverable = false
 
+  // Whose words `errorReason` carries. True marks the runner's own failure
+  // report (its `recoverable` claim travels verbatim); false marks a failure
+  // this control plane hit while answering the runner. The create-completion
+  // recovery keys on the false side: a runner-reported failure never recovers.
+  @Column({ default: false, type: 'boolean' })
+  runnerReported = false
+
   @Column({
     type: 'jsonb',
     default: {},
@@ -243,6 +253,15 @@ export class Box {
 
   @Column({ default: false, type: 'boolean' })
   pending: boolean | undefined = false
+
+  @Column({ type: 'text', enum: BoxCreationAdmission, default: BoxCreationAdmission.ADMITTED })
+  creationAdmission: BoxCreationAdmission = BoxCreationAdmission.ADMITTED
+
+  @Column({ type: 'text', nullable: true })
+  creationAdmissionReason?: string | null
+
+  @Column({ type: 'timestamptz', nullable: true })
+  creationAdmissionUpdatedAt?: Date | null
 
   @Column({ type: 'character varying' })
   authToken = nanoid(32).toLowerCase()

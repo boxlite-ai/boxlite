@@ -23,6 +23,12 @@ export const BOX_MONOTONIC_UPDATED_AT_SQL =
  * committed Box writes, so a write-through always carries the row as of its
  * own statement — including changes a concurrent optimistic update committed
  * between the pre-read and this write.
+ *
+ * `creationAdmission` rides along with the rest so the stored snapshot states
+ * the commercial admission of the exact write that produced it: a pending or
+ * rejected row that started through the legacy path can then never serve exec
+ * from a stale admitted snapshot, and the read side can reject the snapshot
+ * without re-reading the row.
  */
 export const EXEC_SNAPSHOT_PROJECTION: string[] = [
   'id',
@@ -34,5 +40,6 @@ export const EXEC_SNAPSHOT_PROJECTION: string[] = [
   'pending',
   'autoResume',
   'autoStop',
+  'creationAdmission',
   'updatedAt',
 ]
