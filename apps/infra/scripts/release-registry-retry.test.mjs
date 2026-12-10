@@ -98,6 +98,26 @@ test('a tag changed after resolve turns a verified local cache hit into a publis
   }
 })
 
+test('a changed live draft pin falls back to the recorded cache manifest under the publisher lock', t => {
+  const { dir, env } = fixture(t)
+  const draft = 'sha256:' + hash('draft')
+  const steps = Object.fromEntries(cache.runs.steps.filter(step => step.id).map(step => [step.id, step]))
+  for (const [remote, draftHit, cacheHit] of [[draft, true, false], [manifest, false, true], [blob, false, false]]) {
+    writeFileSync(env.GITHUB_OUTPUT, '')
+    const result = spawnSync('bash', ['-c', steps.registry.run], { cwd: dir, env: { ...env, REMOTE: remote,
+      DRAFT_MANIFEST: draft.slice(7), MANIFEST: manifest.slice(7), REGISTRY_REF: 'ghcr.io/test/runner:tag' } })
+    assert.equal(result.status, 0)
+    const outputs = Object.fromEntries(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim().split('\n').filter(Boolean).map(line => line.split('=')))
+    const context = { inputs: { 'registry-ref': 'ghcr.io/test/runner:tag' }, steps: { download: { outcome: 'skipped' },
+      registry: { outputs }, select: { outputs: { key: 'cache' } }, draft: { outputs: {} }, verify: { outputs: {} } } }
+    assert.equal(evaluate(steps.draft.if, context), String(draftHit))
+    context.steps.draft.outputs.hit = String(draftHit)
+    assert.equal(evaluate(steps.restore.if, context), String(!draftHit && cacheHit))
+    context.steps.verify.outputs.hit = 'true'
+    assert.equal(evaluate(cache.outputs.hit.value, context), String(draftHit || cacheHit))
+  }
+})
+
 test('a cached Runner must be anonymously downloadable before pins are uploaded', t => {
   const { dir, env } = fixture(t)
   const job = jobs['publish-runner']
@@ -112,4 +132,48 @@ test('a cached Runner must be anonymously downloadable before pins are uploaded'
     const result = spawnSync('bash', ['-c', step.run], { cwd: dir, env: { ...env, ...overrides }, encoding: 'utf8' })
     assert.equal(result.status === 0, success, JSON.stringify(overrides) + ' ' + result.stderr)
   }
+})
+
+test('an unavailable registry cache probe leaves the normal publisher runnable', t => {
+  const { dir, env } = fixture(t)
+  const setup = cache.runs.steps.find(step => step.uses?.startsWith('oras-project/'))
+  const registry = cache.runs.steps.find(step => step.id === 'registry')
+  const build = jobs.publish.steps.find(step => step.id === 'built')
+  for (const failure of ['login', 'install']) {
+    const context = { inputs: { 'registry-ref': 'ghcr.io/test/image:tag' }, steps: {
+      select: { outputs: { key: 'prior-build', manifest: manifest.slice(7) } },
+      registry: { outputs: {} }, draft: { outputs: {} }, verify: { outputs: {} },
+    } }
+    const installed = failure !== 'install'
+    context.steps.lookup = { outputs: { 'cache-hit': 'true' } }
+    assert.equal(evaluate(setup.if, context), 'true')
+    context.steps[setup.id] = { outcome: installed ? 'success' : 'failure' }
+    const probe = evaluate(registry.if, context) === 'true'
+    const result = probe && spawnSync('bash', ['-e', '-c', registry.run], { cwd: dir, encoding: 'utf8',
+      env: { ...env, REGISTRY_REF: context.inputs['registry-ref'], MANIFEST: manifest.slice(7), DENY_LOGIN: '23' } })
+    if (failure === 'login') assert.equal(result.status, 23, 'exercise the login error')
+    else assert.equal(probe, false, 'failed setup skips the probe')
+    const canProceed = (installed || setup['continue-on-error'] === true)
+      && (!probe || result.status === 0 || registry['continue-on-error'] === true)
+    const hit = evaluate(cache.outputs.hit.value, context)
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), '')
+    assert.equal(canProceed && evaluate(build.if, { steps: { cache: { outputs: { hit } } } }) === 'true', true,
+      failure + ' failure prevented the image rebuild')
+  }
+})
+
+test('an evicted registry cache entry skips ORAS, while a draft pin is checked directly', () => {
+  const steps = Object.fromEntries(cache.runs.steps.map(step => [step.id, step]))
+  const context = { inputs: { 'registry-ref': 'ghcr.io/test/image:tag' }, steps: {
+    select: { outputs: { key: 'previous-receipt' } }, lookup: { outputs: {} }, registry: { outputs: {} },
+  } }
+  const setup = cache.runs.steps.find(step => step.uses?.startsWith('oras-project/'))
+  assert.equal(evaluate(setup.if, context), 'false', 'evicted cache should skip ORAS installation')
+  assert.equal(evaluate(steps.lookup.if, context), 'true')
+  assert.equal(steps.lookup.with['lookup-only'], true)
+  assert.equal(steps.lookup['continue-on-error'], true)
+  assert.equal(evaluate(steps.restore.if, context), 'false')
+  context.steps.select.outputs.draft = 'retry-draft-2-ghcr-image'
+  assert.equal(evaluate(steps.lookup.if, context), 'false')
+  assert.equal(evaluate(steps.oras.if, context), 'true')
 })

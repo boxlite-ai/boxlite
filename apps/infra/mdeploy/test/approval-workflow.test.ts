@@ -103,7 +103,7 @@ test('dev release E2E runs after a skipped ancestor only for a recorded successf
   const gated = /\b(?:success|failure|cancelled|always)\(/.test(condition) ? condition : 'success() && (' + condition + ')'
   const eligible = new Function('inputs', 'needs', 'github', 'success', 'cancelled', 'return Boolean(' + gated + ')')
   for (const [plan, attempt, cancelled, expected] of [
-    ['success', '2', false, true], ['success', '', false, false], ['success', '1', false, false],
+    ['success', '2', false, true], ['success', '', false, false], ['success', '1', false, true],
     ['failure', '2', false, false], ['skipped', '2', false, false], ['success', '2', true, false],
   ]) {
     assert.equal(eligible({ apply: true, release_sha: 'abc', stage: 'dev' }, { plan: { result: plan, outputs: { deployment_attempt: attempt } } },
