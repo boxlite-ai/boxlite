@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { load } from 'js-yaml'
 
@@ -11,7 +12,8 @@ const fromRoot = path => load(readFileSync(new URL('../../../' + path, import.me
 const workflow = fromRoot('.github/workflows/start-product-release.yml')
 const { classify, start } = workflow.jobs
 const step = start.steps.find(s => s.run?.includes('contents/Cargo.toml'))
-const createStep = start.steps.find(s => s.id === 'draft')
+const tagStep = start.steps.find(s => s.id === 'tag')
+const draftStep = start.steps.find(s => s.id === 'draft')
 const dispatchStep = start.steps.find(s => s.run?.includes('gh workflow run'))
 
 test('only a release PR merged into main can enter the write job', async () => {
@@ -32,32 +34,26 @@ test('only a release PR merged into main can enter the write job', async () => {
   })
   assert.equal(step.env.VERSION, '${{ needs.classify.outputs.version }}')
   assert.equal(step.env.MERGE_SHA, '${{ github.event.pull_request.merge_commit_sha }}')
-  const [senderCheckout, prepare, draft, notice, publish] = start.steps
+  const [senderCheckout, prepare, tag, draft, notice, publish] = start.steps
   assert.equal(senderCheckout.uses, 'actions/checkout@v5')
   assert.equal(senderCheckout.with.ref, '${{ github.workflow_sha }}')
   assert.equal(senderCheckout.with['persist-credentials'], false)
-  assert.equal(senderCheckout.with['sparse-checkout'], '/apps/infra/scripts/release-pipeline.mjs')
+  assert.deepEqual(senderCheckout.with['sparse-checkout'].trim().split('\n'), [
+    '/apps/infra/scripts/check-release-version.py', '/apps/infra/scripts/release-pipeline.mjs',
+  ])
   assert.equal(prepare, step)
   assert.equal(notice.env.SLACK_WEBHOOK_URL, '${{ secrets.SLACK_WEBHOOK_URL }}')
   assert.equal(notice.env.DRAFT_URL, '${{ steps.draft.outputs.draft_url }}')
   assert.equal(notice.env.TAG, '${{ steps.version.outputs.tag }}')
   assert.equal(prepare.id, 'version')
-  assert.equal(draft, createStep)
+  assert.equal(tag, tagStep)
+  assert.equal(draft, draftStep)
+  assert.deepEqual(tag.env, draft.env)
+  assert.equal(notice.env.MERGE_SHA, step.env.MERGE_SHA)
   assert.equal(draft.env.TAG, notice.env.TAG)
   assert.equal(draft.env.MERGE_SHA, step.env.MERGE_SHA)
   assert.equal(notice['continue-on-error'], true)
   assert.match(notice.with.script, /release-pipeline\.mjs', process.env.NOTICE/)
-  const expression = value => value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
-  const shouldNotify = new Function('steps', 'cancelled', 'return ' + expression(notice.if))
-  const command = new Function('steps', 'return ' + expression(notice.env.NOTICE))
-  for (const [version, draftOutcome, expected] of [
-    ['success', 'success', 'draft-created'], ['failure', 'skipped', 'version-failed'],
-    ['success', 'failure', undefined], ['skipped', 'skipped', undefined],
-  ]) {
-    const steps = { version: { outcome: version }, draft: { outcome: draftOutcome } }
-    assert.equal(shouldNotify(steps, () => false) ? command(steps) : undefined, expected)
-    assert.equal(shouldNotify(steps, () => true), false)
-  }
   assert.equal(publish, dispatchStep)
   assert.equal(publish.env.TAG, notice.env.TAG)
 
@@ -80,6 +76,22 @@ test('only a release PR merged into main can enter the write job', async () => {
   }
 })
 
+test('Slack distinguishes failed tag writes from failed version checks and draft writes', () => {
+  const notice = start.steps.find(step => step.env?.NOTICE)
+  const expression = value => value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const shouldNotify = new Function('steps', 'cancelled', 'return ' + expression(notice.if))
+  const command = new Function('steps', 'return ' + expression(notice.env.NOTICE))
+  for (const [version, tagOutcome, draftOutcome, expected] of [
+    ['success', 'success', 'success', 'draft-created'], ['failure', 'skipped', 'skipped', 'version-failed'],
+    ['success', 'failure', 'skipped', 'tag-failed'], ['success', 'success', 'failure', undefined],
+    ['skipped', 'skipped', 'skipped', undefined],
+  ]) {
+    const steps = { version: { outcome: version }, tag: { outcome: tagOutcome }, draft: { outcome: draftOutcome } }
+    assert.equal(shouldNotify(steps, () => false) ? command(steps) : undefined, expected)
+    assert.equal(shouldNotify(steps, () => true), false)
+  }
+})
+
 test('the merged manifest authorizes one tag and draft before dispatch', t => {
   const dir = mkdtempSync(join(tmpdir(), 'start-release-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -99,7 +111,7 @@ case "$1 $2" in
   'api -H') test -f manifest && cat manifest ;;
   'api --method')
     case "$4" in
-      */git/refs) mkdir tag ;;
+      */git/refs) test "$FAIL_TAG" = no && mkdir tag ;;
       */releases) test "$FAIL_DRAFT" = no && echo "$DRAFT_URL" ;;
       *) exit 3 ;;
     esac ;;
@@ -112,14 +124,16 @@ esac
     writeFileSync(output, '')
     const env = {
       PATH: dir + ':' + process.env.PATH, GITHUB_REPOSITORY: repo, MERGE_SHA: sha, VERSION: version,
-      GITHUB_OUTPUT: output, DRAFT_URL: draftUrl, FAIL_DRAFT: 'no', FAIL_DISPATCH: 'no', ...overrides,
+      GITHUB_WORKSPACE: fileURLToPath(new URL('../../../', import.meta.url)), GITHUB_OUTPUT: output,
+      DRAFT_URL: draftUrl, FAIL_TAG: 'no', FAIL_DRAFT: 'no', FAIL_DISPATCH: 'no', ...overrides,
     }
     const shell = script => spawnSync('bash', ['-c', script], { cwd: dir, encoding: 'utf8', env })
     let result = shell(step.run)
     if (result.status === 0) {
       env.TAG = readFileSync(output, 'utf8').trim().replace(/^tag=/, '')
       writeFileSync(output, '')
-      result = shell(createStep.run)
+      result = shell(tagStep.run)
+      if (result.status === 0) result = shell(draftStep.run)
     }
     if (result.status === 0) {
       assert.equal(readFileSync(output, 'utf8').trim(), 'draft_url=' + draftUrl)
@@ -147,6 +161,11 @@ esac
     assert.deepEqual(result.calls, [read])
   }
   writeFileSync(join(dir, 'manifest'), '[other]\nversion = "9.9.9"\n[workspace.package]\nversion = "1.2.3"')
+  const denied = run({ FAIL_TAG: 'yes' })
+  assert.notEqual(denied.status, 0)
+  assert.deepEqual(denied.calls, [read, create])
+  assert.equal(existsSync(ref), false)
+
   const published = run()
   assert.equal(published.status, 0, published.stderr)
   assert.deepEqual(published.calls, [read, create, draft, dispatch])

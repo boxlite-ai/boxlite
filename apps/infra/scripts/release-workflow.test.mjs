@@ -55,17 +55,37 @@ test('the publisher checks the tagged workspace before the startup notice and re
   assert.equal(notice.if, "steps.workspace_version.outcome == 'success'")
   assert.equal(notice.env.SLACK_WEBHOOK_URL, '${{ secrets.SLACK_WEBHOOK_URL }}')
   assert.equal(notice['continue-on-error'], true)
-  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workspace, encoding: 'utf8' }).trim()
-  const version = execFileSync('git', ['show', sha + ':Cargo.toml'], { cwd: workspace, encoding: 'utf8' })
-    .match(/\[workspace\.package\][^[]*?^version = "([^"]+)"/m)[1]
-  for (const [tag, expected] of [['v' + version, 0], ['v' + version + '-wrong', 1]]) {
-    const result = spawnSync('bash', ['-c', steps[check].run], { cwd: workspace, env: { ...process.env, SHA: sha, TAG: tag } })
-    assert.equal(result.status, expected)
-  }
   const failed = new Function('steps', 'return ' + expression(outputs.version_failed))
   for (const failing of ['version', 'ref', 'workspace_version', undefined]) {
     const results = Object.fromEntries(['version', 'ref', 'workspace_version'].map(id => [id, { outcome: id === failing ? 'failure' : 'success' }]))
     assert.equal(failed(results), Boolean(failing))
+  }
+})
+
+test('both release workflow steps read the same TOML value from the pinned commit', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-version-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+  git('init', '-q')
+  writeFileSync(join(dir, 'gh'), '#!/bin/sh\nset -eu\ngit show "${4##*ref=}:Cargo.toml"\n', { mode: 0o755 })
+  const prepare = readWorkflow('start-product-release').jobs.start.steps.find(step => step.id === 'version')
+  const publish = release.jobs.resolve.steps.find(step => step.id === 'workspace_version')
+  for (const [entry, expected] of [
+    ['version = "1.2.3"', 0], ["version = '1.2.3'", 0], ['version="1.2.3"', 0],
+    ['version = "1.2.4"', 1], ['version = 1.2', 1], ['version =', 1],
+  ]) {
+    writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\n' + entry + '\n')
+    git('add', 'Cargo.toml')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Version fixture')
+    const sha = git('rev-parse', 'HEAD')
+    writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "9.9.9"\n')
+    const env = { ...process.env, PATH: dir + ':' + process.env.PATH, GITHUB_WORKSPACE: workspace,
+      MERGE_SHA: sha, SHA: sha, VERSION: '1.2.3', TAG: 'v1.2.3', GITHUB_REPOSITORY: 'example/boxlite',
+      GITHUB_OUTPUT: join(dir, 'output') }
+    for (const step of [prepare, publish]) {
+      const result = spawnSync('bash', ['-c', step.run], { cwd: dir, encoding: 'utf8', env })
+      assert.equal(result.status, expected, [step.id, entry, result.stderr].join('\n'))
+    }
   }
 })
 

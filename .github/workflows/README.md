@@ -569,7 +569,7 @@ Repository secrets, in Settings → Secrets and variables → Actions:
 
 - `CARGO_REGISTRY_TOKEN` — crates.io, for the Rust crates
 - `GH_APP_PRIVATE_KEY` — GitHub App key that registers the self-hosted E2E runner
-- `SLACK_WEBHOOK_URL` — optional #release webhook for draft creation, release startup, version errors, release and prod approvals, deployment outcomes and release E2E reports
+- `SLACK_WEBHOOK_URL` — optional #release webhook for draft creation, release startup, version or tag creation errors, release and prod approvals, deployment outcomes and release E2E reports
 - `SLACK_DEV_DEPLOYMENT_WEBHOOK_URL` — optional #dev_deployment webhook for standalone dev approvals and dev/stage deployment outcomes. An empty secret skips that channel.
 
 The top-level PyPI and npm jobs use trusted publishing. Configure each registry to authorize `mbuild-release.yml` for the packages it publishes.

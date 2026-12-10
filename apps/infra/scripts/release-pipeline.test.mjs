@@ -128,18 +128,23 @@ test('release Slack links to the created draft or the run that verified or rejec
   const cli = cliHarness(t)
   const runUrl = 'https://github.com/' + repo + '/actions/runs/10'
   const draftUrl = 'https://github.com/' + repo + '/releases/tag/untagged-example'
+  const mergeSha = 'b'.repeat(40)
   for (const [command, headline, button, url] of [
     ['draft-created', tag + ' tag pushed · draft release created', 'View draft release', draftUrl],
     ['started', tag + ' version verified · mbuild-release started', 'View run', runUrl],
+    ['tag-failed', tag + ' tag creation failed', 'View run logs', runUrl],
     ['version-failed', 'Release PR version check failed', 'View run logs', runUrl],
     ['report', tag + ': Version check — failure', 'View run logs', runUrl],
   ]) {
-    const result = cli(command, { DRAFT_URL: draftUrl,
+    const result = cli(command, { DRAFT_URL: draftUrl, MERGE_SHA: mergeSha,
       RELEASE_RESULTS: JSON.stringify({ resolve: { result: 'failure', outputs: { version_failed: 'true' } } }),
     })
     assert.equal(result.status, 0, result.stderr)
     const [notification] = result.requests.filter(r => r.url === webhook)
     assert.equal(notification.body.text, headline)
+    if (command === 'tag-failed') {
+      assert.ok(notification.body.blocks.some(block => block.text?.text === 'Expected merge commit: ' + mergeSha))
+    }
     const action = notification.body.blocks.at(-1).elements[0]
     assert.equal(action.text.text, button)
     assert.equal(action.url, url)

@@ -39,7 +39,9 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: /apps/infra/scripts/release-pipeline.mjs
+          sparse-checkout: |
+            /apps/infra/scripts/check-release-version.py
+            /apps/infra/scripts/release-pipeline.mjs
       - name: Verify the version at the merged commit
         id: version
         env:
@@ -58,18 +60,13 @@ jobs:
 
           gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$MERGE_SHA" |
-            python3 -c '
-          import os, sys, tomllib
-          manifest = tomllib.load(sys.stdin.buffer)
-          if manifest["workspace"]["package"]["version"] != os.environ["VERSION"]:
-              sys.exit("Release PR version differs from the merged Cargo.toml")
-          '
+            python3 "$GITHUB_WORKSPACE/apps/infra/scripts/check-release-version.py" "$VERSION"
 
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Create the release tag and draft
-        id: draft
-        env:
+      - name: Create the release tag
+        id: tag
+        env: &release-ref
           GH_TOKEN: ${{ github.token }}
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -79,6 +76,13 @@ jobs:
           # Only the run that creates this ref may dispatch, even when two runs race.
           gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" --silent \
             -f ref="refs/tags/$TAG" -f sha="$MERGE_SHA"
+
+      - name: Create the draft release
+        id: draft
+        env: *release-ref
+        shell: bash
+        run: |
+          set -euo pipefail
           if ! draft_url=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
             -f tag_name="$TAG" -f target_commitish="$MERGE_SHA" -F draft=true -F generate_release_notes=true --jq .html_url); then
             echo "::error::Created $TAG. Inspect the tag and draft before recovering the release."
@@ -86,13 +90,14 @@ jobs:
           fi
           echo "draft_url=$draft_url" >> "$GITHUB_OUTPUT"
 
-      - name: Notify release Slack of the draft or a version check failure
-        if: ${{ !cancelled() && (steps.draft.outcome == 'success' || steps.version.outcome == 'failure') }}
+      - name: Notify release Slack of the draft or a failed version check or tag write
+        if: ${{ !cancelled() && (steps.draft.outcome == 'success' || steps.tag.outcome == 'failure' || steps.version.outcome == 'failure') }}
         continue-on-error: true
         uses: actions/github-script@v8
         env:
-          NOTICE: ${{ steps.draft.outcome == 'success' && 'draft-created' || 'version-failed' }}
+          NOTICE: ${{ steps.tag.outcome == 'failure' && 'tag-failed' || steps.draft.outcome == 'success' && 'draft-created' || 'version-failed' }}
           TAG: ${{ steps.version.outputs.tag }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           DRAFT_URL: ${{ steps.draft.outputs.draft_url }}
           GH_TOKEN: ${{ github.token }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

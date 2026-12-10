@@ -8,9 +8,15 @@ Merge a PR titled `chore(release): bump version to X.Y.Z` into `main`. **Start p
 
 The merger posts the tag and draft link to `#release`, then dispatches `mbuild-release` on `main` with the tag. Automatic and manual full releases for the same tag share one queue.
 
-An existing tag stops automatic dispatch. After an interrupted run, verify the tag points to the PR’s merge commit and inspect the Release for that tag. Then look for the matching `publish vX.Y.Z` in the [release runs](https://github.com/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml).
+A failed tag write stops before draft creation and dispatch. The `#release` alert includes the tag, the expected merge commit and a **View run logs** button. Check the remote tag and the merged PR before recovery, since a failed response can follow a successful write.
 
-Use the following manual dispatch only if the tag matches, the Release is unpublished and the release run is missing. The publisher can create a missing draft or reuse an existing one.
+| Remote tag | Recovery |
+|---|---|
+| Missing | Verify the merged PR's commit SHA and Cargo version. Use authorized release credentials to create the tag at that exact SHA, then follow the matching-tag checks below. |
+| Points to the expected commit | Inspect the GitHub Release and [release runs](https://github.com/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml) for `publish vX.Y.Z`. Follow the existing run if present. Dispatch manually only if the version is unpublished and the run is missing. |
+| Points to another commit | Stop and investigate the conflicting tag before publishing. |
+
+A manual dispatch can create a missing draft or reuse an existing one. Both entry points parse `workspace.package.version` as TOML at the pinned commit.
 
 ```bash
 TAG=v0.15.0

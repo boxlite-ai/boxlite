@@ -142,8 +142,8 @@ jobs:
           SHA: ${{ steps.ref.outputs.sha }}
         run: |
           set -euo pipefail
-          version=$(git show "$SHA:Cargo.toml" | awk -F '"' '/^\[workspace\.package\]$/ {workspace=1; next} /^\[/ {workspace=0} workspace && /^version = "/ {print $2}')
-          [[ "$TAG" == "v$version" ]] || { echo 'Tag differs from workspace version' >&2; exit 1; }
+          git show "$SHA:Cargo.toml" |
+            python3 "$GITHUB_WORKSPACE/apps/infra/scripts/check-release-version.py" "${TAG#v}"
 
       - name: Notify release Slack that version checks passed
         if: steps.workspace_version.outcome == 'success'

@@ -268,10 +268,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       })
       if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, report.summary)
       await sendRunSlack(report)
-    } else if (['draft-created', 'version-failed', 'started'].includes(process.argv[2])) {
-      const { TAG, DRAFT_URL, GITHUB_RUN_ID, GITHUB_REPOSITORY } = process.env
+    } else if (['draft-created', 'version-failed', 'tag-failed', 'started'].includes(process.argv[2])) {
+      const { TAG, MERGE_SHA, DRAFT_URL, GITHUB_RUN_ID, GITHUB_REPOSITORY } = process.env
       const notice = process.argv[2]
       let title = 'Release PR version check failed'
+      const details = []
       let actions = runButton(GITHUB_REPOSITORY, GITHUB_RUN_ID, 'View run logs')
       if (notice === 'draft-created') {
         if (!VERSION.test(TAG) || !DRAFT_URL?.startsWith('https://github.com/' + repository(GITHUB_REPOSITORY) + '/releases/')) {
@@ -279,6 +280,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         }
         title = TAG + ' tag pushed · draft release created'
         actions = linkButton(DRAFT_URL, 'View draft release')
+      } else if (notice === 'tag-failed') {
+        if (!VERSION.test(TAG) || !/^[a-f0-9]{40}$/.test(MERGE_SHA)) throw new Error('Expected a verified tag and merge SHA')
+        title = TAG + ' tag creation failed'
+        details.push({ type: 'section', text: { type: 'plain_text', text: 'Expected merge commit: ' + MERGE_SHA } })
       } else if (notice === 'started') {
         if (!VERSION.test(TAG)) throw new Error('Expected a verified release tag')
         title = TAG + ' version verified · mbuild-release started'
@@ -286,7 +291,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       }
       await sendRunSlack({
         environment: 'release', phase: title,
-        payload: { text: title, blocks: [{ type: 'header', text: { type: 'plain_text', text: title } }, actions] },
+        payload: { text: title, blocks: [{ type: 'header', text: { type: 'plain_text', text: title } }, ...details, actions] },
       })
     } else if (process.argv[2] === 'result') {
       const {
