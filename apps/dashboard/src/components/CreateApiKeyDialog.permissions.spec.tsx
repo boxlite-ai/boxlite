@@ -54,7 +54,7 @@ afterEach(() => {
 })
 describe('API key permission contract', () => {
   it('selects all available permissions in the dropdown and submits the full supported set', async () => {
-    await render(SUPPORTED_API_KEY_PERMISSIONS)
+    await render(Object.values(P))
     await open()
     expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('All available permissions')
     await openAccessMenu()
@@ -68,18 +68,13 @@ describe('API key permission contract', () => {
     )
   })
   it('labels each previously hidden grant and lets the owner remove it before creation', async () => {
-    await render(SUPPORTED_API_KEY_PERMISSIONS)
+    await render(Object.values(P))
     await open()
     await act(async () => button('Adjust permissions').click())
 
     const newlyVisibleGrants = [
       ['Manage legacy templates', P.WRITE_TEMPLATES],
       ['Delete legacy templates', P.DELETE_TEMPLATES],
-      ['Manage regions', P.WRITE_REGIONS],
-      ['Delete regions', P.DELETE_REGIONS],
-      ['View runners', P.READ_RUNNERS],
-      ['Manage runners', P.WRITE_RUNNERS],
-      ['Delete runners', P.DELETE_RUNNERS],
       ['View audit logs', P.READ_AUDIT_LOGS],
     ] as const
     for (const [label, permission] of newlyVisibleGrants) {

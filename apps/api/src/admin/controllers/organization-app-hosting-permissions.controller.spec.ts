@@ -12,7 +12,8 @@ describe('Admin organization App Hosting permissions', () => {
     findOne: jest.fn(async ({ where }) => (where.id === id ? { ...row } : null)),
     update: jest.fn(async (_entity, _id, changes) => Object.assign(row, changes)),
   }
-  const redis = { del: jest.fn(async () => 1) }
+  // Access-cache invalidation bumps a generation counter and drops the key in one eval.
+  const redis = { eval: jest.fn(async () => 1) }
   const service = Object.assign(Object.create(OrganizationService.prototype), {
     organizationRepository: {
       ...repository,
@@ -76,7 +77,7 @@ describe('Admin organization App Hosting permissions', () => {
       const expected = { appHostingPermissions: scopes.length ? ['read:apps', 'delete:apps'] : [] }
       expect(await saved.json()).toEqual(expected)
       expect(await (await request('GET')).json()).toEqual(expected)
-      expect(redis.del).toHaveBeenCalledWith(`organization:${id}`)
+      expect(redis.eval).toHaveBeenCalledWith(expect.any(String), 2, expect.any(String), `organization:${id}`)
     }
   })
 

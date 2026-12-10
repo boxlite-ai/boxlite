@@ -42,7 +42,9 @@ coverage\:lcov:
 
 coverage\:cli:
 	@bash "$(SCRIPT_DIR)/test/with-cli-binary.sh" --coverage \
-		cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) -p boxlite-cli --bins --test auth --test ssh_cloud --test custom_kernel_rc --test checkpoint $(NEXTEST_FILTER) -- --skip ::vm_install::
+		cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) -p boxlite-cli --bins \
+		--test auth --test ssh_cloud --test custom_kernel_rc --test checkpoint --test api --test app_manage --test app_workload \
+		$(NEXTEST_FILTER) -- --skip ::vm_install::
 
 coverage\:runtime:
 	@cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) \
@@ -59,7 +61,7 @@ coverage\:bindings:
 
 # Language tests exercise the exported bindings that Rust lib tests cannot see.
 # Keep their profiles separate from the core collector and upload both reports.
-coverage\:bindings\:external: test\:unit\:scripts
+coverage\:bindings\:external: $(if $(filter 1,$(CI_SCRIPT_TESTS_SEPARATE)),,test\:unit\:scripts)
 	@bash $(SCRIPT_DIR)/test/coverage-bindings.sh
 
 # Render collected profiles, including partial results from a failed test run.
@@ -71,41 +73,60 @@ coverage\:report:
 # Codecov enforces patch coverage against the PR base; total coverage is reported.
 codecov: coverage\:lcov
 
-# Add real KVM execution to the unit profiles before the CI upload. The CI
-# profile bounds each test; disabling retries preserves the first failure. Every
-# passing test is listed by name, so the CI log shows which hardware tests ran.
+# Add real KVM execution before the CI upload. The vm profile allows time for
+# the 3073 MiB split-RAM round trip. List each passing test and disable retries.
 coverage\:vmm\:kvm: _ensure-kvm
-	@cargo llvm-cov nextest --no-report --no-tests=fail --profile ci --retries 0 --status-level pass \
+	@cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \
 		-p boxlite-hypervisor -p boxlite-vmm --lib --run-ignored only --test-threads=1 \
-		-E '(package(boxlite-hypervisor) & test(/^kvm::/)) | (package(boxlite-vmm) & (test(/^vm::tests::/) | test(tests::kvm::) | test(snapshot::execution_tests::kvm_)))'
+		-E '(package(boxlite-hypervisor) & test(/^kvm::/)) | (package(boxlite-vmm) & ((test(/^vm::tests::/) | test(tests::kvm::) $(foreach test,$(VMM_KVM_SNAPSHOT_TESTS),| test($(test)))) - test($(VMM_LINUX_SNAPSHOT_TESTS))))'
 	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
 
 # Add the real-kernel boots of VMM_KERNEL to the same profiles, listed the same way.
 # CI runs it only when the vmm path filter matches.
 coverage\:vmm\:boot: export VMM_GUEST_MOUNT_INIT := $(PROJECT_ROOT)/target/vmm/guest-mount/x86_64-unknown-linux-musl/release/boxlite-guest
-coverage\:vmm\:boot: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT) vmm\:guest-mount-init
+coverage\:vmm\:boot: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) vmm\:guest-mount-init
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile ci --retries 0 --status-level pass \
-		-p boxlite-vmm --lib --run-ignored only --test-threads=1 -E 'test(boot::tests::)'
+		-p boxlite-vmm --lib --run-ignored only --test-threads=1 -E 'test(boot::tests::) | test($(VMM_LINUX_SNAPSHOT_TESTS))'
 	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
 
 GO_SDK_COVERAGE_TAGS ?= boxlite_runner
 
+# These tests need a real local runtime. CI defers them until KVM is available.
+GO_SDK_KVM_TESTS := ^Test(NestedVirtualizationCreate(Authorization|PersistsAcrossRuntimeReopen)|SSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot)$$
+GO_RUNNER_KVM_TESTS := ^Test(NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM)$$
 # Go's reports include every package, including packages with no tests.
 coverage\:go:
+ifeq ($(GO_TEST_ARCHIVE_READY),1)
+	@test -s "$(GO_DEBUG_DIR)/libboxlite.a"
+else
 	@$(MAKE) dev:go GO_CARGO_FEATURES="--features test-support"
+endif
 	@mkdir -p target/coverage
 	@rc=0; \
 	(cd sdks/go && $(GO_DEV_ENV) go test -a -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test,$(GO_SDK_COVERAGE_TAGS) -covermode=atomic -coverpkg=./... \
-		-coverprofile="$(PROJECT_ROOT)/target/coverage/go-sdk.out" $(GOTEST_FILTER) ./...) || rc=$$?; \
+		-coverprofile="$(PROJECT_ROOT)/target/coverage/go-sdk.out" $(if $(filter 1,$(GO_COVERAGE_DEFER_KVM)),-skip '$(GO_SDK_KVM_TESTS)') $(GOTEST_FILTER) ./...) || rc=$$?; \
 	(cd src/deps/libgvproxy-sys/gvproxy-bridge && go test -covermode=atomic -coverpkg=./... \
 		-coverprofile="$(PROJECT_ROOT)/target/coverage/gvproxy.out" $(GOTEST_FILTER) ./...) || rc=$$?; \
 	(cd apps/runner && $(GO_DEV_ENV) GOFLAGS=-tags=$(GO_DEV_TAGS),boxlite_runner go test -covermode=atomic -coverpkg=./... \
-		-coverprofile="$(PROJECT_ROOT)/target/coverage/runner.out" $(GOTEST_FILTER) ./...) || rc=$$?; \
+		-coverprofile="$(PROJECT_ROOT)/target/coverage/runner.out" $(if $(filter 1,$(GO_COVERAGE_DEFER_KVM)),-skip '$(GO_RUNNER_KVM_TESTS)') $(GOTEST_FILTER) ./...) || rc=$$?; \
 	(cd apps/image-service && go test -covermode=atomic -coverpkg=./... \
 		-coverprofile="$(PROJECT_ROOT)/target/coverage/image-service.out" $(GOTEST_FILTER) ./...) || rc=$$?; \
 	(cd apps/secret-server && GOWORK=off go test -race -covermode=atomic -coverpkg=./... \
 		-coverprofile="$(PROJECT_ROOT)/target/coverage/secret-server.out" $(GOTEST_FILTER) ./...) || rc=$$?; \
 	exit $$rc
+
+# The ordinary coverage step has already built the native SDK and Go packages.
+PHONY_TARGETS += _coverage-go-kvm
+_coverage-go-kvm:
+	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test,boxlite_runner,boxlite_ssh_usage_test -covermode=atomic -coverpkg=./... \
+		-coverprofile="$(PROJECT_ROOT)/target/coverage/go-sdk-kvm.out" -run '$(GO_SDK_KVM_TESTS)' .
+	@cd apps/runner && $(GO_DEV_ENV) GOFLAGS=-tags=$(GO_DEV_TAGS),boxlite_runner go test -count=1 -covermode=atomic -coverpkg=./... \
+		-coverprofile="$(PROJECT_ROOT)/target/coverage/runner-kvm.out" -run '$(GO_RUNNER_KVM_TESTS)' ./cmd/runner ./pkg/boxlite
+	@set -e; for module in go-sdk runner; do \
+		full="$(PROJECT_ROOT)/target/coverage/$$module.out"; focused="$(PROJECT_ROOT)/target/coverage/$$module-kvm.out"; \
+		test "$$(head -n 1 "$$full")" = 'mode: atomic' && test "$$(head -n 1 "$$focused")" = 'mode: atomic' || exit 1; \
+		tail -n +2 "$$focused" >> "$$full"; \
+	done
 
 PHONY_TARGETS += coverage\:apps\:secret-server\:integration
 coverage\:apps\:secret-server\:integration: _require-secret-test-database

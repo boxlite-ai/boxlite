@@ -15,16 +15,15 @@
  */
 
 import { addressesFor, releaseImageDigests, resolveRegistry } from 'mbuild/address'
-import { loadBuildConfig, type BuildConfig } from 'mbuild/config'
+import { deploymentArtifacts, loadBuildConfig, onlyArtifact, type BuildConfig } from 'mbuild/config'
 
 export type ImagesRequest = {
   /** The commit being deployed. mbuild refuses anything but a full SHA. */
   tag: string
 }
 
-const imageDigests = (tag: string) => process.env.BOXLITE_RELEASE_DIGESTS
-  ? releaseImageDigests(process.env.BOXLITE_RELEASE_DIGESTS, tag)
-  : undefined
+const imageDigests = (tag: string, manifest: string | undefined) =>
+  manifest ? releaseImageDigests(manifest, tag) : undefined
 
 /** Artifact name to the address its runtime pulls from. */
 export type Images = Record<string, $util.Output<string>>
@@ -37,17 +36,18 @@ export type Images = Record<string, $util.Output<string>>
 export const awsImages =
   ({ stage, region, config = loadBuildConfig() }: { stage: string; region: string; config?: BuildConfig }) =>
   (request: ImagesRequest): Images => {
+    const selected = deploymentArtifacts(config, stage)
     const accountId = aws.getCallerIdentityOutput({}).accountId
     return Object.fromEntries(
-      Object.keys(config.artifacts).map((artifact) => [
+      Object.keys(selected.artifacts).map((artifact) => [
         artifact,
         accountId.apply(
           (account: string) =>
             addressesFor({
-              config,
+              config: selected,
               registry: resolveRegistry({ config, stage, region, accountId: account }),
               tag: request.tag,
-              digests: imageDigests(request.tag),
+              digests: imageDigests(request.tag, process.env.BOXLITE_RELEASE_DIGESTS),
             })[artifact]!,
         ),
       ]),
@@ -60,16 +60,27 @@ export const gcpImages =
     stage,
     region,
     project,
+    releaseImageManifest,
+    apiOnly = false,
     config = loadBuildConfig(),
   }: {
     stage: string
     region: string
     project: string
+    releaseImageManifest?: string
+    apiOnly?: boolean
     config?: BuildConfig
   }) =>
-  (request: ImagesRequest): Images =>
-    Object.fromEntries(
-      Object.entries(
-        addressesFor({ config, registry: resolveRegistry({ config, stage, region, project }), tag: request.tag, digests: imageDigests(request.tag) }),
-      ).map(([artifact, address]) => [artifact, $util.output(address)]),
-    )
+  (request: ImagesRequest): Images => {
+    const source = {
+      config: deploymentArtifacts(config, stage),
+      registry: resolveRegistry({ config, stage, region, project }),
+      tag: request.tag,
+    }
+    const digests = imageDigests(request.tag, releaseImageManifest)
+    // Pulumi evaluates the entire graph, even when only the API and worker are targeted.
+    const addresses = apiOnly && digests
+      ? { ...addressesFor(source), ...addressesFor({ ...source, config: onlyArtifact(source.config, 'api'), digests }) }
+      : addressesFor({ ...source, digests })
+    return Object.fromEntries(Object.entries(addresses).map(([artifact, address]) => [artifact, $util.output(address)]))
+  }

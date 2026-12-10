@@ -6,7 +6,6 @@
 
 import type { NestFactory } from '@nestjs/core'
 import express from 'express'
-import type { AddressInfo } from 'node:net'
 import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 
@@ -23,7 +22,7 @@ jest.mock('typeorm', () => ({ DataSource: class {}, MigrationExecutor: class {} 
 jest.mock('kafkajs', () => ({ Partitioners: {} }))
 jest.mock('nestjs-pino', () => ({ Logger: class {}, LoggerErrorInterceptor: jest.fn() }))
 jest.mock('@nestjs/swagger', () => ({
-  SwaggerModule: { createDocument: jest.fn(() => ({})), setup: jest.fn() },
+  SwaggerModule: { createDocument: jest.fn(() => ({ paths: {} })), setup: jest.fn() },
 }))
 jest.mock('node:fs', () => ({ readFileSync: jest.fn(() => '{}') }))
 jest.mock('./config/typed-config.service', () => ({ TypedConfigService: class {} }))
@@ -66,19 +65,19 @@ describe('API bootstrap listener', () => {
     process.env = environment
     process.argv = argv
     jest.resetModules()
+    jest.useRealTimers()
   })
 
-  it.each([
-    [undefined, undefined],
-    ['', undefined],
-    ['127.0.0.1', '/repo/openapi'],
-  ])('binds host=%s with specs=%s and disables request body timeout', async (host, specs) => {
-    process.env = { ...environment, OTEL_ENABLED: 'false', CERT_PATH: '', CERT_KEY_PATH: '' }
+  function resetProcess(overrides: Record<string, string | undefined> = {}) {
     delete process.env.BOXLITE_OPENAPI_DIR
-    if (specs) process.env.BOXLITE_OPENAPI_DIR = specs
-    delete process.env.BOXLITE_LISTEN_HOST
-    if (host !== undefined) process.env.BOXLITE_LISTEN_HOST = host
+    process.env = { ...environment, OTEL_ENABLED: 'false', CERT_PATH: '', CERT_KEY_PATH: '', ...overrides }
     process.argv = ['node', 'main.js']
+  }
+
+  // Runs the real bootstrap entry against the same fixture the listener test
+  // uses. `service.get` answers TypedConfigService lookups; everything else is
+  // the shared stub web server.
+  async function runBootstrap(service: Record<string, any>) {
     const listen = jest.fn().mockResolvedValue(undefined)
     const httpServer = Object.assign(new EventEmitter(), { requestTimeout: -1 })
     const router = express()
@@ -86,18 +85,19 @@ describe('API bootstrap listener', () => {
     const expected = fs.readFileSync(join(__dirname, '../../../openapi/apps.openapi.yaml'), 'utf8')
     const { readFileSync } = require('node:fs')
     readFileSync.mockImplementation((path: string) => (path.endsWith('/apps.openapi.yaml') ? expected : '{}'))
-    const service = {
-      get: (key: string) => (key === 'port' ? 3300 : undefined),
+    const full = {
+      query: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
       register: jest.fn(),
       start: jest.fn().mockResolvedValue(undefined),
       matchAttachPath: jest.fn(() => false),
       matches: jest.fn(() => false),
       upgrade: jest.fn(),
       upgradeIngress: jest.fn().mockResolvedValue(undefined),
+      ...service,
     }
     const app = {
       get: jest.fn((key: unknown) =>
-        (key as { name?: string } | undefined)?.name === 'RequestReplayPolicy' ? { configure: jest.fn() } : service,
+        (key as { name?: string } | undefined)?.name === 'RequestReplayPolicy' ? { configure: jest.fn() } : full,
       ),
       use: jest.fn(),
       useLogger: jest.fn(),
@@ -120,25 +120,39 @@ describe('API bootstrap listener', () => {
     jest.mocked(factory.create).mockResolvedValue(app as never)
     require('./main')
     await new Promise<void>((resolve) => setImmediate(resolve))
+    return { listen, httpServer, router, service: full, readFileSync, setGlobalPrefix: app.setGlobalPrefix }
+  }
+
+  it.each([
+    [undefined, undefined],
+    ['', undefined],
+    ['127.0.0.1', '/repo/openapi'],
+  ])('binds host=%s with specs=%s and disables request body timeout', async (host, specs) => {
+    resetProcess(specs ? { BOXLITE_OPENAPI_DIR: specs } : {})
+    if (host !== undefined) process.env.BOXLITE_LISTEN_HOST = host
+    else delete process.env.BOXLITE_LISTEN_HOST
+    const { listen, httpServer, router, service, readFileSync, setGlobalPrefix } = await runBootstrap({
+      get: (key: string) => {
+        if (key === 'port') return 3300
+        if (key === 'database.pool.min') return 2
+        return undefined
+      },
+    })
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
-    expect(app.setGlobalPrefix).toHaveBeenCalledWith('api', {
+    expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
       exclude: ['internal/v1/credentials/introspect'],
     })
+    expect(service.query).toHaveBeenCalledTimes(2)
+    expect(service.query).toHaveBeenCalledWith('SELECT 1')
+    expect(service.query.mock.invocationCallOrder[1]).toBeLessThan(listen.mock.invocationCallOrder[0])
     const { SwaggerModule } = require('@nestjs/swagger') as typeof import('@nestjs/swagger')
-    expect(SwaggerModule.setup).toHaveBeenCalledWith(
-      'api',
-      app,
-      expect.any(Function),
-      expect.objectContaining({
-        explorer: true,
-        swaggerOptions: expect.objectContaining({
-          urls: [
-            { name: 'BoxLite platform', url: '/api-json' },
-            { name: 'Hosted Apps', url: '/api/apps.openapi.yaml' },
-          ],
-        }),
-      }),
-    )
+    const [mount, , document, options] = jest.mocked(SwaggerModule.setup).mock.calls[0]
+    expect(mount).toBe('api')
+    expect(options).not.toHaveProperty('explorer')
+    expect(options.swaggerOptions).not.toHaveProperty('urls')
+    const swagger = typeof document === 'function' ? document() : document
+    expect(swagger.paths['/api/v1/{organizationId}/apps'].get.tags).toEqual(['Applet'])
+    expect(service.register).toHaveBeenCalledWith(expect.objectContaining({ dashboard: { paths: {} } }))
     const socket = { end: jest.fn(), destroy: jest.fn() }
     const head = Buffer.from('upgrade head')
     const connect = { url: '/api/v1/org/apps/demo/envs/main/db/connect' }
@@ -163,16 +177,60 @@ describe('API bootstrap listener', () => {
     } else {
       expect(readFileSync).toHaveBeenCalledWith(expect.stringContaining('/assets/openapi/box.openapi.yaml'), 'utf8')
     }
-    const server = router.listen(0, '127.0.0.1')
-    try {
-      await new Promise<void>((resolve, reject) => server.once('listening', resolve).once('error', reject))
-      const { port } = server.address() as AddressInfo
-      const response = await fetch(`http://127.0.0.1:${port}/api/apps.openapi.yaml`)
-      expect(response.status).toBe(200)
-      expect(response.headers.get('content-type')).toContain('application/yaml')
-      expect(await response.text()).toBe(expected)
-    } finally {
-      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
-    }
+    expect(router.router.stack.map((layer) => layer.route?.path)).not.toContain('/api/apps.openapi.yaml')
+  })
+
+  it('skips pool warmup when connections are skipped and still binds', async () => {
+    resetProcess()
+    const query = jest.fn()
+    const { listen } = await runBootstrap({
+      get: (key: string) => {
+        if (key === 'port') return 3300
+        if (key === 'skipConnections') return true
+        if (key === 'database.pool.min') return 2
+        return undefined
+      },
+      query,
+    })
+
+    expect(query).not.toHaveBeenCalled()
+    expect(listen).toHaveBeenCalledWith(3300, '0.0.0.0')
+  })
+
+  it('reports failed warmup probes and still binds', async () => {
+    resetProcess()
+    const query = jest.fn().mockRejectedValue(new Error('down'))
+    const { listen } = await runBootstrap({
+      get: (key: string) => {
+        if (key === 'port') return 3300
+        if (key === 'database.pool.min') return 2
+        return undefined
+      },
+      query,
+    })
+
+    const { Logger } = require('@nestjs/common')
+    expect(Logger.warn).toHaveBeenCalledWith('PG pool warmup: 2/2 connections failed', 'Bootstrap')
+    expect(listen).toHaveBeenCalledWith(3300, '0.0.0.0')
+  })
+
+  it('gives up on a stalled warmup after the deadline and still binds', async () => {
+    resetProcess()
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'queueMicrotask'] })
+    const query = jest.fn(() => new Promise(() => {}))
+    const pending = runBootstrap({
+      get: (key: string) => {
+        if (key === 'port') return 3300
+        if (key === 'database.pool.min') return 2
+        return undefined
+      },
+      query,
+    })
+    await jest.advanceTimersByTimeAsync(30_000)
+    const { listen } = await pending
+
+    const { Logger } = require('@nestjs/common')
+    expect(Logger.warn).toHaveBeenCalledWith(expect.stringContaining('exceeded'), 'Bootstrap')
+    expect(listen).toHaveBeenCalledWith(3300, '0.0.0.0')
   })
 })

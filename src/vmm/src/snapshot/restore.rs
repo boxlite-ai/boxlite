@@ -1,0 +1,137 @@
+// Copyright 2026 BoxLite Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+};
+
+use boxlite_hypervisor::{KvmVm, X86Vm};
+use vm_memory::GuestAddress;
+
+use super::image::{Header, expect_eof};
+use crate::{
+    Error, RestoreConfig, Result, Vm,
+    cpu_features::X86MemoryCaps,
+    devices::{
+        add_restorable_devices,
+        console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
+    },
+    memory::{GuestRam, X86_LAYOUT},
+};
+
+fn open_snapshot(state_path: &Path, memory_path: &Path) -> Result<(Header, File, File)> {
+    let mut state = File::open(state_path).map_err(Error::Snapshot)?;
+    let memory = File::open(memory_path).map_err(Error::Snapshot)?;
+    let header = Header::read(&mut state)?;
+    let meta = memory.metadata().map_err(Error::Snapshot)?;
+    if meta.is_file() && meta.len() != header.ram_len {
+        return Err(Error::Snapshot(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot memory file length does not match the header",
+        )));
+    }
+    Ok((header, state, memory))
+}
+
+pub(crate) fn from_paths(
+    state_path: &Path,
+    memory_path: &Path,
+    config: RestoreConfig,
+    console: Box<dyn Write + Send>,
+) -> Result<Vm<KvmVm>> {
+    let (header, mut state, mut memory) = open_snapshot(state_path, memory_path)?;
+    from_header_with_devices(
+        header,
+        &mut state,
+        &mut memory,
+        prepare_kvm,
+        Some((&config, console)),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn from_paths_device_less(state_path: &Path, memory_path: &Path) -> Result<Vm<KvmVm>> {
+    let (header, mut state, mut memory) = open_snapshot(state_path, memory_path)?;
+    from_header_with_devices(header, &mut state, &mut memory, prepare_kvm, None)
+}
+
+fn prepare_kvm(
+    ranges: &[(GuestAddress, usize)],
+) -> Result<impl FnOnce() -> boxlite_hypervisor::Result<KvmVm> + use<>> {
+    let prepared = KvmVm::prepare()?;
+    let caps = X86MemoryCaps::from_cpuid(prepared.supported_cpuid())
+        .map_err(Error::HostMemoryCapability)?;
+    check_gpa_limit(ranges, caps.physical_end)?;
+    Ok(move || KvmVm::from_prepared(prepared))
+}
+
+pub(super) fn check_gpa_limit(ranges: &[(GuestAddress, usize)], physical_end: u64) -> Result<()> {
+    // X86_LAYOUT returns ordered ranges with checked end addresses.
+    let &(start, size) = ranges.last().expect("validated nonempty RAM");
+    let end = start.0 + size as u64;
+    if end > physical_end {
+        return Err(Error::Snapshot(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "snapshot RAM ends at GPA {end:#x}, beyond KVM exclusive limit {physical_end:#x}"
+            ),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn from_readers<H, C>(
+    state_reader: &mut impl Read,
+    memory_reader: &mut impl Read,
+    prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
+    let header = Header::read(state_reader)?;
+    from_header_with_devices(header, state_reader, memory_reader, prepare, None)
+}
+
+fn from_header_with_devices<H, C>(
+    header: Header,
+    state_reader: &mut impl Read,
+    memory_reader: &mut impl Read,
+    prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
+    devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
+    let ranges = X86_LAYOUT
+        .ranges(header.ram_len)
+        .map_err(|error| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    let machine = header.read_machine(state_reader)?;
+    if let Some((config, _)) = &devices {
+        config.validate()?;
+    }
+    let create = prepare(&ranges)?;
+    let ram = GuestRam::new(&ranges)?;
+    ram.read_image(memory_reader)?;
+    expect_eof(memory_reader, "trailing bytes in snapshot memory file")?;
+    if let Some((config, console)) = devices {
+        let (writer, worker) =
+            ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;
+        Vm::with_restored_ram_with_devices(
+            ram,
+            machine,
+            create,
+            Some(worker),
+            |chipset, mut ctx, _| {
+                add_restorable_devices(chipset, &mut ctx, &config.disks, writer)?;
+                Ok(())
+            },
+        )
+    } else {
+        Vm::with_restored_ram(ram, machine, create)
+    }
+}

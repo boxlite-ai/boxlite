@@ -50,7 +50,9 @@ pub use runtime::{
 };
 
 pub use boxlite_shared::BoxByteStream;
-pub use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+pub use boxlite_shared::errors::{
+    BoxliteError, BoxliteResult, INSUFFICIENT_BALANCE_MESSAGE, INSUFFICIENT_BALANCE_NEXT,
+};
 pub use disk::DiskInfo;
 pub use event_listener::{AuditEvent, AuditEventKind, AuditEventListener, EventListener};
 pub use images::ResolvedImage;
@@ -60,7 +62,7 @@ pub use litebox::snapshot_mgr::SnapshotInfo;
 pub use litebox::{
     AttachOptions, BoxCommand, CopyOptions, ExecResult, ExecStderr, ExecStdin, ExecStdout,
     Execution, ExecutionId, ExecutionInfo, ExecutionsHandle, HealthState, HealthStatus,
-    MountHandle, MountInfo, MountRequest, MountState, SyncExecResult, collect_sync_execution,
+    MountHandle, MountInfo, MountOptions, MountState, SyncExecResult, collect_sync_execution,
     validate_sync_exec,
 };
 pub use litebox::{
@@ -72,9 +74,10 @@ pub use runtime::advanced_options::{
     ResourceLimits, SecurityOptions,
 };
 pub use runtime::options::{
-    BoxArchive, BoxOptions, BoxliteOptions, CloneOptions, ExportOptions, ImageRegistry,
-    ImageRegistryAuth, ImageRegistryProxy, InboundNetworkConfig, NetworkMode, NetworkSpec,
-    OutboundNetworkConfig, PortProtocol, RegistryTransport, RootfsSpec, Secret, SnapshotOptions,
+    BoxArchive, BoxOptions, BoxliteOptions, CloneOptions, CreateBoxOptions, ExportOptions,
+    ImageRegistry, ImageRegistryAuth, ImageRegistryProxy, InboundNetworkConfig, NetworkMode,
+    NetworkSpec, OutboundNetworkConfig, PortProtocol, RegistryTransport, RootfsSpec, Secret,
+    SnapshotOptions,
 };
 /// Boxlite library version (from CARGO_PKG_VERSION at compile time).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

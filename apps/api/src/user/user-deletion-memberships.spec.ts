@@ -9,6 +9,7 @@ import { getRepositoryToken } from '@nestjs/typeorm'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { DataSource, FindOperator } from 'typeorm'
 import { User } from './user.entity'
+import { CommerceInternalClient } from '../commerce/commerce-internal.client'
 import { UserService } from './user.service'
 import { ApiKey } from '../api-key/api-key.entity'
 import { ApiKeyService } from '../api-key/api-key.service'
@@ -110,6 +111,7 @@ async function createServices(sharedDefault: boolean) {
     imports: [EventEmitterModule.forRoot()],
     providers: [
       UserService,
+      { provide: CommerceInternalClient, useValue: {} },
       OrganizationService,
       OrganizationUserService,
       ApiKeyService,
@@ -133,6 +135,12 @@ async function createServices(sharedDefault: boolean) {
         useValue: {
           del: async (key: string) => {
             timeline.push(`del ${key}`)
+            return 1
+          },
+          // Membership invalidation bumps the generation and drops the key in one eval;
+          // the cache key is its last argument.
+          eval: async (_script: string, _numKeys: number, ...keys: string[]) => {
+            timeline.push(`eval ${keys[keys.length - 1]}`)
             return 1
           },
         },
@@ -180,8 +188,13 @@ describe('review regressions: account deletion', () => {
           [
             'del api-key:validation:default-deleted',
             'del api-key:validation:invited-deleted',
-            'del organization-user:default:deleted',
-            'del organization-user:invited:deleted',
+            // The deleted user's cached profile must not outlive the account.
+            'del api-key:user:deleted',
+            'eval organization-user:default:deleted',
+            'eval organization-user:invited:deleted',
+            // A shared default keeps its organization and promotes a remaining
+            // member; an unshared one is removed with the account.
+            ...(sharedDefault ? ['eval organization-user:default:remaining'] : ['eval organization:default']),
             'leave default:deleted',
             'leave invited:deleted',
           ].sort(),

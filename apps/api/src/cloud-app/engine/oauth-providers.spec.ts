@@ -1,7 +1,7 @@
 import { generateKeyPairSync, verify } from 'node:crypto'
 import { OAUTH_PROVIDERS } from './oauth-providers'
 
-const callback = 'https://api.example.test/auth/callback/'
+const callback = 'https://api.example.test/api/apps/auth/callback/'
 const credentials = { clientId: 'customer', clientSecret: 'test-secret' }
 const identity = (claims: object) =>
   'header.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.signature'

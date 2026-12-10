@@ -1,0 +1,62 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * In-memory stand-in for the Redis surface the API's access caches use: get, set,
+ * setex, del, and the two Lua scripts OrganizationAccessCache runs, reproduced with
+ * the same generation semantics. Tests seed and inspect entries through `values`.
+ */
+export class FakeRedis {
+  readonly values: Map<string, string>
+  readonly generations = new Map<string, number>()
+
+  constructor(values = new Map<string, string>()) {
+    this.values = values
+  }
+
+  async get(key: string): Promise<string | null> {
+    const generation = this.generations.get(key)
+    if (generation !== undefined) return generation.toString()
+    return this.values.get(key) ?? null
+  }
+
+  async set(key: string, value: string): Promise<'OK'> {
+    this.values.set(key, value)
+    return 'OK'
+  }
+
+  async setex(key: string, _seconds: number, value: string): Promise<'OK'> {
+    this.values.set(key, value)
+    return 'OK'
+  }
+
+  async del(...keys: string[]): Promise<number> {
+    let removed = 0
+    for (const key of keys) {
+      if (this.values.delete(key)) removed++
+      this.generations.delete(key)
+    }
+    return removed
+  }
+
+  async eval(
+    script: string,
+    _numKeys: number,
+    generationKey: string,
+    valueKey: string,
+    ...args: string[]
+  ): Promise<number> {
+    if (script.includes('INCR')) {
+      const generation = (this.generations.get(generationKey) ?? 0) + 1
+      this.generations.set(generationKey, generation)
+      this.values.delete(valueKey)
+      return generation
+    }
+    const [expected, value] = args
+    if ((this.generations.get(generationKey) ?? 0).toString() !== expected) return 0
+    this.values.set(valueKey, value)
+    return 1
+  }
+}

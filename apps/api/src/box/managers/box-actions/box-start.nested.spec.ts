@@ -33,7 +33,7 @@ describe('Cloud create-only nesting', () => {
         }),
       } as any,
       { update } as any,
-      { findOne: jest.fn().mockResolvedValue({ boxMetadata: {} }), isNestedVirtualizationEnabled: policy } as any,
+      { findOne: jest.fn().mockResolvedValue({ boxMetadata: {} }), readNestedVirtualizationPolicy: policy } as any,
       { getOrThrow: () => 0.01 } as any,
       { getCode } as any,
       {} as any,

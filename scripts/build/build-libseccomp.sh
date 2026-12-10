@@ -85,11 +85,7 @@ ensure_libseccomp_for_target() {
     local url="https://github.com/seccomp/libseccomp/releases/download/v$LIBSECCOMP_VERSION/libseccomp-$LIBSECCOMP_VERSION.tar.gz"
 
     echo "  → downloading $url"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$tarball"
-    else
-        wget -q "$url" -O "$tarball"
-    fi
+    sh "$_BUILD_LIBSECCOMP_DIR/download-archive.sh" "$url" "$tarball" || return $?
 
     # Verify integrity
     local actual_sha256

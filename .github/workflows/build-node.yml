@@ -3,6 +3,10 @@ name: Build Node.js
 on:
   workflow_call:
     inputs:
+      spec_platform:
+        description: Select all, linux-x64, or except-linux-x64.
+        type: string
+        default: all
       build_plan:
         description: Verified build plan for a full release run.
         type: string
@@ -12,6 +16,7 @@ on:
         type: string
 
 env:
+  npm_config_fetch_retries: '3'
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
 
@@ -21,6 +26,8 @@ permissions:
 jobs:
   config:
     uses: ./.github/workflows/config.yml
+    with:
+      spec_platform: ${{ inputs.spec_platform || 'all' }}
 
   # ============================================================================
   # BUILD
@@ -130,7 +137,16 @@ jobs:
       # See: https://github.com/actions/upload-artifact/issues/38
       - name: Create artifact tarball
         if: steps.cache.outputs.hit != 'true'
-        run: tar -cvf sdks/node/artifacts-${{ matrix.target }}.tar -C sdks/node native/boxlite.js npm/
+        env:
+          TARGET: ${{ matrix.target }}
+        run: tar -cvf "sdks/node/artifacts-$TARGET.tar" -C sdks/node native/boxlite.js npm/
+
+      - name: Stage archive for Node upload
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir node-upload
+          ln "sdks/node/artifacts-$TARGET.tar" node-upload/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -138,7 +154,7 @@ jobs:
           overwrite: true
           if-no-files-found: error
           name: artifacts-${{ matrix.target }}
-          path: sdks/node/artifacts-${{ matrix.target }}.tar
+          path: node-upload/
           retention-days: ${{ needs.config.outputs.artifact-retention-days }}
 
       - name: Pack the native package and the Linux acceptance clients
@@ -167,6 +183,21 @@ jobs:
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha:$sha,run:$run,attempt:$attempt}' > "$dest/producer.json"
 
+      - name: Extract the compiled SDK from the main npm package
+        if: matrix.target == 'linux-x64-gnu'
+        working-directory: sdks/node
+        run: tar -xzf packages/boxlite-ai-boxlite-[0-9]*.tgz --strip-components=1 package/dist
+
+      - name: Upload the compiled SDK for smoke tests
+        if: matrix.target == 'linux-x64-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-sdk-dist
+          path: sdks/node/dist
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ needs.config.outputs.artifact-retention-days }}
+
       - name: Stage platform npm packages
         uses: actions/upload-artifact@v4
         with:
@@ -184,8 +215,8 @@ jobs:
           unit: node-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
 
-      - name: Build cache receipt ${{ steps.saved.outputs.key }}
-        if: steps.saved.outputs.key != ''
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
         run: echo 'Recorded build output digests for whole-run retries.'
 
   # ============================================================================
@@ -242,54 +273,31 @@ jobs:
 
       # Extract tar to restore file permissions (see build job comment)
       - name: Extract artifacts
-        run: tar -xvf sdks/node/artifacts-${{ matrix.platform.target }}.tar -C sdks/node
+        env:
+          TARGET: ${{ matrix.platform.target }}
+        run: tar -xvf "sdks/node/artifacts-$TARGET.tar" -C sdks/node
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: inputs.spec_platform != 'except-linux-x64'
+        with:
+          name: node-sdk-dist
+          path: sdks/node/dist
 
       - name: Test package
+        env:
+          BUILD_DIST: ${{ inputs.spec_platform == 'except-linux-x64' }}
         run: |
           cd sdks/node
           npm install --ignore-scripts
-          npm run build
+          if [[ "$BUILD_DIST" == true ]]; then npm run build; fi
           node -e "import('./dist/index.js').then(m => console.log('BoxLite loaded:', Object.keys(m)))"
 
   # ============================================================================
   # PUBLISH TO NPM
 
   package:
-    name: Pack npm distributions
-    needs: [ config, build, test ]
-    runs-on: boxlite-4vcpu-16gbmem-30gbdisk
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-
-      - name: Install packaging tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq
-
-      - name: Collect the packages built by each platform
-        uses: actions/download-artifact@v4
-        with:
-          pattern: npm-*
-          path: staged-npm
-
-      - name: Assemble npm distributions without repacking
-        run: |
-          mkdir -p sdks/node/packages
-          cp staged-npm/*/*.tgz sdks/node/packages/
-
-      - name: Record build origin
-        working-directory: sdks/node/packages
-        run: |
-          jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
-            '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
-
-      - name: Stage npm distributions
-        uses: actions/upload-artifact@v4
-        with:
-          overwrite: true
-          if-no-files-found: error
-          name: node-packages
-          path: |
-            sdks/node/packages/*.tgz
-            sdks/node/packages/producer.json
+    needs: test
+    if: inputs.spec_platform == 'all'
+    uses: ./.github/workflows/package-node.yml
+    with:
+      ref: ${{ inputs.ref }}

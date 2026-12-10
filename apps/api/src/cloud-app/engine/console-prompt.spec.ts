@@ -12,6 +12,7 @@ describe('App handoff', () => {
       artifactUrl: 'https://artifacts.example.test/1',
     }
     const prompt = handoffPrompt({ config }, 'shop', 'staging')
+    expect(prompt).toContain('https://boxlite.ai/agent.applet.md')
     expect(prompt).toContain('boxlite auth login --url https://api.example.test/api')
     expect(prompt).toContain('boxlite auth login --url https://api.example.test/api --method api-key')
     expect(prompt).toContain('export BOXLITE_API_URL=https://api.example.test/api/v1/org-a')

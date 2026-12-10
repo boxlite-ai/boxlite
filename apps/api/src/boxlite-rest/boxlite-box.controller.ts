@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { billingAdmission } from '../box/services/billing-admission'
+import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
+import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
 import {
   Controller,
   Get,
@@ -21,17 +24,15 @@ import {
   Res,
   Req,
   BadRequestException,
-  ForbiddenException,
+  Optional,
   HttpException,
 } from '@nestjs/common'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
+import { ConfigService } from '@nestjs/config'
 import { Request, Response } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
-import {
-  OrganizationResourceActionGuard,
-  hasOrganizationResourcePermissions,
-} from '../organization/guards/organization-resource-action.guard'
+import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
@@ -60,6 +61,7 @@ import { noEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
 import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
+import { WithInstrumentation } from '../common/decorators/otel.decorator'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -95,9 +97,11 @@ export class BoxliteBoxController {
     private readonly commerceBoxLimitService: CommerceBoxLimitService,
     private readonly checkpointRecoverService: CheckpointRecoverService,
     private readonly boxUsageService: BoxUsageService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   @Post()
+  @UseGuards(BoxVolumeAttachmentGuard, BillingAdmissionGuard)
   @ObserveBoxReadiness('create')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @HttpCode(201)
@@ -119,11 +123,11 @@ export class BoxliteBoxController {
         env: req.body?.env
           ? Object.fromEntries(Object.keys(req.body?.env).map((key) => [key, MASKED_AUDIT_VALUE]))
           : undefined,
-        secrets: req.body?.secrets?.map((s) => ({
-          name: s.name,
-          hosts: s.hosts,
-          value: MASKED_AUDIT_VALUE,
-        })),
+        secrets: req.body?.secrets?.map((entry) => {
+          if (!entry || typeof entry !== 'object') return {}
+          if ('secret' in entry) return { secret: typeof entry.secret === 'string' ? entry.secret : undefined }
+          return { name: entry.name, hosts: entry.hosts, value: MASKED_AUDIT_VALUE }
+        }),
         cpus: req.body?.cpus,
         memory_mib: req.body?.memory_mib,
         disk_size_gb: req.body?.disk_size_gb,
@@ -136,6 +140,7 @@ export class BoxliteBoxController {
       }),
     },
   })
+  @WithInstrumentation('box.create_http')
   async createBox(
     @AuthContext() authContext: OrganizationAuthContext,
     @Body() dto: CreateBoxDto,
@@ -145,22 +150,38 @@ export class BoxliteBoxController {
     if (dto.checkpoint_id !== undefined) {
       return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
     }
-    if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
+
+    const readOnlyRequested =
+      dto.volumes?.some((volume) => volume.read_only === true) || dto.mounts?.some((mount) => mount.read_only === true)
+    if (readOnlyRequested && this.config?.get('volume.readOnlyEnabled') !== true) {
+      throw new BadRequestException(
+        'VOLUME_READ_ONLY_DISABLED: read-only managed volumes are not enabled for this deployment',
+      )
+    }
+    if (dto.mounts?.length && this.config?.get('volume.typedMountsEnabled') !== true) {
+      throw new BadRequestException('VOLUME_MOUNT_OPTIONS_DISABLED: typed mounts are not enabled for this deployment')
+    }
+
     const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
-    const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+    const maxCreatedBoxes = this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+    void maxCreatedBoxes.catch(() => undefined)
 
     let boxId: string | undefined
     try {
       let box = await this.boxService.create(createBoxDto, organization, ctx, {
-        maxCreatedBoxes,
+        maxCreatedBoxesPromise: maxCreatedBoxes,
         createdBy: authContext.userId,
         onStarted: request?.[ON_BOX_STARTED],
       })
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
       if (box.state !== BoxState.STARTED) {
-        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED])
+        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
+          id: box.id,
+          state: box.state,
+          errorReason: box.errorReason,
+        })
       }
       return boxToBoxResponse(box)
     } catch (error) {
@@ -218,18 +239,23 @@ export class BoxliteBoxController {
       throw noEffect(new BadRequestException('Invalid box name'))
     }
 
-    const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(authContext.organizationId)
     const box = await this.checkpointRecoverService.createBox(
       authContext.organization,
       dto.checkpoint_id,
       dto.name,
-      maxCreatedBoxes,
+      () => this.commerceBoxLimitService.resolveMaxCreatedBoxes(authContext.organizationId),
     )
     recordBoxRequested('box.create', box, ctx)
     if (request) request[AUDIT_TARGET_ID] = box.id
     try {
       return boxToBoxResponse(
-        await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED]),
+        await this.boxStateWaiter.waitForStarted(
+          box.id,
+          authContext.organizationId,
+          30,
+          request?.[ON_BOX_STARTED],
+          box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+        ),
       )
     } catch (error) {
       // Admission already created this identity. Clients must query it after
@@ -243,17 +269,6 @@ export class BoxliteBoxController {
           cause: error,
         },
       )
-    }
-  }
-
-  // Mirrors OrganizationResourceActionGuard: a system admin and an interactive
-  // owner without an API key are not permission-bounded; every other caller is
-  // bounded by the permissions its credential carries. A static route decorator
-  // cannot express this because it applies only when volumes are requested.
-  private assertCanAttachVolumes(authContext: OrganizationAuthContext): void {
-    const required = [OrganizationResourcePermission.READ_VOLUMES, OrganizationResourcePermission.WRITE_VOLUMES]
-    if (!hasOrganizationResourcePermissions(authContext, required)) {
-      throw noEffect(new ForbiddenException(`Attaching a volume requires: ${required.join(', ')}`))
     }
   }
 
@@ -354,6 +369,7 @@ export class BoxliteBoxController {
   }
 
   @Post(':boxId/start')
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @ApiResponse({
     status: 201,
@@ -376,6 +392,7 @@ export class BoxliteBoxController {
     let box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
 
+    billingAdmission.assertAllowed(box.organizationId)
     if (this.isStartAlreadyInProgress(box)) {
       const dto = await this.boxStateWaiter.waitForStarted(
         box.id,

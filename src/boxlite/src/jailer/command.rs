@@ -5,9 +5,9 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::jailer::Jail;
     use crate::jailer::builder::JailerBuilder;
     use crate::jailer::sandbox::{PathAccess, Sandbox, SandboxContext};
+    use crate::jailer::{Jail, StagedShim, shim_cache};
     use crate::runtime::advanced_options::SecurityOptions;
     use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
     use std::fs;
@@ -191,6 +191,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn command_uses_prestaged_shim_without_restaging() {
+        let (home, binary, _layout, builder) = staging_fixture();
+        let cache = home.path().join("shims");
+        let prestaged_dir = cache.join("0000000000000001");
+        fs::create_dir_all(&prestaged_dir).unwrap();
+        let prestaged = prestaged_dir.join("boxlite-shim");
+        fs::write(&prestaged, b"prestaged-shim").unwrap();
+
+        let canonical_cache = cache.canonicalize().unwrap();
+        let source_key = binary
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join(binary.file_name().unwrap());
+        let _lock = shim_cache::lock_source(&canonical_cache, &source_key).unwrap();
+
+        let jail = builder
+            .with_shim_cache_dir(&cache)
+            .with_staged_shim(StagedShim::Staged(prestaged.clone()))
+            .build_with(RecordingSandbox::default())
+            .unwrap();
+
+        let cmd = jail.command(&binary, &[]);
+        assert_eq!(cmd.get_program(), prestaged);
+
+        let entries: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("0000000000000001")]);
+
+        let grants = jail.sandbox.0.lock().unwrap();
+        let canonical_prestaged_dir = prestaged_dir.canonicalize().unwrap();
+        for dir in [binary.parent().unwrap(), canonical_prestaged_dir.as_path()] {
+            let matching: Vec<_> = grants.iter().filter(|grant| grant.path == dir).collect();
+            assert_eq!(matching.len(), 1);
+            assert!(!matching[0].writable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_fallback_skips_restaging_and_grants_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let target_root = home.path().join("target-debug");
+        let build_out = target_root.join("build/boxlite-hash/out/runtime");
+        let runtime_dir = target_root.join("runtime");
+        let cache = home.path().join("shims");
+        fs::create_dir_all(&build_out).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let real_shim = target_root.join("boxlite-shim");
+        let real_fw = build_out.join("libkrunfw.5.dylib");
+        let sibling_top = target_root.join("sibling.txt");
+        fs::write(&real_shim, b"shim").unwrap();
+        fs::write(&real_fw, b"fw").unwrap();
+        fs::write(&sibling_top, b"secret").unwrap();
+
+        let runtime_shim = runtime_dir.join("boxlite-shim");
+        let runtime_fw = runtime_dir.join("libkrunfw.5.dylib");
+        symlink("../boxlite-shim", &runtime_shim).unwrap();
+        symlink(
+            "../build/boxlite-hash/out/runtime/libkrunfw.5.dylib",
+            &runtime_fw,
+        )
+        .unwrap();
+
+        let canonical_cache = cache.canonicalize().unwrap();
+        let source_key = runtime_dir.canonicalize().unwrap().join("boxlite-shim");
+        let _lock = shim_cache::lock_source(&canonical_cache, &source_key).unwrap();
+
+        let layout = test_layout(home.path().join("boxes/test-box"));
+        let jail = JailerBuilder::new()
+            .with_box_id("test-box")
+            .with_layout(layout)
+            .with_shim_cache_dir(&cache)
+            .with_staged_shim(StagedShim::Fallback)
+            .with_jailer_enabled(true)
+            .build_with(RecordingSandbox::default())
+            .unwrap();
+
+        let cmd = jail.command(&runtime_shim, &[]);
+        assert_eq!(cmd.get_program(), runtime_shim);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+
+        let canonical_shim = real_shim.canonicalize().unwrap();
+        let canonical_fw = real_fw.canonicalize().unwrap();
+        let grants = jail.sandbox.0.lock().unwrap();
+        for resolved in [&canonical_shim, &canonical_fw] {
+            let matches: Vec<_> = grants.iter().filter(|g| &g.path == resolved).collect();
+            assert_eq!(matches.len(), 1);
+            assert!(!matches[0].writable);
+        }
+        assert!(grants.iter().all(|g| g.path != sibling_top));
     }
 
     #[test]
@@ -382,6 +483,7 @@ mod tests {
                 host_path: "/data".to_string(),
                 guest_path: "/mnt/data".to_string(),
                 read_only: true,
+                ..Default::default()
             })
             .build_with(sandbox)
             .unwrap();

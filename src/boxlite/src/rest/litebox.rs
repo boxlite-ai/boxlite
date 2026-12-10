@@ -20,7 +20,8 @@ use crate::litebox::copy::CopyOptions;
 use crate::litebox::snapshot_mgr::SnapshotInfo;
 use crate::litebox::{
     AttachOptions, BoxCommand, BoxConnection, BoxTunnel, ExecResult, ExecStderr, ExecStdin,
-    ExecStdout, Execution, SshConfig, SshStatus, SyncExecResult, TunnelOptions,
+    ExecStdout, Execution, MountInfo, MountOptions, SshConfig, SshStatus, SyncExecResult,
+    TunnelOptions,
 };
 use crate::metrics::BoxMetrics;
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend, SnapshotBackend};
@@ -34,8 +35,8 @@ use super::error::map_http_body;
 use super::exec::RestExecControl;
 use super::types::{
     BoxMetricsResponse, BoxResponse, CloneBoxRequest, CreateSnapshotRequest, ExecRequest,
-    ExecResponse, ExecutionStatusResponse, ExportBoxRequest, ListSnapshotsResponse,
-    SnapshotResponse,
+    ExecResponse, ExecutionStatusResponse, ExportBoxRequest, ListMountsResponse,
+    ListSnapshotsResponse, SnapshotResponse,
 };
 
 /// REST-backed box handle.
@@ -176,7 +177,7 @@ impl RestBox {
     ) -> Execution {
         let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, stderr_rx) = mpsc::unbounded_channel::<String>();
-        let (result_tx, result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
         let stdin = wire_stdin.then(mpsc::unbounded_channel::<Vec<u8>>);
         let (stdin_tx, stdin_rx) = match stdin {
             Some((tx, rx)) => (Some(tx), Some(rx)),
@@ -298,10 +299,10 @@ impl BoxBackend for RestBox {
         ) {
             match initial.exit_code {
                 Some(exit_code) => {
-                    let _ = tx.send(ExecResult {
+                    let _ = tx.send(Ok(ExecResult {
                         exit_code,
                         error_message: initial.error_message,
-                    });
+                    }));
                 }
                 None => tracing::warn!(
                     %path,
@@ -330,10 +331,10 @@ impl BoxBackend for RestBox {
                         {
                             match info.exit_code {
                                 Some(exit_code) => {
-                                    let _ = tx.send(ExecResult {
+                                    let _ = tx.send(Ok(ExecResult {
                                         exit_code,
                                         error_message: info.error_message,
-                                    });
+                                    }));
                                 }
                                 None => tracing::warn!(
                                     %path,
@@ -345,6 +346,10 @@ impl BoxBackend for RestBox {
                         }
                         Ok(_) => {
                             failures = 0;
+                        }
+                        Err(error @ BoxliteError::InsufficientBalance(_)) => {
+                            let _ = tx.send(Err(error));
+                            return;
                         }
                         Err(BoxliteError::NotFound(_)) => {
                             // The server no longer retains this session; the waiter
@@ -440,7 +445,7 @@ impl BoxBackend for RestBox {
         let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, stderr_rx) = mpsc::unbounded_channel::<String>();
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         // 3. Spawn the bidirectional WebSocket pump (stdin + stdout + stderr + exit)
         let ws_client = self.client.clone();
@@ -724,6 +729,44 @@ impl BoxBackend for RestBox {
         Ok(crate::runtime::options::BoxArchive::new(output_path))
     }
 
+    async fn mount_add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
+        self.client.require_runtime_mounts_enabled().await?;
+        mount_path(&options.source, "source")?;
+        mount_path(&options.target, "target")?;
+        self.client
+            .post(&format!("/boxes/{}/mounts", self.id), &options)
+            .await
+    }
+
+    async fn mount_remove(&self, target: &Path) -> BoxliteResult<()> {
+        self.client.require_runtime_mounts_enabled().await?;
+        self.client
+            .delete_with_query(
+                &format!("/boxes/{}/mounts/by-target", self.id),
+                &[("target", mount_path(target, "target")?)],
+            )
+            .await
+    }
+
+    async fn mount_list(&self) -> BoxliteResult<Vec<MountInfo>> {
+        self.client.require_runtime_mounts_enabled().await?;
+        let response: ListMountsResponse = self
+            .client
+            .get(&format!("/boxes/{}/mounts", self.id))
+            .await?;
+        Ok(response.mounts)
+    }
+
+    async fn mount_get(&self, target: &Path) -> BoxliteResult<Option<MountInfo>> {
+        self.client.require_runtime_mounts_enabled().await?;
+        self.client
+            .get_with_query(
+                &format!("/boxes/{}/mounts/by-target", self.id),
+                &[("target", mount_path(target, "target")?)],
+            )
+            .await
+    }
+
     async fn ssh_configure(&self, config: SshConfig) -> BoxliteResult<SshStatus> {
         // One request per call: the guest restarts SSH on every configure.
         let request = SshConfigRequest::new(&config);
@@ -749,6 +792,11 @@ impl BoxBackend for RestBox {
             .delete_json(&format!("/boxes/{}/ssh", self.box_id_str()))
             .await
     }
+}
+
+fn mount_path<'a>(path: &'a Path, field: &str) -> BoxliteResult<&'a str> {
+    path.to_str()
+        .ok_or_else(|| BoxliteError::InvalidArgument(format!("mount {field} must be UTF-8")))
 }
 
 #[async_trait]
@@ -1001,13 +1049,17 @@ async fn attach_ws(
     stdin_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     stdout_tx: mpsc::UnboundedSender<String>,
     stderr_tx: mpsc::UnboundedSender<String>,
-    result_tx: mpsc::UnboundedSender<ExecResult>,
+    result_tx: mpsc::UnboundedSender<BoxliteResult<ExecResult>>,
 ) {
     let path = format!("/boxes/{}/executions/{}/attach", box_id, execution_id);
     let stream = match client.connect_ws(&path).await {
         Ok(s) => {
             tracing::debug!(path = %path, "WS attach: connected");
             s
+        }
+        Err(error @ BoxliteError::InsufficientBalance(_)) => {
+            let _ = result_tx.send(Err(error));
+            return;
         }
         Err(e) => {
             tracing::debug!(path = %path, error = %e, "WS attach: connect failed; falling back to status probe (output will not stream)");
@@ -1059,7 +1111,7 @@ async fn attach_ws_pump(
     mut stdin_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
     stdout_tx: mpsc::UnboundedSender<String>,
     stderr_tx: mpsc::UnboundedSender<String>,
-    result_tx: mpsc::UnboundedSender<ExecResult>,
+    result_tx: mpsc::UnboundedSender<BoxliteResult<ExecResult>>,
 ) {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -1323,10 +1375,10 @@ async fn attach_ws_pump(
                                 ControlFrame::Exit { exit_code } => {
                                     stats.exit_seen = true;
                                     tracing::debug!(exit_code, "WS attach: exit control frame");
-                                    let _ = result_tx.send(ExecResult {
+                                    let _ = result_tx.send(Ok(ExecResult {
                                         exit_code,
                                         error_message: pending_error_message.take(),
-                                    });
+                                    }));
                                     return;
                                 }
                                 ControlFrame::Error { message } => {
@@ -1395,7 +1447,7 @@ async fn attach_ws_pump(
             // output, and it dropped before Exit. Do not probe or reopen:
             // the exit code is already authoritative, and the output may be
             // partial.
-            let _ = result_tx.send(ExecResult {
+            let _ = result_tx.send(Ok(ExecResult {
                 exit_code: result.exit_code,
                 error_message: Some(join_error_messages(
                     result.error_message,
@@ -1403,11 +1455,15 @@ async fn attach_ws_pump(
                         "execution finished while the connection was down; remaining output may be incomplete (connection lost while fetching: {cause})"
                     ),
                 )),
-            });
+            }));
             return;
         }
 
         match probe_execution_status(client, box_id, execution_id).await {
+            ProbeResult::Refused(error) => {
+                let _ = result_tx.send(Err(error));
+                return;
+            }
             ProbeResult::Terminal(result) => {
                 pending_error_message = result.error_message.clone();
                 // The exec finished while the connection was down. The runner
@@ -1431,6 +1487,10 @@ async fn attach_ws_pump(
                         terminal_fetch = Some(result);
                         continue 'session;
                     }
+                    Err(error @ BoxliteError::InsufficientBalance(_)) => {
+                        let _ = result_tx.send(Err(error));
+                        return;
+                    }
                     Err(e) => {
                         tracing::warn!(
                             box_id,
@@ -1441,7 +1501,7 @@ async fn attach_ws_pump(
                             stderr_bytes = delivered[1],
                             "WS attach: exec finished during the disconnect and its remaining output could not be fetched"
                         );
-                        let _ = result_tx.send(ExecResult {
+                        let _ = result_tx.send(Ok(ExecResult {
                             exit_code: result.exit_code,
                             error_message: Some(join_error_messages(
                                 result.error_message,
@@ -1449,7 +1509,7 @@ async fn attach_ws_pump(
                                     "execution finished while the connection was down; its remaining output was not fetched (reconnect failed: {e})"
                                 ),
                             )),
-                        });
+                        }));
                         return;
                     }
                 }
@@ -1504,6 +1564,10 @@ async fn attach_ws_pump(
                     );
                     current_stream = Some(new_stream);
                     continue 'session;
+                }
+                Err(error @ BoxliteError::InsufficientBalance(_)) => {
+                    let _ = result_tx.send(Err(error));
+                    return;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -1630,6 +1694,7 @@ fn join_error_messages(server: Option<String>, sdk: String) -> String {
 
 /// Outcome of probing `/executions/{id}` after a WS disconnect.
 enum ProbeResult {
+    Refused(BoxliteError),
     /// Server reported a terminal status (`completed`/`killed`/`timed_out`).
     /// The pump should emit this `ExecResult` and stop reconnecting.
     Terminal(ExecResult),
@@ -1669,6 +1734,7 @@ async fn probe_execution_status(
         // exist — distinct from a transient probe failure. Don't loop
         // the reconnect budget against something that isn't there.
         Ok(Err(BoxliteError::NotFound(_))) => ProbeResult::Gone,
+        Ok(Err(error @ BoxliteError::InsufficientBalance(_))) => ProbeResult::Refused(error),
         _ => ProbeResult::Unavailable,
     }
 }
@@ -1714,7 +1780,7 @@ async fn emit_or_fallback(
     client: &ApiClient,
     box_id: &str,
     execution_id: &str,
-    result_tx: &mpsc::UnboundedSender<ExecResult>,
+    result_tx: &mpsc::UnboundedSender<BoxliteResult<ExecResult>>,
     cause: &str,
     delivered: [usize; 2],
 ) {
@@ -1731,7 +1797,12 @@ async fn emit_or_fallback(
         std::time::Duration::from_secs(5),
         client.get::<ExecutionStatusResponse>(&status_path),
     );
-    if let Ok(Ok(info)) = status_probe.await {
+    let status = status_probe.await;
+    if let Ok(Err(error @ BoxliteError::InsufficientBalance(_))) = status {
+        let _ = result_tx.send(Err(error));
+        return;
+    }
+    if let Ok(Ok(info)) = status {
         tracing::warn!(
             box_id,
             execution_id,
@@ -1748,10 +1819,10 @@ async fn emit_or_fallback(
                 // an error_message rather than reporting a clean exit: a caller
                 // otherwise can't tell "command produced no output" from "we
                 // lost the output". The real exit code is still preserved.
-                let _ = result_tx.send(ExecResult {
+                let _ = result_tx.send(Ok(ExecResult {
                     exit_code: info.exit_code.unwrap_or(-1),
                     error_message: Some(cause.to_string()),
-                });
+                }));
                 return;
             }
             _ => {
@@ -1760,10 +1831,10 @@ async fn emit_or_fallback(
             }
         }
     }
-    let _ = result_tx.send(ExecResult {
+    let _ = result_tx.send(Ok(ExecResult {
         exit_code: -1,
         error_message: Some(cause.to_string()),
-    });
+    }));
 }
 
 // ============================================================================
@@ -2028,6 +2099,37 @@ mod tests {
         );
         let resp: BoxResponse = serde_json::from_str(&body).expect("BoxResponse");
         RestBox::new(client_for(port), resp.to_box_info().expect("to_box_info"))
+    }
+
+    #[tokio::test]
+    async fn exec_wait_preserves_insufficient_balance_on_attach_after_creation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&read_request_head(&mut stream).await)
+                    .starts_with("POST /v1/boxes/box-1/exec ")
+            );
+            write_status_response(&mut stream, r#"{"execution_id":"exec-1"}"#).await;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&read_request_head(&mut stream).await)
+                    .starts_with("GET /v1/boxes/box-1/executions/exec-1/attach ")
+            );
+            stream.write_all(b"HTTP/1.1 403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let sandbox = rest_box_for(port, "box-1");
+        let execution = sandbox.exec(BoxCommand::new("true")).await.unwrap();
+        for _ in 0..2 {
+            let result = tokio::time::timeout(Duration::from_secs(3), execution.wait())
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, Err(BoxliteError::InsufficientBalance(message)) if message == "Insufficient balance. Top up your organization to continue.")
+            );
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -2645,7 +2747,7 @@ mod tests {
         let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         // Push stdin before the pump runs; it'll be drained as soon as
         // the WS connection is up.
@@ -2661,8 +2763,9 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), result_rx.recv())
             .await
             .expect("result channel timed out")
-            .expect("result channel closed without value");
-        assert_eq!(res.exit_code, 7);
+            .expect("result channel closed without value")
+            .expect("execution result");
+        assert_eq!(res.exit_code, 7, "unexpected attach result: {res:?}");
         assert!(res.error_message.is_none());
 
         let out = tokio::time::timeout(Duration::from_secs(1), stdout_rx.recv())
@@ -2716,7 +2819,7 @@ mod tests {
         let (stdout_tx, _stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -2728,7 +2831,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), result_rx.recv())
             .await
             .expect("result channel timed out")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(
             res.exit_code, 42,
             "expected status fallback to surface real exit code"
@@ -2787,7 +2891,7 @@ mod tests {
         let (stdout_tx, _stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -2799,7 +2903,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), result_rx.recv())
             .await
             .expect("watchdog never fired")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(res.exit_code, -1);
         let msg = res.error_message.expect("expected diagnostic message");
         assert!(msg.contains("watchdog"), "unexpected diagnostic: {:?}", msg);
@@ -3176,7 +3281,7 @@ mod tests {
         let (stdout_tx, _stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, _result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, _result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -3367,7 +3472,7 @@ mod tests {
         let (stdout_tx, _stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -3407,7 +3512,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), result_rx.recv())
             .await
             .expect("exit frame timed out")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(res.exit_code, 0);
         assert!(res.error_message.is_none());
 
@@ -3509,7 +3615,7 @@ mod tests {
         let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -3521,7 +3627,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
             .await
             .expect("reconnect timed out")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(res.exit_code, 0);
         let out = tokio::time::timeout(Duration::from_secs(1), stdout_rx.recv())
             .await
@@ -3613,7 +3720,7 @@ mod tests {
         let (stdout_tx, _stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -3625,7 +3732,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
             .await
             .expect("reconnect timed out")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(res.exit_code, 0);
         attach.await.unwrap();
         server.await.unwrap();
@@ -3694,7 +3802,7 @@ mod tests {
         let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -3706,7 +3814,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
             .await
             .expect("result timed out")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(res.exit_code, 5);
         assert!(
             res.error_message.is_none(),
@@ -3788,7 +3897,7 @@ mod tests {
         let (stdout_tx, _stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -3800,7 +3909,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
             .await
             .expect("result timed out")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(res.exit_code, 137, "the probed exit code is kept");
         let msg = res
             .error_message
@@ -3888,7 +3998,7 @@ mod tests {
         let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -3900,7 +4010,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), result_rx.recv())
             .await
             .expect("the known terminal result must end the output fetch")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(
             res.exit_code, 5,
             "the probed exit code must survive the fetch drop"
@@ -4027,7 +4138,7 @@ mod tests {
         let (stdout_tx, _stdout_rx) = mpsc::unbounded_channel::<String>();
         let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel::<String>();
         let (_stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<ExecResult>();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<BoxliteResult<ExecResult>>();
 
         let attach = tokio::spawn(async move {
             attach_ws(
@@ -4039,7 +4150,8 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), result_rx.recv())
             .await
             .expect("result channel timed out")
-            .expect("result channel closed without value");
+            .expect("result channel closed without value")
+            .expect("execution result");
         assert_eq!(
             res.exit_code, 0,
             "informational error frame must not terminate the attach"

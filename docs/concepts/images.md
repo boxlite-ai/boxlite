@@ -57,6 +57,14 @@ Registry (Docker Hub, GHCR, ECR, etc.)
 - **Layer deduplication**: Common base layers (e.g., debian:slim) extracted once
 - **Copy-on-write**: Boxes share base layers, only modifications are per-Box
 
+Layer downloads are checked against their SHA-256 digest before entering the
+cache. After fetching a manifest, when `download_layers` reuses a cached layer,
+`verify_layer` checks that it is a regular file of the expected size, avoiding a
+full rehash (or streams the file to recompute the digest if the expected size is
+unknown). Disk-backed whole-image cache hits — both cache-first `pull` and
+offline fallbacks during a `refresh` — also verify cached layers with
+`verify_layer` before entering the in-memory cache.
+
 ## When the registry is asked
 
 A box's disk is built from its image once, at its first start. That build is the one
@@ -78,6 +86,46 @@ With nothing cached, a rate limit is reported as a resource-exhausted error that
 retry later. A registry that answers, for example that the image does not exist, is
 reported as an error. `images().pull()` answers from the cache first and does not re-check
 a cached tag.
+
+Concurrent calls to `ImageStore::resolve` for the exact same raw image
+reference string and cache policy share one in-flight result, avoiding duplicate
+manifest lookups and pulls. Cache-first pulls and refreshes do not share a
+flight, and a completed flight does not change how later requests use the cache.
+
+## In-memory caches
+
+- **System CA roots** are loaded on first use and shared process-wide, in
+  addition to the bundled roots. Restart the process to pick up changes to the
+  system trust store, `SSL_CERT_FILE`, or `SSL_CERT_DIR`.
+- **Registry clients** are built lazily and reused per registry host in a
+  bounded LRU cache (up to 32 hosts) within an image store; a host's pooled
+  client also rotates to a fresh client after reaching 64 distinct repositories
+  to bound token cache size, failed client builds and plain-HTTP fallback clients
+  built while the system trust store is unreadable are not retained (so the next
+  pull retries loading system roots), and evicted or rotated clients already in
+  use continue unaffected. This reuses connections while keeping registry TLS
+  settings, proxy configuration, and auth state separate across hosts and across
+  image stores.
+- **Verified manifests and parsed image configs** are cached in memory per
+  image store in a bounded LRU cache (up to 128 entries, tracking warm reads as
+  well as writes). On a ref-cache hit, image resolution skips the on-disk index,
+  blob reads, and layer checks. On a ref-cache miss (including entries evicted
+  from memory, which remain in the disk index), loading from disk verifies
+  cached layers with `verify_layer`, reuses an already-cached parsed config when
+  another cached reference resolves to the same manifest and config digest, and
+  only on a parsed-config miss reads, digest-checks, and parses the config blob
+  before repopulating the memory cache. Tag and digest references to the same
+  manifest share that parsed config. Local OCI bundles read their config from
+  the bundle instead.
+
+Through the image store, removing or replacing an index entry invalidates its
+in-memory entry and any cached references that depend on it as a digest alias.
+When a cached layer is missing or fails verification during a lookup or pull,
+manifests in memory that use it (and their cached configs) are evicted so the
+next lookup checks disk again; the layer file on disk is replaced atomically
+only after a verified re-download. Direct edits to the files or index outside
+the store are not tracked; restart the process to clear the in-memory cache
+after such changes.
 
 ## Registry tags and catalog aliases
 

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
+import { cacheKey } from '../../../.github/actions/release-build-cache/record.mjs'
 import { buildKey } from './release-build-plan.mjs'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
@@ -20,7 +21,6 @@ const tag = 'v1.2.3'
 const sha = '1'.repeat(40)
 const manifest = 'sha256:' + hash('manifest')
 const blob = 'sha256:' + hash('runner bytes')
-const source = [buildKey(tag, sha, 10), 'ghcr-runner', 1, 123, hash('receipt'), manifest.slice(7)].join('.')
 
 function evaluate(expression, context) {
   const raw = expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
@@ -60,7 +60,7 @@ esac
 
 test('resolve still plans a full retry when registry login is unavailable', t => {
   const { dir, env } = fixture(t)
-  const wheel = [buildKey(tag, sha, 10), 'wheels-macos-15', 1, 321, hash('wheel'), ''].join('.')
+  const wheel = JSON.stringify({ scope: buildKey(tag, sha, 10), unit: 'wheels-darwin-arm64', attempt: 1, check: '321', receipt: hash('wheel'), manifest: '' })
   const producer = { name: 'build wheels on macOS', conclusion: 'success', run_attempt: 1,
     check_run_url: 'checks/321', steps: [{ name: 'Build cache receipt ' + wheel, conclusion: 'success' }] }
   writeFileSync(join(dir, 'jobs.json'), JSON.stringify([{ jobs: [producer] }]))
@@ -68,7 +68,7 @@ test('resolve still plans a full retry when registry login is unavailable', t =>
   const step = jobs.resolve.steps.find(step => step.id === 'retry')
   const result = spawnSync('bash', ['-c', step.run], { cwd: root, env: { ...env, DENY_LOGIN: '1' }, encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr)
-  assert.equal(JSON.parse(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim().slice(5)).sources['wheels-macos-15'], wheel)
+  assert.equal(JSON.parse(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim().slice(5)).sources['wheels-darwin-arm64'].key, cacheKey(wheel))
   assert.ok(!jobs.resolve.steps.some(step => step.uses?.startsWith('oras-project/')))
 })
 
@@ -79,7 +79,7 @@ test('a tag changed after resolve turns a verified local cache hit into a publis
     const outputs = {}
     if (check) {
       writeFileSync(env.GITHUB_OUTPUT, '')
-      const result = spawnSync('bash', ['-c', check.run], { cwd: dir, env: { ...env, REMOTE: remote, SOURCE: source,
+      const result = spawnSync('bash', ['-c', check.run], { cwd: dir, env: { ...env, REMOTE: remote, MANIFEST: manifest.slice(7),
         REGISTRY_REF: 'ghcr.io/boxlite-ai/boxlite/runner:' + tag + '-' + sha }, encoding: 'utf8' })
       assert.equal(result.status, 0, result.stderr)
       for (const line of readFileSync(env.GITHUB_OUTPUT, 'utf8').trim().split('\n')) {

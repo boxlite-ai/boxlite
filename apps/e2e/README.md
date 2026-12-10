@@ -81,6 +81,55 @@ lifetimes, and reports cleanup failures. It is outside the production smoke
 selection because it uses checkpoint storage and multiple guest lifecycles. Loopback, mock-storage and
 native stub checks do not satisfy this real VM/storage acceptance case.
 
+### Named secret lifecycle
+
+The Cloud identity step on dev and stage runs `test_named_secret_cloud` with
+`p2` as the owner and `p1` as the foreign organization. Both keys need
+`write:boxes`, `delete:boxes`, and `read:secrets`. The owner also needs
+`write:secrets`. Configure both profiles for the same HTTPS API with Secret
+Server write and fetch roles, a registered Runner, and HTTPS Preview access.
+
+With the Python SDK installed and the two Cloud profiles configured, run:
+
+```bash
+BOXLITE_E2E_PROFILE=p2 BOXLITE_E2E_FOREIGN_PROFILE=p1 \
+  BOXLITE_E2E_SKIP_PATH_VERIFY=1 make test:rest:e2e AUTH=api-key FILTER=named_secret_cloud
+```
+
+| Lifecycle | Cloud assertion |
+| --- | --- |
+| Save and list the named secret | The create response contains only ID and name. The list preserves all five metadata fields, including the literal template and custom placeholder. Page size 101 returns 400. |
+| Use the foreign profile | Its list excludes the secret, and creating a Box with the same reference returns 404. |
+| A starts | The HTTPS verifier returns 204 with the inline header and 403 without it. A creates a child with 201 and reads it with 200. Omitting Authorization returns 401. |
+| The child starts with `secrets: []` | Its environment contains neither Secret placeholders nor original values. The same inline test header gets the verifier's empty 403 response, while A gets 204. |
+| A stops before B exists | The stopped Box alone blocks deletion of the shared secret with 409. |
+| B starts, then A restarts | B reads the same child, and A can use both credentials again. The environments of A, B, and restarted A contain their placeholders and neither original value. |
+| A is destroyed | A returns 404. B still reads the same child and blocks deletion with 409. |
+| B disappears from the Box API | Wait up to 30 seconds for secret deletion to return 204, retrying only 409. Repeat deletion returns 204, and the old ID is absent from the list. |
+| The shared secret is gone | The same child can still run a command and keeps its environment free of Secret placeholders and original values. |
+
+The verifier, child, and referring Boxes have unique names and bounded
+lifetimes. Teardown runs on failure and waits for destruction before retiring
+the named secret. GET requests retry one transport failure. Guest output and
+response bodies stay out of assertion messages.
+
+For direct private-row checks, run `test_named_secret_lifecycle` on a disposable
+deployment. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with read access
+to the Secret Server's `secret` table. That case verifies the private row
+survives stop and disappears after A is destroyed.
+
+### Dashboard Quickstart
+
+Every dev run renders and executes the Dashboard's **Copy full example**
+program for Python, Node, Go, Rust, C, CLI and REST using the Cloud API-key
+fixture. A tagged run uses that release's clients and SDK sources. A build or
+test failure is reported against the selected version.
+
+After each program exits, the test checks the command result and reads the page
+from the printed preview URL.
+
+The test removes the Box using the ID printed by the example.
+
 ### Existing coverage
 
 CLI cases invoke detached workloads as `boxlite run -d IMAGE sleep 300`.
@@ -443,13 +492,24 @@ one particular instance name.
 
 ## The cloud legs (CI)
 
-`.github/workflows/e2e-cloud.yml` runs this suite against a deployed
-stage. It is dispatch-only, plus one call from `deploy-infra.yml`:
+`.github/workflows/e2e-cloud.yml` runs this suite against a deployed stage
+on dispatch or when called by a deployment workflow.
 
 | Stage | Target | Selection | Sweep |
 | --- | --- | --- | --- |
 | `dev` | `api.dev.boxlite.ai` | everything | yes |
+| `stage` | `api.stage.boxlite.ai` | main, identity and catalog suites | no |
 | `prod` | `api.boxlite.ai` | `-m smoke` | no |
+
+The cloud smoke suite opens the configured API homepage anonymously in Chrome
+on dev, stage and prod. It checks that the default Swagger page displays the
+box, volumes and Applet groups, opens without fetching a separate definition,
+and publishes every Applet operation from `openapi/apps.openapi.yaml`. To run
+just this case with Google Chrome, pytest, Playwright and PyYAML installed:
+
+```bash
+API_URL=https://api.stage.boxlite.ai python -m pytest apps/e2e/cloud/test_swagger.py
+```
 
 The workflow writes the selected stage's credentials to
 `~/.boxlite/credentials.toml` with mode `0600`. The workflow discovers each key's

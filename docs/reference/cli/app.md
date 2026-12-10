@@ -1,10 +1,11 @@
 # Hosted App commands
 
-The [hosted Apps OpenAPI contract](../../../openapi/apps.openapi.yaml) describes these management requests. On your API server, open `/api` and select **Hosted Apps**, or download the YAML from `/api/apps.openapi.yaml`.
-
 `boxlite app` deploys a local project to BoxLite Cloud and manages its environments.
 The installed BoxLite executable contains these commands. Use `boxlite app --help`
 for the command list or `boxlite app deploy --help` for the options on a specific command.
+
+To browse the CLI’s management requests, open `/api` on your API server and expand
+**Applet**. The CLI uses the [hosted Apps OpenAPI contract](../../../openapi/apps.openapi.yaml).
 
 ## Authenticate and select an App
 
@@ -146,3 +147,15 @@ boxlite app request /admin --env qa --as test-user@example.com --expect 403
 App commands with `--json` write documents to stdout and errors to stderr.
 `logs --follow --json` emits newline-delimited JSON. Workload checks using `request --json` include the HTTP status and response body.
 App output masks organization keys, Box tokens and passwords in PostgreSQL URLs, including when they appear in logs or API errors. The raw API command streams successful response bodies byte for byte.
+
+## Organization balance
+
+Hosted operations that would deploy, wake, or send traffic to an App can fail
+with `insufficient_balance: Insufficient balance. Top up your organization to
+continue.` In JSON mode, read `error.code`, `error.message` and `error.next`. A live probe in `app status --diagnostics` reports the refusal
+under its reachability finding. Top up the App's organization and retry after
+the balance synchronizes. You can still inspect or delete the environment.
+
+If an accepted `app deploy` replaces the environment's Box, it can finish
+even if the organization turns negative while the deployment is queued.
+The replacement Box is subject to the usual billing stop policy.

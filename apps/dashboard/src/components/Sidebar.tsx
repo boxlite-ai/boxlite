@@ -119,6 +119,7 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
     path: RoutePath.VOLUMES,
   },
   { label: 'Domains', icon: 'domain', path: RoutePath.DOMAINS },
+  { label: 'Secrets', icon: 'secret', path: RoutePath.SECRETS },
   { label: 'Audit Logs', icon: 'audit', path: RoutePath.AUDIT_LOGS },
 ]
 

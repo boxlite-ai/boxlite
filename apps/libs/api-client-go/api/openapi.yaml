@@ -468,69 +468,6 @@ paths:
       summary: Get a one-time ticket for the attach WebSocket
       tags:
       - box
-  /runners:
-    get:
-      operationId: listRunners
-      parameters:
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                items:
-                  $ref: "#/components/schemas/Runner"
-                type: array
-          description: ""
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: List all runners
-      tags:
-      - runners
-    post:
-      operationId: createRunner
-      parameters:
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/CreateRunner"
-        required: true
-      responses:
-        "201":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/CreateRunnerResponse"
-          description: ""
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Create runner
-      tags:
-      - runners
   /runners/me:
     get:
       operationId: getInfoForAuthenticatedRunner
@@ -578,73 +515,6 @@ paths:
       summary: Get runner by box ID
       tags:
       - runners
-  /runners/{id}:
-    delete:
-      operationId: deleteRunner
-      parameters:
-      - description: Runner ID
-        explode: false
-        in: path
-        name: id
-        required: true
-        schema:
-          type: string
-        style: simple
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      responses:
-        "204":
-          description: ""
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Delete runner
-      tags:
-      - runners
-    get:
-      operationId: getRunnerById
-      parameters:
-      - description: Runner ID
-        explode: false
-        in: path
-        name: id
-        required: true
-        schema:
-          type: string
-        style: simple
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Runner"
-          description: ""
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Get runner by ID
-      tags:
-      - runners
   /runners/{id}/full:
     get:
       operationId: getRunnerFullById
@@ -671,78 +541,6 @@ paths:
         - profile
         - email
       summary: Get runner by ID
-      tags:
-      - runners
-  /runners/{id}/scheduling:
-    patch:
-      operationId: updateRunnerScheduling
-      parameters:
-      - description: Runner ID
-        explode: false
-        in: path
-        name: id
-        required: true
-        schema:
-          type: string
-        style: simple
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Runner"
-          description: ""
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Update runner scheduling status
-      tags:
-      - runners
-  /runners/{id}/draining:
-    patch:
-      operationId: updateRunnerDraining
-      parameters:
-      - description: Runner ID
-        explode: false
-        in: path
-        name: id
-        required: true
-        schema:
-          type: string
-        style: simple
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Runner"
-          description: ""
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Update runner draining status
       tags:
       - runners
   /runners/healthcheck:
@@ -1053,6 +851,16 @@ paths:
         schema:
           type: number
         style: form
+      - description: "Comma-separated capabilities the polling runner binary itself\
+          \ provides (e.g. filestore,volume-mount-options). Jobs that require a capability\
+          \ only return to a poll that declares it."
+        explode: true
+        in: query
+        name: capabilities
+        required: false
+        schema:
+          type: string
+        style: form
       responses:
         "200":
           content:
@@ -1244,7 +1052,16 @@ paths:
   /users/me:
     get:
       operationId: getAuthenticatedUser
-      parameters: []
+      parameters:
+      - description: Referral code of the inviting organization; read only on the
+          request that creates the account
+        explode: false
+        in: header
+        name: X-BoxLite-Referral-Code
+        required: false
+        schema:
+          type: string
+        style: simple
       responses:
         "200":
           content:
@@ -1252,6 +1069,34 @@ paths:
               schema:
                 $ref: "#/components/schemas/User"
           description: User details
+        "422":
+          content:
+            application/json:
+              examples:
+                invalid_referral_code:
+                  value:
+                    statusCode: 422
+                    error: Unprocessable Entity
+                    message: Invalid referral code
+                    code: invalid_referral_code
+              schema:
+                type: object
+          description: invalid_referral_code. Use a different referral code or continue
+            without one.
+        "503":
+          content:
+            application/json:
+              examples:
+                referral_unavailable:
+                  value:
+                    statusCode: 503
+                    error: Service Unavailable
+                    message: Referral codes cannot be checked right now; try again
+                      later
+                    code: referral_unavailable
+              schema:
+                type: object
+          description: referral_unavailable. Retry with the same referral code later.
       security:
       - bearer: []
       - oauth2:
@@ -2405,180 +2250,6 @@ paths:
         - profile
         - email
       summary: Cancel organization invitation
-      tags:
-      - organizations
-  /regions:
-    post:
-      operationId: createRegion
-      parameters:
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/CreateRegion"
-        required: true
-      responses:
-        "201":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/CreateRegionResponse"
-          description: The region has been successfully created.
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Create a new region
-      tags:
-      - organizations
-  /regions/{id}:
-    delete:
-      operationId: deleteRegion
-      parameters:
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      - description: Region ID
-        explode: false
-        in: path
-        name: id
-        required: true
-        schema:
-          type: string
-        style: simple
-      responses:
-        "204":
-          description: The region has been successfully deleted.
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Delete a region
-      tags:
-      - organizations
-    get:
-      operationId: getRegionById
-      parameters:
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      - description: Region ID
-        explode: false
-        in: path
-        name: id
-        required: true
-        schema:
-          type: string
-        style: simple
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Region"
-          description: ""
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Get region by ID
-      tags:
-      - organizations
-    patch:
-      operationId: updateRegion
-      parameters:
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      - description: Region ID
-        explode: false
-        in: path
-        name: id
-        required: true
-        schema:
-          type: string
-        style: simple
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/UpdateRegion"
-        required: true
-      responses:
-        "200":
-          description: ""
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Update region configuration
-      tags:
-      - organizations
-  /regions/{id}/regenerate-proxy-api-key:
-    post:
-      operationId: regenerateProxyApiKey
-      parameters:
-      - description: Use with JWT to specify the organization ID
-        explode: false
-        in: header
-        name: X-BoxLite-Organization-ID
-        required: false
-        schema:
-          type: string
-        style: simple
-      - description: Region ID
-        explode: false
-        in: path
-        name: id
-        required: true
-        schema:
-          type: string
-        style: simple
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/RegenerateApiKeyResponse"
-          description: The proxy API key has been successfully regenerated.
-      security:
-      - bearer: []
-      - oauth2:
-        - openid
-        - profile
-        - email
-      summary: Regenerate proxy API key for a region
       tags:
       - organizations
   /organizations/{organizationId}/concurrency:
@@ -4611,6 +4282,7 @@ components:
         mountPath: /data
         filestore: ""
         subpath: users/alice
+        readOnly: false
       properties:
         volumeId:
           description: The ID of the volume (bucket-backed or Filestore-backed)
@@ -4626,11 +4298,16 @@ components:
           description: The Filestore instance reference; absent for bucket-backed
             volumes
         subpath:
-          description: "Optional subpath within the volume to mount. When specified,\
-            \ only this S3 prefix will be accessible. When omitted, the entire volume\
-            \ is mounted."
+          description: "Optional relative subdirectory within the volume. Cloud read-write\
+            \ mounts create a missing subpath; cloud read-only mounts fail without\
+            \ creating it. When omitted, the entire volume is mounted."
           example: users/alice
           type: string
+        readOnly:
+          description: "Mount this Box read-only. The mount is enforced by the runtime,\
+            \ not only by the guest mount flags. Defaults to false."
+          example: false
+          type: boolean
       required:
       - mountPath
       - volumeId
@@ -4686,10 +4363,12 @@ components:
           mountPath: /data
           filestore: ""
           subpath: users/alice
+          readOnly: false
         - volumeId: volume123
           mountPath: /data
           filestore: ""
           subpath: users/alice
+          readOnly: false
         createdAt: 2024-10-01T12:00:00Z
         updatedAt: 2024-10-01T12:00:00Z
         lastActivityAt: 2024-10-01T12:00:00Z
@@ -4886,10 +4565,12 @@ components:
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           - volumeId: volume123
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           createdAt: 2024-10-01T12:00:00Z
           updatedAt: 2024-10-01T12:00:00Z
           lastActivityAt: 2024-10-01T12:00:00Z
@@ -4926,10 +4607,12 @@ components:
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           - volumeId: volume123
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           createdAt: 2024-10-01T12:00:00Z
           updatedAt: 2024-10-01T12:00:00Z
           lastActivityAt: 2024-10-01T12:00:00Z
@@ -5014,10 +4697,23 @@ components:
       required:
       - executionId
       type: object
+    AttachError:
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+      required:
+      - code
+      - message
+      type: object
     AttachTicket:
       example:
         ticket: ticket
         expiresIn: 30
+        attachError:
+          code: insufficient_balance
+          message: Insufficient balance. Top up your organization to continue.
       properties:
         ticket:
           description: "Single-use credential for the attach WebSocket, sent as its\
@@ -5027,39 +4723,16 @@ components:
           description: Seconds until the ticket expires
           example: 30
           type: number
+        attachError:
+          allOf:
+          - $ref: "#/components/schemas/AttachError"
+          description: Current reason an attach handshake would be refused
+          example:
+            code: insufficient_balance
+            message: Insufficient balance. Top up your organization to continue.
       required:
       - expiresIn
       - ticket
-      type: object
-    CreateRunner:
-      example:
-        regionId: regionId
-        name: name
-      properties:
-        regionId:
-          type: string
-        name:
-          type: string
-      required:
-      - name
-      - regionId
-      type: object
-    CreateRunnerResponse:
-      example:
-        id: runner123
-        apiKey: blk_svc_1234567890
-      properties:
-        id:
-          description: The ID of the runner
-          example: runner123
-          type: string
-        apiKey:
-          description: The API key for the runner
-          example: blk_svc_1234567890
-          type: string
-      required:
-      - apiKey
-      - id
       type: object
     BoxClass:
       description: The class of the runner
@@ -5244,168 +4917,6 @@ components:
           example: shared
       required:
       - apiKey
-      - apiVersion
-      - class
-      - cpu
-      - createdAt
-      - disk
-      - id
-      - memory
-      - name
-      - region
-      - state
-      - unschedulable
-      - updatedAt
-      - version
-      type: object
-    Runner:
-      example:
-        id: runner123
-        domain: runner1.example.com
-        apiUrl: https://api.runner1.example.com
-        proxyUrl: https://proxy.runner1.example.com
-        cpu: 8
-        memory: 16
-        disk: 100
-        gpu: 1
-        gpuType: gpuType
-        class: small
-        currentCpuUsagePercentage: 45.6
-        currentMemoryUsagePercentage: 68.2
-        currentDiskUsagePercentage: 33.8
-        currentAllocatedCpu: 4000
-        currentAllocatedMemoryGiB: 8000
-        currentAllocatedDiskGiB: 50000
-        currentStartedBoxes: 5
-        availabilityScore: 85
-        region: us
-        name: runner1
-        state: initializing
-        lastChecked: 2024-10-01T12:00:00Z
-        unschedulable: false
-        createdAt: 2023-10-01T12:00:00Z
-        updatedAt: 2023-10-01T12:00:00Z
-        version: "0"
-        apiVersion: "0"
-        appVersion: v0.0.0-dev
-      properties:
-        id:
-          description: The ID of the runner
-          example: runner123
-          type: string
-        domain:
-          description: The domain of the runner
-          example: runner1.example.com
-          type: string
-        apiUrl:
-          description: The API URL of the runner
-          example: https://api.runner1.example.com
-          type: string
-        proxyUrl:
-          description: The proxy URL of the runner
-          example: https://proxy.runner1.example.com
-          type: string
-        cpu:
-          description: The CPU capacity of the runner
-          example: 8
-          type: number
-        memory:
-          description: The memory capacity of the runner in GiB
-          example: 16
-          type: number
-        disk:
-          description: The disk capacity of the runner in GiB
-          example: 100
-          type: number
-        gpu:
-          description: The GPU capacity of the runner
-          example: 1
-          type: number
-        gpuType:
-          description: The type of GPU
-          type: string
-        class:
-          allOf:
-          - $ref: "#/components/schemas/BoxClass"
-          description: The class of the runner
-          example: small
-        currentCpuUsagePercentage:
-          description: Current CPU usage percentage
-          example: 45.6
-          type: number
-        currentMemoryUsagePercentage:
-          description: Current RAM usage percentage
-          example: 68.2
-          type: number
-        currentDiskUsagePercentage:
-          description: Current disk usage percentage
-          example: 33.8
-          type: number
-        currentAllocatedCpu:
-          description: Current allocated CPU
-          example: 4000
-          type: number
-        currentAllocatedMemoryGiB:
-          description: Current allocated memory in GiB
-          example: 8000
-          type: number
-        currentAllocatedDiskGiB:
-          description: Current allocated disk in GiB
-          example: 50000
-          type: number
-        currentStartedBoxes:
-          description: Current number of started boxes
-          example: 5
-          type: number
-        availabilityScore:
-          description: Runner availability score
-          example: 85
-          type: number
-        region:
-          description: The region of the runner
-          example: us
-          type: string
-        name:
-          description: The name of the runner
-          example: runner1
-          type: string
-        state:
-          allOf:
-          - $ref: "#/components/schemas/RunnerState"
-          description: The state of the runner
-          example: initializing
-        lastChecked:
-          description: The last time the runner was checked
-          example: 2024-10-01T12:00:00Z
-          type: string
-        unschedulable:
-          description: Whether the runner is unschedulable
-          example: false
-          type: boolean
-        createdAt:
-          description: The creation timestamp of the runner
-          example: 2023-10-01T12:00:00Z
-          type: string
-        updatedAt:
-          description: The last update timestamp of the runner
-          example: 2023-10-01T12:00:00Z
-          type: string
-        version:
-          deprecated: true
-          description: The version of the runner (deprecated in favor of apiVersion)
-          example: "0"
-          type: string
-        apiVersion:
-          deprecated: true
-          description: The api version of the runner
-          example: "0"
-          type: string
-        appVersion:
-          deprecated: true
-          description: The app version of the runner
-          example: v0.0.0-dev
-          type: string
-      required:
       - apiVersion
       - class
       - cpu
@@ -6421,11 +5932,6 @@ components:
             - read:volumes
             - write:volumes
             - delete:volumes
-            - write:regions
-            - delete:regions
-            - read:runners
-            - write:runners
-            - delete:runners
             - read:audit_logs
             - read:images
             - delete:images
@@ -6436,6 +5942,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
         isGlobal:
@@ -6834,11 +6342,6 @@ components:
             - read:volumes
             - write:volumes
             - delete:volumes
-            - write:regions
-            - delete:regions
-            - read:runners
-            - write:runners
-            - delete:runners
             - read:audit_logs
             - read:images
             - delete:images
@@ -6849,6 +6352,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
       required:
@@ -6885,11 +6390,6 @@ components:
             - read:volumes
             - write:volumes
             - delete:volumes
-            - write:regions
-            - delete:regions
-            - read:runners
-            - write:runners
-            - delete:runners
             - read:audit_logs
             - read:images
             - delete:images
@@ -6900,6 +6400,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
       required:
@@ -7075,109 +6577,6 @@ components:
       - assignedRoleIds
       - role
       type: object
-    CreateRegion:
-      example:
-        name: us-east-1
-        proxyUrl: https://proxy.example.com
-      properties:
-        name:
-          description: Region name
-          example: us-east-1
-          type: string
-        proxyUrl:
-          description: Proxy URL for the region
-          example: https://proxy.example.com
-          nullable: true
-          type: string
-      required:
-      - name
-      type: object
-    CreateRegionResponse:
-      example:
-        id: region_12345
-        proxyApiKey: proxy-api-key-xyz
-      properties:
-        id:
-          description: ID of the created region
-          example: region_12345
-          type: string
-        proxyApiKey:
-          description: Proxy API key for the region
-          example: proxy-api-key-xyz
-          nullable: true
-          type: string
-      required:
-      - id
-      type: object
-    Region:
-      example:
-        id: "123456789012"
-        name: us-east-1
-        organizationId: 123e4567-e89b-12d3-a456-426614174000
-        regionType: shared
-        createdAt: 2023-01-01T00:00:00.000Z
-        updatedAt: 2023-01-01T00:00:00.000Z
-        proxyUrl: https://proxy.example.com
-      properties:
-        id:
-          description: Region ID
-          example: "123456789012"
-          type: string
-        name:
-          description: Region name
-          example: us-east-1
-          type: string
-        organizationId:
-          description: Organization ID
-          example: 123e4567-e89b-12d3-a456-426614174000
-          nullable: true
-          type: string
-        regionType:
-          allOf:
-          - $ref: "#/components/schemas/RegionType"
-          description: The type of the region
-          example: shared
-        createdAt:
-          description: Creation timestamp
-          example: 2023-01-01T00:00:00.000Z
-          type: string
-        updatedAt:
-          description: Last update timestamp
-          example: 2023-01-01T00:00:00.000Z
-          type: string
-        proxyUrl:
-          description: Proxy URL for the region
-          example: https://proxy.example.com
-          nullable: true
-          type: string
-      required:
-      - createdAt
-      - id
-      - name
-      - regionType
-      - updatedAt
-      type: object
-    RegenerateApiKeyResponse:
-      example:
-        apiKey: api-key-xyz123
-      properties:
-        apiKey:
-          description: The newly generated API key
-          example: api-key-xyz123
-          type: string
-      required:
-      - apiKey
-      type: object
-    UpdateRegion:
-      example:
-        proxyUrl: https://proxy.example.com
-      properties:
-        proxyUrl:
-          description: Proxy URL for the region
-          example: https://proxy.example.com
-          nullable: true
-          type: string
-      type: object
     UsageConcurrencyPointDto:
       example:
         observedAt: 2000-01-23T04:56:07.000+00:00
@@ -7229,6 +6628,54 @@ components:
       - granularity
       - points
       - to
+      type: object
+    Region:
+      example:
+        id: "123456789012"
+        name: us-east-1
+        organizationId: 123e4567-e89b-12d3-a456-426614174000
+        regionType: shared
+        createdAt: 2023-01-01T00:00:00.000Z
+        updatedAt: 2023-01-01T00:00:00.000Z
+        proxyUrl: https://proxy.example.com
+      properties:
+        id:
+          description: Region ID
+          example: "123456789012"
+          type: string
+        name:
+          description: Region name
+          example: us-east-1
+          type: string
+        organizationId:
+          description: Organization ID
+          example: 123e4567-e89b-12d3-a456-426614174000
+          nullable: true
+          type: string
+        regionType:
+          allOf:
+          - $ref: "#/components/schemas/RegionType"
+          description: The type of the region
+          example: shared
+        createdAt:
+          description: Creation timestamp
+          example: 2023-01-01T00:00:00.000Z
+          type: string
+        updatedAt:
+          description: Last update timestamp
+          example: 2023-01-01T00:00:00.000Z
+          type: string
+        proxyUrl:
+          description: Proxy URL for the region
+          example: https://proxy.example.com
+          nullable: true
+          type: string
+      required:
+      - createdAt
+      - id
+      - name
+      - regionType
+      - updatedAt
       type: object
     RegistryCredentialKind:
       enum:
@@ -7904,11 +7351,6 @@ components:
             - read:volumes
             - write:volumes
             - delete:volumes
-            - write:regions
-            - delete:regions
-            - read:runners
-            - write:runners
-            - delete:runners
             - read:audit_logs
             - read:images
             - delete:images
@@ -7919,6 +7361,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
         expiresAt:
@@ -7967,11 +7411,6 @@ components:
             - read:volumes
             - write:volumes
             - delete:volumes
-            - write:regions
-            - delete:regions
-            - read:runners
-            - write:runners
-            - delete:runners
             - read:audit_logs
             - read:images
             - delete:images
@@ -7982,6 +7421,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
         expiresAt:
@@ -8036,11 +7477,6 @@ components:
             - read:volumes
             - write:volumes
             - delete:volumes
-            - write:regions
-            - delete:regions
-            - read:runners
-            - write:runners
-            - delete:runners
             - read:audit_logs
             - read:images
             - delete:images
@@ -8051,6 +7487,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
         lastUsedAt:
@@ -8243,6 +7681,23 @@ components:
       - apiVersion
       - name
       - regionId
+      type: object
+    CreateRunnerResponse:
+      example:
+        id: runner123
+        apiKey: blk_svc_1234567890
+      properties:
+        id:
+          description: The ID of the runner
+          example: runner123
+          type: string
+        apiKey:
+          description: The API key for the runner
+          example: blk_svc_1234567890
+          type: string
+      required:
+      - apiKey
+      - id
       type: object
     AdminRunner:
       example:

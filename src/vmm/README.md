@@ -9,9 +9,9 @@ It returns how the VM ended (see [Lifecycle](#lifecycle)).
 [VMM design](../../docs/contributing/architecture/vmm/README.md) specifies the
 lifecycle API, memory layout, buses, interrupts, and threads.
 
-`Vm`, `VmConfig`, `ReclaimPolicy`, `VmExit`, `VmControl`, `VmStatus`,
-`StopHandle`, `ControlReason`, `Error`, and `Result` are public. So are
-`BusKind` and `Conflict`, which `Error::ChipsetConflicts` carries.
+`Vm`, `VmConfig`, `RestoreConfig`, `ReclaimPolicy`, `VmExit`, `VmControl`,
+`VmStatus`, `StopHandle`, `ControlReason`, `Error`, and `Result` are public.
+So are `BusKind` and `Conflict`, which `Error::ChipsetConflicts` carries.
 `Vm::new(config, console)` adds COM1, the CMOS RTC, the i8042 and virtio-balloon; COM1
 output reaches `console` through the
 [console queue](#legacy-devices-and-the-console).
@@ -37,21 +37,21 @@ boxlite-vmm
 | `vm` | `Vm<H>`: validate the configuration, allocate and register RAM on host backend `H`, compose the devices through `build` and `devices::add_all`, load the boot data, and run the vCPUs until the first event; `with_backend` is the test seam |
 | `control` | `VmControl` provides runtime controls for VM status, pause, resume, export, stop, and `resize_disk` by configured ID |
 | `lifecycle` | `Lifecycle` coordinates the one-shot run, pause epochs, the control mailbox, and the shared stop latch |
-| `snapshot` | Captures and exports machine state and raw guest RAM for paused device-less VMs on Linux x86_64 |
 | `boot` | Linux x86_64 boot: `prepare` loads the pinned ELF kernel through linux-loader, places an optional initramfs at the top of low RAM, writes the zero page, E820 map, command line and MP table, and sets up the 64-bit entry state (GDT, identity page tables, registers) |
 | `config` | `VmConfig`: CPU, RAM, kernel and initramfs, disks, optional filesystem/vsock/network, and virtio console; 1..=64 vCPUs, nonzero `u32` MiB of RAM whose layout must pass host and boot address checks, a printable-ASCII command line under 2048 bytes, and at most 8 disks |
 | `error` | VMM errors that keep the hypervisor's cause chain, including a virtio device that cannot continue |
 | `memory` | `GuestRam`: owned guest RAM, the RAM layout, and the registration lifetime rules |
 | `hotplug` | `HotplugMemory` places a window after boot RAM, plugs 2 MiB blocks and maps 128 MiB slots |
+| `snapshot` | Linux x86_64 whole-VM snapshot export and cold restore, including machine state, named device snapshots, and packed boot RAM |
 | `cpu_features` | x86_64 guest-memory capability preflight, CPUID for each vCPU, and the boot MSRs |
 | `vcpu` | x86_64 vCPU workers create and configure each vCPU, hold them at a start gate, check for pause or stop before guest entry, and dispatch guest exits |
 | `chipset` | `ChipsetBuilder`, the one registry of ranges and interrupt lines, and `Chipset`, the read-only machine it builds |
 | `bus` | `Bus`, `BusRange` and `BusDevice`, and `Buses::dispatch`, which serves the MMIO and port exits of a vCPU |
-| `virtio` | The virtio common infrastructure: the synchronous device contract (`VirtioDevice`, `DeviceSpec`, `DeviceEvent`, `ActivationContext`, `EventRegistrar`, `Waker`, `WorkerControl`), the `VirtQueues` facade (dense preparation and validation, EVENT_IDX, exactly-once deferred completion, notification drain, the stored guest-memory view and negotiated indirect flag, and `save`/`restore` stubs that report snapshots unsupported until M8), the 4 KiB virtio-mmio transport (register file, feature negotiation, queue configuration and activation, Status=0 reset, post-activation queue-write rejection), `mmio::add_device`, which attaches any device through that transport, the MMIO interrupt handle, the default snapshot methods, and the virtio workers (`VirtioWorkers` over a `WorkerRuntime`; `SharedRuntime` runs every device's events on one thread) |
+| `virtio` | The virtio common infrastructure: the synchronous device contract (`VirtioDevice`, `DeviceSpec`, `DeviceEvent`, `ActivationContext`, `RestoreContext`, `EventRegistrar`, `Waker`, `WorkerControl`), the `VirtQueues` facade (dense preparation and validation, EVENT_IDX, exactly-once deferred completion, notification drain, the stored guest-memory view and negotiated indirect flag, and `save`/`restore` via `QueueSnapshot`), the 4 KiB virtio-mmio transport (register file, feature negotiation, queue configuration and activation, Status=0 reset, post-activation queue-write rejection, and `save_state`/`restore_state`), `mmio::add_device`, which attaches any device through that transport, the MMIO interrupt handle (`save_state`/`restore_state`), the default snapshot methods, and the virtio workers (`VirtioWorkers` over a `WorkerRuntime`; `SharedRuntime` runs every device's events on one thread) |
 | `irq` | `IrqChip`, the host interrupt controller as devices see it, and `IrqLine`, one device line; HVF and KVM provide the controller, WHP (M10) only local APICs |
 | `devices` | `devices::add_all`, the one composition helper (add a device type as one `add_slot_device` line), the console queue, internal virtio-net device, output-only virtio console device, and on x86_64 the 8250 UART at COM1, the CMOS RTC and the i8042 reset, with `add_legacy_devices` |
 | `devices::balloon` | Reporting-only `VirtioBalloon`: configuration, negotiation, whole-chain prevalidation and a `ReclaimPolicy` chosen when the device is constructed; `devices::add_all` composes it after the disks, so it never renumbers them |
-| `virtio::worker` | One lazy shared poller/thread, coalesced generation-bound queue kicks, backend readiness, stop barriers and VM shutdown |
+| `virtio::worker` | One lazy shared poller/thread, coalesced generation-bound queue kicks, backend readiness, reversible `pause`/`resume` barriers, stop barriers and VM shutdown |
 | `events` | `Event`, which ends the VM, `EventSender`, which queues terminal events or wakes the driver for control work, and `EventLoop`, which polls for both |
 
 The Linux x86_64 native engine composes disks, reporting balloon, aggregate
@@ -76,6 +76,9 @@ host read/write permissions are checked by the kernel for each operation.
 A writable export may modify an existing writable file in a non-writable
 directory, while creating files there still fails with EACCES. The export's
 read-only policy separately rejects mutations with EROFS.
+The mounted aggregate root only lists the exports and stays read-only: MKDIR,
+CREATE, MKNOD and SYMLINK on it return EROFS, so writable access goes through a
+mounted export.
 Guest LOOKUP and accepted READDIRPLUS entries retain root inodes independently
 of open handles. FORGET releases those references; rejected READDIRPLUS entries
 and plain READDIR create no persistent lookup ownership.
@@ -663,12 +666,15 @@ device-less test helper returns
 | `Stopping` | A stop was requested or the driver is handling a terminal event. |
 | `Exited` | The run finished teardown, or the owner dropped the VM. |
 
-`request_pause()` requires an empty userspace chipset. If the VM has devices,
-it returns `Error::Control` with `ControlReason::UnsupportedDevice`. In
-`Created`, the first `request_pause()` reserves the initial pause and returns immediately.
-The driver enters `Pausing` before releasing the vCPU start gate, so every
-vCPU parks before its first guest entry. The VM reports `Created` until `run`
-starts. A second reservation or a `resume()` in `Created` returns `InvalidState`.
+`request_pause()` requires a snapshot-capable chipset (see
+[Exporting a paused VM](#exporting-a-paused-vm)). If the VM includes any
+unsupported device (`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or
+`virtio-mem`), it returns `Error::Control` with
+`ControlReason::UnsupportedDevice`. In `Created`, the first `request_pause()`
+reserves the initial pause and returns immediately. The driver enters `Pausing`
+before releasing the vCPU start gate, so every vCPU parks before its first
+guest entry. The VM reports `Created` until `run` starts. A second reservation
+or a `resume()` in `Created` returns `InvalidState`.
 
 In `Running`, `request_pause()` enqueues `Running → Pausing → Paused`, wakes the
 driver, and returns immediately without waiting. `wait_paused(timeout)` waits
@@ -690,12 +696,15 @@ it registers any RAM, `Vm::with_backend` builds the `Chipset` from the
 devices it is given, so a conflict fails with `ChipsetConflicts` and leaves
 nothing mapped.
 
-1. It starts one scoped thread per vCPU, named `vcpuN`. Each creates its vCPU,
-   sets its CPUID from `vcpu_cpuid` and the boot MSRs, and on vCPU 0 the entry
-   registers, then waits at a start gate until every vCPU is configured. A
-   vCPU that fails setup sends `VcpuFailed` before it arrives, so the latch
-   keeps every vCPU out of the guest, and a thread that fails to start aborts
-   the gate, so no worker waits forever.
+1. It starts one scoped thread per vCPU, named `vcpuN`. On boot each thread
+   sets its CPUID and boot MSRs, and vCPU 0 also sets the entry registers.
+   On restore the thread installs the saved state. Each waits at the start
+   gate until the driver allows guest entry. The driver handles pause, stop,
+   and kick retries in the event loop during setup. The last ready vCPU wakes
+   the loop, and the driver handles queued terminal events before opening the
+   gate; an initial pause reserved in `Created` keeps vCPUs parked (and
+   restored devices paused) before the first guest entry. A spawn or setup
+   failure sets the stop latch and aborts the gate.
 2. Before each guest entry, the worker calls `checkpoint` and checks the stop
    latch. To park, it calls `complete_pending_io` and dispatches each
    `Ok(IoCompletion::Exit(exit))` until completion returns `Ok(IoCompletion::Done)`.
@@ -709,7 +718,7 @@ nothing mapped.
    drains pending I/O and preserves the latched outcome.
 3. `EventSender::send` sets the stop latch before it queues, so the vCPU
    that sends, such as the one whose `0xFE` reached the i8042, never enters
-   the guest again. `run` takes the first event from the `EventLoop`, opens
+   the guest again. `run` takes the first event from the `EventLoop`, aborts
    the start gate for teardown, releases and kicks the vCPUs, and joins them
    all before it returns. Before joining, shutdown retries kicks that fail
    with `WouldBlock` or `Interrupted`, including when the terminal event
@@ -743,21 +752,37 @@ controls, including when the VM never ran.
 
 ### Exporting a paused VM
 
-On Linux x86_64, call `control.export(state_path, memory_path)` from a
-control thread while a device-less VM is paused. `Vm` currently has no public
-device-less constructor (`Vm::new_device_less` is crate-internal for tests).
-Other hosts return `ControlReason::Unsupported`. Other handles can observe the
-pause during capture and I/O. A competing `request_pause`, `resume`, or
-`export` returns `InvalidState`. Relative paths are resolved against the current
-working directory when the export is admitted.
+On Linux x86_64, call `control.export(state_path, memory_path)` from a control
+thread while a snapshot-capable VM is paused. Snapshot support is determined by
+the composed chipset: `Serial8250`, `CmosRtc`, `I8042`, `VirtioBalloon`, and
+`VirtioBlk` (over raw or qcow2 images, including inactive `FEATURES_OK` without
+`DRIVER_OK` states) support stop-and-copy snapshots. VMs configured with
+`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or `virtio-mem` reject
+`request_pause` and `export` with `ControlReason::UnsupportedDevice`. Other
+hosts return `ControlReason::Unsupported`. Other handles can observe the pause
+during capture and I/O. A competing `request_pause`, `resume`, or `export`
+returns `InvalidState`. Relative paths are resolved against the current working
+directory when the export is admitted.
 
-The driver saves platform state first. If it succeeds, each parked vCPU
-saves its state on its owning thread. The driver collects all replies
-and sorts the vCPU records by ID before writing either file. Following
-`boxlite-hypervisor`'s capture exclusions, x86 machine state excludes nested
-virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops vCPUs but
-not KVM's in-kernel timers, so platform capture is non-atomic; PIT restore
-loses sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
+Pausing proceeds in two phases without holding the lifecycle lock across device
+or worker operations: once all vCPUs park and complete pending I/O, the driver
+pauses the virtio workers (`workers.pause()`) and then the chipset devices
+(`chipset.pause_devices()`) before publishing `VmStatus::Paused`. On resume, the
+driver resumes chipset devices (`chipset.resume_devices()`) and then virtio
+workers (`workers.resume()`) before reopening guest entry (`VmStatus::Running`).
+
+During export, the driver saves chipset device states (`chipset.save_state()`)
+and platform state first. If both succeed, each parked vCPU saves its state on
+its owning thread. The driver collects all replies and sorts the vCPU records
+by ID before writing either file. Following `boxlite-hypervisor`'s capture
+exclusions, x86 machine state excludes nested virtualization, Hyper-V SynIC, and
+guest-debug state. Pausing stops vCPUs and quiesces userspace devices, but not
+KVM's in-kernel timers, so platform capture is non-atomic; PIT restore loses
+sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
+
+Because virtio-blk writes directly to host disk images, callers must copy or
+snapshot every attached disk image (and preserve any qcow2 backing chain) while
+the source VM remains `Paused`, before calling `control.resume()`.
 
 Export creates both files exclusively with `create_new` and mode `0600`
 (subject to the process `umask`). It skips `fsync`, and dropping the files
@@ -779,11 +804,52 @@ for the vCPU thread to exit. If the VM is terminal at the final lifecycle check,
 `finish_export` returns `TerminalOutcome`.
 
 The state file starts with a 32-byte little-endian header with the magic
-`BXLVMST1`, followed by Postcard machine state with vCPU records in ID order.
-The memory file contains exactly the header's declared RAM byte count.
-Raw RAM starts at offset zero and follows guest physical address order,
+`BXLVMST1` and `u32` version `2`, followed by Postcard machine state with vCPU
+records in ID order and named device snapshots (`<= 32` devices, unique
+non-empty names, `<= 64 KiB` payload each). The memory file contains exactly the header's declared RAM byte
+count. Raw RAM starts at offset zero and follows guest physical address order,
 skipping the `[3 GiB, 4 GiB)` PCI hole. Machine state targets the same host
 and KVM environment.
+
+### Restoring a snapshot
+
+On Linux x86_64,
+`Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
+imports the files written by `control.export(state_path, memory_path)`. The
+constructor checks the exact file boundaries, machine state, `RestoreConfig`
+disk layout, and KVM GPA limit, loads and registers RAM, attaches the
+restorable devices in the same slot order as `Vm::new` (legacy devices,
+`config.disks`, and reporting balloon, without rewriting kernel cmdline),
+pauses the virtio workers, and restores all saved device states while paused.
+Each active `virtio-blk` slot validates its saved `block_id` and disk geometry
+so swapped slots are rejected; verifying that each supplied disk copy or qcow2
+overlay belongs to the same checkpoint is the snapshot caller's responsibility,
+since `boxlite-vmm` does not hash image contents on pause or restore.
+Image I/O, host VM creation, RAM registration, and device restoration errors are
+returned by the constructor.
+
+During `vm.run()`, the driver calls `restore_before_vcpus` before starting
+the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
+on its owning thread. The event loop calls `restore_after_vcpus` when all vCPUs
+are ready at the start gate and no stop is pending. If no initial pause was
+reserved (`VmStatus::Running`), the driver then resumes the restored chipset
+devices and virtio workers before opening the start gate; if an initial pause
+was reserved (`VmStatus::Pausing`), devices remain paused until `control.resume()`.
+A setup error keeps the guest from entering, and `run()` returns the error
+after joining every started vCPU and publishing `Exited`.
+
+To inspect or re-export the restored state before guest entry, reserve a
+pause with `control.request_pause()` while the VM is in `Created`. Start `vm.run()`
+on the VM owner thread and use `control.wait_paused(timeout)` from a control
+thread. Call `control.resume()` when the guest can enter.
+
+On Linux x86_64 with read/write `/dev/kvm`, run
+`make test:integration:vmm:kvm` for flat-guest round trips, including the
+3073 MiB split-RAM case, which writes the full 3073 MiB RAM file and state
+file under the temporary directory and requires matching free temporary disk
+space. Run `make test:integration:vmm:linux` with `VMM_KERNEL` set to a readable
+`vmlinux` for the Linux round trips, including raw and qcow2 virtio-blk
+pause/export/resume/restore E2E tests.
 
 ## Long-mode entry
 
@@ -919,6 +985,16 @@ through `ActivationContext`.
   configuration interrupt; `Fatal` sends `Event::DeviceFailed` with
   `Error::VirtioDevice` and never stops the worker slot synchronously. The
   bus stays infallible.
+- **Snapshots.** `MmioTransport::save_state` and `restore_state` (with
+  `MmioInterrupt::save_state` and `restore_state`) persist and restore
+  register, queue, interrupt, and active device state for devices declaring
+  `SnapshotSupport::Stopped`. `restore_state` requires a cold reset
+  transport, validates all invariants and (for active snapshots) ready-queue
+  guest memory before mutating state while preserving staged `QueueReady`
+  registers on inactive `FEATURES_OK` snapshots without validating ring memory,
+  restores interrupt registers without pulsing the edge line, and rolls back
+  worker preparation and interrupt registers (with best-effort device reset)
+  if `prepare`, `device.restore_state`, or `start` fails.
 
 ## Virtio workers
 
@@ -932,11 +1008,11 @@ replace the shared one without changing the transport, the devices or `Vm`.
   one `virtio-worker` thread that starts at the first `start`. Every device's
   `on_event` runs there under the device lock. A synchronous request can block
   other devices; the common one-chain budget bounds work count, not duration.
-- **Generations.** Each slot is stopped, prepared, running, halted, stopping
-  or failed. `prepare` opens a generation and clears its kicks; `stop` and
-  `cancel_prepare` close it with its sources, and kicks and sources never
-  reach a later generation. `stop` waits up to 300 s for the event in flight
-  and never joins the thread.
+- **Generations.** Each slot is stopped, prepared, running, pausing, paused,
+  halted, stopping or failed. `prepare` opens a generation and clears its
+  kicks; `stop` and `cancel_prepare` close it with its sources, and kicks and
+  sources never reach a later generation. `stop` waits up to 300 s for the event
+  in flight and never joins the thread.
 - **Kicks.** `kick(index)` sets the queue's bit and wakes the poller only when
   the bit was clear. Each pass delivers one `QueueKick` per set bit, so kicks
   that arrive before their event runs coalesce, and one that arrives during
@@ -957,6 +1033,11 @@ replace the shared one without changing the transport, the devices or `Vm`.
   `DeviceFailed(Error::VirtioDevice)`; a `stop` that outlives its timeout fails
   the slot too. A poll error or a panic of the thread itself sends
   `DeviceFailed(Error::VirtioWorker)`.
+- **Pause and resume.** `pause` waits for any in-flight `on_event` without
+  closing registered sources or joining the worker thread, then calls
+  `VirtioDevice::quiesce` on each device. A transport restored while the runtime
+  is paused starts its slot directly in `Paused`. `resume` calls
+  `VirtioDevice::resume` and re-enables event delivery.
 - **Shutdown.** `shutdown` closes every source, wakes the thread and waits up
   to 300 s for it to exit before it joins it. A timeout reports
   `Error::VirtioWorker` with `TimedOut`, and a later call retries without having
@@ -1094,11 +1175,28 @@ took, and then announces that slot on the kernel command line.
   reuse that memory), flushes, and forgets the activation. The imago
   backend finishes every request inline, so its table is always empty; a
   bounded wait comes with the first asynchronous engine.
+- **Snapshots.** `VirtioBlk` advertises `SnapshotSupport::Stopped`.
+  `quiesce` rejects in-flight deferred chains with `DeviceError::Fatal` without
+  flushing; otherwise it flushes the backend while keeping the activation and
+  control doorbell intact. `save_state` requires an active device with no
+  deferred chains and encodes `BlkSnapshot` (`format = "VBLK"`, `version = 1`,
+  bounded to 512 payload bytes) containing `block_id`, negotiated features,
+  `DiskInfo` (`capacity_sectors`, `read_only`, `discard_sector_alignment`), and
+  the single `QueueSnapshot`. `restore_state` validates the cold state,
+  envelope, strict `postcard` payload (no trailing bytes), matching non-empty
+  `block_id`, feature/`event_idx`/`indirect` consistency, host `DiskInfo` match,
+  `next_avail == next_used`, and queue state before calling `attach_active`; if
+  registering the control doorbell fails, any registered backend source is
+  deregistered and the device stays cold. Same-process pause/resume keeps the
+  existing control doorbell registered so `DiskSender::grow` requests queued
+  before or during a pause run on resume; cold restore registers a fresh
+  control doorbell on the restored device. Verifying that the supplied disk
+  copy or qcow2 overlay matches the checkpoint's image contents is the snapshot
+  caller's responsibility.
 - **Known limits.** The imago backend runs on the shared worker thread, so
   a slow disk stalls every other virtio device while a request runs; a
   thread-pool or io_uring engine behind the same contract is a follow-up.
-  Discards on qcow2 do not return host space. Snapshots stay
-  `Unsupported`.
+  Discards on qcow2 do not return host space.
 
 ## Virtio console
 
@@ -1150,9 +1248,12 @@ and [tracking/registration extract #2278](https://github.com/boxlite-ai/boxlite/
 The device exposes ID 5, only reporting bit 5, and eight configuration bytes:
 read-only `num_pages=0` and guest-writable `actual`, reset to zero. Linux setup
 uses inflate/deflate queues 0/1; reporting alone is queue 2. All have maximum
-size 256. Queue 2 is required only when reporting is negotiated and is never
-consumed otherwise. No quota, stats, hinting, poison or snapshot support is
-advertised. `devices::add_all` composes the device through `balloon::add` after
+size 256. Queue 2 is required only when reporting is negotiated and is never consumed
+otherwise. No quota, stats, hinting, or poison support is advertised. The
+device advertises `SnapshotSupport::Stopped` (`VBLN` v1), saving negotiated
+features, `actual`, and the three queue snapshots and recomputing HVA control
+ranges against the restored RAM on cold restore. `devices::add_all` composes
+the device through `balloon::add` after
 the disks, so its window, interrupt line and `virtio_mmio.device=` argument come
 from the slot record rather than from the device: the disks keep the slots they
 had before the balloon existed and the reporting device takes the slot after
@@ -1263,29 +1364,75 @@ queue error cannot suppress notification of earlier published completions.
 
 Regular OPEN/CREATE return `DIRECT_IO`, not host `O_DIRECT`; entry/attribute
 timeouts are zero and writeback is not negotiated. Directory handles do not
-enable data caching. Linux boot tests check coordinated host rewrites through an
-open guest descriptor, reject shared mappings with ENODEV and read private mappings.
-
-Operations run under the host's existing authority, without changing credentials,
-capabilities or umask. CREATE/MKDIR/MKNOD/SYMLINK accept each uid/gid only when
-it is zero or matches the host; other identities get EPERM. SETATTR retains the
-source's host-authority semantics.
+enable data caching. INIT advertises `FUSE_DIRECT_IO_ALLOW_MMAP` and
+`FUSE_ALLOW_IDMAP` when the guest offers extended INIT flags. Shared and private
+mappings work: a `MAP_SHARED` write reaches the host on `msync`, `munmap` or
+kernel writeback, while `MAP_PRIVATE` writes remain copy-on-write private. A
+mapping sees later host rewrites only after a direct write in the same range
+invalidates its pages; a direct read flushes dirty mapped pages and
+keeps the mapping's cached pages. Linux boot tests check coordinated host
+rewrites through an open guest descriptor and read both mappings.
+Mapped writeback uses the requested file offset even when the guest originally
+opened the file with `O_APPEND`. Ordinary writes select atomic append from the
+current request's `O_APPEND` flag, including after guest `F_SETFL` changes.
+Each submitted descriptor prefix appends in one host operation; a short write
+returns its completed byte count. The original host handle stays open through
+permission changes, rename and unlink; writes do not reopen the file.
+If host policy denies clearing `O_APPEND` when opening a handle, ordinary
+append writes remain available, but nonempty positional and mapped writes
+fail with `EPERM` before consuming data. This limitation lasts until close,
+even if the host policy changes. An append-open target of `COPY_FILE_RANGE`
+returns `EBADF`.
+Operations retain host credentials and process umask. CREATE/MKDIR/MKNOD/SYMLINK
+accept each uid/gid only when it is zero or matches the host; other identities
+get EPERM. `FUSE_ALLOW_IDMAP` lets the guest agent's idmapped mounts present
+the export's host owner as the container user. CREATE/MKDIR and regular-file
+MKNOD preserve the host's inherited default ACL instead of restoring mode bits
+over it. Guest umask masking remains in effect; full POSIX ACL negotiation is
+not enabled.
+For writes flagged `FUSE_WRITE_KILL_SUIDGID`, as libkrun does, and for every
+writeback, the calling thread temporarily drops effective CAP_FSETID so the
+host kernel clears privileges during the write. The original capability is
+restored on success, failure and unwind; restoration failure terminates the
+process rather than reusing a thread with changed authority.
+The opt-in foreign-owner regression test runs as root, or requires subordinate
+UID/GID ranges and `newuidmap`/`newgidmap`. Run it with
+`make test:unit:vmm CARGOTEST_FILTER='parity_foreign_owned_setuid_write_without_fowner --ignored --nocapture'`.
+It checks both flagged and mapped-writeback writes with CAP_FSETID but without
+CAP_FOWNER, including unchanged ownership and capability restoration.
+SETATTR retains the source's host-authority semantics.
 Read-only enforcement also covers truncating opens and metadata changes.
-Raw parent lookup is refused for every export directory; nested listings omit
-host `..`, so an anchored directory moved outside an export cannot expose its
-new host parent. Symlink contents are resolved in the guest.
-FIFO/device/socket creation and data opens, credential switching, killpriv and
-creation security contexts are unsupported.
+Raw parent lookup is refused for every export directory. Nested directory
+streams include `..` after verifying that its host parent belongs to the same
+export. Failed verification omits that entry, preserving isolation when a host
+directory is moved outside the export. Symlink contents are resolved in the guest.
+MKNOD creates regular files, FIFOs and socket nodes with rdev 0, and those
+nodes accept metadata changes. Device nodes cannot be created; among device
+nodes the host already holds in an export, only rename whiteouts (character
+devices with device number 0:0) accept metadata changes. Data opens of special
+files, credential switching, OPEN/CREATE killpriv flags and creation security
+contexts are unsupported.
 
 FSYNC/FSYNCDIR finish the host sync before replying and propagate errors;
 FLUSH and RELEASE (including RELEASE_FLUSH) do not promise durability.
+SYNCFS runs syncfs(2) on every registered export root and any retired export
+still retained by live nodes or handles, keeping a persistent readable root
+descriptor per export so `errseq_t` writeback errors remain observable across
+calls. One guest syncfs costs one whole-filesystem sync per export and stalls
+the shared worker until they finish; an export root that cannot be opened for
+reading fails with its host error after the other exports were synced.
 FORGET/BATCH_FORGET/DESTROY use zero reply
 bytes but still complete the descriptor. Reset clears session state and objects
 after the caller has stopped callbacks; it keeps export roots and ID counters.
 
-Unsupported POLL/IOCTL requests return ENOSYS for Linux's standard opt-out;
-these do not claim a backend operation succeeded. Other unsupported operations,
-including SYNCFS, return EOPNOTSUPP rather than a kernel-cached success.
+Unhandled opcodes return ENOSYS for Linux's standard feature fallback, including
+STATX falling back to GETATTR without birth time. IOCTL returns EOPNOTSUPP, which
+the guest sees as ENOTSUP. RENAME2 passes NOREPLACE, EXCHANGE and WHITEOUT to the
+host, and EXCHANGE combines with no other flag; a WHITEOUT rename leaves a
+character device with rdev 0:0 under the old name. LSEEK hands negative SEEK_DATA
+and SEEK_HOLE offsets to the host. Host syscall ENOSYS errors from implemented
+operations remain translated to EOPNOTSUPP so one export cannot disable a
+feature for the entire connection.
 Implemented FSYNC/FSYNCDIR always perform host synchronization and propagate errors.
 
 `VmConfig::filesystem` optionally configures one aggregate device with a mount

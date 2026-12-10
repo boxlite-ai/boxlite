@@ -12,7 +12,7 @@ import { DiscoveryRequest, DiscoverySnapshot } from './directory'
 import { PoolBackend, PoolSettings, WorkerEvent, WorkerPool } from './execution/pool'
 import { LeaseLost, StateConflict, StateCorrupt, StateRecord } from './state/database'
 import { ExecutionLease, ListenerState } from './state/store'
-import { matches, pendingJob, repositories } from './scheduling'
+import { matches, pendingJob, rejectQueuedJob, repositories } from './scheduling'
 import { VerifiedWebhook } from './webhook'
 import type { AppDeliveryRecovery } from './replay/recovery'
 import { CapacityProvider, captureCapacity, closedCapacity } from './capacity'
@@ -556,7 +556,7 @@ export class Listener {
         {
           service: backend.scaleSets,
           charged: (id) => runtime.pool.chargedInSet(id),
-          creationReady: (label) => runtime.pool.creationReady(label),
+          creationReady: (label) => !backend.creationRejection?.() && runtime.pool.creationReady(label),
           releaseSupply: (row) => runtime.pool.releaseSupply(row),
           authority: backend.scaleSetAuthority.bind(backend),
           policy,
@@ -581,7 +581,11 @@ export class Listener {
         await runtime.sets.restoreWorkers()
         runtime.workersRestored = true
       }
-      runtime.sets.observe(notices)
+      const rejection = runtime.backend.creationRejection?.()
+      if (rejection) {
+        for (const { row } of notices) await rejectQueuedJob(this.options.state, session.lease, row, rejection)
+      }
+      runtime.sets.observe(rejection ? [] : notices)
     }
     const targets = runtime.sets?.targets() ?? []
     const demand = targets.some((target) => target.assigned > 0)

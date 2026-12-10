@@ -24,7 +24,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite-2vcpu-8gbmem-30gbdisk` | Dashboard tests and API client drift |
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
-| `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
+| `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
 | GitHub-hosted Ubuntu | API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 Each Node build packs its platform archive. The Node packaging job collects those archives, and `mbuild-release` attaches the verified release files on GitHub-hosted Ubuntu.
@@ -69,14 +69,15 @@ PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the dr
                                         └─ publish images to GHCR
                                         Each finished release component ──▶ its draft attachments
                                         All draft attachments + GHCR pins ──▶ release-candidate.json
-                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
+                                        GHCR pins + Linux x64 runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
                                                                                     ├─▶ prod approval + deployment
-                                                  complete distribution + Go tests ─┴─▶ certify accepted files
+                                                  all platforms + complete distribution + Go tests ─┴─▶ certify accepted files
                                                        ──▶ PyPI and npm ──▶ publish GitHub Release
                                                                               ├─▶ crates.io
                                                                               └─▶ verify public C SDK downloads → Go tag
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
+                                        repair ──▶ Release files (recover missing files from manifest) ──▶ package registry or Go module tag
                                         build-only ──▶ artifacts from the selected source
 
 BOX IMAGES                              apps/box-images/v* tag ──▶ release-box-images
@@ -85,8 +86,8 @@ LEGACY AWS (manual dispatch)            deploy-infra ─┬─▶ build-apps-api
                                                       ├─▶ build-c ──▶ build-runner-binary
                                                       └─▶ e2e-cloud
                                         deploy-release   (no builds; consumes published artifacts)
-DEPLOY (manual dispatch)                mdeploy-all ─┬─▶ parallel plan/build legs (SHA/PR ──▶ dev/stage; stable tag as commit ──▶ stage)
-                                                     └─▶ GHCR import    (release tag ──▶ dev/prod AR/ECR, no build)
+DEPLOY (manual dispatch)                mdeploy-all ─┬─▶ SHA/PR: build selected artifacts ─▶ deployment approval ─▶ prepare mstage ─▶ preview/apply
+                                                     └─▶ stable tag: approval ─▶ prepare mstage ─▶ import release digests ─▶ preview/apply
 
 CONFIG                                  ci-config action ◀── lint, test, config workflow
                                         config workflow ◀── build workflows
@@ -101,11 +102,12 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `config.yml` | `workflow_call` | call-only | Loads `.github/ci-config.json` before build matrices expand |
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language, plus the installer smoke test. `Lint (conclusion)` is the required check |
 | `test.yml` | push, PR, merge_group, weekly, dispatch | — | Lightweight draft checks; SDK tests and combined Rust/CLI coverage on ready PRs. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
-| `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title; other PRs and merge groups skip the job |
+| `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
 | `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
-| `build-runtime.yml` | weekly, `workflow_call` | yes | Builds runtime and CLI archives. The release build also stages the installer and checksums. |
+| `build-runtime.yml` | weekly, `workflow_call` | yes | Builds per-platform runtime and CLI archives. |
+| `package-runtime.yml` | `workflow_call` | yes | Renders the tagged installer, runs its tagged smoke test, verifies the generated checksums, and stages the runtime distribution. |
 | `build-c.yml` | `workflow_call` | yes | Stages the platform C SDK archives, including the static library used by Go and Runner. |
 | `build-go.yml` | `workflow_call` | yes | Tests the Go SDK against the matching C archive from this run. |
 | `build-node.yml` | `workflow_call` | yes | Builds and tests the Node.js addon and stages packed npm distributions. |
@@ -115,7 +117,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `deploy-infra.yml` | dispatch | — | Builds and deploys one commit to a stage. Retained legacy AWS path |
 | `deploy-release.yml` | dispatch | — | Deploys already-published artifacts for one `X.Y.Z`. Compiles nothing. Retained legacy AWS path |
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
-| `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR; stage treats stable tags as commit references. Dev/prod release dispatches run from main and import existing GHCR images into the target cloud registry |
+| `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
 | `mbuild-release.yml` | dispatch | — | Owns product builds, GHCR publication, dev acceptance, draft attachment, package publication and approved prod deployment. Also dispatches individual component builds and publications. |
 | `e2e-local.yml` | push, `pull_request_target`, dispatch | — | VM-based tests on a self-hosted GCP VM runner. Needs `/dev/kvm`; PRs need the `e2e-local` label |
@@ -139,8 +141,9 @@ The prod Environment requires reviewers. The optional prod Slack message include
 
 Deployment applies can also notify #dev_deployment for dev or #release for prod before each approval batch. Each button opens the corresponding GitHub run.
 
-Release deployments need one target Environment approval; commit deployments use two batches: parallel artifact preparation, then deploy.
-Wait until both preparation legs are awaiting review before approving their shared Environment; queued or later jobs can require another review.
+A stable tag uses one target Environment approval. For a commit or PR, approve the requested artifact builds first, then review the deployment after those builds succeed. Only the deployment approval lets the callback apply the requested mstage configuration.
+
+When both build legs need review, wait until both appear in the shared Environment before approving them together.
 
 Cloud E2E accepts an optional release-client `tag`; see the
 [suite guide](../../apps/e2e/README.md) for downloaded clients and remaining dev driver builds.
@@ -165,9 +168,11 @@ covers upper layers when the trunk is `main`; every layer needs `Test (conclusio
 Adding the trigger does not retroactively start missing runs for PRs already in a stack.
 
 On ready PRs that change the runner, the Linux x64 Go job enables KVM and
-requires the runner SIGTERM test to execute. It merges that coverage with the
-ordinary Go test profile. Other hosts run the process test when they can
-initialize a native runtime.
+requires the runner SIGTERM test to execute during hardware qualification.
+Other hosts run the process test when they can initialize a native runtime.
+
+Changing only `sdks/python/pyproject.toml` selects the infrastructure checks
+for Linux wheel packaging, including on draft PRs.
 
 Draft PRs defer the Rust, Python, Node and Go SDK coverage matrices, including Go
 vet and golangci-lint, which reuse the Go job's native build. The Lint and Format
@@ -195,23 +200,32 @@ merge groups, weekly runs and manual dispatches retain SDK testing.
 Deferred coverage may remain pending on a draft; it is never replaced by
 an empty upload when coverage-bearing files changed.
 
-Python runs all four supported versions on Linux x64 and the latest on macOS and Linux ARM
+On ready PRs and main pushes, Python runs all four supported versions on Linux x64 and the latest on macOS and Linux ARM
 (six jobs); Node runs all three versions on Linux x64 and the latest on the other platforms
 (five jobs). Weekly and manually dispatched tests exercise every platform/version combination
-and bypass change filters. Combined Rust and CLI coverage runs on all three platforms, including
-non-VM integration tests and Linux guest tests. Linux CI also runs the volume REST lifecycle
+and bypass change filters. Combined Rust and CLI coverage includes non-VM integration tests and Linux guest tests. Linux CI also runs the volume REST lifecycle
 against a real `boxlite serve` process. Codecov requires 90% coverage of changed lines
 and reports total coverage.
+
+### macOS tests in the merge queue
+
+Test resolves the PR number from the queue entry's `gh-readonly-queue/<base>/pr-<number>-<sha>` ref
+and passes its current title to the [shared release classifier](../actions/is-release-pr/action.yml).
+An ordinary entry uses the `linux` platform selection for Rust, Python and Node and skips the Go macOS job.
+Linux x64 and ARM64 follow the usual path filters.
+
+Rust has separate Linux and macOS jobs that share the same test steps. A release entry always runs the macOS job, even when the Rust path filter skips Linux. Python, Node and Go also run on macOS when their paths select them.
+`Test (conclusion)` requires success from the selected release suites. An unreadable PR title or unexpected skip blocks the entry.
+If release PR A enters the queue before ordinary PR B, only A requests macOS, even when B's test commit includes both changes.
 
 The Linux Rust jobs enable unprivileged user namespaces on their disposable runners
 so SSH guest tests can create private user/mount namespaces. This temporarily disables
 Ubuntu's AppArmor user-namespace restriction, as the Nix job does for its jailer.
 Namespace setup failures remain test errors.
 
-`make coverage:bindings:external` runs `make test:unit:scripts` before collecting
-native SDK profiles. The infra job also runs `make test:unit:scripts` whenever
-`tests/scripts/` or a script it drives (`scripts/ci/`, `scripts/test/coverage-bindings.sh`)
-changes. A relative `CARGO_TARGET_DIR` is resolved from the repository
+Locally, `make coverage:bindings:external` runs `make test:unit:scripts` before collecting
+native SDK profiles. In CI the infra job owns those script tests whenever the scripts or native coverage are selected.
+A relative `CARGO_TARGET_DIR` is resolved from the repository
 root once, so Python and Node builds share the report's object directory.
 
 Linux x64 also runs the native KVM hardware tests and adds their profiles before
@@ -236,6 +250,12 @@ that block the target does not exist, nothing runs the suite, and a
 dashboard-only change reaches Codecov with no report — which the patch status
 rejects as a missing report rather than as low coverage. Specs choose their own
 environment with a `// @vitest-environment jsdom` pragma.
+
+`API Tests` exercises the public organization secret list against the Go Secret
+Server and a fresh PostgreSQL database. The job checks Jest's results for both
+the five-field metadata test and the 101-record pagination test. To run the same
+checks locally, set `SECRET_TEST_DATABASE_URL` to a fresh database and run
+`make test:apps:secret-server:secret-list-api`.
 
 `API Tests` also runs the shared CI Listener and standalone host suites, using
 the job's disposable PostgreSQL service through the same `DB_HOST`, `DB_PORT`,
@@ -271,7 +291,54 @@ groups, require `codecov/patch` from the Codecov app in the main ruleset alongsi
 `Test (conclusion)`. Deploy the workflow before enabling that requirement so
 existing documentation-only PRs do not wait for a status they cannot publish.
 
-Go vet and golangci-lint run after Linux x64 Go coverage, reusing its native SDK build.
+### Shared test builds
+
+PRs and merge groups build the inputs for the selected suites once per workflow run.
+
+| Artifact | Built on | Consumed by |
+| --- | --- | --- |
+| Static Linux guest and filesystem tools | Linux x64 or ARM64 | Native runtime builds of the same architecture, including macOS ARM64 |
+| Debug runtime with links resolved | Linux x64 | Linux x64 Go tests, Rust file-copy and REST volume tests |
+| Symbol-adjusted Go test-support archive | Linux x64 when Go is selected | Linux x64 Go coverage and analyzers |
+| CLI and `volumes_rest` nextest archive | Linux x64 when Rust is selected | REST volume lifecycle on a separate runner |
+
+Rust-only changes need the x64 runtime. Go changes build native inputs for Linux x64, Linux ARM64 and macOS ARM64.
+
+Linux ARM64 and macOS ARM64 Go jobs download the same ARM64 guest and build their host runtime and Go archive on the test runner.
+Rerunning either Go job rebuilds those local inputs and reuses the guest artifact.
+
+If the x64 guest fails, both ARM64 hosts can still build and test using the shared ARM64 guest.
+The required Test conclusion includes each producer and test job.
+
+When Rust is selected, the unit matrix and the Linux x64 guest build can start together.
+
+```text
+Path selection ┬─ Rust Tests (Linux x64, Linux ARM64, macOS ARM64) ──────────→ Codecov (rust-unit)
+               └─ Linux x64 guest → Linux x64 runtime → VM file-copy tests → Codecov (rust-unit)
+```
+
+Each Rust job compiles its instrumented tests and uploads its own LCOV report.
+
+Script regressions run once in the infrastructure job.
+
+Each producer owns a target-specific artifact name within the run. A failed consumer downloads the successful producer's artifact, retained for seven days.
+
+After expiry, rerun the producers and consumers together. A new merge-group checkout starts a fresh run.
+
+The guest build used by release packages and the staged runner image retries pinned native downloads up to three times.
+Concurrent builds sharing `BOXLITE_CACHE` verify firmware in separate temporary files before publishing the archive under its SHA-256.
+
+Linux release containers inherit the workflow's download retry settings for npm, pip and uv.
+Go module and Git downloads retry the fetch; extraction, checksums, tests and publication keep their own failure status.
+
+In `build-node.yml`, the Linux x64 build compiles TypeScript once and packs the main npm package.
+Each Node/platform smoke job downloads that build's `dist` and imports it beside the matching native addon.
+After the matrix passes, the packaging job collects the staged npm tarballs for release.
+
+Linux x64 runs each full Go suite once with the default device permissions. It defers the named native metadata, configured-box SSH usage and runner SIGTERM tests to a KVM step.
+That step reuses the Go build, adds its results to the SDK and runner coverage profiles, and restores the original device permissions.
+The SSH usage drain must return an empty batch without starting the box.
+Go vet and golangci-lint then reuse its native SDK build.
 Go module-download caches hash the repository's nested `go.mod` and `go.sum` files;
 there is no root `go.sum`, and the SDK needs its `go.mod` included even without a
 checksum file. The Go build cache is not restored because it cannot detect changes
@@ -280,8 +347,7 @@ Formatting-only jobs disable module caching. Go test jobs initialize
 submodules before Rust cache setup and retain build state for both the root Cargo
 workspace and vendored libkrun. They retain workspace compilation outputs, while
 still invoking `make coverage:go` to rebuild changed code and current Git metadata.
-On Linux x64, a second Go coverage pass enables KVM and exercises nested runtime metadata and the local SSH usage drain. The drain must return an empty batch for a configured Box and leave its PID at zero. Both Go coverage passes contribute to the patch report.
-Finished native libraries are not reused without Cargo's freshness checks.
+The Go job builds its CGO archive with Cargo’s freshness checks.
 The Go lint job retains formatting checks. SDK and API test filters exclude Markdown and select
 the Make recipes they execute; the changes job still parses every Make include with `make -n help`.
 Client drift and VM E2E triggers also exclude Markdown-only changes.
@@ -306,8 +372,8 @@ The job runs `make audit:apps` with Node 22, using the pinned Yarn version witho
 installing dependencies. It applies the same production, high/critical audit as
 [mbuild publication](../../apps/infra/mbuild/README.md#dependency-audit-failures).
 Findings and registry/service failures fail the check and retain their diagnostics.
-Other PRs skip the job before runner allocation; merge groups also skip because
-release PRs complete their preflight before queue admission. Publication retains its
+Every PR runs the shared classifier on a Linux runner. Only a matching PR sets up the audit tools
+and runs the audit. Merge groups skip this job before runner allocation. Publication retains its
 own audit because advisory data can change after the PR check.
 
 After the workflow lands and produces a check run, require `Release dependency audit`
@@ -349,6 +415,8 @@ for example, `gcp-deployer: ${{ vars.GCP_DEPLOYER }}` becomes `${{ inputs.gcp-de
 Composite action manifests have a narrower context set than workflows and cannot reference `vars` directly.
 
 The reusable image workflow carries the promotion source declaration separately through `stage-config-from`.
+
+GitHub Runner rejects YAML anchors in composite action manifests. Keep the pinned-version and latest deployment commands in explicit `run` blocks in the mdeploy action. The mdeploy tests check that both blocks invoke the same command.
 
 The mdeploy tests parse composite-step input expressions against the Runner's supported contexts and check every caller's configuration bindings.
 Run them with `make test:apps:mdeploy`; workflow lint alone does not exercise loading a local action manifest.
@@ -448,6 +516,9 @@ The `analyze` job is a matrix over `actions`, `c-cpp`, `go`, `javascript-typescr
 `rust`. All use `build-mode: none` (source only, no compile) except `go`, whose extractor has to
 observe a real build and therefore uses `autobuild`.
 
+On a cold runner, `Initialize CodeQL` downloads the official Linux x64 gzip bundle to a temporary file before extracting it.
+The log reports download and extraction times separately. Review the CLI version in the `tools` URL when updating the CodeQL Action.
+
 ## Manual component builds
 
 Select one of the six component commands in `mbuild-release.yml`. Go uses the matching C SDK matrix and Runner uses only the Linux x64 C archive. The parent runs the selected component’s checks before publishing it.
@@ -472,6 +543,7 @@ review their independent `stage`/`source_stage` choices and capability checks as
 ## Deploy configuration
 
 The current [deployment runbook](../../apps/infra/docs/deployment.md) owns setup and apply instructions.
+The release callback reads `BACKOFFICE_ADMIN_API_URL` from the deployment GitHub Environment. See [release environment preparation](../../apps/infra/docs/release.md#prepare-the-environment-for-preview-or-apply) for its format and failure policy.
 Stage declarations travel through `BOXLITE_MSTAGE_BOXLITE_APP_CONFIG` on the matching GitHub Environment;
 [setup-infra](../actions/setup-infra/action.yml) restores the ignored `.mstage.config.json` for each job.
 

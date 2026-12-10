@@ -305,11 +305,15 @@ _ensure-kvm:
 
 # Run the ignored hardware tests explicitly and bound a stalled guest with a timeout.
 # Both crates run even when one fails, so one report shows every result.
+VMM_KVM_TESTS_TIMEOUT ?= 600s
+VMM_KVM_SNAPSHOT_TESTS := snapshot::tests::execution::kvm_ snapshot::tests::restore::kvm_
+VMM_LINUX_SNAPSHOT_TESTS := snapshot::tests::restore::kvm_linux_
+
 test\:integration\:vmm\:kvm: _ensure-kvm
 	@cargo test -p boxlite-hypervisor -p boxlite-vmm --lib --no-run
 	@status=0; \
 	timeout 60s cargo test -p boxlite-hypervisor --lib kvm:: -- --ignored --test-threads=1 || status=1; \
-	timeout 60s cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 vm::tests:: tests::kvm:: snapshot::execution_tests::kvm_ || status=1; \
+	timeout $(VMM_KVM_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 vm::tests:: tests::kvm:: $(VMM_KVM_SNAPSHOT_TESTS) --skip $(VMM_LINUX_SNAPSHOT_TESTS) || status=1; \
 	exit $$status
 
 # make vmm:boot produces this kernel by default.
@@ -324,14 +328,19 @@ export VMM_BALLOON_INIT
 VMM_DISK_GROW_INIT ?= $(CURDIR)/target/vmm/boot/disk-grow-init
 export VMM_DISK_GROW_INIT
 
+# Freestanding guest that exercises virtio-blk across pause/export/resume/restore.
+VMM_BLK_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/blk-snapshot-init
+export VMM_BLK_SNAPSHOT_INIT
+
 # Freestanding virtio-mem grow and shrink scenario.
 VMM_HOTPLUG_INIT ?= $(CURDIR)/target/vmm/boot/hotplug-init
 export VMM_HOTPLUG_INIT
 
 $(VMM_BALLOON_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/balloon_init.c
 $(VMM_DISK_GROW_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/disk_grow_init.c
+$(VMM_BLK_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/blk_snapshot_init.c
 $(VMM_HOTPLUG_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/hotplug_init.c
-$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT):
+$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT):
 	@mkdir -p "$(@D)"
 	$(CC) -O2 -nostdlib -static -fno-pie -no-pie -fno-stack-protector -fno-builtin -Wl,--build-id=none "$<" -o "$@"
 
@@ -352,9 +361,9 @@ VMM_BOOT_TESTS_TIMEOUT ?= 900s
 # Boot the real kernel on KVM and the legacy devices, on one and four vCPUs: up to its root-mount
 # panic, up to the panic when a generated init exits, and on a ttyS0 console until a generated
 # init restarts, once through the public Vm::new as the M1 smoke test.
-test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT)
+test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT)
 	@cargo test -p boxlite-vmm --lib --no-run
-	@timeout $(VMM_BOOT_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib boot::tests:: -- --ignored --test-threads=1 --nocapture --skip boot::tests::guest_mounts::
+	@timeout $(VMM_BOOT_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 --nocapture boot::tests:: $(VMM_LINUX_SNAPSHOT_TESTS) --skip boot::tests::guest_mounts::
 
 # Exercise the production guest mount adapter inside a real initramfs guest.
 PHONY_TARGETS += test\:integration\:vmm\:mounts
@@ -841,6 +850,10 @@ _require-secret-test-database:
 test\:apps\:secret-server\:integration: _require-secret-test-database
 	@cd apps/secret-server && GOWORK=off go test -race -count=1 $(SECRET_SERVER_INTEGRATION_PACKAGES) -run '$(SECRET_SERVER_INTEGRATION_TESTS)'
 
+PHONY_TARGETS += test\:apps\:secret-server\:secret-list-api
+test\:apps\:secret-server\:secret-list-api: _ensure-apps-deps
+	@bash apps/secret-server/tests/secret-list-api.sh
+
 PHONY_TARGETS += test\:apps\:secret-server\:credential-api
 test\:apps\:secret-server\:credential-api:
 	@NODE_PATH="$${NODE_PATH:-$(PROJECT_ROOT)/apps/node_modules}" node apps/secret-server/tests/credential-api.cjs
@@ -872,6 +885,13 @@ PHONY_TARGETS += test\:e2e\:serve\:volume
 test\:e2e\:serve\:volume:
 	@echo "🧪 Starting boxlite serve and exercising volume REST CRUD..."
 	@$(MAKE) test:integration:cli FILTER=volume_crud_over_rest
+
+PHONY_TARGETS += build\:test\:rest test\:rest\:archive
+build\:test\:rest:
+	@cargo nextest archive -p boxlite-cli --test volumes_rest --archive-file target/volumes-rest.tar.zst
+
+test\:rest\:archive:
+	@cargo-nextest nextest run --archive-file target/volumes-rest.tar.zst --workspace-remap "$(PROJECT_ROOT)" --profile vm --no-tests=fail -E 'test(=volume_crud_over_rest)'
 
 # Validate acceptance-client invocation without a running cloud or VM.
 test\:e2e\:drivers:
@@ -1015,10 +1035,11 @@ PHONY_TARGETS += test\:integration\:vmm\:m3 test\:integration\:vmm\:m3\:run test
 M2_TEST_SUITES := lifecycle shutdown detach recovery exec_options exec_user run_main_command resize_tty zygote_integration copy snapshot clone_export_import network gvproxy_backend network_spec copy_ownership execution_shutdown
 M3_TEST_SUITES := copy_ownership mount_security secret_substitution security_enforcement network_spec volume_matrix container_cgroup_limits
 ENGINE ?= native
+# Runtime mount scenarios assert the native engine, so they join M3 only under ENGINE=native.
 test\:integration\:vmm\:m2: MATRIX = m2
 test\:integration\:vmm\:m3: MATRIX = m3
 test\:integration\:vmm\:m2 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m2\:list: MATRIX_TEST_SUITES = $(M2_TEST_SUITES)
-test\:integration\:vmm\:m3 test\:integration\:vmm\:m3\:run test\:integration\:vmm\:m3\:list: MATRIX_TEST_SUITES = $(M3_TEST_SUITES)
+test\:integration\:vmm\:m3 test\:integration\:vmm\:m3\:run test\:integration\:vmm\:m3\:list: MATRIX_TEST_SUITES = $(M3_TEST_SUITES) $(if $(filter native,$(ENGINE)),runtime_mounts)
 MATRIX_TEST_ARGS = -p boxlite --features krun,gvproxy,native $(foreach suite,$(MATRIX_TEST_SUITES),--test $(suite)) --run-ignored all --profile vm $(NEXTEST_FILTER)
 
 test\:integration\:vmm\:m2 test\:integration\:vmm\:m3: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)

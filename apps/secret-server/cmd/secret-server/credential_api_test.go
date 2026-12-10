@@ -129,4 +129,104 @@ func TestCredentialAPIIntegration(t *testing.T) {
 			}
 		})
 	}
+	t.Run("mixed and shared Box bindings survive fresh grants and retirement", func(t *testing.T) {
+		testMixedBoxGrants(t, ctx, strings.TrimSuffix(fetchURL, "/internal/v1/secrets/fetch"), endpoint, pool)
+	})
+
+}
+
+// Verify that the IDs returned by the write role go through the production
+// credential API and fetch role before and after private records are retired.
+func testMixedBoxGrants(t *testing.T, ctx context.Context, server, issuer string, pool *pgxpool.Pool) {
+	const org = "11111111-1111-1111-1111-111111111111"
+	const foreign = "99999999-9999-4999-8999-999999999999"
+	const a, b = "BoxMixed0001", "BoxMixed0002"
+	call := func(method, url string, payload any, headers map[string]string, status int, result any) {
+		t.Helper()
+		var body io.Reader
+		if payload != nil {
+			wire, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = bytes.NewReader(wire)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Fatalf("%s %s: got %d, want %d", method, req.URL.Path, resp.StatusCode, status)
+		}
+		if result != nil {
+			if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write := map[string]string{"Authorization": "Bearer " + os.Getenv("SECRET_SERVER_DEV_TOKEN")}
+	secret := func(name string) map[string]any {
+		return map[string]any{"name": name, "value": "value-" + name, "hosts": []string{name + ".example.com"},
+			"headers": map[string]string{"X-Key": "{value}"}, "placeholder": "placeholder-" + name}
+	}
+	orgPath := func(id string) string { return server + "/internal/v1/organizations/" + id + "/secrets" }
+	boxPath := server + "/internal/v1/boxes/" + a + "/secrets"
+	var created struct{ ID string }
+	call("POST", orgPath(org), map[string]any{"created_by": "owner", "secret": secret("shared")}, write, 201, &created)
+	query := map[string]any{"names": []string{"shared"}}
+	call("POST", orgPath(foreign)+"/resolve", query, write, 404, nil)
+	var resolved struct{ Secrets []struct{ ID string } }
+	call("POST", orgPath(org)+"/resolve", query, write, 200, &resolved)
+	if len(resolved.Secrets) != 1 || resolved.Secrets[0].ID != created.ID || created.ID == "" {
+		t.Fatal("shared resolution changed identity")
+	}
+	var stored struct {
+		Secrets []struct {
+			ID string `json:"secret_id"`
+		}
+	}
+	call("POST", boxPath, map[string]any{"org_id": org, "created_by": "owner", "secrets": []any{secret("private")}}, write, 201, &stored)
+	if len(stored.Secrets) != 1 || stored.Secrets[0].ID == "" {
+		t.Fatal("missing private mapping")
+	}
+	fetchValues := func(box string, ids, names []string) {
+		t.Helper()
+		var issued struct{ Token string }
+		call("POST", issuer+"/__test/issue", map[string]any{"runnerId": "runner-a", "boxId": box, "organizationId": org, "secretIds": ids}, nil, 200, &issued)
+		var fetched struct {
+			BoxID   string `json:"box_id"`
+			Secrets []struct{ Name, Value string }
+		}
+		call("POST", server+"/internal/v1/secrets/fetch", map[string]string{"credential": issued.Token}, map[string]string{attest.DevHeader: "runner-a"}, 200, &fetched)
+		if fetched.BoxID != box || len(fetched.Secrets) != len(names) {
+			t.Fatal("incorrect fetch binding")
+		}
+		for i, name := range names {
+			if fetched.Secrets[i].Name != name || fetched.Secrets[i].Value != "value-"+name {
+				t.Fatal("incorrect fetched secret")
+			}
+		}
+	}
+	mixed := []string{stored.Secrets[0].ID, resolved.Secrets[0].ID}
+	shared := mixed[1:]
+	fetchValues(a, mixed, []string{"private", "shared"})
+	fetchValues(b, shared, []string{"shared"})
+	fetchValues(a, mixed, []string{"private", "shared"})
+	write["X-Boxlite-Organization-Id"] = org
+	call("DELETE", boxPath, nil, write, 204, nil)
+	call("DELETE", boxPath, nil, write, 204, nil)
+	var count int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM secret WHERE box_id=$1 AND scope='box'", a).Scan(&count); err != nil || count != 0 {
+		t.Fatal("private record remained after retirement", err)
+	}
+	fetchValues(b, shared, []string{"shared"})
 }

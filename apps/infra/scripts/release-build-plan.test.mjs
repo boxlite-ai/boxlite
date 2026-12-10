@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { load } from 'js-yaml'
+import { cacheKey } from '../../../.github/actions/release-build-cache/record.mjs'
 import { buildKey, planBuilds } from './release-build-plan.mjs'
 
 const sha = '1'.repeat(40)
@@ -9,14 +10,14 @@ const receipt = '2'.repeat(64)
 const manifest = '3'.repeat(64)
 const key = buildKey('v1.2.3', sha, 10)
 const workflow = load(readFileSync(new URL('../../../.github/workflows/mbuild-release.yml', import.meta.url)))
-const receiptStep = workflow.jobs.publish.steps.find(step => step.name?.includes('steps.saved.outputs.key')).name
+const receiptStep = workflow.jobs.publish.steps.find(step => step.name?.includes('steps.saved.outputs.record')).name
 
 function producer(unit, attempt, check, published = '') {
-  const source = [key, unit, attempt, check, receipt, published].join('.')
+  const source = JSON.stringify({ scope: key, unit, attempt, check: String(check), receipt, manifest: published })
   return {
     name: unit, run_attempt: attempt, check_run_url: 'https://api.github.com/repos/boxlite-ai/boxlite/check-runs/' + check,
     conclusion: 'success',
-    steps: [{ name: receiptStep.replace('${{ steps.saved.outputs.key }}', source), conclusion: 'success' }],
+    steps: [{ name: receiptStep.replace('${{ steps.saved.outputs.record }}', source), conclusion: 'success' }],
   }
 }
 const select = (jobs, options) => planBuilds({ key, attempt: 4, jobs, ...options }).sources
@@ -24,7 +25,8 @@ const select = (jobs, options) => planBuilds({ key, attempt: 4, jobs, ...options
 test('resolve uses the completed producer receipt even after GitHub removes all previous artifacts', () => {
   const job = producer('wheels-ubuntu-latest', 1, 123)
   const previousHit = { ...job, run_attempt: 2, steps: [{ name: 'Save release build cache', conclusion: 'skipped' }] }
-  assert.equal(select([previousHit, job])[job.name], [key, job.name, 1, 123, receipt, ''].join('.'))
+  const keyFor = job => cacheKey(job.steps[0].name.slice('Build cache receipt '.length))
+  assert.deepEqual(select([previousHit, job])[job.name], { key: keyFor(job), receipt, manifest: '' })
   for (const wrongKey of [buildKey('v1.2.4', sha, 10), buildKey('v1.2.3', 'a'.repeat(40), 10), buildKey('v1.2.3', sha, 11)])
     assert.deepEqual(select([job], { key: wrongKey }), {})
   assert.deepEqual(select([{ ...job, check_run_url: 'checks/124' }]), {})
@@ -34,7 +36,7 @@ test('resolve uses the completed producer receipt even after GitHub removes all 
     assert.deepEqual(select([job, { ...previousHit, conclusion }]), {})
   assert.deepEqual(select([job, { ...previousHit, steps: [] }]), {}, 'unknown later output invalidates the old receipt')
   const rebuilt = producer(job.name, 3, 456)
-  assert.equal(select([rebuilt, previousHit, job])[job.name], [key, job.name, 3, 456, receipt, ''].join('.'))
+  assert.equal(select([rebuilt, previousHit, job])[job.name].key, keyFor(rebuilt))
 })
 
 test('only well-formed GHCR receipt digests reach publisher jobs', () => {

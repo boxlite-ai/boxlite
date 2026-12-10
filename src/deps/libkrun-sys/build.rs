@@ -82,19 +82,59 @@ impl Fetcher {
         tarball_path: &Path,
         extract_dir: &Path,
     ) -> io::Result<()> {
-        if !tarball_path.exists() {
-            Self::download(url, tarball_path)?;
+        let shared = env::var_os("BOXLITE_CACHE")
+            .filter(|root| !root.is_empty())
+            .map(|root| PathBuf::from(root).join("firmware").join(sha256));
+        let archive = shared.as_deref().unwrap_or(tarball_path);
+        if archive.try_exists()? {
+            if let Err(error) = Self::verify_sha256(archive, sha256) {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    fs::remove_file(archive)?;
+                }
+                return Err(error);
+            }
+        } else {
+            if let Some(parent) = archive.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let partial = Self::reserve_partial(archive)?;
+            let result = Self::download(url, &partial)
+                .and_then(|()| Self::verify_sha256(&partial, sha256))
+                .and_then(|()| fs::rename(&partial, archive));
+            if result.is_err() {
+                let _ = fs::remove_file(&partial);
+            }
+            result?;
         }
-        Self::verify_sha256(tarball_path, sha256)?;
-        Self::extract_tarball(tarball_path, extract_dir)
+        Self::extract_tarball(archive, extract_dir)
+    }
+
+    fn reserve_partial(archive: &Path) -> io::Result<PathBuf> {
+        // PID namespaces can assign the same PID to writers sharing a cache.
+        let mut attempt = 0_u64;
+        loop {
+            let path = archive.with_extension(format!("part.{}.{attempt}", std::process::id()));
+            match fs::File::create_new(&path) {
+                Ok(_) => return Ok(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Downloads a file from URL to the specified path.
     fn download(url: &str, dest: &Path) -> io::Result<()> {
         println!("cargo:warning=Downloading {}...", url);
 
-        let output = Command::new("curl")
-            .args(["-fsSL", "-o", dest.to_str().unwrap(), url])
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                include_str!("download-archive.sh"),
+                "download-archive",
+                url,
+            ])
+            .arg(dest)
+            .arg("curl")
             .output()?;
 
         if !output.status.success() {
@@ -109,13 +149,16 @@ impl Fetcher {
 
     /// Verifies SHA256 checksum of a file.
     fn verify_sha256(file: &Path, expected: &str) -> io::Result<()> {
-        let (cmd, args): (&str, Vec<&str>) = if cfg!(target_os = "linux") {
-            ("sha256sum", vec![file.to_str().unwrap()])
+        let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "linux") {
+            ("sha256sum", &[])
         } else {
-            ("shasum", vec!["-a", "256", file.to_str().unwrap()])
+            ("shasum", &["-a", "256"])
         };
 
-        let output = Command::new(cmd).args(&args).output()?;
+        let output = Command::new(cmd)
+            .args(args)
+            .stdin(fs::File::open(file)?)
+            .output()?;
 
         if !output.status.success() {
             return Err(io::Error::other(format!("{} failed", cmd)));
@@ -143,12 +186,10 @@ impl Fetcher {
         fs::create_dir_all(dest)?;
 
         let status = Command::new("tar")
-            .args([
-                "-xzf",
-                tarball.to_str().unwrap(),
-                "-C",
-                dest.to_str().unwrap(),
-            ])
+            .arg("-xzf")
+            .arg(tarball)
+            .arg("-C")
+            .arg(dest)
             .status()?;
 
         if !status.success() {

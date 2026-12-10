@@ -21,7 +21,7 @@ test('the exact Runner ID extracts alongside the checksum consumer', () => {
 })
 
 test('runtime packaging downloads every platform member and excludes aggregate output', () => {
-  const step = workflow('build-runtime').jobs.package.steps.find(step => step.with?.pattern)
+  const step = workflow('package-runtime').jobs.package.steps.find(step => step.with?.pattern)
   const input = step.with.pattern
   let pattern = input
   if (input.startsWith('${{')) {

@@ -10,10 +10,7 @@ on:
         required: true
         default: publish
         type: choice
-        options: [publish, publish-runtime, publish-wheels, publish-node, publish-c, publish-go, publish-runner, repair-runtime, repair-wheels, repair-node, repair-c]
-      candidate-id:
-        description: 'For repair, the Actions artifact ID of the dev-accepted release candidate'
-        type: string
+        options: [publish, publish-runtime, publish-wheels, publish-node, publish-c, publish-go, publish-runner, repair-runtime, repair-wheels, repair-node, repair-c, repair-go]
       tag:
         description: 'Stable tag on main, required for publication'
         type: string
@@ -72,7 +69,6 @@ jobs:
         env:
           COMMAND: ${{ inputs.command }}
           BUILD_ONLY: ${{ inputs['build-only'] }}
-          CANDIDATE: ${{ inputs['candidate-id'] }}
           SOURCE: ${{ inputs['source-ref'] }}
         run: node apps/infra/scripts/release-selection.mjs
 
@@ -149,6 +145,9 @@ jobs:
           [[ "$TAG" == "v$version" ]] || { echo 'Tag differs from workspace version' >&2; exit 1; }
           if [[ "$COMMAND" != publish ]]; then
             release=$(gh release view "$TAG" --json databaseId,isDraft)
+            if [[ "$COMMAND" == repair-* ]]; then
+              jq -e '(.isDraft | not)' <<< "$release" >/dev/null || { echo 'Repair requires a public Release' >&2; exit 1; }
+            fi
             jq -r '"id=\(.databaseId)\npublic=\(.isDraft | not)"' <<< "$release" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -210,6 +209,7 @@ jobs:
       id-token: write
       attestations: write
     with:
+      spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       tag: ${{ inputs.tag }}
@@ -219,6 +219,7 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
     uses: ./.github/workflows/build-wheels.yml
     with:
+      spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -227,6 +228,7 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
     uses: ./.github/workflows/build-node.yml
     with:
+      spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -235,6 +237,7 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
     uses: ./.github/workflows/build-c.yml
     with:
+      spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       full_release: ${{ needs.resolve.outputs.mode == 'release' }}
@@ -247,6 +250,79 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/build-go.yml
+    with:
+      spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  build-runtime-other:
+    needs: resolve
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    uses: ./.github/workflows/build-runtime.yml
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      spec_platform: except-linux-x64
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      ref: ${{ needs.resolve.outputs.sha }}
+      tag: ${{ inputs.tag }}
+
+  build-wheels-other:
+    needs: resolve
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    uses: ./.github/workflows/build-wheels.yml
+    with:
+      spec_platform: except-linux-x64
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  build-node-other:
+    needs: resolve
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    uses: ./.github/workflows/build-node.yml
+    with:
+      spec_platform: except-linux-x64
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  build-c-other:
+    needs: resolve
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    uses: ./.github/workflows/build-c.yml
+    with:
+      spec_platform: except-linux-x64
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      ref: ${{ needs.resolve.outputs.sha }}
+      full_release: ${{ needs.resolve.outputs.mode == 'release' }}
+
+  build-go-other:
+    needs: [resolve, build-c-other]
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/build-go.yml
+    with:
+      spec_platform: except-linux-x64
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  package-runtime:
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    needs: [resolve, build-runtime, build-runtime-other]
+    uses: ./.github/workflows/package-runtime.yml
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+      tag: ${{ inputs.tag }}
+
+  package-node:
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    needs: [resolve, build-node, build-node-other]
+    uses: ./.github/workflows/package-node.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -283,12 +359,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
-        if: >-
-          fromJSON(needs.resolve.outputs.build_plan || '{}').attempt == github.run_attempt &&
-          fromJSON(needs.resolve.outputs.build_plan || '{}').sources[format('ghcr-{0}', matrix.artifact)] != ''
-        with:
-          version: 1.3.6
       - name: Restore release build cache
         id: cache
         if: needs.resolve.outputs.build_plan != ''
@@ -353,8 +423,8 @@ jobs:
           plan: ${{ needs.resolve.outputs.build_plan }}
           manifest: ${{ steps.built.outputs.manifest }}
 
-      - name: Build cache receipt ${{ steps.saved.outputs.key }}
-        if: steps.saved.outputs.key != ''
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
         run: echo 'Recorded build output digests for whole-run retries.'
 
       - name: Report
@@ -413,9 +483,6 @@ jobs:
           sparse-checkout: .github/actions/release-build-cache
           persist-credentials: false
 
-      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
-        with:
-          version: 1.3.6
       - name: Restore release build cache
         id: cache
         if: needs.resolve.outputs.build_plan != ''
@@ -427,6 +494,10 @@ jobs:
           registry-ref: ghcr.io/${{ github.repository }}/runner:${{ inputs.tag }}-${{ needs.resolve.outputs.sha }}
           dependency: boxlite-runner-${{ inputs.tag }}-linux-amd64.tar.gz
 
+      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+        if: steps.cache.outputs.hit != 'true'
+        with:
+          version: 1.3.6
       - name: Push the exact Runner archive
         if: steps.cache.outputs.hit != 'true'
         id: built
@@ -491,12 +562,12 @@ jobs:
           dependency: boxlite-runner-${{ inputs.tag }}-linux-amd64.tar.gz
           manifest: ${{ steps.built.outputs.manifest }}
 
-      - name: Build cache receipt ${{ steps.saved.outputs.key }}
-        if: steps.saved.outputs.key != ''
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
         run: echo 'Recorded build output digests for whole-run retries.'
 
   draft-runtime:
-    needs: [resolve, build-runtime]
+    needs: [resolve, package-runtime]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
@@ -507,7 +578,7 @@ jobs:
       group: runtime-distribution
 
   draft-wheels:
-    needs: [resolve, build-wheels]
+    needs: [resolve, build-wheels, build-wheels-other]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
@@ -518,7 +589,7 @@ jobs:
       group: wheels-
 
   draft-node:
-    needs: [resolve, build-node]
+    needs: [resolve, package-node]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
@@ -529,7 +600,7 @@ jobs:
       group: node-packages
 
   draft-c:
-    needs: [resolve, build-c]
+    needs: [resolve, build-c, build-c-other]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
@@ -643,21 +714,33 @@ jobs:
     permissions:
       contents: read
       actions: read
+      deployments: read
+    outputs:
+      binding: ${{ steps.request.outputs.binding }}
+    env: &waiver-subject
+      TAG: ${{ inputs.tag }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      CANDIDATE: ${{ needs.dev.outputs.candidate_id }}
+      DIGEST: ${{ needs.dev.outputs.candidate_digest }}
+      PINS: ${{ needs.dev.outputs.registry_digests }}
+      FAILURE_JOB_ID: ${{ needs.dev.outputs.failure_job_id }}
+      EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
+      DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Bind this attempt and freeze prior waiver reviews
+        id: request
+        run: node apps/infra/scripts/release-e2e-override.mjs request
       - name: Notify release reviewers of failed tests
         continue-on-error: true
         env:
-          TAG: ${{ inputs.tag }}
-          EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
-          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: node apps/infra/scripts/release-pipeline.mjs override-request
 
   e2e-override:
-    name: Review failed dev E2E
+    name: Review failed dev E2E · ${{ inputs.tag }} · attempt ${{ github.run_attempt }}
     needs: [resolve, dev, request-e2e-override]
     if: github.ref == 'refs/heads/main' && needs.request-e2e-override.result == 'success'
     environment: release-e2e-override
@@ -665,6 +748,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      deployments: read
+    env: *waiver-subject
     outputs:
       attempt: ${{ steps.grant.outputs.attempt }}
     steps:
@@ -678,13 +763,7 @@ jobs:
           path: e2e-evidence
       - name: Verify the failed candidate and record its review
         env:
-          TAG: ${{ inputs.tag }}
-          SHA: ${{ needs.resolve.outputs.sha }}
-          CANDIDATE: ${{ needs.dev.outputs.candidate_id }}
-          DIGEST: ${{ needs.dev.outputs.candidate_digest }}
-          PINS: ${{ needs.dev.outputs.registry_digests }}
-          EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
-          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+          WAIVER_REQUEST: ${{ needs.request-e2e-override.outputs.binding }}
         run: node apps/infra/scripts/release-e2e-override.mjs
       - uses: actions/upload-artifact@v4
         with:
@@ -698,43 +777,63 @@ jobs:
         run: echo "attempt=$DEPLOYMENT_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   accepted-candidate:
-    name: Locate the previously accepted candidate
+    name: Recover component from the public Release
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'repair' }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'repair' && needs.resolve.outputs.group != '' }}
+    concurrency:
+      group: mbuild-release-assets-${{ inputs.tag }}
+      queue: max
     runs-on: ubuntu-latest
     permissions:
+      contents: write
       actions: read
-      contents: read
     outputs:
-      id: ${{ steps.receipt.outputs.id }}
-      run: ${{ steps.receipt.outputs.run }}
-      digest: ${{ steps.receipt.outputs.digest }}
+      id: ${{ steps.upload.outputs.artifact-id }}
+      run: ${{ github.run_id }}
+      digest: ${{ steps.repair.outputs.digest }}
     steps:
-      - id: receipt
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check out tagged package definitions
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: release-source
+          sparse-checkout: |
+            .github
+            sdks/python
+          persist-credentials: false
+      - name: Read the tagged wheel build identifiers
+        if: inputs.command == 'repair-wheels'
+        run: bash scripts/release/wheel-identifiers.sh release-source > "$RUNNER_TEMP/release-wheel-identifiers"
+      - name: Recover release files and restore missing attachments
+        id: repair
         env:
-          ID: ${{ inputs['candidate-id'] }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          COMPONENT_GROUP: ${{ needs.resolve.outputs.group }}
+          WHEEL_IDENTIFIERS: ${{ runner.temp }}/release-wheel-identifiers
         run: |
           set -euo pipefail
-          [[ "$ID" =~ ^[1-9][0-9]*$ ]]
-          api="repos/$GITHUB_REPOSITORY/actions"
-          run=$(gh api "$api/artifacts/$ID" --jq 'select(.expired == false and (.name | test("^release-candidate-[0-9]+$"))) | .workflow_run.id')
-          [[ "$run" =~ ^[1-9][0-9]*$ ]]
-          gh api "$api/runs/$run" | jq -e '.path == ".github/workflows/mbuild-release.yml" and .head_branch == "main" and .event == "workflow_dispatch"' >/dev/null
-          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "dev-accepted-$ID" --dir "$RUNNER_TEMP/accepted"
-          digest=$(jq -er --arg tag "$TAG" --arg sha "$SHA" --argjson id "$ID" --argjson run "$run" '
-            select(.tag == $tag and .sha == $sha and .candidate == $id and .run == $run)
-            | .digest | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/accepted/acceptance.json")
-          printf 'id=%s\nrun=%s\ndigest=%s\n' "$ID" "$run" "$digest" >> "$GITHUB_OUTPUT"
+          digest=$(node apps/infra/scripts/release-candidate.mjs repair)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: ${{ inputs.command }}-${{ github.run_attempt }}
+          path: candidate/
+          compression-level: 0
+          if-no-files-found: error
 
   attach:
     concurrency:
       group: mbuild-release-assets-${{ inputs.tag }}
       queue: max
     name: Attach verified release files
-    needs: [resolve, distribution, build-go, dev, e2e-override, accepted-candidate]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' || (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) && needs.distribution.result == 'success' && needs.build-go.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
+    needs: [resolve, distribution, build-go, build-go-other, dev, e2e-override, accepted-candidate]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' || (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) && needs.distribution.result == 'success' && needs.build-go.result == 'success' && needs.build-go-other.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
     outputs:
       candidate: ${{ needs.distribution.outputs.candidate_id || needs.accepted-candidate.outputs.id }}
       digest: ${{ needs.distribution.outputs.digest || needs.accepted-candidate.outputs.digest }}
@@ -790,6 +889,7 @@ jobs:
           overwrite: true
           if-no-files-found: error
       - name: Verify selected release attachments
+        if: needs.resolve.outputs.mode != 'repair'
         env:
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
@@ -805,7 +905,7 @@ jobs:
     if: >-
       ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["publish","publish-node","repair-node"]'), inputs.command) &&
       !cancelled() && needs.attach.result == 'success' }}
-    name: Publish verified npm packages
+    name: Publish npm packages
     needs: [resolve, attach]
     runs-on: ubuntu-latest
     permissions:
@@ -834,34 +934,23 @@ jobs:
           set -euo pipefail
           cd "$RELEASE_ASSET_DIR"
           missing_files=()
-          missing_packages=()
-          missing_integrities=()
           for file in boxlite-ai-boxlite-*-"${TAG#v}.tgz" "boxlite-ai-boxlite-${TAG#v}.tgz"; do
             name=$(tar -xOzf "$file" package/package.json | jq -er .name)
             version=$(tar -xOzf "$file" package/package.json | jq -er .version)
-            [[ "$name" == @boxlite-ai/boxlite* && "$version" == "${TAG#v}" ]]
-            integrity="sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
+            expected=${file#boxlite-ai-}
+            expected=${expected%-"${TAG#v}".tgz}
+            [[ "$name" == "@boxlite-ai/$expected" && "$version" == "${TAG#v}" ]]
             package="$name@$version"
-            if existing=$(npm view "$package" dist.integrity --json 2> "$RUNNER_TEMP/npm-view.log"); then
-              if [[ "$(jq -r . <<< "$existing")" != "$integrity" ]]; then
-                echo "Conflicting npm integrity for $package" >&2
-                exit 1
-              fi
-            else
-              grep -q E404 "$RUNNER_TEMP/npm-view.log" || { cat "$RUNNER_TEMP/npm-view.log" >&2; exit 1; }
-              missing_files+=("$file")
-              missing_packages+=("$package")
-              missing_integrities+=("$integrity")
+            if npm view "$package" version dist.integrity --json > "$RUNNER_TEMP/npm-version.json" 2> "$RUNNER_TEMP/npm-view.log"; then
+              bash "$GITHUB_WORKSPACE/scripts/release/external-publication.sh" npm "$file" "$package" "$RUNNER_TEMP/npm-version.json"
+              continue
             fi
+            grep -q E404 "$RUNNER_TEMP/npm-view.log" || { cat "$RUNNER_TEMP/npm-view.log" >&2; exit 1; }
+            missing_files+=("$file")
           done
 
-          for i in "${!missing_files[@]}"; do
-            npm publish "./${missing_files[i]}" --access public --provenance
-            published=$(npm view "${missing_packages[i]}" dist.integrity)
-            if [[ "$published" != "${missing_integrities[i]}" ]]; then
-              echo "Uploaded npm integrity differs for ${missing_packages[i]}" >&2
-              exit 1
-            fi
+          for index in "${!missing_files[@]}"; do
+            npm publish "./${missing_files[$index]}" --access public --provenance
           done
 
   pypi:
@@ -891,22 +980,17 @@ jobs:
           tag: ${{ inputs.tag }}
           sha: ${{ needs.resolve.outputs.sha }}
       - name: Select accepted wheels
-        run: mkdir dist && cp "$RELEASE_ASSET_DIR"/*.whl dist/
-
-      - name: Check existing PyPI wheels before uploading
+        id: wheels
         env:
           TAG: ${{ inputs.tag }}
-        run: bash scripts/release/verify-pypi-wheels.sh before
+        run: bash "$GITHUB_WORKSPACE/scripts/release/external-publication.sh" wheels
 
       - name: Publish to PyPI
+        if: steps.wheels.outputs.has_missing == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
           skip-existing: true
-      - name: Verify PyPI recorded the accepted wheel hashes
-        env:
-          TAG: ${{ inputs.tag }}
-        run: bash scripts/release/verify-pypi-wheels.sh after
 
   tag-go-module:
     concurrency:
@@ -915,7 +999,8 @@ jobs:
     if: >-
       ${{ github.ref == 'refs/heads/main' && !cancelled() &&
       ((inputs.command == 'publish' && needs.finalize.result == 'success') ||
-      (inputs.command == 'publish-go' && !inputs['build-only'] && needs.build-go.result == 'success')) }}
+      (inputs.command == 'publish-go' && !inputs['build-only'] && needs.build-go.result == 'success') ||
+      (inputs.command == 'repair-go' && needs.resolve.outputs.public_release == 'true')) }}
     name: Tag Go Module
     needs: [resolve, finalize, build-go]
     runs-on: ubuntu-latest
@@ -927,15 +1012,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify public C SDK downloads
-        env:
-          TAG: ${{ inputs.tag }}
-          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
-        run: node apps/infra/scripts/release-candidate.mjs verify-public-c
-
       - name: Create Go module tag
         shell: bash
         env:
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
           C_SHA: ${{ needs.resolve.outputs.sha }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
@@ -943,25 +1023,27 @@ jobs:
           product_ref="refs/tags/$RELEASE_TAG"
           go_ref="refs/tags/sdks/go/$RELEASE_TAG"
 
-          # Fetch the current remote ref because the tag could have moved during the matrix.
-          git fetch --no-tags origin "$product_ref"
-          if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$C_SHA" ]]; then
-            echo "Product tag $RELEASE_TAG moved during Go release tests" >&2
-            exit 1
-          fi
-
           if git ls-remote --exit-code --refs origin "$go_ref" >/dev/null; then
-            git fetch --no-tags origin "$go_ref"
-            if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$C_SHA" ]]; then
-              echo "Go tag $go_ref points to a different commit" >&2
-              exit 1
+            if git fetch --no-tags origin "$go_ref" && actual=$(git rev-parse --verify 'FETCH_HEAD^{commit}'); then
+              if [[ "$actual" != "$C_SHA" ]]; then
+                printf -- '- Skipped %s (different commit). Release %s, existing tag %s.\n' "$go_ref" "$C_SHA" "$actual" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            else
+              printf -- '- Skipped %s (already exists); could not compare commit SHAs.\n' "$go_ref" >> "$GITHUB_STEP_SUMMARY"
             fi
-            echo "Go tag $go_ref already points to $C_SHA"
             exit 0
           else
             status=$?
             # ls-remote uses 2 for an absent ref. A transport error is not absence.
             if [[ "$status" != 2 ]]; then exit "$status"; fi
+          fi
+
+          TAG="$RELEASE_TAG" node apps/infra/scripts/release-candidate.mjs verify-public-c
+          # Downloads can take several minutes. Check the current product commit just before tagging.
+          git fetch --no-tags origin "$product_ref"
+          if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$C_SHA" ]]; then
+            echo "Product tag $RELEASE_TAG moved before Go module publication" >&2
+            exit 1
           fi
 
           git push origin "$C_SHA:$go_ref"
@@ -973,17 +1055,25 @@ jobs:
     if: >-
       ${{ github.ref == 'refs/heads/main' && !cancelled() &&
       ((inputs.command == 'publish' && needs.finalize.result == 'success') ||
-      (inputs.command == 'publish-runtime' && needs.resolve.outputs.public_release == 'true' && needs.attach.result == 'success')) }}
+      (contains(fromJSON('["publish-runtime","repair-runtime"]'), inputs.command) && needs.resolve.outputs.public_release == 'true' && needs.attach.result == 'success')) }}
     name: Publish to crates.io
     needs: [resolve, finalize, attach]
     runs-on: ubuntu-latest
     env:
       BOXLITE_DEPS_STUB: "1"
+      RELEASE_TAG: ${{ inputs.tag }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: scripts/release
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
 
@@ -996,23 +1086,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          publish_crate() {
-            local crate="$1"
-            shift
-            local extra_args="$*"
-            echo "::group::Publishing $crate"
-            if cargo publish -p "$crate" $extra_args 2>&1 | tee /tmp/publish-"$crate".log; then
-              echo "$crate published successfully"
-            else
-              if grep -q "already uploaded" /tmp/publish-"$crate".log; then
-                echo "$crate already on crates.io, skipping"
-              else
-                echo "::error::Failed to publish $crate"
-                exit 1
-              fi
-            fi
-            echo "::endgroup::"
-          }
+          publish_crate() { bash .release-ci/scripts/release/external-publication.sh crate "$@"; }
 
           # Pure-Rust crate verifies normally
           publish_crate boxlite-shared
@@ -1039,20 +1113,7 @@ jobs:
       - name: Publish boxlite (Tier 2)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -euo pipefail
-          echo "::group::Publishing boxlite"
-          if cargo publish -p boxlite --no-verify 2>&1 | tee /tmp/publish-boxlite.log; then
-            echo "boxlite published successfully"
-          else
-            if grep -q "already uploaded" /tmp/publish-boxlite.log; then
-              echo "boxlite already on crates.io, skipping"
-            else
-              echo "::error::Failed to publish boxlite"
-              exit 1
-            fi
-          fi
-          echo "::endgroup::"
+        run: bash .release-ci/scripts/release/external-publication.sh crate boxlite --no-verify
 
       - name: Wait for boxlite indexing
         run: sleep 60
@@ -1063,20 +1124,7 @@ jobs:
       - name: Publish boxlite-cli (Tier 3)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -euo pipefail
-          echo "::group::Publishing boxlite-cli"
-          if cargo publish -p boxlite-cli --no-verify 2>&1 | tee /tmp/publish-boxlite-cli.log; then
-            echo "boxlite-cli published successfully"
-          else
-            if grep -q "already uploaded" /tmp/publish-boxlite-cli.log; then
-              echo "boxlite-cli already on crates.io, skipping"
-            else
-              echo "::error::Failed to publish boxlite-cli"
-              exit 1
-            fi
-          fi
-          echo "::endgroup::"
+        run: bash .release-ci/scripts/release/external-publication.sh crate boxlite-cli --no-verify
 
   finalize:
     concurrency:
@@ -1136,7 +1184,7 @@ jobs:
 
   report:
     name: Report release failure
-    needs: [resolve, build-runtime, build-wheels, build-node, build-c, build-go, build-runner-binary, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
+    needs: [resolve, build-runtime, build-runtime-other, build-wheels, build-wheels-other, build-node, build-node-other, build-c, build-c-other, build-go, build-go-other, build-runner-binary, package-runtime, package-node, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
     if: ${{ always() && !inputs['build-only'] && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       contents: read

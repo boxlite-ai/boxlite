@@ -214,6 +214,15 @@ test('null release responses are classified as malformed API data', async () => 
   await assert.rejects(h.client.waitForAssets(), /Malformed GitHub JSON/)
 })
 
+test('the failure notification identifies the failed packaging job', () => {
+  for (const name of ['package-runtime', 'package-node']) {
+    const results = { resolve: { result: 'success' }, [name]: { result: 'failure' }, distribution: { result: 'skipped' } }
+    const { phase, payload } = releaseReport({ repo, tag, runId: '10', results })
+    assert.equal(phase, name)
+    assert.match(payload.text, /failure/)
+  }
+})
+
 test('Slack payloads are JSON, while HTTP and transport failures do not expose webhook secrets', async () => {
   const payload = releaseReport({ repo, tag, runId: '10', results: {} }).payload
   await sendSlack(webhook, payload, async (url, init) => {
@@ -324,14 +333,18 @@ test('asset preflight rejects an invalid webhook before reading GitHub and works
 
 test('release webhook links the failed attempt and its approval with a candidate-specific instruction', t => {
   const cli = cliHarness(t)
-  const request = cli('override-request', { EVIDENCE_ID: '809', DEPLOYMENT_ATTEMPT: '2' })
+  const request = cli('override-request', { EVIDENCE_ID: '809', DEPLOYMENT_ATTEMPT: '2', FAILURE_JOB_ID: '91' })
   assert.equal(request.status, 0, request.stderr)
   const notice = request.requests.find(r => r.url === webhook).body
-  assert.match(JSON.stringify(notice), /waive 809/)
+  assert.match(JSON.stringify(notice), /artifacts\/809/)
   assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.text.text), ['View failed E2E logs', 'Review E2E waiver'])
   const run = 'https://github.com/' + repo + '/actions/runs/10'
-  assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.url), [run + '/attempts/2', run])
-  assert.match(request.summary, /waive 809 <reason>/)
+  assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.url), [run + '/job/91', run])
+  assert.match(request.summary, /Review deployments → release-e2e-override, enter your reason/)
+  const waived = cli('report', { RELEASE_RESULTS: JSON.stringify({
+    dev: { result: 'success', outputs: { e2e_result: 'failure' } }, 'e2e-override': { result: 'success' },
+  }) })
+  assert.match(waived.summary, /dev E2E 失败，已人工豁免/)
   const rejected = cli('report', { RELEASE_RESULTS: JSON.stringify({
     dev: { result: 'success', outputs: { e2e_result: 'failure' } }, 'e2e-override': { result: 'failure' },
   }) })

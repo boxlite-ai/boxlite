@@ -27,9 +27,14 @@ import { RunnerEvents } from '../../box/constants/runner-events'
 import { NotificationEmitter } from './notification-emitter.abstract'
 import { UserService } from '../../user/user.service'
 
+// The API's HTTP server also carries the exec attach upgrade, whose handshake
+// waits for the Box and the runner. engine.io ends any upgrade outside its own
+// path that has written nothing after one second, so that cleanup stays off;
+// `main.ts` closes upgrades nobody handles.
 @WebSocketGateway({
   path: '/api/socket.io/',
   transports: ['websocket'],
+  destroyUpgrade: false,
 })
 export class NotificationGateway extends NotificationEmitter implements OnGatewayInit, OnModuleInit {
   private readonly logger = new Logger(NotificationGateway.name)

@@ -26,26 +26,27 @@ use super::types::{ErrorModel, ErrorResponse, FlatErrorResponse};
 /// the caller caused, which is the whole reason the guest's own status codes
 /// are preserved on the other backend.
 pub(crate) fn map_http_body(status: StatusCode, text: &str) -> BoxliteError {
-    if let Ok(err_resp) = serde_json::from_str::<ErrorResponse>(text) {
-        map_enveloped(status, &err_resp.error)
-    } else if let Ok(err_resp) = serde_json::from_str::<FlatErrorResponse>(text) {
-        map_enveloped(status, &err_resp.into_error_model())
-    } else {
-        // A body that is not one of our envelopes may still carry a sentence
-        // — the runner rejects with gin's `{"error": "<text>"}`. The class
-        // stays status-derived either way; only the message improves.
-        match envelope_message(text) {
-            Some(sentence) => map_status(status, &sentence),
-            None => map_status(status, text),
-        }
+    if let Some(body) = decode_envelope(text) {
+        return map_enveloped(status, &body);
     }
+    // The runner also answers with gin's {"error":"<sentence>"}.
+    map_status(status, &bare_message(text).unwrap_or_else(|| text.into()))
+}
+
+pub(crate) fn decode_envelope(text: &str) -> Option<ErrorModel> {
+    serde_json::from_str::<ErrorResponse>(text)
+        .map(|body| body.error)
+        .or_else(|_| {
+            serde_json::from_str::<FlatErrorResponse>(text).map(|body| body.into_error_model())
+        })
+        .ok()
 }
 
 /// Shared by both envelope shapes: a recognized `code` names the variant,
 /// otherwise the status does. Which fallback applies when neither knows the
 /// status depends on what the body left out, and the two cases are not the
 /// same failure.
-fn map_enveloped(status: StatusCode, body: &ErrorModel) -> BoxliteError {
+pub(crate) fn map_enveloped(status: StatusCode, body: &ErrorModel) -> BoxliteError {
     let msg = body.message.clone();
     if let Some(err) = refine_by_code(&body.code, &msg) {
         return err;
@@ -77,6 +78,7 @@ fn refine_by_code(code: &str, msg: &str) -> Option<BoxliteError> {
         "unsupported" => BoxliteError::Unsupported(msg),
         "unauthenticated" | "permission_denied" => BoxliteError::Config(format!("auth: {}", msg)),
         "not_found" => BoxliteError::NotFound(msg),
+        "insufficient_balance" => BoxliteError::InsufficientBalance(msg),
         "session_reaped" => BoxliteError::SessionReaped(msg),
         "already_exists" => BoxliteError::AlreadyExists(msg),
         "invalid_state" => BoxliteError::InvalidState(msg),
@@ -136,6 +138,12 @@ fn refine_by_status(status: StatusCode, text: &str) -> Option<BoxliteError> {
 /// it — for a caller that keeps status semantics of its own (the WS upgrade)
 /// but must not surface raw JSON as the error text.
 pub(crate) fn envelope_message(text: &str) -> Option<String> {
+    decode_envelope(text)
+        .map(|body| body.message)
+        .or_else(|| bare_message(text))
+}
+
+fn bare_message(text: &str) -> Option<String> {
     /// gin's `{"error": "<text>"}` — the runner's rejection shape on its
     /// exec and attach routes. It names no class, only the sentence.
     #[derive(serde::Deserialize)]
@@ -143,12 +151,6 @@ pub(crate) fn envelope_message(text: &str) -> Option<String> {
         error: String,
     }
 
-    if let Ok(resp) = serde_json::from_str::<ErrorResponse>(text) {
-        return Some(resp.error.message);
-    }
-    if let Ok(resp) = serde_json::from_str::<FlatErrorResponse>(text) {
-        return Some(resp.message);
-    }
     serde_json::from_str::<BareError>(text)
         .ok()
         .map(|resp| resp.error)
@@ -245,6 +247,12 @@ mod tests {
             (404, "NotFoundError", "not_found", |e| {
                 matches!(e, BoxliteError::NotFound(_))
             }),
+            (
+                403,
+                "InsufficientBalanceError",
+                "insufficient_balance",
+                |e| matches!(e, BoxliteError::InsufficientBalance(_)),
+            ),
             (410, "SessionReapedError", "session_reaped", |e| {
                 matches!(e, BoxliteError::SessionReaped(_))
             }),

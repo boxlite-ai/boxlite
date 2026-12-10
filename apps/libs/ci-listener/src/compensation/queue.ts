@@ -413,7 +413,7 @@ export class RepositoryScanQueue {
           await this.remove(tx, prior)
           continue
         }
-        if (fact && (!object(fact.payload) || fact.payload.status !== 'queued')) continue
+        if (fact && (!object(fact.payload) || fact.payload.status !== 'queued' || fact.payload.rejection)) continue
         if (!prior) {
           const next = record(key, {
             installationId: claim.scope.installation.id,

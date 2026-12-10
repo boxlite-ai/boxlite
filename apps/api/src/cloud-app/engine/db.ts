@@ -91,6 +91,8 @@ export interface EnvRow {
   control_secret: string
   access_override: string | null
   next_deployment: number
+  /** Release served by the current deployment, including config-only deployments. */
+  live_release?: number | null
   live_deployment: number | null
   requested_deployment: number | null
   services: string | null
@@ -142,12 +144,15 @@ export interface DeploymentRequest {
   migrations?: MigrationFile[]
   /** Migration files (without SQL) the job actually used, for GET /db/migrations. */
   resolved_migrations?: { file: string; sha256: string }[]
+  /** Whether this deploy was accepted as a replacement of the environment's current runtime. */
+  admitted_replacement?: boolean
   force?: boolean
   to?: number
   with_database?: boolean
 }
 
 export interface DeploymentError {
+  code?: string
   step: string
   message: string
   log_tail?: string[]
@@ -333,11 +338,18 @@ export class Store {
   }
 
   async envByName(appId: string, name: string): Promise<EnvRow | undefined> {
-    return await this.get<EnvRow>('SELECT * FROM envs WHERE app_id = ? AND name = ?', appId, name)
+    return await this.get<EnvRow>(
+      'SELECT e.*, d.release AS live_release FROM envs e LEFT JOIN deployments d ON d.env_id = e.id AND d.number = e.live_deployment WHERE e.app_id = ? AND e.name = ?',
+      appId,
+      name,
+    )
   }
 
   async envById(id: string): Promise<EnvRow | undefined> {
-    return await this.get<EnvRow>('SELECT * FROM envs WHERE id = ?', id)
+    return await this.get<EnvRow>(
+      'SELECT e.*, d.release AS live_release FROM envs e LEFT JOIN deployments d ON d.env_id = e.id AND d.number = e.live_deployment WHERE e.id = ?',
+      id,
+    )
   }
 
   async envs(appId: string): Promise<EnvRow[]> {

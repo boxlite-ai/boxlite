@@ -69,6 +69,8 @@ export const queryKeys = {
     plans: () => [...queryKeys.billing.all, 'plans'] as const,
     usagePrices: () => [...queryKeys.billing.all, 'usage-prices'] as const,
     emails: (organizationId: string) => [...queryKeys.billing.all, organizationId, 'emails'] as const,
+    referralCode: (organizationId: string, subject?: string) =>
+      [...queryKeys.billing.all, organizationId, 'referral-code', subject] as const,
     portalUrl: (organizationId: string) => [...queryKeys.billing.all, organizationId, 'portal-url'] as const,
     checkoutUrl: (organizationId: string) => [...queryKeys.billing.all, organizationId, 'checkout-url'] as const,
     paymentMethods: (organizationId: string) => [...queryKeys.billing.all, organizationId, 'payment-methods'] as const,

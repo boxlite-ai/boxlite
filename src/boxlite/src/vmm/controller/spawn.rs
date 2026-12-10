@@ -5,7 +5,7 @@ use std::{
     process::{Child, Stdio},
 };
 
-use crate::jailer::{Jail, JailerBuilder, PathAccess};
+use crate::jailer::{Jail, JailerBuilder, PathAccess, StagedShim};
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{BoxOptions, NetworkSpec};
 use crate::util::configure_library_env;
@@ -20,13 +20,137 @@ const NESTED_VIRT_PROBE_PATHS: [&str; 2] = [
     "/sys/module/kvm_amd/parameters/nested",
 ];
 
+/// Handle to a spawned shim process, either via `std::process::Command` or
+/// Linux's no-fork `clone3` fast path.
+pub(crate) enum SpawnedChild {
+    Std(Child),
+    #[cfg(target_os = "linux")]
+    Pid {
+        pid: u32,
+        status: Option<std::process::ExitStatus>,
+    },
+}
+
+impl SpawnedChild {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_pid(pid: u32) -> Self {
+        Self::Pid { pid, status: None }
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        match self {
+            Self::Std(child) => child.id(),
+            #[cfg(target_os = "linux")]
+            Self::Pid { pid, .. } => *pid,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn waitpid_retry(pid: u32, options: i32) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        let mut raw_status: i32 = 0;
+        loop {
+            let ret = unsafe { libc::waitpid(pid as libc::pid_t, &mut raw_status, options) };
+            if ret == 0 {
+                return Ok(None);
+            }
+            if ret > 0 {
+                return Ok(Some(std::process::ExitStatus::from_raw(raw_status)));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        }
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Std(child) => child.try_wait(),
+            #[cfg(target_os = "linux")]
+            Self::Pid { pid, status } => {
+                if let Some(st) = *status {
+                    return Ok(Some(st));
+                }
+                let res = Self::waitpid_retry(*pid, libc::WNOHANG)?;
+                if let Some(st) = res {
+                    *status = Some(st);
+                }
+                Ok(res)
+            }
+        }
+    }
+
+    pub(crate) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Std(child) => child.wait(),
+            #[cfg(target_os = "linux")]
+            Self::Pid { pid, status } => {
+                if let Some(st) = *status {
+                    return Ok(st);
+                }
+                let st =
+                    Self::waitpid_retry(*pid, 0)?.expect("blocking waitpid(0) must return status");
+                *status = Some(st);
+                Ok(st)
+            }
+        }
+    }
+
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Std(child) => child.kill(),
+            #[cfg(target_os = "linux")]
+            Self::Pid { pid, status } => {
+                if status.is_some() {
+                    return Ok(());
+                }
+                let ret = unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+                if ret == 0 {
+                    Ok(())
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard that kills and reaps a spawned child if an error occurs before
+/// ownership is transferred to `SpawnedShim`.
+struct ChildGuard(Option<SpawnedChild>);
+
+impl ChildGuard {
+    fn new(child: SpawnedChild) -> Self {
+        Self(Some(child))
+    }
+
+    fn disarm(mut self) -> SpawnedChild {
+        self.0.take().expect("ChildGuard already disarmed")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// A shim that was spawned, with its child process handle and optional keepalive.
 ///
 /// The `keepalive` holds the parent side of the watchdog pipe. While it exists,
 /// the shim's watchdog thread blocks on `poll()`. Dropping it closes the pipe
 /// write end, delivering POLLHUP to the shim and triggering graceful shutdown.
 pub struct SpawnedShim {
-    pub child: Child,
+    pub(crate) child: SpawnedChild,
     /// Parent-side watchdog keepalive. Dropping triggers shim shutdown.
     /// `None` for detached boxes (no watchdog).
     pub keepalive: Option<watchdog::Keepalive>,
@@ -44,6 +168,7 @@ pub struct ShimSpawner<'a> {
     binary_path: &'a Path,
     layout: &'a BoxFilesystemLayout,
     shim_cache_dir: Option<PathBuf>,
+    staged_shim: StagedShim,
     box_id: &'a str,
     options: &'a BoxOptions,
     nested_virtualization: bool,
@@ -61,6 +186,7 @@ impl<'a> ShimSpawner<'a> {
             binary_path,
             layout,
             shim_cache_dir: None,
+            staged_shim: StagedShim::Unstaged,
             box_id,
             options,
             nested_virtualization: false,
@@ -102,6 +228,11 @@ impl<'a> ShimSpawner<'a> {
 
     pub(crate) fn with_shim_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.shim_cache_dir = Some(dir.into());
+        self
+    }
+
+    pub(crate) fn with_staged_shim(mut self, staged_shim: StagedShim) -> Self {
+        self.staged_shim = staged_shim;
         self
     }
 
@@ -147,7 +278,8 @@ impl<'a> ShimSpawner<'a> {
                 &self.options.network,
                 NetworkSpec::Enabled { .. }
             ))
-            .with_detach(detach);
+            .with_detach(detach)
+            .with_staged_shim(self.staged_shim.clone());
 
         if let Some(dir) = &self.shim_cache_dir {
             builder = builder.with_shim_cache_dir(dir);
@@ -186,22 +318,75 @@ impl<'a> ShimSpawner<'a> {
         #[cfg(target_os = "linux")]
         self.apply_cpu_quota()?;
 
-        // 4. Build isolated command — no CLI args, config sent via stdin pipe
+        // 4. Build isolated command / Linux no-fork spawn — no CLI args, config sent via stdin pipe
         let no_args: &[String] = &[];
-        let mut cmd = jail.command(self.binary_path, no_args);
+        let stderr_file = self.create_stderr_file()?;
 
-        // 5. Configure environment
+        #[cfg(target_os = "linux")]
+        let no_fork_guard = self.try_spawn_no_fork(&jail, no_args, &stderr_file, config_json)?;
+        #[cfg(not(target_os = "linux"))]
+        let no_fork_guard: Option<ChildGuard> = None;
+
+        let guard = match no_fork_guard {
+            Some(guard) => guard,
+            None => self.spawn_via_command(
+                jail.command(self.binary_path, no_args),
+                stderr_file,
+                config_json,
+            )?,
+        };
+
+        // 9. Close read end in parent (child inherited it via fork/clone)
+        drop(child_setup);
+
+        Ok(SpawnedShim {
+            child: guard.disarm(),
+            keepalive,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_spawn_no_fork(
+        &self,
+        jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        args: &[String],
+        stderr_file: &std::fs::File,
+        config_json: &str,
+    ) -> BoxliteResult<Option<ChildGuard>> {
+        let Some(mut plan) = jail.build_linux_spawn_plan(self.binary_path, args) else {
+            return Ok(None);
+        };
+        self.configure_env(&mut plan.cmd);
+        match super::linux_spawn::spawn_no_fork(&plan, stderr_file)? {
+            super::linux_spawn::NoForkOutcome::Spawned { pid, stdin_write } => {
+                let guard = ChildGuard::new(SpawnedChild::from_pid(pid));
+                Self::write_config_stdin(stdin_write, config_json)?;
+                Ok(Some(guard))
+            }
+            super::linux_spawn::NoForkOutcome::FallbackToCommand => Ok(None),
+        }
+    }
+
+    fn write_config_stdin(mut stdin: impl std::io::Write, config_json: &str) -> BoxliteResult<()> {
+        stdin
+            .write_all(config_json.as_bytes())
+            .map_err(|e| BoxliteError::Engine(format!("Failed to write config to shim stdin: {e}")))
+    }
+
+    fn spawn_via_command(
+        &self,
+        mut cmd: std::process::Command,
+        stderr_file: std::fs::File,
+        config_json: &str,
+    ) -> BoxliteResult<ChildGuard> {
         self.configure_env(&mut cmd);
 
-        // 6. Configure stdio
         // stdin=piped: config JSON is sent via stdin to avoid /proc/cmdline exposure
         // (config contains CA private keys and secret values)
-        let stderr_file = self.create_stderr_file()?;
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::null());
         cmd.stderr(Stdio::from(stderr_file));
 
-        // 7. Spawn
         let mut child = cmd.spawn().map_err(|e| {
             let err_msg = format!(
                 "Failed to spawn VM subprocess at {}: {}",
@@ -212,24 +397,16 @@ impl<'a> ShimSpawner<'a> {
             BoxliteError::Engine(err_msg)
         })?;
 
-        // 8. Write config to stdin, then close (shim reads until EOF).
-        // The child is already spawned and will read from stdin, so this is a
-        // producer-consumer pattern via the kernel pipe buffer. For typical
-        // configs (~2-5KB), write_all completes immediately. For large configs
-        // (>16KB on macOS, >64KB on Linux), write_all blocks until the child
-        // drains the buffer — which it does as its first action in main().
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin.write_all(config_json.as_bytes()).map_err(|e| {
-                BoxliteError::Engine(format!("Failed to write config to shim stdin: {e}"))
-            })?;
-            drop(stdin); // close write end — shim sees EOF
+        // Write config to stdin, then close (shim reads until EOF).
+        // For typical configs (~2-5KB), write_all completes immediately. For large
+        // configs (>16KB on macOS, >64KB on Linux), write_all blocks until the
+        // child drains the buffer — which it does as its first action in main().
+        let stdin = child.stdin.take();
+        let guard = ChildGuard::new(SpawnedChild::Std(child));
+        if let Some(stdin) = stdin {
+            Self::write_config_stdin(stdin, config_json)?;
         }
-
-        // 9. Close read end in parent (child inherited it via fork)
-        drop(child_setup);
-
-        Ok(SpawnedShim { child, keepalive })
+        Ok(guard)
     }
 
     fn configure_env(&self, cmd: &mut std::process::Command) {
@@ -280,6 +457,10 @@ impl<'a> ShimSpawner<'a> {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/fractional_cpus_membership.rs"]
 mod fractional_cpus_membership_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/no_fork_spawn.rs"]
+mod no_fork_spawn_tests;
 
 #[cfg(test)]
 mod tests {

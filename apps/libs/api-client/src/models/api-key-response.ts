@@ -47,11 +47,6 @@ export const ApiKeyResponsePermissionsEnum = {
     READ_VOLUMES: 'read:volumes',
     WRITE_VOLUMES: 'write:volumes',
     DELETE_VOLUMES: 'delete:volumes',
-    WRITE_REGIONS: 'write:regions',
-    DELETE_REGIONS: 'delete:regions',
-    READ_RUNNERS: 'read:runners',
-    WRITE_RUNNERS: 'write:runners',
-    DELETE_RUNNERS: 'delete:runners',
     READ_AUDIT_LOGS: 'read:audit_logs',
     READ_IMAGES: 'read:images',
     DELETE_IMAGES: 'delete:images',
@@ -62,6 +57,8 @@ export const ApiKeyResponsePermissionsEnum = {
     READ_APPS: 'read:apps',
     WRITE_APPS: 'write:apps',
     DELETE_APPS: 'delete:apps',
+    WRITE_SECRETS: 'write:secrets',
+    READ_SECRETS: 'read:secrets',
     UNKNOWN_DEFAULT_OPEN_API: '11184809',
 } as const;
 

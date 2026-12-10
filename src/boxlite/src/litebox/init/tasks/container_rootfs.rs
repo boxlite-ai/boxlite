@@ -147,7 +147,7 @@ async fn run_container_rootfs(
             }
             RootfsSpec::Checkpoint(_) => return Err(checkpoint_unsupported()),
         };
-        let image_config = image.load_config().await?;
+        let image_config = image.load_config_shared().await?;
         let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
         if !env.is_empty() {
             container_image_config.merge_env(env.to_vec());
@@ -199,7 +199,7 @@ async fn run_container_rootfs(
         ));
     };
 
-    let image_config = image.load_config().await?;
+    let image_config = image.load_config_shared().await?;
     let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
 
     if !env.is_empty() {
@@ -248,16 +248,14 @@ fn create_cow_disk(
             };
 
             let cow_disk_path = layout.disk_path();
-            let temp_disk = Qcow2Helper::create_cow_child_disk(
+            let temp_disk = Qcow2Helper::create_cow_child_disk_unsynced(
                 base_disk_path,
                 BackingFormat::Raw,
                 &cow_disk_path,
                 target_disk_size,
             )?;
 
-            // Make disk persistent so it survives stop/restart
-            // create_cow_child_disk returns non-persistent disk, but we want to preserve
-            // COW disks across box restarts (only delete on remove)
+            // Keep the COW disk across box restarts; delete it only when the box is removed.
             let disk_path = temp_disk.leak(); // Prevent cleanup
             let disk = Disk::new(disk_path, DiskFormat::Qcow2, true); // persistent=true
 

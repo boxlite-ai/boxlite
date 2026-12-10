@@ -7,7 +7,7 @@ import { GitHubRequestError } from './github'
 import { parseResourceLabels, selectRunnerLabels } from './resource-labels'
 import { ScaleSetDiagnostics, ScaleSetEvent, ScaleSetFailure } from './scale-set-diagnostics'
 import { ActionsScaleSets, isRequestIdText, ScaleSetRemoved, ScaleSetSession } from './scale-set-client'
-import { LeaseLost, StateCorrupt, StateRecord } from './state/database'
+import { LeaseLost, StateConflict, StateCorrupt, StateRecord } from './state/database'
 import { ExecutionLease, ListenerState, StateChange, StateCheck } from './state/store'
 
 /** One owner-wide limit for account setup and message processing. Network waits release their permit. */
@@ -340,7 +340,6 @@ export class ScaleSetController {
         [check],
       )
       this.host.releaseSupply(absent)
-      await this.journal.release(this.lease, candidate.key, absent.record.version)
     }
   }
   private async retrySlots(id: number, assigned: number, held: number) {
@@ -495,7 +494,7 @@ export class ScaleSetController {
         origin: string | null,
         held: number,
         checks?: readonly StateCheck[],
-        retryActivity?: StateRecord,
+        retryActivity?: { record: StateRecord; canRecheck: boolean },
       ) => {
         const old = readRecord(row)
         const pending = Array.from(pendingRequests, ([id, phase]) => ({ id, phase }))
@@ -512,12 +511,28 @@ export class ScaleSetController {
             { key, expected: row.version, payload: { ...old, assigned, held, pending, message, session: origin } },
           ]
           // Lock the set before its scope, the same order as Box admission.
-          if (retryActivity)
-            changes.push({ key: retryActivity.key, expected: retryActivity.version, payload: retryActivity.payload })
-          const saved = await log.during('persist-target', () => this.state.commit(this.lease, changes, checks))
+          if (retryActivity) {
+            const { key, version, payload } = retryActivity.record
+            changes.push({ key, expected: version, payload })
+          }
+          const saved = await log.during('persist-target', async () => {
+            try {
+              return await this.state.commit(this.lease, changes, checks)
+            } catch (error) {
+              if (
+                retryActivity?.canRecheck &&
+                error instanceof StateConflict &&
+                error.writeKey === retryActivity.record.key
+              )
+                return undefined
+              throw error
+            }
+          })
+          if (!saved) return false
           row = saved.find((record) => record.key === key)!
         } else await this.journal.check(this.lease)
         publish(assigned, held, old)
+        return true
       }
       let assignedVerifiedAt = Date.now()
       const readStatistics = async () => {
@@ -698,21 +713,28 @@ export class ScaleSetController {
             )
             if (!eligible.length) log.emit({ event: 'ci-scale-set-offers-skipped', reason: 'no-match' })
             const offers = [...new Map(eligible.map((job) => [String(job.id), job.id])).values()]
-            const permitChargedRetry = async (charged: number, activity: StateRecord) => {
-              const policy = await this.host.policy(signal)
-              if (!(await this.journal.permitsChargedRetry(this.lease, scopeKey(this.scope), policy))) return false
-              const prior = readRecord(row)
-              await save(assigned, prior.message, prior.session, charged, policy.checks ?? [], activity)
-              return true
+            const permitChargedRetry = async (charged: number) => {
+              for (let attempt = 0; ; attempt++) {
+                signal.throwIfAborted()
+                const { available, activity } = await this.retrySlots(start.id, assigned, charged)
+                if (available < charged || !this.host.creationReady(lane.label)) return { available, permitted: false }
+                const policy = await this.host.policy(signal)
+                if (!(await this.journal.permitsChargedRetry(this.lease, scopeKey(this.scope), policy)))
+                  return { available, permitted: false }
+                const prior = readRecord(row)
+                // Worker cleanup can change membership after the count. Recheck once before contacting Actions.
+                const committed = await save(assigned, prior.message, prior.session, charged, policy.checks ?? [], {
+                  record: activity,
+                  canRecheck: attempt === 0,
+                })
+                if (committed) return { available, permitted: true }
+              }
             }
             const acquire = (ids: typeof offers, charged: number) =>
               log.during('acquire', () =>
                 start.session.withToken(async (refreshed) => {
-                  if (refreshed) {
-                    if (!this.host.creationReady(lane.label)) return []
-                    const slots = await this.retrySlots(start.id, assigned, charged)
-                    if (slots.available < charged || !(await permitChargedRetry(charged, slots.activity))) return []
-                  }
+                  if (refreshed && !(await permitChargedRetry(charged)).permitted) return []
+                  if (!this.host.creationReady(lane.label)) return []
                   const accepted = await start.session.acquire(ids, signal)
                   log.emit({ event: 'ci-scale-set-acquired', attempted: ids.length, accepted: accepted.length })
                   return accepted
@@ -727,10 +749,10 @@ export class ScaleSetController {
             // candidate's slot. A redelivery needs a fresh quota CAS in that case.
             let covered = held === existing.size
             if (covered && unresolved.length) {
-              const slots = await this.retrySlots(start.id, assigned, held)
-              held = Math.min(held, slots.available)
+              const retry = await permitChargedRetry(held)
+              held = Math.min(held, retry.available)
               covered = held === existing.size
-              if (covered && (await permitChargedRetry(held, slots.activity))) {
+              if (retry.permitted) {
                 const accepted = await acquire(unresolved, held)
                 for (const id of unresolved) pendingRequests.set(String(id), 'verify')
                 for (const id of accepted) pendingRequests.set(String(id), 'accepted')

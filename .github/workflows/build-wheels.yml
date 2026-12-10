@@ -3,6 +3,10 @@ name: Build Wheels
 on:
   workflow_call:
     inputs:
+      spec_platform:
+        description: Select all, linux-x64, or except-linux-x64.
+        type: string
+        default: all
       build_plan:
         description: Verified build plan for a full release run.
         type: string
@@ -12,6 +16,8 @@ on:
         type: string
 
 env:
+  PIP_RETRIES: '3'
+  UV_HTTP_RETRIES: '3'
   SKIP_INSTALL_NODEJS: '1'
   CARGO_INCREMENTAL: '0'
 
@@ -19,6 +25,8 @@ jobs:
   # Load shared configuration
   config:
     uses: ./.github/workflows/config.yml
+    with:
+      spec_platform: ${{ inputs.spec_platform || 'all' }}
 
   build_wheels:
     name: Build wheels on ${{ matrix.os }}
@@ -65,7 +73,7 @@ jobs:
         uses: ./.release-ci/.github/actions/release-build-cache
         with:
           mode: restore
-          unit: wheels-${{ matrix.os }}
+          unit: wheels-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
 
       - name: Set up the Python interpreter used by cibuildwheel
@@ -127,9 +135,9 @@ jobs:
         uses: ./.release-ci/.github/actions/release-build-cache
         with:
           mode: save
-          unit: wheels-${{ matrix.os }}
+          unit: wheels-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
 
-      - name: Build cache receipt ${{ steps.saved.outputs.key }}
-        if: steps.saved.outputs.key != ''
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
         run: echo 'Recorded build output digests for whole-run retries.'

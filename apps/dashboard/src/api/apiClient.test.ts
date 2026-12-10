@@ -92,6 +92,37 @@ describe('ApiClient cloud Apps', () => {
     expect(requests.every((request) => !request.withCredentials && !request.headers['X-BoxLite-Console'])).toBe(true)
   })
 
+  it('returns an insufficient balance refusal without refreshing permissions', async () => {
+    const onForbidden = vi.fn()
+    const refusal = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
+    const api = await makeClient(vi.fn(), 403, { error: refusal })
+    await expect(api.cloudApps('org', onForbidden).post('/apps/demo/restart')).rejects.toMatchObject(refusal)
+    expect(onForbidden).not.toHaveBeenCalled()
+  })
+
+  it('decodes insufficient balance when a volume file download returns a JSON blob', async () => {
+    const onForbidden = vi.fn()
+    const refusal = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
+    const { Blob: FetchBlob } = await import('node:buffer')
+    vi.stubGlobal('Blob', FetchBlob)
+    try {
+      const body = new Blob([JSON.stringify({ error: refusal })], { type: 'application/json' })
+      const api = await makeClient(vi.fn(), 403, body)
+      await expect(
+        api.cloudApps('org', onForbidden).get('/apps/demo/volumes/data/files', { responseType: 'blob' }),
+      ).rejects.toMatchObject(refusal)
+      expect(onForbidden).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('refuses an unscoped App request before it reaches the transport', async () => {
     const requests: unknown[] = []
     const api = await makeClient(vi.fn(), 200, {}, requests)
@@ -392,6 +423,21 @@ describe('ApiClient registration', () => {
       data: JSON.stringify({ turnstileToken: 'challenge-token' }),
       headers: { Authorization: 'Bearer renewed-token' },
     })
+    expect(requests[0].headers.has('X-BoxLite-Referral-Code')).toBe(false)
+  })
+
+  it('adds the referral header to the authenticated Turnstile request', async () => {
+    const requests: any[] = []
+    const api = await makeClient(vi.fn(), 201, {}, requests)
+    await api.register('challenge-token', '7KMNP4XZQ2')
+
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({
+      method: 'post',
+      url: '/auth/register',
+      data: JSON.stringify({ turnstileToken: 'challenge-token' }),
+      headers: { Authorization: 'Bearer tok', 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' },
+    })
   })
 
   it.each([
@@ -401,6 +447,8 @@ describe('ApiClient registration', () => {
     [403, 'turnstile_verification_failed'],
     [503, 'turnstile_unavailable'],
     [503, 'registration_rate_limit_unavailable'],
+    [422, 'invalid_referral_code'],
+    [503, 'referral_unavailable'],
   ])('preserves %i/%s without restarting authentication', async (status, code) => {
     const onUnauthorized = vi.fn()
     const api = await makeClient(onUnauthorized, Number(status), { code, message: 'Please retry' })
@@ -780,6 +828,15 @@ describe('ApiClient terminal session', () => {
     expect(JSON.parse(requests[0].data ?? '')).toEqual({ executionId: 'exec-1' })
     expect(url).toBe('ws://api.test/api/v1/org-1/boxes/box-1/executions/exec-1/attach?ticket=tkt-1')
     expect(url).not.toContain('tok')
+  })
+
+  it('reads an insufficient balance hint from an issued terminal ticket', async () => {
+    const attachError = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
+    const { api } = await clientRecording({ '/attach-tickets': { ticket: 'tkt', attachError } })
+    await expect(api.terminalAttachUrl('org', 'box', 'exec')).rejects.toMatchObject(attachError)
   })
 
   // Ends the shell a terminal leaves behind, so it does not wait for the

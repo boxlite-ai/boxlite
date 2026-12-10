@@ -10,6 +10,7 @@ import { MCP_STRATEGY, type McpStrategy } from '@rekog/mcp-nest'
 import type { Request } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { RunnerAuthGuard } from '../auth/runner-auth.guard'
+import { INSUFFICIENT_BALANCE_CODE } from '../box/errors/insufficient-balance.error'
 import { ProxyGuard } from '../box/guards/proxy.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { collectAttach } from './mcp-attach'
@@ -266,12 +267,18 @@ export class McpTools {
     )
     const seconds = Math.min(Number(args.wait_timeout_seconds) || WAIT_DEFAULT_SECONDS, WAIT_MAX_SECONDS)
     const result = await collectAttach(url, executionId, seconds * 1000)
+    if (result.code === INSUFFICIENT_BALANCE_CODE)
+      return jsonResult({ code: result.code, message: result.message }, true)
     if (result.error) {
       // The socket closed without an exit frame, as it can when the process ended
       // before the attach: the execution's status still has the exit code.
       const statusOp = this.catalog?.get('getExecution')
       const status =
         statusOp && (await this.dispatcher.call(statusOp, { box_id: boxId, exec_id: executionId }, request))
+      if (status?.status === 403) {
+        const refusal = restResult(status)
+        if (refusal.structuredContent?.code === INSUFFICIENT_BALANCE_CODE) return refusal
+      }
       const info = status?.json as { status?: string; exit_code?: number | null } | undefined
       if (info?.status && info.status !== 'running') {
         return jsonResult({ ...result, error: undefined, complete: true, exit_code: info.exit_code ?? null })
@@ -357,11 +364,13 @@ function withWait(schema: Record<string, unknown>): Record<string, unknown> {
 function restResult(response: McpRestResponse): ToolResult {
   const isError = response.status >= 400
   if (response.json !== undefined) {
-    const structured =
+    const structured: Record<string, unknown> =
       response.json && typeof response.json === 'object' && !Array.isArray(response.json)
         ? (response.json as Record<string, unknown>)
         : { items: response.json }
-    return { content: [{ type: 'text', text: JSON.stringify(response.json) }], structuredContent: structured, isError }
+    const nested = structured.error as { code?: string; message?: string } | undefined
+    const reason = isError && nested?.code === INSUFFICIENT_BALANCE_CODE ? { ...structured, ...nested } : structured
+    return { content: [{ type: 'text', text: JSON.stringify(response.json) }], structuredContent: reason, isError }
   }
   if (response.body.length === 0) {
     return { content: [{ type: 'text', text: `HTTP ${response.status}` }], isError }

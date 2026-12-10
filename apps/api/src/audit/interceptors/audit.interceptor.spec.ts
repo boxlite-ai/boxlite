@@ -4,13 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { EventEmitter } from 'node:events'
 import { CallHandler, ExecutionContext } from '@nestjs/common'
 import { Reflector } from '@nestjs/core'
 import { firstValueFrom, of, throwError } from 'rxjs'
 import { AuditContext } from '../decorators/audit.decorator'
 import { AuditAction } from '../enums/audit-action.enum'
 import { AuditTarget } from '../enums/audit-target.enum'
+import { AuditLog } from '../entities/audit-log.entity'
 import { AuditInterceptor } from './audit.interceptor'
+import { trace, SpanStatusCode } from '@opentelemetry/api'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { CustomHeaders } from '../../common/constants/header.constants'
 import { AdminOrganizationNestedVirtualizationController } from '../../admin/controllers/organization-nested-virtualization.controller'
 
@@ -183,5 +187,116 @@ describe('AuditInterceptor', () => {
       }),
       expect.any(Number),
     )
+  })
+
+  it('measures audit preparation separately from a failing downstream handler', async () => {
+    const exporter = new InMemorySpanExporter()
+    trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }))
+    const auditContext: AuditContext = { action: AuditAction.CREATE, targetType: AuditTarget.BOX }
+    const auditService = {
+      createLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+      updateLog: jest.fn().mockResolvedValue(undefined),
+    }
+    const interceptor = new AuditInterceptor({ get: () => auditContext } as any, auditService as any)
+    const request = {
+      url: '/boxes',
+      user: { userId: 'user-1', email: 'user@example.com', organizationId: 'org-1' },
+      get: jest.fn(),
+    }
+    const executionContext = {
+      getHandler: jest.fn(),
+      switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ statusCode: 500 }) }),
+    } as unknown as ExecutionContext
+    const failure = new Error('handler failed')
+
+    await expect(
+      firstValueFrom(interceptor.intercept(executionContext, { handle: () => throwError(() => failure) })),
+    ).rejects.toBe(failure)
+
+    const span = exporter.getFinishedSpans().find((span) => span.name === 'audit.request_prepare')
+    expect(span?.attributes).toMatchObject({ 'audit.async_writes': false })
+    expect(span?.status.code).toBe(SpanStatusCode.OK)
+  })
+})
+
+describe('AuditInterceptor asynchronous writes', () => {
+  it('runs the handler and returns its result before the pending INSERT finishes', async () => {
+    const auditContext: AuditContext = { action: AuditAction.CREATE, targetType: AuditTarget.BOX }
+    let finishInsert!: (value: AuditLog) => void
+    const pendingInsert = new Promise<AuditLog>((resolve) => (finishInsert = resolve))
+    const auditService = {
+      asyncWritesEnabled: true,
+      createLogAsync: jest.fn().mockReturnValue(pendingInsert),
+      updateLogAsync: jest.fn().mockResolvedValue(undefined),
+    }
+    const interceptor = new AuditInterceptor({ get: () => auditContext } as any, auditService as any)
+    const request = {
+      url: '/boxes',
+      user: { userId: 'user-1', email: 'user@example.com', organizationId: 'org-1' },
+      get: jest.fn(),
+    }
+    const context = {
+      getHandler: jest.fn(),
+      switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ statusCode: 201 }) }),
+    } as unknown as ExecutionContext
+    const handle = jest.fn().mockReturnValue(of({ id: 'box-1' }))
+
+    const result = firstValueFrom(interceptor.intercept(context, { handle } as unknown as CallHandler))
+    await expect(result).resolves.toEqual({ id: 'box-1' })
+    expect(handle).toHaveBeenCalledTimes(1)
+    expect(auditService.updateLogAsync).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ statusCode: 201 }),
+      pendingInsert,
+    )
+    finishInsert(new AuditLog({ actorId: 'user-1', actorEmail: '', action: AuditAction.CREATE }))
+  })
+
+  it('captures a fast response once and never destroys it on late lease loss', async () => {
+    const auditContext: AuditContext = {
+      action: AuditAction.EXECUTE,
+      targetType: AuditTarget.BOX,
+      completion: 'response',
+    }
+    let finishInsert!: (value: AuditLog) => void
+    const pendingInsert = new Promise<AuditLog>((resolve) => (finishInsert = resolve))
+    const leaseController = new AbortController()
+    const lease = {
+      signal: leaseController.signal,
+      ready: Promise.resolve(),
+      complete: jest.fn().mockResolvedValue(undefined),
+    }
+    const auditService = {
+      asyncWritesEnabled: true,
+      createLogAsync: jest.fn().mockReturnValue(pendingInsert),
+      leasePendingLog: jest.fn().mockReturnValue(lease),
+    }
+    const interceptor = new AuditInterceptor({ get: () => auditContext } as any, auditService as any)
+    const request = {
+      url: '/boxes/box-1/exec',
+      user: { userId: 'user-1', email: 'user@example.com', organizationId: 'org-1' },
+      get: jest.fn(),
+    }
+    const response = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      writableFinished: true,
+      destroy: jest.fn(),
+      destroyed: false,
+    })
+    const context = {
+      getHandler: jest.fn(),
+      switchToHttp: () => ({ getRequest: () => request, getResponse: () => response }),
+    } as unknown as ExecutionContext
+
+    const result = firstValueFrom(interceptor.intercept(context, { handle: () => of(undefined) }))
+    await expect(result).resolves.toBeUndefined()
+    expect(response.listenerCount('finish')).toBe(1)
+
+    response.emit('finish')
+    response.emit('close')
+    leaseController.abort(new Error('late lease loss'))
+    expect(lease.complete).toHaveBeenCalledTimes(1)
+    expect(response.destroy).not.toHaveBeenCalled()
+    finishInsert(new AuditLog({ actorId: 'user-1', actorEmail: '', action: AuditAction.EXECUTE }))
   })
 })

@@ -76,12 +76,19 @@ export type RunnerBinary = RunnerArtifact & {
   identity: string
 }
 
+export type DeploySecretFetch = (registry: $util.Output<string>) => {
+  url: $util.Output<string>
+  enrolledInstanceIds: $util.Output<string[]>
+}
+
 export type RunnerRequest = {
   size: RunnerSize
   machineTypes?: Partial<Record<RunnerSize, string>>
   rootDiskGb: number
   /** GCP data volume at creation; omitted retains the provider default. Unsupported on AWS. */
   dataDiskGb?: number
+  /** GCP creation default for a slot without a recorded VM or disk. */
+  runnerZone?: string
   /**
    * Required, and named rather than assumed. See the note above: it is one flag
    * on AWS and three separate decisions on GCP.
@@ -105,6 +112,8 @@ export type RunnerRequest = {
    * read on restore. Null on a cloud that keeps none (see `CheckpointArchives`).
    */
   checkpointBucket: $util.Output<string> | null
+  /** Publish the fetch service once the registered GCE fleet is known. */
+  deploySecretFetch?: DeploySecretFetch
   /** Values every host reads. */
   environment: Record<string, $util.Input<string>>
   /** Names it reads by reference: its own registration key, and the admin key. */
@@ -152,10 +161,14 @@ export const runnerNamePrefix = ({ app, stage }: { app: string; stage: string })
 /**
  * The OS policy assignments used by both mdeploy and runner:update.
  *
- * Keep the original name for the first host; the remaining hosts have a
- * separate assignment so only the canary pays the observation window.
+ * The first host is the canary. Fleet assignments are identified by zone,
+ * independently of rollout order and membership.
  */
-export const runnerPolicyBatches = <T>({ app, stage }: { app: string; stage: string }, hosts: readonly T[]) =>
+export const runnerPolicyBatches = <T>(
+  { app, stage }: { app: string; stage: string },
+  hosts: readonly T[],
+  zoneOf: (host: T) => string,
+) =>
   [
     {
       resourceName: 'RunnerBinary',
@@ -169,7 +182,21 @@ export const runnerPolicyBatches = <T>({ app, stage }: { app: string; stage: str
       hosts: hosts.slice(1),
       rollout: { disruptionBudget: { percent: 100 }, minWaitDuration: '0s' },
     },
-  ].filter((batch) => batch.hosts.length > 0)
+  ].flatMap((batch) => {
+    const groups = new Map<string, T[]>()
+    for (const host of batch.hosts) {
+      const zone = zoneOf(host)
+      const members = groups.get(zone)
+      if (members) members.push(host)
+      else groups.set(zone, [host])
+    }
+    return Array.from(groups, ([zone, hosts]) => ({
+      ...batch,
+      zone,
+      hosts,
+      resourceName: batch.resourceName === 'RunnerBinaryFleet' ? `RunnerBinaryFleet-${zone}` : batch.resourceName,
+    }))
+  })
 
 export const runnerNameFor = ({ app, stage, index }: { app: string; stage: string; index: number }): string =>
   index === 1 ? runnerNamePrefix({ app, stage }) : `${runnerNamePrefix({ app, stage })}-${index}`

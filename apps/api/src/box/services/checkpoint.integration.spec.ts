@@ -1,3 +1,5 @@
+import { billingAdmission } from './billing-admission'
+import { BoxSecretCleanup1796083200000 } from '../../migrations/pre-deploy/1796083200000-box-secret-cleanup-migration'
 import { SecretCredentialService } from './secret-credential.service'
 import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 // Copyright 2026 BoxLite AI
@@ -51,6 +53,8 @@ const schema = `checkpoint_api_${process.pid}_${randomUUID().replaceAll('-', '')
 const organizationId = randomUUID()
 const otherOrganizationId = randomUUID()
 
+// Export and recovery scenarios span several transactions on the integration database.
+jest.setTimeout(60_000)
 describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => {
   let dataSource: DataSource
   let checkpoints: Repository<Checkpoint>
@@ -107,6 +111,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     const migrationRunner = dataSource.createQueryRunner()
     try {
       await new AddSecretCredential1794873600000().up(migrationRunner)
+      await new BoxSecretCleanup1796083200000().up(migrationRunner)
     } finally {
       await migrationRunner.release()
     }
@@ -116,6 +121,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     jobs = dataSource.getRepository(Job)
     const jobService = new JobService(
       jobs,
+      { find: async () => [] } as any,
       {
         lpush: async (_queue: string, id: string) => {
           const observed = await jobs.findOneBy({ id })
@@ -229,6 +235,24 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await boxes.save(box)
     return box
   }
+
+  it.each(['disk', 'full'] as const)(
+    'blocks a %s checkpoint without a job and preserves resource ownership',
+    async (kind) => {
+      settings.memoryEnabled = true
+      const box = await source()
+      billingAdmission.replace([organizationId])
+      try {
+        await expect(service.create(organizationId, box.id, undefined, kind)).rejects.toMatchObject({
+          response: { code: 'insufficient_balance' },
+        })
+        await expect(service.create(randomUUID(), box.id, undefined, kind)).rejects.toMatchObject({ status: 404 })
+        expect(await jobs.count()).toBe(0)
+      } finally {
+        billingAdmission.replace([])
+      }
+    },
+  )
 
   function archive(checkpoint: Checkpoint): CheckpointArchive {
     return {
@@ -1078,11 +1102,25 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     expect(archiveStore.remove).not.toHaveBeenCalled()
     const ordinary = await source('ordinary-error')
     const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
-    await boxes.update(target.id, { updatedAt: old })
-    await boxes.update(ordinary.id, { state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED, updatedAt: old })
+    const refs = [
+      { name: 'key', hosts: ['example.org'], secretId: randomUUID(), headers: { Authorization: '{value}' } },
+    ]
+    await boxes.update(target.id, { secrets: refs, updatedAt: old })
+    await boxes.update(ordinary.id, {
+      secrets: refs,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.DESTROYED,
+      updatedAt: old,
+    })
     await lifecycleService().cleanupStaleErrorBoxes()
     expect(await boxes.findOneBy({ id: target.id })).not.toBeNull()
     expect(await boxes.findOneBy({ id: ordinary.id })).toBeNull()
+    expect(
+      await dataSource.query('SELECT organization_id, box_id FROM box_secret_cleanup WHERE box_id IN ($1, $2)', [
+        ordinary.id,
+        target.id,
+      ]),
+    ).toEqual([{ organization_id: organizationId, box_id: ordinary.id }])
   })
 
   it('protects the selected registry login through a checkpoint without blocking a shadowed prefix', async () => {

@@ -31,13 +31,6 @@ apk_installed() {
     apk info -e "$1" &>/dev/null
 }
 
-# Update package lists
-update_apk() {
-    print_section "🔄 Updating package lists..."
-    run_with_sudo apk update
-    echo ""
-}
-
 # Install system dependencies
 install_system_deps() {
     print_section "📦 Installing system dependencies..."
@@ -90,16 +83,19 @@ install_system_deps() {
         cmake             # Configure/build/run C SDK unit + integration tests
     )
 
+    local missing=()
     for pkg in "${packages[@]}"; do
         print_step "Checking for $pkg... "
         if apk_installed "$pkg"; then
             print_success "Already installed"
         else
-            echo -e "${YELLOW}Installing...${NC}"
-            run_with_sudo apk add --quiet "$pkg"
-            print_success "$pkg installed"
+            echo "Queued for installation"
+            missing+=("$pkg")
         fi
     done
+    if (( ${#missing[@]} )); then
+        run_with_sudo sh "$SCRIPT_DIR/build/install-apk.sh" "${missing[@]}"
+    fi
 
     echo ""
 }
@@ -159,7 +155,7 @@ install_protoc() {
     local PROTOC_URL="https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${PROTOC_ARCH}.zip"
     local PROTOC_ZIP="/tmp/protoc.zip"
 
-    curl -sSL "$PROTOC_URL" -o "$PROTOC_ZIP"
+    sh "$SCRIPT_DIR/build/download-archive.sh" "$PROTOC_URL" "$PROTOC_ZIP"
     run_with_sudo unzip -q -o "$PROTOC_ZIP" -d /usr/local
     rm -f "$PROTOC_ZIP"
 
@@ -176,8 +172,6 @@ main() {
 
     print_section "📋 Checking prerequisites..."
     echo ""
-
-    update_apk
 
     install_system_deps
 

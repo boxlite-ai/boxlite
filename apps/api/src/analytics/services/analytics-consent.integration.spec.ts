@@ -3,6 +3,8 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { recordBusinessEvent } from '../../common/utils/business-event.util'
 import { AnalyticsService } from './analytics.service'
+import { ConsoleAnalyticsController } from '../console-analytics.controller'
+import { RoutePath } from '../../../../shared/console-routes'
 import { ConfigService } from '@nestjs/config'
 import { configuration } from '../../config/configuration'
 import { TypedConfigService } from '../../config/typed-config.service'
@@ -193,6 +195,56 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     } finally {
       offline.disconnect()
       reads.mockRestore()
+    }
+  })
+  it.each([
+    [true, true, 1],
+    [false, true, 0],
+    [true, false, 0],
+  ])('delivers onboarding with viewer grant %s and creator grant %s (%i requests)', async (viewer, creator, count) => {
+    await consent.decide('member', viewer)
+    await consent.decide('creator', creator)
+    await delay(3)
+    const received: unknown[] = []
+    const server = createServer(async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      received.push(JSON.parse(body))
+      res.writeHead(200).end('{"status":1}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const config: Record<string, string> = {
+      'posthog.apiKey': 'phc_test',
+      'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    }
+    const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+    const console = new ConsoleAnalyticsController(consent, analytics)
+    try {
+      const occurredAt = new Date().toISOString()
+      await console.record({ userId: 'member' } as Parameters<typeof console.record>[0], org, {
+        event: 'console_onboarding_step',
+        page: RoutePath.QUICKSTART,
+        occurredAt,
+        action: 'quickstart_template_selected',
+        control: 'button',
+        selection: 'node',
+      })
+      await analytics.onApplicationShutdown()
+      expect(received).toHaveLength(count)
+      if (count) {
+        expect(received[0]).toMatchObject({
+          batch: [
+            {
+              event: 'console_onboarding_step',
+              timestamp: occurredAt,
+              properties: { $groups: { organization: org }, action: 'quickstart_template_selected', selection: 'node' },
+            },
+          ],
+        })
+      }
+    } finally {
+      await analytics.onApplicationShutdown()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
   it('sends CI webhook usage only when the creator consented before job creation', async () => {

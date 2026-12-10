@@ -30,16 +30,18 @@ runs:
       with:
         persist-credentials: false
         ref: ${{ inputs.sha }}
+        path: candidate-source
         submodules: recursive
 
     - uses: ./.github/actions/setup-infra
       with:
+        source-root: candidate-source
         stages: ${{ inputs.stage }}
         stage-config: ${{ inputs.stage-config }}
 
     - name: Resolve the stage
       id: config
-      working-directory: apps/infra
+      working-directory: candidate-source/apps/infra
       shell: bash
       run: |
         set -Eeuo pipefail
@@ -72,7 +74,7 @@ runs:
       uses: google-github-actions/setup-gcloud@v2
 
     - name: Verify the session through mstage
-      working-directory: apps/infra
+      working-directory: candidate-source/apps/infra
       shell: bash
       run: |
         set -Eeuo pipefail
@@ -88,6 +90,6 @@ runs:
     # the failures left are the build itself and a refusal about what is
     # already in the bucket — and neither answer changes on a second ask.
     - name: Build the runner
-      working-directory: apps/infra
+      working-directory: candidate-source/apps/infra
       shell: bash
       run: npm run runner:build -- --stage "${{ inputs.stage }}"

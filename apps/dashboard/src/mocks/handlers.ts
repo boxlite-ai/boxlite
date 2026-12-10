@@ -6,6 +6,7 @@ import { subscriptionCancellationHandlers } from './subscription-cancellation-ha
  */
 
 import { auditHandlers } from './audit-handlers'
+import { secretHandlers } from './secret-handlers'
 import { apiKeyHandlers } from './api-key-handlers'
 import { onboardingHandlers } from './onboarding-handlers'
 import { domainHandlers } from './domain-handlers'
@@ -146,6 +147,7 @@ function planCatalogHandlers(catalog: () => Plan[]) {
 }
 
 export const handlers = [
+  ...secretHandlers(),
   ...subscriptionCancellationHandlers(API_URL, BILLING_API_URL),
   ...auditHandlers(API_URL),
   ...resourceStateHandlers(API_URL),
@@ -701,6 +703,17 @@ export const handlers = [
     const [removed] = MOCK_PAYMENT_METHODS.splice(index, 1)
     if (removed.isDefault && MOCK_PAYMENT_METHODS.length > 0) MOCK_PAYMENT_METHODS[0].isDefault = true
     return new HttpResponse(null, { status: 204 })
+  }),
+  http.get(`${BILLING_API_URL}/organization/:organizationId/referral-code`, ({ params }) => {
+    const index = mockOrganizations.findIndex(({ id }) => id === params.organizationId)
+    const code = ['7KMNP4XZQ2', 'ABCD2345EF', 'GHJK6789LM'][index]
+    if (!code) return new HttpResponse(null, { status: 404 })
+    return HttpResponse.json({
+      organizationId: params.organizationId,
+      code,
+      createdAt: '2026-12-08T03:15:42Z',
+      reward: null,
+    })
   }),
   http.get(`${BILLING_API_URL}/organization/:organizationId/plan`, async () => {
     const preview = billingPreview
