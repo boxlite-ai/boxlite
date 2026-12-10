@@ -1521,6 +1521,9 @@ export class BoxService {
 
   async recover(boxIdOrName: string, organization: Organization, ctx: Context): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
+    // The order is deliberate: recover() checks billing before commercial
+    // admission, the inverse of the admission-first order the
+    // controller/checkpoint/ws-attach sites use — not a missing check.
     billingAdmission.assertAllowed(box.organizationId)
     this.assertCommerciallyAdmitted(box)
 
