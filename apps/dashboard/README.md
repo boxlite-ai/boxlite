@@ -976,12 +976,10 @@ a preview parameter to restore defaults.
 ## Billing usage and cost
 
 Billing → Usage shows a **Usage & Cost** card under This Cycle, for organization
-owners only. It reads `GET /organizations/:id/usage/boxes` and shows, for the
-picked range, the total list-price cost, the number of Boxes with usage, CPU,
-memory and disk hours, the cost split by resource, a cost timeline and a
-sortable, paginated Per-Box table that lists Box IDs. Ranges of two days or less
-use hour buckets; longer ones use day buckets, and the range is capped at 92
-days. The API prices usage, so the card does no cost arithmetic.
+owners only. It reads pure resource usage from `GET /organizations/:id/usage/boxes`
+(capped at 92 days, server-sorted and paginated) and estimates list-price costs
+client-side using Commerce's published `GET /usage-prices` rates. If list prices
+are unavailable, the card still renders archived resource hours and Box totals.
 
 Usage appears once a period is archived: a running Box shows up after it stops
 or its period rolls over at 24 hours. The cost is at list price per Box and can

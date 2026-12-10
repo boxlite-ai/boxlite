@@ -27,7 +27,8 @@ import { useUsageFundingSeriesQuery } from './useUsageFundingSeriesQuery'
 import { useOrganizationConcurrencyQuery } from './useOrganizationConcurrencyQuery'
 import { useOrganizationBoxUsageQuery } from './useOrganizationBoxUsageQuery'
 import {
-  GetOrganizationBoxUsageGranularityEnum,
+  GetOrganizationBoxUsageSortByEnum,
+  GetOrganizationBoxUsageSortOrderEnum,
   GetOrganizationUsageConcurrencyGranularityEnum,
 } from '@boxlite-ai/api-client'
 
@@ -156,7 +157,15 @@ export function useOwnerConcurrencyQuery(
   })
 }
 
-export function useOwnerBoxUsageQuery(granularity: GetOrganizationBoxUsageGranularityEnum, from: Date, to: Date) {
+export function useOwnerBoxUsageQuery(params: {
+  from: Date
+  to: Date
+  sortBy?: GetOrganizationBoxUsageSortByEnum
+  sortOrder?: GetOrganizationBoxUsageSortOrderEnum
+  page?: number
+  pageSize?: number
+  boxId?: string
+}) {
   const scope = useSelectedOrgBillingScope()
-  return useOrganizationBoxUsageQuery({ ...scope, granularity, from, to })
+  return useOrganizationBoxUsageQuery({ ...scope, ...params })
 }

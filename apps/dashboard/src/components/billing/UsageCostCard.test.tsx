@@ -5,18 +5,23 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { act, createElement, type ReactNode } from 'react'
+import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   boxUsageQuery: vi.fn(),
+  usagePricesQuery: vi.fn(),
   role: 'owner',
   pickedRange: { from: new Date(), to: new Date() },
 }))
 
 vi.mock('@/hooks/queries/billingQueries', () => ({
   useOwnerBoxUsageQuery: mocks.boxUsageQuery,
+}))
+
+vi.mock('@/hooks/queries/useUsagePricesQuery', () => ({
+  useUsagePricesQuery: mocks.usagePricesQuery,
 }))
 
 vi.mock('@/hooks/useSelectedOrganization', () => ({
@@ -28,40 +33,33 @@ vi.mock('@/components/ui/date-range-picker', () => ({
     createElement('button', { 'data-testid': 'pick-range', onClick: () => onChange(mocks.pickedRange) }),
 }))
 
-vi.mock('@/components/ui/chart', () => ({
-  ChartContainer: ({ children }: { children: ReactNode }) => createElement('div', {}, children),
-  ChartTooltip: () => null,
-  ChartTooltipContent: () => null,
-}))
-
-vi.mock('recharts', () => ({
-  BarChart: ({ data, children }: { data: unknown; children: ReactNode }) =>
-    createElement('svg', { 'data-testid': 'bar-chart', 'data-points': JSON.stringify(data) }, children),
-  Bar: () => null,
-  CartesianGrid: () => null,
-  XAxis: () => null,
-  YAxis: () => null,
-}))
-
 import { UsageCostCard } from './UsageCostCard'
 
 const now = new Date('2026-12-08T12:00:00.000Z')
-const amount = (cpuHours: number, totalCents: number) => ({
-  cpuHours,
-  memoryGibHours: cpuHours * 2,
-  diskGibHours: cpuHours * 10,
-  costCents: { cpu: totalCents * 0.6, memory: totalCents * 0.3, disk: totalCents * 0.1, total: totalCents },
-})
+const prices = {
+  schemaVersion: 1,
+  currency: 'USD',
+  prices: [
+    { code: 'cpu', unit: 'core_hour', unitPriceCents: 5 },
+    { code: 'mem', unit: 'gib_hour', unitPriceCents: 2 },
+    { code: 'disk', unit: 'gib_hour', unitPriceCents: 0.1 },
+  ],
+}
 const usage = {
   from: new Date('2026-11-08T12:00:00.000Z'),
   to: now,
-  granularity: 'day',
-  total: amount(12, 1000),
-  boxes: [
-    { boxId: 'box-small', ...amount(2, 100) },
-    { boxId: 'box-large', ...amount(10, 900) },
+  page: 1,
+  pageSize: 10,
+  total: {
+    boxCount: 2,
+    cpuHours: 12,
+    memoryGibHours: 20,
+    diskGibHours: 100,
+  },
+  items: [
+    { boxId: 'box-large', cpuHours: 10, memoryGibHours: 16, diskGibHours: 80 },
+    { boxId: 'box-small', cpuHours: 2, memoryGibHours: 4, diskGibHours: 20 },
   ],
-  buckets: [{ from: new Date('2026-11-08T12:00:00.000Z'), to: now, ...amount(12, 1000) }],
 }
 
 describe('UsageCostCard', () => {
@@ -83,6 +81,7 @@ describe('UsageCostCard', () => {
     vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime(now)
     mocks.role = 'owner'
     mocks.boxUsageQuery.mockReset().mockReturnValue({ data: usage, isError: false, refetch: vi.fn() })
+    mocks.usagePricesQuery.mockReset().mockReturnValue({ data: prices })
   })
 
   afterEach(() => {
@@ -92,30 +91,54 @@ describe('UsageCostCard', () => {
     vi.useRealTimers()
   })
 
-  it('shows the last 30 days in day buckets with Boxes ranked by cost', () => {
+  it('requests 30 days sorted by CPU desc, estimates list-price cost, and forwards server-side sort toggles', () => {
     render()
 
-    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith('day', new Date('2026-11-08T12:00:00.000Z'), now)
-    expect(document.body.textContent).toContain('$10.00')
+    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith({
+      from: new Date('2026-11-08T12:00:00.000Z'),
+      to: now,
+      sortBy: 'cpuHours',
+      sortOrder: 'desc',
+      page: 1,
+      pageSize: 10,
+    })
+    // 12 * 5 + 20 * 2 + 100 * 0.1 = 110 cents = $1.10
+    expect(document.body.textContent).toContain('$1.10')
+    expect(document.body.textContent).toContain('12')
     expect(boxIds()).toEqual(['box-large', 'box-small'])
-    expect(
-      JSON.parse(document.querySelector<HTMLElement>('[data-testid="bar-chart"]')?.dataset.points ?? '[]'),
-    ).toEqual([{ time: '2026-11-08T12:00:00.000Z', cpu: 6, memory: 3, disk: 1 }])
 
-    act(() => document.querySelector<HTMLButtonElement>('thead button')?.click())
-    expect(boxIds()).toEqual(['box-small', 'box-large'])
+    // Clicking the CPU header toggles sortOrder to asc.
+    const headers = Array.from(document.querySelectorAll<HTMLButtonElement>('thead button'))
+    act(() => headers[0].click())
+    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sortBy: 'cpuHours', sortOrder: 'asc', page: 1 }),
+    )
+
+    // Clicking the Memory header switches sortBy to memoryGibHours desc.
+    act(() => headers[1].click())
+    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sortBy: 'memoryGibHours', sortOrder: 'desc', page: 1 }),
+    )
   })
 
-  it('asks for hour buckets for a short range and caps a long one at 92 days', () => {
+  it('still renders resource usage when list prices are unavailable', () => {
+    mocks.usagePricesQuery.mockReturnValue({ data: undefined })
+
     render()
 
-    mocks.pickedRange = { from: new Date('2026-12-07T12:00:00.000Z'), to: now }
-    act(() => document.querySelector<HTMLButtonElement>('[data-testid="pick-range"]')?.click())
-    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith('hour', mocks.pickedRange.from, now)
+    expect(document.body.textContent).toContain('—')
+    expect(document.body.textContent).toContain('12')
+    expect(boxIds()).toEqual(['box-large', 'box-small'])
+  })
+
+  it('caps a picked range at 92 days', () => {
+    render()
 
     mocks.pickedRange = { from: new Date('2026-01-01T00:00:00.000Z'), to: now }
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="pick-range"]')?.click())
-    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith('day', new Date('2026-09-07T12:00:00.000Z'), now)
+    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith(
+      expect.objectContaining({ from: new Date('2026-09-07T12:00:00.000Z'), to: now, page: 1 }),
+    )
   })
 
   it('stays hidden from members who are not owners', () => {
