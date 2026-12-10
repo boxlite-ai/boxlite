@@ -443,7 +443,7 @@ function selectsEmptyCoverage(outputs: Record<string, string>, result = 'success
   // This guard uses the common boolean/equality subset of Actions expressions.
   return runInNewContext(job.if.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), {
     github: { event_name: event },
-    needs: { changes: { result, outputs } },
+    needs: { changes: { result, outputs: { 'run-ci': 'true', ...outputs } } },
   }, { timeout: 1000 })
 }
 
@@ -465,8 +465,9 @@ test('documentation-only PRs and merge groups request a validated empty upload',
   assert.equal(upload.with.fail_ci_if_error, true)
 })
 
-test('empty upload cannot replace a selected suite or failed change detection', () => {
+test('empty upload requires successful change detection and no selected coverage suite', () => {
   const outputs = Object.fromEntries(coverageSuites.map((suite) => [suite, 'false']))
+  assert.equal(selectsEmptyCoverage({ ...outputs, 'run-ci': 'false' }, 'success', 'merge_group'), false)
   for (const suite of coverageSuites) {
     for (const value of ['true', '', 'unknown']) {
       assert.equal(selectsEmptyCoverage({ ...outputs, [suite]: value }), false, `${suite}=${value}`)

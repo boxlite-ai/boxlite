@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -24,12 +25,18 @@ const releaseTitle = 'chore(release): bump version to 0.11.2'
 const sharedAction = './.github/actions/is-release-pr'
 const classifier = load(readFileSync(join(root, sharedAction, 'action.yml'), 'utf8')) as any
 
-async function classify(eventName: string, payload: object, lookup?: (request: any) => unknown) {
+async function classify(
+  eventName: string,
+  payload: object,
+  lookup?: (request: any) => unknown,
+  outputs: Record<string, boolean | string> = {},
+) {
   const step = classifier.runs.steps[0]
   assert.equal(classifier.outputs['is-release'].value, `\${{ steps.${step.id}.outputs.result }}`)
   assert.equal(step.with['result-encoding'], 'string')
   return runInNewContext(`(async () => { ${step.with.script} })()`, {
-    core: { setOutput() {} },
+    require: createRequire(import.meta.url),
+    core: { setOutput(name: string, value: boolean | string) { outputs[name] = value } },
     context: { eventName, payload, repo: { owner: 'example', repo: 'boxlite' } },
     github: { rest: { pulls: { get: lookup } } },
   }, { timeout: 1000 })
@@ -48,7 +55,7 @@ test('release audit covers PR updates and title edits without changing Test trig
   assert.ok(!tests.on.pull_request.types.includes('edited'), 'metadata edits must not rerun the test matrices')
 })
 
-test('both workflows use the same classifier and the audit runs only for a matching PR', async () => {
+test('Test and the release audit share release identification', async () => {
   const job = auditJob()
   assert.equal(job.if, "github.event_name == 'pull_request'")
   const release = job.steps.find((s: any) => s.uses === sharedAction)
@@ -65,13 +72,15 @@ test('both workflows use the same classifier and the audit runs only for a match
     [releaseTitle, true], [releaseTitle.toUpperCase(), true], ['fix: ' + releaseTitle, false],
     ['chore(release): bump version to', false], ['chore: update release notes', false],
   ]) {
-    assert.equal(await classify('pull_request', { pull_request: { title, draft: true } }), expected)
+    const outputs: Record<string, boolean | string> = {}
+    assert.equal(await classify('pull_request', { pull_request: { title, draft: true } }, undefined, outputs), expected)
+    assert.equal(outputs['run-queue-ci'], undefined)
   }
 })
 
 test('a queue entry classifies only its own PR and fails on unavailable metadata', async () => {
-  const entry = (number: number) => ({ merge_group: {
-    head_ref: `refs/heads/gh-readonly-queue/main/pr-${number}-${'a'.repeat(40)}`,
+  const entry = (number: number, sha = 'a'.repeat(40)) => ({ merge_group: {
+    head_ref: `refs/heads/gh-readonly-queue/main/pr-${number}-${sha}`,
     head_commit: { message: releaseTitle },
   } })
   const calls: number[] = []
@@ -81,10 +90,16 @@ test('a queue entry classifies only its own PR and fails on unavailable metadata
     calls.push(request.pull_number)
     return { data: { title: request.pull_number === 42 ? releaseTitle : 'fix: docs' } }
   }
-  assert.equal(await classify('merge_group', entry(42), lookup), true)
-  assert.equal(await classify('merge_group', entry(43), lookup), false)
+  for (const [number, isRelease, runCI] of [[42, true, true], [43, false, false], [50, false, true]] as const) {
+    for (const sha of ['a'.repeat(40), 'b'.repeat(40)]) {
+      const output: Record<string, boolean | string> = {}
+      assert.equal(await classify('merge_group', entry(number, sha), lookup, output), isRelease)
+      assert.equal(output['run-queue-ci'], runCI)
+      assert.equal(output.version, isRelease ? '0.11.2' : undefined)
+    }
+  }
   await assert.rejects(classify('merge_group', { merge_group: { head_ref: 'refs/heads/main' } }, lookup), /queue ref/)
-  assert.deepEqual(calls, [42, 43])
+  assert.deepEqual(calls, [42, 42, 43, 43, 50, 50])
   await assert.rejects(classify('merge_group', entry(42), () => { throw Error('HTTP 403') }), /403/)
   await assert.rejects(classify('merge_group', entry(42), () => ({ data: {} })), /title/)
 })

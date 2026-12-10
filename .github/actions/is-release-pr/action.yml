@@ -1,5 +1,5 @@
 name: Identify the release pull request
-description: Match the title of the PR that owns this event or merge queue entry.
+description: Match the PR title and decide whether its merge queue entry runs CI.
 outputs:
   is-release:
     description: Whether the PR has the release version title prefix.
@@ -7,6 +7,9 @@ outputs:
   version:
     description: Full text after the matching title prefix.
     value: ${{ steps.classify.outputs.version }}
+  run-queue-ci:
+    description: Whether the merge queue entry is a release or is sampled for CI.
+    value: ${{ steps.classify.outputs.run-queue-ci }}
 runs:
   using: composite
   steps:
@@ -16,17 +19,25 @@ runs:
         result-encoding: string
         script: |
           let title
+          let pullNumber
           if (context.eventName === 'pull_request' || context.eventName === 'pull_request_target') {
             title = context.payload.pull_request.title
           } else if (context.eventName === 'merge_group') {
             const ref = context.payload.merge_group.head_ref
             const match = /^refs\/heads\/gh-readonly-queue\/.+\/pr-([1-9]\d*)-[0-9a-f]{40}$/.exec(ref)
             if (!match) throw new Error('Cannot identify the pull request from the merge queue ref')
-            const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(match[1]) })
+            pullNumber = Number(match[1])
+            const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber })
             title = data.title
           }
           if (typeof title !== 'string' || !title.length) throw new Error('Missing pull request title')
           const prefix = 'chore(release): bump version to '
-          if (!title.toLowerCase().startsWith(prefix)) return false
-          core.setOutput('version', title.slice(prefix.length))
-          return true
+          const isRelease = title.toLowerCase().startsWith(prefix)
+          if (isRelease) core.setOutput('version', title.slice(prefix.length))
+          if (pullNumber !== undefined) {
+            const { createHash } = require('node:crypto')
+            const key = `${context.repo.owner}/${context.repo.repo}#${pullNumber}`
+            const bucket = createHash('sha256').update(key).digest().readUInt32BE(0) % 10
+            core.setOutput('run-queue-ci', isRelease || bucket === 0)
+          }
+          return isRelease

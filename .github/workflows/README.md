@@ -203,7 +203,7 @@ without requiring another commit. When a user returns it to draft, the new run
 cancels the prior Test run and runs the lightweight selection. The author-review bot uses `GITHUB_TOKEN`;
 [GitHub suppresses that token's draft-conversion event](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow),
 so automatic conversion cannot cancel an already-running matrix. Main pushes,
-merge groups, weekly runs and manual dispatches retain SDK testing.
+selected merge groups, weekly runs and manual dispatches retain SDK testing.
 Deferred coverage may remain pending on a draft; it is never replaced by
 an empty upload when coverage-bearing files changed.
 
@@ -214,11 +214,16 @@ and bypass change filters. Combined Rust and CLI coverage includes non-VM integr
 against a real `boxlite serve` process. Codecov requires 90% coverage of changed lines
 and reports total coverage.
 
-### macOS tests in the merge queue
+### CI sampling in the merge queue
 
-Test resolves the PR number from the queue entry's `gh-readonly-queue/<base>/pr-<number>-<sha>` ref
-and passes its current title to the [shared release classifier](../actions/is-release-pr/action.yml).
-An ordinary entry uses the `linux` platform selection for Rust, Python and Node and skips the Go macOS job.
+All PRs enter the merge queue. Test and Lint use the [shared classifier](../actions/is-release-pr/action.yml)
+to read the current title of the PR identified by the `gh-readonly-queue/<base>/pr-<number>-<sha>` ref.
+A stable hash of the repository and PR number selects about one in ten ordinary PRs, with the same decision across requeues.
+
+Unselected entries skip the test suites and lint jobs, report both required conclusions, and skip Codecov uploads.
+Release entries always run queue CI. PR and post-merge CI use their regular job selection.
+
+A sampled ordinary entry uses the `linux` platform selection for Rust, Python and Node and skips the Go macOS job.
 Linux x64 and ARM64 follow the usual path filters.
 
 Rust has separate Linux and macOS jobs that share the same test steps. A release entry always runs the macOS job, even when the Rust path filter skips Linux. Python, Node and Go also run on macOS when their paths select them.

@@ -60,6 +60,28 @@ for (const [event, draft, expected] of [
   })
 }
 
+test('Test and Lint plan heavy jobs only for selected merge groups', () => {
+  for (const name of ['test.yml', 'lint.yml']) {
+    const { changes } = workflow(name).jobs
+    const release = changes.steps.find((step: any) => step.id === 'release')
+    assert.equal(release.uses, './.github/actions/is-release-pr')
+    assert.equal(evaluate(release.if, { github: { event_name: 'merge_group' } }), true)
+    for (const [event, output, runs] of [
+      ['merge_group', 'false', false],
+      ['merge_group', 'true', true],
+      ['merge_group', '', true],
+      ['pull_request', '', true],
+      ['push', '', true],
+    ] as const) {
+      const ctx = { github: { event_name: event }, steps: { release: { outputs: { 'run-queue-ci': output } } } }
+      assert.equal(evaluate(changes.outputs['run-ci'], ctx), runs, name)
+      for (const step of changes.steps.slice(changes.steps.indexOf(release) + 1)) {
+        assert.equal(evaluate(step.if ?? 'true', ctx), runs, step.id ?? step.name ?? step.uses)
+      }
+    }
+  }
+})
+
 test('Go and Rust selection follows the artifacts each suite uses', () => {
   const jobs = workflow().jobs
   const ctx = context('pull_request')

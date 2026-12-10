@@ -109,6 +109,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.release.outputs.run-queue-ci != 'false' }}
       is-release: ${{ steps.release.outputs.is-release }}
       linux-platforms: ${{ steps.native.outputs.linux-platforms }}
       linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
@@ -136,19 +137,24 @@ jobs:
       nix: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.nix == 'true' }}
     steps:
       - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-boxlite-runner
-      - name: Validate Makefile syntax
-        run: make -n help
       - id: release
         if: github.event_name == 'merge_group'
         uses: ./.github/actions/is-release-pr
+      - uses: ./.github/actions/setup-boxlite-runner
+        if: *run-ci
+      - name: Validate Makefile syntax
+        if: *run-ci
+        run: make -n help
       - uses: ./.github/actions/ci-config
         id: config
+        if: *run-ci
         with:
           full-matrix: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         id: filter
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        if: >-
+          ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' &&
+              (github.event_name != 'merge_group' || steps.release.outputs.run-queue-ci != 'false') }}
         with:
           # In a merge queue, diff against the merge-group base/head (no PR base
           # exists). Empty on pull_request/push, where paths-filter ignores them.
@@ -372,6 +378,7 @@ jobs:
 
       - name: Select test platforms for this run
         id: native
+        if: *run-ci
         env:
           PLATFORMS: ${{ steps.config.outputs.platforms }}
           PYTHON_MATRIX: ${{ steps.config.outputs.python-test-matrix }}
@@ -1358,6 +1365,7 @@ jobs:
     if: >-
       ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
           needs.changes.result == 'success' && needs.changes.outputs['is-release'] != 'true' &&
+          needs.changes.outputs['run-ci'] == 'true' &&
           needs.changes.outputs.rust == 'false' &&
           needs.changes.outputs.python == 'false' &&
           needs.changes.outputs.node == 'false' &&
@@ -1415,6 +1423,10 @@ jobs:
         run: |
           jq -C <<< '${{ toJSON(needs) }}'
           jq --exit-status 'all(.result == "success" or .result == "skipped")' <<< '${{ toJSON(needs) }}'
+
+      - name: Report CI sampling decision
+        if: github.event_name == 'merge_group' && needs.changes.outputs.run-ci == 'false'
+        run: echo 'Test suites skipped for an unsampled merge queue entry.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Require macOS results for the queued release PR
         if: github.event_name == 'merge_group'
