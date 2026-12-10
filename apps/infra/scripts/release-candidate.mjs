@@ -297,7 +297,7 @@ export function draftUnits({ tag, platforms, assets, wheels }) {
   const inventory = new Map(assets
     .filter(({ state, size, id, name }) => state === 'uploaded' && Number.isSafeInteger(size) && size > 0
       && Number.isSafeInteger(id) && id > 0 && assetName.test(name))
-    .map(({ name, id }) => [name, { name, id }]))
+    .map(({ name, id, digest }) => [name, { name, id, digest }]))
   const units = {}
   function add(unit, names) {
     if (names.length && names.every(name => inventory.has(name)))

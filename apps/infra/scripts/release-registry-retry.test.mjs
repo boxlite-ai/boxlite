@@ -13,6 +13,7 @@ import { load } from 'js-yaml'
 import { cacheKey } from '../../../.github/actions/release-build-cache/record.mjs'
 import { stageUnits } from '../../../.github/actions/stage-release-draft/stage.mjs'
 import { runScript } from './tests/release-cache-action.mjs'
+import { draftUnits } from './release-candidate.mjs'
 import { buildKey } from './release-build-plan.mjs'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
@@ -184,10 +185,13 @@ test('a restored Runner with a stale checksum reuses GHCR and passes checksum ve
   const archive = 'boxlite-runner-' + tag + '-linux-amd64.tar.gz'
   const checksum = archive + '.sha256'
   const draft = { [archive]: 'runner bytes', [checksum]: hash('previous archive') + '  ' + archive + '\n' }
+  const assets = Object.entries(draft).map(([name, bytes], index) => ({
+    name, id: index + 1, state: 'uploaded', size: Buffer.byteLength(bytes), digest: 'sha256:' + hash(bytes),
+  }))
   const group = 'runner-linux-amd64'
   const artifactDir = join(dir, 'staged', group)
   const result = await stageUnits({
-    plan: { tag, sha, attempt: 1, drafts: { runner: { files: Object.keys(draft).map(name => ({ name })) } } },
+    plan: { tag, sha, attempt: 1, drafts: draftUnits({ tag, platforms: [], assets, wheels: {} }) },
     platforms: [], run: Number(env.GITHUB_RUN_ID),
     download({ name }, destination) { writeFileSync(join(destination, name), draft[name]) },
     client: {
@@ -226,4 +230,33 @@ esac
   assert.equal(stage.status, 0, stage.stderr)
   const verify = spawnSync('sha256sum', ['-c', checksum], { cwd: candidate, encoding: 'utf8' })
   assert.equal(verify.status, 0, verify.stdout + verify.stderr)
+})
+
+test('unverified Runner downloads schedule only the Runner for rebuilding', async t => {
+  const archive = 'boxlite-runner-' + tag + '-linux-amd64.tar.gz'
+  const sdk = 'boxlite-c-' + tag + '-linux-x64-gnu.tar.gz'
+  const bytes = 'runner bytes'
+  const platforms = [{ target: 'linux-x64-gnu' }]
+  for (const [reason, digest, downloaded] of [
+    ['one changed byte at the same size', 'sha256:' + hash(bytes), 'Runner bytes'],
+    ['missing GitHub digest', null, bytes],
+    ['malformed GitHub digest', hash(bytes), bytes],
+  ]) {
+    await t.test(reason, async () => {
+      const files = { [sdk]: 'sdk bytes', [archive]: downloaded, [archive + '.sha256']: hash(bytes) + '  ' + archive + '\n' }
+      const assets = Object.entries(files).map(([name, content], index) => ({
+        id: index + 1, state: 'uploaded', name, size: Buffer.byteLength(content),
+        digest: name === archive ? digest : 'sha256:' + hash(content),
+      }))
+      const drafts = draftUnits({ tag, platforms, assets, wheels: {} })
+      const uploads = []
+      const result = await stageUnits({
+        plan: { tag, sha, attempt: 1, drafts }, platforms, run: 10,
+        download({ name }, directory) { writeFileSync(join(directory, name), files[name]) },
+        client: { uploadArtifact(name) { uploads.push(name) } },
+      })
+      assert.deepEqual(result.prepared, ['c-linux-x64-gnu'])
+      assert.deepEqual(uploads, ['c-sdk-linux-x64-gnu'])
+    })
+  }
 })

@@ -241,6 +241,7 @@ for (const [path, expected] of [
   ['sdks/python/boxlite/sync_api/_ssh.py', ['rust', 'python']],
   ['sdks/python/tests/test_ssh_native_rest.py', ['rust', 'python']],
   ['scripts/test/coverage-bindings.sh', ['rust', 'infra']],
+  ['scripts/release/select-release.sh', ['infra']],
   ['tests/scripts/test_native_coverage.py', ['rust', 'infra']],
   ['sdks/node/lib/options.ts', ['node']],
   ['src/cli/src/main.rs', ['rust']],
@@ -259,7 +260,7 @@ for (const [path, expected] of [
 
 // Anything a suite filter selects on must also reach the workflow that runs
 // the filter, or a push to main changes the suite's inputs and tests nothing.
-for (const path of ['apps/runner/cmd/runner/main.go', 'apps/secret-server/internal/encryption/cipher.go', 'apps/secret-server/internal/encryption/cipher_test.go', 'apps/secret-server/go.mod', 'apps/go.work', 'apps/go.work.sum', 'openapi/box.openapi.yaml', 'openapi/admin.openapi.yaml']) {
+for (const path of ['scripts/release/select-release.sh', 'apps/runner/cmd/runner/main.go', 'apps/secret-server/internal/encryption/cipher.go', 'apps/secret-server/internal/encryption/cipher_test.go', 'apps/secret-server/go.mod', 'apps/go.work', 'apps/go.work.sum', 'openapi/box.openapi.yaml', 'openapi/admin.openapi.yaml']) {
   test(`a push that selects a suite reaches the Test workflow: ${path}`, () => {
     assert.equal(acceptsFiles('test.yml', 'push', [path]), true)
   })

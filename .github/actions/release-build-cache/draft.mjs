@@ -54,6 +54,7 @@ export async function restoreDraft({ root, directory, unit, plan, run, attempt }
       if (unit === 'runner') {
         const [archive, checksum] = files
         const hash = await digest(join(stage, archive.name))
+        assert.equal('sha256:' + hash, archive.digest, 'Runner archive does not match its GitHub release asset digest: ' + archive.name)
         await writeFile(join(stage, checksum.name), `${hash}  ${archive.name}\n`)
       }
       const origin = prefix + 'producer.json'

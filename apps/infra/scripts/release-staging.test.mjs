@@ -2,6 +2,7 @@
 // Copyright (c) 2026 BoxLite AI
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -37,6 +38,7 @@ test('resolve supplies the native artifact layouts and rebuilds only groups that
     runner: ['runner.tar.gz', 'runner.tar.gz.sha256'],
   }
   const drafts = Object.fromEntries(Object.entries(units).map(([unit, names]) => [unit, { files: names.map(name => ({ name })) }]))
+  drafts.runner.files[0].digest = 'sha256:' + createHash('sha256').update(units.runner[0]).digest('hex')
   const outputs = {}, replaced = []
   const client = {
     listArtifacts: async () => ({ artifacts: [{ name: 'c-sdk-linux-x64-gnu' }] }),
