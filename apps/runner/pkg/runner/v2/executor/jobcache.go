@@ -64,10 +64,17 @@ func (c *jobCache) register(jobID string) (*jobCacheEntry, bool, error) {
 		return entry, false, nil
 	}
 	if len(c.entries) >= c.capacity {
+		// Capacity may only evict a settled entry: a done-but-unreported one
+		// holds the only copy of a result the API never confirmed, and dropping
+		// it would strand that job unreported. While report delivery keeps
+		// failing, such entries are freed only by the TTL sweep above, so a
+		// persistent outage can fill the cache and make register answer
+		// ErrDirectCreateCapacity — the accepted fallback — until each entry
+		// expires, bounded by the cache TTL.
 		var oldestID string
 		var oldest time.Time
 		for id, entry := range c.entries {
-			if entry.done && !entry.reporting && (oldestID == "" || entry.expiresAt.Before(oldest)) {
+			if entry.done && entry.reported && (oldestID == "" || entry.expiresAt.Before(oldest)) {
 				oldestID = id
 				oldest = entry.expiresAt
 			}

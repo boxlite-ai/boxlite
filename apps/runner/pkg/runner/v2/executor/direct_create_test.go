@@ -82,6 +82,43 @@ func setDirectReportStatus(h *harness, status int) {
 	h.mu.Unlock()
 }
 
+// assertNoDirectReports asserts that nothing beyond `count` callbacks arrives
+// within a short window: a settled or refused entry must send nothing further,
+// and a fixed sleep only proved that absence for exactly as long as it waited.
+// Mirrors waitDirectReports' polling shape with the polarity flipped.
+func assertNoDirectReports(t *testing.T, h *harness, count int) {
+	t.Helper()
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		grew := len(h.reported) > count
+		h.mu.Unlock()
+		if grew {
+			t.Fatalf("callbacks grew past %d within the window: %d", count, len(h.reported))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// waitForDirectReportClaimRelease waits until the entry's in-flight report
+// attempt has released its claim: a duplicate accept that lands earlier
+// correctly loses beginReport and sends nothing, so the retry a duplicate is
+// supposed to spawn only exists once the previous attempt has settled.
+func waitForDirectReportClaimRelease(t *testing.T, cache *jobCache, entry *jobCacheEntry) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cache.mu.Lock()
+		released := !entry.reporting
+		cache.mu.Unlock()
+		if released {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the in-flight report never released its claim")
+}
+
 func TestDirectCreateAcceptsBeforeCreateAndDetachesRequestCancellation(t *testing.T) {
 	h := newHarness(t, nil)
 	backend := &directCreateBackend{
@@ -149,14 +186,9 @@ func TestDirectCreateConcurrentRetriesExecuteOnce(t *testing.T) {
 	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	assertNoDirectReports(t, h, 1)
 	if got := backend.calls.Load(); got != 1 {
 		t.Fatalf("native Create calls after confirmed completion = %d, want 1", got)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.reported) != 1 {
-		t.Fatalf("callbacks after confirmed completion = %d, want 1", len(h.reported))
 	}
 }
 
@@ -171,6 +203,14 @@ func TestDirectCreateRetriesOnlyAnUnconfirmedCompletionCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := waitDirectReports(t, h, 1)[0]
+	// The failed attempt releases its claim when the 400 lands client-side, and
+	// a duplicate accept racing that release correctly sends nothing. Wait for
+	// the release so the accept below deterministically owns the retry.
+	entry, _, err := h.executor.directJobCache().register(testJobId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForDirectReportClaimRelease(t, h.executor.directJobCache(), entry)
 	setDirectReportStatus(h, http.StatusOK)
 	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -186,12 +226,7 @@ func TestDirectCreateRetriesOnlyAnUnconfirmedCompletionCallback(t *testing.T) {
 	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(30 * time.Millisecond)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.reported) != 2 {
-		t.Fatalf("confirmed completion produced another callback: %d", len(h.reported))
-	}
+	assertNoDirectReports(t, h, 2)
 }
 
 func TestDirectCreateCacheBoundsCapacityWithoutExpiringRunningJobs(t *testing.T) {
@@ -265,9 +300,16 @@ func TestDirectCreateKeepsRetryingACallbackTheAPIDidNotConfirm(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitDirectReports(t, h, 1)
+	entry, _, err := h.executor.directJobCache().register(testJobId)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	// Each repeat dispatch retries only the saved callback, never native Create.
+	// Each repeat dispatch retries only the saved callback, never native
+	// Create. Each repeat waits for the previous attempt to release its claim:
+	// a dispatch racing an in-flight attempt correctly sends nothing.
 	for want := 2; want <= 3; want++ {
+		waitForDirectReportClaimRelease(t, h.executor.directJobCache(), entry)
 		if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
 			t.Fatal(err)
 		}
@@ -291,14 +333,9 @@ func TestDirectCreateRefusesNewWorkOnceShutdownHasBegun(t *testing.T) {
 	if err := acceptDirectCreate(h.executor, context.Background(), directCreateJob()); !errors.Is(err, ErrDirectCreateShuttingDown) {
 		t.Fatalf("dispatch after shutdown began = %v, want shutdown error", err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	assertNoDirectReports(t, h, 0)
 	if got := backend.calls.Load(); got != 0 {
 		t.Fatalf("native Create ran after shutdown began: %d", got)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.reported) != 0 {
-		t.Fatalf("a refused dispatch still reported: %#v", h.reported)
 	}
 }
 
@@ -323,15 +360,10 @@ func TestDirectCreateStartupReplaySkipsAJobTheIntakeAccepted(t *testing.T) {
 	h.executor.Recover(context.Background(), job)
 	close(backend.release)
 	waitDirectReports(t, h, 1)
-	time.Sleep(30 * time.Millisecond)
+	assertNoDirectReports(t, h, 1)
 
 	if got := backend.calls.Load(); got != 1 {
 		t.Fatalf("native Create calls after replay = %d, want 1", got)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.reported) != 1 {
-		t.Fatalf("callbacks after replay of a running job = %d, want 1", len(h.reported))
 	}
 }
 
@@ -355,15 +387,10 @@ func TestDirectCreateIntakeSkipsAJobTheStartupReplayRegistered(t *testing.T) {
 	}
 	close(backend.release)
 	waitDirectReports(t, h, 1)
-	time.Sleep(30 * time.Millisecond)
+	assertNoDirectReports(t, h, 1)
 
 	if got := backend.calls.Load(); got != 1 {
 		t.Fatalf("native Create calls after duplicate dispatch = %d, want 1", got)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.reported) != 1 {
-		t.Fatalf("callbacks after duplicate dispatch = %d, want 1", len(h.reported))
 	}
 }
 
@@ -406,12 +433,7 @@ func TestDirectReportRetryRunsExactlyOncePerEntry(t *testing.T) {
 
 	// A settled entry reports nothing further, whatever replays arrive.
 	h.executor.retryDirectReport(context.Background(), job, entry, result)
-	time.Sleep(30 * time.Millisecond)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.reported) != 1 {
-		t.Fatalf("callbacks after settled-entry replays = %d, want 1", len(h.reported))
-	}
+	assertNoDirectReports(t, h, 1)
 }
 
 // A failed report releases the reporting claim: the next replay must be able
@@ -438,12 +460,7 @@ func TestDirectReportRetryFailureReleasesTheClaim(t *testing.T) {
 	reports := waitDirectReports(t, h, 3)
 	assertCompleted(t, reports[2])
 	h.executor.retryDirectReport(context.Background(), job, entry, result)
-	time.Sleep(30 * time.Millisecond)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.reported) != 3 {
-		t.Fatalf("callbacks after the settled report = %d, want 3", len(h.reported))
-	}
+	assertNoDirectReports(t, h, 3)
 }
 
 // The retry reports on the executor's context, not the caller's: an HTTP
@@ -509,7 +526,11 @@ func TestDirectCreateDuplicateAcceptCannotReportWhileThePrimaryReports(t *testin
 	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	// The duplicate lost the claim: it must send nothing while the primary's
+	// report is still held in flight. The primary's callback is already
+	// recorded here — the harness appends before the hook runs — so the
+	// window must show no growth beyond it.
+	assertNoDirectReports(t, h, 1)
 
 	close(release)
 	reports := waitDirectReports(t, h, 1)
@@ -519,12 +540,7 @@ func TestDirectCreateDuplicateAcceptCannotReportWhileThePrimaryReports(t *testin
 	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(30 * time.Millisecond)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.reported) != 1 {
-		t.Fatalf("callbacks after the settled report = %d, want 1", len(h.reported))
-	}
+	assertNoDirectReports(t, h, 1)
 }
 
 // The TTL sweep must not drop an entry whose report is still in flight: its
@@ -584,6 +600,9 @@ func TestDirectCreateCacheCapacityEvictionSkipsReportingEntries(t *testing.T) {
 	cache.complete(reporting, result)
 	now = now.Add(30 * time.Second)
 	cache.complete(settled, result)
+	// The evictable candidate must be genuinely settled: reported, not merely
+	// finished. An unreported result stays protected.
+	cache.markReported(settled)
 	if !cache.beginReport(reporting) {
 		t.Fatal("the primary report could not claim the entry")
 	}
@@ -596,5 +615,101 @@ func TestDirectCreateCacheCapacityEvictionSkipsReportingEntries(t *testing.T) {
 	}
 	if len(cache.entries) != 2 {
 		t.Fatalf("entries after the eviction = %d, want the reporting entry plus the new one", len(cache.entries))
+	}
+}
+
+// Capacity eviction must also skip a done-but-unreported entry: its result is
+// the only copy of a report the API never confirmed, and dropping it strands
+// the job unreported. The settled entry is the one spent instead.
+func TestDirectCreateCacheCapacityEvictionKeepsUnreportedEntries(t *testing.T) {
+	now := time.Now()
+	cache := newJobCache(time.Minute, 2, func() time.Time { return now })
+	unreported, _, err := cache.register("job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, _, err := cache.register("job-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := &jobResult{status: apiclient.JOBSTATUS_COMPLETED}
+	cache.complete(unreported, result)
+	now = now.Add(30 * time.Second)
+	cache.complete(settled, result)
+	cache.markReported(settled)
+	// job-1's report failed and released its claim: done, unreported, and the
+	// only copy of that result.
+	if !cache.beginReport(unreported) {
+		t.Fatal("the failed report could not claim the entry")
+	}
+	cache.abandonReport(unreported)
+
+	if _, isNew, err := cache.register("job-3"); err != nil || !isNew {
+		t.Fatalf("registration under capacity pressure = new=%t, err=%v", isNew, err)
+	}
+	if current, isNew, err := cache.register("job-1"); err != nil || isNew || current != unreported {
+		t.Fatalf("unreported entry was capacity-evicted: new=%t, err=%v", isNew, err)
+	}
+	if cache.entries["job-2"] != nil {
+		t.Fatalf("settled entry was not the one evicted: %#v", cache.entries)
+	}
+	if len(cache.entries) != 2 {
+		t.Fatalf("entries after the eviction = %d, want the unreported entry plus the new one", len(cache.entries))
+	}
+}
+
+// When report delivery keeps failing, every slot can hold a done-but-unreported
+// entry none of which capacity may spend: register answers
+// ErrDirectCreateCapacity instead of dropping a report it still owes.
+func TestDirectCreateCacheRejectsWorkWhenEverySlotIsUnreported(t *testing.T) {
+	now := time.Now()
+	cache := newJobCache(time.Minute, 2, func() time.Time { return now })
+	failed, _, err := cache.register("job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owed, _, err := cache.register("job-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := &jobResult{status: apiclient.JOBSTATUS_COMPLETED}
+	cache.complete(failed, result)
+	now = now.Add(30 * time.Second)
+	cache.complete(owed, result)
+	if !cache.beginReport(failed) {
+		t.Fatal("the failed report could not claim the entry")
+	}
+	cache.abandonReport(failed)
+
+	if _, _, err := cache.register("job-3"); !errors.Is(err, ErrDirectCreateCapacity) {
+		t.Fatalf("registration above all-unreported capacity = %v, want capacity error", err)
+	}
+	if current, isNew, err := cache.register("job-1"); err != nil || isNew || current != failed {
+		t.Fatalf("unreported entry was capacity-evicted under pressure: new=%t, err=%v", isNew, err)
+	}
+}
+
+// The unreported entries capacity may not spend are not stuck forever: once
+// past their TTL the sweep reclaims them, so the fallback error clears on its
+// own within the cache TTL.
+func TestDirectCreateCacheSweepReclaimsAnAbandonedUnreportedEntry(t *testing.T) {
+	now := time.Now()
+	cache := newJobCache(time.Minute, 1, func() time.Time { return now })
+	abandoned, _, err := cache.register("job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.complete(abandoned, &jobResult{status: apiclient.JOBSTATUS_COMPLETED})
+	if !cache.beginReport(abandoned) {
+		t.Fatal("the failed report could not claim the entry")
+	}
+	cache.abandonReport(abandoned)
+
+	now = now.Add(2 * time.Minute)
+	if _, isNew, err := cache.register("job-2"); err != nil || !isNew {
+		t.Fatalf("registration after the abandoned entry expired = new=%t, err=%v", isNew, err)
+	}
+	if len(cache.entries) != 1 {
+		t.Fatalf("entries after the sweep = %d, want only the new one", len(cache.entries))
 	}
 }
