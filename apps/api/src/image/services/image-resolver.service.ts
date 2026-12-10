@@ -64,7 +64,16 @@ export type ResolvedImage = {
  */
 @Injectable()
 export class ImageResolverService {
-  // Catalog values expire through LRU eviction or local org invalidation. Other
+  // How long a catalog miss is served without re-reading the catalog. A miss
+  // only means the pull has not landed in this replica's catalog view yet: the
+  // pull may be registering on another replica, and caching the miss forever
+  // would keep handing runners an unpinned ref long after the row exists. The
+  // bound costs one catalog re-read per still-missing ref per replica per
+  // window, and the failure-driven refresh fallback above still covers the
+  // storm case.
+  private static readonly CATALOG_MISS_TTL_MS = 60_000
+  // Catalog hits expire through LRU eviction or local org invalidation;
+  // misses additionally expire on their own short TTL (see the loader). Other
   // instances may retain an old value until a local write or image failure;
   // that failure-driven refresh fallback is intentional. Singleflight
   // coalesces the expensive catalog JOINs.
@@ -146,7 +155,11 @@ export class ImageResolverService {
         : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
       assertPinnedOnCatalogHit(resolved)
       if ((this.catalogGenerations.get(organization.id) ?? 0) === generation) {
-        this.catalogCache.set(key, { ...resolved })
+        this.catalogCache.set(
+          key,
+          { ...resolved },
+          resolved.imageId === undefined ? ImageResolverService.CATALOG_MISS_TTL_MS : undefined,
+        )
       }
       return resolved
     })

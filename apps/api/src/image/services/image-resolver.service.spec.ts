@@ -215,6 +215,52 @@ describe('ImageResolverService', () => {
       }
     })
 
+    /**
+     * A miss is not a fact about the image, only about this replica's catalog
+     * view: the pull may be registering on another replica. So the miss is
+     * cached for one bounded window — cheap while it is likely still true,
+     * then re-read so a landing registration is seen — while a hit pins a
+     * digest and has no such staleness to expire.
+     */
+    it('expires a catalog miss after its bounded window, then re-caches it briefly again', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository(undefined)
+        const service = new ImageResolverService(repository, noLogins)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+
+        now.mockReturnValue(61_000)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+
+        // The re-read miss is cached again, for another window.
+        now.mockReturnValue(70_000)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    it('keeps a catalog hit alive well past the miss window', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const service = new ImageResolverService(repository, noLogins)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+
+        now.mockReturnValue(1_000 + 24 * 60 * 60 * 1000)
+        const resolved = await service.resolve(organization, 'quay.io/acme/app:v1')
+
+        expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+        expect(resolved.imageId).toBe('img-1')
+      } finally {
+        now.mockRestore()
+      }
+    })
+
     it('retries a failed catalog read without caching the failure', async () => {
       const { repository, createQueryBuilder } = makeRepository(undefined)
       const builder = repository.createQueryBuilder('version')
