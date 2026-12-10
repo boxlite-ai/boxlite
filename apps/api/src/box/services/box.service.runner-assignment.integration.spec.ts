@@ -8,6 +8,8 @@ import Redis from 'ioredis'
 import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { RedisLockProvider } from '../common/redis-lock.provider'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -45,6 +47,7 @@ describeIfDatabase('BoxService runner assignment under concurrency (integration,
   let boxRepository: BoxRepository
   let redis: Redis
   let service: BoxService
+  let runnerService: RunnerService
   let ownsDatabase = false
 
   function readyRunner(): Runner {
@@ -124,24 +127,35 @@ describeIfDatabase('BoxService runner assignment under concurrency (integration,
     boxRepository = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
+      {
+        invalidate: jest.fn(),
+        invalidateAndWait: jest.fn().mockResolvedValue(undefined),
+        invalidateOrgId: jest.fn(),
+        invalidateAuthToken: jest.fn(),
+      } as any,
     )
 
     // Real candidate selection: findAvailableRunners / getRandomAvailableRunner /
     // findOneUncachedOrFail all read through this repository, so the score gate
     // and the `excludedRunnerIds` filter are the production ones.
-    const runnerService = Object.create(RunnerService.prototype) as RunnerService
-    Object.assign(runnerService as any, {
+    const runnerServiceInstance = Object.create(RunnerService.prototype) as RunnerService
+    runnerService = runnerServiceInstance
+    Object.assign(runnerServiceInstance as any, {
       runnerRepository: runners,
       configService: { getOrThrow: jest.fn().mockReturnValue(10) },
       dataSource,
+      // The constructor never runs under Object.create, so the candidate
+      // cache and singleflight must be supplied by hand for the top-score
+      // fast path.
+      topScoreRunnersCache: new TtlLruCache<string, any>(1_000, 1_000),
+      lookupSingleflight: new Singleflight(),
     })
 
     service = Object.create(BoxService.prototype) as BoxService
     Object.assign(service as any, {
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       boxRepository,
-      runnerService,
+      runnerService: runnerServiceInstance,
       dataSource,
       // Wired even though assignment reaches for neither: a fixture that omits
       // a collaborator the code under test could use cannot tell an unlocked
@@ -188,6 +202,12 @@ describeIfDatabase('BoxService runner assignment under concurrency (integration,
     await dataSource.query(`DELETE FROM "${schemaName}"."box"`)
     await dataSource.query(`DELETE FROM "${schemaName}"."runner"`)
     await redis.flushdb()
+    // The candidate cache is allowed to answer with a list up to its 1s TTL
+    // old, and production drain writes invalidate it through updateRunner.
+    // These tests drain via raw SQL on another connection — bypassing that
+    // invalidation — and their assertions pin DB-level semantics that only a
+    // fresh read exercises, so each test starts with the TTL elapsed.
+    runnerService['topScoreRunnersCache'].clear()
   })
 
   it('assigns every box in a concurrent burst to the only schedulable runner', async () => {
