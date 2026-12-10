@@ -19,6 +19,7 @@ function makeHarness(initial: Record<string, unknown>) {
   }
   const redisLockProvider = {
     lock: jest.fn().mockResolvedValue(true),
+    remainingTtlMs: jest.fn().mockResolvedValue(1000),
     unlock: jest.fn().mockResolvedValue(undefined),
   }
   return {
@@ -114,18 +115,54 @@ describe('BoxAutoResumeService', () => {
     expect(observed[1]['operation.result']).toBe('timeout')
   })
 
-  it('includes lifecycle-lock waiting in timeout accounting', async () => {
+  it.each([
+    { row: '[R023] a live lock', ttl: 1000, status: 409, code: 'invalid_state', result: 'user_error' },
+    { row: '[R100] a live lock', ttl: 1000, status: 409, code: 'invalid_state', result: 'user_error' },
+    {
+      row: '[R100] a lock with no expiration',
+      ttl: -1,
+      status: 503,
+      code: 'upstream_unavailable',
+      result: 'service_error',
+    },
+  ])('accounts for the full wait and diagnoses $row', async ({ ttl, status, code, result }) => {
     jest.useFakeTimers()
     const { service, admittedBox, redisLockProvider, boxService } = makeHarness({
       id: 'box-1',
       state: BoxState.STOPPED,
     })
     redisLockProvider.lock.mockResolvedValue(false)
+    redisLockProvider.remainingTtlMs.mockResolvedValue(ttl)
     const pending = service.ensureReady(admittedBox, organization).catch((error) => error)
     await jest.advanceTimersByTimeAsync(30_000)
-    expect(await pending).toBeInstanceOf(RequestTimeoutException)
+    expect(await pending).toMatchObject({ status, response: { code } })
     expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
-    expect(observed[1]).toMatchObject({ 'operation.result': 'timeout', 'operation.duration_ms': '30000' })
+    expect(observed[1]).toMatchObject({ 'operation.result': result, 'operation.duration_ms': '30000' })
     expect(observed[0]['operation.requested_at']).toBe(observed[1]['operation.requested_at'])
+  })
+
+  it.each(['[R023] resume', '[R042] preview', '[R091] attach', '[R100] before start'])(
+    'reports a lock service outage during %s',
+    async () => {
+      const { service, admittedBox, redisLockProvider } = makeHarness({ id: 'box-1', state: BoxState.STOPPED })
+      redisLockProvider.lock.mockRejectedValue(Object.assign(new Error('Redis unavailable'), { code: 'ECONNREFUSED' }))
+
+      await expect(service.ensureReady(admittedBox, organization)).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'upstream_unavailable' },
+        retryAfterSeconds: expect.any(Number),
+      })
+    },
+  )
+
+  it('[R090] rejects an archived Box immediately after the fresh read', async () => {
+    const { service, admittedBox, boxService, waiter } = makeHarness({ id: 'box-1', state: BoxState.STOPPED })
+    boxService.ensureStartedForProxy.mockResolvedValue({ id: 'box-1', state: BoxState.ARCHIVED })
+
+    await expect(service.ensureReady(admittedBox, organization)).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'invalid_state' },
+    })
+    expect(waiter.waitForStarted).not.toHaveBeenCalled()
   })
 })

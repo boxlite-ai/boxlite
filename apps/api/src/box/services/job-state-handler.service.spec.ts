@@ -122,7 +122,7 @@ describe('JobStateHandlerService failed pulls', () => {
     return { service, boxRepository, imagePullFailureService }
   }
 
-  const failed = (type: JobType) =>
+  const failed = (type: JobType, errorMessage = 'failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown') =>
     new Job({
       id: 'job-1',
       type,
@@ -130,7 +130,7 @@ describe('JobStateHandlerService failed pulls', () => {
       runnerId: 'runner-1',
       resourceType: ResourceType.BOX,
       resourceId: BOX.id,
-      errorMessage: 'failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown',
+      errorMessage,
     })
 
   /**
@@ -151,8 +151,43 @@ describe('JobStateHandlerService failed pulls', () => {
       expect.objectContaining({
         updateData: expect.objectContaining({
           errorReason: 'explained: failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown',
+          failureCode: 'image_pull_failed',
         }),
       }),
+    )
+  })
+
+  /**
+   * What the runner says about a failed job is what the next request for the
+   * box is answered with. A disk the runner can recover from is the caller's
+   * quota, code or no code. Nothing else is guessed, and a failure never
+   * inherits the cause of the one before it.
+   */
+  it.each([
+    [
+      JobType.CREATE_BOX,
+      'started',
+      '{"errorReason":"start box: context deadline exceeded","recoverable":false,"code":"engine_unavailable"}',
+      'engine_unavailable',
+    ],
+    [
+      JobType.START_BOX,
+      'started',
+      '{"errorReason":"box is already started","recoverable":false,"code":"invalid_state"}',
+      'invalid_state',
+    ],
+    [JobType.STOP_BOX, 'stopped', '{"errorReason":"disk quota exceeded","recoverable":true}', 'resource_exhausted'],
+    [JobType.STOP_BOX, 'stopped', '{"errorReason":"failed to stop vm","recoverable":false}', null],
+    [JobType.DESTROY_BOX, 'destroyed', '{"errorReason":"failed to destroy box","recoverable":false}', null],
+  ])('records the cause of a failed %s', async (type, desiredState, errorMessage, failureCode) => {
+    const h = makeService()
+    h.boxRepository.findOne.mockResolvedValue({ ...BOX, desiredState, failureCode: 'image_pull_failed' })
+
+    await h.service.handleJobCompletion(failed(type, errorMessage))
+
+    expect(h.boxRepository.update).toHaveBeenCalledWith(
+      BOX.id,
+      expect.objectContaining({ updateData: expect.objectContaining({ failureCode }) }),
     )
   })
 

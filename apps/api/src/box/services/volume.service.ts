@@ -165,7 +165,7 @@ export class VolumeService {
         return volume
       }
       if (volume.state === VolumeState.ERROR) {
-        throw new BadRequestError('Volume creation failed')
+        throw new ServiceUnavailableException({ message: 'Volume creation failed', code: 'engine_unavailable' })
       }
 
       const remaining = deadline - Date.now()
@@ -324,7 +324,7 @@ export class VolumeService {
     for (const selector of volumeIdOrNames) {
       const volume = byId.get(selector) ?? byName.get(selector)
       if (!volume) {
-        throw new NotFoundException(`Volume '${selector}' not found`)
+        throw new NotFoundException({ message: `Volume '${selector}' not found`, code: 'not_found' })
       }
       selected.set(selector, volume)
     }
@@ -346,7 +346,11 @@ export class VolumeService {
     // volume's id is not part of this request and must not fail it.
     for (const volume of new Set(selected.values())) {
       if (volume.state !== VolumeState.READY) {
-        throw new BadRequestError(`Volume '${volume.name}' is not in a ready state. Current state: ${volume.state}`)
+        const message = `Volume '${volume.name}' is not in a ready state. Current state: ${volume.state}`
+        if (volume.state === VolumeState.ERROR) {
+          throw new ServiceUnavailableException({ message, code: 'engine_unavailable' })
+        }
+        throw new ConflictException({ message, code: 'invalid_state' })
       }
     }
 

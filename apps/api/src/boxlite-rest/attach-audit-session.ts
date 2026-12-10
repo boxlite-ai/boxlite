@@ -140,7 +140,7 @@ export class AttachAuditSession {
     const request = this.request
     this.cleanup()
     if (!this.connected) {
-      request?.destroy()
+      if (request && !request.destroyed) request.destroy()
       this.completeAttach(0)
       return
     }

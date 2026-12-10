@@ -9,6 +9,7 @@ import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
 
 import { BoxConflictError } from '../errors/box-conflict.error'
+import { RunnerApiError } from '../errors/runner-api-error'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -43,7 +44,7 @@ import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { BoxRepository } from '../repositories/box.repository'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
-import { sanitizeBoxError } from '../utils/sanitize-error.util'
+import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 import { recordBoxRequested } from '../utils/box-business-event.util'
 import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
@@ -403,7 +404,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             break
           }
 
-          const { recoverable, errorReason } = sanitizeBoxError(error)
+          const { recoverable, errorReason, code } = sanitizeBoxError(error)
           this.logger.error(
             {
               event: 'box.sync.failed',
@@ -414,12 +415,18 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             'Error processing desired state',
           )
 
+          const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
+
           const updateData: Partial<Box> = {
             state: BoxState.ERROR,
             // A runner that pulls while it answers the call, rather than in a
             // job, reports a failed pull here.
-            errorReason: await this.imagePullFailureService.reasonFor(box, errorReason),
+            errorReason: reason,
             recoverable,
+            failureCode:
+              failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ??
+              (error instanceof RunnerApiError ? error.failureCode : null) ??
+              null,
           }
 
           try {

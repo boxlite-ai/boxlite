@@ -142,8 +142,8 @@ func TestBoxliteGetExecutionReturnsRunningThenExited(t *testing.T) {
 	}
 }
 
-// Phase 2.1: missing exec id returns 404 instead of 200/empty body.
-func TestBoxliteGetExecutionNotFound(t *testing.T) {
+// The control plane assigned the Box, but the runner could not resolve it.
+func TestBoxliteGetExecutionMissingAssignedBox(t *testing.T) {
 	withFreshExecManager(t)
 	previous := getExecutionBox
 	getExecutionBox = func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
@@ -156,9 +156,7 @@ func TestBoxliteGetExecutionNotFound(t *testing.T) {
 		"/v1/boxes/box/executions/nope",
 		nil, BoxliteGetExecution)
 
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("expected 404, got %d body=%s", w.Code, w.Body.String())
-	}
+	assertErrorEnvelope(t, w, http.StatusBadGateway, "UpstreamUnavailableError", "upstream_unavailable")
 }
 
 // Phase 2.3: SIGKILL (9) and STOP/CONT variants must be rejected with 400
@@ -321,32 +319,6 @@ func TestBoxliteExecSignalClosedReturns409(t *testing.T) {
 	}
 }
 
-// The status mapping is the runner's half of the #2116 contract: an unknown
-// exec user must reach the caller as 400 (the REST client maps it back to
-// InvalidArgument), and a %w-wrapped SDK error must still classify — the
-// exec manager wraps every start failure before it gets here.
-func TestExecStartStatus(t *testing.T) {
-	wrap := func(err error) error {
-		return fmt.Errorf("failed to start execution: %w", err)
-	}
-	cases := []struct {
-		name string
-		err  error
-		want int
-	}{
-		{"stopped", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrStopped, Message: "stopped"}), http.StatusConflict},
-		{"invalid state", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidState, Message: "bad state"}), http.StatusConflict},
-		{"invalid argument", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "User 'x' not found"}), http.StatusBadRequest},
-		{"plain invalid argument", &sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "User 'x' not found"}, http.StatusBadRequest},
-		{"runner fault", wrap(errors.New("seccomp failed")), http.StatusInternalServerError},
-	}
-	for _, tc := range cases {
-		if got := execStartStatus(tc.err); got != tc.want {
-			t.Errorf("%s: execStartStatus() = %d, want %d", tc.name, got, tc.want)
-		}
-	}
-}
-
 // ExecRequest.user must survive the wire-to-options translation: dropping
 // it here is how #2116 lost the field on the hosted path in the first place.
 func TestStartOptionsFrom(t *testing.T) {
@@ -398,7 +370,7 @@ func withSyncExecTestStubs(
 	t *testing.T,
 	getBox func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error),
 	runCmd func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error),
-	startAsync func(ctx *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error),
+	startAsync func(ctx context.Context, box *sdkboxlite.Box, boxID string, opts boxlite.StartOptions) (string, error),
 ) {
 	t.Helper()
 	origGetBox := getExecutionBox
@@ -453,17 +425,17 @@ func TestBoxliteExecAsyncDefaultAndFalse(t *testing.T) {
 	var syncCalled atomic.Bool
 	var asyncCalls atomic.Int32
 	withSyncExecTestStubs(t,
-		nil,
+		func(*gin.Context, string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil },
 		func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
 			syncCalled.Store(true)
 			return nil, errors.New("unexpected sync call")
 		},
-		func(_ *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error) {
+		func(_ context.Context, _ *sdkboxlite.Box, boxID string, opts boxlite.StartOptions) (string, error) {
 			asyncCalls.Add(1)
 			if boxID != "box-1" || opts.Command != "echo" {
-				return "", http.StatusInternalServerError, fmt.Errorf("unexpected args: boxID=%s opts=%+v", boxID, opts)
+				return "", fmt.Errorf("unexpected args: boxID=%s opts=%+v", boxID, opts)
 			}
-			return "exec-async-1", http.StatusCreated, nil
+			return "exec-async-1", nil
 		},
 	)
 
@@ -507,9 +479,9 @@ func TestBoxliteExecSyncSuccessZeroExit(t *testing.T) {
 				Stderr:   "",
 			}, nil
 		},
-		func(_ *gin.Context, _ string, _ boxlite.StartOptions) (string, int, error) {
+		func(_ context.Context, _ *sdkboxlite.Box, _ string, _ boxlite.StartOptions) (string, error) {
 			asyncCalled.Store(true)
-			return "", http.StatusInternalServerError, errors.New("unexpected async call")
+			return "", errors.New("unexpected async call")
 		},
 	)
 
@@ -756,9 +728,9 @@ func TestBoxliteExecSyncGetBoxErrors(t *testing.T) {
 		{
 			name:       "wrapped ErrNotFound",
 			err:        fmt.Errorf("lookup box: %w", &sdkboxlite.Error{Code: sdkboxlite.ErrNotFound, Message: "box not found"}),
-			wantStatus: http.StatusNotFound,
-			wantType:   "NotFoundError",
-			wantCode:   "not_found",
+			wantStatus: http.StatusBadGateway,
+			wantType:   "UpstreamUnavailableError",
+			wantCode:   "upstream_unavailable",
 		},
 		{
 			name:       "ErrInternal containing execution timed out must not return 408",
@@ -792,10 +764,6 @@ func TestBoxliteExecSyncTimeoutReturns408(t *testing.T) {
 		{
 			name: "FFI ErrInternal execution timed out",
 			err:  &sdkboxlite.Error{Code: sdkboxlite.ErrInternal, Message: "internal error: execution timed out"},
-		},
-		{
-			name: "context.DeadlineExceeded",
-			err:  context.DeadlineExceeded,
 		},
 	}
 

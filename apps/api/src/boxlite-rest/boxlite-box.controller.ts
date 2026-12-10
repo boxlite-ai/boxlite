@@ -56,7 +56,7 @@ import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { BoxUsageDto } from '../usage/dto/box-usage.dto'
 import { BoxUsageService } from '../usage/services/box-usage.service'
-import { ReplayValidationPipe } from '../common/replay-validation.pipe'
+import { BoxRequestValidationPipe } from './box-request-validation.pipe'
 import { noEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
@@ -86,7 +86,7 @@ const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 //
 // `whitelist` alone only strips unknown fields; `forbidNonWhitelisted` is what
 // turns a stripped field into a 400. Both are required.
-@UsePipes(new ReplayValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }))
+@UsePipes(new BoxRequestValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }))
 @ApiBearerAuth()
 export class BoxliteBoxController {
   private readonly logger = new Logger(BoxliteBoxController.name)
@@ -147,6 +147,13 @@ export class BoxliteBoxController {
     @UserContext() ctx: Context,
     @Req() request?: Request,
   ): Promise<BoxResponseDto> {
+    const organization = authContext.organization
+    if (!organization?.id) {
+      throw noEffect(
+        new BadRequestException({ message: 'An organization is required to create a box', code: 'invalid_argument' }),
+      )
+    }
+
     if (dto.checkpoint_id !== undefined) {
       return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
     }
@@ -162,7 +169,6 @@ export class BoxliteBoxController {
       throw new BadRequestException('VOLUME_MOUNT_OPTIONS_DISABLED: typed mounts are not enabled for this deployment')
     }
 
-    const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
     const maxCreatedBoxes = this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
     void maxCreatedBoxes.catch(() => undefined)
@@ -395,6 +401,13 @@ export class BoxliteBoxController {
         authContext.organizationId,
         30,
         request?.[ON_BOX_STARTED],
+        {
+          id: box.id,
+          state: box.state,
+          errorReason: box.errorReason,
+          failureCode: box.failureCode,
+          acceptedStart: true,
+        },
       )
       return boxToBoxResponse(dto)
     }
@@ -403,7 +416,19 @@ export class BoxliteBoxController {
     if (box.state === BoxState.STARTED) request?.[ON_BOX_STARTED]?.()
     let dto = await this.boxService.toBoxDto(box)
     if (dto.state !== BoxState.STARTED) {
-      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED])
+      dto = await this.boxStateWaiter.waitForStarted(
+        box.id,
+        authContext.organizationId,
+        30,
+        request?.[ON_BOX_STARTED],
+        {
+          id: box.id,
+          state: box.state,
+          errorReason: box.errorReason,
+          failureCode: box.failureCode,
+          acceptedStart: true,
+        },
+      )
     }
     return boxToBoxResponse(dto)
   }

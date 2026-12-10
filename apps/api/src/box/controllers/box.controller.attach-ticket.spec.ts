@@ -5,6 +5,8 @@
 
 import { Reflector } from '@nestjs/core'
 import { GUARDS_METADATA } from '@nestjs/common/constants'
+import { QueryFailedError } from 'typeorm'
+import { AllExceptionsFilter } from '../../filters/all-exceptions.filter'
 import { BoxController } from './box.controller'
 import { BoxAccessGuard } from '../guards/box-access.guard'
 import { AttachTicketService } from '../services/attach-ticket.service'
@@ -34,6 +36,40 @@ function makeController() {
   return { controller, boxService, attachTickets }
 }
 
+async function readHttpFailure(attempt: Promise<unknown>, path: string) {
+  const error = await attempt.then(
+    () => {
+      throw new Error('Expected the request to fail')
+    },
+    (failure: unknown) => failure,
+  )
+  const json = jest.fn()
+  const status = jest.fn().mockReturnValue({ json })
+  const setHeader = jest.fn()
+  const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
+  await filter.catch(error, {
+    switchToHttp: () => ({
+      getResponse: () => ({ status, setHeader }),
+      getRequest: () => ({ path, url: path }),
+    }),
+  } as never)
+  return { status: status.mock.calls[0][0], code: json.mock.calls[0][0].code, headers: setHeader.mock.calls }
+}
+
+function unavailablePostgres() {
+  return new QueryFailedError('SELECT box', [], Object.assign(new Error('Postgres unavailable'), { code: '08006' }))
+}
+
+function authorizeBoxLookup(handler: (...args: never[]) => unknown, lookupError: Error) {
+  const guard = new BoxAccessGuard({ getOrganizationId: jest.fn().mockRejectedValue(lookupError) } as never)
+  return guard.canActivate({
+    getHandler: () => handler,
+    switchToHttp: () => ({
+      getRequest: () => ({ params: { boxIdOrName: 'my-box' }, user: { organizationId: 'org-1', role: 'user' } }),
+    }),
+  } as never)
+}
+
 describe('BoxController.createAttachTicket', () => {
   // A ticket unlocks an interactive shell, so it takes what exec takes.
   it('requires write:boxes on a box the caller can reach', () => {
@@ -42,6 +78,44 @@ describe('BoxController.createAttachTicket', () => {
       OrganizationResourcePermission.WRITE_BOXES,
     ])
     expect(Reflect.getMetadata(GUARDS_METADATA, handler)).toContain(BoxAccessGuard)
+  })
+
+  it.each([
+    ['a Postgres outage', unavailablePostgres, 503, 'database_error', [['Retry-After', '5']]],
+    ['a program error', () => new TypeError('bad lookup'), 500, 'internal', []],
+  ] as const)(
+    '[R093] reports %s during the ticket authorization lookup',
+    async (_name, makeError, status, code, headers) => {
+      const attempt = authorizeBoxLookup(BoxController.prototype.createAttachTicket, makeError())
+      await expect(readHttpFailure(attempt, '/api/box/my-box/attach-tickets')).resolves.toEqual({
+        status,
+        code,
+        headers,
+      })
+    },
+  )
+
+  it('[R093] reports a database outage during the handler’s Box lookup', async () => {
+    const { controller, boxService } = makeController()
+    boxService.findOneByIdOrName.mockRejectedValue(unavailablePostgres())
+    const caller = { userId: 'user-1', organizationId: 'org-1' } as never
+    const attempt = controller.createAttachTicket(caller, 'my-box', { executionId: 'exec-1' })
+
+    await expect(readHttpFailure(attempt, '/api/box/my-box/attach-tickets')).resolves.toEqual({
+      status: 503,
+      code: 'database_error',
+      headers: [['Retry-After', '5']],
+    })
+  })
+
+  it('[R176] reports a generic Box authorization lookup outage as a database error', async () => {
+    const attempt = authorizeBoxLookup(BoxController.prototype.getBox, unavailablePostgres())
+
+    await expect(readHttpFailure(attempt, '/api/box/my-box')).resolves.toEqual({
+      status: 503,
+      code: 'database_error',
+      headers: [['Retry-After', '5']],
+    })
   })
 
   // The attach upgrade compares the ticket's box with the box it resolves,

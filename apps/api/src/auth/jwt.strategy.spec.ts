@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { AddressInfo } from 'node:net'
+import { HttpStatus } from '@nestjs/common'
 import { Request } from 'express'
 import * as jose from 'jose'
 import { JwtStrategy } from './jwt.strategy'
@@ -13,7 +17,7 @@ import { Context } from '../common/context/context'
 
 import { ReferralRegistrationException } from '../exceptions/referral-registration.exception'
 
-function buildStrategy(protectedRegistration = true) {
+function buildStrategy(protectedRegistration = true, jwksUri = 'https://example.com/.well-known/jwks.json') {
   const createdUser = { id: 'user-1', role: 'user', email: 'new@boxlite.dev' }
 
   const userService = {
@@ -25,7 +29,7 @@ function buildStrategy(protectedRegistration = true) {
   const loginEvents = { recordFirstUse: jest.fn().mockResolvedValue(undefined) } as unknown as LoginEventRecorder
 
   const strategy = new JwtStrategy(
-    { jwksUri: 'https://example.com/.well-known/jwks.json', audience: 'aud', issuer: 'iss' },
+    { jwksUri, audience: 'aud', issuer: 'iss' },
     userService,
     { get: () => (protectedRegistration ? { sitekey: 'configured' } : undefined), getOrThrow: () => 'us' } as never,
     loginEvents,
@@ -240,5 +244,39 @@ describe('JwtStrategy.verifyToken', () => {
     await expect(strategy.verifyToken(token, 'http://localhost:3001/mcp')).rejects.toThrow(
       jose.errors.JOSEAlgNotAllowed,
     )
+  })
+})
+
+describe('JwtStrategy — identity provider outage', () => {
+  it.each([false, true])('[R159] reports a JWKS outage when the provider responds: %s', async (providerResponds) => {
+    const server = createServer((_request, response) => response.writeHead(503).end())
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address() as AddressInfo
+    async function closeServer() {
+      const closed = once(server, 'close')
+      server.close()
+      await closed
+    }
+    if (!providerResponds) await closeServer()
+    const { strategy } = buildStrategy(true, `http://127.0.0.1:${port}/.well-known/jwks.json`)
+    const segment = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
+    const token = `${segment({ alg: 'RS256', kid: 'any' })}.${segment({ sub: 'user-1' })}.signature`
+    // passport-jwt keeps its key provider private; this is the call it makes for a token.
+    const keyProvider = (
+      strategy as unknown as {
+        _secretOrKeyProvider: (request: unknown, token: string, done: (error: Error | null) => void) => void
+      }
+    )._secretOrKeyProvider
+    try {
+      const handedBack = await new Promise<Error | null>((resolve) => keyProvider({}, token, resolve))
+      expect(handedBack).toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        response: { code: 'upstream_unavailable' },
+        retryAfterSeconds: expect.any(Number),
+      })
+    } finally {
+      if (providerResponds) await closeServer()
+    }
   })
 })

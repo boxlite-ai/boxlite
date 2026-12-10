@@ -13,12 +13,19 @@ import {
   ArgumentsHost,
   HttpException,
   Logger,
-  HttpStatus,
   NotFoundException,
   UnauthorizedException,
+  InternalServerErrorException,
 } from '@nestjs/common'
-import { ThrottlerException } from '@nestjs/throttler'
+import { TypeORMError } from 'typeorm'
 import { FailedAuthTrackerService } from '../auth/failed-auth-tracker.service'
+import {
+  DependencyOutageError,
+  isPostgresOutage,
+  isRedisOutage,
+  isUnreachable,
+} from '../exceptions/dependency-outage.exception'
+import { FailedAuthRateLimitError } from '../exceptions/failed-auth-rate-limit.exception'
 
 const ADMIN_ERRORS: Record<number, [string, string]> = {
   400: ['InvalidArgumentError', 'invalid_argument'],
@@ -30,6 +37,15 @@ const ADMIN_ERRORS: Record<number, [string, string]> = {
   429: ['ResourceExhaustedError', 'resource_exhausted'],
   502: ['UpstreamUnavailableError', 'upstream_unavailable'],
   503: ['UpstreamUnavailableError', 'upstream_unavailable'],
+}
+
+/**
+ * A known Postgres driver error identifies the database. A bare socket error
+ * can come from any upstream dependency.
+ */
+function reportedOutage(error: unknown): 'database_error' | 'upstream_unavailable' | undefined {
+  if (error instanceof TypeORMError) return isPostgresOutage(error) ? 'database_error' : undefined
+  return isRedisOutage(error, 'unknown') || isUnreachable(error) ? 'upstream_unavailable' : undefined
 }
 
 @Catch()
@@ -49,6 +65,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     let message: string
     let code: string | undefined
     let boxId: string | undefined
+    let recoverable: boolean | undefined
     // Image progress is forwarded rather than
     // flattened because it is the same shape a successful box response
     // publishes, and a caller that parses one should not need a second parser.
@@ -71,12 +88,22 @@ export class AllExceptionsFilter implements ExceptionFilter {
       try {
         await this.failedAuthTracker.incrementFailedAuth(request, response)
       } catch (trackingError) {
-        if (trackingError instanceof ThrottlerException) {
+        if (trackingError instanceof FailedAuthRateLimitError) {
           exception = trackingError
         } else {
           this.logger.error('Failed to track authentication failure:', trackingError)
         }
       }
+    }
+
+    // Whatever is not an HTTP answer is an outage some dependency reported or a
+    // defect. Both are answered as an HTTP error from here on.
+    if (!(exception instanceof HttpException)) {
+      this.logger.error(exception)
+      const outage = reportedOutage(exception)
+      exception = outage
+        ? new DependencyOutageError(outage, 'A dependency is temporarily unavailable.')
+        : new InternalServerErrorException({ message: 'An unexpected error occurred.', code: 'internal' })
     }
 
     if (exception instanceof HttpException) {
@@ -94,6 +121,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
         code = typeof responseCode === 'string' ? responseCode : undefined
         const responseBoxId = (exceptionResponse as Record<string, unknown>).boxId
         boxId = typeof responseBoxId === 'string' && responseBoxId.length > 0 ? responseBoxId : undefined
+        const responseRecoverable = (exceptionResponse as Record<string, unknown>).recoverable
+        recoverable = typeof responseRecoverable === 'boolean' ? responseRecoverable : undefined
         const responseProgress = (exceptionResponse as Record<string, unknown>).progress
         progress =
           typeof responseProgress === 'object' && responseProgress !== null && !Array.isArray(responseProgress)
@@ -105,13 +134,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       if (typeof retryAfterSeconds === 'number' && Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0) {
         response.setHeader('Retry-After', retryAfterSeconds.toString())
       }
-    } else {
-      this.logger.error(exception)
-      error = STATUS_CODES[HttpStatus.INTERNAL_SERVER_ERROR]
-      message = 'An unexpected error occurred.'
-      statusCode = HttpStatus.INTERNAL_SERVER_ERROR
     }
-
     if (isAdminApi) {
       const [type, code] = ADMIN_ERRORS[statusCode] ?? ['InternalError', 'internal']
       const requestId = response.getHeader('X-Request-Id')
@@ -130,6 +153,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       ...(code ? { code } : {}),
       ...(boxId ? { boxId } : {}),
       ...(progress ? { progress } : {}),
+      ...(recoverable !== undefined ? { recoverable } : {}),
     })
   }
 }

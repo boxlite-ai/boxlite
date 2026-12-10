@@ -178,14 +178,15 @@ type ManagedExec struct {
 	// retention so long-running execs are not evicted immediately on exit.
 	doneAt time.Time
 
-	attachMu         sync.Mutex
-	Connected        bool
-	ConnectedAt      time.Time
-	AttachSessions   int
-	LastDisconnectAt time.Time
-	SignaledHUP      bool
-	SignaledTERM     bool
-	ReapingKill      bool
+	attachMu            sync.Mutex
+	Connected           bool
+	ConnectedAt         time.Time
+	AttachSessions      int
+	LastDisconnectAt    time.Time
+	attachTransportLost bool
+	SignaledHUP         bool
+	SignaledTERM        bool
+	ReapingKill         bool
 	// Escalating is true while the reaper is delivering a cooperative signal
 	// (HUP/TERM). MarkConnected() rejects while set, closing the TOCTOU gap
 	// between tryEscalate releasing attachMu and Signal() reaching the process.
@@ -1004,15 +1005,13 @@ func (m *ExecManager) evictExited(e *ManagedExec) {
 // /attach WebSocket handler needs without touching the existing SSE/POST
 // helpers above.
 
-// MarkConnected claims the single-attach slot. Returns false if another
-// client is already attached OR the reaper has claimed a terminal kill.
-// A successful claim resets the escalation flags so a subsequent
-// disconnect starts a fresh reap clock.
-func (e *ManagedExec) MarkConnected() bool {
+// MarkConnected claims the single-attach slot. A failed claim snapshots the
+// occupant and reaper state under the same lock as the claim attempt.
+func (e *ManagedExec) MarkConnected() (bool, AttachState) {
 	e.attachMu.Lock()
 	defer e.attachMu.Unlock()
 	if e.Connected || e.ReapingKill || e.Escalating {
-		return false
+		return false, e.attachStateLocked()
 	}
 	e.Connected = true
 	e.ConnectedAt = time.Now()
@@ -1020,7 +1019,7 @@ func (e *ManagedExec) MarkConnected() bool {
 	e.LastDisconnectAt = time.Time{}
 	e.SignaledHUP = false
 	e.SignaledTERM = false
-	return true
+	return true, AttachState{}
 }
 
 // AttachState is a snapshot of the attach-slot bookkeeping for the /attach
@@ -1036,18 +1035,32 @@ type AttachState struct {
 	// Reaping is true once the reaper has claimed the exec, so no client
 	// may attach again.
 	Reaping bool
+	// TransportLost is true while a confirmed lost connection still holds the slot.
+	TransportLost bool
 }
 
 // AttachState snapshots the attach-slot bookkeeping under attachMu.
 func (e *ManagedExec) AttachState() AttachState {
 	e.attachMu.Lock()
 	defer e.attachMu.Unlock()
+	return e.attachStateLocked()
+}
+
+func (e *ManagedExec) attachStateLocked() AttachState {
 	return AttachState{
-		Connected:   e.Connected,
-		ConnectedAt: e.ConnectedAt,
-		Sessions:    e.AttachSessions,
-		Reaping:     e.ReapingKill || e.Escalating,
+		Connected:     e.Connected,
+		ConnectedAt:   e.ConnectedAt,
+		Sessions:      e.AttachSessions,
+		Reaping:       e.ReapingKill || e.Escalating,
+		TransportLost: e.attachTransportLost,
 	}
+}
+
+// MarkAttachTransportLost records a failed transport while teardown still owns the slot.
+func (e *ManagedExec) MarkAttachTransportLost() {
+	e.attachMu.Lock()
+	defer e.attachMu.Unlock()
+	e.attachTransportLost = true
 }
 
 // FinishEscalation clears the Escalating flag after signal delivery so
@@ -1081,6 +1094,7 @@ func (e *ManagedExec) MarkDisconnected() {
 	e.attachMu.Lock()
 	defer e.attachMu.Unlock()
 	e.Connected = false
+	e.attachTransportLost = false
 	e.LastDisconnectAt = time.Now()
 }
 

@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { AddressInfo } from 'node:net'
 import { RunnerAdapterV0 } from './runnerAdapter.v0'
 
 describe('RunnerAdapterV0 createBox', () => {
@@ -303,5 +306,79 @@ describe('RunnerAdapterV0 filestore guard', () => {
     await adapter.init({ id: 'runner-1', apiUrl: 'http://runner.invalid', supportsPrivileged: true } as any)
 
     await expect(adapter.recoverBox(filestoreBox)).rejects.toThrow(/requires a v2 runner/)
+  })
+})
+
+describe('RunnerAdapterV0 lifecycle errors', () => {
+  it.each([
+    {
+      row: '[R011]',
+      http: 503,
+      body: { message: 'Runner host storage is full', code: 'upstream_unavailable' },
+      status: 503,
+      code: 'upstream_unavailable',
+      retryAfter: 5,
+    },
+    {
+      row: '[R158]',
+      http: 404,
+      body: { message: 'Box missing', code: 'NOT_FOUND' },
+      status: 502,
+      code: 'upstream_unavailable',
+    },
+    {
+      row: '[R161]',
+      http: 401,
+      body: { message: 'Invalid bearer token', code: 'UNAUTHORIZED' },
+      status: 502,
+      code: 'upstream_unavailable',
+    },
+    { row: '[R164]', http: 504, body: 'gateway timed out', status: 504, code: 'timeout' },
+    { row: '[R164]', http: 504, body: { message: 'gateway timed out', statusCode: 500 }, status: 504, code: 'timeout' },
+    { row: '[R168]', http: 500, body: { message: 'Internal error' }, status: 500, code: 'internal' },
+    { row: '[R168]', http: 503, body: { message: 'Unavailable' }, status: 503, code: 'upstream_unavailable' },
+    {
+      row: '[R168]',
+      http: 500,
+      body: { message: 'Internal error', code: 'unsupported_code' },
+      status: 502,
+      code: 'upstream_unavailable',
+    },
+    { row: '[R168]', http: 503, body: 'upstream error', status: 502, code: 'upstream_unavailable' },
+    { row: '[R168]', http: 505, body: { message: 'Invalid status' }, status: 502, code: 'upstream_unavailable' },
+    { row: '[R168]', http: undefined, body: undefined, status: 502, code: 'upstream_unavailable' },
+  ])('$row maps Runner status $http and body $body', async ({ http, body, status, code, retryAfter }) => {
+    const server = createServer((_request, response) => {
+      if (http === undefined) {
+        response.destroy()
+        return
+      }
+      const json = typeof body !== 'string'
+      response.setHeader('Content-Type', json ? 'application/json' : 'text/plain')
+      if (retryAfter) response.setHeader('Retry-After', retryAfter)
+      response.writeHead(http).end(json ? JSON.stringify(body) : body)
+    })
+    const listening = once(server, 'listening')
+    server.listen(0, '127.0.0.1')
+    await listening
+    const adapter = new RunnerAdapterV0()
+    try {
+      await adapter.init({ apiUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` } as never)
+      const error = await adapter.boxInfo('assigned-box').catch((error) => error)
+      expect(error.getStatus()).toBe(status)
+      expect(error.getResponse()).toMatchObject({ code })
+      expect(error.retryAfterSeconds).toBe(retryAfter)
+    } finally {
+      const closed = once(server, 'close')
+      server.close()
+      server.closeAllConnections()
+      await closed
+    }
+  })
+
+  it('[R167] identifies a missing Runner URL as configuration failure', async () => {
+    const adapter = new RunnerAdapterV0()
+
+    await expect(adapter.init({} as never)).rejects.toMatchObject({ status: 500, response: { code: 'config_error' } })
   })
 })

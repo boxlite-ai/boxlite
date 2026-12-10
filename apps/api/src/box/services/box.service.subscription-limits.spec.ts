@@ -8,6 +8,8 @@ import { Context } from '../../common/context/context'
 import { createBoxToCreateBox } from '../../boxlite-rest/mappers/box-to-box.mapper'
 import { OrganizationController } from '../../organization/controllers/organization.controller'
 import { Organization } from '../../organization/entities/organization.entity'
+import axios from 'axios'
+import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 
 const baseline = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
 const subscribed = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 }
@@ -45,6 +47,31 @@ describe('subscription Box resource limits', () => {
 
   const request = (cpus = 16, memory_mib = 32768, disk_size_gb = 100) =>
     createBoxToCreateBox({ image: 'example/app:latest', cpus, memory_mib, disk_size_gb })
+
+  it('[R120] reports a verified subscriber limit as resource exhaustion', async () => {
+    await expect(service.create(request(16, 32768, 101), organization, Context.user())).rejects.toMatchObject({
+      status: 429,
+      response: { code: 'resource_exhausted' },
+    })
+  })
+
+  it('[R128] preserves a retryable response when Commerce cannot verify an above-default request', async () => {
+    const commerce = jest.spyOn(axios, 'get').mockRejectedValue(new Error('Commerce connection refused'))
+    const limits = new OrganizationBoxLimitsService(
+      { get: () => 'https://commerce.example' } as never,
+      { get: jest.fn().mockResolvedValue(null) } as never,
+    )
+    Object.assign(service, { organizationBoxLimits: limits })
+
+    try {
+      await expect(service.create(request(), organization, Context.user())).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'upstream_unavailable' },
+      })
+    } finally {
+      commerce.mockRestore()
+    }
+  })
 
   it.each([
     [0.125, 4096, 20],

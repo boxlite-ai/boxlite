@@ -25,24 +25,21 @@ func (p *Proxy) hasBoxAccess(ctx context.Context, boxId string, authToken string
 	apiClient := p.getUserApiClient(ctx, authToken)
 
 	_, res, err := apiClient.PreviewAPI.HasBoxAccess(ctx, boxId).Execute()
-	if res != nil && res.StatusCode == http.StatusOK {
-		return true, nil
-	}
-	openapiErr := common_errors.ConvertOpenAPIError(err)
-
-	if openapiErr != nil {
-		if res != nil && res.StatusCode >= 400 && res.StatusCode < 500 &&
-			res.StatusCode != http.StatusRequestTimeout && res.StatusCode != http.StatusTooManyRequests {
+	if res != nil {
+		switch res.StatusCode {
+		case http.StatusOK:
+			// The status is the authorization decision. The API may send its
+			// successful boolean as plain text.
+			return true, nil
+		case http.StatusUnauthorized:
 			return false, nil
+		case http.StatusForbidden:
+			return false, &utils.NonRetryableError{Err: proxyFailure(http.StatusForbidden, "box access denied")}
+		case http.StatusNotFound:
+			return false, &utils.NonRetryableError{Err: proxyFailure(http.StatusNotFound, "box not found")}
 		}
-		if !common_errors.IsRetryableOpenAPIError(openapiErr) {
-			return false, &utils.NonRetryableError{Err: openapiErr}
-		}
-
-		return false, openapiErr
 	}
-
-	return false, nil
+	return false, common_errors.ConvertOpenAPIError(err)
 }
 
 type clientIPContextKey struct{}

@@ -22,6 +22,7 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
 	"github.com/containerd/errdefs"
@@ -791,7 +792,7 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
 	if strings.ContainsAny(boxId, "/\\") || strings.Contains(boxId, "..") {
-		return "", fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxId)
+		return "", errdefs.ErrInvalidArgument.WithMessage(fmt.Sprintf("invalid box id %q: must not contain path separators or '..'", boxId))
 	}
 
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
@@ -849,7 +850,7 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	// volume mount record paths below all key off boxId, so a
 	// traversal-shaped id is rejected before any of them runs.
 	if strings.ContainsAny(boxId, "/\\") || strings.Contains(boxId, "..") {
-		return fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxId)
+		return errdefs.ErrInvalidArgument.WithMessage(fmt.Sprintf("invalid box id %q: must not contain path separators or '..'", boxId))
 	}
 
 	operation, err := c.checkpointOperations().Lock(ctx, boxId)
@@ -1115,7 +1116,11 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 	}
 	bx, err := c.runtime.Get(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("box %s not found: %w", boxId, err)
+		err = fmt.Errorf("box %s not found: %w", boxId, err)
+		if boxlite.IsNotFound(err) {
+			err = fmt.Errorf("%w: %w", common.ErrBoxMissing, err)
+		}
+		return nil, err
 	}
 
 	c.mu.Lock()

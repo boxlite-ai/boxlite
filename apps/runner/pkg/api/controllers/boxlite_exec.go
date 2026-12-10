@@ -7,10 +7,12 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
@@ -29,20 +31,18 @@ var runSyncCmd = func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.Exe
 	return cmd.Exec(ctx)
 }
 
-var startAsyncExec = func(ctx *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error) {
-	r, err := runner.GetInstance(nil)
-	if err != nil {
-		return "", http.StatusInternalServerError, err
+var startAsyncExec = func(ctx context.Context, bx *sdkboxlite.Box, boxID string, opts boxlite.StartOptions) (string, error) {
+	return execManager.Start(ctx, bx, boxID, opts)
+}
+
+var errAssignedBoxMissing = errors.New("assigned box missing from runner")
+
+func lookupExecutionBox(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
+	bx, err := getExecutionBox(ctx, boxID)
+	if errors.Is(err, common.ErrBoxMissing) || sdkboxlite.IsNotFound(err) {
+		return nil, fmt.Errorf("%w: %w", errAssignedBoxMissing, err)
 	}
-	bx, err := r.Boxlite.GetBox(ctx.Request.Context(), boxID)
-	if err != nil {
-		return "", http.StatusNotFound, fmt.Errorf("box not found: %s", err)
-	}
-	execID, err := execManager.Start(ctx.Request.Context(), bx, boxID, opts)
-	if err != nil {
-		return "", execStartStatus(err), fmt.Errorf("exec failed: %s", err)
-	}
-	return execID, http.StatusCreated, nil
+	return bx, err
 }
 
 func resolveManagedExecution(ctx *gin.Context, boxID, execID string, attach bool) (*boxlite.ManagedExec, error) {
@@ -57,12 +57,12 @@ func resolveManagedExecution(ctx *gin.Context, boxID, execID string, attach bool
 			return cached, nil
 		}
 	}
-	bx, err := getExecutionBox(ctx, boxID)
+	bx, err := lookupExecutionBox(ctx, boxID)
 	if err != nil {
 		if !attach && cached != nil {
 			return cached, nil
 		}
-		return nil, fmt.Errorf("box not found: %w", err)
+		return nil, err
 	}
 	if attach {
 		return execManager.Attach(ctx.Request.Context(), bx, execID, boxID)
@@ -71,14 +71,18 @@ func resolveManagedExecution(ctx *gin.Context, boxID, execID string, attach bool
 }
 
 func BoxliteListExecutions(ctx *gin.Context) {
-	bx, err := getExecutionBox(ctx, ctx.Param("boxId"))
+	bx, err := lookupExecutionBox(ctx, ctx.Param("boxId"))
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("box not found: %s", err)})
+		respondExecError(ctx, err)
 		return
 	}
 	entries, err := bx.Executions().List(ctx.Request.Context())
 	if err != nil {
-		ctx.JSON(execStartStatus(err), gin.H{"error": err.Error()})
+		if sdkboxlite.IsInvalidArgument(err) {
+			writeExecError(ctx, err, internalCopyErrorClass)
+			return
+		}
+		respondExecError(ctx, err)
 		return
 	}
 	ctx.JSON(http.StatusOK, gin.H{"executions": entries})
@@ -140,9 +144,15 @@ func BoxliteExec(ctx *gin.Context) {
 		return
 	}
 
-	execId, status, err := startAsyncExec(ctx, ctx.Param("boxId"), startOptionsFrom(req))
+	boxID := ctx.Param("boxId")
+	bx, err := lookupExecutionBox(ctx, boxID)
 	if err != nil {
-		ctx.JSON(status, gin.H{"error": err.Error()})
+		respondExecError(ctx, err)
+		return
+	}
+	execId, err := startAsyncExec(ctx.Request.Context(), bx, boxID, startOptionsFrom(req))
+	if err != nil {
+		respondExecError(ctx, fmt.Errorf("exec failed: %w", err))
 		return
 	}
 
@@ -194,10 +204,7 @@ func buildSyncCmd(bx *sdkboxlite.Box, req ExecRequest, timeout time.Duration, ma
 	return cmd
 }
 
-func isSyncTimeoutError(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
+func isSyncCommandTimeout(err error) bool {
 	var sdkErr *sdkboxlite.Error
 	if !errors.As(err, &sdkErr) || sdkErr.Code != sdkboxlite.ErrInternal {
 		return false
@@ -210,11 +217,11 @@ func respondSyncExecError(ctx *gin.Context, err error) {
 	if ctx.Request.Context().Err() != nil && errors.Is(err, context.Canceled) {
 		return
 	}
-	if isSyncTimeoutError(err) {
+	if isSyncCommandTimeout(err) {
 		respondError(ctx, http.StatusRequestTimeout, "execution timed out", "TimeoutError", "timeout")
 		return
 	}
-	respondCopyError(ctx, err)
+	respondExecError(ctx, err)
 }
 
 func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
@@ -224,9 +231,9 @@ func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
 		return
 	}
 
-	bx, err := getExecutionBox(ctx, ctx.Param("boxId"))
+	bx, err := lookupExecutionBox(ctx, ctx.Param("boxId"))
 	if err != nil {
-		respondCopyError(ctx, err)
+		respondExecError(ctx, err)
 		return
 	}
 
@@ -274,27 +281,6 @@ func startOptionsFrom(req ExecRequest) boxlite.StartOptions {
 	return startOpts
 }
 
-// execStartStatus classifies a failed exec start into the HTTP status the
-// caller should see. A stopped / wrong-state box is a 409: the box exists
-// but isn't accepting execs right now, and answering 500 leaks
-//
-//	internal error: HTTP 500 Internal Server Error:
-//	{"error":"exec failed: failed to start execution: boxlite: stopped:
-//	 Handle invalidated after stop(). ... (code=11)"}
-//
-// and fires the SDK's 'all 5xx is bug' guard. An unknown user or group is
-// the caller's mistake (400), not a runner fault — answering 500 there would
-// hide the #2116 misclassification. Everything else is a runner fault (500).
-func execStartStatus(err error) int {
-	if sdkboxlite.IsStopped(err) || sdkboxlite.IsInvalidState(err) {
-		return http.StatusConflict
-	}
-	if sdkboxlite.IsInvalidArgument(err) {
-		return http.StatusBadRequest
-	}
-	return http.StatusInternalServerError
-}
-
 // allowedExecSignals is the whitelist of POSIX signal numbers callers may
 // deliver via the signal endpoint. SIGKILL (9) is excluded — clients should
 // use DELETE /executions/{id} (BoxliteExecKill) for that, which also evicts
@@ -318,27 +304,26 @@ func BoxliteExecSignal(ctx *gin.Context) {
 
 	var req SignalRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid request: %s", err)})
+		respondError(ctx, http.StatusBadRequest, fmt.Sprintf("invalid request: %s", err), "InvalidArgumentError", "invalid_argument")
 		return
 	}
 
 	if _, ok := allowedExecSignals[req.Signal]; !ok {
-		ctx.JSON(http.StatusBadRequest, gin.H{
-			"error": fmt.Sprintf(
-				"signal %d is not permitted; use DELETE /executions/{id} for SIGKILL, and only signals 1, 2, 3, 6, 10, 12, 15, 28 are accepted",
-				req.Signal,
-			),
-		})
+		message := fmt.Sprintf(
+			"signal %d is not permitted; use DELETE /executions/{id} for SIGKILL, and only signals 1, 2, 3, 6, 10, 12, 15, 28 are accepted",
+			req.Signal,
+		)
+		respondError(ctx, http.StatusBadRequest, message, "InvalidArgumentError", "invalid_argument")
 		return
 	}
 
 	if _, err := resolveManagedExecution(ctx, boxId, execId, false); err != nil {
-		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+		respondExecError(ctx, err)
 		return
 	}
 
 	if err := execManager.Signal(execId, req.Signal); err != nil {
-		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+		respondExecError(ctx, err)
 		return
 	}
 
@@ -353,12 +338,16 @@ func BoxliteExecKill(ctx *gin.Context) {
 	execId := ctx.Param("execId")
 
 	if _, err := resolveManagedExecution(ctx, boxId, execId, false); err != nil {
-		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+		respondExecError(ctx, err)
 		return
 	}
 
 	if err := execManager.Kill(execId); err != nil {
-		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+		if sdkboxlite.IsInvalidArgument(err) {
+			writeExecError(ctx, err, internalCopyErrorClass)
+			return
+		}
+		respondExecError(ctx, err)
 		return
 	}
 
@@ -375,7 +364,7 @@ func BoxliteGetExecution(ctx *gin.Context) {
 
 	exec, err := resolveManagedExecution(ctx, boxId, execId, false)
 	if err != nil {
-		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+		respondExecError(ctx, err)
 		return
 	}
 
@@ -420,33 +409,61 @@ func BoxliteExecResize(ctx *gin.Context) {
 
 	var req ResizeRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid request: %s", err)})
+		respondError(ctx, http.StatusBadRequest, fmt.Sprintf("invalid request: %s", err), "InvalidArgumentError", "invalid_argument")
 		return
 	}
 
 	if _, err := resolveManagedExecution(ctx, boxId, execId, false); err != nil {
-		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+		respondExecError(ctx, err)
 		return
 	}
 
 	if err := execManager.ResizeTTY(execId, int(req.Rows), int(req.Cols)); err != nil {
-		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+		respondExecError(ctx, err)
 		return
 	}
 
 	ctx.Status(http.StatusNoContent)
 }
 
-func classifyExecError(err error) int {
-	switch {
-	case errors.Is(err, boxlite.ErrExecNotFound), errors.Is(err, boxlite.ErrBoxMismatch), sdkboxlite.IsNotFound(err):
-		return http.StatusNotFound
-	case errors.Is(err, boxlite.ErrExecClosed), errors.Is(err, boxlite.ErrExecReaping),
-		sdkboxlite.IsAlreadyExists(err), sdkboxlite.IsInvalidState(err), sdkboxlite.IsStopped(err):
-		return http.StatusConflict
-	case errors.Is(err, boxlite.ErrExecNotTTY), sdkboxlite.IsInvalidArgument(err):
-		return http.StatusBadRequest
-	default:
-		return http.StatusInternalServerError
+var execUpstreamUnavailable = copyErrorClass{http.StatusServiceUnavailable, "UpstreamUnavailableError", "upstream_unavailable"}
+
+// A raw errno comes from the host. Guest failures arrive as SDK errors.
+func isHostCapacityError(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.ENOMEM)
+}
+
+func respondExecError(ctx *gin.Context, err error) {
+	writeExecError(ctx, err, classifyExecError(err))
+}
+
+func writeExecError(ctx *gin.Context, err error, class copyErrorClass) {
+	if isHostCapacityError(err) {
+		ctx.Header("Retry-After", "5")
 	}
+	respondError(ctx, class.status, err.Error(), class.errorType, class.code)
+}
+
+func classifyExecError(err error) copyErrorClass {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return copyErrorClass{http.StatusGatewayTimeout, "TimeoutError", "timeout"}
+	case errors.Is(err, sdkboxlite.ErrRuntimeClosed), isHostCapacityError(err):
+		return execUpstreamUnavailable
+	case errors.Is(err, errAssignedBoxMissing):
+		return copyErrorClass{http.StatusBadGateway, "UpstreamUnavailableError", "upstream_unavailable"}
+	case errors.Is(err, boxlite.ErrExecNotFound), errors.Is(err, boxlite.ErrBoxMismatch):
+		return copyErrorClasses[sdkboxlite.ErrNotFound]
+	case errors.Is(err, boxlite.ErrExecClosed), errors.Is(err, boxlite.ErrExecReaping):
+		return copyErrorClasses[sdkboxlite.ErrInvalidState]
+	case errors.Is(err, boxlite.ErrExecNotTTY):
+		return copyErrorClasses[sdkboxlite.ErrInvalidArgument]
+	}
+	var runtimeErr *sdkboxlite.Error
+	if errors.As(err, &runtimeErr) {
+		if class, ok := copyErrorClasses[runtimeErr.Code]; ok {
+			return class
+		}
+	}
+	return internalCopyErrorClass
 }

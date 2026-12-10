@@ -5,6 +5,7 @@
 package errors
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,5 +45,29 @@ func TestRecoveryRepanicsErrAbortHandler(t *testing.T) {
 	_, readErr := io.ReadAll(resp.Body)
 	if readErr == nil {
 		t.Fatalf("Recovery() swallowed http.ErrAbortHandler: client read a clean body")
+	}
+}
+
+func TestErrorCodeR102AttachRecovery(t *testing.T) {
+	checkPanicResponse(t, "/executions/exec-1/attach")
+}
+
+func TestErrorCodeR166UnclassifiedPanic(t *testing.T) {
+	checkPanicResponse(t, "/boxes/box-1")
+}
+
+func checkPanicResponse(t *testing.T, path string) {
+	t.Helper()
+	router := gin.New()
+	router.Use(Recovery())
+	router.GET(path, func(*gin.Context) { panic("private panic details") })
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+	var body ErrorResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("response %d body %q: %v", response.Code, response.Body, err)
+	}
+	if response.Code != 500 || body.Code != "internal" || body.Message == "" || body.Message == "private panic details" || response.Header().Get("Retry-After") != "" {
+		t.Fatalf("unexpected panic response: %d %s", response.Code, response.Body)
 	}
 }

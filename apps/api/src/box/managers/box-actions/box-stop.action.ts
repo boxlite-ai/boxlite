@@ -54,7 +54,7 @@ export class BoxStopAction extends BoxAction {
       await this.updateBoxState(box, BoxState.STOPPED, lockCode)
       return DONT_SYNC_AGAIN
     } else if (boxInfo.state === BoxState.ERROR) {
-      await this.updateBoxState(box, BoxState.ERROR, lockCode, undefined, 'Box is in error state on runner')
+      await this.failBox(box, lockCode, 'Box is in error state on runner', null)
       return DONT_SYNC_AGAIN
     }
 

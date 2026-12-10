@@ -222,8 +222,8 @@ func TestGetProxyTargetReportsOutOfRangePublicPortAsBadRequest(t *testing.T) {
 	if len(ctx.Errors) != 1 {
 		t.Fatalf("context errors = %d, want 1", len(ctx.Errors))
 	}
-	if _, ok := ctx.Errors.Last().Err.(*common_errors.BadRequestError); !ok {
-		t.Fatalf("context error = %T, want *errors.BadRequestError", ctx.Errors.Last().Err)
+	if got, ok := ctx.Errors.Last().Err.(*common_errors.CustomError); !ok || got.StatusCode != http.StatusBadRequest || got.Code != "invalid_argument" {
+		t.Fatalf("context error = %#v, want 400 invalid_argument", ctx.Errors.Last().Err)
 	}
 }
 
@@ -439,9 +439,7 @@ func TestCachedInvalidAuthResultIsServedWithoutRevalidating(t *testing.T) {
 	}
 }
 
-// The API answers the inbound route with a bare mode string. Only "enabled"
-// may skip authentication; "disabled" and an unknown box must both fall
-// through to the authenticated path.
+// The inbound route accepts the API's plain-text mode and JSON string responses.
 func TestGetBoxInboundEnabledParsesMode(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -451,7 +449,7 @@ func TestGetBoxInboundEnabledParsesMode(t *testing.T) {
 	}{
 		{name: "enabled", status: http.StatusOK, body: `"enabled"`, want: true},
 		{name: "disabled", status: http.StatusOK, body: `"disabled"`, want: false},
-		{name: "unknown box", status: http.StatusNotFound, body: `{"message":"not found"}`, want: false},
+		{name: "enabled plain text", status: http.StatusOK, body: `enabled`, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

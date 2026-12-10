@@ -38,8 +38,12 @@ func (p *Proxy) appDomainHost(host string) (string, bool) {
 	if hostname == proxyHost || hostname == p.appDomain() || net.ParseIP(hostname) != nil || len(hostname) > 253 {
 		return "", false
 	}
-	if _, _, _, err := p.parseHost(host); err == nil {
-		return "", false
+	if p.generatedDomainHost(host) {
+		label, _, _ := strings.Cut(hostname, ".")
+		port, _, generated := strings.Cut(label, "-")
+		if generated && port != "" && strings.Trim(port, "0123456789") == "" {
+			return "", false
+		}
 	}
 	labels := strings.Split(hostname, ".")
 	if len(labels) < 2 {

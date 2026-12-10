@@ -87,8 +87,12 @@ func privateAuthProxyWithMembers(t *testing.T, members map[string]bool) (*Proxy,
 			if r.Header.Get("X-Forwarded-For") == "" {
 				t.Error("visitor IP missing from platform credential check")
 			}
+			if r.Header.Get("Authorization") == "Bearer invalid" {
+				apiFailure(w, 401, "unauthenticated", "invalid credential")
+				return
+			}
 			if r.Header.Get("Authorization") != "Bearer owner-key" {
-				w.WriteHeader(404)
+				apiFailure(w, 404, "not_found", "box not found")
 				return
 			}
 			_, _ = w.Write([]byte("true"))
@@ -111,11 +115,11 @@ func privateAuthProxyWithMembers(t *testing.T, members map[string]bool) (*Proxy,
 			return
 		}
 		if body.UserID != "" && members != nil && !members[body.UserID] {
-			w.WriteHeader(403)
+			apiFailure(w, 404, "not_found", "box not found")
 			return
 		}
 		if body.Token != nil && !grant.IsPublic && *body.Token != privateTestToken {
-			w.WriteHeader(403)
+			apiFailure(w, 403, "", "Invalid tunnel token")
 			return
 		}
 		_ = json.NewEncoder(w).Encode(tunnelAccessGrant{*grant, boxBillingOwner{OrganizationID: "org-1"}})
@@ -320,7 +324,7 @@ func TestPrivateTunnelUserSessionRechecksMembershipOnEveryRequest(t *testing.T) 
 		t.Fatalf("member session rejected: %v", err)
 	}
 	delete(members, "member-user")
-	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.status != 401 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.status != 404 {
 		t.Fatalf("removed member kept access: %v", err)
 	}
 }

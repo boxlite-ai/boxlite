@@ -210,7 +210,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
     expect(runnerCalls).toBe(1)
   })
 
-  it('keeps a downstream failure behind the unknown fence', async () => {
+  it('[R163] keeps a downstream platform failure behind the unknown fence', async () => {
     const status = 503
     reply = (_req, res) => {
       res.writeHead(status, { 'Content-Type': 'application/json' })
@@ -221,14 +221,15 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
     const first = await send('POST', path, key, { command: 'effect' })
     expect(first.status).toBe(status)
     await first.text()
-    await waitForState(key, ['unknown'])
+    await waitForState(key, ['unknown', 'platform_unknown'])
     const retry = await send('POST', path, key, { command: 'effect' })
-    expect(retry.status).toBe(422)
+    expect(retry.status).toBe(503)
+    expect(retry.headers.has('retry-after')).toBe(false)
     expect(await retry.json()).toMatchObject({ code: 'idempotency_outcome_unknown' })
     expect(runnerCalls).toBe(1)
   })
 
-  it('fences a runner disconnect after a partial success response', async () => {
+  it('[R163] fences a Runner abort after a partial success response', async () => {
     let upstream: ServerResponse | undefined
     reply = (_req, res) => {
       upstream = res
@@ -243,9 +244,10 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       expect(first.status).toBe(201)
       upstream?.destroy()
       await Promise.allSettled([first.text()])
-      await waitForState(key, ['complete', 'unknown'])
+      await waitForState(key, ['complete', 'unknown', 'platform_unknown'])
       const retry = await send('POST', path, key, body)
-      expect(retry.status).toBe(422)
+      expect(retry.status).toBe(503)
+      expect(retry.headers.has('retry-after')).toBe(false)
       expect(await retry.json()).toMatchObject({ code: 'idempotency_outcome_unknown' })
       expect(runnerCalls).toBe(1)
     } finally {
@@ -278,13 +280,14 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       dependency as never,
       dependency as never,
     )
-    const socket = Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
+    const socket = Object.assign(new EventEmitter(), { end: jest.fn((_body, done) => done()), destroy: jest.fn() })
     const request = {
       url: `/api/v1/organizations/boxes/${randomUUID()}/executions/e1/attach?ticket=unused`,
-      headers: { 'idempotency-key': randomUUID() },
+      method: 'GET',
+      headers: { 'idempotency-key': randomUUID(), upgrade: 'websocket', connection: 'Upgrade' },
     } as unknown as IncomingMessage
     await service.upgrade(request, socket as never, Buffer.alloc(0))
-    expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('400 Bad Request'))
+    expect(socket.end).toHaveBeenCalledWith(expect.stringContaining('400 Bad Request'), expect.any(Function))
     expect(socket.destroy).toHaveBeenCalled()
     expect(effect).not.toHaveBeenCalled()
     expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()

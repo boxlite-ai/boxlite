@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { CombinedAuthGuard } from '../auth/combined-auth.guard'
+import { JwtStrategy } from '../auth/jwt.strategy'
 import { Context } from '../common/context/context'
 import { PlatformReason } from '../common/context/platform-reason.enum'
 import { User } from './user.entity'
@@ -56,6 +58,25 @@ describe('UserService registration email policy', () => {
     await expect(
       service.create({ id: 'new-user', name: 'New User', email: 'invalid local@mailinator.com' }, Context.user()),
     ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_email' } })
+    expect(transaction).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['invalid local@mailinator.com', 400, 'invalid_argument'],
+    ['new@mailinator.com', 403, 'permission_denied'],
+  ])('[R175] preserves the automatic registration rejection for %s', async (email, status, code) => {
+    const { service, transaction } = makeService()
+    const strategy = new JwtStrategy(
+      { issuer: 'https://issuer.test', audience: 'api', jwksUri: 'https://issuer.test/jwks' },
+      service,
+      { get: () => undefined, getOrThrow: () => 'region' } as never,
+      { recordFirstUse: jest.fn() } as never,
+    )
+    const error = await strategy.validate({ get: jest.fn() } as never, { sub: 'new-user', email }).catch((e) => e)
+
+    expect(() => new CombinedAuthGuard().handleRequest(error, false)).toThrow(
+      expect.objectContaining({ status, response: expect.objectContaining({ code }) }),
+    )
     expect(transaction).not.toHaveBeenCalled()
   })
 

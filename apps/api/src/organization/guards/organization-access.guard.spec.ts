@@ -9,7 +9,10 @@ jest.mock('uuid', () => ({
   validate: jest.fn(() => true),
 }))
 
-import { ExecutionContext } from '@nestjs/common'
+import { ArgumentsHost, ExecutionContext } from '@nestjs/common'
+import { QueryFailedError } from 'typeorm'
+import { AllExceptionsFilter } from '../../filters/all-exceptions.filter'
+import { OrganizationUserService } from '../services/organization-user.service'
 import { SystemRole } from '../../user/enums/system-role.enum'
 import { OrganizationAccessGuard } from './organization-access.guard'
 
@@ -44,7 +47,86 @@ function createGuard() {
   }
 }
 
+async function expectAccessError(attempt: Promise<boolean>, expectedStatus: number, code: string) {
+  const json = jest.fn()
+  const status = jest.fn().mockReturnValue({ json })
+  const host = {
+    switchToHttp: () => ({
+      getRequest: () => ({ path: '/api/v1/boxes', url: '/api/v1/boxes' }),
+      getResponse: () => ({ status, setHeader: jest.fn() }),
+    }),
+  } as ArgumentsHost
+  try {
+    await attempt
+  } catch (error) {
+    await new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never).catch(error, host)
+  }
+  expect(status).toHaveBeenCalledWith(expectedStatus)
+  expect(json).toHaveBeenCalledWith(expect.objectContaining({ code }))
+}
+
 describe('OrganizationAccessGuard', () => {
+  it('[R133] reports a failed organization query after a cache miss', async () => {
+    const { guard, mocks } = createGuard()
+    mocks.organizationService.findOne.mockRejectedValue(
+      new QueryFailedError('SELECT', [], Object.assign(new Error('Postgres unavailable'), { code: '57P01' })),
+    )
+    await expectAccessError(
+      guard.canActivate(
+        httpContext({ params: { organizationId: 'org-123' }, user: { userId: 'user-1', role: SystemRole.USER } }),
+      ),
+      503,
+      'database_error',
+    )
+    expect(mocks.organizationUserService.findOneCached).not.toHaveBeenCalled()
+  })
+
+  it('[R162] reports a membership database outage after an unsuccessful Redis read', async () => {
+    const { mocks } = createGuard()
+    const repository = {
+      findOne: jest
+        .fn()
+        .mockRejectedValue(
+          new QueryFailedError('SELECT', [], Object.assign(new Error('Postgres unavailable'), { code: '57P01' })),
+        ),
+    }
+    mocks.redis.get.mockRejectedValue(new Error('Redis unavailable'))
+    const memberships = new OrganizationUserService(
+      repository as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      mocks.redis as never,
+    )
+    const guard = new OrganizationAccessGuard(mocks.organizationService as never, memberships)
+    Object.assign(guard, { redis: mocks.redis })
+
+    await expectAccessError(
+      guard.canActivate(
+        httpContext({ params: { organizationId: 'org-123' }, user: { userId: 'user-1', role: SystemRole.USER } }),
+      ),
+      503,
+      'database_error',
+    )
+  })
+
+  it.each([false, true])(
+    '[R177] rejects a malformed organization UUID (current permissions: %s)',
+    async (currentPermissions) => {
+      const { guard, mocks } = createGuard()
+      mocks.organizationService.findOne.mockRejectedValue(
+        new QueryFailedError(
+          'SELECT',
+          [],
+          Object.assign(new Error('invalid input syntax for uuid'), { code: '22P02' }),
+        ),
+      )
+      const request = { params: { organizationId: 'bad-uuid' }, user: { userId: 'user-1', role: SystemRole.USER } }
+      await expectAccessError(guard.canActivate(httpContext(request), currentPermissions), 400, 'invalid_argument')
+    },
+  )
+
   it('resolves the legacy REST default prefix to the authenticated API-key organization', async () => {
     const { guard, mocks } = createGuard()
     const request = {

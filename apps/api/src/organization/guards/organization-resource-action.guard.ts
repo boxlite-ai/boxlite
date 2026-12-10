@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { CanActivate, Injectable, ExecutionContext, Logger, Type } from '@nestjs/common'
+import { CanActivate, Injectable, ExecutionContext, ForbiddenException, Logger, Type } from '@nestjs/common'
 import { GUARDS_METADATA } from '@nestjs/common/constants'
 import { Reflector } from '@nestjs/core'
 import { OrganizationAccessGuard } from './organization-access.guard'
@@ -88,11 +88,10 @@ export class OrganizationResourceActionGuard extends OrganizationAccessGuard {
       this.reflector.get(RequiredOrganizationResourcePermissions, context.getHandler()) ||
       this.reflector.get(RequiredOrganizationResourcePermissions, context.getClass())
 
-    if (!requiredPermissions) {
-      return true
+    if (requiredPermissions && !hasOrganizationResourcePermissions(authContext, requiredPermissions)) {
+      throw new ForbiddenException({ message: 'Forbidden resource', code: 'permission_denied' })
     }
-
-    return hasOrganizationResourcePermissions(authContext, requiredPermissions)
+    return true
   }
 
   private handlerAllowsMachineResourceAccess(context: ExecutionContext, user: BaseAuthContext | undefined): boolean {

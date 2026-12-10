@@ -136,14 +136,17 @@ describe('VolumeService waitForReady', () => {
     await expect(service.waitForReady('volume-1', 1)).resolves.toBe(ready)
   })
 
-  it('reports the backend error', async () => {
+  it('[R129] answers a volume whose creation job failed as 503 engine_unavailable', async () => {
     const { service } = createService({
       id: 'volume-1',
       state: VolumeState.ERROR,
       errorReason: 'bucket creation failed',
     })
 
-    await expect(service.waitForReady('volume-1', 1)).rejects.toThrow('Volume creation failed')
+    await expect(service.waitForReady('volume-1', 1)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'engine_unavailable', message: 'Volume creation failed' },
+    })
   })
 
   it('times out while the volume is still being created', async () => {
@@ -267,16 +270,31 @@ describe('VolumeService validateVolumes query safety', () => {
     )
   })
 
-  it('still rejects a selected volume that is not ready', async () => {
+  it('[R126] rejects a selected volume still being created', async () => {
     const { service } = createService([{ id: 'uuid-1', name: 'my-data', state: VolumeState.PENDING_CREATE }])
 
-    await expect(service.validateVolumes('org-1', ['my-data'])).rejects.toThrow('not in a ready state')
+    await expect(service.validateVolumes('org-1', ['my-data'])).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'invalid_state' },
+    })
   })
 
-  it('rejects a selector that matches nothing', async () => {
+  it('[R129] answers a Box creation that selects a volume whose creation job failed as 503', async () => {
+    const { service } = createService([{ id: 'uuid-1', name: 'my-data', state: VolumeState.ERROR }])
+
+    await expect(service.validateVolumes('org-1', ['my-data'])).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'engine_unavailable' },
+    })
+  })
+
+  it('[R121] rejects a selector that matches nothing', async () => {
     const { service } = createService([])
 
-    await expect(service.validateVolumes('org-1', ['missing'])).rejects.toThrow("Volume 'missing' not found")
+    await expect(service.validateVolumes('org-1', ['missing'])).rejects.toMatchObject({
+      status: 404,
+      response: { code: 'not_found', message: "Volume 'missing' not found" },
+    })
   })
 })
 
@@ -401,7 +419,11 @@ describe('VolumeService filestore volumes', () => {
       ],
     )
 
-    const volume = await service.create(organization, { name: 'nfs-data', storageBackend: 'performance' }, Context.user())
+    const volume = await service.create(
+      organization,
+      { name: 'nfs-data', storageBackend: 'performance' },
+      Context.user(),
+    )
 
     const [selected, source] = filestoreInstanceResolver.resolve.mock.calls[0]
     expect(volume.instance).toBe(selected)
@@ -412,16 +434,19 @@ describe('VolumeService filestore volumes', () => {
   it('rejects Filestore placement when no instances are configured', async () => {
     const { service, volumeRepository } = createService(null, [], [])
 
-    await expect(service.create(organization, { storageBackend: 'performance' }, Context.user())).rejects.toBeInstanceOf(
-      ServiceUnavailableException,
-    )
+    await expect(
+      service.create(organization, { storageBackend: 'performance' }, Context.user()),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException)
     expect(volumeRepository.save).not.toHaveBeenCalled()
   })
 
   it('rejects Filestore creation on an unsupported deployment without persisting a row', async () => {
-    const { service, volumeRepository, filestoreInstanceResolver } = createService(null, [], [
-      { instance: 'ml-scratch', projectId: 'boxlite-dev', zone: 'asia-southeast1-b' },
-    ], false)
+    const { service, volumeRepository, filestoreInstanceResolver } = createService(
+      null,
+      [],
+      [{ instance: 'ml-scratch', projectId: 'boxlite-dev', zone: 'asia-southeast1-b' }],
+      false,
+    )
 
     await expect(
       service.create(organization, { name: 'nfs-data', storageBackend: 'performance' }, Context.user()),

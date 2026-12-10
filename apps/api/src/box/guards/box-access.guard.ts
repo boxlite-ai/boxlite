@@ -69,10 +69,10 @@ export class BoxAccessGuard implements CanActivate {
       }
       return true
     } catch (error) {
-      if (!(error instanceof NotFoundException)) {
-        console.error(error)
+      if (error instanceof NotFoundException || error instanceof ForbiddenException) {
+        throw new NotFoundException({ message: `Box with ID or name ${boxIdOrName} not found`, code: 'not_found' })
       }
-      throw new NotFoundException(`Box with ID or name ${boxIdOrName} not found`)
+      throw error
     }
   }
 }

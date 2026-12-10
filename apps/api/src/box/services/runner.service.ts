@@ -22,7 +22,7 @@ import { Runner } from '../entities/runner.entity'
 import { CreateRunnerInternalDto } from '../dto/create-runner-internal.dto'
 import { BoxClass } from '../enums/box-class.enum'
 import { RunnerState } from '../enums/runner-state.enum'
-import { BadRequestError } from '../../exceptions/bad-request.exception'
+import { DependencyOutageError } from '../../exceptions/dependency-outage.exception'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
@@ -873,7 +873,7 @@ export class RunnerService {
     const availableRunners = await this.findAvailableRunners(params)
 
     if (availableRunners.length === 0) {
-      throw new BadRequestError(NO_AVAILABLE_RUNNERS)
+      throw new DependencyOutageError('upstream_unavailable', NO_AVAILABLE_RUNNERS)
     }
 
     // Get random runner from the best available runners

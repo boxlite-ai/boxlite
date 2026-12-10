@@ -228,6 +228,11 @@ export function generateBoxName(): string {
 // @Unique(['organizationId', 'name']) constraint.
 const PG_UNIQUE_VIOLATION = '23505'
 
+export function isBoxNameConflict(error: unknown): boolean {
+  const failure = error as { code?: string; constraint?: string } | undefined
+  return failure?.code === PG_UNIQUE_VIOLATION && failure.constraint === 'box_organizationId_name_unique'
+}
+
 /**
  * Run `persist` with a generated box name: clean first ("cozy-otter"). If that
  * collides with the per-org unique-name constraint, fall back exactly once to

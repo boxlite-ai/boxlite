@@ -4,7 +4,11 @@
  */
 
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
-import { boxLookupCacheKeyByAuthToken, boxLookupCacheKeyById, boxLookupCacheKeyByName } from '../utils/box-lookup-cache.util'
+import {
+  boxLookupCacheKeyByAuthToken,
+  boxLookupCacheKeyById,
+  boxLookupCacheKeyByName,
+} from '../utils/box-lookup-cache.util'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 
@@ -49,7 +53,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     expect(script).toContain('not existingReady')
     // The ordering fence (watermark) must outlive the projection: the guard
     // reads KEYS[2] whenever the projection is missing or unparseable.
-    expect(script).toContain('redis.call(\'GET\', KEYS[2])')
+    expect(script).toContain("redis.call('GET', KEYS[2])")
     expect(script).toContain("redis.call('SET', KEYS[2], tostring(incoming.updatedAt)")
     expect(keyCount).toBe(2)
     expect(key).toBe('box:exec-snapshot:v1:box-1')
@@ -89,10 +93,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
   it.each(['rejected', 'command-error'])('deletes an old snapshot on pipeline %s', async (failure) => {
     const { service, pipeline, del } = makeSnapshotService()
     if (failure === 'rejected') pipeline.exec.mockRejectedValue(new Error('Redis unavailable'))
-    else
-      pipeline.exec.mockResolvedValue([
-        [new Error('invalid script'), null],
-      ])
+    else pipeline.exec.mockResolvedValue([[new Error('invalid script'), null]])
 
     await service.invalidate({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
 

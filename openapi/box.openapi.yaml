@@ -43,6 +43,10 @@ info:
     - Optional idempotency keys for safe mutation retries
     - Opaque page-token pagination
     - Standard error model with typed error codes
+    - Body-parser failures on any operation with a request body: `400
+      invalid_argument` for malformed JSON, `413 invalid_argument` above the
+      parser limit, and `415 unsupported` for a charset or content encoding
+      the parser cannot read
 
     ## Vendor-agnostic routing — the `{prefix}` slot
 
@@ -118,7 +122,7 @@ info:
     url: https://github.com/boxlite-ai/boxlite
 
 servers:
-  - url: "{scheme}://{host}{basePath}/v1"
+  - url: '{scheme}://{host}{basePath}/v1'
     description: BoxLite Box API v1
     variables:
       scheme:
@@ -133,7 +137,7 @@ servers:
           stage at `https://api.boxlite.ai/v1/…`. Cloud stages also still
           answer the older `/api` form, which is what clients configured before
           the control plane had a hostname of its own hold.
-        default: ""
+        default: ''
 
 # ---------------------------------------------------------------------------
 # Security
@@ -173,7 +177,6 @@ tags:
 # Paths
 # ===========================================================================
 paths:
-
   # -------------------------------------------------------------------------
   # Configuration & Discovery
   # -------------------------------------------------------------------------
@@ -188,12 +191,12 @@ paths:
       tags: [Configuration]
       security: []
       responses:
-        "200":
+        '200':
           description: Server configuration
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ServerConfig"
+                $ref: '#/components/schemas/ServerConfig'
 
   # -------------------------------------------------------------------------
   # Authentication
@@ -209,21 +212,21 @@ paths:
         banner for the current session.
       tags: [Authentication]
       responses:
-        "200":
+        '200':
           description: Authenticated principal
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Principal"
-        "401":
-          $ref: "#/components/responses/UnauthorizedError"
+                $ref: '#/components/schemas/Principal'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
 
   # -------------------------------------------------------------------------
   # Volumes
   # -------------------------------------------------------------------------
   /{prefix}/volumes:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
 
     post:
       operationId: createVolume
@@ -231,70 +234,70 @@ paths:
       description: Creates a volume and waits until its backing object storage is ready.
       tags: [Volumes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: false
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateVolumeRequest"
+              $ref: '#/components/schemas/CreateVolumeRequest'
       responses:
-        "201":
+        '201':
           description: Volume created and ready for use
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Volume"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "408":
-          $ref: "#/components/responses/RequestTimeoutError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/Volume'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '408':
+          $ref: '#/components/responses/RequestTimeoutError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
     get:
       operationId: listVolumes
       summary: List managed persistent volumes
       tags: [Volumes]
       responses:
-        "200":
+        '200':
           description: List of volumes
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ListVolumesResponse"
+                $ref: '#/components/schemas/ListVolumesResponse'
 
   /{prefix}/volumes/{volume_id}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/volumeId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/volumeId'
 
     get:
       operationId: getVolume
       summary: Get managed persistent volume metadata
       tags: [Volumes]
       responses:
-        "200":
+        '200':
           description: Volume metadata
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Volume"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/Volume'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
 
     delete:
       operationId: removeVolume
       summary: Remove a managed persistent volume
       tags: [Volumes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
         - name: force
           in: query
           description: Treat an already deleting or missing volume as successfully removed
@@ -302,18 +305,18 @@ paths:
             type: boolean
             default: false
       responses:
-        "204":
+        '204':
           description: Volume removal accepted
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   # -------------------------------------------------------------------------
   # Boxes
@@ -328,9 +331,9 @@ paths:
           in: query
           description: Maximum number of organization secrets per page
           schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
-        - $ref: "#/components/parameters/pageToken"
+        - $ref: '#/components/parameters/pageToken'
       responses:
-        "200":
+        '200':
           description: Organization secrets with their stored routing policy and placeholder
           content:
             application/json:
@@ -341,15 +344,15 @@ paths:
                   secrets:
                     type: array
                     items:
-                      $ref: "#/components/schemas/OrganizationSecretListItem"
+                      $ref: '#/components/schemas/OrganizationSecretListItem'
                   next_page_token:
                     type: string
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
           description: Caller lacks permission to list organization secrets
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
     post:
       operationId: createOrganizationSecret
       summary: Save a named secret for use by Boxes in the caller's organization
@@ -359,22 +362,22 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/SecretSpec"
+              $ref: '#/components/schemas/SecretSpec'
       responses:
-        "201":
+        '201':
           description: Secret created
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/OrganizationSecretIdentity"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
+                $ref: '#/components/schemas/OrganizationSecretIdentity'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
           description: Caller lacks permission to provision organization secrets
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /secrets/{secret_id}:
     delete:
@@ -389,22 +392,22 @@ paths:
             type: string
             format: uuid
       responses:
-        "204":
+        '204':
           description: Removal confirmed, including a repeated request by the owning organization
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
           description: Caller lacks permission to delete organization secrets
-        "404":
+        '404':
           description: No organization secret with this ID belongs to the caller's organization
-        "409":
+        '409':
           description: A Box still references the secret
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/boxes:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
 
     post:
       operationId: createBox
@@ -425,15 +428,15 @@ paths:
         before retrying an unnamed create.
       tags: [Boxes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateBoxRequest"
+              $ref: '#/components/schemas/CreateBoxRequest'
       responses:
-        "201":
+        '201':
           description: Box created
           headers:
             Location:
@@ -443,14 +446,14 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Box"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "408":
+                $ref: '#/components/schemas/Box'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '408':
           description: Checkpoint create accepted but still running; the error body includes boxId to query.
           content:
             application/json:
@@ -465,14 +468,16 @@ paths:
                   boxId:
                     type: string
                     description: Admitted Box identity; query it before retrying creation.
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "429":
-          $ref: "#/components/responses/ResourceExhaustedError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '429':
+          $ref: '#/components/responses/ResourceExhaustedError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     get:
       operationId: listBoxes
@@ -482,25 +487,25 @@ paths:
         Optionally filter by status or name.
       tags: [Boxes]
       parameters:
-        - $ref: "#/components/parameters/pageSize"
-        - $ref: "#/components/parameters/pageToken"
+        - $ref: '#/components/parameters/pageSize'
+        - $ref: '#/components/parameters/pageToken'
         - name: status
           in: query
           description: Filter by box status
           schema:
-            $ref: "#/components/schemas/BoxStatus"
+            $ref: '#/components/schemas/BoxStatus'
       responses:
-        "200":
+        '200':
           description: List of boxes
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ListBoxesResponse"
+                $ref: '#/components/schemas/ListBoxesResponse'
 
   /{prefix}/boxes/{box_id}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
 
     get:
       operationId: getBox
@@ -508,14 +513,14 @@ paths:
       description: Returns full metadata for a box. Accepts box ID (ULID) or name.
       tags: [Boxes]
       responses:
-        "200":
+        '200':
           description: Box details
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Box"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/Box'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
 
     head:
       operationId: boxExists
@@ -523,9 +528,9 @@ paths:
       description: Returns 204 if the box exists, 404 if not. No response body.
       tags: [Boxes]
       responses:
-        "204":
+        '204':
           description: Box exists
-        "404":
+        '404':
           description: Box not found
 
     delete:
@@ -536,7 +541,7 @@ paths:
         Use `?force=true` to force-remove a running box.
       tags: [Boxes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
         - name: force
           in: query
           description: Force remove even if the box is running
@@ -544,23 +549,27 @@ paths:
             type: boolean
             default: false
       responses:
-        "204":
+        '204':
           description: Box removed
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '429':
+          $ref: '#/components/responses/ResourceExhaustedError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/boxes/{box_id}/usage:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
 
     get:
       operationId: getBoxUsage
@@ -573,23 +582,23 @@ paths:
         be reused by another box. Served by the hosted service only.
       tags: [Boxes]
       responses:
-        "200":
+        '200':
           description: The box's archived usage periods
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/BoxUsage"
-        "401":
-          $ref: "#/components/responses/UnauthorizedError"
-        "403":
+                $ref: '#/components/schemas/BoxUsage'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
           description: The caller cannot access the organization
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "429":
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '429':
           description: Rate limit exceeded
           headers:
             Retry-After:
@@ -600,15 +609,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: '#/components/schemas/ErrorResponse'
 
   # -------------------------------------------------------------------------
   # Box Lifecycle
   # -------------------------------------------------------------------------
   /{prefix}/boxes/{box_id}/start:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: startBox
       summary: Start a box (initialize VM)
@@ -618,31 +627,35 @@ paths:
         Transitions: configured → running, stopped → running.
       tags: [Boxes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       responses:
-        "200":
+        '200':
           description: Box started (or already running)
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Box"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/Box'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '429':
+          $ref: '#/components/responses/ResourceExhaustedError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/boxes/{box_id}/stop:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: stopBox
       summary: Stop a box (terminate VM)
@@ -651,34 +664,38 @@ paths:
         AutoDelete may later delete the stopped box according to its configured interval.
       tags: [Boxes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StopBoxRequest"
+              $ref: '#/components/schemas/StopBoxRequest'
       responses:
-        "200":
+        '200':
           description: Box stopped
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Box"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/Box'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '429':
+          $ref: '#/components/responses/ResourceExhaustedError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/boxes/{box_id}/ssh/enable:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: enableSsh
       summary: Enable saved guest SSH configuration
@@ -689,29 +706,29 @@ paths:
         as activity. Requires write:boxes permission on hosted servers.
       tags: [Boxes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       responses:
-        "200":
+        '200':
           description: SSH enabled or already enabled
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SshStatus"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/SshStatus'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/boxes/{box_id}/ssh:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: configureSsh
       summary: Configure guest SSH
@@ -727,32 +744,32 @@ paths:
         already running.
       tags: [Boxes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/SshConfig"
+              $ref: '#/components/schemas/SshConfig'
       responses:
-        "200":
+        '200':
           description: SSH enabled; the response describes the new listener
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SshStatus"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/SshStatus'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
     get:
       operationId: getSshStatus
       summary: Get guest SSH status
@@ -762,18 +779,18 @@ paths:
         generation zero and empty identity fields.
       tags: [Boxes]
       responses:
-        "200":
+        '200':
           description: Current SSH status
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SshStatus"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/SshStatus'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
     delete:
       operationId: disableSsh
       summary: Disable guest SSH
@@ -785,32 +802,32 @@ paths:
         and does not count as activity.
       tags: [Boxes]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       responses:
-        "200":
+        '200':
           description: SSH disabled or already disabled on a running box
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SshStatus"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/SshStatus'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   # -------------------------------------------------------------------------
   # Snapshot / Portability
   # -------------------------------------------------------------------------
   /{prefix}/boxes/{box_id}/snapshots:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: createSnapshot
       summary: Create a snapshot
@@ -823,36 +840,36 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateSnapshotRequest"
+              $ref: '#/components/schemas/CreateSnapshotRequest'
       responses:
-        "201":
+        '201':
           description: Snapshot created
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Snapshot"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
+                $ref: '#/components/schemas/Snapshot'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
     get:
       operationId: listSnapshots
       summary: List box snapshots
       tags: [Boxes]
       responses:
-        "200":
+        '200':
           description: Snapshot list
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ListSnapshotsResponse"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/ListSnapshotsResponse'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
 
   /{prefix}/boxes/{box_id}/snapshots/{snapshot_name}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
       - name: snapshot_name
         in: path
         required: true
@@ -863,30 +880,30 @@ paths:
       summary: Get snapshot details
       tags: [Boxes]
       responses:
-        "200":
+        '200':
           description: Snapshot details
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Snapshot"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/Snapshot'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
     delete:
       operationId: removeSnapshot
       summary: Remove a snapshot
       tags: [Boxes]
       responses:
-        "204":
+        '204':
           description: Snapshot removed
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
 
   /{prefix}/boxes/{box_id}/snapshots/{snapshot_name}/restore:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
       - name: snapshot_name
         in: path
         required: true
@@ -898,17 +915,17 @@ paths:
       description: Restores the box's stopped disks from a named snapshot.
       tags: [Boxes]
       responses:
-        "204":
+        '204':
           description: Snapshot restored
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
 
   /{prefix}/boxes/{box_id}/clone:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: cloneBox
       summary: Clone a box
@@ -921,23 +938,23 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CloneBoxRequest"
+              $ref: '#/components/schemas/CloneBoxRequest'
       responses:
-        "201":
+        '201':
           description: Cloned box created
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Box"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
+                $ref: '#/components/schemas/Box'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
 
   /{prefix}/boxes/{box_id}/export:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: exportBox
       summary: Export a box archive
@@ -948,9 +965,9 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/ExportBoxRequest"
+              $ref: '#/components/schemas/ExportBoxRequest'
       responses:
-        "200":
+        '200':
           description: Archive payload
           content:
             application/octet-stream:
@@ -960,7 +977,7 @@ paths:
 
   /{prefix}/boxes/import:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
     post:
       operationId: importBox
       summary: Import a box from an archive
@@ -986,22 +1003,22 @@ paths:
               type: string
               format: binary
       responses:
-        "201":
+        '201':
           description: Imported box created
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Box"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
+                $ref: '#/components/schemas/Box'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
 
   # -------------------------------------------------------------------------
   # Execution
   # -------------------------------------------------------------------------
   /{prefix}/boxes/{box_id}/exec:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: startExecution
       summary: Start a command execution (async by default, or sync when sync is true)
@@ -1029,21 +1046,21 @@ paths:
         `408`.
       tags: [Execution]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/ExecRequest"
+              $ref: '#/components/schemas/ExecRequest'
       responses:
-        "200":
+        '200':
           description: Command completed (when `sync` is `true`)
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SyncExecResponse"
-        "201":
+                $ref: '#/components/schemas/SyncExecResponse'
+        '201':
           description: Execution started (when `sync` is `false` or omitted)
           headers:
             Location:
@@ -1053,26 +1070,38 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ExecResponse"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "408":
-          $ref: "#/components/responses/RequestTimeoutError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/ExecResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '408':
+          $ref: '#/components/responses/RequestTimeoutError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowedError'
+        '410':
+          $ref: '#/components/responses/GoneError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '501':
+          $ref: '#/components/responses/NotImplementedError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
 
   /{prefix}/boxes/{box_id}/executions:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     get:
       operationId: listExecutions
       summary: List live executions
@@ -1090,38 +1119,38 @@ paths:
         error. Polling does not refresh the box's idle clock.
       tags: [Execution]
       responses:
-        "200":
+        '200':
           description: Live executions, oldest first
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ListExecutionsResponse"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/ListExecutionsResponse'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/execId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/execId'
     get:
       operationId: getExecution
       summary: Get execution status
       description: Returns the current status and result of an execution.
       tags: [Execution]
       responses:
-        "200":
+        '200':
           description: Execution status
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ExecutionInfo"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/ExecutionInfo'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
     delete:
       operationId: killExecution
       summary: Kill execution (SIGKILL + evict)
@@ -1137,27 +1166,33 @@ paths:
         followed by a normal close.
       tags: [Execution]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       responses:
-        "204":
+        '204':
           description: Execution killed and evicted.
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
 
   /{prefix}/boxes/{box_id}/attach:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     get:
       operationId: attachBox
       summary: Attach to the box's main command session (WebSocket)
@@ -1173,6 +1208,10 @@ paths:
 
         The frame protocol, single-attach rule and keepalive are identical to
         [`attachExecution`](#operation/attachExecution).
+
+        A refusal before the upgrade is a JSON `{message, code}` answer whose
+        `code` is repeated in the `X-BoxLite-Error-Code` response header, so a
+        client can classify it without reading the body.
       tags: [Execution]
       parameters:
         - name: stdin
@@ -1180,15 +1219,15 @@ paths:
           required: false
           schema:
             type: string
-            enum: ["0", "1", "false", "true"]
-            default: "1"
+            enum: ['0', '1', 'false', 'true']
+            default: '1'
           description: |
             Identical to `attachExecution`'s `stdin`: `0` or `false` opens a
             **read-only attach** — docker's `--no-stdin` — and a value outside
             this enum is rejected with `400`, never treated as the writable
             default.
       responses:
-        "101":
+        '101':
           description: WebSocket upgrade successful; bidirectional protocol begins.
           headers:
             x-boxlite-execution-id:
@@ -1198,22 +1237,32 @@ paths:
                 `/executions/{exec_id}/…` routes.
               schema:
                 type: string
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          description: Another client is already attached to this box's main session.
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: Another client is already attached to this box's main session (`invalid_state`).
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/GoneError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}/attach:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/execId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/execId'
     get:
       operationId: attachExecution
       summary: Attach to an execution (WebSocket)
@@ -1255,6 +1304,10 @@ paths:
         every 15 seconds. Clients are expected to respond with `Pong`
         (most libraries do this automatically). Either side may treat the
         absence of frames for >45s as a dead connection.
+
+        A refusal before the upgrade is a JSON `{message, code}` answer whose
+        `code` is repeated in the `X-BoxLite-Error-Code` response header, so a
+        client can classify it without reading the body.
       tags: [Execution]
       parameters:
         - name: stdin
@@ -1262,8 +1315,8 @@ paths:
           required: false
           schema:
             type: string
-            enum: ["0", "1", "false", "true"]
-            default: "1"
+            enum: ['0', '1', 'false', 'true']
+            default: '1'
           description: |
             `0` or `false` opens a **read-only attach** — docker's
             `--no-stdin`. The server then refuses stdin data frames,
@@ -1280,26 +1333,36 @@ paths:
             A value outside this enum is rejected with `400`, never treated as
             the writable default.
       responses:
-        "101":
+        '101':
           description: WebSocket upgrade successful; bidirectional protocol begins.
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          description: Another client is already attached to this execution.
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: Another client is already attached to this execution (`invalid_state`).
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/GoneError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}/signal:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/execId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/execId'
     post:
       operationId: signalExecution
       summary: Send a signal to an execution
@@ -1308,34 +1371,42 @@ paths:
         Common signals: 9 (SIGKILL), 15 (SIGTERM), 2 (SIGINT).
       tags: [Execution]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/SignalRequest"
+              $ref: '#/components/schemas/SignalRequest'
       responses:
-        "204":
+        '204':
           description: Signal sent
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowedError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}/resize:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/execId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/execId'
     post:
       operationId: resizeExecution
       summary: Resize execution TTY
@@ -1344,36 +1415,46 @@ paths:
         Only applicable to executions started with `tty: true`.
       tags: [Execution]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/ResizeRequest"
+              $ref: '#/components/schemas/ResizeRequest'
       responses:
-        "204":
+        '204':
           description: TTY resized
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowedError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '501':
+          $ref: '#/components/responses/NotImplementedError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
 
   # -------------------------------------------------------------------------
   # Files
   # -------------------------------------------------------------------------
   /{prefix}/boxes/{box_id}/files:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
 
     put:
       operationId: uploadFiles
@@ -1416,16 +1497,16 @@ paths:
               format: binary
               description: Tar archive to extract at destination
       responses:
-        "204":
+        '204':
           description: Upload successful
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
 
     get:
       operationId: downloadFiles
@@ -1459,29 +1540,29 @@ paths:
             type: boolean
             default: false
       responses:
-        "200":
+        '200':
           description: Tar archive of requested path
           content:
             application/x-tar:
               schema:
                 type: string
                 format: binary
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
 
   # -------------------------------------------------------------------------
   # Network
   # -------------------------------------------------------------------------
   /{prefix}/boxes/{box_id}/network/tunnel:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: prepareTunnel
       summary: Prepare a box service tunnel
@@ -1534,18 +1615,18 @@ paths:
                   default: true
               additionalProperties: false
       responses:
-        "200":
+        '200':
           description: Service tunnel descriptor
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/TunnelDescriptor"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
+                $ref: '#/components/schemas/TunnelDescriptor'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
     delete:
       operationId: revokeTunnel
       summary: Revoke a box service tunnel
@@ -1561,7 +1642,7 @@ paths:
         while the port is revoked and serves again once it is reopened.
       tags: [Network]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
         - name: port
           in: query
           required: true
@@ -1572,23 +1653,23 @@ paths:
             maximum: 65535
           example: 3000
       responses:
-        "204":
+        '204':
           description: The tunnel declaration is revoked
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/boxes/{box_id}/network/inbound:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     put:
       operationId: updateInboundNetwork
       summary: Change a box's inbound access
@@ -1604,35 +1685,35 @@ paths:
         `capabilities.inbound_update_enabled` in `GET /config`.
       tags: [Network]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/InboundNetworkSpec"
+              $ref: '#/components/schemas/InboundNetworkSpec'
       responses:
-        "200":
+        '200':
           description: The box's inbound access after the change
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/InboundNetworkSpec"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/InboundNetworkSpec'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/boxes/{box_id}/network/outbound:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     put:
       operationId: updateOutboundNetwork
       summary: Replace a running box's outbound policy
@@ -1651,41 +1732,41 @@ paths:
         replacement. GET box reports the last persisted policy.
       tags: [Network]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/OutboundNetworkSpec"
+              $ref: '#/components/schemas/OutboundNetworkSpec'
       responses:
-        "200":
+        '200':
           description: Applied outbound policy
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/OutboundNetworkSpec"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "500":
+                $ref: '#/components/schemas/OutboundNetworkSpec'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '500':
           description: Application or persistence failed; retry the complete policy
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/boxes/{box_id}/agents:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     post:
       operationId: createAgent
       tags: [Agents]
@@ -1694,125 +1775,141 @@ paths:
         Forward creation to the adapter. An empty prefix, as in boxlite serve,
         removes that segment: /v1/boxes/{box_id}/agents.
       parameters:
-        - $ref: "#/components/parameters/agentIdempotencyKey"
+        - $ref: '#/components/parameters/agentIdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/AgentCreateRequest"
-            example: {agent: opencode, options: {cwd: /workspace, config: {model: provider/model}}}
+              $ref: '#/components/schemas/AgentCreateRequest'
+            example: { agent: opencode, options: { cwd: /workspace, config: { model: provider/model } } }
       responses:
-        "201":
+        '201':
           description: Agent created
           headers:
             Location:
               description: URL of the created agent
-              schema: {type: string}
+              schema: { type: string }
               example: /v1/boxes/box_1/agents/ses_01
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/AgentResource"}
+              schema: { $ref: '#/components/schemas/AgentResource' }
               example: &agentExample
                 id: ses_01
                 agent: opencode
                 state: null
-                config: {tools: [], mcp: [], model: provider/model}
-                capabilities: {operations: [agents.create, agents.get], input_kinds: [text], max_queued_turns: null, max_pending_steering: null, idempotency_retention_seconds: null}
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
+                config: { tools: [], mcp: [], model: provider/model }
+                capabilities:
+                  {
+                    operations: [agents.create, agents.get],
+                    input_kinds: [text],
+                    max_queued_turns: null,
+                    max_pending_steering: null,
+                    idempotency_retention_seconds: null,
+                  }
+        '400': { $ref: '#/components/responses/AgentBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/agentId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/agentId'
     get:
       operationId: getAgent
       tags: [Agents]
       summary: Get an agent
       description: A missing agent or an agent belonging to another Box returns 404.
       responses:
-        "200":
+        '200':
           description: Agent snapshot
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/AgentResource"}
+              schema: { $ref: '#/components/schemas/AgentResource' }
               example: *agentExample
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
+        '400': { $ref: '#/components/responses/AgentBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/close:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/agentId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/agentId'
     post:
       operationId: closeAgent
       tags: [Agents]
       summary: Close an agent
       description: Success means the adapter confirmed the agent loop stopped.
       parameters:
-        - $ref: "#/components/parameters/agentIdempotencyKey"
+        - $ref: '#/components/parameters/agentIdempotencyKey'
       requestBody:
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/AgentEmptyRequest"}
+            schema: { $ref: '#/components/schemas/AgentEmptyRequest' }
             example: {}
       responses:
-        "204":
+        '204':
           description: Agent closed
-        "400": {$ref: "#/components/responses/AgentCloseBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "409": {$ref: "#/components/responses/AgentConflict"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
+        '400': { $ref: '#/components/responses/AgentCloseBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '409': { $ref: '#/components/responses/AgentConflict' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/agentId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/agentId'
     post:
       operationId: sendAgentTurn
       tags: [Agents]
       summary: Send text to an agent
       parameters:
-        - $ref: "#/components/parameters/agentIdempotencyKey"
+        - $ref: '#/components/parameters/agentIdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/AgentSendRequest"}
-            example: {text: Review the change, options: {mode: queue}}
+            schema: { $ref: '#/components/schemas/AgentSendRequest' }
+            example: { text: Review the change, options: { mode: queue } }
       responses:
-        "201":
+        '201':
           description: Turn accepted
           headers:
             Location:
               description: URL of the created turn
-              schema: {type: string}
+              schema: { type: string }
               example: /v1/boxes/box_1/agents/ses_01/turns/msg_01
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/AgentTurnState"}
-              example: &turnExample {id: msg_01, agent_id: ses_01, status: queued, cursor: null, result: null, requests: [], steering: []}
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "409": {$ref: "#/components/responses/AgentConflict"}
-        "429": {$ref: "#/components/responses/AgentExhausted"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
+              schema: { $ref: '#/components/schemas/AgentTurnState' }
+              example:
+                &turnExample {
+                  id: msg_01,
+                  agent_id: ses_01,
+                  status: queued,
+                  cursor: null,
+                  result: null,
+                  requests: [],
+                  steering: [],
+                }
+        '400': { $ref: '#/components/responses/AgentBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '409': { $ref: '#/components/responses/AgentConflict' }
+        '429': { $ref: '#/components/responses/AgentExhausted' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/events:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/agentId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/agentId'
     get:
       operationId: getAgentEvents
       tags: [Agents]
@@ -1823,138 +1920,138 @@ paths:
         support reject those options with 400. Emit an SSE id only for a
         non-null cursor. After opening, stream errors as an error event and close.
       parameters:
-        - {name: turn_id, in: query, schema: {type: string}, example: msg_01}
-        - {name: after, in: query, schema: {type: string}, example: cursor_1}
-        - {name: Last-Event-ID, in: header, schema: {type: string}, example: cursor_1}
+        - { name: turn_id, in: query, schema: { type: string }, example: msg_01 }
+        - { name: after, in: query, schema: { type: string }, example: cursor_1 }
+        - { name: Last-Event-ID, in: header, schema: { type: string }, example: cursor_1 }
       responses:
-        "200":
+        '200':
           description: Connected event stream
           content:
             text/event-stream:
-              schema: {type: string}
+              schema: { type: string }
               example: "event: agent\ndata: {\"cursor\":null,\"agent_id\":\"ses_01\",\"turn_id\":\"msg_01\",\"kind\":\"session.status\",\"data\":{\"status\":\"busy\"}}\n\n"
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
+        '400': { $ref: '#/components/responses/AgentBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/requests/{request_id}/respond:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/agentId"
-      - {name: request_id, in: path, required: true, schema: {type: string, minLength: 1}, example: req_01}
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/agentId'
+      - { name: request_id, in: path, required: true, schema: { type: string, minLength: 1 }, example: req_01 }
     post:
       operationId: respondAgentRequest
       tags: [Agents]
       summary: Respond to an agent request
       parameters:
-        - $ref: "#/components/parameters/agentIdempotencyKey"
+        - $ref: '#/components/parameters/agentIdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/AgentRespondRequest"}
-            example: {response: {type: permission, approved: false}}
+            schema: { $ref: '#/components/schemas/AgentRespondRequest' }
+            example: { response: { type: permission, approved: false } }
       responses:
-        "200":
+        '200':
           description: Resulting turn snapshot
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/AgentTurnState"}
+              schema: { $ref: '#/components/schemas/AgentTurnState' }
               example: *turnExample
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "409": {$ref: "#/components/responses/AgentConflict"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
+        '400': { $ref: '#/components/responses/AgentBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '409': { $ref: '#/components/responses/AgentConflict' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}/steer:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/agentId"
-      - $ref: "#/components/parameters/agentTurnId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/agentId'
+      - $ref: '#/components/parameters/agentTurnId'
     post:
       operationId: steerAgentTurn
       tags: [Agents]
       summary: Steer a running turn
       parameters:
-        - $ref: "#/components/parameters/agentIdempotencyKey"
+        - $ref: '#/components/parameters/agentIdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/AgentSteerRequest"}
-            example: {text: Focus on correctness}
+            schema: { $ref: '#/components/schemas/AgentSteerRequest' }
+            example: { text: Focus on correctness }
       responses:
-        "200":
+        '200':
           description: Steering receipt
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/AgentSteeringReceipt"}
-              example: {id: steer_01, turn_id: msg_01, status: accepted}
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "409": {$ref: "#/components/responses/AgentConflict"}
-        "429": {$ref: "#/components/responses/AgentExhausted"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
+              schema: { $ref: '#/components/schemas/AgentSteeringReceipt' }
+              example: { id: steer_01, turn_id: msg_01, status: accepted }
+        '400': { $ref: '#/components/responses/AgentBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '409': { $ref: '#/components/responses/AgentConflict' }
+        '429': { $ref: '#/components/responses/AgentExhausted' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}/interrupt:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/agentId"
-      - $ref: "#/components/parameters/agentTurnId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/agentId'
+      - $ref: '#/components/parameters/agentTurnId'
     post:
       operationId: interruptAgentTurn
       tags: [Agents]
       summary: Interrupt a turn
       description: Success means the adapter confirmed the stop.
       parameters:
-        - $ref: "#/components/parameters/agentIdempotencyKey"
+        - $ref: '#/components/parameters/agentIdempotencyKey'
       requestBody:
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/AgentEmptyRequest"}
+            schema: { $ref: '#/components/schemas/AgentEmptyRequest' }
             example: {}
       responses:
-        "204":
+        '204':
           description: Turn interrupted
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "409": {$ref: "#/components/responses/AgentConflict"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
+        '400': { $ref: '#/components/responses/AgentBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '409': { $ref: '#/components/responses/AgentConflict' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
-      - $ref: "#/components/parameters/agentId"
-      - $ref: "#/components/parameters/agentTurnId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
+      - $ref: '#/components/parameters/agentId'
+      - $ref: '#/components/parameters/agentTurnId'
     get:
       operationId: getAgentTurn
       tags: [Agents]
       summary: Get an agent turn
       description: A turn outside the specified agent or Box returns 404.
       responses:
-        "200":
+        '200':
           description: Turn snapshot
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/AgentTurnState"}
-              example: {id: msg_01, agent_id: ses_01, status: queued, cursor: null, result: null, requests: [], steering: []}
-        "400": {$ref: "#/components/responses/AgentBadRequest"}
-        "401": {$ref: "#/components/responses/AgentUnauthorized"}
-        "404": {$ref: "#/components/responses/AgentNotFound"}
-        "503": {$ref: "#/components/responses/AgentUnavailable"}
-
+              schema: { $ref: '#/components/schemas/AgentTurnState' }
+              example:
+                { id: msg_01, agent_id: ses_01, status: queued, cursor: null, result: null, requests: [], steering: [] }
+        '400': { $ref: '#/components/responses/AgentBadRequest' }
+        '401': { $ref: '#/components/responses/AgentUnauthorized' }
+        '404': { $ref: '#/components/responses/AgentNotFound' }
+        '503': { $ref: '#/components/responses/AgentUnavailable' }
 
   /{prefix}/domains:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
     get:
       operationId: listDomains
       summary: List the domains the organization holds
@@ -1966,12 +2063,12 @@ paths:
         when requests are unavailable; `min_length` applies to new claims only.
       tags: [Domains]
       responses:
-        "200":
+        '200':
           description: Held domains and the organization's allowance
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/DomainList"
+                $ref: '#/components/schemas/DomainList'
     post:
       operationId: claimDomain
       summary: Request a platform domain using a short name
@@ -1986,7 +2083,7 @@ paths:
         `domain_count_limit_reached` (400), `subdomain_taken` (409).
       tags: [Domains]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
@@ -2003,24 +2100,24 @@ paths:
                   description: A short label, not a full hostname; normalized to lowercase.
                   example: demo-app
       responses:
-        "201":
+        '201':
           description: The acquired domain, preserving any existing binding
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Domain"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/Domain'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/domains/{domain}/target:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
       - name: domain
         in: path
         required: true
@@ -2057,36 +2154,36 @@ paths:
         `subscription_not_ready` and `domain_not_ready` (409).
       tags: [Domains]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/DomainTarget"
+              $ref: '#/components/schemas/DomainTarget'
       responses:
-        "200":
+        '200':
           description: The domain as now bound
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Domain"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
+                $ref: '#/components/schemas/Domain'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
           description: An active organization subscription is required for custom domains
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
     delete:
       operationId: unbindDomain
       summary: Stop routing a domain
@@ -2101,27 +2198,27 @@ paths:
         Safe to repeat for an owned name; a name not owned by the caller is 404.
       tags: [Domains]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       responses:
-        "204":
+        '204':
           description: The domain routes nowhere
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   # -------------------------------------------------------------------------
   # Metrics
   # -------------------------------------------------------------------------
   /{prefix}/metrics:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
     get:
       operationId: getRuntimeMetrics
       summary: Get runtime-wide metrics
@@ -2130,17 +2227,17 @@ paths:
         All counters are monotonic (never decrease).
       tags: [Metrics]
       responses:
-        "200":
+        '200':
           description: Runtime metrics
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RuntimeMetrics"
+                $ref: '#/components/schemas/RuntimeMetrics'
 
   /{prefix}/boxes/{box_id}/metrics:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/boxId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/boxId'
     get:
       operationId: getBoxMetrics
       summary: Get per-box metrics
@@ -2149,21 +2246,21 @@ paths:
         Includes CPU, memory, network, and stage-level boot timing.
       tags: [Metrics]
       responses:
-        "200":
+        '200':
           description: Box metrics
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/BoxMetrics"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/BoxMetrics'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
 
   # -------------------------------------------------------------------------
   # Images
   # -------------------------------------------------------------------------
   /{prefix}/images:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
     get:
       operationId: listImages
       summary: List images
@@ -2175,19 +2272,19 @@ paths:
         server may answer every entry at once, leaving `next_page_token` out.
       tags: [Images]
       parameters:
-        - $ref: "#/components/parameters/pageSize"
-        - $ref: "#/components/parameters/pageToken"
+        - $ref: '#/components/parameters/pageSize'
+        - $ref: '#/components/parameters/pageToken'
       responses:
-        "200":
+        '200':
           description: Images the caller can boot from
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ListImagesResponse"
+                $ref: '#/components/schemas/ListImagesResponse'
 
   /{prefix}/images/usage:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
     get:
       operationId: getImageUsage
       summary: Get image usage
@@ -2196,18 +2293,18 @@ paths:
         A server with no such limit answers `UnsupportedError`.
       tags: [Images]
       responses:
-        "200":
+        '200':
           description: Images held and the limit
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ImageUsage"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
+                $ref: '#/components/schemas/ImageUsage'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
 
   /{prefix}/checkpoints:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
     post:
       operationId: createCheckpoint
       summary: Capture a disk or full checkpoint
@@ -2225,49 +2322,49 @@ paths:
         response accepting `full` includes `kind: "full"` even while creating.
       tags: [Checkpoints]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateCheckpointRequest"
+              $ref: '#/components/schemas/CreateCheckpointRequest'
       responses:
-        "201":
+        '201':
           description: Checkpoint record created
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Checkpoint"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "403":
-          $ref: "#/components/responses/OperationForbidden"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/Checkpoint'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/OperationForbidden'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
     get:
       operationId: listCheckpoints
       summary: List checkpoints in the routing scope
       tags: [Checkpoints]
       parameters:
-        - $ref: "#/components/parameters/pageToken"
+        - $ref: '#/components/parameters/pageToken'
       responses:
-        "200":
+        '200':
           description: Checkpoint page
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/CheckpointList"
+                $ref: '#/components/schemas/CheckpointList'
 
   /{prefix}/checkpoints/{checkpoint_key}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
       - name: checkpoint_key
         in: path
         required: true
@@ -2276,20 +2373,20 @@ paths:
           type: string
           minLength: 1
           maxLength: 128
-          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$'
     get:
       operationId: getCheckpoint
       summary: Get checkpoint metadata and state
       tags: [Checkpoints]
       responses:
-        "200":
+        '200':
           description: Checkpoint metadata without environment values or object location
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Checkpoint"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/Checkpoint'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
     delete:
       operationId: removeCheckpoint
       summary: Delete checkpoint storage and metadata
@@ -2300,7 +2397,7 @@ paths:
         retains deleting state and quota until a successful retry.
       tags: [Checkpoints]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
         - name: force
           in: query
           description: Ignore absence only; never bypass active use
@@ -2308,23 +2405,23 @@ paths:
             type: boolean
             default: false
       responses:
-        "204":
+        '204':
           description: Storage and metadata removed, or missing with force
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/images/{image_name}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/imageName"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/imageName'
 
     get:
       operationId: getImage
@@ -2332,14 +2429,14 @@ paths:
       description: Every build held under an image name.
       tags: [Images]
       responses:
-        "200":
+        '200':
           description: The image and its builds
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ImageDetail"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
+                $ref: '#/components/schemas/ImageDetail'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
 
     delete:
       operationId: removeImage
@@ -2350,25 +2447,25 @@ paths:
         from the image.
       tags: [Images]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       responses:
-        "204":
+        '204':
           description: The image is no longer held
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/images/{image_name}/aliases:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/imageName"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/imageName'
     post:
       operationId: createImageAlias
       summary: Create an image alias
@@ -2380,36 +2477,36 @@ paths:
         without a catalog answers UnsupportedError.
       tags: [Images]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateImageAliasRequest"
+              $ref: '#/components/schemas/CreateImageAliasRequest'
       responses:
-        "201":
+        '201':
           description: Image details including the created alias
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ImageDetail"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/ImageDetail'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/images/{image_name}/aliases/{alias}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/imageName"
-      - $ref: "#/components/parameters/imageAlias"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/imageName'
+      - $ref: '#/components/parameters/imageAlias'
     delete:
       operationId: deleteImageAlias
       summary: Delete an image alias
@@ -2419,27 +2516,27 @@ paths:
         or alias answers NotFoundError. Local runtimes answer UnsupportedError.
       tags: [Images]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       responses:
-        "204":
+        '204':
           description: The alias was deleted
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   # -------------------------------------------------------------------------
   # Registries
   # -------------------------------------------------------------------------
   /{prefix}/images/registries:
     parameters:
-      - $ref: "#/components/parameters/prefix"
+      - $ref: '#/components/parameters/prefix'
 
     get:
       operationId: listRegistries
@@ -2449,12 +2546,12 @@ paths:
         box, oldest first. No login carries its password.
       tags: [Registries]
       responses:
-        "200":
+        '200':
           description: The routing slot's registry logins
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ListRegistriesResponse"
+                $ref: '#/components/schemas/ListRegistriesResponse'
 
     post:
       operationId: createRegistry
@@ -2466,48 +2563,48 @@ paths:
         cannot pull private images answers `UnsupportedError`.
       tags: [Registries]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateRegistryRequest"
+              $ref: '#/components/schemas/CreateRegistryRequest'
       responses:
-        "201":
+        '201':
           description: The login, without its password
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RegistryCredential"
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "409":
+                $ref: '#/components/schemas/RegistryCredential'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '409':
           description: A login is already held for this registry and prefix, or a hosted key has different input (idempotency_request_mismatch) or is still in progress (idempotency_in_progress).
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: '#/components/schemas/ErrorResponse'
               example:
                 error:
-                  message: "A credential for ghcr.io/acme/ already exists; remove it before adding another"
+                  message: 'A credential for ghcr.io/acme/ already exists; remove it before adding another'
                   type: AlreadyExistsError
                   code: already_exists
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "501":
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '501':
           description: This server does not pull private images
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /{prefix}/images/registries/{registry_id}:
     parameters:
-      - $ref: "#/components/parameters/prefix"
-      - $ref: "#/components/parameters/registryId"
+      - $ref: '#/components/parameters/prefix'
+      - $ref: '#/components/parameters/registryId'
 
     delete:
       operationId: removeRegistry
@@ -2518,26 +2615,25 @@ paths:
         the login.
       tags: [Registries]
       parameters:
-        - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: '#/components/parameters/idempotencyKey'
       responses:
-        "204":
+        '204':
           description: The login is gone, and its password destroyed
-        "400":
-          $ref: "#/components/responses/BadRequestError"
-        "404":
-          $ref: "#/components/responses/NotFoundError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntityError"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailableError"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntityError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
 
 # ===========================================================================
 # Components
 # ===========================================================================
 components:
-
   # -------------------------------------------------------------------------
   # Security Schemes
   # -------------------------------------------------------------------------
@@ -2643,7 +2739,7 @@ components:
         it is sent URL-encoded as one segment.
       schema:
         type: string
-      example: "quay.io%2Facme%2Fapp"
+      example: 'quay.io%2Facme%2Fapp'
 
     imageAlias:
       name: alias
@@ -2696,14 +2792,14 @@ components:
       name: agent_id
       in: path
       required: true
-      schema: {type: string, minLength: 1}
+      schema: { type: string, minLength: 1 }
       example: ses_01
 
     agentTurnId:
       name: turn_id
       in: path
       required: true
-      schema: {type: string, minLength: 1}
+      schema: { type: string, minLength: 1 }
       example: msg_01
 
     agentIdempotencyKey:
@@ -2715,7 +2811,7 @@ components:
         and retention are adapter-defined; retention is advertised in
         capabilities.idempotency_retention_seconds, not GET /v1/config.
         An adapter that cannot deduplicate rejects the key as unsupported.
-      schema: {type: string, minLength: 1, maxLength: 256, pattern: '^[!-~]+$', not: {pattern: '[^!-~]'}}
+      schema: { type: string, minLength: 1, maxLength: 256, pattern: '^[!-~]+$', not: { pattern: '[^!-~]' } }
       example: retry-create-1
 
     idempotencyKey:
@@ -2736,7 +2832,7 @@ components:
       schema:
         type: string
         format: uuid
-      example: "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+      example: '017f22e2-79b0-7cc3-98c4-dc0c0c07398f'
 
   # -------------------------------------------------------------------------
   # Responses (Error Templates)
@@ -2746,58 +2842,98 @@ components:
       description: Invalid argument or unsupported close operation
       content:
         application/json:
-          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
           examples:
             unsupported:
-              value: {error: {message: "agent.close is not supported", type: UnsupportedError, code: unsupported, request_id: req_1}}
+              value:
+                {
+                  error:
+                    {
+                      message: 'agent.close is not supported',
+                      type: UnsupportedError,
+                      code: unsupported,
+                      request_id: req_1,
+                    },
+                }
 
     AgentBadRequest:
       description: Invalid argument or unsupported operation
       content:
         application/json:
-          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
           examples:
             invalid:
-              value: {error: {message: "invalid agent options", type: InvalidArgumentError, code: invalid_argument, request_id: req_1}}
+              value:
+                {
+                  error:
+                    {
+                      message: 'invalid agent options',
+                      type: InvalidArgumentError,
+                      code: invalid_argument,
+                      request_id: req_1,
+                    },
+                }
 
     AgentUnauthorized:
       description: Missing or invalid credentials
       content:
         application/json:
-          schema: {$ref: "#/components/schemas/ErrorResponse"}
-          example: {error: {message: "invalid credentials", type: AuthError, code: unauthenticated, request_id: req_1}}
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            { error: { message: 'invalid credentials', type: AuthError, code: unauthenticated, request_id: req_1 } }
 
     AgentNotFound:
       description: Box, agent, turn, or request is missing or belongs to another parent
       content:
         application/json:
-          schema: {$ref: "#/components/schemas/ErrorResponse"}
-          example: {error: {message: "agent not found", type: NotFoundError, code: not_found, request_id: req_1}}
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { message: 'agent not found', type: NotFoundError, code: not_found, request_id: req_1 } }
 
     AgentConflict:
       description: Agent or turn state does not permit the operation, or request is resolved
       content:
         application/json:
-          schema: {$ref: "#/components/schemas/ErrorResponse"}
-          example: {error: {message: "invalid agent state", type: InvalidStateError, code: invalid_state, request_id: req_1}}
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            {
+              error:
+                { message: 'invalid agent state', type: InvalidStateError, code: invalid_state, request_id: req_1 },
+            }
 
     AgentExhausted:
       description: Native queue or steering capacity exhausted
       content:
         application/json:
-          schema: {$ref: "#/components/schemas/ErrorResponse"}
-          example: {error: {message: "queue full", type: ResourceExhaustedError, code: resource_exhausted, request_id: req_1}}
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            {
+              error:
+                { message: 'queue full', type: ResourceExhaustedError, code: resource_exhausted, request_id: req_1 },
+            }
 
     AgentUnavailable:
       description: Agent unreachable or stop unconfirmed
       content:
         application/json:
-          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
           examples:
             network:
-              value: {error: {message: "agent unreachable", type: NetworkError, code: network_unavailable, request_id: req_1}}
+              value:
+                {
+                  error:
+                    { message: 'agent unreachable', type: NetworkError, code: network_unavailable, request_id: req_1 },
+                }
             upstream:
-              value: {error: {message: "agent unavailable", type: UpstreamUnavailableError, code: upstream_unavailable, request_id: req_1}}
+              value:
+                {
+                  error:
+                    {
+                      message: 'agent unavailable',
+                      type: UpstreamUnavailableError,
+                      code: upstream_unavailable,
+                      request_id: req_1,
+                    },
+                }
 
     OperationForbidden:
       description: |
@@ -2809,11 +2945,11 @@ components:
         application/json:
           schema:
             oneOf:
-              - $ref: "#/components/schemas/ErrorResponse"
+              - $ref: '#/components/schemas/ErrorResponse'
               - type: object
                 required: [error]
                 properties:
-                  error: {$ref: "#/components/schemas/InsufficientBalanceErrorModel"}
+                  error: { $ref: '#/components/schemas/InsufficientBalanceErrorModel' }
           examples:
             insufficientBalance:
               value:
@@ -2827,10 +2963,10 @@ components:
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error:
-              message: "invalid argument: cpus must be between 0.125 and 16, in increments of 0.001 cores"
+              message: 'invalid argument: cpus must be between 0.125 and 16, in increments of 0.001 cores'
               type: InvalidArgumentError
               code: invalid_argument
               request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
@@ -2840,10 +2976,10 @@ components:
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error:
-              message: "invalid or missing API key"
+              message: 'invalid or missing API key'
               type: AuthError
               code: unauthenticated
               request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
@@ -2853,10 +2989,10 @@ components:
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error:
-              message: "box not found: 01HJK4TNRPQSXYZ8WM6NCVT9R5"
+              message: 'box not found: 01HJK4TNRPQSXYZ8WM6NCVT9R5'
               type: NotFoundError
               code: not_found
               request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
@@ -2866,23 +3002,23 @@ components:
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error:
-              message: "invalid state: box is already running"
+              message: 'invalid state: box is already running'
               type: InvalidStateError
               code: invalid_state
               request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
 
     UnprocessableEntityError:
-      description: Request understood but cannot be processed. Hosted keyed writes return idempotency_outcome_unknown when the original outcome cannot be confirmed.
+      description: Request understood but cannot be processed. Hosted keyed writes that cannot confirm the original outcome and cannot prove a platform cause keep idempotency_outcome_unknown here; a platform-caused unknown outcome is answered 503.
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             error:
-              message: "images error: manifest unknown for python:nonexistent"
+              message: 'images error: manifest unknown for python:nonexistent'
               type: ImageError
               code: image_pull_failed
               request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
@@ -2892,27 +3028,27 @@ components:
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            $ref: '#/components/schemas/ErrorResponse'
 
     ResourceExhaustedError:
       description: The organization has reached its plan's non-finalized Box limit
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            $ref: '#/components/schemas/ErrorResponse'
           example:
             path: /api/v1/org/boxes
-            timestamp: "2026-09-02T06:55:28.000Z"
+            timestamp: '2026-09-02T06:55:28.000Z'
             statusCode: 429
             error: Too Many Requests
-            message: "Organization box creation limit reached: 2 of 2 boxes are already counted"
+            message: 'Organization box creation limit reached: 2 of 2 boxes are already counted'
             code: resource_exhausted
 
     ServiceUnavailableError:
-      description: A required backend service is not configured or available. Hosted keyed writes return idempotency_storage_unavailable if reserving the key fails before dispatch.
+      description: A required backend service is not configured or available. Hosted keyed writes return idempotency_storage_unavailable if reserving the key fails before dispatch, and idempotency_outcome_unknown when a platform failure left the original outcome unknown.
       headers:
         Retry-After:
-          description: Seconds to wait when Box creation admission is temporarily contended
+          description: Seconds to wait before retrying, when the failure is temporary
           schema:
             type: integer
             minimum: 1
@@ -2920,7 +3056,67 @@ components:
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            $ref: '#/components/schemas/ErrorResponse'
+
+    GoneError:
+      description: The session that owned this resource was reaped and will not return. `code` is session_reaped; start a new session.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    MethodNotAllowedError:
+      description: The route does not accept this method. `code` is invalid_argument and `Allow` names the methods it does accept.
+      headers:
+        Allow:
+          description: Methods the route accepts
+          schema:
+            type: string
+            example: POST
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    NotImplementedError:
+      description: The server does not implement this operation or option. `code` is unsupported.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    InternalServerError:
+      description: The server failed for a reason this request did not cause. `code` is internal, or config_error when a server setting is wrong.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: 'An unexpected error occurred.'
+              type: InternalError
+              code: internal
+              request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
+
+    BadGatewayError:
+      description: A service the server depends on answered invalidly or could not be reached. `code` is upstream_unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: 'runner unavailable'
+              type: UpstreamUnavailableError
+              code: upstream_unavailable
+              request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
+
+    GatewayTimeoutError:
+      description: A service the server depended on did not answer in time. `code` is timeout.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
 
   # -------------------------------------------------------------------------
   # Schemas
@@ -2935,12 +3131,12 @@ components:
       additionalProperties: false
       required: [text]
       properties:
-        text: {type: string}
+        text: { type: string }
         options:
           type: object
           additionalProperties: false
           properties:
-            mode: {type: string, enum: [queue, reject]}
+            mode: { type: string, enum: [queue, reject] }
             data: {}
 
     AgentSteerRequest:
@@ -2948,7 +3144,7 @@ components:
       additionalProperties: false
       required: [text]
       properties:
-        text: {type: string}
+        text: { type: string }
 
     AgentRespondRequest:
       type: object
@@ -2961,40 +3157,40 @@ components:
               additionalProperties: false
               required: [type, text]
               properties:
-                type: {const: answer}
-                text: {type: string}
+                type: { const: answer }
+                text: { type: string }
                 data: {}
             - type: object
               additionalProperties: false
               required: [type, approved]
               properties:
-                type: {const: permission}
-                approved: {type: boolean}
+                type: { const: permission }
+                approved: { type: boolean }
 
     AgentCreateRequest:
       type: object
       additionalProperties: false
       required: [agent]
       properties:
-        agent: {type: string}
+        agent: { type: string }
         options:
           type: object
           additionalProperties: false
           properties:
-            cwd: {type: string}
+            cwd: { type: string }
             config:
-              $ref: "#/components/schemas/AgentConfigInput"
+              $ref: '#/components/schemas/AgentConfigInput'
 
     AgentConfigInput:
       type: object
       additionalProperties: false
       description: Optional null config fields are treated as omitted.
       properties:
-        model: {type: [string, 'null']}
-        reasoning: {type: [string, 'null']}
-        instructions: {type: [string, 'null']}
-        tools: {type: array, items: {type: string}}
-        mcp: {type: array, items: {type: string}}
+        model: { type: [string, 'null'] }
+        reasoning: { type: [string, 'null'] }
+        instructions: { type: [string, 'null'] }
+        tools: { type: array, items: { type: string } }
+        mcp: { type: array, items: { type: string } }
         permissions: {}
         limits: {}
         output_schema: {}
@@ -3003,41 +3199,41 @@ components:
       type: object
       required: [id, agent, state, config, capabilities]
       properties:
-        id: {type: string}
-        agent: {type: string}
+        id: { type: string }
+        agent: { type: string }
         state:
           oneOf:
-            - $ref: "#/components/schemas/AgentState"
-            - {type: 'null'}
-        config: {$ref: "#/components/schemas/AgentConfig"}
-        capabilities: {$ref: "#/components/schemas/AgentCapabilities"}
+            - $ref: '#/components/schemas/AgentState'
+            - { type: 'null' }
+        config: { $ref: '#/components/schemas/AgentConfig' }
+        capabilities: { $ref: '#/components/schemas/AgentCapabilities' }
 
     AgentState:
       type: object
       required: [id, status, cursor, active_turn_id, queued_turn_ids, requests, steering]
       properties:
-        id: {type: string}
-        status: {type: string, enum: [ready, busy, closing, closed, unknown]}
-        cursor: {type: [string, 'null']}
-        active_turn_id: {type: [string, 'null']}
-        queued_turn_ids: {type: array, items: {type: string}}
-        requests: {type: array, items: {$ref: "#/components/schemas/AgentRequest"}}
-        steering: {type: array, items: {$ref: "#/components/schemas/AgentSteeringReceipt"}}
+        id: { type: string }
+        status: { type: string, enum: [ready, busy, closing, closed, unknown] }
+        cursor: { type: [string, 'null'] }
+        active_turn_id: { type: [string, 'null'] }
+        queued_turn_ids: { type: array, items: { type: string } }
+        requests: { type: array, items: { $ref: '#/components/schemas/AgentRequest' } }
+        steering: { type: array, items: { $ref: '#/components/schemas/AgentSteeringReceipt' } }
 
     AgentTurnState:
       type: object
       required: [id, agent_id, status, cursor, result, requests, steering]
       properties:
-        id: {type: string}
-        agent_id: {type: string}
-        status: {$ref: "#/components/schemas/AgentTurnStatus"}
-        cursor: {type: [string, 'null']}
+        id: { type: string }
+        agent_id: { type: string }
+        status: { $ref: '#/components/schemas/AgentTurnStatus' }
+        cursor: { type: [string, 'null'] }
         result:
           oneOf:
-            - $ref: "#/components/schemas/AgentResult"
-            - {type: 'null'}
-        requests: {type: array, items: {$ref: "#/components/schemas/AgentRequest"}}
-        steering: {type: array, items: {$ref: "#/components/schemas/AgentSteeringReceipt"}}
+            - $ref: '#/components/schemas/AgentResult'
+            - { type: 'null' }
+        requests: { type: array, items: { $ref: '#/components/schemas/AgentRequest' } }
+        steering: { type: array, items: { $ref: '#/components/schemas/AgentSteeringReceipt' } }
 
     AgentTurnStatus:
       type: string
@@ -3047,78 +3243,77 @@ components:
       type: object
       required: [turn_id, status, outcome, text, data, artifacts, usage, error]
       properties:
-        turn_id: {type: string}
-        status: {$ref: "#/components/schemas/AgentTurnStatus"}
-        outcome: {type: [string, 'null'], enum: [answer, question, null]}
-        text: {type: [string, 'null']}
+        turn_id: { type: string }
+        status: { $ref: '#/components/schemas/AgentTurnStatus' }
+        outcome: { type: [string, 'null'], enum: [answer, question, null] }
+        text: { type: [string, 'null'] }
         data: {}
-        artifacts: {type: array, items: {type: string}}
+        artifacts: { type: array, items: { type: string } }
         usage: {}
-        error: {type: [string, 'null']}
+        error: { type: [string, 'null'] }
 
     AgentConfig:
       type: object
       required: [tools, mcp]
       description: Absent optional fields are omitted from snapshots.
       properties:
-        tools: {type: array, items: {type: string}}
-        mcp: {type: array, items: {type: string}}
-        model: {type: string}
-        reasoning: {type: string}
-        instructions: {type: string}
-        permissions: {not: {type: 'null'}}
-        limits: {not: {type: 'null'}}
-        output_schema: {not: {type: 'null'}}
+        tools: { type: array, items: { type: string } }
+        mcp: { type: array, items: { type: string } }
+        model: { type: string }
+        reasoning: { type: string }
+        instructions: { type: string }
+        permissions: { not: { type: 'null' } }
+        limits: { not: { type: 'null' } }
+        output_schema: { not: { type: 'null' } }
 
     AgentCapabilities:
       type: object
       required: [operations, input_kinds, max_queued_turns, max_pending_steering, idempotency_retention_seconds]
       properties:
-        operations: {type: array, items: {type: string}}
-        input_kinds: {type: array, items: {type: string}}
-        max_queued_turns: {type: [integer, 'null'], minimum: 0}
-        max_pending_steering: {type: [integer, 'null'], minimum: 0}
-        idempotency_retention_seconds: {type: [number, 'null'], minimum: 0}
+        operations: { type: array, items: { type: string } }
+        input_kinds: { type: array, items: { type: string } }
+        max_queued_turns: { type: [integer, 'null'], minimum: 0 }
+        max_pending_steering: { type: [integer, 'null'], minimum: 0 }
+        idempotency_retention_seconds: { type: [number, 'null'], minimum: 0 }
 
     AgentRequest:
       type: object
       required: [id, turn_id, kind]
       properties:
-        id: {type: string}
-        turn_id: {type: string}
+        id: { type: string }
+        turn_id: { type: string }
         kind:
           oneOf:
             - type: object
               required: [type, text, schema]
               properties:
-                type: {const: question}
-                text: {type: string}
+                type: { const: question }
+                text: { type: string }
                 schema: {}
             - type: object
               required: [type, tool, arguments]
               properties:
-                type: {const: permission}
-                tool: {type: string}
+                type: { const: permission }
+                tool: { type: string }
                 arguments: {}
 
     AgentSteeringReceipt:
       type: object
       required: [id, turn_id, status]
       properties:
-        id: {type: string}
-        turn_id: {type: string}
-        status: {type: string, enum: [accepted, applied, unused, unknown]}
+        id: { type: string }
+        turn_id: { type: string }
+        status: { type: string, enum: [accepted, applied, unused, unknown] }
 
     AgentEvent:
       type: object
       required: [cursor, agent_id, turn_id, kind, data]
       properties:
-        cursor: {type: [string, 'null']}
-        agent_id: {type: string}
-        turn_id: {type: [string, 'null']}
-        kind: {type: string}
+        cursor: { type: [string, 'null'] }
+        agent_id: { type: string }
+        turn_id: { type: [string, 'null'] }
+        kind: { type: string }
         data: {}
-
 
     # =======================================================================
     # Configuration
@@ -3238,11 +3433,11 @@ components:
               example: true
             sync_exec_enabled:
               type: boolean
-              description: "Whether the server supports synchronous execution (`sync: true`)."
+              description: 'Whether the server supports synchronous execution (`sync: true`).'
               example: true
             volume_read_only_enabled:
               type: boolean
-              description: "Whether managed-volume mounts may set `read_only: true`."
+              description: 'Whether managed-volume mounts may set `read_only: true`.'
               example: true
             typed_mounts_enabled:
               type: boolean
@@ -3302,7 +3497,7 @@ components:
           type: string
           description: Human-readable label. Optional.
         path_prefix:
-          type: [string, "null"]
+          type: [string, 'null']
           description: |
             Routing-slot value the client should substitute into the
             `{prefix}` URL parameter on box-scoped requests. Opaque
@@ -3324,14 +3519,14 @@ components:
           type: array
           items:
             type: string
-            example: "boxes:read"
+            example: 'boxes:read'
           description: |
             Granted scope strings (`boxes:read`, `boxes:write`, etc.).
             Clients typically check these at credential-validation time
             so under-scoped credentials surface immediately rather than
             at first use.
         expires_at:
-          type: [string, "null"]
+          type: [string, 'null']
           format: date-time
           description: |
             Optional expiry. `null` for long-lived dashboard-issued keys;
@@ -3346,9 +3541,9 @@ components:
       properties:
         error:
           oneOf:
-            - $ref: "#/components/schemas/ErrorModel"
+            - $ref: '#/components/schemas/ErrorModel'
             - type: string
-        message: {type: string}
+        message: { type: string }
         code:
           type: string
           description: Machine-readable reason returned by hosted APIs.
@@ -3393,7 +3588,7 @@ components:
         message:
           type: string
           description: Human-readable error message with context
-          example: "box not found: 01HJK4TNRPQSXYZ8WM6NCVT9R5"
+          example: 'box not found: 01HJK4TNRPQSXYZ8WM6NCVT9R5'
         type:
           type: string
           description: PascalCase error type identifier (matches BoxliteError variants)
@@ -3446,6 +3641,13 @@ components:
             - config_error
             - internal
             - timeout
+            - idempotency_request_mismatch
+            - idempotency_in_progress
+            - idempotency_storage_unavailable
+            - idempotency_outcome_unknown
+            - registration_required
+            - invalid_referral_code
+            - referral_unavailable
           example: not_found
         request_id:
           type: string
@@ -3482,11 +3684,11 @@ components:
           maxLength: 128
           example: 01HJK4TNRPQSXYZ8WM6NCVT9R5
         name:
-          type: [string, "null"]
+          type: [string, 'null']
           description: User-defined name (unique within the routing-slot scope)
           example: my-box
         status:
-          $ref: "#/components/schemas/BoxStatus"
+          $ref: '#/components/schemas/BoxStatus'
         created_at:
           type: string
           format: date-time
@@ -3504,7 +3706,7 @@ components:
             activity, which is always the case for a server without an
             AutoStop sweeper.
         pid:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: VMM subprocess PID (null if not running)
         image:
           type: string
@@ -3578,7 +3780,7 @@ components:
             the box itself to find out.
           example: 137
         network:
-          $ref: "#/components/schemas/NetworkInfo"
+          $ref: '#/components/schemas/NetworkInfo'
           description: |
             The box's effective network policy, both directions. Absent from
             a server that predates the field; a client then reports network
@@ -3593,9 +3795,9 @@ components:
       required: [outbound, inbound]
       properties:
         outbound:
-          $ref: "#/components/schemas/OutboundNetworkSpec"
+          $ref: '#/components/schemas/OutboundNetworkSpec'
         inbound:
-          $ref: "#/components/schemas/InboundNetworkSpec"
+          $ref: '#/components/schemas/InboundNetworkSpec'
 
     BoxStatus:
       type: string
@@ -3646,7 +3848,7 @@ components:
           type: string
           enum: [creating, ready, failed, deleting]
         kind:
-          $ref: "#/components/schemas/CheckpointKind"
+          $ref: '#/components/schemas/CheckpointKind'
         memory_size_bytes:
           type: integer
           format: int64
@@ -3666,7 +3868,7 @@ components:
         checkpoints:
           type: array
           items:
-            $ref: "#/components/schemas/Checkpoint"
+            $ref: '#/components/schemas/Checkpoint'
         next_page_token:
           type: string
           description: Opaque continuation token; omitted on the final page
@@ -3684,9 +3886,9 @@ components:
           type: string
           minLength: 1
           maxLength: 128
-          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$'
         kind:
-          $ref: "#/components/schemas/CheckpointKind"
+          $ref: '#/components/schemas/CheckpointKind'
 
     CreateBoxRequest:
       type: object
@@ -3703,18 +3905,18 @@ components:
       additionalProperties: false
       properties:
         advanced:
-          $ref: "#/components/schemas/CreateBoxAdvancedOptions"
+          $ref: '#/components/schemas/CreateBoxAdvancedOptions'
         name:
           type: string
           description: Unique name within the workspace
           minLength: 1
           maxLength: 128
-          pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+          pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]*$'
           example: dev-box
         image:
           type: string
           description: OCI image reference
-          default: "alpine:latest"
+          default: 'alpine:latest'
           example: python:3.11-slim
         rootfs_path:
           type: string
@@ -3768,7 +3970,7 @@ components:
           description: Environment variables as key-value pairs
           example:
             PYTHONPATH: /app
-            DEBUG: "1"
+            DEBUG: '1'
         entrypoint:
           type: array
           items:
@@ -3781,23 +3983,23 @@ components:
           description: Override image CMD
         user:
           type: string
-          description: "User to run as (format: <name|uid>[:<group|gid>])"
-          example: "1000:1000"
+          description: 'User to run as (format: <name|uid>[:<group|gid>])'
+          example: '1000:1000'
         volumes:
           type: array
           items:
-            $ref: "#/components/schemas/VolumeSpec"
+            $ref: '#/components/schemas/VolumeSpec'
         mounts:
           type: array
           items:
-            $ref: "#/components/schemas/MountSpec"
+            $ref: '#/components/schemas/MountSpec'
           description: |
             Typed mounts for newer callers. `bind` identifies a path on the
             server's filesystem and is rejected by `boxlite serve`; use a managed
             volume for the REST security boundary. A request must not send
             non-empty legacy `volumes` and typed `mounts` together.
         network:
-          $ref: "#/components/schemas/NetworkSpec"
+          $ref: '#/components/schemas/NetworkSpec'
           description: |
             Optional network policy. Omitting `network` defaults inbound
             service access to `disabled`.
@@ -3808,8 +4010,8 @@ components:
           type: array
           items:
             oneOf:
-              - $ref: "#/components/schemas/SecretSpec"
-              - $ref: "#/components/schemas/OrganizationSecretReference"
+              - $ref: '#/components/schemas/SecretSpec'
+              - $ref: '#/components/schemas/OrganizationSecretReference'
           description: |
             Secrets injected into a request header on outbound HTTPS requests.
             Hosted requests may mix inline entries with organization secret references.
@@ -3861,7 +4063,7 @@ components:
           default: false
           description: Full guest capabilities and writable guest kernel mounts. Does not relax the host sandbox. Conflicts with explicit capabilities; requires privileged_enabled.
         capabilities:
-          $ref: "#/components/schemas/CreateContainerCapabilities"
+          $ref: '#/components/schemas/CreateContainerCapabilities'
 
     CreateContainerCapabilities:
       type: object
@@ -3907,7 +4109,7 @@ components:
             A REST server treats a bind source as its own filesystem and rejects it.
         target:
           type: string
-          pattern: "^/"
+          pattern: '^/'
           description: Absolute mount point inside the box.
         read_only:
           type: boolean
@@ -3974,7 +4176,7 @@ components:
           type: string
           description: User-assigned volume name
         state:
-          $ref: "#/components/schemas/VolumeState"
+          $ref: '#/components/schemas/VolumeState'
         storage_backend:
           type: string
           enum: [standard, performance]
@@ -3992,7 +4194,7 @@ components:
           description: >
             Last update timestamp. Local directory volumes use the creation time.
         size_bytes:
-          type: [integer, "null"]
+          type: [integer, 'null']
           format: int64
           minimum: 0
           description: >
@@ -4015,7 +4217,7 @@ components:
           description: |
             Volume name, unique within the owning scope. Mountable in place of
             the volume's id. Defaults to the server-assigned id when omitted.
-          pattern: "^[a-zA-Z0-9][a-zA-Z0-9_.-]+$"
+          pattern: '^[a-zA-Z0-9][a-zA-Z0-9_.-]+$'
           minLength: 2
           example: my-data
         storageBackend:
@@ -4030,7 +4232,7 @@ components:
             storage class.
         instance:
           type: string
-          pattern: "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+          pattern: '^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$'
           description: |
             The Filestore instance the volume's data directory lives on.
             Valid only when storageBackend is performance. When omitted, the
@@ -4052,7 +4254,7 @@ components:
           type: string
           description: User-assigned volume name
         state:
-          $ref: "#/components/schemas/VolumeState"
+          $ref: '#/components/schemas/VolumeState'
         storage_backend:
           type: string
           enum: [standard, performance]
@@ -4076,7 +4278,7 @@ components:
           type: string
           description: Failure detail when state is "error"
         size_bytes:
-          type: [integer, "null"]
+          type: [integer, 'null']
           format: int64
           minimum: 0
           description: >
@@ -4097,7 +4299,7 @@ components:
         volumes:
           type: array
           items:
-            $ref: "#/components/schemas/VolumeSummary"
+            $ref: '#/components/schemas/VolumeSummary'
 
     NetworkSpec:
       type: object
@@ -4112,9 +4314,9 @@ components:
       additionalProperties: false
       properties:
         outbound:
-          $ref: "#/components/schemas/OutboundNetworkSpec"
+          $ref: '#/components/schemas/OutboundNetworkSpec'
         inbound:
-          $ref: "#/components/schemas/InboundNetworkSpec"
+          $ref: '#/components/schemas/InboundNetworkSpec'
           description: |
             Optional inbound service access policy. Omission means
             `mode=disabled`, including for legacy flat network requests.
@@ -4324,7 +4526,7 @@ components:
         snapshots:
           type: array
           items:
-            $ref: "#/components/schemas/Snapshot"
+            $ref: '#/components/schemas/Snapshot'
 
     CloneBoxRequest:
       type: object
@@ -4358,7 +4560,7 @@ components:
             One entry per archived period, ordered by `start_at`. Empty when the
             box has no archived period yet.
           items:
-            $ref: "#/components/schemas/BoxUsagePeriod"
+            $ref: '#/components/schemas/BoxUsagePeriod'
 
     BoxUsagePeriod:
       type: object
@@ -4396,9 +4598,9 @@ components:
         boxes:
           type: array
           items:
-            $ref: "#/components/schemas/Box"
+            $ref: '#/components/schemas/Box'
         next_page_token:
-          type: [string, "null"]
+          type: [string, 'null']
           description: |
             Opaque token for next page. Null or absent if no more results.
 
@@ -4419,7 +4621,7 @@ components:
           items:
             type: string
           description: Command arguments
-          example: ["-c", "print('hello')"]
+          example: ['-c', "print('hello')"]
         env:
           type: object
           additionalProperties:
@@ -4444,7 +4646,7 @@ components:
           description: >-
             User to run the command as, Docker format `<name|uid>[:<group|gid>]`.
             Absent or empty uses the box default user. Unknown users or groups return 400.
-          example: "1000:1000"
+          example: '1000:1000'
         sync:
           type: boolean
           default: false
@@ -4509,16 +4711,16 @@ components:
             - killed
             - timed_out
         exit_code:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Process exit code (null while running)
         started_at:
           type: string
           format: date-time
         duration_ms:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Total execution duration in milliseconds
         error_message:
-          type: [string, "null"]
+          type: [string, 'null']
           description: Diagnostic message if process died unexpectedly
 
     ListExecutionsResponse:
@@ -4528,7 +4730,7 @@ components:
         executions:
           type: array
           items:
-            $ref: "#/components/schemas/ExecutionSummary"
+            $ref: '#/components/schemas/ExecutionSummary'
 
     ExecutionSummary:
       type: object
@@ -4604,7 +4806,7 @@ components:
           minItems: 1
           description: Credentials accepted for SSH logins.
           items:
-            $ref: "#/components/schemas/SshAccount"
+            $ref: '#/components/schemas/SshAccount'
 
     SshAccount:
       type: object
@@ -4626,8 +4828,8 @@ components:
         ca:
           description: Optional certificate authority; null means keys only.
           oneOf:
-            - $ref: "#/components/schemas/SshCaConfig"
-            - type: "null"
+            - $ref: '#/components/schemas/SshCaConfig'
+            - type: 'null'
 
     SshCaConfig:
       type: object
@@ -4680,23 +4882,23 @@ components:
           description: |
             Public URI for the box service. Clients MUST treat the
             value as opaque — its shape is deployment-defined.
-          example: "https://3000-01hjk4tnrpqsxyz8wm6ncvt9r5.proxy.example.test"
+          example: 'https://3000-01hjk4tnrpqsxyz8wm6ncvt9r5.proxy.example.test'
         isPublic:
           type: boolean
         token:
-          type: [string, "null"]
+          type: [string, 'null']
           description: Null for public tunnels; complete on private creation, masked on subsequent calls.
 
     DomainTarget:
       description: A Box port or an App environment in the organization.
       oneOf:
-        - $ref: "#/components/schemas/BoxDomainTarget"
-        - $ref: "#/components/schemas/AppDomainTarget"
+        - $ref: '#/components/schemas/BoxDomainTarget'
+        - $ref: '#/components/schemas/AppDomainTarget'
       discriminator:
         propertyName: type
         mapping:
-          box: "#/components/schemas/BoxDomainTarget"
-          app: "#/components/schemas/AppDomainTarget"
+          box: '#/components/schemas/BoxDomainTarget'
+          app: '#/components/schemas/AppDomainTarget'
 
     BoxDomainTarget:
       type: object
@@ -4756,8 +4958,8 @@ components:
         target:
           description: Where the domain routes; null while it is held but unbound.
           oneOf:
-            - $ref: "#/components/schemas/DomainTarget"
-            - type: "null"
+            - $ref: '#/components/schemas/DomainTarget'
+            - type: 'null'
 
     DomainList:
       type: object
@@ -4770,11 +4972,11 @@ components:
             required: [hostname, url, target, kind]
             properties:
               hostname:
-                $ref: "#/components/schemas/Domain/properties/hostname"
+                $ref: '#/components/schemas/Domain/properties/hostname'
               url:
-                $ref: "#/components/schemas/Domain/properties/url"
+                $ref: '#/components/schemas/Domain/properties/url'
               target:
-                $ref: "#/components/schemas/Domain/properties/target"
+                $ref: '#/components/schemas/Domain/properties/target'
               kind:
                 type: string
                 enum: [platform, custom]
@@ -4792,7 +4994,7 @@ components:
           minimum: 0
           example: 0
         domain_suffix:
-          type: [string, "null"]
+          type: [string, 'null']
           description: Platform hostname suffix for new requests; null when unavailable.
           example: apps.example
         min_length:
@@ -4845,55 +5047,55 @@ components:
           type: integer
           description: Bytes received from box via stdout/stderr (monotonic)
         cpu_percent:
-          type: [number, "null"]
+          type: [number, 'null']
           format: float
           description: CPU usage percentage (0.0 - 100.0)
         memory_bytes:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Current memory usage in bytes
         network_bytes_sent:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Network bytes sent (host → guest)
         network_bytes_received:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Network bytes received (guest → host)
         network_tcp_connections:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Current ESTABLISHED TCP connections
         network_tcp_errors:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Total failed TCP connection attempts
         boot_timing:
-          $ref: "#/components/schemas/BootTiming"
+          $ref: '#/components/schemas/BootTiming'
 
     BootTiming:
       type: object
       description: Stage-level initialization timing breakdown (milliseconds)
       properties:
         total_create_ms:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Total time from create() to box ready
         guest_boot_ms:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Time from subprocess spawn to guest agent ready
         filesystem_setup_ms:
-          type: [integer, "null"]
-          description: "Stage 1: directory structure creation"
+          type: [integer, 'null']
+          description: 'Stage 1: directory structure creation'
         image_prepare_ms:
-          type: [integer, "null"]
-          description: "Stage 2: image pull and layer extraction"
+          type: [integer, 'null']
+          description: 'Stage 2: image pull and layer extraction'
         guest_rootfs_ms:
-          type: [integer, "null"]
-          description: "Stage 3: guest rootfs bootstrap"
+          type: [integer, 'null']
+          description: 'Stage 3: guest rootfs bootstrap'
         box_config_ms:
-          type: [integer, "null"]
-          description: "Stage 4: disk and network configuration"
+          type: [integer, 'null']
+          description: 'Stage 4: disk and network configuration'
         box_spawn_ms:
-          type: [integer, "null"]
-          description: "Stage 5: subprocess spawn"
+          type: [integer, 'null']
+          description: 'Stage 5: subprocess spawn'
         container_init_ms:
-          type: [integer, "null"]
-          description: "Stage 6: container initialization inside guest"
+          type: [integer, 'null']
+          description: 'Stage 6: container initialization inside guest'
 
     # =======================================================================
     # Images
@@ -4918,13 +5120,13 @@ components:
         id:
           type: string
           description: Image manifest digest
-          example: "sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4"
+          example: 'sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4'
         cached_at:
           type: string
           format: date-time
           description: When the build this reference names was recorded
         size_bytes:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Image size in bytes
 
     ImageDetail:
@@ -4947,14 +5149,14 @@ components:
           type: array
           description: Each build held, newest first
           items:
-            $ref: "#/components/schemas/ImageVersion"
+            $ref: '#/components/schemas/ImageVersion'
         history:
           type: array
           description: |
             Where each tag has pointed, newest first. A server may keep only
             the most recent moves; one that keeps no catalog answers it empty.
           items:
-            $ref: "#/components/schemas/ImageAliasEvent"
+            $ref: '#/components/schemas/ImageAliasEvent'
 
     ImageVersion:
       type: object
@@ -4964,7 +5166,7 @@ components:
           type: string
           description: Manifest digest
         size_bytes:
-          type: [integer, "null"]
+          type: [integer, 'null']
           description: Sum of the layer sizes the manifest declares, when known
         source_ref:
           type: string
@@ -4978,11 +5180,11 @@ components:
           items:
             type: string
         last_used_at:
-          type: [string, "null"]
+          type: [string, 'null']
           format: date-time
           description: When a box last started from this build. Null when that is not known
         upstream_missing_at:
-          type: [string, "null"]
+          type: [string, 'null']
           format: date-time
           description: |
             When a pull first found the build gone from its registry. Runners
@@ -4997,13 +5199,13 @@ components:
           type: string
           example: stable
         from_digest:
-          type: [string, "null"]
+          type: [string, 'null']
           description: Build the tag pointed at before. Null when the tag did not exist yet
         to_digest:
           type: string
           description: Build the tag points at from then on
         actor:
-          type: [string, "null"]
+          type: [string, 'null']
           description: Who moved the tag. Null when a pull recorded it
         recorded_at:
           type: string
@@ -5016,13 +5218,13 @@ components:
         alias:
           type: string
           description: New catalog alias; existing names cannot be overwritten
-          pattern: "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
+          pattern: '^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$'
           example: stable
         digest:
           type: string
           description: Manifest digest of a build the image holds
-          pattern: "^sha256:[a-f0-9]{64}$"
-          example: "sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4"
+          pattern: '^sha256:[a-f0-9]{64}$'
+          example: 'sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4'
 
     ImageUsage:
       type: object
@@ -5047,9 +5249,9 @@ components:
         images:
           type: array
           items:
-            $ref: "#/components/schemas/ImageInfo"
+            $ref: '#/components/schemas/ImageInfo'
         next_page_token:
-          type: [string, "null"]
+          type: [string, 'null']
           description: Opaque token for next page
 
     # =======================================================================
@@ -5101,7 +5303,7 @@ components:
           type: string
           example: acme-bot
         created_by:
-          type: [string, "null"]
+          type: [string, 'null']
           description: The user who added it
         created_at:
           type: string
@@ -5114,4 +5316,4 @@ components:
         registries:
           type: array
           items:
-            $ref: "#/components/schemas/RegistryCredential"
+            $ref: '#/components/schemas/RegistryCredential'

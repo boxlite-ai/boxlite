@@ -4,6 +4,7 @@
  */
 
 import { BoxRepository } from './box.repository'
+import { HttpStatus } from '@nestjs/common'
 import { Box } from '../entities/box.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
@@ -360,6 +361,24 @@ describe('BoxRepository.requestDestroy', () => {
     })
   }
 
+  it('[R156] identifies a lost database connection during deletion admission', async () => {
+    const { repo, query } = makeRepository()
+    query.mockRejectedValue(Object.assign(new Error('connection terminated'), { code: '08006' }))
+
+    await expect(repo.requestDestroy(destroyableBox())).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'database_error' },
+      retryAfterSeconds: expect.any(Number),
+    })
+  })
+
+  it('[R155] refuses deletion during a known lifecycle transition', async () => {
+    const { repo } = makeRepository()
+    const box = Object.assign(destroyableBox(), { state: BoxState.STARTING })
+
+    await expect(repo.requestDestroy(box)).rejects.toMatchObject({ status: 409, response: { code: 'invalid_state' } })
+  })
+
   it('marks the Box and deletes its credentials in one statement', async () => {
     const { repo, query } = makeRepository(jest.fn())
     const box = destroyableBox()
@@ -376,14 +395,7 @@ describe('BoxRepository.requestDestroy', () => {
     expect(sql).toContain('box_id IN (SELECT id FROM destroyed)')
     expect(sql).toContain('GREATEST(clock_timestamp()')
     expect(sql).toContain('RETURNING id, "runnerId", "updatedAt"')
-    expect(parameters).toEqual([
-      box.id,
-      updated.name,
-      BoxDesiredState.DESTROYED,
-      BoxState.STOPPED,
-      false,
-      true,
-    ])
+    expect(parameters).toEqual([box.id, updated.name, BoxDesiredState.DESTROYED, BoxState.STOPPED, false, true])
     expect(updated).toMatchObject({
       desiredState: BoxDesiredState.DESTROYED,
       pending: true,
@@ -626,12 +638,15 @@ describe('BoxRepository.conditionalStartForProxy', () => {
     await expect(repo.conditionalStartForProxy('box-1', 'org-1')).resolves.toBeNull()
   })
 
-  it('re-throws DB errors that are not lock timeouts', async () => {
+  it('identifies a database outage during the conditional proxy start', async () => {
     const dbError = Object.assign(new Error('connection terminated'), { code: '08006' })
     const execute = jest.fn().mockRejectedValue(dbError)
     const { repo } = makeRepository(execute)
 
-    await expect(repo.conditionalStartForProxy('box-1', 'org-1')).rejects.toThrow('connection terminated')
+    await expect(repo.conditionalStartForProxy('box-1', 'org-1')).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'database_error' },
+    })
   })
 
   it('returns null when the conditional UPDATE matches no row', async () => {
@@ -640,4 +655,46 @@ describe('BoxRepository.conditionalStartForProxy', () => {
 
     await expect(repo.conditionalStartForProxy('box-1', 'org-1')).resolves.toBeNull()
   })
+})
+
+describe('BoxRepository.updateWhere database outage', () => {
+  it.each([
+    ['[R016]', BoxDesiredState.STARTED],
+    ['[R150]', BoxDesiredState.STOPPED],
+  ])('%s reports the failed lifecycle transaction as a database outage', async (_row, desiredState) => {
+    const { repo, manager } = makeRepository()
+    manager.transaction.mockRejectedValue(Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }))
+
+    await expect(
+      repo.updateWhere('box-1', { updateData: { desiredState }, whereCondition: { pending: false } }),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'database_error' },
+      retryAfterSeconds: expect.any(Number),
+    })
+  })
+})
+
+describe('BoxRepository.findOne — database outage', () => {
+  // [R016] A Postgres that cannot be reached is an outage the caller can retry,
+  // not a defect and not a missing Box. The pool rejects with the socket error
+  // unwrapped, so the query runner never gets to wrap it.
+  it.each(['lookup', 'locked lookup'])(
+    '[R176] answers a database outage during a %s with 503 database_error',
+    async (path) => {
+      const poolError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), {
+        code: 'ECONNREFUSED',
+        syscall: 'connect',
+      })
+      const { repo, entityManager } = makeRepository()
+      entityManager.findOne.mockRejectedValue(poolError)
+      ;(repo as any).repository.findOne = jest.fn().mockRejectedValue(poolError)
+      const options = { where: { id: 'box-1' }, ...(path === 'locked lookup' ? { lockTimeoutMs: 100 } : {}) }
+
+      await expect(repo.findOne(options)).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        response: { code: 'database_error' },
+      })
+    },
+  )
 })

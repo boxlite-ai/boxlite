@@ -58,8 +58,8 @@ export class ReplaySession {
   async markRetryable(): Promise<void> {
     await this.update('retryable')
   }
-  async markUnknown(): Promise<void> {
-    await this.update('unknown')
+  async markUnknown(platformFailure = false): Promise<void> {
+    await this.update(platformFailure ? 'platform_unknown' : 'unknown')
   }
   async heartbeat(): Promise<void> {
     await this.update('heartbeat')
@@ -90,8 +90,9 @@ end
 if fp ~= ARGV[1] then return {'mismatch'} end
 local body = redis.call('HGET', KEYS[1], 'response')
 if body then return {'replay', body} end
-if ARGV[4] == 'peek' or ARGV[4] == 'replay-only' then return {'unknown'} end
 local state = redis.call('HGET', KEYS[1], 'state')
+if state == 'platform_unknown' or state == 'complete' then return {'platform_unknown'} end
+if ARGV[4] == 'peek' or ARGV[4] == 'replay-only' then return {'unknown'} end
 local now = redis.call('TIME')
 local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 if state == 'retryable' then
@@ -107,7 +108,7 @@ return {'pending'}
 const COMPLETE_SCRIPT = `
 if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
 local state = redis.call('HGET', KEYS[1], 'state')
-if state and state ~= 'pending' and state ~= 'unknown' then return 0 end
+if state and state ~= 'pending' and state ~= 'unknown' and state ~= 'platform_unknown' then return 0 end
 if redis.call('HEXISTS', KEYS[1], 'response') == 1 then return 0 end
 redis.call('HSET', KEYS[1], 'response', ARGV[2], 'state', 'complete')
 return 1
@@ -115,6 +116,7 @@ return 1
 const UPDATE_SCRIPT = `
 if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
 if redis.call('HEXISTS', KEYS[1], 'response') == 1 then return 0 end
+if ARGV[2] == 'unknown' and redis.call('HGET', KEYS[1], 'state') == 'platform_unknown' then return 0 end
 if ARGV[2] == 'heartbeat' then
   if redis.call('HGET', KEYS[1], 'state') ~= 'pending' then return 0 end
   local now = redis.call('TIME')
@@ -229,7 +231,9 @@ export class BoxRequestReplayService implements OnModuleDestroy {
           'The original request has no recorded response and its outcome is unknown. This request was not executed again.',
         code: 'idempotency_outcome_unknown',
       },
-      HttpStatus.UNPROCESSABLE_ENTITY,
+      result[0] === 'platform_unknown' || result[0] === 'replay'
+        ? HttpStatus.SERVICE_UNAVAILABLE
+        : HttpStatus.UNPROCESSABLE_ENTITY,
     )
   }
 

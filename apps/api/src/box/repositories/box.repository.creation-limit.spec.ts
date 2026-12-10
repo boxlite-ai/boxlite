@@ -97,6 +97,26 @@ function expectAdmissionLock(entityManager: ReturnType<typeof makeEntityManager>
 }
 
 describe('BoxRepository creation admission', () => {
+  it('[R124] reports a warm pool row disappearing before the claim as unavailable', async () => {
+    const { boxRepository } = makeRepository()
+    jest.spyOn(boxRepository, 'findOneBy').mockResolvedValue(null)
+
+    await expect(
+      boxRepository.update(box().id, { updateData: { organizationId: box().organizationId } }),
+    ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
+  })
+
+  it('[R138] identifies a lost database connection during creation admission', async () => {
+    const { boxRepository, transaction } = makeRepository()
+    transaction.mockRejectedValue(Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }))
+
+    await expect(boxRepository.insert(box(), 2)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'database_error' },
+      retryAfterSeconds: expect.any(Number),
+    })
+  })
+
   it('keeps checkpoint initialization before insertion and CI ownership after insertion', async () => {
     const { boxRepository, entityManager } = makeRepository(1)
     const entity = box()
@@ -360,11 +380,14 @@ describe('BoxRepository creation admission', () => {
     expect(error).toBe(rowLockTimeout)
   })
 
-  it('propagates other database errors without retrying', async () => {
+  it('returns a database outage without retrying the admission transaction', async () => {
     const { boxRepository, transaction } = makeRepository(0)
     transaction.mockRejectedValue(Object.assign(new Error('connection lost'), { code: '08006' }))
 
-    await expect(boxRepository.insert(box(), 3)).rejects.toThrow('connection lost')
+    await expect(boxRepository.insert(box(), 3)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'database_error' },
+    })
     expect(transaction).toHaveBeenCalledTimes(1)
   })
 

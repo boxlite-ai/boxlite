@@ -12,6 +12,7 @@ import { RunnerState } from '../enums/runner-state.enum'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxEvents } from '../constants/box-events.constants'
+import { CHECKPOINT_CANCELLED_FOR_DELETION } from '../constants/checkpoint-deletion'
 import Redis from 'ioredis'
 import { Box } from '../entities/box.entity'
 import { Repository } from 'typeorm'
@@ -395,7 +396,14 @@ describe('BoxService image reporting', () => {
 })
 
 describe('BoxService stale runner state reports', () => {
-  function makeLifecycleService(box: { id: string; state: BoxState; desiredState: BoxDesiredState; pending: boolean }) {
+  function makeLifecycleService(box: {
+    id: string
+    state: BoxState
+    desiredState: BoxDesiredState
+    pending: boolean
+    failureCode?: string | null
+    errorReason?: string | null
+  }) {
     const service = Object.create(BoxService.prototype) as BoxService
     const updateWhere = jest.fn()
     Object.assign(service as any, {
@@ -479,6 +487,28 @@ describe('BoxService stale runner state reports', () => {
       }),
     )
   })
+
+  /** A report that names no cause leaves none behind: the previous cause belongs to an earlier failure. */
+  it('forgets the previous cause when an error report names none', async () => {
+    const { service, updateWhere } = makeLifecycleService({
+      id: 'box-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      failureCode: 'image_pull_failed',
+      errorReason:
+        "Failed to pull image 'docker.io/library/alpine:latest': registry-1.docker.io has no such image (MANIFEST_UNKNOWN).",
+    })
+
+    await service.updateState('box-1', BoxState.ERROR)
+
+    expect(updateWhere).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({ state: BoxState.ERROR, failureCode: null, errorReason: null }),
+      }),
+    )
+  })
 })
 
 describe('BoxService inbound defaults', () => {
@@ -535,6 +565,62 @@ describe('BoxService inbound defaults', () => {
     })
     return { service, boxRepository, runnerService, warmPoolService }
   }
+
+  it.each([
+    ['[R116] a requested name', 'duplicate', 409, 'already_exists'],
+    ['[R131] an exhausted generated name', undefined, 503, 'upstream_unavailable'],
+  ])('classifies a unique-name collision for %s', async (_reason, name, status, code) => {
+    const { service, boxRepository } = makeCreateService()
+    boxRepository.insert.mockRejectedValue(
+      Object.assign(new Error('duplicate box name'), {
+        code: '23505',
+        constraint: 'box_organizationId_name_unique',
+      }),
+    )
+
+    await expect(service.create({ name, image: 'alpine' }, activeOrg, Context.user())).rejects.toMatchObject({
+      status,
+      response: { code },
+    })
+  })
+
+  it('[R130] rejects invalid header templates from the named secret store as an upstream response', async () => {
+    const { service } = makeCreateService({
+      secretServerClient: {
+        resolveForBox: async () => [
+          { name: 'token', secretId: 'secret-1', hosts: ['example.com'], headers: { 'x-key': 'missing placeholder' } },
+        ],
+      },
+    })
+
+    await expect(
+      service.create({ image: 'alpine', secrets: [{ secret: 'token' }] }, activeOrg, Context.user()),
+    ).rejects.toMatchObject({ status: 502, response: { code: 'upstream_unavailable' } })
+  })
+
+  it('[R132] reports a warm Box without an assigned Runner as an internal error', async () => {
+    const { service, warmPoolService } = makeCreateService({
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      imageResolverService: { resolve: jest.fn().mockResolvedValue({ ref: 'alpine', isOrgOwned: false }) },
+    })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue({ id: 'warm-box', runnerId: null, state: BoxState.STARTED })
+
+    await expect(service.create({ image: 'alpine' }, activeOrg, Context.user())).rejects.toMatchObject({
+      status: 500,
+      response: { code: 'internal' },
+    })
+  })
+
+  it('[R135] reports a missing organization default Region as an internal error', async () => {
+    const { service } = makeCreateService({
+      getValidatedOrDefaultRegion: BoxService.prototype['getValidatedOrDefaultRegion'],
+      regionService: { findOne: jest.fn().mockResolvedValue(null) },
+    })
+
+    await expect(
+      service.create({ image: 'alpine' }, { ...activeOrg, defaultRegionId: 'missing' }, Context.user()),
+    ).rejects.toMatchObject({ status: 500, response: { code: 'internal' } })
+  })
 
   it('starts nested-policy, region and per-box-limit reads together', async () => {
     let resolveNested!: (value: boolean) => void
@@ -727,13 +813,13 @@ describe('BoxService inbound defaults', () => {
     })
 
     it.each([503, 401, -1])(
-      'fails before insertion and events on transfer status %s (-1 stalls)',
+      '[R140] fails before insertion and events on transfer status %s (-1 stalls)',
       async (status) => {
         const f = await fixture(status)
         try {
           await expect(
             f.service.create({ name: 'refused', secrets }, activeOrg, Context.user(), { createdBy: 'user' }),
-          ).rejects.toMatchObject({ status: 503, response: { code: 'secret_store_unavailable' } })
+          ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
           expect(f.persist).not.toHaveBeenCalled()
           expect(f.events.emitAsync).not.toHaveBeenCalled()
         } finally {
@@ -1021,7 +1107,7 @@ describe('BoxService inbound defaults', () => {
    */
   describe('organization nesting default', () => {
     it.each([null, new Error('policy database unavailable')])(
-      'rejects creation when policy lookup returns %p',
+      '[R134] rejects creation when policy lookup returns %p',
       async (failure) => {
         const organizationRepository = {
           findOne: failure instanceof Error ? jest.fn().mockRejectedValue(failure) : jest.fn().mockResolvedValue(null),
@@ -1034,9 +1120,13 @@ describe('BoxService inbound defaults', () => {
           nestedVirtualizationSingleflight: new Singleflight(),
         })
         const { service, boxRepository } = makeCreateService({ organizationService })
-        await expect(
-          service.create({ name: 'missing-policy', image: 'alpine' } as any, { id: 'org-1' } as any, Context.user()),
-        ).rejects.toThrow(failure instanceof Error ? failure : /Organization.*not found/)
+        const creating = service.create(
+          { name: 'missing-policy', image: 'alpine' },
+          { id: 'org-1' } as Organization,
+          Context.user(),
+        )
+        if (failure) await expect(creating).rejects.toBe(failure)
+        else await expect(creating).rejects.toMatchObject({ status: 500, response: { code: 'internal' } })
         expect(boxRepository.insert).not.toHaveBeenCalled()
       },
     )
@@ -1622,9 +1712,10 @@ describe('BoxService inbound defaults', () => {
       const { service, boxRepository } = makeCreateService()
       const input = { image: 'base', secrets: [{ name: 'key', value: 'token', hosts: ['api.example.com'], headers }] }
       const dto = path === 'rest' ? createBoxToCreateBox(plainToInstance(RestCreateBoxDto, input) as any) : input
-      await expect(service.create(dto as any, { id: 'org-1' } as any, Context.user())).rejects.toBeInstanceOf(
-        BadRequestError,
-      )
+      await expect(service.create(dto as CreateBoxDto, activeOrg, Context.user())).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'invalid_argument' },
+      })
       expect(boxRepository.insert).not.toHaveBeenCalled()
     })
 
@@ -1642,9 +1733,10 @@ describe('BoxService inbound defaults', () => {
         ],
       }
       const dto = path === 'rest' ? createBoxToCreateBox(plainToInstance(RestCreateBoxDto, input) as any) : input
-      await expect(service.create(dto as any, { id: 'org-1' } as any, Context.user())).rejects.toBeInstanceOf(
-        BadRequestError,
-      )
+      await expect(service.create(dto as CreateBoxDto, activeOrg, Context.user())).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'invalid_argument' },
+      })
       expect(boxRepository.insert).not.toHaveBeenCalled()
     })
 
@@ -1682,7 +1774,7 @@ describe('BoxService inbound defaults', () => {
     } catch (caught) {
       error = caught
     }
-    expect(error).toBeInstanceOf(BadRequestError)
+    expect(error).toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
     expect(String(error)).not.toContain('test-value')
     expect(boxRepository.insert).not.toHaveBeenCalled()
   })
@@ -1710,7 +1802,7 @@ describe('BoxService inbound defaults', () => {
         { id: 'org-1' } as any,
         Context.user(),
       ),
-    ).rejects.toBeInstanceOf(BadRequestError)
+    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
   })
 
   it.each([
@@ -1749,7 +1841,7 @@ describe('BoxService inbound defaults', () => {
     const { service } = makeCreateService()
     await expect(
       service.create({ name: 'secret-box', image: 'base', secrets } as any, { id: 'org-1' } as any, Context.user()),
-    ).rejects.toBeInstanceOf(BadRequestError)
+    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
   })
 
   it.each([
@@ -1912,16 +2004,6 @@ describe('BoxService runner assignment', () => {
     // land on a runner that goes draining in between, which is the accepted
     // trade.
     expect(dataSource.transaction).not.toHaveBeenCalled()
-  })
-
-  it('leaves an empty candidate set as the 400 it already is', async () => {
-    const { assign, boxRepository, runnerService } = makeAssignment()
-    runnerService.getRandomAvailableRunner.mockRejectedValue(new BadRequestError('No available runners'))
-
-    // Nothing in that region and class can take this box. With no contention
-    // left to mistake it for, there is no retryable reading of this failure.
-    await expect(assign()).rejects.toMatchObject({ status: 400, message: 'No available runners' })
-    expect(boxRepository.insert).not.toHaveBeenCalled()
   })
 })
 
@@ -2121,5 +2203,164 @@ describe('BoxService started exec admission snapshot', () => {
 
     await expect(service.findStartedExecAdmissionById('box-1', 'org-1')).resolves.toBeNull()
     expect(create).not.toHaveBeenCalled()
+  })
+})
+
+describe('BoxService lookup of a Box still waiting for its deletion', () => {
+  const failedDeletion = {
+    id: 'box-1',
+    state: BoxState.ERROR,
+    desiredState: BoxDesiredState.DESTROYED,
+    errorReason: 'runner lost the box',
+  }
+
+  // The control plane keeps a Box whose deletion failed until a retry removes
+  // it. It is not gone, so it is not reported as missing: its cause says why
+  // it cannot be used.
+  it.each([
+    {
+      name: '[R006] a platform job that died',
+      failure: { failureCode: 'engine_unavailable' },
+      status: 503,
+      code: 'engine_unavailable',
+    },
+    { name: 'a cause nothing recorded', failure: { failureCode: null }, status: 500, code: 'internal' },
+  ])('answers $name with the cause', async ({ failure, status, code }) => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue({ ...failedDeletion, ...failure })
+
+    const error = await service.findOneByIdOrName('box-1', 'org-1').catch((failure) => failure)
+
+    expect(error.getStatus()).toBe(status)
+    expect(error.getResponse()).toMatchObject({ code, boxId: 'box-1' })
+  })
+
+  it('keeps a deletion that cancelled a checkpoint not found', async () => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest
+      .fn()
+      .mockResolvedValue({ ...failedDeletion, errorReason: CHECKPOINT_CANCELLED_FOR_DELETION })
+
+    await expect(service.findOneByIdOrName('box-1', 'org-1')).rejects.toBeInstanceOf(NotFoundException)
+    await expect(service.findOne('box-1')).rejects.toBeInstanceOf(NotFoundException)
+  })
+})
+
+describe('BoxService lifecycle errors', () => {
+  const box = { ...stoppedBox, organizationId: activeOrg.id, region: 'us' }
+  const ctx = Context.user()
+
+  it.each([
+    ['[R060]', (service: BoxService) => service.findOne(box.id)],
+    ['[R005]', (service: BoxService) => service.start(box.id, activeOrg, ctx)],
+    ['[R146]', (service: BoxService) => service.stop(box.id, activeOrg.id, ctx)],
+    ['[R152]', (service: BoxService) => service.destroy(box.id, activeOrg.id, ctx)],
+  ])('%s identifies a missing box', async (_row, request) => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue(null)
+
+    await expect(request(service)).rejects.toMatchObject({ status: 404, response: { code: 'not_found' } })
+  })
+
+  it.each([
+    [503, 'engine_unavailable'],
+    [500, 'internal'],
+    [422, 'image_pull_failed'],
+    [400, 'invalid_argument'],
+    [429, 'resource_exhausted'],
+  ])('[R144] [R147] reports the recorded cause of a failed Box when asked to stop', async (status, code) => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue({ ...box, state: BoxState.ERROR, failureCode: code })
+
+    await expect(service.stop(box.id, activeOrg.id, ctx)).rejects.toMatchObject({
+      status,
+      response: { code, boxId: box.id },
+    })
+  })
+
+  it.each([
+    [503, 'engine_unavailable'],
+    [500, 'internal'],
+    [422, 'image_pull_failed'],
+    [400, 'invalid_argument'],
+    [429, 'resource_exhausted'],
+  ])('[R001] [R004] [R007] answers a start of a failed Box by its recorded cause', async (status, code) => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue({ ...box, state: BoxState.ERROR, failureCode: code })
+    Object.assign(service, { regionService: { findOne: jest.fn().mockResolvedValue({ id: 'us' }) } })
+
+    await expect(service.start(box.id, activeOrg, ctx)).rejects.toMatchObject({
+      status,
+      response: { code, boxId: box.id },
+    })
+  })
+
+  it.each([
+    ['[R004] pending work on a stopped Box', { pending: true }, 409, 'invalid_state'],
+    ['[R008] another state change', { desiredState: BoxDesiredState.STARTED }, 409, 'invalid_state'],
+    ['[R009] invalid persisted states', { state: 'invalid', desiredState: 'invalid' }, 500, 'internal'],
+  ])('%s refuses start with the recorded cause', async (_name, state, status, code) => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue({ ...box, ...state })
+    Object.assign(service, { regionService: { findOne: jest.fn().mockResolvedValue({ id: 'us' }) } })
+
+    await expect(service.start(box.id, activeOrg, ctx)).rejects.toMatchObject({ status, response: { code } })
+  })
+
+  it('[R013] refuses start when the assigned Region is missing', async () => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue(box)
+    Object.assign(service, { regionService: { findOne: jest.fn().mockResolvedValue(null) } })
+
+    await expect(service.start(box.id, activeOrg, ctx)).rejects.toMatchObject({
+      status: 500,
+      response: { code: 'internal' },
+    })
+  })
+
+  it.each([
+    ['[R144] a Box that is already stopped', box],
+    [
+      '[R149] a checkpoint operation on a started Box',
+      { ...box, state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: true },
+    ],
+  ])('%s conflicts with stop', async (_name, selected) => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue(selected)
+
+    await expect(service.stop(box.id, activeOrg.id, ctx)).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'invalid_state' },
+    })
+  })
+
+  it.each([
+    [
+      '[R148]',
+      503,
+      'engine_unavailable',
+      (service: BoxService) => service.stop(box.id, activeOrg.id, ctx, false, 'id'),
+    ],
+    ['[R148]', 500, 'internal', (service: BoxService) => service.stop(box.id, activeOrg.id, ctx, false, 'id')],
+    ['[R154]', 503, 'engine_unavailable', (service: BoxService) => service.destroy(box.id, activeOrg.id, ctx, 'id')],
+    ['[R154]', 500, 'internal', (service: BoxService) => service.destroy(box.id, activeOrg.id, ctx, 'id')],
+  ])('%s includes the failed deletion (%s · %s) in the lifecycle response', async (_row, status, code, request) => {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue({
+      ...box,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.DESTROYED,
+      failureCode: code,
+    })
+    boxRepository.findWithCheckpointState = jest.fn().mockImplementation(async () => ({
+      box: await boxRepository.findOne(),
+      checkpointState: null,
+    }))
+    boxRepository.requestDestroy = jest.fn().mockImplementation(async (selected) => selected)
+
+    await expect(request(service)).rejects.toMatchObject({
+      status,
+      response: { code, boxId: box.id, message: expect.stringContaining('deletion failed') },
+    })
   })
 })

@@ -39,6 +39,13 @@ describe('BoxliteBoxController existing box lookup', () => {
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(box.name, organization.id)
     expect(boxService.toBoxDtoWithExitCode).toHaveBeenCalledWith(box)
   })
+
+  it('[R142] requires an organization for an unkeyed create', async () => {
+    const controller = new BoxliteBoxController({} as never, {} as never, {} as never, {} as never, {} as never)
+    await expect(
+      controller.createBox({ role: 'admin' } as never, { image: 'alpine' } as CreateBoxDto, {} as Context),
+    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
+  })
 })
 
 // `openapi/box.openapi.yaml` declares `additionalProperties: false` on
@@ -64,8 +71,11 @@ describe('BoxliteBoxController request validation', () => {
     ['a sandbox security object', { advanced: { security: { jailer_enabled: false } } }],
     ['privileged mode', { privileged: true }],
     ['an unrecognised field', { totally_made_up: 1 }],
-  ])('rejects %s', async (_label, extra) => {
-    await expect(pipe!.transform({ image: 'alpine:latest', ...extra }, meta)).rejects.toThrow()
+  ])('[R119] rejects %s', async (_label, extra) => {
+    await expect(pipe!.transform({ image: 'alpine:latest', ...extra }, meta)).rejects.toMatchObject({
+      status: 400,
+      response: { code: 'invalid_argument' },
+    })
   })
 
   // Fields the spec declares and the other two servers implement, but this one

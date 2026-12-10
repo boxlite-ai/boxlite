@@ -10,7 +10,7 @@ import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { Job } from '../entities/job.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
-import { sanitizeBoxError } from '../utils/sanitize-error.util'
+import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
@@ -121,6 +121,7 @@ export class JobStateHandlerService {
         this.logger.debug(`CREATE_BOX job ${job.id} completed successfully, marking box ${boxId} as STARTED`)
         updateData.state = BoxState.STARTED
         updateData.errorReason = null
+        updateData.failureCode = null
         const metadata = job.getResultMetadata()
         if (metadata?.daemonVersion && typeof metadata.daemonVersion === 'string') {
           updateData.daemonVersion = metadata.daemonVersion
@@ -128,11 +129,12 @@ export class JobStateHandlerService {
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`CREATE_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, code } = sanitizeBoxError(job.errorMessage)
         // Creating is where a box first pulls its image.
-        updateData.errorReason =
-          (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to create box'
+        const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
+        updateData.errorReason = reason || 'Failed to create box'
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ?? null
       }
 
       await this.updateCreateBoxJob(boxId, updateData, box)
@@ -175,6 +177,7 @@ export class JobStateHandlerService {
         this.logger.debug(`START_BOX job ${job.id} completed successfully, marking box ${boxId} as STARTED`)
         updateData.state = BoxState.STARTED
         updateData.errorReason = null
+        updateData.failureCode = null
         const metadata = job.getResultMetadata()
         if (metadata?.daemonVersion && typeof metadata.daemonVersion === 'string') {
           updateData.daemonVersion = metadata.daemonVersion
@@ -182,11 +185,12 @@ export class JobStateHandlerService {
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`START_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, code } = sanitizeBoxError(job.errorMessage)
         // A box created without starting pulls nothing until it starts.
-        updateData.errorReason =
-          (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to start box'
+        const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
+        updateData.errorReason = reason || 'Failed to start box'
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ?? null
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })
@@ -220,12 +224,14 @@ export class JobStateHandlerService {
         this.logger.debug(`STOP_BOX job ${job.id} completed successfully, marking box ${boxId} as STOPPED`)
         updateData.state = BoxState.STOPPED
         updateData.errorReason = null
+        updateData.failureCode = null
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`STOP_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, code } = sanitizeBoxError(job.errorMessage)
         updateData.errorReason = errorReason || 'Failed to stop box'
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ code, recoverable }) ?? null
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })
@@ -252,13 +258,15 @@ export class JobStateHandlerService {
         this.logger.debug(`DESTROY_BOX job ${job.id} completed successfully, marking box ${boxId} as DESTROYED`)
         updateData.state = BoxState.DESTROYED
         updateData.errorReason = null
+        updateData.failureCode = null
       } else {
         if (box.state === BoxState.DESTROYED) return false
         this.logger.error(`DESTROY_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, code } = sanitizeBoxError(job.errorMessage)
         updateData.errorReason = errorReason || 'Failed to destroy box'
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ code, recoverable }) ?? null
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { sanitizeBoxError } from './sanitize-error.util'
+import { failureCodeOf, sanitizeBoxError } from './sanitize-error.util'
 
 describe('sanitizeBoxError', () => {
   const PROXY = 'registry-proxy-abc.a.run.app'
@@ -87,5 +87,30 @@ describe('sanitizeBoxError', () => {
     const direct = failedPull('quay.io/acme/app:1', 'https://quay.io/v2/acme/app/manifests/1')
 
     expect(sanitizeBoxError(new Error(direct)).errorReason).toBe(direct)
+  })
+})
+
+// A runner that knows who can fix a failure names its code. One that only
+// knows the caller can recover leaves the code to be deduced.
+describe('failureCodeOf', () => {
+  it('believes the code a runner reports', () => {
+    expect(
+      sanitizeBoxError(
+        '{"errorReason":"start box: context deadline exceeded","recoverable":false,"code":"engine_unavailable"}',
+      ).code,
+    ).toBe('engine_unavailable')
+  })
+
+  it.each([
+    [{ recoverable: true }, 'resource_exhausted'],
+    [{ recoverable: false }, undefined],
+    [{ code: 'engine_unavailable', recoverable: true }, 'engine_unavailable'],
+    [{ recoverable: false }, 'image_pull_failed', true],
+  ])('deduces the cause from what is known: %j', (failure, code, imagePullFailed = false) => {
+    expect(failureCodeOf(failure, imagePullFailed)).toBe(code)
+  })
+
+  it('ignores a code that is not text', () => {
+    expect(sanitizeBoxError('{"errorReason":"failed","recoverable":false,"code":500}').code).toBeUndefined()
   })
 })

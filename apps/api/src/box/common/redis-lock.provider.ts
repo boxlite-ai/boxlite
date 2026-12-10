@@ -342,6 +342,10 @@ export class RedisLockProvider {
     return exists === 1
   }
 
+  remainingTtlMs(key: string): Promise<number> {
+    return this.redis.pttl(key)
+  }
+
   async waitForLock(key: string, ttl: number): Promise<void> {
     while (true) {
       const acquired = await this.lock(key, ttl)

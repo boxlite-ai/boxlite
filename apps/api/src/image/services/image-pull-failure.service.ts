@@ -11,7 +11,7 @@ import { boxImageIsOrgOwned } from '../../box/utils/image-ownership.util'
 import { ImageAlias } from '../entities/image-alias.entity'
 import { ImageVersion } from '../entities/image-version.entity'
 import { parseImageRef, ParsedImageRef, upstreamRefOf } from '../utils/image-ref.util'
-import { pullFailureOf } from '../utils/pull-failure.util'
+import { EXPLAINED_PULL, pullFailureOf } from '../utils/pull-failure.util'
 
 /** The part of a box a failed pull is explained against. */
 export type PulledBox = Pick<Box, 'organizationId' | 'image' | 'imageIsOrgOwned'>
@@ -73,7 +73,7 @@ export class ImagePullFailureService {
       // exist the same way it refuses a private one.
       return isThroughProxy
         ? reason
-        : `Failed to pull image '${ref}': ${parsed.host} refused the pull (${codes}). The image is private or does not exist, and no registry login of the organization covers it.`
+        : `${EXPLAINED_PULL}${ref}': ${parsed.host} refused the pull (${codes}). The image is private or does not exist, and no registry login of the organization covers it.`
     }
 
     let aliases: string[] | undefined
@@ -86,13 +86,13 @@ export class ImagePullFailureService {
       return reason
     }
     if (aliases === undefined) {
-      return `Failed to pull image '${ref}': ${parsed.host} has no such image (${codes}). Check the repository and the tag.`
+      return `${EXPLAINED_PULL}${ref}': ${parsed.host} has no such image (${codes}). Check the repository and the tag.`
     }
     const move =
       aliases.length === 0
         ? 'Use a version its registry still has'
         : `Move ${aliases.length === 1 ? 'the tag' : 'the aliases'} ${aliases.map((tag) => `'${tag}'`).join(', ')} to a version its registry still has`
-    return `Failed to pull image '${ref}': ${parsed.host} no longer has it (${codes}). Boxes on runners that already hold it still start. ${move}, or remove the image from the catalog and use the reference again.`
+    return `${EXPLAINED_PULL}${ref}': ${parsed.host} no longer has it (${codes}). Boxes on runners that already hold it still start. ${move}, or remove the image from the catalog and use the reference again.`
   }
 
   /**

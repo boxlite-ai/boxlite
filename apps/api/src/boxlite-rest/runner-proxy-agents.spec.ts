@@ -241,7 +241,7 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
         findUser: async () => ({ userId: 'user-1', role: 'user', email: 'user@example.test' }),
       },
       { findOne: async () => ({ role: 'owner' }) },
-      { findOne: async () => ({ id: 'org-1' }) },
+      { findOne: async () => ({ id: 'org-1' }), assertOrganizationIsNotSuspended: () => undefined },
       {
         findOneByIdOrName: async () => ({ id: 'canonical-box', runnerId: 'runner', autoResume: false }),
         updateLastActivityAt: async () => undefined,

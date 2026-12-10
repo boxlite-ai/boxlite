@@ -16,7 +16,7 @@ describe('RunnerApiError', () => {
     expect(error.getResponse()).toEqual({
       statusCode: HttpStatus.BAD_GATEWAY,
       message: 'Runner API returned a non-JSON error response',
-      code: 'runner_non_json_error',
+      code: 'upstream_unavailable',
     })
     expect(error.runnerStatusCode).toBe(503)
     expect(error.statusCode).toBe(503)
@@ -35,10 +35,10 @@ describe('RunnerApiError', () => {
     expect(error.statusCode).toBe(422)
   })
 
-  it('keeps the legacy statusCode field for manager cleanup paths', () => {
+  it('retains the Runner status for manager cleanup when a Box is missing', () => {
     const error = new RunnerApiError('not found', 404, 'not_found')
 
-    expect(error.getStatus()).toBe(HttpStatus.NOT_FOUND)
+    expect(error.getStatus()).toBe(HttpStatus.BAD_GATEWAY)
     expect(error.statusCode).toBe(404)
   })
 

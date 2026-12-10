@@ -122,6 +122,17 @@ func newFakeAPI(t *testing.T, runner *fakeRunner, ensureStatus int) *fakeAPI {
 			if api.ensureStatus == http.StatusNoContent {
 				api.startsRunning.start()
 			}
+			switch api.ensureStatus {
+			case http.StatusConflict:
+				apiFailure(writer, api.ensureStatus, "stopped", "box is stopped and auto-resume is disabled")
+				return
+			case http.StatusForbidden:
+				apiFailure(writer, api.ensureStatus, "permission_denied", "organization suspended")
+				return
+			case http.StatusServiceUnavailable:
+				apiFailure(writer, api.ensureStatus, "engine_unavailable", "box runtime unavailable")
+				return
+			}
 			writer.WriteHeader(api.ensureStatus)
 		case "/preview/" + wakeTestBoxID + "/tunnels/3000/access":
 			_ = json.NewEncoder(writer).Encode(tunnelAccessGrant{tunnelGrant{ID: "tunnel-1", BoxID: wakeTestBoxID, Port: 3000, IsPublic: true, Generation: 1}, boxBillingOwner{OrganizationID: "org-1"}})
@@ -256,7 +267,7 @@ func TestPreviewRequestToRunningBoxWithoutAServiceFailsAtOnce(t *testing.T) {
 
 	response := previewGet(t, newWakeTestProxy(t, runner, api))
 
-	assertErrorResponse(t, response, http.StatusBadGateway, "BAD_GATEWAY")
+	assertErrorResponse(t, response, http.StatusBadGateway, "upstream_unavailable")
 	if dials := runner.dials.Load(); dials != 1 {
 		t.Fatalf("runner dials = %d, want 1 (no retries for a running box)", dials)
 	}
@@ -442,9 +453,9 @@ func TestPreviewRequestReportsBoxesThatWillNotStart(t *testing.T) {
 		wantStatus   int
 		wantCode     string
 	}{
-		{"auto-resume disabled", http.StatusConflict, http.StatusServiceUnavailable, "BOX_STOPPED"},
-		{"organization suspended", http.StatusForbidden, http.StatusConflict, "BOX_UNAVAILABLE"},
-		{"box in error", http.StatusBadRequest, http.StatusConflict, "BOX_UNAVAILABLE"},
+		{"auto-resume disabled", http.StatusConflict, http.StatusConflict, "stopped"},
+		{"organization suspended", http.StatusForbidden, http.StatusForbidden, "permission_denied"},
+		{"box in error", http.StatusServiceUnavailable, http.StatusServiceUnavailable, "engine_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := newFakeRunner(t)
@@ -473,8 +484,9 @@ func TestTunnelConnectTakesTheWakePath(t *testing.T) {
 	response := httptest.NewRecorder()
 	proxy.handleTunnelConnect(response, request)
 
-	if response.Code != http.StatusServiceUnavailable || api.ensureCalls.Load() != 1 {
-		t.Fatalf("CONNECT = %d with %d ensure-ready calls; want 503 after one wake", response.Code, api.ensureCalls.Load())
+	checkPreviewError(t, previewResponse{Code: response.Code, Header: response.Header(), Body: response.Body.String()}, http.StatusConflict, "stopped")
+	if api.ensureCalls.Load() != 1 {
+		t.Fatalf("CONNECT made %d ensure-ready calls, want 1", api.ensureCalls.Load())
 	}
 }
 
@@ -490,7 +502,7 @@ func TestPreviewRequestKeepsPollingAfterAnUnexpectedWakeError(t *testing.T) {
 
 	response := previewGet(t, newWakeTestProxy(t, runner, api))
 
-	assertErrorResponse(t, response, http.StatusServiceUnavailable, "BOX_STARTING")
+	assertErrorResponse(t, response, http.StatusServiceUnavailable, "upstream_unavailable")
 	if hits := runner.notRunningHit.Load(); hits < 2 {
 		t.Fatalf("runner dials = %d, want the dial retried after the failed wake", hits)
 	}

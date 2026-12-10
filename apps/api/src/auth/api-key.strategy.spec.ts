@@ -14,6 +14,9 @@ jest.mock('../common/utils/cache-metrics.util', () => ({
   recordApiModuleCacheAccess: jest.fn(),
 }))
 
+import { ArgumentsHost, NotFoundException } from '@nestjs/common'
+import { QueryFailedError } from 'typeorm'
+import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { ApiKeyStrategy } from './api-key.strategy'
 import { CombinedAuthGuard } from './combined-auth.guard'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
@@ -27,7 +30,7 @@ function createStrategy() {
     setex: jest.fn(),
   }
   const apiKeyService = {
-    getApiKeyByValue: jest.fn().mockRejectedValue(new Error('not found')),
+    getApiKeyByValue: jest.fn().mockRejectedValue(new NotFoundException('API key not found')),
     updateLastUsedAt: jest.fn(),
   }
   const userService = {
@@ -171,6 +174,52 @@ describe('ApiKeyStrategy', () => {
     expect(mocks.regionService.findOneByProxyApiKey).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    ['the key lookup', 'database_error'],
+    ['the cached-key user lookup', 'database_error'],
+    ['the last-used Redis lock', 'upstream_unavailable'],
+  ])('[R159] reports an outage at %s without counting failed authentication', async (step, code) => {
+    const { strategy, mocks } = createStrategy()
+    const dbFailure = new QueryFailedError(
+      'SELECT',
+      [],
+      Object.assign(new Error('Postgres unavailable'), { code: '57P01' }),
+    )
+    const redisFailure = Object.assign(new Error('Redis unavailable'), { name: 'MaxRetriesPerRequestError' })
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({ organizationId: 'org-1', userId: 'owner', name: 'key' })
+    if (step === 'the key lookup') mocks.apiKeyService.getApiKeyByValue.mockRejectedValue(dbFailure)
+    else if (step === 'the cached-key user lookup') {
+      mocks.redis.get.mockResolvedValueOnce(JSON.stringify({ organizationId: 'org-1', userId: 'owner', name: 'key' }))
+      mocks.userService.findOne.mockRejectedValue(dbFailure)
+    } else mocks.apiKeyService.updateLastUsedAt.mockRejectedValue(redisFailure)
+
+    const result = await strategy.validate('valid-key').then(
+      (user) => ({ error: null, user }),
+      (error) => ({ error, user: null }),
+    )
+    const incrementFailedAuth = jest.fn()
+    const json = jest.fn()
+    const status = jest.fn().mockReturnValue({ json })
+    const setHeader = jest.fn()
+    const host = {
+      switchToHttp: () => ({
+        getRequest: () => ({ path: '/api/v1/boxes', url: '/api/v1/boxes' }),
+        getResponse: () => ({ status, setHeader }),
+      }),
+    } as ArgumentsHost
+
+    try {
+      new CombinedAuthGuard().handleRequest(result.error, result.user)
+    } catch (error) {
+      await new AllExceptionsFilter({ incrementFailedAuth } as never).catch(error, host)
+    }
+
+    expect(status).toHaveBeenCalledWith(503)
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({ code }))
+    expect(setHeader).toHaveBeenCalledWith('Retry-After', expect.stringMatching(/^[1-9]\d*$/))
+    expect(incrementFailedAuth).not.toHaveBeenCalled()
+  })
+
   it('rejects a cached key that expired since it was cached', async () => {
     const { strategy, mocks } = createStrategy()
     const key = `api-key:validation:${generateApiKeyHash('stale-key')}`
@@ -280,11 +329,11 @@ describe('ApiKeyStrategy', () => {
     ])
   })
 
-  it('reports no runner identity when the runner lookup fails', async () => {
+  it('propagates a failed runner credential lookup', async () => {
     const { strategy, mocks } = createStrategy()
     mocks.runnerService.findByApiKey.mockRejectedValue(new Error('runner store down'))
 
-    await expect(strategy.validateRunner('runner-token')).resolves.toBeNull()
+    await expect(strategy.validateRunner('runner-token')).rejects.toThrow('runner store down')
 
     expect(jest.mocked(recordApiModuleCacheAccess).mock.calls).toEqual([['runner_auth', 'miss']])
   })

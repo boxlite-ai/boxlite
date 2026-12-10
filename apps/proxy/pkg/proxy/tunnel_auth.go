@@ -9,6 +9,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	common_errors "github.com/boxlite-ai/common-go/pkg/errors"
 	"github.com/gorilla/securecookie"
 )
 
@@ -83,23 +85,35 @@ func (p *Proxy) tunnelAccess(ctx context.Context, boxID string, port uint16, tok
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, &tunnelAuthError{502, "tunnel access unavailable"}
+		failure := dependencyFailure(err, http.StatusBadGateway, "tunnel access unavailable")
+		return nil, &tunnelAuthError{failure.StatusCode, failure.Message}
 	}
 	defer response.Body.Close()
 	if response.StatusCode == 404 {
 		return nil, &tunnelAuthError{404, "tunnel not found"}
 	}
 	if response.StatusCode == 403 {
-		if billingRefusal(response) {
+		body := readAPIError(response)
+		switch {
+		case body.Code == errInsufficientBalance.Code:
 			return nil, balanceAuthError
+		case token != nil && (body.Code == "unauthenticated" || body.Message == "Invalid tunnel token"):
+			return nil, &tunnelAuthError{401, "invalid tunnel token"}
+		case proxyCredentialRejected(response.StatusCode, body):
+			return nil, &tunnelAuthError{502, "tunnel access unavailable"}
+		case body.Code == "permission_denied":
+			return nil, &tunnelAuthError{403, "tunnel access denied"}
 		}
-		return nil, &tunnelAuthError{401, "invalid tunnel token"}
 	}
 	if response.StatusCode != 200 {
 		return nil, &tunnelAuthError{502, "tunnel access unavailable"}
 	}
 	var grant tunnelAccessGrant
-	if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&grant) != nil || grant.OrganizationID == "" || grant.ID == "" || grant.BoxID != boxID || grant.Port != port || grant.Generation < 1 {
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&grant); err != nil {
+		failure := dependencyFailure(err, http.StatusBadGateway, "invalid tunnel access response")
+		return nil, &tunnelAuthError{failure.StatusCode, failure.Message}
+	}
+	if grant.OrganizationID == "" || grant.ID == "" || grant.BoxID != boxID || grant.Port != port || grant.Generation < 1 {
 		return nil, &tunnelAuthError{502, "invalid tunnel access response"}
 	}
 	return &grant, nil
@@ -231,7 +245,12 @@ func (p *Proxy) authorizeTunnelBearer(request *http.Request, boxID, header strin
 	}
 	valid, err := p.getBoxBearerTokenValid(ctx, boxID, strings.TrimSpace(token))
 	if err != nil {
-		return &tunnelAuthError{502, "platform authorization unavailable"}
+		var failure *common_errors.CustomError
+		if errors.As(err, &failure) && (failure.StatusCode == http.StatusNotFound || failure.StatusCode == http.StatusForbidden) {
+			return &tunnelAuthError{failure.StatusCode, failure.Message}
+		}
+		failure = dependencyFailure(err, http.StatusBadGateway, "platform authorization unavailable")
+		return &tunnelAuthError{failure.StatusCode, failure.Message}
 	}
 	if valid == nil || !*valid {
 		return &tunnelAuthError{401, "invalid platform credential"}

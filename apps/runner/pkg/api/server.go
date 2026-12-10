@@ -109,7 +109,6 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	}
 	a.router.Use(otelgin.Middleware("boxlite-runner"))
 	a.router.Use(common_errors.NewErrorMiddleware(common.HandlePossibleDockerError))
-	a.router.Use(middlewares.RecoverableErrorsMiddleware())
 
 	public := a.router.Group("/")
 	public.GET("", controllers.HealthCheck)
@@ -134,12 +133,12 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	boxControllerLogger := a.logger.With(slog.String("component", "box_controller"))
 	boxController := protected.Group("/boxes")
 	{
-		boxController.POST("", controllers.Create)
+		boxController.POST("", middlewares.RecoverableErrorsMiddleware(), controllers.Create)
 		boxController.GET("/:boxId", controllers.Info)
 		boxController.POST("/:boxId/destroy", controllers.Destroy)
 		boxController.POST("/:boxId/start", controllers.Start)
 		boxController.POST("/:boxId/stop", controllers.Stop)
-		boxController.POST("/:boxId/recover", controllers.Recover)
+		boxController.POST("/:boxId/recover", middlewares.RecoverableErrorsMiddleware(), controllers.Recover)
 		boxController.POST("/:boxId/is-recoverable", controllers.IsRecoverable)
 		boxController.POST("/:boxId/network-settings", controllers.UpdateNetworkSettings)
 	}

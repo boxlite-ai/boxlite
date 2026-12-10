@@ -8,6 +8,7 @@ import {
   CallHandler,
   ExecutionContext,
   ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
   NestInterceptor,
@@ -50,18 +51,26 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
     if (policy === 'outside' || policy === 'read') return next.handle()
     const key = validateReplayKey(req)
     if (!key) return next.handle()
-    if (policy === 'excluded') throw new BadRequestException('Idempotency-Key is not supported for this operation')
+    if (policy === 'excluded')
+      throw new BadRequestException({
+        message: 'Idempotency-Key is not supported for this operation',
+        code: 'invalid_argument',
+      })
     const user = req.user
-    if (!user?.organizationId || !user.userId) throw new ForbiddenException('Organization authentication required')
+    if (!user?.organizationId || !user.userId)
+      throw new ForbiddenException({ message: 'Organization authentication required', code: 'permission_denied' })
     const prefix = req.params?.prefix
     if (prefix && prefix !== 'default' && prefix !== user.organizationId)
-      throw new ForbiddenException('Request prefix does not match organization')
+      throw new ForbiddenException({ message: 'Request prefix does not match organization', code: 'permission_denied' })
     const identity = replayIdentity(req)
     if (
       (Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding']) &&
       req.headers['content-type']?.split(';')[0] !== 'application/json'
     )
-      throw new BadRequestException('Idempotency-Key requires a JSON request body')
+      throw new BadRequestException({
+        message: 'Idempotency-Key requires a JSON request body',
+        code: 'invalid_argument',
+      })
     const session = await this.service.session(
       user.organizationId,
       user.userId,
@@ -134,8 +143,8 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
           .catch(logFailure)
         this.active.delete(cleanup)
       },
-      () => {
-        void session.markUnknown().catch(logFailure)
+      (platformFailure) => {
+        void session.markUnknown(platformFailure).catch(logFailure)
       },
       stop,
     )
@@ -149,7 +158,7 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
         cleanup()
         try {
           if (hasNoEffect(error)) await session.markRetryable()
-          else await session.markUnknown()
+          else await session.markUnknown(!(error instanceof HttpException) || error.getStatus() >= 500)
         } catch (storageError) {
           logFailure(storageError)
         }

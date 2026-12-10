@@ -132,9 +132,9 @@ describe('Cloud readiness metrics at actual REST routes', () => {
   )
 
   it('includes a checkpoint readiness failure in service failures while returning the admitted Box ID', async () => {
-    waiter.waitForStarted.mockRejectedValue(new BoxReadinessError('restore failed'))
+    waiter.waitForStarted.mockRejectedValue(new BoxReadinessError({ errorReason: 'restore failed' }))
     const response = await post('/api/v1/boxes', { checkpoint_id: 'checkpoint-1' })
-    expect(response.status).toBe(400)
+    expect(response.status).toBe(500)
     expect(await response.json()).toMatchObject({ boxId: started.id })
     expect(observed[1]).toMatchObject({ 'event.name': 'cloud.box.create', 'operation.result': 'service_error' })
   })
@@ -225,7 +225,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
 
   it.each([
     [new RequestTimeoutException('private-timeout'), 408, 'timeout'],
-    [new BoxReadinessError('private-runtime-error'), 400, 'service_error'],
+    [new BoxReadinessError({ errorReason: 'private-runtime-error' }), 500, 'service_error'],
     [new Error('private-database-error'), 500, 'service_error'],
   ])('preserves the HTTP failure and records a sanitized category: %s', async (error, status, result) => {
     waiter.waitForStarted.mockRejectedValue(error)

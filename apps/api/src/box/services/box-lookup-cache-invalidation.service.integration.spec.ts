@@ -48,7 +48,10 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
       retryStrategy: null,
     })
     await redis.connect()
-    service = new BoxLookupCacheInvalidationService({ queryResultCache: { remove: async () => undefined } } as any, redis)
+    service = new BoxLookupCacheInvalidationService(
+      { queryResultCache: { remove: async () => undefined } } as any,
+      redis,
+    )
   })
 
   afterAll(async () => {

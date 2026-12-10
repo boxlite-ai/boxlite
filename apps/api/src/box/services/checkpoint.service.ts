@@ -45,7 +45,10 @@ export class CheckpointService {
   assertEnabled(): ReturnType<typeof checkpointConfig> {
     const settings = this.config.get<ReturnType<typeof checkpointConfig>>('checkpoint')
     if (!settings?.enabled || !settings.archivePrefix) {
-      throw new ServiceUnavailableException('Checkpoint storage is not configured or admission is disabled')
+      throw new ServiceUnavailableException({
+        message: 'Checkpoint storage is not configured or admission is disabled',
+        code: 'upstream_unavailable',
+      })
     }
     return settings
   }
@@ -215,7 +218,7 @@ export class CheckpointService {
     const repository = this.dataSource.getRepository(Checkpoint)
     const byId = isUUID(key) ? await repository.findOneBy({ organizationId, id: key }) : null
     const checkpoint = byId ?? (await repository.findOneBy({ organizationId, name: key }))
-    if (!checkpoint) throw new NotFoundException('Checkpoint not found')
+    if (!checkpoint) throw new NotFoundException({ message: 'Checkpoint not found', code: 'not_found' })
     return checkpoint
   }
 

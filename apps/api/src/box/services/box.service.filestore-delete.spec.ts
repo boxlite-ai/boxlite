@@ -57,13 +57,16 @@ describe('BoxService Filestore restart deletion', () => {
     expect(filestoreInstanceResolver.resolve).not.toHaveBeenCalled()
   })
 
-  it('keeps rejecting other pending restarts', async () => {
+  it('[R153] rejects a pending restart as a conflict', async () => {
     const { service, boxRepository, eventEmitter } = makeDestroyService({
       ...waitingRestart,
       volumes: [{ volumeId: 'volume-1', mountPath: '/data' }],
     })
 
-    await expect(service.destroy('box-1', 'org-1', Context.user())).rejects.toThrow('Box state change in progress')
+    await expect(service.destroy('box-1', 'org-1', Context.user())).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'invalid_state', message: 'Box state change in progress' },
+    })
     expect(boxRepository.requestDestroy).not.toHaveBeenCalled()
     expect(eventEmitter.emit).not.toHaveBeenCalled()
   })

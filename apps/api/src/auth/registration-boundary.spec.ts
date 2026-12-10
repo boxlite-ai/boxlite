@@ -34,6 +34,23 @@ describe('Registration access boundary', () => {
     expect(() => new CombinedAuthGuard().handleRequest(error, false)).toThrow(error)
   })
 
+  it('[R160] denies a verified identity that has no account or registration email', async () => {
+    const strategy = new JwtStrategy(
+      { issuer: 'https://issuer.test', audience: 'api', jwksUri: 'https://issuer.test/jwks' },
+      { findOne: jest.fn().mockResolvedValue(null) } as never,
+      { get: () => undefined } as never,
+      { recordFirstUse: jest.fn() } as never,
+    )
+    const error = await strategy.validate({ get: jest.fn() } as never, { sub: 'new-user' }).catch((failure) => failure)
+
+    expect(() => new CombinedAuthGuard().handleRequest(error, false)).toThrow(
+      expect.objectContaining({
+        status: 403,
+        response: { code: 'permission_denied', message: 'Email address required for registration' },
+      }),
+    )
+  })
+
   it('rejects an unknown notification identity before joining any room', async () => {
     const gateway = Reflect.construct(NotificationGateway, [
       { verifyToken: jest.fn().mockResolvedValue({ sub: 'new-user' }) },

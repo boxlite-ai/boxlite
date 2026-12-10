@@ -37,7 +37,7 @@ integration('Replay Redis ownership and storage failures', () => {
   const session = (key: string) => service.session(org, 'u', 'op', key, 'fingerprint')
   const record = (key: string) => `replay:${org}:u:op:${createHash('sha256').update(key).digest('hex')}`
 
-  it('rejects stale owners and preserves absolute retention through unknown and late completion', async () => {
+  it('[R163] rejects corrupt outcomes without losing the original fence or late success', async () => {
     const key = randomUUID()
     const stale = await session(key)
     await stale.markRetryable()
@@ -52,7 +52,11 @@ integration('Replay Redis ownership and storage failures', () => {
     expect((await session(key)).response?.body).toBe('original')
     expect(await redis.pttl(record(key))).toBeLessThanOrEqual(ttl)
     await redis.hset(record(key), 'response', 'invalid-json')
-    await expect(session(key)).rejects.toMatchObject({ status: 422 })
+    await expect(session(key)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'idempotency_outcome_unknown' },
+    })
+    expect(await redis.hget(record(key), 'response')).toBe('invalid-json')
     await redis.del(record(key))
     expect((await session(key)).isOwner).toBe(true)
   })
@@ -228,12 +232,15 @@ integration('Replay Redis ownership and storage failures', () => {
     })
   })
 
-  it('refuses capacity without discarding an existing execution fence', async () => {
+  it('[R179] reports unavailable storage while preserving an in-progress owner', async () => {
     await withIsolatedRedis(async (isolated) => {
       await isolated.config('SET', 'maxmemory-policy', 'allkeys-lru')
       const unsafe = new BoxRequestReplayService(isolated)
       try {
-        await expect(unsafe.session(org, 'u', 'op', randomUUID(), 'fp')).rejects.toMatchObject({ status: 503 })
+        await expect(unsafe.session(org, 'u', 'op', randomUUID(), 'fp')).rejects.toMatchObject({
+          status: 503,
+          response: { code: 'idempotency_storage_unavailable' },
+        })
       } finally {
         unsafe.onModuleDestroy()
       }
@@ -243,8 +250,18 @@ integration('Replay Redis ownership and storage failures', () => {
         const key = randomUUID()
         expect((await engine.session(org, 'u', 'op', key, 'fp')).isOwner).toBe(true)
         await isolated.config('SET', 'maxmemory', '1')
-        await expect(engine.session(org, 'u', 'op', randomUUID(), 'fp')).rejects.toMatchObject({ status: 503 })
-        await expect(engine.session(org, 'u', 'op', key, 'fp')).rejects.toMatchObject({ status: 409 })
+        await expect(engine.session(org, 'u', 'op', randomUUID(), 'fp')).rejects.toMatchObject({
+          status: 503,
+          response: { code: 'idempotency_storage_unavailable' },
+        })
+        await expect(engine.session(org, 'u', 'op', key, 'fp')).rejects.toMatchObject({
+          status: 409,
+          response: { code: 'idempotency_in_progress' },
+        })
+        await expect(engine.session(org, 'u', 'op', key, 'changed')).rejects.toMatchObject({
+          status: 409,
+          response: { code: 'idempotency_request_mismatch' },
+        })
       } finally {
         engine.onModuleDestroy()
       }

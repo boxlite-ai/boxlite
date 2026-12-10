@@ -51,7 +51,8 @@ describe('Cloud Box operation accounting', () => {
     [new RequestTimeoutException('private-timeout'), 'timeout'],
     [new GatewayTimeoutException('private-timeout'), 'timeout'],
     [new BadRequestException('private-validation'), 'user_error'],
-    [new BoxReadinessError('private-runner-error'), 'service_error'],
+    [new BoxReadinessError({ errorReason: 'private-runner-error' }), 'service_error'],
+    [new BoxReadinessError({ errorReason: 'private-disk-full', failureCode: 'resource_exhausted' }), 'user_error'],
     [new Error('private-database-error'), 'service_error'],
     [undefined, 'service_error'],
   ])('classifies a failure without exporting its message: %s', (error, result) => {

@@ -7,6 +7,7 @@
 import {
   ForbiddenException,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
   Logger,
   OnModuleInit,
@@ -196,7 +197,10 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       cache: false,
     })
     if (!organization) {
-      throw new NotFoundException(`Organization with ID ${organizationId} not found`)
+      throw new InternalServerErrorException({
+        message: `Organization with ID ${organizationId} not found`,
+        code: 'internal',
+      })
     }
     const enabled = organization.nestedVirtualizationEnabled === true
     if (cacheEnabled) this.nestedVirtualizationCache.set(canonicalOrganizationId(organizationId), enabled)
@@ -805,7 +809,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     // suspensionReason is free text an admin or support agent wrote and is never echoed back —
     // it can carry details about a case (e.g. a fraud investigation) beyond "you are suspended".
     if (organization.suspendedUntil ? organization.suspendedUntil > new Date() : true) {
-      throw new ForbiddenException('Organization is suspended')
+      throw new ForbiddenException({ message: 'Organization is suspended', code: 'permission_denied' })
     }
   }
 }

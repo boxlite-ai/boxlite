@@ -27,7 +27,11 @@ describe('MCP OAuth with real signed tokens and a local JWKS endpoint', () => {
     privateKey = keys.privateKey
     otherKey = (await generateKeyPair('RS256')).privateKey
     const jwk = { ...(await exportJWK(keys.publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' }
-    server = createServer((_request, response) => {
+    server = createServer((request, response) => {
+      if (request.url === '/unavailable') {
+        response.writeHead(503).end()
+        return
+      }
       response.writeHead(200, { 'Content-Type': 'application/json' })
       response.end(JSON.stringify({ keys: [jwk] }))
     })
@@ -53,11 +57,11 @@ describe('MCP OAuth with real signed tokens and a local JWKS endpoint', () => {
       .sign(signingKey)
   }
 
-  function fixture(turnstile = false) {
+  function fixture(turnstile = false, keyEndpoint = jwksUri) {
     const users = { findOne: jest.fn().mockResolvedValue(USER), create: jest.fn(), update: jest.fn() }
     const events = { recordFirstUse: jest.fn().mockResolvedValue(undefined) }
     const jwt = new JwtStrategy(
-      { issuer: ISSUER, audience: 'dashboard', jwksUri },
+      { issuer: ISSUER, audience: 'dashboard', jwksUri: keyEndpoint },
       users as never,
       {
         getOrThrow: jest.fn(),
@@ -131,12 +135,26 @@ describe('MCP OAuth with real signed tokens and a local JWKS endpoint', () => {
     expect(apiKeys.validate).not.toHaveBeenCalled()
   })
 
+  it('[R159] reports upstream_unavailable when the JWKS endpoint cannot serve a valid sign-in', async () => {
+    const { guard, users } = fixture(false, new URL('/unavailable', jwksUri).href)
+    const { context } = requestFor(await token())
+
+    await expect(guard.canActivate(context)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+    })
+    expect(users.findOne).not.toHaveBeenCalled()
+  })
+
   it('requires Dashboard onboarding when a new identity has no email', async () => {
     const { guard, users, organizations } = fixture()
     users.findOne.mockResolvedValue(null)
     const { context } = requestFor(await token())
 
-    await expect(guard.canActivate(context)).rejects.toMatchObject({ response: { code: 'email_required' } })
+    await expect(guard.canActivate(context)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'permission_denied' },
+    })
 
     expect(users.create).not.toHaveBeenCalled()
     expect(organizations.findDefault).not.toHaveBeenCalled()

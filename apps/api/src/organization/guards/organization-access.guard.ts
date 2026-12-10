@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { CanActivate, ExecutionContext, Injectable, Logger } from '@nestjs/common'
+import { BadRequestException, CanActivate, ExecutionContext, Injectable, Logger } from '@nestjs/common'
 import { OrganizationService } from '../services/organization.service'
 import { OrganizationUserService } from '../services/organization-user.service'
 import { AuthContext, OrganizationAuthContext } from '../../common/interfaces/auth-context.interface'
@@ -14,6 +14,7 @@ import Redis from 'ioredis'
 import { Organization } from '../entities/organization.entity'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { OrganizationAccessCache } from '../services/organization-access-cache.service'
+import { reportedBy } from '../../exceptions/dependency-outage.exception'
 
 @Injectable()
 export class OrganizationAccessGuard implements CanActivate {
@@ -71,9 +72,7 @@ export class OrganizationAccessGuard implements CanActivate {
       return false
     }
 
-    const organization = currentPermissions
-      ? await this.organizationService.findOne(organizationId)
-      : await this.getCachedOrganization(organizationId)
+    const organization = await this.findOrganization(organizationId, currentPermissions)
 
     if (!organization) {
       this.logger.warn(`Organization not found. Organization ID: ${organizationId}`)
@@ -129,15 +128,16 @@ export class OrganizationAccessGuard implements CanActivate {
   // concurrent invalidation overtakes is refused instead of written back.
   private accessCache?: OrganizationAccessCache
 
-  private async getCachedOrganization(organizationId: string): Promise<Organization | null> {
+  private async findOrganization(organizationId: string, currentPermissions: boolean): Promise<Organization | null> {
     try {
+      if (currentPermissions) return await this.organizationService.findOne(organizationId)
       this.accessCache ??= new OrganizationAccessCache(this.redis)
       return await this.accessCache.getOrganization(organizationId, () =>
         this.organizationService.findOne(organizationId),
       )
     } catch (error) {
-      this.logger.error('Error getting cached organization:', error)
-      return null
+      if (reportedBy(error).code !== '22P02') throw error
+      throw new BadRequestException({ message: 'Invalid organization ID', code: 'invalid_argument' })
     }
   }
 }

@@ -112,6 +112,23 @@ describe('Cloud MiB allocation regression', () => {
     expect(set).not.toHaveBeenCalled()
   })
 
+  it('[R143] identifies missing warm pool configuration', async () => {
+    const pools = Object.create(BoxWarmPoolService.prototype) as BoxWarmPoolService
+    Object.assign(pools, {
+      warmPoolRepository: { findOne: jest.fn().mockResolvedValue({}) },
+      configService: {
+        getOrThrow: jest.fn(() => {
+          throw new TypeError('Missing configuration')
+        }),
+      },
+    })
+
+    await expect(pools.fetchWarmPoolBox({ mem: 4, image: 'alpine' } as never)).rejects.toMatchObject({
+      status: 500,
+      response: { code: 'config_error' },
+    })
+  })
+
   it('accepts fractional GiB range filters', async () => {
     const query = plainToInstance(ListBoxesQueryDto, { minMemoryGiB: 0.125, maxMemoryGiB: 0.125 })
     expect(await validate(query)).toEqual([])

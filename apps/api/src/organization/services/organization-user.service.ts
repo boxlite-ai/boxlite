@@ -16,7 +16,10 @@ import { OrganizationUserDto } from '../dto/organization-user.dto'
 import { OrganizationUser } from '../entities/organization-user.entity'
 import { OrganizationRole } from '../entities/organization-role.entity'
 import { OrganizationMemberRole } from '../enums/organization-member-role.enum'
-import { isCurrentResourcePermission, OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
+import {
+  isCurrentResourcePermission,
+  OrganizationResourcePermission,
+} from '../enums/organization-resource-permission.enum'
 import { OrganizationInvitationAcceptedEvent } from '../events/organization-invitation-accepted.event'
 import { OrganizationResourcePermissionsUnassignedEvent } from '../events/organization-resource-permissions-unassigned.event'
 import { OrganizationUserRemovedEvent } from '../events/organization-user-removed.event'
@@ -106,23 +109,15 @@ export class OrganizationUserService {
       return null
     }
 
-    try {
-      this.accessCache ??= new OrganizationAccessCache(this.redis)
-      const membership = await this.accessCache.getOrganizationUser(organizationId, userId, () =>
-        this.findOne(organizationId, userId),
-      )
-      // Normalize legacy scope strings on every read, as the previous 10s cache did:
-      // pre-migration entries carry `read:tenant`/`write:tenant`, which no current check matches.
-      if (membership) {
-        for (const role of membership.assignedRoles ?? []) {
-          role.permissions = role.permissions.filter(isCurrentResourcePermission)
-        }
-      }
-      return membership
-    } catch (error) {
-      this.logger.error('Error getting cached organization user:', error)
-      return null
+    this.accessCache ??= new OrganizationAccessCache(this.redis)
+    const membership = await this.accessCache.getOrganizationUser(organizationId, userId, () =>
+      this.findOne(organizationId, userId),
+    )
+    // Pre-migration cache entries can carry read:tenant and write:tenant scopes.
+    for (const role of membership?.assignedRoles ?? []) {
+      role.permissions = role.permissions.filter(isCurrentResourcePermission)
     }
+    return membership
   }
 
   /** The membership a user marked as their default, with the permissions it holds. */

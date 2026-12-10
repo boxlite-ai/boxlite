@@ -31,13 +31,16 @@ export class OrganizationBoxLimitsService {
     @InjectRedis() private readonly redis: Redis,
   ) {}
 
-  async resolve(organization: PerBoxLimits & { id: string }): Promise<PerBoxLimits> {
+  async resolve(
+    organization: PerBoxLimits & { id: string },
+    options?: { forCreation: true },
+  ): Promise<PerBoxLimits & { unverified?: boolean }> {
     const { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox } = organization
     const stored = { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox }
     if (!this.hasDefaultLimits(stored)) return stored
 
     const baseUrl = this.configService.get('billingApiUrl')?.trim()
-    if (!baseUrl) return stored
+    if (!baseUrl) return options?.forCreation ? { ...stored, unverified: true } : stored
 
     try {
       const token = this.configService.get('usageExport.token')?.trim()
@@ -58,7 +61,7 @@ export class OrganizationBoxLimitsService {
     } catch {
       // Never inherit the concurrency gate's fail-open policy for a paid resource grant.
       this.logger.warn(`Unable to verify subscription Box limits for organization ${organization.id}; using defaults`)
-      return stored
+      return options?.forCreation ? { ...stored, unverified: true } : stored
     }
   }
 

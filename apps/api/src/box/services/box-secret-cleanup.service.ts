@@ -19,7 +19,12 @@ export async function reserveBoxSecretTransfer(manager: EntityManager, org: stri
       'DELETE FROM box_secret_cleanup WHERE organization_id=$1 AND box_id=$2 AND creating RETURNING box_id',
       owner,
     )
-    if (!rows.length) throw new ServiceUnavailableException('Box secret creation attempt has expired')
+    if (!rows.length) {
+      throw new ServiceUnavailableException({
+        message: 'Box secret creation attempt has expired',
+        code: 'upstream_unavailable',
+      })
+    }
   }
 }
 

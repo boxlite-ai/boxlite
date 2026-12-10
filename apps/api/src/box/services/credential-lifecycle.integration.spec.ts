@@ -154,7 +154,12 @@ import { BoxEvents } from '../constants/box-events.constants'
   })
 
   it('duplicate rejected job should leave exactly one credential', async () => {
-    const jobs = new JobService(db.getRepository(Job), { find: async () => [] } as any, { lpush: jest.fn() } as any, {} as any)
+    const jobs = new JobService(
+      db.getRepository(Job),
+      { find: async () => [] } as any,
+      { lpush: jest.fn() } as any,
+      {} as any,
+    )
     const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
     Object.assign(adapter, { config: { get: () => true }, credentials })
     await adapter.init({ id: binding.runnerId } as any)

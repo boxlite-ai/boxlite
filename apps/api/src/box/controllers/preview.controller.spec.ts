@@ -1,9 +1,11 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common'
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common'
 import { PreviewController } from './preview.controller'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { ProxyGuard } from '../guards/proxy.guard'
 import { BoxState } from '../enums/box-state.enum'
 import { billingAdmission } from '../services/billing-admission'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 
 describe('PreviewController private tunnel credential scope', () => {
   function fixture(membership: object | null = { role: 'owner', assignedRoles: [] }) {
@@ -298,20 +300,73 @@ describe('PreviewController ensure-ready', () => {
     )
   })
 
-  it.each([BoxState.ARCHIVED, BoxState.ARCHIVING, BoxState.RESIZING, BoxState.ERROR])(
-    'refuses a box in the %s state at once instead of waiting for a start that never comes',
+  it.each([BoxState.ARCHIVING, BoxState.RESIZING, BoxState.DESTROYING])(
+    '[R034] refuses a Box in %s before attempting to start it',
     async (state) => {
       boxService.findOne.mockResolvedValue({ ...box, state })
 
-      await expect(controller.ensureReady('box-1')).rejects.toBeInstanceOf(BadRequestException)
+      await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
+        status: 409,
+        response: { code: 'invalid_state' },
+      })
       expect(calls).toEqual([])
     },
   )
 
-  it('treats a box whose organization is gone as not found', async () => {
+  it.each([
+    { failureCode: null, status: 409, code: 'invalid_state' },
+    { failureCode: 'engine_unavailable', status: 503, code: 'engine_unavailable' },
+    { failureCode: 'internal', status: 500, code: 'internal' },
+  ])('[R035] classifies an archived Box with recorded cause $failureCode', async ({ failureCode, status, code }) => {
+    boxService.findOne.mockResolvedValue({ ...box, state: BoxState.ARCHIVED, failureCode })
+
+    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({ status, response: { code } })
+    expect(calls).toEqual([])
+  })
+
+  it('[R021] records a platform refusal for an already failed Box', async () => {
+    boxService.findOne.mockResolvedValue({ ...box, state: BoxState.ERROR, failureCode: 'engine_unavailable' })
+    const events: Readonly<Record<string, string>>[] = []
+    const dispose = subscribeBusinessEvents((event) => events.push(event))
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined)
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    try {
+      await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'engine_unavailable', boxId: box.id },
+      })
+      expect(events[1]).toMatchObject({
+        'event.name': 'cloud.box.resume',
+        'event.outcome': 'exception',
+        'operation.result': 'service_error',
+        'box.id': box.id,
+        'correlation.id': events[0]['correlation.id'],
+      })
+      expect(calls).toEqual([])
+    } finally {
+      dispose()
+      log.mockRestore()
+      error.mockRestore()
+    }
+  })
+
+  it('[R027] treats a missing organization on an existing Box as an internal error', async () => {
     organizationService.findOne.mockResolvedValue(null)
 
-    await expect(controller.ensureReady('box-1')).rejects.toBeInstanceOf(NotFoundException)
+    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({ status: 500, response: { code: 'internal' } })
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
+  })
+
+  it('[R033] refuses UNKNOWN unless the Box is still initializing', async () => {
+    boxService.findOne.mockResolvedValue({ ...box, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STOPPED })
+    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+    })
+    expect(calls).toEqual([])
+
+    boxService.findOne.mockResolvedValue({ ...box, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STARTED })
+    await expect(controller.ensureReady(box.id)).resolves.toBeUndefined()
+    expect(calls).toEqual(['activity', 'ensureReady'])
   })
 })

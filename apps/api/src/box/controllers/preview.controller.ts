@@ -14,6 +14,8 @@ import {
   Logger,
   NotFoundException,
   ConflictException,
+  HttpException,
+  InternalServerErrorException,
   BadRequestException,
   UseGuards,
   Req,
@@ -42,7 +44,7 @@ import { DomainService } from '../services/domain.service'
 import { ProxyGuard } from '../guards/proxy.guard'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { requestTiming } from '../../common/utils/request-timing.util'
-import { AUTO_RESUMABLE_STATES, BoxAutoResumeService } from '../services/box-auto-resume.service'
+import { boxResumeRefusal, BoxAutoResumeService } from '../services/box-auto-resume.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { NetworkMode } from '../enums/network-mode.enum'
@@ -50,6 +52,9 @@ import { Request } from 'express'
 import { AuthContextType, isAuthContext } from '../../common/interfaces/auth-context.interface'
 import { TunnelAccessDto, TunnelHandoffDto } from '../dto/tunnel.dto'
 import { UserService } from '../../user/user.service'
+import { Context } from '../../common/context/context'
+import { PlatformReason } from '../../common/context/platform-reason.enum'
+import { beginBoxOperation } from '../utils/box-operation.util'
 
 const INBOUND_CACHE_TTL_SECONDS = 3
 // Sentinel for "no such box", distinct from both modes.
@@ -168,20 +173,36 @@ export class PreviewController {
   async ensureReady(@Param('boxId') boxId: string, @Req() request?: object): Promise<void> {
     const timing = requestTiming(request)
     const box = await this.boxService.findOne(boxId)
+    const refuse = (error: HttpException): never => {
+      beginBoxOperation({
+        kind: 'resume',
+        organizationId: box.organizationId,
+        ctx: Context.platform(PlatformReason.AUTO_RESUME),
+        scope: 'proxy_api',
+        boxId,
+        timing,
+      })({ outcome: 'exception', error })
+      throw error
+    }
     const organization = await this.organizationService.findOne(box.organizationId)
     if (!organization) {
-      throw new NotFoundException(`Box with ID ${boxId} not found`)
+      return refuse(
+        new InternalServerErrorException({
+          message: `Organization for Box ${boxId} not found`,
+          code: 'internal',
+          boxId,
+        }),
+      )
     }
+
+    const refusal = boxResumeRefusal(box)
+    if (refusal) refuse(refusal)
 
     if (!box.autoResume) {
       // A box paused for a snapshot is STARTED and meant to stay so: the proxy
       // keeps polling until it thaws. Auto-resume boxes go on below.
       if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) return
-      throw new ConflictException(`Box ${boxId} has auto-resume disabled`)
-    }
-    // Refuse at once a state (archived, resizing, ...) that never reaches STARTED.
-    if (box.state !== BoxState.STARTED && !AUTO_RESUMABLE_STATES.includes(box.state)) {
-      throw new BadRequestException(`Box ${boxId} cannot be resumed (state: ${box.state})`)
+      refuse(new ConflictException({ message: `Box ${boxId} has auto-resume disabled`, code: 'invalid_state', boxId }))
     }
 
     const replacement =

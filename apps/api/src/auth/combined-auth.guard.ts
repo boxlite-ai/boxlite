@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
+import { HttpException, HttpStatus, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
 import { AuthGuard } from '@nestjs/passport'
-import { ReferralRegistrationException } from '../exceptions/referral-registration.exception'
 import { MCP_DELEGATION_STRATEGY } from './mcp-delegation'
 
 /**
@@ -18,7 +17,8 @@ import { MCP_DELEGATION_STRATEGY } from './mcp-delegation'
  * fails through to the token strategies for everything else.
  *
  * `handleRequest` is invoked once — either when a strategy succeeds or when all strategies fail.
- * It preserves referral rejections and the local-registration requirement; other failures become a generic 401.
+ * A strategy's processing errors reach the exception filter. Credential refusals
+ * share a generic 401.
  *
  * The generic reply is deliberate: a caller must not learn which strategy rejected it or why,
  * so a wrong key and an unknown key are indistinguishable.
@@ -27,16 +27,18 @@ import { MCP_DELEGATION_STRATEGY } from './mcp-delegation'
 export class CombinedAuthGuard extends AuthGuard([MCP_DELEGATION_STRATEGY, 'api-key', 'jwt']) {
   private readonly logger = new Logger(CombinedAuthGuard.name)
 
-  handleRequest(err: any, user: any) {
-    if (
-      err instanceof ReferralRegistrationException ||
-      (err instanceof ForbiddenException && (err.getResponse() as { code?: string }).code === 'registration_required')
-    ) {
-      throw err
-    }
+  handleRequest(err: any, user: any, info?: unknown) {
+    if (err && !(err instanceof UnauthorizedException)) throw err
+    // passport-jwt fails its strategy with whatever the JWKS provider hands back,
+    // so a strategy's own HTTP answer arrives here among the failures.
+    const failures = Array.isArray(info) ? info : [info]
+    const answer = failures.find(
+      (failure) => failure instanceof HttpException && failure.getStatus() !== HttpStatus.UNAUTHORIZED,
+    )
+    if (answer) throw answer
     if (err || !user) {
       this.logger.debug('Authentication failed', { err, user })
-      throw new UnauthorizedException('Invalid credentials')
+      throw new UnauthorizedException({ message: 'Invalid credentials', code: 'unauthenticated' })
     }
 
     return user

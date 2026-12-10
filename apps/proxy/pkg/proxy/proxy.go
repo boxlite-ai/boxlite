@@ -6,7 +6,6 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -102,11 +101,11 @@ func StartProxy(ctx context.Context, config *config.Config) error {
 		if err != nil {
 			return err
 		}
-		proxy.boxInboundCache, err = common_cache.NewRedisCache[bool](config.Redis, "proxy:box-inbound:")
+		proxy.boxInboundCache, err = common_cache.NewRedisCache[bool](config.Redis, "proxy:box-inbound-mode:")
 		if err != nil {
 			return err
 		}
-		proxy.boxAuthKeyValidCache, err = common_cache.NewRedisCache[bool](config.Redis, "proxy:box-auth-key-valid:")
+		proxy.boxAuthKeyValidCache, err = common_cache.NewRedisCache[bool](config.Redis, "proxy:box-unauthenticated:")
 		if err != nil {
 			return err
 		}
@@ -157,6 +156,7 @@ func StartProxy(ctx context.Context, config *config.Config) error {
 		return common_errors.ErrorResponse{
 			StatusCode: http.StatusInternalServerError,
 			Message:    err.Error(),
+			Code:       "internal",
 		}
 	}))
 
@@ -261,7 +261,11 @@ func (p *Proxy) handleHTTP(ctx *gin.Context) {
 			hostname := bareHost(ctx.Request.Host)
 			healthProbe := ctx.Request.Method == http.MethodGet && ctx.Request.URL.Path == "/health" && net.ParseIP(hostname) != nil
 			if hostname != bareHost(p.config.ProxyDomain) && !healthProbe {
-				ctx.Error(common_errors.NewNotFoundError(errors.New("not found")))
+				if hostname == p.appDomain() || net.ParseIP(hostname) != nil {
+					ctx.Error(proxyFailure(http.StatusNotFound, "not found"))
+					return
+				}
+				ctx.Error(proxyFailure(http.StatusBadRequest, err.Error()))
 				return
 			}
 			switch ctx.Request.Method {
@@ -281,7 +285,7 @@ func (p *Proxy) handleHTTP(ctx *gin.Context) {
 				}
 			}
 
-			ctx.Error(common_errors.NewNotFoundError(errors.New("not found")))
+			ctx.Error(proxyFailure(http.StatusNotFound, "not found"))
 			return
 		}
 		if ctx.Request.Method == http.MethodGet && ctx.Request.URL.Path == loginCallbackPath {

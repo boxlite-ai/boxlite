@@ -36,6 +36,7 @@ func NewErrorMiddleware(defaultErrorHandler func(ctx *gin.Context, err error) Er
 					StatusCode: e.StatusCode,
 					Message:    e.Message,
 					Code:       e.Code,
+					BoxID:      e.BoxID,
 					Timestamp:  time.Now(),
 					Path:       ctx.Request.URL.Path,
 					Method:     ctx.Request.Method,
@@ -193,7 +194,10 @@ func Recovery() gin.HandlerFunc {
 					return
 				}
 
-				ctx.AbortWithStatus(http.StatusInternalServerError)
+				ctx.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+					"message": "An unexpected error occurred.",
+					"code":    "internal",
+				})
 			}
 		}()
 		ctx.Next()

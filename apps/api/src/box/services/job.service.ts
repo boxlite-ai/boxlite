@@ -4,7 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common'
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
@@ -763,7 +770,11 @@ export class JobService implements OnModuleDestroy {
           await this.updateJobStatus(
             job.id,
             JobStatus.FAILED,
-            `Job timed out - no update received for ${DEFAULT_STALE_TIMEOUT_MINUTES} minutes`,
+            JSON.stringify({
+              errorReason: `Job timed out - no update received for ${DEFAULT_STALE_TIMEOUT_MINUTES} minutes`,
+              recoverable: false,
+              code: 'engine_unavailable',
+            }),
           )
 
           this.logger.warn(

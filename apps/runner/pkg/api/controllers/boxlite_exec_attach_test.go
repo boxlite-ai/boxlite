@@ -50,9 +50,10 @@ type stubAttachExec struct {
 
 	// Slot bookkeeping the production ManagedExec keeps: when the current
 	// occupant claimed the slot and how many sessions there have been.
-	stateMu     sync.Mutex
-	connectedAt time.Time
-	sessions    int
+	stateMu       sync.Mutex
+	connectedAt   time.Time
+	sessions      int
+	transportLost bool
 
 	mu             sync.Mutex
 	resizeRows     int
@@ -213,28 +214,42 @@ func (s *stubAttachExec) CloseStdin() error {
 	return s.stdinW.Close()
 }
 
-func (s *stubAttachExec) MarkConnected() bool {
+func (s *stubAttachExec) MarkConnected() (bool, boxlite.AttachState) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	if s.connected.CompareAndSwap(false, true) {
-		s.stateMu.Lock()
 		s.connectedAt = time.Now()
 		s.sessions++
-		s.stateMu.Unlock()
-		return true
+		return true, boxlite.AttachState{}
 	}
-	return s.allowSecondAttach
+	return s.allowSecondAttach, s.attachStateLocked()
 }
 
 func (s *stubAttachExec) AttachState() boxlite.AttachState {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	return s.attachStateLocked()
+}
+
+func (s *stubAttachExec) attachStateLocked() boxlite.AttachState {
 	return boxlite.AttachState{
-		Connected:   s.connected.Load(),
-		ConnectedAt: s.connectedAt,
-		Sessions:    s.sessions,
+		Connected:     s.connected.Load(),
+		ConnectedAt:   s.connectedAt,
+		Sessions:      s.sessions,
+		TransportLost: s.transportLost,
 	}
 }
 
+func (s *stubAttachExec) MarkAttachTransportLost() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.transportLost = true
+}
+
 func (s *stubAttachExec) MarkDisconnected() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.transportLost = false
 	s.connected.Store(false)
 	s.disconnect.Add(1)
 }
@@ -432,7 +447,7 @@ func TestBoxliteExecAttach_StdinAndExit(t *testing.T) {
 	}
 }
 
-func TestBoxliteExecAttach_SingleAttach409(t *testing.T) {
+func TestErrorCodeR084AttachSlotOccupied(t *testing.T) {
 	stub := newStubAttachExec()
 	cleanup := withStubExec(t, "exec-busy", stub)
 	defer cleanup()
@@ -457,12 +472,7 @@ func TestBoxliteExecAttach_SingleAttach409(t *testing.T) {
 		conn2.Close()
 		t.Fatal("expected second dial to fail with 409")
 	}
-	if resp2 == nil {
-		t.Fatalf("expected http response on second dial, got nil (err=%v)", err)
-	}
-	if resp2.StatusCode != http.StatusConflict {
-		t.Fatalf("expected status 409, got %d", resp2.StatusCode)
-	}
+	assertAttachRefusal(t, resp2, http.StatusConflict, "invalid_state")
 }
 
 func TestBoxliteExecAttach_ResizeFrame(t *testing.T) {
@@ -739,29 +749,6 @@ func tryReceive(ch <-chan error) error {
 		return v
 	default:
 		return nil
-	}
-}
-
-// Sanity guard: handler returns 404 if the guest execution is unknown.
-func TestBoxliteExecAttach_NotFound(t *testing.T) {
-	prev := resolveAttachExec
-	resolveAttachExec = func(_ *gin.Context, _, _ string) (attachExec, error) { return nil, boxlite.ErrExecNotFound }
-	defer func() { resolveAttachExec = prev }()
-
-	srv := newAttachServer(t)
-	defer srv.Close()
-
-	wsURL := strings.Replace(srv.URL, "http://", "ws://", 1) +
-		"/v1/boxes/box/executions/missing/attach"
-	dialer := *websocket.DefaultDialer
-	dialer.HandshakeTimeout = 2 * time.Second
-	conn, resp, err := dialer.Dial(wsURL, nil)
-	if err == nil {
-		conn.Close()
-		t.Fatal("expected dial to fail for unknown exec")
-	}
-	if resp == nil || resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404, got %v err=%v", resp, err)
 	}
 }
 

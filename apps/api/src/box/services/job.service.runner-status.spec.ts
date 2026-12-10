@@ -333,9 +333,7 @@ describe('JobService.updateRunnerJobStatus', () => {
     const inProgressRow = { ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS, version: 2 }
     const completedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 3 }
     const { jobRepository, jobStateHandlerService, service } = makeService([], null)
-    jobRepository.query
-      .mockResolvedValueOnce([[inProgressRow], 1])
-      .mockResolvedValueOnce([[completedRow], 1])
+    jobRepository.query.mockResolvedValueOnce([[inProgressRow], 1]).mockResolvedValueOnce([[completedRow], 1])
 
     const [first, second] = await Promise.all([
       updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS),

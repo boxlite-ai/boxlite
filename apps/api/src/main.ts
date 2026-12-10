@@ -46,7 +46,7 @@ import { servedOperations } from './mcp/mcp-routes'
 import { CiListenerService } from './ci/ci-listener.service'
 import { RequestReplayInterceptor } from './boxlite-rest/request-replay.interceptor'
 import { RequestReplayPolicy } from './boxlite-rest/request-replay-policy'
-import { ReplayValidationPipe } from './common/replay-validation.pipe'
+import { BoxRequestValidationPipe } from './boxlite-rest/box-request-validation.pipe'
 import { captureRequestTiming } from './common/utils/request-timing.util'
 import { CloudAppService } from './cloud-app/cloud-app.service'
 import { CloudAppWebsocket } from './cloud-app/cloud-app-websocket'
@@ -138,7 +138,7 @@ async function bootstrap() {
   app.useGlobalInterceptors(app.get(AuditInterceptor))
   app.useGlobalInterceptors(app.get(RequestReplayInterceptor))
   app.useGlobalPipes(
-    new ReplayValidationPipe({
+    new BoxRequestValidationPipe({
       transform: true,
     }),
   )
@@ -291,7 +291,7 @@ async function bootstrap() {
         // Handled by NotificationGateway's socket.io upgrade listener.
         return
       }
-      socket.destroy()
+      void wsProxy.upgrade(req, socket, head)
     })
     await app.get(CiListenerService).start()
   } else {

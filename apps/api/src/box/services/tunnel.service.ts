@@ -107,7 +107,9 @@ export class TunnelService {
 
   async consumeHandoff(ticket: string): Promise<string> {
     const grant = await this.redis.getdel(`tunnel-handoff:${this.hash(ticket)}`)
-    if (!grant) throw new ForbiddenException('Invalid or expired login handoff')
+    if (!grant) {
+      throw new ForbiddenException({ message: 'Invalid or expired login handoff', code: 'unauthenticated' })
+    }
     return grant
   }
 

@@ -8,6 +8,9 @@ import { billingAdmission } from './billing-admission'
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
 import {
+  BadGatewayException,
+  BadRequestException,
+  InternalServerErrorException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -32,7 +35,7 @@ import { BoxPublicStatus, publicBoxStatus } from '../utils/box-public-status'
 import { reportedBoxState } from '../utils/box-state.util'
 import { boxExecSnapshotConfig } from '../../config/configuration'
 import { Box } from '../entities/box.entity'
-import { persistWithGeneratedBoxName } from '../utils/box-name-generator'
+import { isBoxNameConflict, persistWithGeneratedBoxName } from '../utils/box-name-generator'
 import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { boxVolumeForDispatch } from '../utils/box-volume.util'
 import { isFilestoreVolume } from '../entities/volume.entity'
@@ -41,10 +44,15 @@ import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
-import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/checkpoint-deletion'
+import {
+  CHECKPOINT_CANCELLED_FOR_DELETION,
+  chargedNativeTombstone,
+  pendingDeletionTarget,
+} from '../constants/checkpoint-deletion'
 import { GetRunnerParams, RunnerService } from './runner.service'
 import { BoxExitCodeService } from './box-exit-code.service'
 import { BoxError } from '../../exceptions/box-error.exception'
+import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -131,6 +139,7 @@ import {
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
+import { failureCodeOf } from '../utils/sanitize-error.util'
 import {
   AUTO_DELETE_DISABLED,
   AUTO_STOP_DISABLED,
@@ -169,6 +178,12 @@ export type BoxCreationOptions = {
 
 export type ProxyAdmission = (box: Box, boxId: string) => void
 
+function invalidSecretConfig(secret: BoxSecret, message: string) {
+  return secret.secretId
+    ? new BadGatewayException({ message, code: 'upstream_unavailable' })
+    : new BadRequestException({ message, code: 'invalid_argument' })
+}
+
 export function validateSecrets(secrets: BoxSecret[] | undefined): void {
   const forbidden = new Set([
     'host',
@@ -193,32 +208,38 @@ export function validateSecrets(secrets: BoxSecret[] | undefined): void {
 
   for (const secret of secrets ?? []) {
     if (!secret.hosts?.length || secret.hosts.some((host) => !host)) {
-      throw new BadRequestError(`Secret ${secret.name} must list non-empty hosts`)
+      throw invalidSecretConfig(secret, `Secret ${secret.name} must list non-empty hosts`)
     }
     const headers = secret.headers
     if (!headers || typeof headers !== 'object' || Array.isArray(headers) || Object.keys(headers).length === 0) {
-      throw new BadRequestError(`secret ${JSON.stringify(secret.name)} has no headers; recreate the box with headers`)
+      throw invalidSecretConfig(
+        secret,
+        `secret ${JSON.stringify(secret.name)} has no headers; recreate the box with headers`,
+      )
     }
     if (!secret.secretId && (typeof secret.value !== 'string' || controls.test(secret.value))) {
-      throw new BadRequestError(`Secret ${secret.name} has an invalid header value`)
+      throw invalidSecretConfig(secret, `Secret ${secret.name} has an invalid header value`)
     }
     const ownHeaders = new Set<string>()
     const hosts = new Set(secret.hosts.map((value) => value.toLowerCase()))
     for (const [header, template] of Object.entries(headers)) {
       const normalizedHeader = header.toLowerCase()
       if (!token.test(header) || forbidden.has(normalizedHeader) || ownHeaders.has(normalizedHeader)) {
-        throw new BadRequestError(`Secret ${secret.name} has an invalid or duplicate header name`)
+        throw invalidSecretConfig(secret, `Secret ${secret.name} has an invalid or duplicate header name`)
       }
       ownHeaders.add(normalizedHeader)
       // Check template and value separately: braces in the value are literal,
       // and rendering cannot introduce a control byte absent from both inputs.
       if (typeof template !== 'string' || !/^[^{}]*\{value\}[^{}]*$/.test(template) || controls.test(template)) {
-        throw new BadRequestError(`Secret ${secret.name} has an invalid header template`)
+        throw invalidSecretConfig(secret, `Secret ${secret.name} has an invalid header template`)
       }
       for (const host of hosts) {
         const key = `${host}\0${normalizedHeader}`
         if (seen.has(key)) {
-          throw new BadRequestError(`Conflicting secrets on host ${host} for header ${header}`)
+          throw new BadRequestException({
+            message: `Conflicting secrets on host ${host} for header ${header}`,
+            code: 'invalid_argument',
+          })
         }
         seen.add(key)
       }
@@ -302,9 +323,29 @@ export class BoxService {
     return persist(runner)
   }
 
+  // The cause recorded with the failure decides between a 4xx, a 503 and a 500.
   private assertBoxNotErrored(box: Box): void {
     if (box.state === BoxState.ERROR) {
-      throw new BoxError('Box is in an errored state')
+      throw new BoxReadinessError(box, box.id)
+    }
+  }
+
+  /** A Box stays while the deletion it waits for is retried: one that failed, or one that cancelled a checkpoint. */
+  private deletionPending(box: Box): boolean {
+    return box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED
+  }
+
+  private assertDeletionNotFailed(box: Box): void {
+    if (!this.deletionPending(box)) return
+    if (box.errorReason === CHECKPOINT_CANCELLED_FOR_DELETION) {
+      throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
+    }
+    throw new BoxReadinessError(box, box.id, 'Box deletion failed')
+  }
+
+  private assertLifecycleStatesValid(box: Box): void {
+    if (!Object.values(BoxState).includes(box.state) || !Object.values(BoxDesiredState).includes(box.desiredState)) {
+      throw new InternalServerErrorException({ message: 'Box has an invalid stored lifecycle state', code: 'internal' })
     }
   }
 
@@ -363,7 +404,7 @@ export class BoxService {
     const admissionPromise = Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
-    const limitsPromise = this.organizationBoxLimits.resolve(organization)
+    const limitsPromise = this.organizationBoxLimits.resolve(organization, { forCreation: true })
     const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
       nestedPromise,
@@ -621,13 +662,23 @@ export class BoxService {
       if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
       return this.toBoxDto(insertedBox)
     } catch (error) {
-      if (error.code === 'BS001') throw new ConflictException('Referenced secret is being deleted or has been deleted')
+      if (error.code === 'BS001') {
+        throw new ConflictException({
+          message: 'Referenced secret is being deleted or has been deleted',
+          code: 'invalid_state',
+        })
+      }
+      if (createBoxDto.name && isBoxNameConflict(error)) {
+        throw new ConflictException({
+          message: `Box with name ${createBoxDto.name} already exists`,
+          code: 'already_exists',
+        })
+      }
       if (error.code === '23505') {
-        throw new ConflictException(
-          createBoxDto.name
-            ? `Box with name ${createBoxDto.name} already exists`
-            : 'Could not allocate a unique box name, please retry',
-        )
+        throw new ServiceUnavailableException({
+          message: 'Could not allocate a unique box name, please retry',
+          code: 'upstream_unavailable',
+        })
       }
 
       throw error
@@ -669,7 +720,7 @@ export class BoxService {
     }
 
     if (!warmPoolBox.runnerId) {
-      throw new BoxError('Runner not found for warm pool box')
+      throw new InternalServerErrorException({ message: 'Runner not found for warm pool box', code: 'internal' })
     }
 
     // Resolve the name at persist time. A caller-provided name updates in one
@@ -1045,9 +1096,10 @@ export class BoxService {
       })
     }
 
-    if (!box || (!returnDestroyed && box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED)) {
-      throw new NotFoundException(`Box with ID or name ${boxIdOrName} not found`)
+    if (!box) {
+      throw new NotFoundException({ message: `Box with ID or name ${boxIdOrName} not found`, code: 'not_found' })
     }
+    if (!returnDestroyed) this.assertDeletionNotFailed(box)
 
     return box
   }
@@ -1060,9 +1112,10 @@ export class BoxService {
       },
     })
 
-    if (!box || (!returnDestroyed && box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED)) {
-      throw new NotFoundException(`Box with ID ${boxId} not found`)
+    if (!box) {
+      throw new NotFoundException({ message: `Box with ID ${boxId} not found`, code: 'not_found' })
     }
+    if (!returnDestroyed) this.assertDeletionNotFailed(box)
 
     return box
   }
@@ -1157,8 +1210,10 @@ export class BoxService {
   ) {
     if (lookup === 'id-or-name') return this.findOneByIdOrName(id, organizationId, undefined, lockTimeoutMs)
     const box = await this.findOne(id, true)
-    if (!organizationId || box.organizationId !== organizationId || box.state === BoxState.DESTROYED)
-      throw new NotFoundException(`Box with ID ${id} not found`)
+    if (!organizationId || box.organizationId !== organizationId || box.state === BoxState.DESTROYED) {
+      throw new NotFoundException({ message: `Box with ID ${id} not found`, code: 'not_found' })
+    }
+    this.assertDeletionNotFailed(box)
     return box
   }
 
@@ -1173,13 +1228,17 @@ export class BoxService {
       selected.id,
       selected.organizationId,
     )
+    if (box.state === BoxState.DESTROYED) {
+      throw new NotFoundException({ message: `Box with ID ${selected.id} not found`, code: 'not_found' })
+    }
+    this.assertDeletionNotFailed(box)
 
     const waitingFilestoreRestart =
       box.state === BoxState.STOPPED &&
       box.desiredState === BoxDesiredState.STARTED &&
       box.volumes?.some((volume) => volume.filestore)
     if (box.pending && !checkpointState?.activeJobId && !waitingFilestoreRestart) {
-      throw new BoxError('Box state change in progress')
+      throw new ConflictException({ message: 'Box state change in progress', code: 'invalid_state' })
     }
 
     const updatedBox = checkpointState?.activeJobId
@@ -1204,15 +1263,15 @@ export class BoxService {
     ctx: Context,
     options?: { idOnly?: boolean; checkBillingAdmission?: () => void },
   ): Promise<Box> {
-    const box = options?.idOnly
-      ? await this.findOne(boxIdOrName)
-      : await this.findOneByIdOrName(boxIdOrName, organization.id)
-    if (box.organizationId !== organization.id) throw new NotFoundException('Box not found')
+    const box = await this.lifecycleBox(boxIdOrName, organization.id, options?.idOnly ? 'id' : 'id-or-name')
 
     const region = await this.regionService.findOne(box.region)
     if (!region) {
-      throw new NotFoundException(`Region with ID ${box.region} not found`)
+      this.logger.error(`Region ${box.region} for Box ${box.id} not found`)
+      throw new InternalServerErrorException({ message: 'Box region not found', code: 'internal' })
     }
+
+    this.assertLifecycleStatesValid(box)
 
     if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) {
       return box
@@ -1221,15 +1280,15 @@ export class BoxService {
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
-      throw new BoxError('State change in progress')
+      throw new ConflictException({ message: 'State change in progress', code: 'invalid_state' })
     }
 
     if (box.state !== BoxState.STOPPED) {
-      throw new BoxError('Box is not in valid state')
+      throw new ConflictException({ message: 'Box is not in valid state', code: 'invalid_state' })
     }
 
     if (box.pending) {
-      throw new BoxError('Box state change in progress')
+      throw new ConflictException({ message: 'Box state change in progress', code: 'invalid_state' })
     }
 
     this.organizationService.assertOrganizationIsNotSuspended(organization)
@@ -1303,18 +1362,19 @@ export class BoxService {
   ): Promise<Box> {
     const box = await this.lifecycleBox(boxIdOrName, organizationId, lookup, ctx.lockTimeoutMs)
 
+    this.assertLifecycleStatesValid(box)
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
-      throw new BoxError('State change in progress')
+      throw new ConflictException({ message: 'State change in progress', code: 'invalid_state' })
     }
 
     if (box.state !== BoxState.STARTED) {
-      throw new BoxError('Box is not started')
+      throw new ConflictException({ message: 'Box is not started', code: 'invalid_state' })
     }
 
     if (box.pending) {
-      throw new BoxError('Box state change in progress')
+      throw new ConflictException({ message: 'Box state change in progress', code: 'invalid_state' })
     }
 
     const updateData: Partial<Box> = {
@@ -1396,6 +1456,7 @@ export class BoxService {
       state: BoxState.STOPPED,
       desiredState: BoxDesiredState.STOPPED,
       errorReason: null,
+      failureCode: null,
       recoverable: false,
     }
 
@@ -1572,7 +1633,8 @@ export class BoxService {
       const defaultRegionId = organization.defaultRegionId || this.configService.getOrThrow('defaultRegion.id')
       const region = await this.regionService.findOne(defaultRegionId)
       if (!region) {
-        throw new NotFoundException('Default region not found')
+        this.logger.error(`Default Region ${defaultRegionId} for organization ${organization.id} not found`)
+        throw new InternalServerErrorException({ message: 'Default region not found', code: 'internal' })
       }
       return region
     }
@@ -1794,9 +1856,16 @@ export class BoxService {
       // The runner's words, which can name the registry proxy ref it pulled.
       updateData.errorReason = withoutRegistryProxy(errorReason)
       if (newState === BoxState.ERROR) {
-        updateData.errorReason = await this.imagePullFailureService.reasonFor(box, updateData.errorReason)
+        const reported = updateData.errorReason
+        const reason = await this.imagePullFailureService.reasonFor(box, reported)
+        updateData.errorReason = reason
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ recoverable }, Boolean(reason) && reason !== reported) ?? null
       }
+    } else if (newState === BoxState.ERROR) {
+      // A report that names no cause leaves none behind: the previous reason and cause belong to an earlier failure.
+      updateData.errorReason = null
+      updateData.failureCode = null
     }
 
     //  we need to update the desired state to match the new state

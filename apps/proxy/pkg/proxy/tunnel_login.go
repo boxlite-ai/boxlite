@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"time"
 
+	common_errors "github.com/boxlite-ai/common-go/pkg/errors"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/oauth2"
@@ -54,20 +56,20 @@ func setLoginCookie(writer http.ResponseWriter, name, value string, maxAge int) 
 func (p *Proxy) getAuthUrl(ctx *gin.Context, boxID string) (string, error) {
 	port, _, baseHost, err := p.parseHost(ctx.Request.Host)
 	if err != nil {
-		return "", err
+		return "", proxyFailure(http.StatusBadRequest, err.Error())
 	}
 	grant, accessErr := p.tunnelAccess(ctx.Request.Context(), boxID, port, nil)
 	if accessErr != nil {
-		return "", accessErr
+		return "", proxyFailure(accessErr.status, accessErr.message)
 	}
 	nonce, err := GenerateRandomState()
 	if err != nil {
-		return "", err
+		return "", proxyFailure(http.StatusInternalServerError, "cannot start login")
 	}
 	state := loginState{Grant: grant.tunnelGrant, ReturnTo: p.config.ProxyProtocol + "://" + ctx.Request.Host + ctx.Request.URL.RequestURI(), NonceHash: loginDigest(nonce), IssuedAt: time.Now().Unix()}
 	value, err := p.sessionCodec().Encode("boxlite-login-state", state)
 	if err != nil {
-		return "", err
+		return "", proxyFailure(http.StatusInternalServerError, "cannot start login")
 	}
 	setLoginCookie(ctx.Writer, loginCookie, nonce, 300)
 	return p.config.ProxyProtocol + "://" + baseHost + "/login?state=" + url.QueryEscape(value), nil
@@ -93,26 +95,26 @@ func (p *Proxy) readLoginState(value, callbackHost string) (*loginState, error) 
 }
 
 func (p *Proxy) StartTunnelLogin(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
+	ctx.Header("Referrer-Policy", "no-referrer")
 	stateValue := ctx.Query("state")
 	if _, err := p.readLoginState(stateValue, ctx.Request.Host); err != nil {
-		ctx.String(400, "invalid login state")
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadRequest, "invalid login state"))
 		return
 	}
 	_, endpoint, err := p.getOidcEndpoint(ctx.Request.Context())
 	if err != nil {
-		ctx.String(502, "login provider unavailable")
+		common_errors.WriteError(ctx.Writer, dependencyFailure(err, http.StatusBadGateway, "login provider unavailable"))
 		return
 	}
 	verifier := oauth2.GenerateVerifier()
 	value, err := p.sessionCodec().Encode(oidcCookie, oidcBrowserState{StateHash: loginDigest(stateValue), Verifier: verifier, IssuedAt: time.Now().Unix()})
 	if err != nil {
-		ctx.String(500, "cannot start login")
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusInternalServerError, "cannot start login"))
 		return
 	}
 	setLoginCookie(ctx.Writer, oidcCookie, value, 300)
 	config := p.loginOAuthConfig(ctx.Request.Host, endpoint)
-	ctx.Header("Cache-Control", "no-store")
-	ctx.Header("Referrer-Policy", "no-referrer")
 	ctx.Redirect(http.StatusFound, config.AuthCodeURL(stateValue, oauth2.SetAuthURLParam("audience", p.config.Oidc.Audience), oauth2.S256ChallengeOption(verifier)))
 }
 
@@ -127,25 +129,30 @@ func (p *Proxy) AuthCallback(ctx *gin.Context) {
 	stateValue := ctx.Query("state")
 	state, err := p.readLoginState(stateValue, ctx.Request.Host)
 	if err != nil || ctx.Query("code") == "" || ctx.Query("error") != "" {
-		ctx.String(400, "invalid login callback")
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadRequest, "invalid login callback"))
 		return
 	}
 	cookie, err := ctx.Cookie(oidcCookie)
 	var browser oidcBrowserState
 	if err != nil || p.sessionCodec().Decode(oidcCookie, cookie, &browser) != nil || browser.StateHash != loginDigest(stateValue) || time.Now().Unix()-browser.IssuedAt > 300 {
-		ctx.String(401, "login browser state mismatch")
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusUnauthorized, "login browser state mismatch"))
 		return
 	}
 	setLoginCookie(ctx.Writer, oidcCookie, "", -1)
 	authCtx, endpoint, err := p.getOidcEndpoint(ctx.Request.Context())
 	if err != nil {
-		ctx.String(502, "login provider unavailable")
+		common_errors.WriteError(ctx.Writer, dependencyFailure(err, http.StatusBadGateway, "login provider unavailable"))
 		return
 	}
 	config := p.loginOAuthConfig(ctx.Request.Host, endpoint)
 	token, err := config.Exchange(authCtx, ctx.Query("code"), oauth2.VerifierOption(browser.Verifier))
 	if err != nil {
-		ctx.String(401, "login code rejected")
+		var rejected *oauth2.RetrieveError
+		if errors.As(err, &rejected) && rejected.ErrorCode == "invalid_grant" && rejected.Response.StatusCode < 500 {
+			common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusUnauthorized, "login code rejected"))
+		} else {
+			common_errors.WriteError(ctx.Writer, dependencyFailure(err, http.StatusBadGateway, "login provider unavailable"))
+		}
 		return
 	}
 	var identity struct {
@@ -153,20 +160,28 @@ func (p *Proxy) AuthCallback(ctx *gin.Context) {
 		UserID string      `json:"userId"`
 	}
 	path := "preview/" + url.PathEscape(state.Grant.BoxID) + "/tunnels/" + strconv.Itoa(int(state.Grant.Port)) + "/session"
-	if p.loginAPI(ctx.Request.Context(), http.MethodGet, path, nil, token.AccessToken, &identity) != nil || identity.Grant != state.Grant || identity.UserID == "" {
-		ctx.String(403, "tunnel access denied")
+	if failure := p.loginAPI(ctx.Request.Context(), http.MethodGet, path, nil, token.AccessToken, &identity); failure != nil {
+		common_errors.WriteError(ctx.Writer, failure)
+		return
+	}
+	if identity.Grant != state.Grant || identity.UserID == "" {
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadGateway, "invalid tunnel session response"))
 		return
 	}
 	encoded, err := p.sessionCodec().Encode("boxlite-login-handoff", loginHandoff{State: *state, UserID: identity.UserID})
 	if err != nil {
-		ctx.String(500, "cannot finish login")
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusInternalServerError, "cannot finish login"))
 		return
 	}
 	var result struct {
 		Ticket string `json:"ticket"`
 	}
-	if p.loginAPI(ctx.Request.Context(), http.MethodPost, "preview/tunnel-handoff", map[string]string{"grant": encoded}, "", &result) != nil || result.Ticket == "" {
-		ctx.String(502, "login handoff unavailable")
+	if failure := p.loginAPI(ctx.Request.Context(), http.MethodPost, "preview/tunnel-handoff", map[string]string{"grant": encoded}, "", &result); failure != nil {
+		common_errors.WriteError(ctx.Writer, failure)
+		return
+	}
+	if result.Ticket == "" {
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadGateway, "login handoff unavailable"))
 		return
 	}
 	target, _ := url.Parse(state.ReturnTo)
@@ -186,54 +201,60 @@ func (p *Proxy) FinishTunnelLogin(ctx *gin.Context) {
 	var result struct {
 		Grant string `json:"grant"`
 	}
-	if ticket == "" || p.loginAPI(ctx.Request.Context(), http.MethodPost, "preview/tunnel-handoff", map[string]string{"ticket": ticket}, "", &result) != nil {
-		ctx.String(401, "invalid or expired login handoff")
+	if ticket == "" {
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusUnauthorized, "invalid or expired login handoff"))
+		return
+	}
+	if failure := p.loginAPI(ctx.Request.Context(), http.MethodPost, "preview/tunnel-handoff", map[string]string{"ticket": ticket}, "", &result); failure != nil {
+		common_errors.WriteError(ctx.Writer, failure)
 		return
 	}
 	var handoff loginHandoff
 	if p.sessionCodec().Decode("boxlite-login-handoff", result.Grant, &handoff) != nil {
-		ctx.String(401, "invalid login handoff")
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadGateway, "invalid login handoff"))
 		return
 	}
 	nonce, err := ctx.Cookie(loginCookie)
 	target, parseErr := url.Parse(handoff.State.ReturnTo)
 	if err != nil || parseErr != nil || target.Host != ctx.Request.Host || target.Scheme != p.config.ProxyProtocol || loginDigest(nonce) != handoff.State.NonceHash {
-		ctx.String(401, "login destination mismatch")
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusUnauthorized, "login destination mismatch"))
 		return
 	}
 	grant, accessErr := p.tunnelAccess(ctx.Request.Context(), handoff.State.Grant.BoxID, handoff.State.Grant.Port, nil, handoff.UserID)
-	if accessErr != nil || grant.tunnelGrant != handoff.State.Grant {
-		ctx.String(403, "tunnel access changed")
+	if accessErr != nil {
+		common_errors.WriteError(ctx.Writer, proxyFailure(accessErr.status, accessErr.message))
+		return
+	}
+	if grant.tunnelGrant != handoff.State.Grant {
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusForbidden, "tunnel access changed"))
 		return
 	}
 	if p.issueTunnelSession(ctx.Writer, &grant.tunnelGrant, time.Now(), handoff.UserID) != nil {
-		ctx.String(500, "cannot create tunnel session")
+		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusInternalServerError, "cannot create tunnel session"))
 		return
 	}
 	setLoginCookie(ctx.Writer, loginCookie, "", -1)
 	ctx.Redirect(http.StatusSeeOther, target.String())
 }
 
-func (p *Proxy) loginAPI(ctx context.Context, method, path string, body any, bearer string, result any) error {
+func (p *Proxy) loginAPI(ctx context.Context, method, path string, body map[string]string, bearer string, result any) *common_errors.CustomError {
+	const unavailable = "login API unavailable"
 	cfg := p.apiclient.GetConfig()
 	endpoint, err := url.JoinPath(cfg.Servers[0].URL, path)
 	if err != nil {
-		return err
+		return proxyFailure(http.StatusBadGateway, unavailable)
 	}
 	// A nil body is sent as no body: the API's strict JSON parser rejects `null`.
 	var payload io.Reader
 	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
+		encoded, _ := json.Marshal(body)
 		payload = bytes.NewReader(encoded)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, method, endpoint, payload)
 	if err != nil {
-		return err
+		return proxyFailure(http.StatusBadGateway, unavailable)
 	}
 	authorization := cfg.DefaultHeader["Authorization"]
 	if bearer != "" {
@@ -249,13 +270,25 @@ func (p *Proxy) loginAPI(ctx context.Context, method, path string, body any, bea
 	}
 	response, err := client.Do(r)
 	if err != nil {
-		return err
+		return dependencyFailure(err, http.StatusBadGateway, unavailable)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		return fmt.Errorf("login API returned %d", response.StatusCode)
+	if response.StatusCode != http.StatusOK {
+		if bearer != "" {
+			switch response.StatusCode {
+			case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+				return proxyFailure(response.StatusCode, "tunnel access denied")
+			}
+		}
+		if body["ticket"] != "" && response.StatusCode == http.StatusForbidden && readAPIError(response).Code == "unauthenticated" {
+			return proxyFailure(http.StatusUnauthorized, "invalid or expired login handoff")
+		}
+		return proxyFailure(http.StatusBadGateway, unavailable)
 	}
-	return json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(result)
+	if err := json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(result); err != nil {
+		return dependencyFailure(err, http.StatusBadGateway, unavailable)
+	}
+	return nil
 }
 
 type loginHandoffKey struct{}

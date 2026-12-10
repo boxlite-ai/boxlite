@@ -224,8 +224,8 @@ describe('SecretServerClient HTTP boundary', () => {
       await expect(
         client(url).resolveForBox('org-a', [{ secret: 'first' }, { secret: 'second' }]),
       ).rejects.toMatchObject({
-        status: 503,
-        message: 'Invalid secret store response',
+        status: 502,
+        response: { code: 'upstream_unavailable', message: 'Invalid secret store response' },
       })
     })
   })
@@ -365,7 +365,7 @@ describe('SecretServerClient HTTP boundary', () => {
         .storeBoxSecrets('Ab12Cd34Ef56', 'org', 'user', secrets)
         .catch((error) => error)
       expect(failure.getStatus()).toBe(503)
-      expect(failure.getResponse()).toEqual({ code: 'secret_store_unavailable', message: 'Secret store unavailable' })
+      expect(failure.getResponse()).toEqual({ code: 'upstream_unavailable', message: 'Secret store unavailable' })
       expect(requests).toHaveLength(1)
       expect(JSON.stringify(logs.mock.calls)).not.toMatch(/value-marker|dummy-marker|dev-token/)
     },

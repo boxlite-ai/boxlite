@@ -16,12 +16,22 @@ import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
-import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, Optional } from '@nestjs/common'
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BaseRepository } from '../../common/repositories/base.repository'
+import { DependencyOutageError, isPostgresOutage } from '../../exceptions/dependency-outage.exception'
 import { BoxEvents } from '../constants/box-events.constants'
+import { CHECKPOINT_CANCELLED_FOR_DELETION } from '../constants/checkpoint-deletion'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated.event'
 import { BoxInboundModeUpdatedEvent } from '../events/box-inbound-mode-updated.event'
@@ -86,6 +96,12 @@ type OrganizationActivity = { createdAt: Date | null; modifiedAt: Date | null }
 type PendingOrganizationActivity = OrganizationActivity & { organizationId: string }
 type AdmissionLockBudget = { remainingMs: number }
 
+function rethrowDatabaseError(error: unknown): never {
+  throw isPostgresOutage(error)
+    ? new DependencyOutageError('database_error', 'The database is temporarily unavailable.')
+    : error
+}
+
 @Injectable()
 export class BoxRepository extends BaseRepository<Box> implements OnModuleDestroy {
   private readonly logger = new Logger(BoxRepository.name)
@@ -96,11 +112,15 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
   /** Bound background lookups without inheriting waits from the query cache. */
   async findOne({ lockTimeoutMs, ...options }: FindOneOptions<Box> & { lockTimeoutMs?: number }): Promise<Box | null> {
-    if (lockTimeoutMs === undefined) return super.findOne(options)
-    return this.manager.transaction(async (manager) => {
-      await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
-      return manager.findOne(Box, { ...options, cache: false })
-    })
+    try {
+      if (lockTimeoutMs === undefined) return await super.findOne(options)
+      return await this.manager.transaction(async (manager) => {
+        await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
+        return manager.findOne(Box, { ...options, cache: false })
+      })
+    } catch (error) {
+      rethrowDatabaseError(error)
+    }
   }
 
   /** Read stable stop candidates without waiting indefinitely on a table lock. */
@@ -225,7 +245,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       },
       combinedInsert,
       combinedInsert && !this.requiresRegistryCredentialLock(box),
-    )
+    ).catch(rethrowDatabaseError)
 
     this.invalidateLookupCacheOnInsert(box)
     await this.afterBoxWrite(box)
@@ -321,10 +341,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       return
     }
 
-    const box = entity ?? (await this.findOneBy({ id }))
-    if (!box) {
-      throw new NotFoundException('Box not found')
+    const claimingWarmBox = updateData.organizationId !== undefined
+    const box = entity ?? (await this.findOneBy({ id }).catch(rethrowDatabaseError))
+    if (claimingWarmBox && box?.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+      throw new ServiceUnavailableException({ message: 'Warm pool Box is unavailable', code: 'upstream_unavailable' })
     }
+    if (!box) throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
 
     const previousBox = { ...box }
 
@@ -351,6 +373,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         .returning(EXEC_SNAPSHOT_PROJECTION)
         .execute()
       if (!result.affected) {
+        if (claimingWarmBox) {
+          throw new ServiceUnavailableException({
+            message: 'Warm pool Box is unavailable',
+            code: 'upstream_unavailable',
+          })
+        }
         throw new BoxConflictError()
       }
       // Hydrate from the RETURNING row: a concurrent optimistic update may
@@ -365,7 +393,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       ) {
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }
-    })
+    }).catch(rethrowDatabaseError)
 
     await this.invalidateLookupCacheOnUpdate(box, previousBox)
     this.emitUpdateEvents(box, previousBox)
@@ -447,8 +475,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .addSelect('checkpoint.sequence', 'checkpoint_sequence')
       .where({ id, ...(organizationId === undefined ? {} : { organizationId }) })
       .getRawAndEntities<{ checkpoint_job_id: string | null; checkpoint_sequence: number | null }>()
+      .catch(rethrowDatabaseError)
     const box = entities[0]
-    if (!box) throw new NotFoundException('Box not found')
+    if (!box) throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
     const checkpointState =
       raw[0].checkpoint_sequence === null
         ? null
@@ -458,82 +487,95 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
   /** Explicit deletion fences checkpoint callbacks before the runner removes the target. */
   async deleteCheckpointTarget(selected: Box, selectedState: BoxCheckpointState): Promise<Box> {
-    if (!selectedState.activeJobId) throw new ConflictException('Box has no checkpoint operation')
+    if (!selectedState.activeJobId)
+      throw new ConflictException({ message: 'Box has no checkpoint operation', code: 'invalid_state' })
     const pending = await this.manager.findOneBy(CheckpointOperation, {
       boxId: selected.id,
       organizationId: selected.organizationId,
       jobId: selectedState.activeJobId,
     })
-    if (!pending) throw new ConflictException('Box has another state change in progress')
-    const changed = await this.dataSource.transaction(async (manager) => {
-      // Match checkpoint use/deletion and receipt processing: checkpoint first.
-      await manager.findOne(Checkpoint, {
-        where: { id: pending.checkpointId, organizationId: selected.organizationId },
-        lock: { mode: 'pessimistic_write' },
+    if (!pending)
+      throw new ConflictException({ message: 'Box has another state change in progress', code: 'invalid_state' })
+    const changed = await this.dataSource
+      .transaction(async (manager) => {
+        // Match checkpoint use/deletion and receipt processing: checkpoint first.
+        await manager.findOne(Checkpoint, {
+          where: { id: pending.checkpointId, organizationId: selected.organizationId },
+          lock: { mode: 'pessimistic_write' },
+        })
+        const box = await manager.findOne(Box, {
+          where: { id: selected.id, organizationId: selected.organizationId },
+          lock: { mode: 'pessimistic_write' },
+        })
+        const checkpointState = await manager.findOne(BoxCheckpointState, {
+          where: { boxId: selected.id },
+          lock: { mode: 'pessimistic_write' },
+        })
+        if (
+          !box ||
+          !checkpointState ||
+          checkpointState.activeJobId !== pending.jobId ||
+          checkpointState.sequence !== pending.sequence ||
+          checkpointState.sequence !== selectedState.sequence
+        )
+          throw new ConflictException({
+            message: 'Checkpoint operation changed; retry Box deletion',
+            code: 'invalid_state',
+          })
+        const previous = { ...box }
+        const operation = await manager.findOne(CheckpointOperation, {
+          where: { id: pending.id, jobId: checkpointState.activeJobId, state: In(['pending', 'failed']) },
+          lock: { mode: 'pessimistic_write' },
+        })
+        if (!operation)
+          throw new ConflictException({
+            message: 'Checkpoint operation changed; retry Box deletion',
+            code: 'invalid_state',
+          })
+        operation.state = 'cancelled'
+        await manager.save(CheckpointOperation, operation)
+        checkpointState.activeJobId = null
+        checkpointState.sequence += 1
+        await manager.save(BoxCheckpointState, checkpointState)
+        const softDelete = Box.getSoftDeleteUpdate(box)
+        Object.assign(box, softDelete, {
+          state: BoxState.ERROR,
+          recoverable: false,
+          failureCode: null,
+          errorReason: CHECKPOINT_CANCELLED_FOR_DELETION,
+        })
+        box.assertValid()
+        const invariantChanges = box.enforceInvariants()
+        // One statement: the save()+re-stamp pair would first overwrite the row's
+        // monotonic watermark with a client clock (TypeORM's update-date column)
+        // and then floor off that clobbered value, letting updatedAt regress
+        // below the previous stamp. getSoftDeleteUpdate is computed once — its
+        // name embeds the box name, so a second call after the Object.assign
+        // would double-prefix it and break the CI deletion ledger lookup.
+        const setValues: Record<string, unknown> = {
+          ...softDelete,
+          state: BoxState.ERROR,
+          recoverable: false,
+          failureCode: null,
+          errorReason: CHECKPOINT_CANCELLED_FOR_DELETION,
+          ...invariantChanges,
+        }
+        for (const key of Object.keys(setValues)) {
+          if (setValues[key] === undefined) delete setValues[key]
+        }
+        const stamped = await manager
+          .createQueryBuilder()
+          .update(Box)
+          .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+          .where('id = :id', { id: box.id })
+          .returning(EXEC_SNAPSHOT_PROJECTION)
+          .execute()
+        const stampedRow = stamped.raw?.[0] as Partial<Box> | undefined
+        if (stampedRow) Object.assign(box, stampedRow)
+        await manager.query('DELETE FROM secret_credential WHERE box_id = $1', [box.id])
+        return { box, previous }
       })
-      const box = await manager.findOne(Box, {
-        where: { id: selected.id, organizationId: selected.organizationId },
-        lock: { mode: 'pessimistic_write' },
-      })
-      const checkpointState = await manager.findOne(BoxCheckpointState, {
-        where: { boxId: selected.id },
-        lock: { mode: 'pessimistic_write' },
-      })
-      if (
-        !box ||
-        !checkpointState ||
-        checkpointState.activeJobId !== pending.jobId ||
-        checkpointState.sequence !== pending.sequence ||
-        checkpointState.sequence !== selectedState.sequence
-      )
-        throw new ConflictException('Checkpoint operation changed; retry Box deletion')
-      const previous = { ...box }
-      const operation = await manager.findOne(CheckpointOperation, {
-        where: { id: pending.id, jobId: checkpointState.activeJobId, state: In(['pending', 'failed']) },
-        lock: { mode: 'pessimistic_write' },
-      })
-      if (!operation) throw new ConflictException('Checkpoint operation changed; retry Box deletion')
-      operation.state = 'cancelled'
-      await manager.save(CheckpointOperation, operation)
-      checkpointState.activeJobId = null
-      checkpointState.sequence += 1
-      await manager.save(BoxCheckpointState, checkpointState)
-      const softDelete = Box.getSoftDeleteUpdate(box)
-      Object.assign(box, softDelete, {
-        state: BoxState.ERROR,
-        recoverable: false,
-        errorReason: 'Checkpoint operation cancelled for Box deletion',
-      })
-      box.assertValid()
-      const invariantChanges = box.enforceInvariants()
-      // One statement: the save()+re-stamp pair would first overwrite the row's
-      // monotonic watermark with a client clock (TypeORM's update-date column)
-      // and then floor off that clobbered value, letting updatedAt regress
-      // below the previous stamp. getSoftDeleteUpdate is computed once — its
-      // name embeds the box name, so a second call after the Object.assign
-      // would double-prefix it and break the CI deletion ledger lookup.
-      const setValues: Record<string, unknown> = {
-        ...softDelete,
-        state: BoxState.ERROR,
-        recoverable: false,
-        errorReason: 'Checkpoint operation cancelled for Box deletion',
-        ...invariantChanges,
-      }
-      for (const key of Object.keys(setValues)) {
-        if (setValues[key] === undefined) delete setValues[key]
-      }
-      const stamped = await manager
-        .createQueryBuilder()
-        .update(Box)
-        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
-        .where('id = :id', { id: box.id })
-        .returning(EXEC_SNAPSHOT_PROJECTION)
-        .execute()
-      const stampedRow = stamped.raw?.[0] as Partial<Box> | undefined
-      if (stampedRow) Object.assign(box, stampedRow)
-      await manager.query('DELETE FROM secret_credential WHERE box_id = $1', [box.id])
-      return { box, previous }
-    })
+      .catch(rethrowDatabaseError)
     await this.invalidateLookupCacheOnUpdate(changed.box, changed.previous)
     this.emitUpdateEvents(changed.box, changed.previous)
     await this.afterBoxWrite(changed.box, changed.previous)
@@ -584,8 +626,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const invariantChanges = box.enforceInvariants()
     const runnerRelease = invariantChanges.runnerId === null ? ', "runnerId" = NULL' : ''
 
-    const destroyed = await this.manager.query(
-      `WITH destroyed AS (
+    const destroyed = await this.manager
+      .query(
+        `WITH destroyed AS (
          UPDATE box
          SET pending = $6,
              "desiredState" = $3,
@@ -600,8 +643,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
          WHERE box_id IN (SELECT id FROM destroyed)
        )
        SELECT id, "runnerId", "updatedAt" FROM destroyed`,
-      [box.id, box.name, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending, box.pending],
-    )
+        [box.id, box.name, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending, box.pending],
+      )
+      .catch(rethrowDatabaseError)
     if (destroyed.length !== 1) throw new BoxConflictError()
     box.runnerId = destroyed[0].runnerId
     box.updatedAt = destroyed[0].updatedAt
@@ -633,58 +677,60 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   ): Promise<Box> {
     const { updateData, whereCondition, lockTimeoutMs } = params
 
-    const [updatedBox, previousBox] = await this.manager.transaction(async (entityManager) => {
-      if (lockTimeoutMs !== undefined) {
-        await entityManager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
-      }
-      const whereClause = {
-        ...whereCondition,
-        id,
-      }
+    const [updatedBox, previousBox] = await this.manager
+      .transaction(async (entityManager) => {
+        if (lockTimeoutMs !== undefined) {
+          await entityManager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
+        }
+        const whereClause = {
+          ...whereCondition,
+          id,
+        }
 
-      const box = await entityManager.findOne(Box, {
-        where: whereClause,
-        lock: { mode: 'pessimistic_write' },
-        relations: [],
-        loadEagerRelations: false,
+        const box = await entityManager.findOne(Box, {
+          where: whereClause,
+          lock: { mode: 'pessimistic_write' },
+          relations: [],
+          loadEagerRelations: false,
+        })
+
+        if (!box) {
+          throw new BoxConflictError()
+        }
+
+        const previousBox = { ...box }
+
+        Object.assign(box, updateData)
+        box.assertValid()
+        const invariantChanges = box.enforceInvariants()
+
+        const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
+        for (const key of Object.keys(setValues)) {
+          if (setValues[key] === undefined) delete setValues[key]
+        }
+        const result = await entityManager
+          .createQueryBuilder()
+          .update(Box)
+          .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+          .where('id = :id', { id })
+          .returning(['updatedAt'])
+          .execute()
+        if (box.desiredState === BoxDesiredState.DESTROYED) {
+          await entityManager.query('DELETE FROM secret_credential WHERE box_id = $1', [id])
+        }
+        const stampedRow = (result as { raw?: Array<{ updatedAt: Date }> } | undefined)?.raw?.[0]
+        box.updatedAt = stampedRow?.updatedAt ?? box.updatedAt
+
+        if (
+          (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
+          ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+        ) {
+          await this.upsertLastActivity(entityManager, id, box.updatedAt)
+        }
+
+        return [box, previousBox] as const
       })
-
-      if (!box) {
-        throw new BoxConflictError()
-      }
-
-      const previousBox = { ...box }
-
-      Object.assign(box, updateData)
-      box.assertValid()
-      const invariantChanges = box.enforceInvariants()
-
-      const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
-      for (const key of Object.keys(setValues)) {
-        if (setValues[key] === undefined) delete setValues[key]
-      }
-      const result = await entityManager
-        .createQueryBuilder()
-        .update(Box)
-        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
-        .where('id = :id', { id })
-        .returning(['updatedAt'])
-        .execute()
-      if (box.desiredState === BoxDesiredState.DESTROYED) {
-        await entityManager.query('DELETE FROM secret_credential WHERE box_id = $1', [id])
-      }
-      const stampedRow = (result as { raw?: Array<{ updatedAt: Date }> } | undefined)?.raw?.[0]
-      box.updatedAt = stampedRow?.updatedAt ?? box.updatedAt
-
-      if (
-        (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-        ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
-      ) {
-        await this.upsertLastActivity(entityManager, id, box.updatedAt)
-      }
-
-      return [box, previousBox] as const
-    })
+      .catch(rethrowDatabaseError)
 
     await this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)
     this.emitUpdateEvents(updatedBox, previousBox)
@@ -748,7 +794,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       if ((err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
         return null
       }
-      throw err
+      rethrowDatabaseError(err)
     }
   }
 

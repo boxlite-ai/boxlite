@@ -81,7 +81,7 @@ fn refine_by_code(code: &str, msg: &str) -> Option<BoxliteError> {
         "insufficient_balance" => BoxliteError::InsufficientBalance(msg),
         "session_reaped" => BoxliteError::SessionReaped(msg),
         "already_exists" => BoxliteError::AlreadyExists(msg),
-        "invalid_state" => BoxliteError::InvalidState(msg),
+        "invalid_state" | "idempotency_request_mismatch" => BoxliteError::InvalidState(msg),
         "stopped" => BoxliteError::Stopped(msg),
         "image_pull_failed" => BoxliteError::Image(msg),
         "execution_failed" => BoxliteError::Execution(msg),
@@ -358,6 +358,19 @@ mod tests {
             matches!(err, BoxliteError::ResourceExhausted(_)),
             "unknown code on a 429 stays resource exhaustion: {err:?}"
         );
+    }
+
+    #[test]
+    fn replay_mismatch_keeps_its_error_class_on_both_statuses() {
+        for status in [StatusCode::CONFLICT, StatusCode::UNPROCESSABLE_ENTITY] {
+            let err = map_http_body(
+                status,
+                r#"{"error":"Idempotency-Key was already used with a different request","message":"Use the original parameters","code":"idempotency_request_mismatch"}"#,
+            );
+            assert!(
+                matches!(err, BoxliteError::InvalidState(message) if message == "Use the original parameters")
+            );
+        }
     }
 
     /// Unknown code from a newer server: the baseline has its say, and past
