@@ -259,7 +259,14 @@ export class BoxCreationQuotaService {
     // verdict (or recovering ERROR -> STARTED before admission committed)
     // must not INCR a slot it never reserved.
     if (!isBoxCommerciallyAdmitted(event.box)) return
-
+    // Known race with reconcileOrganization: a count whose Redis entry this
+    // removal deletes can be resurrected by an in-flight reconcile that read
+    // its PostgreSQL snapshot before the state change (stale ENSURE_ACTIVE).
+    // The inflation self-corrects within one reconciliation interval (~1
+    // minute) because the next pass reads the current row, so the accepted
+    // remedy is this self-heal rather than tombstone fencing in the quota
+    // Lua — a false 429 for at most one interval only affects organizations
+    // already at their limit, and PostgreSQL stays authoritative.
     try {
       if (isCounted) {
         await this.trackCommitted(event.box.organizationId, event.box.id)
