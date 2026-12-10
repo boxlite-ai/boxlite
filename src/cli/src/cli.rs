@@ -257,6 +257,14 @@ const DOMAIN_SCOPES: &[CommandScope] = &[
         children: &[],
     },
 ];
+const fn ci_command_scope(name: &'static str) -> CommandScope {
+    CommandScope {
+        name,
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    }
+}
+
 const fn box_command_scope(name: &'static str, children: &'static [CommandScope]) -> CommandScope {
     CommandScope {
         name,
@@ -320,16 +328,12 @@ const COMMAND_SCOPES: &[CommandScope] = &[
         name: "ci",
         globals: VOLUME_GLOBALS,
         children: &[
-            CommandScope {
-                name: "connect",
-                globals: VOLUME_GLOBALS,
-                children: &[],
-            },
-            CommandScope {
-                name: "list",
-                globals: VOLUME_GLOBALS,
-                children: &[],
-            },
+            ci_command_scope("connect"),
+            ci_command_scope("list"),
+            ci_command_scope("job"),
+            ci_command_scope("status"),
+            ci_command_scope("connections"),
+            ci_command_scope("limit"),
         ],
     },
     box_command_scope(

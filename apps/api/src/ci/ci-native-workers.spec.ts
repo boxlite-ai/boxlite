@@ -6,7 +6,7 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { createServer, Server } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { Header } from 'tar'
-import { ConflictException, ForbiddenException } from '@nestjs/common'
+import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common'
 import { DataSource } from 'typeorm'
 import {
   WorkerPool,
@@ -60,10 +60,11 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     binding = randomUUID(),
     runnerId = randomUUID()
   const app = 'test-app',
+    orgApp = 'test-org-app',
     actor = 'provider|owner',
     key = 'runner-test-key',
     jit = Buffer.from('private-native-jit').toString('base64')
-  const scope = () =>
+  const scope = (privateRepository = false) =>
     decodeScope({
       binding,
       generation: 1,
@@ -74,7 +75,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         kind: 'repository',
         allowPublic: true,
         allowPrivate: true,
-        repository: { id: 30, name: 'repo', private: false, owner: { id: 20, login: 'owner' } },
+        repository: { id: 30, name: 'repo', private: privateRepository, owner: { id: 20, login: 'owner' } },
       },
     })
   let db: DataSource,
@@ -115,7 +116,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     await db.synchronize()
     await db.query(`CREATE TABLE ci_installation_binding(id uuid PRIMARY KEY,generation bigint,github_host text,
       app_client_id text,installation_id bigint,account_id bigint,account_login text,account_type text,
-      organization_id uuid,actor_id text,allow_private boolean,follow_installation boolean,state text);
+      organization_id uuid,actor_id text,allow_private boolean,follow_installation boolean,state text,created_at timestamptz DEFAULT now());
       CREATE TABLE "user"(id text PRIMARY KEY,role text);
       CREATE TABLE organization_user("organizationId" uuid,"userId" text,role text);
       CREATE TABLE organization_activation_facts("organizationId" uuid PRIMARY KEY,"lastBoxCreatedAt" timestamptz,"lastBoxModifiedAt" timestamptz)`)
@@ -163,7 +164,9 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     jest.spyOn(platform, 'toBoxDtos').mockImplementation(async (boxes) => boxes.map((box) => BoxDto.fromBox(box)))
     jest.spyOn(platform, 'stop').mockResolvedValue(undefined)
     jest.spyOn(platform, 'destroy').mockResolvedValue(undefined)
-    store = new CiNativeState(db, { get: (key: string) => (key === 'ci.githubClientId' ? app : undefined) } as any)
+    store = new CiNativeState(db, {
+      get: (key: string) => ({ 'ci.githubClientId': app, 'ci.githubOrgClientId': orgApp })[key],
+    } as any)
     workers = new CiNativeWorkers(store, platform, organizations as any, limits as any, runners as any)
     server = createServer(async (req, res) => {
       try {
@@ -218,22 +221,30 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     journal = new ExecutionJournal(store.state)
     lease = (await store.state.acquire(randomUUID(), workerTestTimeoutMs))!
   })
-  async function prepared() {
-    await store.applications().define(lease, scope(), app)
-    const allocation = await journal.reserve(lease, scopeKey(scope()), null, testCapacity({ account: 4, tenant: 4 }), {
-      labels: ['boxlite'],
-      scaleSet: 9,
-    })
+  async function prepared(original = scope()) {
+    await store
+      .applications()
+      .define(lease, original, original.installation.account.type === 'Organization' ? orgApp : app)
+    const allocation = await journal.reserve(
+      lease,
+      scopeKey(decodeScope(original)),
+      null,
+      testCapacity({ account: 4, tenant: 4 }),
+      {
+        labels: ['boxlite'],
+        scaleSet: 9,
+      },
+    )
     if (!allocation) throw Error('Expected reserved allocation')
     const row = await journal.advance(lease, allocation.record.key, allocation.record.version, {
       box: { phase: 'requested', id: null },
       effect: { id: randomUUID(), kind: 'box-create' },
     })
     const config = { name: row.value.name, image: 'runner:test', cpus: 2, memoryMiB: 2048, entrypoint: ['/runner'] }
-    return { row, config, host: workers.open(scope(), lease) }
+    return { row, config, host: workers.open(original, lease) }
   }
-  async function created() {
-    const value = await prepared(),
+  async function created(original = scope()) {
+    const value = await prepared(original),
       box = await value.host.create(value.config)
     value.row = await journal.advance(lease, value.row.record.key, value.row.record.version, {
       box: { phase: 'known', id: box.box_id },
@@ -258,8 +269,8 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       { image: 'runner:test', cpus: 2, memoryMiB: 2048, labels: ['boxlite'] },
     )
   }
-  async function forDelivery(githubRunnerId = 7) {
-    const value = await created()
+  async function forDelivery(githubRunnerId = 7, original = scope()) {
+    const value = await created(original)
     value.row = await journal.advance(lease, value.row.record.key, value.row.record.version, {
       runner: { phase: 'requested', id: null },
       effect: { id: randomUUID(), kind: 'runner-register' },
@@ -840,64 +851,115 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     expect(jest.mocked(platform.create).mock.calls.length).toBe(before)
     await expect(backend.workers.get(config.name)).rejects.toBeInstanceOf(ConfirmedWorkerCreationRejected)
   })
-  it('links an admitted assignment to the original runner and returns its run in the inventory', async () => {
-    const first = await forDelivery(71)
-    const second = await forDelivery(72)
-    const host = new CiNativeHost(db, store, workers, store.registry, { get: () => undefined } as any)
-    const secret = Buffer.alloc(32, 1)
-    const deliver = (status: string, name: string, runner: number, run: number, repository = 'repo') => {
-      const raw = Buffer.from(
-        JSON.stringify({
-          action: status,
-          installation: { id: 10 },
-          repository: { id: 30, name: repository, private: false, owner: { id: 20, login: 'Owner' } },
-          workflow_job: {
-            id: run + 100,
-            run_id: run,
-            status,
-            labels: ['boxlite'],
-            runner_id: runner,
-            runner_name: name,
-          },
-        }),
-      )
-      const signature = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex')
-      const verified = verifyWebhook({ raw, signature, delivery: randomUUID(), event: 'workflow_job' }, secret)!
-      return { ...verified, application: app }
-    }
-    await host.accept(deliver('queued', first.config.name, 71, 1000))
-    await host.accept(deliver('in_progress', second.config.name, 71, 1001))
-    await host.accept(deliver('completed', second.config.name, 72, 1002, '..'))
-    expect((await workers.list(org, 1, 25)).items.map((item) => item.githubRun)).toEqual([null, null])
-
-    // A worker can take a different run from the one that woke the scheduler.
-    const completed = deliver('completed', second.config.name, 72, 1000)
-    const recordRun = workers.recordRun.bind(workers)
-    const failure = jest.spyOn(workers, 'recordRun').mockImplementationOnce(async (...args) => {
-      await recordRun(...args)
-      throw new Error('simulated transaction failure')
-    })
-    try {
-      await expect(host.accept(completed)).rejects.toThrow('simulated transaction failure')
+  it.each(['User', 'Organization'] as const)(
+    'returns a private job from its original %s installation',
+    async (accountType) => {
+      const original = scope(true)
+      const application = accountType === 'Organization' ? orgApp : app
+      if (accountType === 'Organization') {
+        original.installation.account.type = accountType
+        original.runners = {
+          kind: 'organization',
+          account: { id: original.installation.account.id, login: original.installation.account.login },
+          group: 8,
+          repositories: [30],
+          allowPrivate: true,
+          allowPublic: true,
+        }
+        await db.query('UPDATE ci_installation_binding SET account_type=$1,app_client_id=$2 WHERE id=$3', [
+          accountType,
+          application,
+          binding,
+        ])
+      }
+      const first = await forDelivery(71, original)
+      const second = await forDelivery(72, original)
+      const host = new CiNativeHost(db, store, workers, store.registry, { get: () => undefined } as any)
+      const secret = Buffer.alloc(32, 1)
+      const deliver = (
+        status: string,
+        name: string,
+        runner: number,
+        run: number,
+        repository = 'repo',
+        jobId = run + 100,
+      ) => {
+        const raw = Buffer.from(
+          JSON.stringify({
+            action: status,
+            installation: { id: 10 },
+            repository: { id: 30, name: repository, private: true, owner: { id: 20, login: 'Owner' } },
+            workflow_job: {
+              id: jobId,
+              run_id: run,
+              status,
+              labels: ['boxlite'],
+              runner_id: runner,
+              runner_name: name,
+            },
+          }),
+        )
+        const signature = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex')
+        const verified = verifyWebhook({ raw, signature, delivery: randomUUID(), event: 'workflow_job' }, secret)!
+        return { ...verified, application }
+      }
+      await host.accept(deliver('queued', first.config.name, 71, 1000))
+      const queued = workers.job(org, 'OWNER/repo', 1100)
+      if (accountType === 'User') {
+        expect(await queued).toMatchObject({ jobId: 1100, runId: 1000, status: 'queued', boxId: null })
+      } else {
+        await expect(queued).rejects.toBeInstanceOf(NotFoundException)
+      }
+      await expect(workers.job(randomUUID(), 'owner/repo', 1100)).rejects.toBeInstanceOf(NotFoundException)
+      await expect(workers.job(org, 'owner/other', 1100)).rejects.toBeInstanceOf(NotFoundException)
+      await host.accept(deliver('in_progress', second.config.name, 71, 1001))
+      await host.accept(deliver('completed', second.config.name, 72, 1002, '..'))
       expect((await workers.list(org, 1, 25)).items.map((item) => item.githubRun)).toEqual([null, null])
-    } finally {
-      failure.mockRestore()
-    }
-    expect(await host.accept(completed)).toBe('stored')
-    expect(await host.accept(completed)).toBe('duplicate')
-    await host.accept(deliver('in_progress', first.config.name, 71, 1003))
-    await host.accept(deliver('completed', first.config.name, 71, 1004))
-    const { items } = await workers.list(org, 1, 25)
-    expect(items.find((item) => item.id === first.box.box_id)?.githubRun).toEqual({
-      repository: 'Owner/repo',
-      id: 1003,
-    })
-    expect(items.find((item) => item.id === second.box.box_id)?.githubRun).toEqual({
-      repository: 'Owner/repo',
-      id: 1000,
-    })
-    expect((await workers.list(randomUUID(), 1, 25)).items).toEqual([])
-  })
+
+      // A worker can take a different run from the one that woke the scheduler.
+      const completed = deliver('completed', second.config.name, 72, 1000)
+      const recordRun = workers.recordRun.bind(workers)
+      const failure = jest.spyOn(workers, 'recordRun').mockImplementationOnce(async (...args) => {
+        await recordRun(...args)
+        throw new Error('simulated transaction failure')
+      })
+      try {
+        await expect(host.accept(completed)).rejects.toThrow('simulated transaction failure')
+        expect((await workers.list(org, 1, 25)).items.map((item) => item.githubRun)).toEqual([null, null])
+      } finally {
+        failure.mockRestore()
+      }
+      expect(await host.accept(completed)).toBe('stored')
+      expect(await host.accept(completed)).toBe('duplicate')
+      await host.accept(deliver('in_progress', first.config.name, 71, 1003))
+      await host.accept(deliver('completed', first.config.name, 71, 1004))
+      const { items } = await workers.list(org, 1, 25)
+      expect(items.find((item) => item.id === first.box.box_id)?.githubRun).toEqual({
+        repository: 'Owner/repo',
+        id: 1003,
+      })
+      expect(items.find((item) => item.id === second.box.box_id)?.githubRun).toEqual({
+        repository: 'Owner/repo',
+        id: 1000,
+      })
+      expect(items.find((item) => item.id === first.box.box_id)?.jobId).toBe(1103)
+      expect(items.find((item) => item.id === second.box.box_id)?.jobId).toBe(1100)
+      const job = await workers.job(org, 'owner/repo', 1100)
+      expect(job).toEqual({
+        repository: 'Owner/repo',
+        jobId: 1100,
+        runId: 1000,
+        status: 'completed',
+        labels: ['boxlite'],
+        boxId: second.box.box_id,
+      })
+      await expect(workers.job(randomUUID(), 'Owner/repo', 1100)).rejects.toBeInstanceOf(NotFoundException)
+      await expect(workers.job(org, 'owner/repo', 909090)).rejects.toBeInstanceOf(NotFoundException)
+      expect((await workers.list(randomUUID(), 1, 25)).items).toEqual([])
+      await host.accept(deliver('completed', second.config.name, 72, 1000, 'repo', 2101))
+      expect((await workers.list(org, 1, 25)).items.find((item) => item.id === second.box.box_id)?.jobId).toBeNull()
+    },
+  )
   it('lists only original CI Box IDs within their original organization and uses the safe Box DTO', async () => {
     const first = await created()
     const second = await created()

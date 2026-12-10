@@ -34,6 +34,7 @@ import { CommerceBoxLimitService } from '../boxlite-rest/commerce-box-limit.serv
 import { boxToBoxResponse } from '../boxlite-rest/mappers/box-to-box.mapper'
 import { Context } from '../common/context/context'
 import { PlatformReason } from '../common/context/platform-reason.enum'
+import { assignedJobs, findJob } from './ci-job-inventory'
 import { CiNativeAuthority, CiNativeState } from './ci-native-state'
 import { uploadJitFile } from './ci-runner-files'
 type Effect = 'box-create' | 'box-stop' | 'box-remove' | 'jit-deliver'
@@ -62,7 +63,7 @@ export class CiNativeWorkers {
 
   async list(organization: string, page: number, limit: number, name?: string) {
     if (!this.store.app) return { items: [], total: 0, page, totalPages: 0 }
-    const { rows, total } = await this.store.transaction(async (tx, state) => {
+    const { rows, total, jobs } = await this.store.transaction(async (tx, state) => {
       await this.store.root(state)
       const from = `FROM box b JOIN (
         SELECT DISTINCT ON (ledger.payload->>'box')
@@ -79,13 +80,28 @@ export class CiNativeWorkers {
         'SELECT b.*, worker."githubRun" ' + from + ' ORDER BY b."createdAt" DESC,b.id DESC LIMIT $5 OFFSET $6',
         [...parameters, limit, (page - 1) * limit],
       )
-      return { rows, total: count.total as number }
+      const assigned = await assignedJobs(tx, this.store.namespace, organization, {
+        boxes: rows.filter((row) => row.githubRun).map((row) => row.id),
+      })
+      const jobs = new Map(assigned.map((job) => [job.boxId, job.jobId]))
+      return { rows, total: count.total as number, jobs }
     })
     const items = (await this.boxes.toBoxDtos(rows)).map((box, index) =>
-      Object.assign(box, { githubRun: rows[index].githubRun }),
+      Object.assign(box, { githubRun: rows[index].githubRun, jobId: jobs.get(box.id) ?? null }),
     )
     return { items, total, page, totalPages: Math.ceil(total / limit) }
   }
+  async job(organization: string, repository: string, jobId: number) {
+    if (this.store.app) {
+      const result = await this.store.transaction(async (tx, state) => {
+        await this.store.root(state)
+        return findJob(tx, this.store.namespace, organization, repository, jobId)
+      })
+      if (result) return result
+    }
+    throw new NotFoundException('CI job not found')
+  }
+
   async recordRun(tx: EntityManager, binding: CiNativeAuthority, notification: VerifiedWebhook): Promise<void> {
     const run = notification.assignedRun
     const worker = parseJitRunnerName(run?.runnerName)
