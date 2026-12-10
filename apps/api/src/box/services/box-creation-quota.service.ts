@@ -121,10 +121,11 @@ return size`
 
 const RESERVATION_GRACE_MS = 5 * 60 * 1000
 const RECONCILE_BATCH_SIZE = 200
-// The request-path evals (acquire, trackCommitted, release) must outlive no
-// longer than this: a connected-but-silent Redis never rejects its eval, and
-// acquire sits on the create request path. Aligned with the catalog-epoch read
-// deadline in image-resolver.service.ts.
+// The request-path evals (acquire, trackCommitted, release) and the
+// cold-organization repair they trigger must outlive no longer than this: a
+// connected-but-silent Redis never rejects its commands, and acquire sits on
+// the create request path. Aligned with the catalog-epoch read deadline in
+// image-resolver.service.ts.
 const QUOTA_EVAL_TIMEOUT_MS = 1000
 const excludedStates = new Set<BoxState>(BOX_CREATION_LIMIT_EXCLUDED_STATES)
 
@@ -152,9 +153,10 @@ export class BoxCreationQuotaService {
     let admission = await this.acquire(organizationId, boxId, limit)
     if (admission[0] === -1) {
       try {
-        await this.reconcileShared(organizationId)
+        await this.initializeBounded(organizationId)
       } catch (error) {
         this.dirtyOrganizations.add(organizationId)
+        if (error instanceof BoxCreationAdmissionUnavailableError) throw error
         this.logger.warn(`Box creation quota initialization failed for ${organizationId}: ${this.errorMessage(error)}`)
         throw new BoxCreationAdmissionUnavailableError('Box creation quota initialization failed', 5)
       }
@@ -432,22 +434,72 @@ export class BoxCreationQuotaService {
     }
   }
 
-  private reconcileShared(organizationId: string): Promise<boolean> {
+  private reconcileShared(organizationId: string, signal?: AbortSignal): Promise<boolean> {
     const current = this.reconciliations.get(organizationId)
     if (current) return current
-    const running = this.reconcileWithLease(organizationId).finally(() => {
-      this.reconciliations.delete(organizationId)
+    const running = this.reconcileWithLease(organizationId, signal).finally(() => {
+      // Only a settled repair removes itself: a timed-out caller that cleared
+      // the entry must not have its replacement deleted by the old repair's
+      // late settle.
+      if (this.reconciliations.get(organizationId) === running) this.reconciliations.delete(organizationId)
     })
     this.reconciliations.set(organizationId, running)
     return running
   }
 
-  private async reconcileWithLease(organizationId: string): Promise<boolean> {
-    const lease = await this.redisLockProvider.acquireLease(this.leaseKey(organizationId), 60)
+  /**
+   * Bound the cold-organization repair wait. The repair's raw Redis commands
+   * (BEGIN, hgetall, ENSURE_ACTIVE, FINISH) run outside the per-eval deadline,
+   * and a silent Redis never rejects them — without this bound every create
+   * for the organization joins the same stuck singleflight promise instead of
+   * receiving the retryable unavailable error. On expiry the caller's answer
+   * is the same one a failed acquire gives; the repair itself is aborted so it
+   * releases its lease at the next signal checkpoint (or loses it at the lease
+   * TTL), and the shared entry is cleared so the next create starts a fresh
+   * repair. The repair may still commit server-side — the ready marker it
+   * clears (BEGIN/ACQUIRE both DEL it when state is inconsistent) makes the
+   * next ACQUIRE re-enter this path, so the state cannot stick half-written.
+   */
+  private async initializeBounded(organizationId: string): Promise<void> {
+    const abort = new AbortController()
+    const repair = this.reconcileShared(organizationId, abort.signal)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        repair,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5)),
+            QUOTA_EVAL_TIMEOUT_MS,
+          )
+        }),
+      ])
+      return
+    } catch (error) {
+      if (!(error instanceof BoxCreationAdmissionUnavailableError)) throw error
+      abort.abort(error)
+      if (this.reconciliations.get(organizationId) === repair) this.reconciliations.delete(organizationId)
+      // The entry is gone, so no future caller will observe the repair's
+      // rejection; keep a late failure from surfacing as an unhandled one.
+      repair.catch((late) =>
+        this.logger.warn(
+          `Box creation quota repair for ${organizationId} finished after its deadline: ${this.errorMessage(late)}`,
+        ),
+      )
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async reconcileWithLease(organizationId: string, signal?: AbortSignal): Promise<boolean> {
+    const lease = await this.redisLockProvider.acquireLease(this.leaseKey(organizationId), 60, signal)
     // Another replica owns the repair. Keep scheduled dirty work for the next
     // pass; initialization callers still recheck admission after this attempt.
     if (!lease) return false
-    await withRedisLockLease(lease, (signal) => this.reconcileOrganization(organizationId, signal, lease.fencingToken))
+    await withRedisLockLease(lease, (leaseSignal) =>
+      this.reconcileOrganization(organizationId, signal ?? leaseSignal, lease.fencingToken),
+    )
     return true
   }
 

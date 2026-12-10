@@ -241,4 +241,53 @@ describe('SpeculativeCreateAdmissionService', () => {
 
     await expect(service.start({ id: 'org-1' } as any)).rejects.toMatchObject({ status: 503 })
   })
+
+  /**
+   * The acquire EVAL has no client command deadline: a connected-but-silent
+   * Redis never rejects it, and its outcome is unknown — the token may have
+   * been admitted server-side. The deadline answers the unavailable error and
+   * schedules the stale-token cleanup so an unknown admission cannot hold a
+   * slot past the sorted set's staleness window.
+   */
+  it('schedules stale-token cleanup when a silent Redis stalls the acquire EVAL', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis } = makeService()
+      redis.eval.mockReturnValue(new Promise(() => undefined))
+
+      const started = service.start({ id: 'org-1' } as any)
+      const assertion = expect(started).rejects.toMatchObject({ status: 503 })
+      await jest.advanceTimersByTimeAsync(1_000)
+
+      await assertion
+      expect(redis.zrem).toHaveBeenCalledWith('box:speculative-inflight:{org-1}', expect.any(String))
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  /**
+   * The controller awaits done() in its finally before answering the create,
+   * so a release ZREM a silent Redis never resolves must not withhold the
+   * response: the deadline answers the same logged release failure the error
+   * path does, and the token still expires from the sorted set during later
+   * admission.
+   */
+  it('resolves done() on the deadline when a silent Redis stalls the release ZREM', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis } = makeService()
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+      redis.zrem.mockReturnValue(new Promise(() => undefined))
+
+      const work = await service.start({ id: 'org-1' } as any)
+      const released = work.done()
+      await jest.advanceTimersByTimeAsync(1_000)
+
+      await expect(released).resolves.toBeUndefined()
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Failed to release speculative in-flight reservation'))
+    } finally {
+      jest.useRealTimers()
+    }
+  })
 })

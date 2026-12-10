@@ -56,6 +56,13 @@ const PG_FOREIGN_KEY_VIOLATION_CODE = '23503'
 const PROXY_START_LOCK_TIMEOUT_MS = 2000
 
 const CREATION_ADMISSION_LOCK_TIMEOUT_MS = 5000
+// The post-commit lookup-cache invalidation waits on Redis with no client-side
+// command deadline, and a connected-but-silent Redis never rejects its command:
+// without a local bound the already-committed admission would hold the create
+// response until Redis answers. Same deadline style as the catalog-epoch read
+// in image-resolver.service.ts; a missed invalidation expires with the cache
+// TTL.
+const CREATION_ADMISSION_CACHE_WAIT_TIMEOUT_MS = 1000
 const CREATION_ADMISSION_RETRY_AFTER_SECONDS = 5
 
 // Cross-version protocol: the original two-int key is the shared/exclusive
@@ -293,19 +300,35 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       const row = this.mapRenamedReturningColumns(rows[0] as Record<string, unknown>)
       return manager.create(Box, row)
     })
-    // Invalidate after COMMIT and await it: a delete issued inside the
-    // transaction can be repopulated by a concurrent read that cannot yet see
-    // the commit, and a fire-and-forget delete can land after the 201 reaches
-    // the client — either way the caller's first lookup 409s on a stale
-    // pending row. A missed invalidation expires with the cache TTL.
+    // Invalidate after COMMIT and await it — bounded by a local deadline: a
+    // connected-but-silent Redis never rejects the pipeline, and the create
+    // handler waits for this to return before answering. A delete issued inside
+    // the transaction can be repopulated by a concurrent read that cannot yet
+    // see the commit, and a fire-and-forget delete can land after the 201
+    // reaches the client — either way the caller's first lookup 409s on a
+    // stale pending row. A missed (timed out or failed) invalidation expires
+    // with the cache TTL.
     try {
-      await this.boxLookupCacheInvalidationService.invalidateAndWait({
-        id: box.id,
-        organizationId: box.organizationId,
-        name: box.name,
-      })
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          this.boxLookupCacheInvalidationService.invalidateAndWait({
+            id: box.id,
+            organizationId: box.organizationId,
+            name: box.name,
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('Box lookup cache invalidation timed out')),
+              CREATION_ADMISSION_CACHE_WAIT_TIMEOUT_MS,
+            )
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
     } catch (error) {
-      this.logger.warn(`Failed to invalidate box lookup cache after admission transition: ${error}`)
+      this.logger.warn(`Post-commit cache invalidation incomplete for box ${box.id}: ${error}`)
     }
     return box
   }

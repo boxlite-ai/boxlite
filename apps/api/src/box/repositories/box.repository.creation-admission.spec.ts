@@ -78,9 +78,9 @@ describe('BoxRepository creation admission', () => {
     expect(sql).not.toContain('archived')
   })
 
-  // The admission commit already happened; a failed cache invalidation must
-  // not fail the transition — the caller answers 409 on the stale entry until
-  // the cache TTL expires it.
+  // The admission commit already happened; a failed or timed-out cache
+  // invalidation must not fail the transition — the caller answers 409 on the
+  // stale entry until the cache TTL expires it.
   it('returns the transitioned Box and warns when the cache invalidation rejects', async () => {
     const { repository, cacheInvalidation, logger } = makeRepository([{ id: 'box-1', creationAdmission: 'admitted' }])
     cacheInvalidation.invalidateAndWait.mockRejectedValue(new Error('redis down'))
@@ -89,8 +89,29 @@ describe('BoxRepository creation admission', () => {
 
     expect(updated).toMatchObject({ id: 'box-1', creationAdmission: 'admitted' })
     expect(logger.warn).toHaveBeenCalledWith(
-      expect.stringContaining('Failed to invalidate box lookup cache after admission transition'),
+      expect.stringContaining('Post-commit cache invalidation incomplete for box box-1'),
     )
+  })
+
+  // A connected-but-silent Redis never rejects the invalidation pipeline; the
+  // deadline answers the same logged incomplete invalidation and the committed
+  // admission still returns.
+  it('returns the transitioned Box when a silent Redis stalls the cache invalidation', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repository, cacheInvalidation, logger } = makeRepository([{ id: 'box-1', creationAdmission: 'admitted' }])
+      cacheInvalidation.invalidateAndWait.mockReturnValue(new Promise(() => undefined))
+
+      const updated = repository.transitionCreationAdmission('box-1', 'pending' as any, 'admitted' as any)
+      await jest.advanceTimersByTimeAsync(1_000)
+
+      await expect(updated).resolves.toMatchObject({ id: 'box-1', creationAdmission: 'admitted' })
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('Post-commit cache invalidation incomplete for box box-1'),
+      )
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('rejects a stale or duplicate admission transition', async () => {

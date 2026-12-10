@@ -21,6 +21,12 @@ import { SpeculativeAdmissionWork } from '../box/services/box.service'
 import { TypedConfigService } from '../config/typed-config.service'
 
 const INFLIGHT_STALE_MS = 10 * 60 * 1000
+// The acquire EVAL and the cleanup ZREM both sit on the create request path —
+// the controller awaits done() in its finally before answering — and a
+// connected-but-silent Redis never rejects either command. Aligned with the
+// quota eval deadline in box-creation-quota.service.ts and the catalog-epoch
+// read in image-resolver.service.ts.
+const SPECULATIVE_REDIS_WAIT_MS = 1000
 const ACQUIRE_INFLIGHT = `
 local now = tonumber(ARGV[1])
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[2]))
@@ -68,13 +74,7 @@ export class SpeculativeCreateAdmissionService {
       done: () => {
         if (released) return Promise.resolve()
         released = true
-        return this.redis.zrem(this.inflightKey(organization.id), token).then(
-          () => undefined,
-          (error) => {
-            // A failed release expires from the sorted set during later admission.
-            this.logger.warn(`Failed to release speculative in-flight reservation: ${this.errorMessage(error)}`)
-          },
-        )
+        return this.releaseInflight(organization.id, token)
       },
     }
   }
@@ -176,21 +176,58 @@ export class SpeculativeCreateAdmissionService {
     const limit = this.configService.get('boxCreationSpeculativeCreate.inflightLimit')
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error('Speculative in-flight limit must be positive')
     try {
-      const [admitted] = (await this.redis.eval(
-        ACQUIRE_INFLIGHT,
-        1,
-        this.inflightKey(organizationId),
-        String(Date.now()),
-        String(INFLIGHT_STALE_MS),
-        String(limit),
-        token,
+      const [admitted] = (await this.boundedRedisWait(
+        this.redis.eval(
+          ACQUIRE_INFLIGHT,
+          1,
+          this.inflightKey(organizationId),
+          String(Date.now()),
+          String(INFLIGHT_STALE_MS),
+          String(limit),
+          token,
+        ),
+        'Speculative in-flight acquisition timed out',
       )) as [number, number]
       if (admitted === 0) {
         throw new BoxCreationAdmissionUnavailableError('Too many speculative Box creations are in flight', 1)
       }
     } catch (error) {
       if (error instanceof BoxCreationAdmissionUnavailableError) throw error
+      // The EVAL's outcome is unknown — it may have admitted this token
+      // server-side. Schedule the stale-token cleanup so an unknown admission
+      // cannot hold a slot until the sorted set's staleness window expires.
+      void this.releaseInflight(organizationId, token)
       throw new BoxCreationAdmissionUnavailableError('Speculative creation capacity is unavailable', 1)
+    }
+  }
+
+  // A bounded ZREM with the same failure semantics the release always had: a
+  // failed (or timed out) removal expires from the sorted set during later
+  // admission. The deadline keeps a silent Redis from holding the caller — the
+  // controller awaits done() in its finally before answering the create.
+  private releaseInflight(organizationId: string, token: string): Promise<void> {
+    return this.boundedRedisWait(
+      this.redis.zrem(this.inflightKey(organizationId), token),
+      'Speculative in-flight release timed out',
+    ).then(
+      () => undefined,
+      (error) => {
+        this.logger.warn(`Failed to release speculative in-flight reservation: ${this.errorMessage(error)}`)
+      },
+    )
+  }
+
+  private async boundedRedisWait<T>(work: Promise<T>, timeoutMessage: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(timeoutMessage)), SPECULATIVE_REDIS_WAIT_MS)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
     }
   }
 

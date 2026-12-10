@@ -164,6 +164,38 @@ describe('BoxCreationQuotaService', () => {
     }
   })
 
+  /**
+   * The cold-organization repair runs raw Redis commands (BEGIN, hgetall,
+   * ENSURE_ACTIVE, FINISH) outside the per-eval deadline, and every later
+   * create joins the same singleflight promise. A silent Redis during that
+   * repair must answer the caller with the retryable unavailable error, abort
+   * the repair so its lease releases at the next checkpoint (or is lost at the
+   * lease TTL), and clear the shared entry so the next create starts a fresh
+   * repair instead of joining the stuck one.
+   */
+  it('answers the unavailable error when a silent Redis stalls the cold-organization repair', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis } = makeService()
+      redis.eval.mockResolvedValueOnce([-1, 0]).mockReturnValue(new Promise(() => undefined))
+      const persist = jest.fn()
+
+      const running = service.run(organizationId, 'box-1', 10, persist)
+      const assertion = expect(running).rejects.toMatchObject({
+        message: 'Box creation quota is not responding',
+        retryAfterSeconds: 5,
+      })
+      await jest.advanceTimersByTimeAsync(1_000)
+
+      await assertion
+      expect(persist).not.toHaveBeenCalled()
+      expect((service as any).reconciliations.has(organizationId)).toBe(false)
+      expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('releases the reservation when the persistence callback fails before commit', async () => {
     const { service, redis, dataSource } = makeService()
     const failure = new Error('duplicate box name')
