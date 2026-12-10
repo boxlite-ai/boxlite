@@ -251,8 +251,10 @@ transaction scope. Where a stale entry would defeat the caller's next
 out-of-band step — admission commits, checkpoint transitions, checkpoint and
 migration job receivers — the caller awaits `invalidateAndWait`, which races a
 1s local deadline: a connected-but-silent Redis answers after that deadline and
-the missed DEL expires with the cache TTL. All other writes treat the
-invalidation as fire-and-forget.
+the missed DEL expires with the cache TTL. State updates that emit change
+events await the same sweep before emitting, so event consumers read rows the
+cache has already forgotten; the terminal create-path writes keep the
+invalidation fire-and-forget, where a stale entry self-heals within the TTL.
 
 Committed Box writes also write through a STARTED exec-admission snapshot to
 Redis under `box:exec-snapshot:v1:<boxId>`. An admission commit
@@ -2088,7 +2090,11 @@ reconciliation, and the quota keys carry no TTL. Boxes created or destroyed
 meanwhile are not counted, so a re-enable trusts the stored counts until the
 per-minute pass rebuilds every ready organization from PostgreSQL. Re-enable
 behind a hard ceiling only after flushing `box:quota:*`: the next admission then
-initializes from PostgreSQL instead of the stored count.
+initializes from PostgreSQL instead of the stored count. The same window exists
+while the fleet runs mixed during a rollout or rollback: replicas with the flag
+off admit without touching the counters the enabled replicas enforce, so
+oversell is possible until every replica agrees — flip all replicas together or
+drain in between.
 
 Run `make test:apps:api TEST_FILES='speculative-create-admission|box-creation|creation-admission|create-exec-defaults|box.service|boxlite-proxy.controller|boxlite-ws-proxy.service|notification.service|webhook-event-handler'`.
 Set loopback `DB_*` and `REDIS_*` for the real PostgreSQL/Redis quota and migration
@@ -2470,8 +2476,8 @@ Registry credential routes
 are coalesced only while concurrent reads are in flight: sequential creates still
 revalidate additions and removals before selecting the runner image reference.
 Commerce box-count, resource-limit, and plan-catalog caches retain bounded
-30-second windows, and a local entry promoted from a shared hit opens a fresh
-30-second window of its own; a plan missing from a cached catalog triggers one
+30-second windows, and a local entry promoted from a shared hit inherits the
+shared record's remaining window; a plan missing from a cached catalog triggers one
 coalesced catalog refresh before admission falls back to unlimited. Author
 tradeoff: a Commerce-side change can take up to about 60 seconds to reach Box
 admission for a subscription entitlement (shared window plus promoted local
@@ -2517,13 +2523,14 @@ pipeline so the batch stays Redis-Cluster safe.
 
 A runner status callback dispatches its completion handler once per status
 transition, judged against the row the status update locked. The exception is a
-`CREATE_BOX` `COMPLETED` callback, which dispatches on every delivery: the
-conditional writes above make a repeat a no-op, or the retry that rescues a
-first delivery whose effect write failed. A `CREATE_BOX` `FAILED` callback
-keeps the transition rule because its `ERROR` write guards on desired state
-only, so a repeat would overwrite a box that had since been recovered or
-re-created under another job. Author tradeoff: a `FAILED` delivery whose
-handler throws is not retried, as for every other transition-gated job type.
+`CREATE_BOX` terminal callback (`COMPLETED` or `FAILED`), which dispatches on
+every delivery: both handlers' writes are conditional — the state list narrows
+to the create-time states, the job's runner must match, and a box with an
+incomplete job for that runner is fenced off — so a repeat is a no-op, or the
+retry that rescues a first delivery whose effect write failed, and a late
+delivery cannot overwrite a box that has since entered a restart or a newer
+attempt on the runner. Author tradeoff: a `FAILED` delivery whose handler
+throws is not retried, as for every other transition-gated job type.
 The create handler reports whether its delivery wrote the Box row, and only
 such a delivery releases the Box's state-change Redis lock: the create request
 holds no lock across its job, so the lock under that key belongs to whichever
