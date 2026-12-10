@@ -8,7 +8,7 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import { BadRequestException, Injectable, Logger, OnModuleDestroy, RequestTimeoutException } from '@nestjs/common'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
-import { BoxDto } from '../dto/box.dto'
+import { BoxDto, BoxProgressDto } from '../dto/box.dto'
 import { Box } from '../entities/box.entity'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
@@ -19,6 +19,14 @@ import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context } from '@opentelemetry/api'
 
 type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
+
+// What the timeout's diagnostic read answers: the box row, the enrichment it
+// needed to explain a mid-pull wait, or the error that lost the race.
+type TimedOutDiagnosticRead = {
+  box: Box | undefined
+  progress: BoxProgressDto | undefined
+  error: unknown
+}
 
 // Grace period before the post-subscribe fresh PG read. Events normally settle
 // the wait well inside it, so the fresh read only fires for stale caches or
@@ -235,11 +243,12 @@ export class BoxStateWaiterService implements OnModuleDestroy {
    * `Retry-After` derived from it.
    *
    * Reading the box again costs a query, but only on a path that has already
-   * spent the full wait and is about to fail. That read shares the cache lane
-   * with the wait's own reads, so it races a short deadline — a hung cache
-   * read (connected-but-silent Redis) must not extend a timeout that has
-   * already fired. Any failure to read it leaves the plain timeout, which was
-   * the whole answer before and is still true.
+   * spent the full wait and is about to fail. That read and the enrichment it
+   * feeds share the cache lane with the wait's own reads, so both race a short
+   * deadline — a hung cache read (connected-but-silent Redis), in the lookup
+   * or the DTO build, must not extend a timeout that has already fired. Any
+   * failure to read it leaves the plain timeout, which was the whole answer
+   * before and is still true.
    */
   private async timedOut(
     boxId: string,
@@ -249,22 +258,32 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
     let deadline: NodeJS.Timeout | undefined
     try {
+      // The lookup and its enrichment share the cache lane the wait already
+      // found hanging, so both wait inside the same deadline: a hung read —
+      // the lookup or the DTO build — must not extend a timeout that has
+      // already fired. Each branch resolves its own rejection, so a failure
+      // landing after the deadline won cannot surface as unhandled.
       const read = await Promise.race([
-        this.boxService.findOneByIdOrName(boxId, organizationId).then(
-          (box) => ({ box, error: undefined as unknown }),
-          (error) => ({ box: undefined, error }),
-        ),
-        new Promise<{ box: undefined; error: unknown }>((resolve) => {
+        this.boxService
+          .findOneByIdOrName(boxId, organizationId)
+          .then(
+            async (box): Promise<TimedOutDiagnosticRead> => ({
+              box,
+              progress: (await this.toBoxDto(box)).progress,
+              error: undefined,
+            }),
+            (error): TimedOutDiagnosticRead => ({ box: undefined, progress: undefined, error }),
+          ),
+        new Promise<TimedOutDiagnosticRead>((resolve) => {
           deadline = setTimeout(
-            () => resolve({ box: undefined, error: new Error(`diagnostic read exceeded its deadline`) }),
+            () => resolve({ box: undefined, progress: undefined, error: new Error(`diagnostic read exceeded its deadline`) }),
             TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS,
           )
         }),
       ])
       if (read.box) {
-        const { progress } = await this.toBoxDto(read.box)
-        if (progress) {
-          return new BoxPreparingImageTimeoutError(message, progress, boxId)
+        if (read.progress) {
+          return new BoxPreparingImageTimeoutError(message, read.progress, boxId)
         }
       } else {
         this.logger.warn(`Failed to read what box ${boxId} was waiting on at timeout: ${read.error}`)

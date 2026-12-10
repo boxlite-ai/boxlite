@@ -80,11 +80,11 @@ export class OrganizationBoxLimitsService {
   ): Promise<PerBoxLimits> {
     const cached = await this.getCachedLimits(cacheKey)
     if (cached) {
-      // The L1 entry must not outlive the shared grant it came from: it
-      // inherits the cache record's remaining window instead of opening a
-      // fresh local TTL (which would serve a grant Commerce may already have
+      // The L1 entry must not outlive the shared grant it came from: it dies
+      // at the cache record's absolute expiry instead of opening a fresh
+      // local TTL (which would serve a grant Commerce may already have
       // revoked).
-      this.localLimits.set(organizationId, cached.limits, cached.expiresAt - Date.now())
+      this.localLimits.setAbsolute(organizationId, cached.limits, cached.expiresAt)
       return cached.limits
     }
 

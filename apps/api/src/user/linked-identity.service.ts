@@ -7,9 +7,8 @@ import { analyticsConsentCacheKey } from '../analytics/services/analytics-consen
 import { Injectable, Logger } from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
-import { DataSource, EntityManager } from 'typeorm'
+import { DataSource, EntityManager, In } from 'typeorm'
 import {
-  SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
   apiKeyOrganizationBlockedCacheKey,
   apiKeyRevokedCacheKey,
   apiKeyValidationCacheKey,
@@ -23,6 +22,42 @@ import { User } from './user.entity'
 // fresh and upgrade the entry to the wrapped format with the full TTL; the
 // short lifetime bounds how long the bare entry serves on its own.
 const MOVED_KEY_VALIDATION_TTL_MS = 60_000
+
+// The write one EVAL runs when adopt reseeds a moved key's validation entry,
+// replacing the separate delete-then-reseed pair. The delete and the reseed
+// must not be two round trips: a fill landing between them re-enters, and the
+// reseed that follows either clobbers a fresh wrapped entry the fill just
+// upgraded to, or — for a stale fill still carrying the folded account's
+// owner — lands on an entry the next request then trusts. One EVAL makes the
+// drop and the reseed atomic, and the owner fence decides between the two
+// fills: an entry still owned by the folded account (the pre-move cache, or a
+// stale fill that resolved the key from PostgreSQL before the move committed)
+// is replaced, while an entry owned by the new account is a fresh resolve and
+// outranks the reseed — the bare entry would only cost it another owner
+// lookup. Guarded by the same organization-blocked and revocation tombstones
+// the fill guard checks, and a blocked or revoked key's entry is dropped
+// rather than reseeded. KEYS: [validation, organization blocked, revoked];
+// ARGV: [bare payload, ttl ms, folded account's user id]. Returns 1 when the
+// bare entry landed, 0 when a tombstone dropped the entry instead, and 2 when
+// the fence kept a fresh entry in place.
+const RESEED_MOVED_KEY_VALIDATION = `
+if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('EXISTS', KEYS[3]) == 1 then
+  redis.call('DEL', KEYS[1])
+  return 0
+end
+local existing = redis.call('GET', KEYS[1])
+if existing then
+  local ok, parsed = pcall(cjson.decode, existing)
+  if ok and type(parsed) == 'table' then
+    local owner = type(parsed.user) == 'table' and parsed.user.userId or parsed.userId
+    if owner ~= nil and owner ~= ARGV[3] then
+      return 2
+    end
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1
+`
 
 interface Membership {
   organizationId: string
@@ -92,7 +127,7 @@ export class LinkedIdentityService {
       const otherCacheKeys = organizations.map(({ id }) => analyticsConsentCacheKey('creator', id))
       return { memberships, movedKeys, otherCacheKeys }
     })
-    await this.forgetCachedOwners(moved.movedKeys, moved.otherCacheKeys)
+    await this.forgetCachedOwners(moved.movedKeys, moved.otherCacheKeys, secondaryUserId)
     await invalidateMembershipAccessCaches(
       this.redis,
       moved.memberships.flatMap((membership) => [
@@ -109,39 +144,47 @@ export class LinkedIdentityService {
    * a request could read the old owner from the database and cache it again.
    *
    * Each moved key's entry is then reseeded with a short-lived copy of the key
-   * alone — never a tombstone, the key is still valid. The bare entry answers
-   * the next authentication immediately while the owner is resolved fresh from
-   * the database and the entry is upgraded to the wrapped format; without the
+   * alone — never a tombstone, the key is still valid. The reseed runs in the
+   * same EVAL that drops the entry, fenced on the entry's owner, so a fill
+   * landing in between cannot leave either account's stale owner standing: a
+   * stale fill is replaced by the bare entry, and a fresh fill (the owner
+   * resolved after the move) is kept over it. The bare entry answers the next
+   * authentication immediately while the owner is resolved fresh from the
+   * database and the entry is upgraded to the wrapped format; without the
    * reseed, a request that read the key before the commit could refill the
    * deleted entry with the old owner for the full TTL.
    */
-  private async forgetCachedOwners(movedKeys: ApiKey[], otherCacheKeys: string[]): Promise<void> {
-    const cacheKeys = [...movedKeys.map((key) => apiKeyValidationCacheKey(key.keyHash)), ...otherCacheKeys]
-    if (cacheKeys.length === 0) {
-      return
+  private async forgetCachedOwners(
+    movedKeys: ApiKey[],
+    otherCacheKeys: string[],
+    secondaryUserId: string,
+  ): Promise<void> {
+    if (otherCacheKeys.length > 0) {
+      try {
+        await this.redis.del(...otherCacheKeys)
+      } catch (error) {
+        // The entries expire on their own; the move has committed and stands.
+        this.logger.error('Could not drop cached owners after account link:', error)
+      }
     }
-    try {
-      await this.redis.del(...cacheKeys)
-    } catch (error) {
-      // The entries expire on their own; the move has committed and stands.
-      this.logger.error('Could not drop cached owners after account link:', error)
-      return
-    }
-    await Promise.all(movedKeys.map((key) => this.reseedMovedKey(key)))
+    await Promise.all(movedKeys.map((key) => this.reseedMovedKey(key, secondaryUserId)))
   }
 
-  private async reseedMovedKey(apiKey: ApiKey): Promise<void> {
+  private async reseedMovedKey(apiKey: ApiKey, secondaryUserId: string): Promise<void> {
     try {
       const stored = await this.redis.eval(
-        SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
+        RESEED_MOVED_KEY_VALIDATION,
         3,
         apiKeyValidationCacheKey(apiKey.keyHash),
         apiKeyOrganizationBlockedCacheKey(apiKey.organizationId),
         apiKeyRevokedCacheKey(apiKey.keyHash),
         JSON.stringify(apiKey),
         MOVED_KEY_VALIDATION_TTL_MS,
+        secondaryUserId,
       )
-      if (stored !== 1) {
+      if (stored === 2) {
+        this.logger.log(`Kept the fresh validation entry of moved key ${apiKey.keyHash}: a newer fill outranks the reseed`)
+      } else if (stored !== 1) {
         this.logger.warn(`Skipped reseeding the moved key ${apiKey.keyHash}: its fill guard rejected the entry`)
       }
     } catch (error) {
@@ -244,11 +287,14 @@ export class LinkedIdentityService {
    */
   private async moveApiKeys(em: EntityManager, primaryUserId: string, secondaryUserId: string): Promise<ApiKey[]> {
     const provider = secondaryUserId.slice(0, secondaryUserId.indexOf('|'))
-    const keys: ApiKey[] = await em.query(
-      `SELECT "organizationId", "userId", "name", "keyHash", "keyPrefix", "keySuffix", "permissions", "createdAt", "lastUsedAt", "expiresAt"
-       FROM "api_key" WHERE "userId" IN ($1, $2)`,
-      [primaryUserId, secondaryUserId],
-    )
+    // Entity hydration, not a raw projection: the permissions column is an
+    // enum[] that node-postgres cannot parse, so a raw query hands back the
+    // stored `"{write:boxes,...}"` string and the reseeded entry would 401
+    // every authentication of a moved key until the entry expired — the
+    // strategy's permission mapping dereferences it as an array. Loaded
+    // through the repository, the column transformer returns the real array
+    // the strategy caches.
+    const keys = await em.find(ApiKey, { where: { userId: In([primaryUserId, secondaryUserId]) } })
     const slot = (organizationId: string, name: string) => `${organizationId}/${name}`
     const held = new Set(
       keys.filter((key) => key.userId === primaryUserId).map((key) => slot(key.organizationId, key.name)),

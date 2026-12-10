@@ -4,6 +4,7 @@ describe('speculative create optimization defaults', () => {
     'BOX_CREATION_SPECULATIVE_CREATE_ENABLED',
     'BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT',
     'API_KEY_VALIDATION_CACHE_TTL_SECONDS',
+    'RUNNER_DIRECT_CREATE_ENABLED',
   ] as const
   const original = new Map(names.map((name) => [name, process.env[name]]))
 
@@ -29,6 +30,7 @@ describe('speculative create optimization defaults', () => {
     expect(config.boxCreationSpeculativeCreate.enabled).toBe(true)
     expect(config.boxCreationSpeculativeCreate.inflightLimit).toBe(100)
     expect(config.apiKey.validationCacheTtlSeconds).toBe(10_800)
+    expect(config.runnerDirectCreate.enabled).toBe(true)
   })
 
   it('allows the optimization and its resource bound to be explicitly enabled', () => {
@@ -46,10 +48,12 @@ describe('speculative create optimization defaults', () => {
   it('retains explicit false as an emergency fallback', () => {
     process.env.BOX_CREATION_QUOTA_REDIS_ENABLED = 'false'
     process.env.BOX_CREATION_SPECULATIVE_CREATE_ENABLED = 'false'
+    process.env.RUNNER_DIRECT_CREATE_ENABLED = 'false'
     jest.resetModules()
     const config = require('./configuration').configuration
 
     expect(config.boxCreationQuota.redisEnabled).toBe(false)
     expect(config.boxCreationSpeculativeCreate.enabled).toBe(false)
+    expect(config.runnerDirectCreate.enabled).toBe(false)
   })
 })

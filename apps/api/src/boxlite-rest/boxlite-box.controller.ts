@@ -69,6 +69,14 @@ import { SpeculativeCreateAdmissionService } from './speculative-create-admissio
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
+// Ceiling for the error-path diagnostic read in
+// persistedStartupFailureOrArtifact: it shares the wait lane the request
+// already found hanging, so it must never outlive the failure it explains.
+// The deadline leaves the original error standing, which was the answer
+// before the read existed. (Same pattern as the state waiter's
+// TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS.)
+const PERSISTED_FAILURE_READ_DEADLINE_MS = 2_000
+
 // Spec-first surface: the contract is openapi/box.openapi.yaml, not the
 // generated product spec (which `:prefix` routes would render invalid).
 @ApiExcludeController()
@@ -303,11 +311,16 @@ export class BoxliteBoxController {
                 }
                 // A readiness failure already carries the row's persisted
                 // verdict, so it reports directly; an abort artifact reads the
-                // row once below for the runner's persisted failure.
+                // row once below for the runner's persisted failure, keeping
+                // the admitted guard's 409 — not the abort — as the fallback.
                 if (readinessFailure) {
                   throw first.error
                 }
-                throw await this.persistedStartupFailureOrArtifact(box.id, organization.id, first.error)
+                throw await this.persistedStartupFailureOrArtifact(
+                  box.id,
+                  organization.id,
+                  settled.error instanceof BoxConflictError ? settled.error : first.error,
+                )
               }
             }
             throw first.error
@@ -362,20 +375,44 @@ export class BoxliteBoxController {
     organizationId: string,
     fallback: unknown,
   ): Promise<unknown> {
+    let deadline: NodeJS.Timeout | undefined
     try {
       // Cache-off: the verdict may have been written moments ago by the job
-      // completion path, and a stale lookup entry must not hide it.
-      const current = await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-      if (current.state === BoxState.ERROR) {
-        return new BoxReadinessError({
-          message: `Box state transition failed: ${current.errorReason || 'Unknown error'}`,
-          code: 'BOX_STATE_TRANSITION_FAILED',
-          boxId,
-        })
+      // completion path, and a stale lookup entry must not hide it. The read
+      // races a short deadline: it shares the wait lane this request already
+      // found hanging, and a read that never settles must not hold the
+      // response past the failure it explains — the deadline returns the
+      // fallback instead. Both losing branches resolve their own rejection,
+      // so a failure landing after the deadline won cannot surface unhandled.
+      const read = await Promise.race([
+        this.boxService
+          .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+          .then(
+            (box) => ({ box, error: undefined as unknown }),
+            (error) => ({ box: undefined, error }),
+          ),
+        new Promise<{ box: undefined; error: unknown }>((resolve) => {
+          deadline = setTimeout(
+            () => resolve({ box: undefined, error: new Error('persisted startup failure read exceeded its deadline') }),
+            PERSISTED_FAILURE_READ_DEADLINE_MS,
+          )
+        }),
+      ])
+      if (read.box) {
+        if (read.box.state === BoxState.ERROR) {
+          return new BoxReadinessError({
+            message: `Box state transition failed: ${read.box.errorReason || 'Unknown error'}`,
+            code: 'BOX_STATE_TRANSITION_FAILED',
+            boxId,
+          })
+        }
+      } else {
+        // A failed or timed-out read leaves the original error standing,
+        // which was the answer before this recovery existed.
+        this.logger.warn(`Persisted startup failure read for box ${boxId} did not answer: ${read.error}`)
       }
-    } catch {
-      // A failed read leaves the original error standing, which was the answer
-      // before this recovery existed.
+    } finally {
+      clearTimeout(deadline)
     }
     return fallback
   }

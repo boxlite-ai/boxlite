@@ -496,6 +496,54 @@ describe('BoxliteBoxController deferred admission race', () => {
     })
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
   })
+
+  // The abort artifact reads the row once for the persisted verdict; when the
+  // row carries none but the admission settled the admitted guard's 409, the
+  // 409 itself is the honest fallback — the AbortError would surface as a 500.
+  it('keeps the admitted guard 409 as the fallback when the row carries no verdict', async () => {
+    const { create, boxService } = makeDeferredHarness({
+      finalize: deferredConflict(new BoxConflictError()),
+      waitForStarted: abortFailure,
+      persistedRow: { state: BoxState.STARTING },
+    })
+
+    const error = (await create().catch((failure: unknown) => failure)) as HttpException
+
+    expect(error).toBeInstanceOf(BoxConflictError)
+    expect(error).not.toBeInstanceOf(BoxReadinessError)
+    // The one error-path read answered with a live row, so the admission's
+    // own artifact is what the caller sees.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+  })
+
+  // The diagnostic read shares the wait lane this request already found
+  // hanging; a read that never settles must not hold the response past the
+  // failure it explains — the deadline settles the fallback instead.
+  it('settles on the fallback when the persisted-failure read never answers', async () => {
+    jest.useFakeTimers()
+    try {
+      const abort = new Error('Box create aborted')
+      abort.name = 'AbortError'
+      const { create, boxService } = makeDeferredHarness({
+        finalize: () => Promise.reject(abort),
+        waitForStarted: () => new Promise(() => undefined),
+        persistedRow: { state: BoxState.STARTING },
+      })
+      boxService.findOneByIdOrName.mockImplementation(() => new Promise(() => undefined))
+
+      const pending = create().catch((failure: unknown) => failure)
+      await jest.advanceTimersByTimeAsync(0) // the admission settles; the race reports its artifact
+      await jest.advanceTimersByTimeAsync(2_000) // the diagnostic read's deadline passes
+
+      const error = (await pending) as Error
+      // The fallback is the admission artifact that won the race, not a hang
+      // and not a substituted error.
+      expect(error.name).toBe('AbortError')
+      expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
 })
 
 // The audit log for a visibility change must name the box and the mode asked

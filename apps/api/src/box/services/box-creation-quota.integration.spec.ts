@@ -579,41 +579,75 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     expect((await redis.hget(keys(organizationId).boxes, boxId))?.startsWith('active:')).toBe(true)
   }, 20_000)
 
+  // The observation guard, isolated from the grace window: a same-ID
+  // reservation recreated while a reconcile held a stale snapshot must not be
+  // released by the reconcile's observation of the older entry. The stamps are
+  // planted directly — the ACQUIRE stamp is the script's Redis clock, so a
+  // recreated attempt can no longer be pinned to a caller-chosen timestamp.
   it('does not release a same-ID reservation recreated with the same timestamp', async () => {
     await quota.reconcileOrganization(organizationId)
     const boxId = 'recreated-reservation'
-    const now = jest.spyOn(Date, 'now').mockReturnValue(1)
-    await quota.reserveExisting(organizationId, boxId, 10)
+    await redis.hset(keys(organizationId).boxes, boxId, 'reserved:1:first-attempt')
+    await redis.incr(keys(organizationId).count)
 
     const readHash = redis.hgetall.bind(redis)
     let releaseSnapshot!: () => void
     let snapshotReady!: () => void
     const ready = new Promise<void>((resolve) => (snapshotReady = resolve))
     const release = new Promise<void>((resolve) => (releaseSnapshot = resolve))
-    const hashSpy = jest.spyOn(redis, 'hgetall').mockImplementation(async (key: string) => {
+    const spy = jest.spyOn(redis, 'hgetall').mockImplementation(async (key: string) => {
       const snapshot = await readHash(key)
       snapshotReady()
       await release
       return snapshot
     })
     try {
-      now.mockReturnValue(2_000_000_000_000)
       const reconciling = quota.reconcileOrganization(organizationId)
       await ready
-      await quota.releaseExisting(organizationId, boxId)
-      now.mockReturnValue(1)
-      await quota.reserveExisting(organizationId, boxId, 10)
-      now.mockReturnValue(2_000_000_000_000)
+      await redis.hset(keys(organizationId).boxes, boxId, 'reserved:1:second-attempt')
       releaseSnapshot()
       await reconciling
     } finally {
       releaseSnapshot()
-      hashSpy.mockRestore()
-      now.mockRestore()
+      spy.mockRestore()
     }
 
     await expectRedisCount(organizationId, 1)
     expect(await redis.hexists(keys(organizationId).boxes, boxId)).toBe(1)
+  }, 20_000)
+
+  // The reservation stamp and the reconciliation's startedAt share the Redis
+  // clock (ACQUIRE writes the stamp from redis.call('TIME'), BEGIN returns the
+  // same clock), so the grace comparison never consults the local clock.
+  it('stamps reservations from the Redis clock', async () => {
+    const stamped = newBox('redis-stamped')
+    await quota.reserveExisting(organizationId, stamped.id, 1)
+
+    const value = await redis.hget(keys(organizationId).boxes, stamped.id)
+    const stamp = Number(value.replace('reserved:', '').split(':', 1)[0])
+    const [seconds, micros] = await redis.time()
+    const redisNow = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000)
+
+    expect(Number.isFinite(stamp)).toBe(true)
+    expect(Math.abs(stamp - redisNow)).toBeLessThan(5_000)
+  }, 20_000)
+
+  // A replica whose local clock skews ahead of Redis must not recycle a fresh
+  // reservation: under a local-clock grace comparison this skew ages the
+  // reservation past the whole window and releases a slot a live create owns.
+  it('ages reservation grace against the Redis clock, not the replica clock', async () => {
+    const fresh = newBox('fresh-reservation')
+    await quota.reserveExisting(organizationId, fresh.id, 1)
+
+    const skewed = jest.spyOn(Date, 'now').mockReturnValue(realNow() + 6 * 60 * 1000)
+    try {
+      await quota.reconcileOrganization(organizationId)
+    } finally {
+      skewed.mockRestore()
+    }
+
+    await expectRedisCount(organizationId, 1)
+    expect(await redis.hexists(keys(organizationId).boxes, fresh.id)).toBe(1)
   }, 20_000)
 
   it('isolates quota counters by organization', async () => {

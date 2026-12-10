@@ -472,13 +472,20 @@ export class JobService implements OnModuleDestroy {
     // Handle job completion for v2 runners - update box, artifact, or backup state.
     // A callback repeating the status the job already carries is a redelivery,
     // not a transition: its completion was handled when the job first reached it.
-    // Unlike the runner batch path, no CREATE_BOX at-least-once exception is
-    // carved out here: that path answers a runner callback that already
-    // returned success, so a repeated callback is the only retry a lost
-    // handler write can get, while this path only fires on a transition the
-    // calling flow owns and awaited — nothing here depends on a repeated call
-    // to retry a handler, so the narrower gate just keeps duplicate runs out.
-    if ((status === JobStatus.COMPLETED || status === JobStatus.FAILED) && previousStatus !== status) {
+    // The CREATE_BOX FAILED arm mirrors the runner batch path's at-least-once
+    // exemption below: both of that type's handlers write their Box effects
+    // through conditional statements, so a same-status failure redelivery is
+    // either a harmless no-op or the retry that un-sticks the box after a lost
+    // handler write. Unlike the runner batch path, the COMPLETED side stays
+    // narrow: this path only fires on a transition the calling flow owns and
+    // awaited — nothing here depends on a repeated call to retry a handler,
+    // so the narrower gate just keeps duplicate runs out.
+    const createBoxFailureRedelivery =
+      status === JobStatus.FAILED && updatedJob.type === JobType.CREATE_BOX && previousStatus === status
+    if (
+      (status === JobStatus.COMPLETED || status === JobStatus.FAILED) &&
+      (previousStatus !== status || createBoxFailureRedelivery)
+    ) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
         this.logger.error(`Error handling job completion for job ${jobId}:`, error)
@@ -788,19 +795,20 @@ export class JobService implements OnModuleDestroy {
       }
     }
 
-    // A terminal callback dispatches once per transition. The exception is a
-    // CREATE_BOX terminal callback, COMPLETED or FAILED, which is delivered
-    // at-least-once: both handlers write their Box effects through conditional
-    // statements — completeCreateBox for the STARTED/recovery write,
-    // failCreateBox for the ERROR write — so a redelivery after they landed is
-    // a harmless no-op (the CTE guards reject a row that already moved to its
-    // terminal state, was recovered, was destroyed, or left the job's runner),
-    // while a redelivery after a failed effect write is the retry that
-    // un-sticks the box — swallowing it turned a transient write failure
-    // permanent (the job row was already terminal, the box stayed mid-create,
-    // and nothing retried the write until the fifteen-minute activity timeout
-    // landed a generic timeout ERROR that buried the runner's real failure
-    // reason).
+    // A terminal callback dispatches once per transition. The exceptions are
+    // the types delivered at-least-once: a CREATE_BOX terminal callback,
+    // COMPLETED or FAILED, whose handlers write their Box effects through
+    // conditional statements — completeCreateBox for the STARTED/recovery
+    // write, failCreateBox for the ERROR write — and an EXPORT_CHECKPOINT
+    // terminal callback, whose receiver runs inside a transaction guarded by
+    // the checkpoint's pessimistic lock plus its activeJobId/runnerId checks,
+    // so a redelivery after an effect landed is a harmless no-op, while a
+    // redelivery after a failed effect write is the retry that un-sticks the
+    // box or the checkpoint — swallowing it turned a transient write failure
+    // permanent (the job row was already terminal, the box stayed mid-create
+    // or the checkpoint stayed in its creating state, and nothing retried the
+    // write until the fifteen-minute activity timeout landed a generic
+    // timeout ERROR that buried the runner's real failure reason).
     //
     // Design history: an earlier revision gated every type to stop two
     // CONCURRENT callbacks from double-dispatching. That concurrency concern
@@ -814,7 +822,9 @@ export class JobService implements OnModuleDestroy {
       const status = leadStatusById.get(jobId)
       if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
       const previousStatus = previousStatusById.get(jobId)
-      if (previousStatus === status && updatedJob.type !== JobType.CREATE_BOX) {
+      const exemptFromSameStatusGate =
+        updatedJob.type === JobType.CREATE_BOX || updatedJob.type === JobType.EXPORT_CHECKPOINT
+      if (previousStatus === status && !exemptFromSameStatusGate) {
         continue
       }
       const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})

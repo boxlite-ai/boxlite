@@ -661,6 +661,23 @@ describe('BoxliteProxyController', () => {
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
+  /**
+   * The runner lookup is started alongside the resume but must never hold a
+   * resume failure hostage: a lookup that never settles (a hung lane behind a
+   * stalled runner store) would otherwise keep a request alive past its
+   * timeout, since allSettled waits for both.
+   */
+  it('settles on the resume failure without waiting for a runner lookup that never answers', async () => {
+    const { controller, runnerService, autoResume, proxyHandler } = makeHarness()
+    autoResume.ensureReady.mockRejectedValue(new ForbiddenException('Organization is suspended'))
+    runnerService.findOne.mockReturnValue(new Promise(() => undefined))
+
+    await expect(
+      controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn()),
+    ).rejects.toThrow(ForbiddenException)
+    expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
   it('refreshes activity for the whole lifetime of a file transfer', async () => {
     jest.useFakeTimers()
     const { controller, boxService } = makeHarness()

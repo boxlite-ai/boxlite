@@ -127,6 +127,49 @@ describe('SpeculativeCreateAdmissionService', () => {
     expect(compensation.request).not.toHaveBeenCalled()
   })
 
+  /**
+   * A transaction that hangs past the commit deadline leaves its outcome
+   * unknown: the answer is the unavailable error (not a safe-to-replay
+   * rejection), and the reservation stays for reconciliation because the
+   * transition may still commit ADMITTED behind it.
+   */
+  it('answers with the unknown-commit error and keeps the reservation when the ADMITTED transaction hangs', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, quota, repository, compensation, work } = makeService()
+      // The decision transaction never answers; reject()'s own transition
+      // races the same unknown commit and lands on the conflict path, whose
+      // ADMITTED observation keeps the quota.
+      repository.transitionCreationAdmission
+        .mockReturnValueOnce(new Promise(() => undefined))
+        .mockRejectedValueOnce(new BoxConflictError())
+
+      const finalizing = service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 })
+      const assertion = expect(finalizing).rejects.toThrow('Box creation admission commit outcome is unknown')
+      await jest.advanceTimersByTimeAsync(10_000)
+      await assertion
+      expect(quota.trackCommitted).not.toHaveBeenCalled()
+
+      await service.reject({ id: 'box-1', organizationId: 'org-1' }, new Error('unknown outcome'))
+      expect(quota.releaseExisting).not.toHaveBeenCalled()
+      expect(compensation.request).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('returns the admitted Box when the transition lands within the commit deadline', async () => {
+    const { service, repository, work } = makeService()
+    repository.transitionCreationAdmission.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      return { id: 'box-1', organizationId: 'org-1', creationAdmission: BoxCreationAdmission.ADMITTED }
+    })
+
+    await expect(
+      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 }),
+    ).resolves.toMatchObject({ creationAdmission: BoxCreationAdmission.ADMITTED })
+  })
+
   it('aborts deferred admission after startup fails without reserving or committing', async () => {
     const { service, quota, repository } = makeService()
     const controller = new AbortController()

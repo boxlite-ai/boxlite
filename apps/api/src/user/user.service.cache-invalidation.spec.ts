@@ -5,7 +5,7 @@
 
 import { UserService } from './user.service'
 import { User } from './user.entity'
-import { apiKeyValidationCacheKey } from '../common/utils/api-key'
+import { apiKeyUserChangedCacheKey, apiKeyValidationCacheKey, apiKeyValidationCacheKeyLegacy } from '../common/utils/api-key'
 
 describe('UserService authentication cache invalidation', () => {
   function makeService(redis?: { del: jest.Mock }) {
@@ -32,16 +32,20 @@ describe('UserService authentication cache invalidation', () => {
     expect(redis.del).toHaveBeenCalledWith('api-key:user:user-1')
   })
 
-  it('deletes the shared validation entries of the keys the user owns when the role changes', async () => {
+  it('deletes both names of the shared validation entries of the keys the user owns when the role changes', async () => {
     const redis = { del: jest.fn().mockResolvedValue(1) }
     const { service, apiKeyRepository } = makeService(redis)
 
     await service.update('user-1', { role: 'admin' } as never)
 
     expect(apiKeyRepository.find).toHaveBeenCalledWith({ where: { userId: 'user-1' }, select: ['keyHash'] })
+    // The wrapped name this release reads and the flat name the previous
+    // release reads go in the same DEL.
     expect(redis.del).toHaveBeenCalledWith([
       apiKeyValidationCacheKey('hash-1'),
+      apiKeyValidationCacheKeyLegacy('hash-1'),
       apiKeyValidationCacheKey('hash-2'),
+      apiKeyValidationCacheKeyLegacy('hash-2'),
     ])
   })
 
@@ -52,16 +56,46 @@ describe('UserService authentication cache invalidation', () => {
     await service.update('user-1', { email: 'new@example.com' } as never)
 
     expect(apiKeyRepository.find).toHaveBeenCalled()
-    expect(redis.del).toHaveBeenCalledWith([apiKeyValidationCacheKey('hash-1'), apiKeyValidationCacheKey('hash-2')])
+    expect(redis.del).toHaveBeenCalledWith([
+      apiKeyValidationCacheKey('hash-1'),
+      apiKeyValidationCacheKeyLegacy('hash-1'),
+      apiKeyValidationCacheKey('hash-2'),
+      apiKeyValidationCacheKeyLegacy('hash-2'),
+    ])
+  })
+
+  it('tombstones a role change before deleting the validation entries', async () => {
+    const redis = { set: jest.fn().mockResolvedValue('OK'), del: jest.fn().mockResolvedValue(1) }
+    const { service } = makeService(redis)
+
+    await service.update('user-1', { role: 'admin' } as never)
+
+    // The tombstone rejects refills while the change propagates; issuing it
+    // before the deletes on the same connection means no delete can be
+    // undone by an in-flight fill.
+    expect(redis.set).toHaveBeenCalledWith(apiKeyUserChangedCacheKey('user-1'), '1', 'PX', 60_000)
+    expect(redis.set.mock.invocationCallOrder[0]).toBeLessThan(redis.del.mock.invocationCallOrder[1])
+  })
+
+  it('writes the tombstone even when the user owns no keys', async () => {
+    const redis = { set: jest.fn().mockResolvedValue('OK'), del: jest.fn().mockResolvedValue(1) }
+    const { service, apiKeyRepository } = makeService(redis)
+    apiKeyRepository.find.mockResolvedValue([])
+
+    await service.update('user-1', { email: 'new@example.com' } as never)
+
+    expect(redis.set).toHaveBeenCalledWith(apiKeyUserChangedCacheKey('user-1'), '1', 'PX', 60_000)
+    expect(redis.del).toHaveBeenCalledTimes(1)
   })
 
   it('leaves the shared validation entries alone when only the name changes', async () => {
-    const redis = { del: jest.fn().mockResolvedValue(1) }
+    const redis = { set: jest.fn().mockResolvedValue('OK'), del: jest.fn().mockResolvedValue(1) }
     const { service, apiKeyRepository } = makeService(redis)
 
     await service.update('user-1', { name: 'Renamed' } as never)
 
     expect(apiKeyRepository.find).not.toHaveBeenCalled()
+    expect(redis.set).not.toHaveBeenCalled()
     expect(redis.del).toHaveBeenCalledTimes(1)
     expect(redis.del).toHaveBeenCalledWith('api-key:user:user-1')
   })

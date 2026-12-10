@@ -76,27 +76,72 @@ function generationKey(cacheKey: string): string {
 
 // Invalidation is a write-side correction: a failed one leaves the stale entry
 // serving until its TTL. The eval is retried with backoff like the deleted
-// organization's key invalidation, and the last failure is still logged with
-// the cache key, which carries the organization or membership identifier.
-async function invalidate(redis: Redis, cacheKey: string): Promise<void> {
-  for (let attempt = 0; attempt < 3; attempt++) {
+// organization's key invalidation; when every awaited attempt fails, a bounded
+// background repair keeps retrying so the shared entry does not have to wait
+// out its TTL, and every failure is logged with the cache key, which carries
+// the organization or membership identifier.
+const INVALIDATION_ATTEMPTS = 3
+const INVALIDATION_REPAIR_ATTEMPTS = 3
+const INVALIDATION_REPAIR_BACKOFF_BASE_MS = 250
+
+async function invalidate(redis: Redis, cacheKey: string): Promise<boolean> {
+  for (let attempt = 0; attempt < INVALIDATION_ATTEMPTS; attempt++) {
     try {
       await redis.eval(INVALIDATE, 2, generationKey(cacheKey), cacheKey)
-      return
+      return true
     } catch (error) {
-      if (attempt === 2) {
+      if (attempt === INVALIDATION_ATTEMPTS - 1) {
         logger.error(`Failed to invalidate organization access cache ${cacheKey}:`, error)
-        return
+        return false
       }
       await setTimeout(50 * 2 ** attempt)
     }
   }
+  return false
+}
+
+// Fire-and-forget follow-up for a failed organization invalidation: retry on
+// increasing intervals until the DEL lands or the attempts run out, then clear
+// the local entry the reads during the failure window may have refilled from
+// the stale shared value. Membership keys have no local layer and expire on
+// their own short TTL, so only the organization key is repaired.
+async function repairInvalidation(redis: Redis, cacheKey: string): Promise<void> {
+  for (let attempt = 0; attempt < INVALIDATION_REPAIR_ATTEMPTS; attempt++) {
+    await setTimeout(INVALIDATION_REPAIR_BACKOFF_BASE_MS * 2 ** attempt)
+    try {
+      await redis.eval(INVALIDATE, 2, generationKey(cacheKey), cacheKey)
+    } catch (error) {
+      logger.error(`Background repair failed to invalidate organization access cache ${cacheKey}:`, error)
+      continue
+    }
+    organizationAccessLocalCache.delete(cacheKey)
+    return
+  }
+  logger.error(
+    `Gave up repairing the organization access cache invalidation for ${cacheKey}; the stale shared entry serves until its TTL`,
+  )
 }
 
 export async function invalidateOrganizationAccessCache(redis: Redis, organizationId: string): Promise<void> {
   const cacheKey = `organization:${canonicalOrganizationId(organizationId)}`
-  organizationAccessLocalCache.delete(cacheKey)
-  await invalidate(redis, cacheKey)
+  // The local entry is cleared only once the shared one is actually gone:
+  // deleting it before the eval would let a concurrent read refill it from
+  // the stale shared value while the retries are still in flight.
+  if (await invalidate(redis, cacheKey)) {
+    organizationAccessLocalCache.delete(cacheKey)
+    return
+  }
+  // The awaited retries failed for good; hand the correction to a bounded
+  // background repair instead of leaving the stale shared entry serving until
+  // its TTL. The repair catches its own per-attempt failures; this catch only
+  // keeps a defect in the repair itself from surfacing as an unhandled
+  // rejection.
+  void repairInvalidation(redis, cacheKey).catch((error) =>
+    logger.error(
+      `Unexpected failure repairing the organization access cache invalidation for ${cacheKey}:`,
+      error,
+    ),
+  )
 }
 
 export async function invalidateMembershipAccessCache(

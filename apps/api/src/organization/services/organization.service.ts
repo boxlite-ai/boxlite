@@ -58,7 +58,7 @@ import {
   OrganizationAccessCache,
 } from './organization-access-cache.service'
 import { ApiKey } from '../../api-key/api-key.entity'
-import { apiKeyOrganizationBlockedCacheKey, apiKeyValidationCacheKey } from '../../common/utils/api-key'
+import { apiKeyOrganizationBlockedCacheKey, apiKeyValidationCacheKey, apiKeyValidationCacheKeyLegacy } from '../../common/utils/api-key'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 
@@ -280,15 +280,24 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     }
 
     const keyHashes = await this.removeWithEntityManager(this.organizationRepository.manager, organization)
-    await invalidateOrganizationAccessCache(this.redis, organizationId)
-    await this.invalidateDeletedOrganizationApiKeys(organizationId, keyHashes)
+    // `organization.id` is the canonical database id; invalidation keys are
+    // read back under that form, so a mixed-case or braced request argument
+    // must not leak into the block marker.
+    await invalidateOrganizationAccessCache(this.redis, organization.id)
+    await this.invalidateDeletedOrganizationApiKeys(organization.id, keyHashes)
   }
 
   private async invalidateDeletedOrganizationApiKeys(organizationId: string, keyHashes: string[]): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await this.redis.set(apiKeyOrganizationBlockedCacheKey(organizationId), '1', 'PX', 7 * 24 * 60 * 60 * 1000)
-        if (keyHashes.length) await this.redis.del(...keyHashes.map(apiKeyValidationCacheKey))
+        if (keyHashes.length)
+          await this.redis.del(
+            ...keyHashes.flatMap((keyHash) => [
+              apiKeyValidationCacheKey(keyHash),
+              apiKeyValidationCacheKeyLegacy(keyHash),
+            ]),
+          )
         return
       } catch (error) {
         if (attempt === 2) {

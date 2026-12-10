@@ -196,19 +196,21 @@ describe('BoxCreationQuotaService', () => {
       const { service, redis } = makeService()
       const hash = new Map<string, string>()
       let count = 0
-      let storedValue = ''
+      let storedToken = ''
       redis.eval.mockImplementation(async (script: string, _numKeys: number, ...args: string[]) => {
         const source = String(script)
         if (source.includes("'HSET'") && source.includes("'INCR'")) {
-          // ACQUIRE committed server-side but its reply never comes back.
-          hash.set(args[4], `reserved:${args[5]}:${args[6]}`)
-          storedValue = `reserved:${args[5]}:${args[6]}`
+          // ACQUIRE committed server-side but its reply never comes back; the
+          // stamp is the script's own (Redis TIME in production).
+          storedToken = args[5]
+          hash.set(args[4], `reserved:${Date.now()}:${args[5]}`)
           count += 1
           return new Promise(() => undefined)
         }
-        if (source.includes("'HGET'") && source.includes('~= ARGV[2]')) {
-          // KEYS: count, boxes — ARGV: boxId, owned value.
-          if (hash.get(args[2]) !== args[3]) return 0
+        if (source.includes("'HEXISTS'") && source.includes("':' .. ARGV[2]")) {
+          // KEYS: count, boxes — ARGV: boxId, this attempt's token.
+          const value = hash.get(args[2])
+          if (!value || !value.endsWith(`:${args[3]}`)) return 0
           hash.delete(args[2])
           count -= 1
           return count
@@ -226,12 +228,14 @@ describe('BoxCreationQuotaService', () => {
       await assertion
       await Promise.resolve()
 
-      const release = redis.eval.mock.calls.find(([script]) => String(script).includes("'HGET'"))
+      const release = redis.eval.mock.calls.find(
+        ([script]) => String(script).includes("'HEXISTS'") && String(script).includes("':' .. ARGV[2]"),
+      )
       expect(release).toBeDefined()
       expect(release![4]).toBe('box-1')
-      // The conditional release targets exactly the value this attempt's
-      // ACQUIRE stored — never a bare box id.
-      expect(release![5]).toBe(storedValue)
+      // The conditional release targets exactly this attempt's token: the
+      // stamp inside the stored value is the script's, not the caller's.
+      expect(release![5]).toBe(storedToken)
       expect(hash.has('box-1')).toBe(false)
       expect(count).toBe(0)
       expect(persist).not.toHaveBeenCalled()
@@ -249,13 +253,13 @@ describe('BoxCreationQuotaService', () => {
       redis.eval.mockImplementation(async (script: string, _numKeys: number, ...args: string[]) => {
         const source = String(script)
         if (source.includes("'HSET'") && source.includes("'INCR'")) {
-          hash.set(args[4], `reserved:${args[5]}:${args[6]}`)
+          hash.set(args[4], `reserved:${Date.now()}:${args[5]}`)
           count += 1
           return new Promise(() => undefined)
         }
-        if (source.includes("'HGET'") && source.includes('~= ARGV[2]')) {
-          // KEYS: count, boxes — ARGV: boxId, owned value.
-          if (hash.get(args[2]) !== args[3]) return 0
+        if (source.includes("'HEXISTS'") && source.includes("':' .. ARGV[2]")) {
+          const value = hash.get(args[2])
+          if (!value || !value.endsWith(`:${args[3]}`)) return 0
           hash.delete(args[2])
           count -= 1
           return count
@@ -616,6 +620,48 @@ describe('BoxCreationQuotaService', () => {
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('Redis quota reconciliation failed'))
     } finally {
       deadline.mockRestore()
+    }
+  })
+
+  /**
+   * reconcileShared hands back another caller's in-flight repair verbatim, and
+   * that promise answers to the signal of the caller that started it — not to
+   * this one. The cron's deadline therefore races the join instead of
+   * aborting it: the pass stops waiting after 30s, marks the organization
+   * dirty, and moves on, while the hung repair keeps its shared-map entry
+   * until it settles.
+   */
+  it('stops waiting on an in-flight repair after the cron deadline and keeps later organizations', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis, dataSource } = makeService()
+      ;(redis as any).scan = jest.fn().mockResolvedValue(['0', []])
+      // A repair another caller started, hung forever on a silent Redis.
+      const hung = new Promise<boolean>(() => undefined)
+      void hung.catch(() => undefined)
+      ;(service as any).reconciliations.set(organizationId, hung)
+      ;(service as any).dirtyOrganizations.add(organizationId)
+      const otherOrganizationId = '22222222-2222-4222-8222-222222222222'
+      ;(service as any).dirtyOrganizations.add(otherOrganizationId)
+      redis.eval.mockResolvedValue([1, 1])
+      dataSource.getRepository.mockReturnValue({ find: jest.fn().mockResolvedValue([]) })
+      const deadline = jest.spyOn(AbortSignal, 'timeout')
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+      const cron = service.reconcileDirty()
+      const assertion = expect(cron).resolves.toBeUndefined()
+      await jest.advanceTimersByTimeAsync(30_000)
+      await assertion
+
+      expect(deadline).toHaveBeenCalledWith(30_000)
+      // The joined repair was never aborted and its entry survives — only a
+      // settled repair removes itself.
+      expect((service as any).reconciliations.get(organizationId)).toBe(hung)
+      expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
+      expect((service as any).dirtyOrganizations.has(otherOrganizationId)).toBe(false)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Redis quota reconciliation failed'))
+    } finally {
+      jest.useRealTimers()
     }
   })
 

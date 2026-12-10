@@ -371,4 +371,28 @@ describe('BoxStateWaiterService', () => {
     expect(error.getResponse()).toMatchObject({ boxId: 'box-1' })
     jest.useRealTimers()
   })
+
+  /**
+   * The enrichment shares the cache lane the diagnostic read found hanging,
+   * so it waits inside the same deadline as the read: a hung DTO build
+   * settles the plain timeout instead of hanging the last thing that could
+   * settle the wait.
+   */
+  it('still settles at the timeout when the diagnostic read\'s enrichment hangs', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter(BoxState.CREATING)
+    boxService.toBoxDto.mockImplementation((box: any) =>
+      box.state === BoxState.CREATING ? new Promise(() => undefined) : Promise.resolve(box),
+    )
+    const pending = waiter.waitForStarted('box-1', 'org-1', 1).catch((error) => error)
+    await Promise.resolve()
+    await jest.advanceTimersByTimeAsync(1_000) // the wait's timeout fires
+    await jest.advanceTimersByTimeAsync(2_000) // the diagnostic read's deadline passes
+
+    const error = await pending
+    expect(error).toBeInstanceOf(RequestTimeoutException)
+    expect(error).not.toBeInstanceOf(BoxPreparingImageTimeoutError)
+    expect(error.getResponse()).toMatchObject({ boxId: 'box-1' })
+    jest.useRealTimers()
+  })
 })

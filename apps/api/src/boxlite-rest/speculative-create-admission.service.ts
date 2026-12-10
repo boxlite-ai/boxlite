@@ -26,6 +26,12 @@ const INFLIGHT_STALE_MS = 10 * 60 * 1000
 // connected-but-silent Redis never rejects either command. Aligned with the
 // quota eval deadline in box-creation-quota.service.ts and the catalog-epoch
 // read in image-resolver.service.ts.
+// A connected-but-silent Redis never rejects the acquire/release EVALs, so
+// their waits are bounded below. The ADMITTED transition's own lock wait is
+// bounded at 5s inside the repository (CREATION_ADMISSION_LOCK_TIMEOUT_MS),
+// and its post-commit cache invalidation is bounded in kind, so a commit that
+// outlives this deadline has stuck on something those bounds do not cover.
+const ADMISSION_COMMIT_DEADLINE_MS = 10_000
 const SPECULATIVE_REDIS_WAIT_MS = 1000
 const ACQUIRE_INFLIGHT = `
 local now = tonumber(ARGV[1])
@@ -110,10 +116,12 @@ export class SpeculativeCreateAdmissionService {
       signal?.throwIfAborted()
 
       transitionStarted = true
-      const admitted = await this.boxRepository.transitionCreationAdmission(
-        box.id,
-        BoxCreationAdmission.PENDING,
-        BoxCreationAdmission.ADMITTED,
+      const admitted = await this.raceCommitDeadline(
+        this.boxRepository.transitionCreationAdmission(
+          box.id,
+          BoxCreationAdmission.PENDING,
+          BoxCreationAdmission.ADMITTED,
+        ),
       )
       await this.creationQuota.trackCommitted(box.organizationId, box.id)
       // ADMITTED is the decision commit point. Later observation or notification
@@ -178,6 +186,31 @@ export class SpeculativeCreateAdmissionService {
       ])
     } finally {
       signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  // The ADMITTED decision commit must answer within this deadline: a database
+  // that hangs past it otherwise holds the create request forever. The
+  // deadline rejects the wait, not the transaction — by then the caller has
+  // marked transitionStarted and its catch keeps the reservation, because the
+  // commit outcome may be unknown. The race consumes work's rejection while it
+  // races below; this handle only covers a deadline that outlives the
+  // caller's await, where the rejection would otherwise surface as an
+  // unhandledRejection.
+  private async raceCommitDeadline<T>(work: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    void work.catch(() => undefined)
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new BoxCreationAdmissionUnavailableError('Box creation admission commit outcome is unknown', 5))
+          }, ADMISSION_COMMIT_DEADLINE_MS)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
     }
   }
 

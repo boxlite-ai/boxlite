@@ -3,6 +3,14 @@ import { DataSource } from 'typeorm'
 import { AddBoxCreationAdmission1796083200000 } from './1796083200000-add-box-creation-admission-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const connectionOptions = {
+  type: 'postgres' as const,
+  host: process.env.DB_HOST,
+  port: Number(process.env.DB_PORT || 5432),
+  username: process.env.DB_USERNAME,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_DATABASE,
+}
 const schema = `admission_migration_${process.pid}_${randomUUID().replaceAll('-', '')}`
 
 describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () => {
@@ -169,4 +177,75 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
     expect(await readValidity()).toBe(true)
     await runner.release()
   }, 20_000)
+
+  // The drain and the drop commit atomically: the advisory count reads only
+  // committed rows, so an insert that was still uncommitted then cannot slip
+  // past the recount taken inside the ACCESS EXCLUSIVE lock. The competing
+  // transaction blocks the reversion — on the CONCURRENTLY index drop's
+  // old-snapshot wait or on the table lock — and its commit lands before the
+  // recount runs, so the reversion refuses instead of stranding a pending Box
+  // whose columns are gone, and drains cleanly on the retry.
+  it('counts an insert that commits while the reversion waits for the exclusive lock', async () => {
+    const runner = dataSource.createQueryRunner()
+    const migration = new AddBoxCreationAdmission1796083200000()
+    await migration.up(runner)
+
+    const competing = await new DataSource({ ...connectionOptions, extra: {} }).initialize()
+    const competingRunner = competing.createQueryRunner()
+    try {
+      // One pooled connection carries the whole competing transaction: its
+      // uncommitted RowExclusive lock is what the reversion queues behind.
+      await competingRunner.query('BEGIN')
+      await competingRunner.query(
+        `INSERT INTO "${schema}"."box" (id, "creationAdmission") VALUES ('box-race', 'pending')`,
+      )
+
+      const reverting = migration.down(runner)
+      void reverting.catch(() => undefined)
+
+      // The reversion first counts committed rows (none); the competing
+      // transaction then blocks it — on the CONCURRENTLY index drop's
+      // old-snapshot wait or on the ACCESS EXCLUSIVE table lock. Those waits
+      // surface as wait_event_type='Lock' on the reversion's own query
+      // (the lock request itself rides a virtualxid, invisible as an
+      // ungranted relation row), and either way the recount inside the lock
+      // has not run yet, so a commit here must be caught by it.
+      const deadline = Date.now() + 10_000
+      let blocked = false
+      while (Date.now() < deadline) {
+        const [waiter] = await dataSource.query(
+          `SELECT 1 FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock'
+            AND (query LIKE '%LOCK TABLE "box" IN ACCESS EXCLUSIVE MODE%'
+              OR query LIKE '%DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"%')`,
+        )
+        if (waiter) {
+          blocked = true
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      expect(blocked).toBe(true)
+
+      await competingRunner.query('COMMIT')
+
+      await expect(reverting).rejects.toThrow(/still pending or rejected/)
+      const surviving = await runner.query(
+        `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = '${schema}' AND table_name = 'box' AND column_name = 'creationAdmission'`,
+      )
+      expect(surviving).toHaveLength(1)
+
+      await runner.query(`DELETE FROM "${schema}"."box" WHERE id = 'box-race'`)
+      await migration.down(runner)
+      const columns = await runner.query(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = 'box'`,
+      )
+      expect(columns.map((row) => row.column_name)).toEqual(['id', 'state'])
+    } finally {
+      await competingRunner.release()
+      await competing.destroy()
+      await runner.release()
+    }
+  }, 30_000)
 })

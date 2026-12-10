@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { NotFoundException } from '@nestjs/common'
+import { RunnerController } from '../controllers/runner.controller'
 import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
 
@@ -462,5 +464,60 @@ describe('RunnerService heartbeat candidate-cache invalidation', () => {
     await service.findAvailableRunners({})
 
     expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
+})
+
+// The admin full read is uncached on purpose: the lookup cache's window would
+// otherwise answer 200 for a runner another instance just deleted.
+describe('RunnerController admin full read', () => {
+  const row = {
+    id: 'runner-1',
+    name: 'runner-1',
+    domain: 'runner-1.example.com',
+    apiUrl: 'https://runner-1.example.com',
+    state: RunnerState.READY,
+    apiVersion: '2',
+    cpu: 8,
+    memoryGiB: 16,
+    diskGiB: 100,
+    region: 'reg-1',
+    class: 'small',
+    createdAt: new Date('2026-01-01T00:00:00Z'),
+    updatedAt: new Date('2026-01-01T00:00:00Z'),
+  }
+
+  function makeControllerHarness() {
+    const runnerRepository = {
+      findOne: jest.fn().mockResolvedValue(row),
+      findOneOrFail: jest.fn().mockResolvedValue(row),
+      find: jest.fn(),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+    }
+    const service = new RunnerService(
+      runnerRepository as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { getOrThrow: jest.fn().mockReturnValue(1) } as any,
+      {} as any,
+      {} as any,
+      { queryResultCache: { remove: jest.fn().mockResolvedValue(undefined) } } as any,
+      {} as any,
+    )
+    return { controller: new RunnerController(service as any), runnerRepository }
+  }
+
+  it('reports 404 as soon as another instance deletes the runner', async () => {
+    const { controller, runnerRepository } = makeControllerHarness()
+
+    // Any path through the cached lookup warms the local layer this endpoint
+    // used to read through; the read itself still answers.
+    await controller.getRunnerByIdFull('runner-1' as never)
+
+    // Another instance deletes the row; this instance's caches still hold the
+    // snapshot, and the endpoint must not serve it.
+    runnerRepository.findOne.mockResolvedValue(null)
+
+    await expect(controller.getRunnerByIdFull('runner-1' as never)).rejects.toThrow(NotFoundException)
   })
 })

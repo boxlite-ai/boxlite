@@ -150,9 +150,9 @@ describe('ApiKeyService revocation cache invalidation', () => {
         ops.push(`set:${key}`)
         return 'OK'
       }),
-      del: jest.fn(async (key: string) => {
-        ops.push(`del:${key}`)
-        return 1
+      del: jest.fn(async (...keys: string[]) => {
+        for (const key of keys) ops.push(`del:${key}`)
+        return keys.length
       }),
     }
     const service = new ApiKeyService(repository as never, {} as never, redis as never, {} as never)
@@ -160,22 +160,28 @@ describe('ApiKeyService revocation cache invalidation', () => {
     return { service, redis, ops, error, apiKey, manager }
   }
 
-  it('tombstones a deleted key before dropping its validation entry', async () => {
+  it('tombstones a deleted key before dropping both validation entries', async () => {
     const { service, ops, apiKey, manager } = makeInvalidationService('hash-1')
 
     await service.deleteApiKey('org-1', 'user-1', 'key')
 
     expect(manager.remove).toHaveBeenCalledWith(apiKey)
-    expect(ops).toEqual(['set:api-key:revoked:hash-1', 'del:api-key:validation:v2:hash-1'])
+    // Both names go: the wrapped entry this release reads and the flat twin
+    // replicas on the previous release read.
+    expect(ops).toEqual([
+      'set:api-key:revoked:hash-1',
+      'del:api-key:validation:v2:hash-1',
+      'del:api-key:validation:hash-1',
+    ])
   })
 
-  it('still drops the validation entry when the tombstone write is rejected', async () => {
+  it('still drops the validation entries when the tombstone write is rejected', async () => {
     const { service, redis, ops, error } = makeInvalidationService('hash-2')
     redis.set.mockRejectedValue(new Error('Redis unavailable'))
 
     await service.deleteApiKey('org-1', 'user-1', 'key')
 
-    expect(ops).toEqual(['del:api-key:validation:v2:hash-2'])
+    expect(ops).toEqual(['del:api-key:validation:v2:hash-2', 'del:api-key:validation:hash-2'])
     expect(error).toHaveBeenCalledWith(expect.stringContaining('hash-2'), expect.any(Error))
   })
 
@@ -186,7 +192,7 @@ describe('ApiKeyService revocation cache invalidation', () => {
     await service.deleteApiKey('org-1', 'user-1', 'key')
 
     expect(redis.del).toHaveBeenCalledTimes(3)
-    expect(redis.del).toHaveBeenCalledWith('api-key:validation:v2:hash-3')
+    expect(redis.del).toHaveBeenCalledWith('api-key:validation:v2:hash-3', 'api-key:validation:hash-3')
     expect(error).toHaveBeenCalledWith(expect.stringContaining('keyHash hash-3'), expect.any(Error))
   })
 })

@@ -40,6 +40,14 @@ export class TtlLruCache<K, V> {
     }
   }
 
+  // An absolute-deadline variant of set: the caller owns the wall-clock expiry
+  // (a shared record's expiresAt) and the entry dies at that instant instead
+  // of ttlMs from the write. Same semantics as set — a deadline at or before
+  // now is a no-op set.
+  setAbsolute(key: K, value: V, expiresAt: number): void {
+    this.set(key, value, expiresAt - Date.now())
+  }
+
   delete(key: K): void {
     this.entries.delete(key)
   }

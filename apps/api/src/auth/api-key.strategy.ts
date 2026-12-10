@@ -19,7 +19,9 @@ import { RunnerService } from '../box/services/runner.service'
 import {
   apiKeyOrganizationBlockedCacheKey,
   apiKeyRevokedCacheKey,
+  apiKeyUserChangedCacheKey,
   apiKeyValidationCacheKey,
+  apiKeyValidationCacheKeyLegacy,
   generateApiKeyHash,
   SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
 } from '../common/utils/api-key'
@@ -266,13 +268,21 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     try {
       const stored = await this.redis.eval(
         SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
-        3,
+        5,
         apiKeyValidationCacheKey(keyHash),
         apiKeyOrganizationBlockedCacheKey(apiKey.organizationId),
         apiKeyRevokedCacheKey(keyHash),
+        apiKeyUserChangedCacheKey(apiKey.userId),
+        apiKeyValidationCacheKeyLegacy(keyHash),
         JSON.stringify(user ? { apiKey, user } : apiKey),
         ttlMs,
+        JSON.stringify(apiKey),
       )
+      // The user-changed tombstone skips only the refill: the database read
+      // above already answered the request with current values, and caching
+      // must wait for the tombstone so an in-flight pre-change read cannot
+      // write the previous role or email back.
+      if (stored === 2) return
       if (stored !== 1) throw new UnauthorizedException('This API key is no longer active')
       if (user) {
         this.principalCache.set(keyHash, {

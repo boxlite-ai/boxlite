@@ -20,6 +20,7 @@ import Redis from 'ioredis'
 import {
   apiKeyRevokedCacheKey,
   apiKeyValidationCacheKey,
+  apiKeyValidationCacheKeyLegacy,
   extractKeyDisplayPrefix,
   generateApiKeyHash,
   generateApiKeyValue,
@@ -253,24 +254,35 @@ export class ApiKeyService {
     await this.invalidateApiKeyCache(apiKey.keyHash)
   }
 
-  // Tombstones first, then drops the validation entry: a request that read the
+  // Tombstones first, then drops the validation entries: a request that read the
   // key from PostgreSQL just before a delete committed cannot refill the entry
   // afterwards, because its fill now meets the tombstone in the Lua guard and
-  // is rejected instead of caching the revoked answer for the full TTL. The
-  // two writes fail separately: a rejected tombstone must not skip the delete,
-  // and the entry — not the marker — is what keeps serving a revoked key, so
-  // only the delete is retried.
+  // is rejected instead of caching the revoked answer for the full TTL. Both
+  // validation names go — the wrapped entry this release reads and the flat
+  // twin replicas on the previous release read — so the revocation clears
+  // both replica generations at once. The two writes fail separately and are
+  // each retried: a lost tombstone would let a refill race republish the
+  // revoked entry for the remaining TTL, and the entries — not the marker —
+  // are what keep serving a revoked key.
   private async invalidateApiKeyCache(keyHash: string): Promise<void> {
     const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
     const cacheKey = apiKeyValidationCacheKey(keyHash)
-    try {
-      await this.redis.set(tombstoneKey, '1', 'PX', API_KEY_REVOKED_TTL_MS)
-    } catch (error) {
-      this.logger.error(`Error tombstoning revoked API key ${tombstoneKey} (keyHash ${keyHash}):`, error)
+    const legacyCacheKey = apiKeyValidationCacheKeyLegacy(keyHash)
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.redis.set(tombstoneKey, '1', 'PX', API_KEY_REVOKED_TTL_MS)
+        break
+      } catch (error) {
+        if (attempt === 2) {
+          this.logger.error(`Error tombstoning revoked API key ${tombstoneKey} (keyHash ${keyHash}):`, error)
+        } else {
+          await setTimeout(50 * 2 ** attempt)
+        }
+      }
     }
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        await this.redis.del(cacheKey)
+        await this.redis.del(cacheKey, legacyCacheKey)
         this.logger.debug(`Invalidated cache for API key: ${cacheKey}`)
         return
       } catch (error) {

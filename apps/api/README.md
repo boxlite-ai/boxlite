@@ -169,17 +169,25 @@ user lookup is stored with the key in the same validation entry, with a
 60-second process-local principal layer in front of Redis; shared hits therefore
 avoid both the API-key and User PostgreSQL reads, including after the independent
 60-second user cache expires. The shared entry lives under `api-key:validation:v2:<hash>`;
-entries written by earlier formats are orphaned and age out instead of being read
-with the wrong shape. A role or email change deletes the user entry and the
-affected keys' shared validation entries right after the write commits, so the
-new role reaches the next shared read at once. Local invalidation is per writer
-instance: a role change or revoked key already cached by another process can be
-served there for up to 60 seconds; failed shared invalidation falls back to the
-three-hour TTL. Legacy entries containing only an API key remain
-readable and are upgraded after the next successful user lookup — an account
-link relies on that: it deletes each moved key's entry and reseeds it with a
-short-lived key-only copy, so the next lookup serves the key immediately and
-re-resolves the new owner instead of caching the old one for the full TTL.
+reads consult only that versioned name, so entries of any other shape age out instead of
+being read with the wrong one. Fills also write the previous release's flat key-only payload
+under the unversioned `api-key:validation:<hash>` with the same TTL, in the same Lua call, so
+replicas on the earlier release keep reading fresh data during a rolling upgrade. A role or
+email change writes a 60-second `api-key:user-changed:<userId>` tombstone, then deletes the
+user entry and both names of the affected keys' shared validation entries right after the
+write commits: a request that read an entry before the commit meets the tombstone in the fill
+guard and skips the refill, keeping its fresh database answer uncached, while no instance
+invalidates its 60-second local principal layer, so every replica, including the one that
+made the change, serves the previous entry until that layer expires. Revocations tombstone
+the key under the unversioned `api-key:revoked:<hash>` and delete both validation names, so
+a revocation on this release clears both replica generations at once; a revocation performed
+by a replica on the earlier release cannot delete the versioned entry, which expires with
+its own TTL, and the flat entries its racing refills recreate are never read here. Failed
+shared invalidation falls back to the three-hour TTL. Legacy entries containing only an API
+key remain readable and are upgraded after the next successful user lookup — an account link
+relies on that: it deletes each moved key's entry and reseeds it with a short-lived key-only
+copy, so the next lookup serves the key immediately and re-resolves the new owner instead of
+caching the old one for the full TTL.
 Deleting an
 organization removes its API keys in the deletion transaction, then sets a
 seven-day organization-block marker and deletes their validation entries. Cache

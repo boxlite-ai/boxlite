@@ -246,18 +246,33 @@ describe('ImageResolverService', () => {
       }
     })
 
-    it('keeps a catalog hit alive well past the miss window', async () => {
+    /**
+     * A hit pins a digest, so it has none of the miss's staleness to expire —
+     * but the row it resolved through can still move or disappear in ways
+     * this replica never learns, so the hit lives at most ten minutes. Past
+     * the miss window and inside the hit window, the pinned answer stands.
+     */
+    it('keeps a catalog hit past the miss window but retires it after ten minutes', async () => {
       const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
       try {
         const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
         const service = new ImageResolverService(repository, noLogins)
         await service.resolve(organization, 'quay.io/acme/app:v1')
 
-        now.mockReturnValue(1_000 + 24 * 60 * 60 * 1000)
-        const resolved = await service.resolve(organization, 'quay.io/acme/app:v1')
-
+        now.mockReturnValue(61_000)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
         expect(createQueryBuilder).toHaveBeenCalledTimes(1)
-        expect(resolved.imageId).toBe('img-1')
+
+        // The hit's own window ends: one re-read per cached ref per replica
+        // per ten minutes.
+        now.mockReturnValue(1_000 + 600_000)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+
+        // The re-read hit is cached again for another window.
+        now.mockReturnValue(1_000 + 600_000 + 60_000)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(createQueryBuilder).toHaveBeenCalledTimes(2)
       } finally {
         now.mockRestore()
       }
@@ -336,6 +351,41 @@ describe('ImageResolverService', () => {
       finish({ digest: DIGEST, imageId: 'img-1' })
       await first
 
+      await service.resolve(organization, 'quay.io/acme/app:v1')
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
+    /**
+     * A resolve that arrives after an invalidation must open its own query
+     * instead of joining the loader in flight from before it: joining would
+     * hand it the retired loader's pre-invalidation answer once, for the one
+     * generation the fill guard cannot repair. Within one generation the
+     * lane is still shared (the coalescing tests above).
+     */
+    it('does not join a loader that an invalidation retired mid-flight', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      const releases: Array<(row: Record<string, string>) => void> = []
+      jest.mocked(builder.getRawOne).mockImplementation(
+        () => new Promise((resolve) => releases.push(resolve)) as Promise<Record<string, string>>,
+      )
+      const service = new ImageResolverService(repository, noLogins)
+      const first = service.resolve(organization, 'quay.io/acme/app:v1')
+      await Promise.resolve()
+      service.invalidateOrganization('org-1')
+
+      // A resolve arriving inside the retired loader's flight: it reads the
+      // bumped generation before building its lane, so it opens its own query.
+      const second = service.resolve(organization, 'quay.io/acme/app:v1')
+      for (let attempt = 0; releases.length < 2 && attempt < 10; attempt++) await Promise.resolve()
+      expect(releases.length).toBe(2)
+
+      releases[0]({ digest: DIGEST, imageId: 'img-1' })
+      releases[1]({ digest: NEW_DIGEST, imageId: 'img-1' })
+      await expect(first).resolves.toMatchObject({ ref: `quay.io/acme/app@${DIGEST}` })
+      await expect(second).resolves.toMatchObject({ ref: `quay.io/acme/app@${NEW_DIGEST}` })
+
+      // The fresh answer is the one the cache now serves.
       await service.resolve(organization, 'quay.io/acme/app:v1')
       expect(createQueryBuilder).toHaveBeenCalledTimes(3)
     })
@@ -503,6 +553,61 @@ describe('ImageResolverService', () => {
         now.mockReturnValue(3_000)
         const resolved = await service.resolve(organization, 'quay.io/acme/app:v1')
         expect(resolved.ref).toBe(`quay.io/acme/app@${NEW_DIGEST}`)
+        expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    /**
+     * This replica's INCR reply can embody a bump another replica wrote while
+     * the INCR was in flight; recording the reply as seen alone would mask
+     * that remote invalidation for entries cached between the invalidation
+     * and the reply. The reply itself retires the local entries, so the entry
+     * minted inside that window does not survive it.
+     */
+    it('retires the entries cached inside the invalidation-to-reply window when the reply embodies a remote bump', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        let epoch = 0
+        let releaseReply!: (value: number) => void
+        const redis = {
+          // Every INCR's reply is held until the test releases it, carrying
+          // the value the shared counter would return.
+          incr: jest.fn(() => {
+            epoch++
+            return new Promise<number>((resolve) => (releaseReply = resolve))
+          }),
+          get: jest.fn(async () => String(epoch)),
+        }
+        const other = new ImageResolverService(repository, noLogins, redis as unknown as Redis)
+        const service = new ImageResolverService(repository, noLogins, redis as unknown as Redis)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+
+        // Another replica invalidates first; this replica's INCR lands second,
+        // so its pending reply will carry a value that already includes the
+        // remote bump.
+        other.invalidateOrganization(organization.id)
+        service.invalidateOrganization(organization.id)
+
+        // A resolve inside the invalidation-to-reply window re-reads the
+        // catalog and caches its answer.
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+
+        // The reply arrives, and with it the answer cached inside the window
+        // is retired.
+        releaseReply(epoch)
+        await Promise.resolve()
+
+        now.mockReturnValue(3_000)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+
+        // The next window's check sees the epoch it already accounted for, so
+        // the re-read happened because the reply cleared the entry, not
+        // because the check did.
         expect(createQueryBuilder).toHaveBeenCalledTimes(3)
       } finally {
         now.mockRestore()

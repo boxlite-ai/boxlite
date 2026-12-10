@@ -61,6 +61,9 @@ describe('AddBoxCreationAdmission1796083200000', () => {
         statements.push(sql)
         return sql.includes('pg_attribute') ? [{ present: 1 }] : sql.includes('SELECT count(*)') ? [{ stranded: 0 }] : undefined
       }),
+      startTransaction: jest.fn(async () => undefined),
+      commitTransaction: jest.fn(async () => undefined),
+      rollbackTransaction: jest.fn(async () => undefined),
     }
 
     await new AddBoxCreationAdmission1796083200000().down(runner as any)
@@ -68,6 +71,18 @@ describe('AddBoxCreationAdmission1796083200000', () => {
     expect(statements.join('\n')).toContain('DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"')
     expect(statements.join('\n')).toContain('DROP COLUMN IF EXISTS "creationAdmissionUpdatedAt"')
     expect(statements.join('\n')).toContain('DROP COLUMN IF EXISTS "creationAdmission"')
+    // The drain and the drop share one transaction: the lock is taken under
+    // the bounded timeout, the guarded columns drop inside it, and the
+    // timeout resets only after the commit.
+    const setAt = statements.indexOf(`SET lock_timeout = '5s'`)
+    const lockAt = statements.indexOf('LOCK TABLE "box" IN ACCESS EXCLUSIVE MODE')
+    const alterAt = statements.findIndex((statement) => statement.includes('DROP COLUMN IF EXISTS "creationAdmission"'))
+    const resetAt = statements.indexOf('RESET lock_timeout')
+    expect(setAt).toBeGreaterThan(-1)
+    expect(lockAt).toBeGreaterThan(setAt)
+    expect(alterAt).toBeGreaterThan(lockAt)
+    expect(resetAt).toBeGreaterThan(alterAt)
+    expect(runner.commitTransaction).toHaveBeenCalled()
   })
 
   it('skips the stranded scan when the admission column is already gone', async () => {
@@ -77,6 +92,9 @@ describe('AddBoxCreationAdmission1796083200000', () => {
         statements.push(sql)
         return sql.includes('pg_attribute') ? [] : undefined
       }),
+      startTransaction: jest.fn(async () => undefined),
+      commitTransaction: jest.fn(async () => undefined),
+      rollbackTransaction: jest.fn(async () => undefined),
     }
 
     await new AddBoxCreationAdmission1796083200000().down(runner as any)

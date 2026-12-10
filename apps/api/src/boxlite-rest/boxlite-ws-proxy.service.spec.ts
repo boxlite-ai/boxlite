@@ -53,10 +53,13 @@ function fakeRedis() {
     },
     eval: async (script: string, _keyCount: number, firstKey: string, secondKey: string, ...args: string[]) => {
       if (script === SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE) {
-        // KEYS: [validation, orgBlocked, revoked]; ARGV: [payload, ttl].
-        const [revokedKey, value] = args
+        // KEYS: [validation, orgBlocked, revoked, userChanged?, legacy?];
+        // ARGV: [payload, ttl, legacyPayload?].
+        const [revokedKey, userChangedKey, legacyKey, value, , legacyValue] = args
         if (values.has(secondKey) || values.has(revokedKey)) return 0
+        if (userChangedKey && values.has(userChangedKey)) return 2
         values.set(firstKey, value)
+        if (legacyKey && legacyValue !== undefined) values.set(legacyKey, legacyValue)
         return 1
       }
       if (args.length === 0) {

@@ -168,6 +168,126 @@ describe('JobService.claimPendingJobs', () => {
   })
 })
 
+function makeStatusService(job: Partial<Job>) {
+  const stored = {
+    id: 'job-1',
+    runnerId: 'runner-1',
+    resourceType: ResourceType.BOX,
+    resourceId: 'box-job-1',
+    type: JobType.CREATE_BOX,
+    status: JobStatus.FAILED,
+    startedAt: new Date('2026-07-30T04:00:00.000Z'),
+    completedAt: new Date('2026-07-30T04:05:00.000Z'),
+    createdAt: new Date('2026-07-30T04:00:00.000Z'),
+    updatedAt: new Date('2026-07-30T04:05:00.000Z'),
+    getPayload: () => null,
+    ...job,
+  } as unknown as Job
+  const manager = {
+    findOne: jest.fn().mockResolvedValue(stored),
+    save: jest.fn(async (_entity: unknown, value: Job) => value),
+  }
+  const jobRepository = {
+    manager: {
+      transaction: async (operation: (m: typeof manager) => Promise<unknown>) => operation(manager),
+    },
+  }
+  const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
+  const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
+  return { service, handlers }
+}
+
+describe('JobService.updateJobStatus same-status redelivery gate', () => {
+  // The runner batch path exempts a CREATE_BOX terminal callback from the
+  // same-status gate because its handlers write conditionally; the direct
+  // update path answers the same callback family, so its FAILED arm carries
+  // the same at-least-once exemption.
+  it('dispatches a CREATE_BOX FAILED same-status redelivery so a lost handler write can retry', async () => {
+    const { service, handlers } = makeStatusService({ type: JobType.CREATE_BOX })
+
+    await service.updateJobStatus('job-1', JobStatus.FAILED, 'runner reported failure again')
+
+    expect(handlers.handleJobCompletion).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1' }))
+  })
+
+  it('keeps the gate closed for a same-status terminal update of a type without at-least-once delivery', async () => {
+    const { service, handlers } = makeStatusService({ type: JobType.IMPORT_CHECKPOINT })
+
+    await service.updateJobStatus('job-1', JobStatus.FAILED)
+
+    expect(handlers.handleJobCompletion).not.toHaveBeenCalled()
+  })
+
+  it('dispatches a first-time transition as before', async () => {
+    const { service, handlers } = makeStatusService({ status: JobStatus.IN_PROGRESS, completedAt: null })
+
+    await service.updateJobStatus('job-1', JobStatus.FAILED, 'runner reported failure')
+
+    expect(handlers.handleJobCompletion).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1' }))
+  })
+})
+
+describe('JobService.flushRunnerStatusUpdateBatch EXPORT_CHECKPOINT redelivery', () => {
+  // The checkpoint receiver guards its effects with the checkpoint's
+  // pessimistic lock and its activeJobId/runnerId checks, so a same-status
+  // terminal redelivery whose first dispatch already landed is a no-op there —
+  // while a lost first dispatch needs this one to retry.
+  it('dispatches a same-status terminal redelivery to the guarded receiver', async () => {
+    const jobRepository = {
+      query: jest.fn().mockResolvedValue([
+        [
+          Object.assign(Object.create(Job.prototype) as Job, {
+            id: 'job-1',
+            runnerId: 'runner-1',
+            type: JobType.EXPORT_CHECKPOINT,
+            status: JobStatus.COMPLETED,
+            previousStatus: JobStatus.COMPLETED,
+          }),
+        ],
+      ]),
+      findBy: jest.fn().mockResolvedValue([]),
+    }
+    const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
+    const waiter = { jobId: 'job-1', runnerId: 'runner-1', resolve: jest.fn(), reject: jest.fn() }
+
+    await (service as any).flushRunnerStatusUpdateBatch(
+      [{ jobId: 'job-1', runnerId: 'runner-1', status: JobStatus.COMPLETED }],
+      [waiter],
+    )
+
+    expect(handlers.handleJobCompletion).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1' }))
+  })
+
+  it('still swallows a same-status terminal row of a gated type', async () => {
+    const jobRepository = {
+      query: jest.fn().mockResolvedValue([
+        [
+          Object.assign(Object.create(Job.prototype) as Job, {
+            id: 'job-1',
+            runnerId: 'runner-1',
+            type: JobType.IMPORT_CHECKPOINT,
+            status: JobStatus.COMPLETED,
+            previousStatus: JobStatus.COMPLETED,
+          }),
+        ],
+      ]),
+      findBy: jest.fn().mockResolvedValue([]),
+    }
+    const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
+    const waiter = { jobId: 'job-1', runnerId: 'runner-1', resolve: jest.fn(), reject: jest.fn() }
+
+    await (service as any).flushRunnerStatusUpdateBatch(
+      [{ jobId: 'job-1', runnerId: 'runner-1', status: JobStatus.COMPLETED }],
+      [waiter],
+    )
+
+    expect(handlers.handleJobCompletion).not.toHaveBeenCalled()
+    expect(waiter.resolve).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1' }))
+  })
+})
+
 describe('JobService.findJobsForRunner', () => {
   it('keeps numbered pages and seeks by immutable ID for cursor requests', async () => {
     const repository = { findAndCount: jest.fn().mockResolvedValue([[], 0]) }

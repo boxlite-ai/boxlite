@@ -77,6 +77,15 @@ export class ImageResolverService {
   // window, and the failure-driven refresh fallback above still covers the
   // storm case.
   private static readonly CATALOG_MISS_TTL_MS = 60_000
+  // How long a catalog hit is served without re-reading the catalog. A hit
+  // pins the digest the catalog recorded, so it has no staleness of its own
+  // the way a miss does — but the row it resolved through can still move or
+  // disappear in ways this replica never learns (a missed epoch window, a
+  // failed bump), and an unbounded hit would keep serving a digest the
+  // catalog no longer stands behind for the replica's whole lifetime. The
+  // bound costs one catalog re-read per still-cached ref per replica per
+  // window.
+  private static readonly CATALOG_HIT_TTL_MS = 600_000
   // The cross-replica staleness cost ceiling: one shared-epoch read per
   // organization per replica per interval, however many resolves land in the
   // window. Inside it a rebinding tag can still serve its old digest here for
@@ -89,11 +98,12 @@ export class ImageResolverService {
   private static readonly CATALOG_EPOCH_UNSEEN = -1
 
   private readonly logger = new Logger(ImageResolverService.name)
-  // Catalog hits expire through LRU eviction or local org invalidation;
-  // misses additionally expire on their own short TTL (see the loader). A
-  // write on another replica bumps the shared epoch instead, and this
-  // replica's throttled check (one read per organization per interval) drops
-  // the entries minted under an older epoch when it sees the bump; a failed
+  // Catalog hits expire on their own bounded window (see CATALOG_HIT_TTL_MS),
+  // through LRU eviction, or on a local org invalidation, whichever comes
+  // first; misses expire on their shorter TTL (see the loader). A write on
+  // another replica bumps the shared epoch instead, and this replica's
+  // throttled check (one read per organization per interval) drops the
+  // entries minted under an older epoch when it sees the bump; a failed
   // epoch read leaves the stale value standing until the next window, with
   // the failure-driven refresh fallback beneath it. Singleflight coalesces
   // the expensive catalog JOINs and the epoch reads.
@@ -141,12 +151,20 @@ export class ImageResolverService {
     // older one. Fire-and-forget — the local entries are already dropped below,
     // and a failed bump leaves the shared epoch standing until the next write.
     // The reply records what this replica already knows, so its own next check
-    // does not clear again; a failed bump leaves the record untouched, and the
-    // next check then sees a remote value it has not accounted for and clears
-    // once redundantly — harmless, bounded by the check interval.
+    // does not clear again. But the reply can embody a bump another replica
+    // wrote while this INCR was in flight, and recording it as seen alone
+    // would mask that remote invalidation for entries cached in the meantime;
+    // the reply therefore retires the local entries as well — pure memory, no
+    // IO, and at worst one lost fill for a loader still in flight. A failed
+    // bump leaves the record untouched, and the next check then sees a remote
+    // value it has not accounted for and clears once redundantly — harmless,
+    // bounded by the check interval.
     void this.redis
       ?.incr(this.catalogEpochKey(organizationId))
-      .then((epoch) => this.lastSeenEpoch.set(organizationId, epoch))
+      .then((epoch) => {
+        this.lastSeenEpoch.set(organizationId, epoch)
+        this.invalidateLocalCatalogEntries(organizationId)
+      })
       .catch((error) =>
         this.logger.warn(`Failed to bump the image catalog epoch for ${organizationId}: ${this.errorMessage(error)}`),
       )
@@ -285,8 +303,13 @@ export class ImageResolverService {
     const cached = this.catalogCache.get(key)
     if (cached) return { ...cached }
 
-    const resolved = await this.singleflight.run(`catalog:${key}`, async () => {
-      const generation = this.catalogGenerations.get(organization.id) ?? 0
+    // The generation is captured before the lane key is built, the way the
+    // runner lookup does it: a resolve arriving after an invalidation opens
+    // its own query rather than joining the one in flight from before it,
+    // whose stale answer it would receive once and whose fill the guard
+    // would drop anyway. The fill guard below still protects the cache.
+    const generation = this.catalogGenerations.get(organization.id) ?? 0
+    const resolved = await this.singleflight.run(`catalog:${generation}:${key}`, async () => {
       const resolved = digest
         ? await this.resolveByDigest(organization, name, ref, digest)
         : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
@@ -295,7 +318,9 @@ export class ImageResolverService {
         this.catalogCache.set(
           key,
           { ...resolved },
-          resolved.imageId === undefined ? ImageResolverService.CATALOG_MISS_TTL_MS : undefined,
+          resolved.imageId === undefined
+            ? ImageResolverService.CATALOG_MISS_TTL_MS
+            : ImageResolverService.CATALOG_HIT_TTL_MS,
         )
       }
       return resolved

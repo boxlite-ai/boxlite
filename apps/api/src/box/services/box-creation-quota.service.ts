@@ -23,7 +23,13 @@ import { BoxConflictError } from '../errors/box-conflict.error'
 import { LockOwnershipLostError, RedisLockProvider, withRedisLockLease } from '../common/redis-lock.provider'
 import { BOX_CREATION_LIMIT_EXCLUDED_STATES } from '../repositories/box.repository'
 
+// The reservation stamp comes from the Redis clock, not the caller's: the
+// reservation is compared against the Redis TIME of a reconciliation's
+// BEGIN below, so a replica whose local clock skews against Redis cannot
+// push a fresh reservation through the grace window by skew alone.
 const ACQUIRE = `
+local t = redis.call('TIME')
+local now = math.floor(t[1] * 1000 + t[2] / 1000)
 if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[3]) == 0 then
   redis.call('DEL', KEYS[3])
   return {-1, 0}
@@ -41,7 +47,7 @@ if current > tonumber(ARGV[1]) then
   redis.call('DECR', KEYS[1])
   return {0, current - 1}
 end
-redis.call('HSET', KEYS[2], ARGV[2], 'reserved:' .. ARGV[3] .. ':' .. ARGV[4])
+redis.call('HSET', KEYS[2], ARGV[2], 'reserved:' .. now .. ':' .. ARGV[3])
 return {1, current}`
 
 // A create-path failure report can race a rescue: the late ERROR event still
@@ -79,11 +85,16 @@ return 0`
 // answered fails and never persists a row. Reconciliation deliberately leaves
 // a fresh row-less reservation alone for the grace window, so the next create
 // — a fresh box id reserving a second slot — can falsely 429 near the limit.
-// This eval clears the slot only while the hash still stores this attempt's
-// own reserved:<ts>:<token> value: a converted or re-reserved entry belongs
-// to a newer owner and must stay.
+// This eval clears the slot only while the hash entry still ends in this
+// attempt's own token. The stamp inside the stored reserved:<ts>:<token>
+// value is written by the script itself from the Redis clock, so the caller
+// cannot reconstruct the full value; the token suffix identifies the attempt
+// (randomUUID, longer than any stamp segment) and excludes an entry another
+// writer converted or re-reserved, whose trailing token differs.
 const RELEASE_OWNED_RESERVATION = `
-if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 0 then return 0 end
+local value = redis.call('HGET', KEYS[2], ARGV[1])
+if string.sub(value, -(string.len(ARGV[2]) + 1)) ~= ':' .. ARGV[2] then return 0 end
 redis.call('HDEL', KEYS[2], ARGV[1])
 if redis.call('EXISTS', KEYS[1]) == 1 then
   return redis.call('DECR', KEYS[1])
@@ -330,8 +341,7 @@ export class BoxCreationQuotaService {
     }
     for (const organizationId of organizations) {
       try {
-        const signal = AbortSignal.timeout(RECONCILE_CRON_DEADLINE_MS)
-        if (!(await this.reconcileShared(organizationId, signal))) this.dirtyOrganizations.add(organizationId)
+        if (!(await this.boundedReconcileWait(organizationId))) this.dirtyOrganizations.add(organizationId)
       } catch (error) {
         this.dirtyOrganizations.add(organizationId)
         this.logger.warn(`Redis quota reconciliation failed for ${organizationId}: ${this.errorMessage(error)}`)
@@ -402,7 +412,6 @@ export class BoxCreationQuotaService {
     }
 
     const recorded = await this.bounded(this.redis.hgetall(keys.boxes) as Promise<Record<string, string>>)
-    const now = Date.now()
     for (const [boxId, value] of Object.entries(recorded)) {
       signal?.throwIfAborted()
       if (activeIds.has(boxId)) continue
@@ -412,7 +421,14 @@ export class BoxCreationQuotaService {
       if (Number.isFinite(activeAt) && activeAt >= startedAt) continue
       if (value.startsWith('reserved:')) {
         const reservedAt = Number(value.slice('reserved:'.length).split(':', 1)[0])
-        if (Number.isFinite(reservedAt) && now - reservedAt < RESERVATION_GRACE_MS) {
+        // ACQUIRE stamps the reservation from the same redis.call('TIME') this
+        // pass's BEGIN returned, so the grace comparison never consults the
+        // local clock: a replica whose clock skews against Redis cannot age a
+        // fresh reservation past the window by skew alone. Aging against
+        // startedAt (this pass's begin) rather than a fresh read only widens
+        // the grace a little — a reservation held in grace is re-examined on
+        // the next pass.
+        if (Number.isFinite(reservedAt) && startedAt - reservedAt < RESERVATION_GRACE_MS) {
           const excluded = await boxRepository.exists({
             where: [
               { id: boxId, organizationId, state: In(BOX_CREATION_LIMIT_EXCLUDED_STATES) },
@@ -446,7 +462,6 @@ export class BoxCreationQuotaService {
 
   private async acquire(organizationId: string, boxId: string, limit: number): Promise<AdmissionResult> {
     const keys = this.keys(organizationId)
-    const reservedAt = String(Date.now())
     const token = randomUUID()
     try {
       return (await this.evalBounded<AdmissionResult>(
@@ -457,7 +472,6 @@ export class BoxCreationQuotaService {
         keys.ready,
         String(limit),
         boxId,
-        reservedAt,
         token,
       )) as AdmissionResult
     } catch (error) {
@@ -466,7 +480,7 @@ export class BoxCreationQuotaService {
       // have committed the reservation server-side, so a fire-and-forget
       // conditional release repairs the slot without blocking the error.
       if (error instanceof BoxCreationAdmissionUnavailableError) {
-        this.releaseTimedOutReservation(organizationId, boxId, reservedAt, token)
+        this.releaseTimedOutReservation(organizationId, boxId, token)
         throw error
       }
       this.logger.warn(`Redis box quota is unavailable for ${organizationId}: ${this.errorMessage(error)}`)
@@ -475,13 +489,12 @@ export class BoxCreationQuotaService {
   }
 
   /** Release the reservation a timed-out ACQUIRE may have committed
-   * server-side. Only an entry still storing this attempt's own
-   * reserved:<ts>:<token> value is cleared, so a newer attempt's reservation
-   * (or an entry another writer converted) is never released. The eval is
-   * bounded like the acquire it repairs: a still-silent Redis rejects after
-   * the deadline, marks the organization dirty, and reconciliation stays the
-   * repair path. */
-  private releaseTimedOutReservation(organizationId: string, boxId: string, reservedAt: string, token: string): void {
+   * server-side. Only an entry still ending in this attempt's own token is
+   * cleared, so a newer attempt's reservation (or an entry another writer
+   * converted) is never released. The eval is bounded like the acquire it
+   * repairs: a still-silent Redis rejects after the deadline, marks the
+   * organization dirty, and reconciliation stays the repair path. */
+  private releaseTimedOutReservation(organizationId: string, boxId: string, token: string): void {
     const keys = this.keys(organizationId)
     void this.evalBounded<number>(
       RELEASE_OWNED_RESERVATION,
@@ -489,7 +502,7 @@ export class BoxCreationQuotaService {
       keys.count,
       keys.boxes,
       boxId,
-      `reserved:${reservedAt}:${token}`,
+      token,
     ).catch((error) => {
       this.dirtyOrganizations.add(organizationId)
       this.logger.warn(`Failed to release the timed-out reservation of Box ${boxId}: ${this.errorMessage(error)}`)
@@ -573,6 +586,34 @@ export class BoxCreationQuotaService {
     } catch (error) {
       this.dirtyOrganizations.add(organizationId)
       this.logger.warn(`Failed to release Redis quota for Box ${boxId}: ${this.errorMessage(error)}`)
+    }
+  }
+
+  /** Bound the cron's wait on an organization's shared repair. reconcileShared
+   * hands back another caller's in-flight promise verbatim, whose own signal
+   * governs it — without this race, a repair hanging on a silent Redis would
+   * hold every later cron pass past its own deadline. The deadline rejects
+   * the wait, not the repair: an in-flight repair is never aborted (it
+   * belongs to the caller that started it), and a repair the cron started
+   * still carries the timed signal below, so expiry releases its lease. A
+   * repair that keeps running past the expiry stays in the shared map until
+   * it settles, and the catch marks the organization dirty for the next
+   * pass. */
+  private async boundedReconcileWait(organizationId: string): Promise<boolean> {
+    const repair = this.reconcileShared(organizationId, AbortSignal.timeout(RECONCILE_CRON_DEADLINE_MS))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return (await Promise.race([
+        repair,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5)),
+            RECONCILE_CRON_DEADLINE_MS,
+          )
+        }),
+      ])) as boolean
+    } finally {
+      clearTimeout(timer)
     }
   }
 

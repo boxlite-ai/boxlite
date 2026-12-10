@@ -101,12 +101,24 @@ export function generateApiKeyHash(value: string): string {
  * included. Whatever deletes a key or changes its owner drops this entry, or
  * the old answer keeps authenticating until it expires.
  *
- * `v2` holds the wrapped `{ apiKey, user }` value. The version suffix orphans
- * entries written under earlier formats so they age out instead of being read
- * with the wrong shape.
+ * `v2` holds the wrapped `{ apiKey, user }` value. Fills write the previous
+ * release's flat payload to {@link apiKeyValidationCacheKeyLegacy} in the same
+ * Lua call; readers consult only this versioned name, so entries of any other
+ * shape age out instead of being read with the wrong one.
  */
 export function apiKeyValidationCacheKey(keyHash: string): string {
   return `api-key:validation:v2:${keyHash}`
+}
+
+/**
+ * The unversioned validation key replicas on the previous release read and
+ * write. Fills double-write the flat key-only payload here alongside the
+ * wrapped {@link apiKeyValidationCacheKey} entry, both with the same TTL, so a
+ * rolling upgrade keeps those replicas on fresh data, and invalidations delete
+ * both names.
+ */
+export function apiKeyValidationCacheKeyLegacy(keyHash: string): string {
+  return `api-key:validation:${keyHash}`
 }
 
 export function apiKeyOrganizationBlockedCacheKey(organizationId: string): string {
@@ -125,6 +137,30 @@ export function apiKeyRevokedCacheKey(keyHash: string): string {
   return `api-key:revoked:${keyHash}`
 }
 
+/**
+ * Tombstone a user's role/email change writes before the user's validation
+ * entries are deleted, so a request that read one of those entries before the
+ * change committed cannot refill it with the pre-change values: its fill meets
+ * this marker in the Lua guard and is skipped, and the request keeps its fresh
+ * database answer uncached until the marker expires. Keyed by user, so one
+ * name covers every key the user owns. Deliberately unversioned: every writer
+ * and the fill guard agree on this one name across release skew.
+ */
+export function apiKeyUserChangedCacheKey(userId: string): string {
+  return `api-key:user-changed:${userId}`
+}
+
+/**
+ * Fills the validation entry atomically. KEYS: [validation, organization
+ * blocked, revoked, user changed?, legacy validation?]; ARGV: [payload, ttl
+ * ms, legacy payload?]. The organization-blocked and revoked guards reject
+ * with 0 — authentication fails; the optional user-changed guard skips with
+ * 2 — the caller keeps its fresh database answer uncached while the tombstone
+ * stands; otherwise the wrapped entry and, when the legacy name is passed,
+ * the previous release's flat payload are written with the same TTL. The
+ * optional keys stay nil for callers that fill without them (the account-link
+ * reseed), which keeps their behavior unchanged.
+ */
 export const SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE = `
 if redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
@@ -132,7 +168,13 @@ end
 if redis.call('EXISTS', KEYS[3]) == 1 then
   return 0
 end
+if KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1 then
+  return 2
+end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+if KEYS[5] then
+  redis.call('SET', KEYS[5], ARGV[3], 'PX', ARGV[2])
+end
 return 1
 `
 

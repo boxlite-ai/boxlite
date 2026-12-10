@@ -53,12 +53,15 @@ export class AddBoxCreationAdmission1796083200000 implements MigrationInterface 
     // while the column it reads still exists: a rollback interrupted after
     // the DROP, or run against a table that has already lost the columns, is
     // then retryable instead of failing on a missing column — the drops
-    // themselves are all IF EXISTS.
+    // themselves are all IF EXISTS. This first count is advisory: it fails
+    // fast before the CONCURRENTLY index work below, and the authoritative
+    // check runs again inside the exclusive lock.
     const admissionColumn = await queryRunner.query(
       `SELECT 1 AS present FROM pg_attribute
       WHERE attrelid = to_regclass('box') AND attname = 'creationAdmission' AND NOT attisdropped`,
     )
-    if (admissionColumn.length > 0) {
+    const columnPresent = admissionColumn.length > 0
+    if (columnPresent) {
       const [{ stranded }] = await queryRunner.query(
         `SELECT count(*)::int AS stranded FROM "box" WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`,
       )
@@ -71,14 +74,44 @@ export class AddBoxCreationAdmission1796083200000 implements MigrationInterface 
     await queryRunner.query('DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"')
     // Bound the ACCESS EXCLUSIVE wait the column DROP takes on the hot box
     // table, mirroring up(): a rollback must not queue behind long-running
-    // transactions either.
+    // transactions. The lock timeout makes the whole down() retryable — the
+    // session SET below is what bounds LOCK TABLE inside the transaction, and
+    // the transaction retries from its start on expiry.
     await queryRunner.query(`SET lock_timeout = '5s'`)
     try {
-      await queryRunner.query(`ALTER TABLE "box"
-      DROP CONSTRAINT IF EXISTS "box_creation_admission_check",
-      DROP COLUMN IF EXISTS "creationAdmissionUpdatedAt",
-      DROP COLUMN IF EXISTS "creationAdmissionReason",
-      DROP COLUMN IF EXISTS "creationAdmission"`)
+      // The drain and the drop commit atomically: the advisory count above
+      // cannot see an insert that lands between the count and the DROP, so
+      // the row that would survive as an unrecoverable pending/rejected Box
+      // is caught only by recounting once every conflicting writer has
+      // drained. ACCESS EXCLUSIVE conflicts with the writers' RowExclusive
+      // locks: a pending insert that committed before LOCK TABLE is visible
+      // to the recount, and one still running holds the lock until its
+      // transaction ends — it cannot commit into the window the recount and
+      // the DROP share. A statement blocked behind this lock fails against
+      // the dropped columns instead of slipping a row past them.
+      await queryRunner.startTransaction()
+      try {
+        await queryRunner.query('LOCK TABLE "box" IN ACCESS EXCLUSIVE MODE')
+        if (columnPresent) {
+          const [{ stranded }] = await queryRunner.query(
+            `SELECT count(*)::int AS stranded FROM "box" WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`,
+          )
+          if (stranded > 0) {
+            throw new Error(
+              `Cannot revert box creation admission: ${stranded} box(es) are still pending or rejected; drain or destroy them first`,
+            )
+          }
+        }
+        await queryRunner.query(`ALTER TABLE "box"
+        DROP CONSTRAINT IF EXISTS "box_creation_admission_check",
+        DROP COLUMN IF EXISTS "creationAdmissionUpdatedAt",
+        DROP COLUMN IF EXISTS "creationAdmissionReason",
+        DROP COLUMN IF EXISTS "creationAdmission"`)
+        await queryRunner.commitTransaction()
+      } catch (error) {
+        if (queryRunner.isTransactionActive) await queryRunner.rollbackTransaction()
+        throw error
+      }
     } finally {
       await queryRunner.query('RESET lock_timeout')
     }

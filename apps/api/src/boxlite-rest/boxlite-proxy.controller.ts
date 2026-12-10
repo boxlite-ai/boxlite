@@ -849,10 +849,15 @@ export class BoxliteProxyController {
       }
     }
 
-    const [resumeResult, runnerResult] = await Promise.allSettled([resume, this.runnerService.findOne(box.runnerId)])
-    if (resumeResult.status === 'rejected') throw resumeResult.reason
-    if (runnerResult.status === 'rejected') throw runnerResult.reason
-    const runner = runnerResult.value
+    // The runner lookup is created alongside the resume and never delays its
+    // failure: a resume rejection settles the request immediately instead of
+    // waiting on a lookup that may never answer. Its rejection is consumed up
+    // front so one landing after that first throw cannot surface as unhandled;
+    // when the resume succeeds, the lookup's own failure is still surfaced here.
+    const runnerLookup = this.runnerService.findOne(box.runnerId)
+    void runnerLookup.catch(() => undefined)
+    await resume
+    const runner = await runnerLookup
     if (!runner) {
       throw new NotFoundException(`Runner for box ${boxId} not found`)
     }

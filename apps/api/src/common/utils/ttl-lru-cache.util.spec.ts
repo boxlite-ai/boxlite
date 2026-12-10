@@ -145,6 +145,51 @@ describe('TtlLruCache', () => {
     })
   })
 
+  describe('setAbsolute', () => {
+    it('expires entries written on both sides of one deadline together at that deadline', () => {
+      jest.useFakeTimers()
+      try {
+        const cache = new TtlLruCache<string, string>(4, 10_000)
+        const expiresAt = Date.now() + 5_000
+        cache.setAbsolute('written-early', 'a', expiresAt)
+        jest.advanceTimersByTime(2_000)
+        cache.setAbsolute('written-late', 'b', expiresAt)
+
+        // Both entries share the caller's deadline instead of living ttlMs
+        // past their own write, so they die together, not on two schedules.
+        jest.advanceTimersByTime(2_999)
+        expect(cache.get('written-early')).toBe('a')
+        expect(cache.get('written-late')).toBe('b')
+
+        jest.advanceTimersByTime(1)
+        expect(cache.get('written-early')).toBeUndefined()
+        expect(cache.get('written-late')).toBeUndefined()
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    it('keeps an entry whose absolute deadline outlives the constructor TTL', () => {
+      jest.useFakeTimers()
+      try {
+        const cache = new TtlLruCache<string, string>(4, 1_000)
+        cache.setAbsolute('key', 'value', Date.now() + 10_000)
+
+        jest.advanceTimersByTime(1_000)
+        expect(cache.get('key')).toBe('value')
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    it.each([0, -1_000])('treats a deadline %s ms away as a no-op set', (offset) => {
+      const cache = new TtlLruCache<string, string>(4, 10_000)
+      cache.setAbsolute('key', 'value', Date.now() + offset)
+
+      expect(cache.get('key')).toBeUndefined()
+    })
+  })
+
   describe('delete', () => {
     it('removes exactly the requested key', () => {
       const cache = new TtlLruCache<string, string>(4, 1_000)
