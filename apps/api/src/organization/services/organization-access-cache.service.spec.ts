@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { Logger } from '@nestjs/common'
 import {
   invalidateMembershipAccessCache,
   invalidateOrganizationAccessCache,
@@ -18,6 +19,7 @@ class FakeRedis {
   readonly generationExpirations: Array<{ key: string; seconds: number }> = []
   failReads = false
   failWrites = false
+  failWritesLeft = 0
 
   async get(key: string): Promise<string | null> {
     if (this.failReads) throw new Error('redis unavailable')
@@ -28,6 +30,10 @@ class FakeRedis {
 
   async eval(script: string, _keyCount: number, generationKey: string, valueKey: string, ...args: string[]) {
     if (this.failWrites) throw new Error('redis unavailable')
+    if (this.failWritesLeft > 0) {
+      this.failWritesLeft--
+      throw new Error('redis unavailable')
+    }
     if (args.length === 0) {
       this.generations.set(generationKey, (this.generations.get(generationKey) ?? 0) + 1)
       this.values.delete(valueKey)
@@ -331,5 +337,42 @@ describe('OrganizationAccessCache degraded Redis', () => {
     expect(redis.generationExpirations).toEqual([
       { key: 'organization-access:generation:organization:org-1', seconds: 3600 },
     ])
+  })
+
+  it('retries a failed invalidation with backoff and clears the entry once Redis recovers', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    try {
+      const redis = new FakeRedis()
+      const cache = new OrganizationAccessCache(redis as any)
+      const loader = jest.fn().mockResolvedValue(org('org-1'))
+      await cache.getOrganization('org-1', loader)
+      redis.failWritesLeft = 2
+
+      await cache.invalidateOrganization('org-1')
+
+      // The third attempt landed: the generation moved and the stale entry is gone.
+      expect(redis.values.has('organization:org-1')).toBe(false)
+      expect(redis.generations.get('organization-access:generation:organization:org-1')).toBe(1)
+      expect(error).not.toHaveBeenCalled()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('logs the cache key when every invalidation attempt fails', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    try {
+      const redis = new FakeRedis()
+      const cache = new OrganizationAccessCache(redis as any)
+      const loader = jest.fn().mockResolvedValue(org('org-1'))
+      await cache.getOrganization('org-1', loader)
+      redis.failWritesLeft = 99
+
+      await cache.invalidateOrganization('org-1')
+
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('organization:org-1'), expect.any(Error))
+    } finally {
+      error.mockRestore()
+    }
   })
 })

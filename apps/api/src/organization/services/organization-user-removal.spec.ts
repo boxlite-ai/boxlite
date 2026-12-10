@@ -117,8 +117,12 @@ describe('OrganizationUserService.delete', () => {
     await expect(service.delete('org-1', 'user-2')).resolves.toBeUndefined()
 
     expect(timeline[0]).toBe('commit')
+    // The tombstone is attempted once; the delete is retried, and the
+    // membership invalidation still runs after every failed attempt.
     expect(timeline.slice(1).sort()).toEqual([
-      'del api-key:validation:hash-ci',
+      'del api-key:validation:v2:hash-ci',
+      'del api-key:validation:v2:hash-ci',
+      'del api-key:validation:v2:hash-ci',
       'eval organization-user:org-1:user-2',
       'set api-key:revoked:hash-ci',
     ])
@@ -147,7 +151,7 @@ describe('OrganizationUserService.delete', () => {
 
     expect(timeline[0]).toBe('commit')
     expect(timeline.slice(1).sort()).toEqual([
-      'del api-key:validation:hash-ci',
+      'del api-key:validation:v2:hash-ci',
       'eval organization-user:org-1:user-2',
       'set api-key:revoked:hash-ci',
     ])
@@ -175,7 +179,7 @@ describe('OrganizationUserService.updateAccess', () => {
       // The revocation tombstone precedes the validation-entry DEL so a fill
       // that raced the removal cannot refill it.
       'set api-key:revoked:hash-ci',
-      'del api-key:validation:hash-ci',
+      'del api-key:validation:v2:hash-ci',
       'eval organization-user:org-1:user-2',
     ])
   })

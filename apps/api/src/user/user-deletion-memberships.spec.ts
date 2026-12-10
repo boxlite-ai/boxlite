@@ -190,8 +190,8 @@ describe('review regressions: account deletion', () => {
         expect(state.timeline[0]).toBe('commit')
         expect(state.timeline.slice(1).sort()).toEqual(
           [
-            'del api-key:validation:default-deleted',
-            'del api-key:validation:invited-deleted',
+            'del api-key:validation:v2:default-deleted',
+            'del api-key:validation:v2:invited-deleted',
             // The deleted user's cached profile must not outlive the account.
             'del api-key:user:deleted',
             'eval organization-user:default:deleted',

@@ -5,6 +5,7 @@
 
 import { Logger } from '@nestjs/common'
 import Redis from 'ioredis'
+import { setTimeout } from 'timers/promises'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Organization } from '../entities/organization.entity'
@@ -73,11 +74,22 @@ function generationKey(cacheKey: string): string {
   return `organization-access:generation:${cacheKey}`
 }
 
+// Invalidation is a write-side correction: a failed one leaves the stale entry
+// serving until its TTL. The eval is retried with backoff like the deleted
+// organization's key invalidation, and the last failure is still logged with
+// the cache key, which carries the organization or membership identifier.
 async function invalidate(redis: Redis, cacheKey: string): Promise<void> {
-  try {
-    await redis.eval(INVALIDATE, 2, generationKey(cacheKey), cacheKey)
-  } catch (error) {
-    logger.error(`Failed to invalidate organization access cache ${cacheKey}:`, error)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await redis.eval(INVALIDATE, 2, generationKey(cacheKey), cacheKey)
+      return
+    } catch (error) {
+      if (attempt === 2) {
+        logger.error(`Failed to invalidate organization access cache ${cacheKey}:`, error)
+        return
+      }
+      await setTimeout(50 * 2 ** attempt)
+    }
   }
 }
 
