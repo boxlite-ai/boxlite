@@ -6,6 +6,7 @@ package boxlite
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -660,7 +661,30 @@ func TestRecoveryPreflightObjectStorageVolumes(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "invalid volume id") {
 			t.Fatalf("traversal volume id error = %v, want an invalid volume id error", err)
 		}
+		// The shared pass must refuse every id the filesystem sinks refuse
+		// (SafePathElement): recovery must not reach Destroy over an id
+		// Create will refuse at mount time.
+		err = preflight(volume("_legacy", "", false))
+		if err == nil || !strings.Contains(err.Error(), "invalid volume id") {
+			t.Fatalf("sink-invalid volume id error = %v, want an invalid volume id error", err)
+		}
 	})
+}
+
+// An identifier that Create refuses at mount time (SafePathElement) must be
+// refused by the shared shape pass before recovery destroys the old Box. The
+// client here has no runtime: a request that got past the preflight would
+// panic in Destroy, so a panic here is the sound of the box being destroyed.
+func TestRecoverRejectsUnsafeVolumeIdBeforeDestroy(t *testing.T) {
+	disabled := false
+	err := (&Client{logger: slog.Default()}).RecoverBox(context.Background(), "box-1", dto.RecoverBoxDTO{
+		OsUser:          "root",
+		OutboundEnabled: &disabled,
+		Volumes:         []dto.VolumeDTO{{VolumeId: "_legacy", MountPath: "/data"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid volume id") {
+		t.Fatalf("RecoverBox() error = %v, want an invalid volume id error", err)
+	}
 }
 
 // A filestore data directory that exists but is not a directory fails closed

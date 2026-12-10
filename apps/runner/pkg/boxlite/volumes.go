@@ -515,6 +515,10 @@ func preflightVolumeSubPath(ctx context.Context, root, subPath string, readOnly 
 // validateVolumeDTOShape runs the side-effect-free checks for every backend
 // before any FUSE/NFS mount or record write. Backend-specific mount checks still
 // happen later, but malformed later entries can no longer leave earlier mounts.
+// The volume id check includes the SafePathElement posture the filesystem
+// sinks (mount preparation, filestore data dirs) enforce, so the recovery
+// preflight refuses an id Create would refuse — before recovery destroys the
+// old Box and Create then fails on it.
 func validateVolumeDTOShape(vol dto.VolumeDTO) error {
 	subpath := ""
 	if vol.Subpath != nil {
@@ -525,6 +529,9 @@ func validateVolumeDTOShape(vol dto.VolumeDTO) error {
 	}
 	if vol.VolumeId == "" || vol.VolumeId == "." || strings.ContainsAny(vol.VolumeId, "/\\") || strings.Contains(vol.VolumeId, "..") {
 		return fmt.Errorf("invalid volume id %q: must be a bare identifier without path separators or '..'", vol.VolumeId)
+	}
+	if _, err := validutil.SafePathElement(vol.VolumeId); err != nil {
+		return fmt.Errorf("invalid volume id %q: %w", vol.VolumeId, err)
 	}
 	if vol.Filestore == nil {
 		return nil
