@@ -101,10 +101,8 @@ test('restore selects the exact case-sensitive unit from the actual retry plan',
     context.steps.select = { outputs: await runScript('select', { PLAN: inputs.plan, UNIT: unit, GITHUB_RUN_ATTEMPT: '2' }) }
     assert.equal(expression(restore.with.key, context), plan.sources[unit]?.key ?? '', unit)
     assert.equal(expression(restore.if, context), String(Object.hasOwn(plan.sources, unit)))
-    for (const [id, field] of [['verify', 'receipt'], ['registry', 'manifest']]) {
-      const step = action.runs.steps.find(item => item.id === id)
-      assert.equal(expression(step.env[field.toUpperCase()], context), plan.sources[unit]?.[field] ?? '')
-    }
+    const verify = action.runs.steps.find(step => step.id === 'verify')
+    assert.equal(expression(verify.env.RECEIPT, context), plan.sources[unit]?.receipt ?? '')
   }
   for (const [attempt, sources] of [[3, plan.sources], [1, {}]]) {
     const selected = await runScript('select', { PLAN: JSON.stringify({ ...plan, sources }), UNIT: units[0], GITHUB_RUN_ATTEMPT: String(attempt) })

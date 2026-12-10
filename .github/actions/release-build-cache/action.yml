@@ -12,8 +12,8 @@ outputs:
     description: JSON provenance recorded in the successful build job
     value: ${{ steps.pack.outputs.record }}
   hit:
-    description: All files and the optional input digest matched
-    value: ${{ steps.draft.outputs.hit == 'true' || (steps.verify.outputs.hit == 'true' && (inputs.registry-ref == '' || steps.registry.outputs.hit == 'true')) }}
+    description: A draft asset group, published image, or cached build was restored
+    value: ${{ steps.draft.outputs.hit == 'true' || steps.registry.outputs.hit == 'true' || steps.verify.outputs.hit == 'true' }}
 runs:
   using: composite
   steps:
@@ -28,25 +28,16 @@ runs:
           const plan = JSON.parse(process.env.PLAN)
           const unit = process.env.UNIT
           if (plan.attempt !== Number(process.env.GITHUB_RUN_ATTEMPT)) return
+          core.setOutput('active', 'true')
           if (plan.drafts && Object.hasOwn(plan.drafts, unit)) {
             core.setOutput('draft', 'retry-draft-' + plan.attempt + '-' + unit)
-            core.setOutput('draftManifest', plan.drafts[unit].manifest?.slice(7) ?? '')
           }
           if (!Object.hasOwn(plan.sources, unit)) return
-          const { key, receipt, manifest } = plan.sources[unit]
+          const { key, receipt } = plan.sources[unit]
           core.setOutput('key', key)
           core.setOutput('receipt', receipt)
-          core.setOutput('manifest', manifest)
-    - id: lookup
-      if: inputs.registry-ref != '' && steps.select.outputs.draft == '' && steps.select.outputs.key != ''
-      uses: actions/cache/restore@v4
-      continue-on-error: true
-      with:
-        key: ${{ steps.select.outputs.key }}
-        path: .release-build-cache
-        lookup-only: true
     - id: oras
-      if: inputs.registry-ref != '' && (steps.select.outputs.draft != '' || steps.lookup.outputs.cache-hit == 'true')
+      if: inputs.registry-ref != '' && steps.select.outputs.active == 'true'
       uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
       continue-on-error: true
       with:
@@ -57,17 +48,23 @@ runs:
       shell: bash
       env:
         REGISTRY_REF: ${{ inputs.registry-ref }}
-        MANIFEST: ${{ steps.select.outputs.manifest }}
-        DRAFT_MANIFEST: ${{ steps.select.outputs.draftManifest }}
+        UNIT: ${{ inputs.unit }}
+        SOURCE_SHA: ${{ fromJSON(inputs.plan).sha }}
         GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
         config="$RUNNER_TEMP/verify-ghcr-cache.json"
         printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin --registry-config "$config"
-        if current=$(oras resolve --registry-config "$config" "$REGISTRY_REF"); then
-          [[ "$current" != "sha256:$MANIFEST" ]] || echo "hit=true" >> "$GITHUB_OUTPUT"
-          [[ "$current" != "sha256:${DRAFT_MANIFEST:-}" ]] || echo "draft_hit=true" >> "$GITHUB_OUTPUT"
+        manifest=$(oras resolve --registry-config "$config" "$REGISTRY_REF") || exit 0
+        if [[ "$UNIT" == ghcr-runner ]]; then
+          archive=$(oras manifest fetch --registry-config "$config" "${REGISTRY_REF%:*}@$manifest" | jq -er '.layers[0].digest')
+          jq -n --arg manifest "$manifest" --arg archive "$archive" '{manifest: $manifest, archive: $archive}' > runner.json
+        else
+          jq -n --arg artifact "${UNIT#ghcr-}" --arg digest "$manifest" '[{artifact: $artifact, digest: $digest}]' > image.json
         fi
+        jq -n --arg sha "$SOURCE_SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+          '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
+        echo 'hit=true' >> "$GITHUB_OUTPUT"
     - id: download
       if: steps.select.outputs.draft != '' && inputs.registry-ref == ''
       continue-on-error: true
@@ -76,22 +73,21 @@ runs:
         name: ${{ steps.select.outputs.draft }}
         path: ${{ runner.temp }}/release-draft-${{ inputs.unit }}
     - id: draft
-      if: steps.download.outcome == 'success' || steps.registry.outputs.draft_hit == 'true'
+      if: steps.download.outcome == 'success'
       uses: actions/github-script@v8
       env:
         UNIT: ${{ inputs.unit }}
         PLAN: ${{ inputs.plan }}
         DIRECTORY: ${{ runner.temp }}/release-draft-${{ inputs.unit }}
-        DEPENDENCY: ${{ inputs.dependency }}
         ACTION_DIR: ${{ github.action_path }}
       with:
         script: |
           const { restoreDraft } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/draft.mjs').href)
-          const { UNIT, PLAN, DEPENDENCY, DIRECTORY, GITHUB_WORKSPACE, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env
+          const { UNIT, PLAN, DIRECTORY, GITHUB_WORKSPACE, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env
           core.setOutput('hit', await restoreDraft({ root: GITHUB_WORKSPACE, directory: DIRECTORY, unit: UNIT, plan: JSON.parse(PLAN),
-            run: GITHUB_RUN_ID, attempt: GITHUB_RUN_ATTEMPT, dependency: DEPENDENCY }))
+            run: GITHUB_RUN_ID, attempt: GITHUB_RUN_ATTEMPT }))
     - id: restore
-      if: steps.draft.outputs.hit != 'true' && steps.select.outputs.key != '' && (inputs.registry-ref == '' || steps.registry.outputs.hit == 'true')
+      if: inputs.registry-ref == '' && steps.draft.outputs.hit != 'true' && steps.select.outputs.key != ''
       continue-on-error: true
       uses: actions/cache/restore@v4
       with:
@@ -127,10 +123,9 @@ runs:
           const { saveFiles } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/files.mjs').href)
           const { UNIT, DEPENDENCY, GITHUB_WORKSPACE } = process.env
           const receipt = await saveFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY })
-          const { cacheKey, draftProof } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/record.mjs').href)
-          const saved = JSON.parse(await require('node:fs/promises').readFile(require('node:path').join(GITHUB_WORKSPACE, '.release-build-cache/receipt.json')))
+          const { cacheKey } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/record.mjs').href)
           const record = JSON.stringify({ scope: JSON.parse(process.env.PLAN).key, unit: UNIT, attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
-            check: process.env.CHECK_ID, receipt, manifest: process.env.MANIFEST, ...draftProof(UNIT, saved) })
+            check: process.env.CHECK_ID, receipt, manifest: process.env.MANIFEST })
           core.setOutput('record', record)
           core.setOutput('key', cacheKey(record))
     - if: inputs.mode == 'save'

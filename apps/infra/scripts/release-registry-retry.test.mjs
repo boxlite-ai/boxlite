@@ -11,6 +11,7 @@ import test from 'node:test'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 import { cacheKey } from '../../../.github/actions/release-build-cache/record.mjs'
+import { runScript } from './tests/release-cache-action.mjs'
 import { buildKey } from './release-build-plan.mjs'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
@@ -40,10 +41,10 @@ function fixture(t) {
 set -eu
 case "$1" in
   login) cat >/dev/null; exit "$DENY_LOGIN" ;;
-  resolve) printf '%s\\n' "$REMOTE" ;;
+  resolve) test -n "$REMOTE" || exit 1; printf '%s\\n' "$REMOTE" ;;
   manifest|blob)
     test "$2" = fetch
-    case "$*" in *anonymous*) ;; *) exit 4 ;; esac
+    case "$*" in *verify-ghcr-cache.json*) printf '{"layers":[{"digest":"%s"}]}' "$BLOB"; exit 0 ;; *anonymous*) ;; *) exit 4 ;; esac
     jq -e '. == {"auths":{}}' "$RUNNER_TEMP/anonymous-registry.json" >/dev/null
     if [ "$1" = manifest ]; then
       test "$DENY_MANIFEST" = 0
@@ -72,49 +73,44 @@ test('resolve still plans a full retry when registry login is unavailable', t =>
   assert.ok(!jobs.resolve.steps.some(step => step.uses?.startsWith('oras-project/')))
 })
 
-test('a tag changed after resolve turns a verified local cache hit into a publisher miss', t => {
+test('a new full release uses the live SHA-tagged manifest even without a build receipt, cache or release candidate', async t => {
   const { dir, env } = fixture(t)
-  const check = cache.runs.steps.find(step => step.id === 'registry')
-  for (const remote of [manifest, 'sha256:' + hash('replacement')]) {
-    const outputs = {}
-    if (check) {
+  const steps = Object.fromEntries(cache.runs.steps.map(step => [step.id, step]))
+  const source = '73c5adc1956aa118934b8233ee63575a6d0ed71a'
+  const version = 'v0.16.3'
+  const build = jobs.publish.steps.find(step => step.name === 'Build and upload')
+  const read = name => JSON.parse(readFileSync(join(dir, name), 'utf8'))
+  for (const [run, digest] of [
+    ['48331881515', 'sha256:49bb86205c1494c69781757ef754b7db7dd200b03f00d3d6ece3299fe8faac67'],
+    ['48486255918', 'sha256:7982195d3b536ca3debe2de240369e7647f3efe14372305a8c810ad4df24f8b9'],
+  ]) {
+    const ref = 'ghcr.io/boxlite-ai/boxlite/api:' + version + '-' + source
+    const outputs = await runScript('select', { PLAN: JSON.stringify({ attempt: 1, sources: {}, drafts: {} }), UNIT: 'ghcr-api', GITHUB_RUN_ATTEMPT: '1' })
+    assert.equal(evaluate(steps.oras.if, { inputs: { 'registry-ref': ref }, steps: { select: { outputs } } }), 'true')
+    for (const unit of ['ghcr-api', 'ghcr-runner']) {
       writeFileSync(env.GITHUB_OUTPUT, '')
-      const result = spawnSync('bash', ['-c', check.run], { cwd: dir, env: { ...env, REMOTE: remote, MANIFEST: manifest.slice(7),
-        REGISTRY_REF: 'ghcr.io/boxlite-ai/boxlite/runner:' + tag + '-' + sha }, encoding: 'utf8' })
+      const result = spawnSync('bash', ['-c', steps.registry.run], { cwd: dir, encoding: 'utf8', env: {
+        ...env, SOURCE_SHA: source, GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: '1', REGISTRY_REF: ref.replace('/api:', '/' + unit.slice(5) + ':'),
+        REMOTE: digest, UNIT: unit } })
       assert.equal(result.status, 0, result.stderr)
-      for (const line of readFileSync(env.GITHUB_OUTPUT, 'utf8').trim().split('\n')) {
-        const [key, value] = line.split('=')
-        outputs[key] = value
-      }
+      assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim(), 'hit=true')
+      const hit = evaluate(cache.outputs.hit.value, { steps: { registry: { outputs: { hit: 'true' } } } })
+      assert.equal(evaluate(build.if, { steps: { cache: { outputs: { hit } } } }), 'false')
+      assert.deepEqual(read('producer.json'), { sha: source, run: Number(run), attempt: 1 })
+      if (unit === 'ghcr-api') assert.deepEqual(read('image.json'), [{ artifact: 'api', digest }])
+      else assert.deepEqual(read('runner.json'), { manifest: digest, archive: blob })
     }
-    const context = { inputs: { 'registry-ref': 'ghcr.io/boxlite-ai/boxlite/runner:' + tag + '-' + sha },
-      steps: { verify: { outputs: { hit: 'true' } }, registry: { outputs } } }
-    assert.equal(evaluate(cache.outputs.hit.value, context), String(remote === manifest))
   }
+  writeFileSync(env.GITHUB_OUTPUT, '')
+  const missing = spawnSync('bash', ['-c', steps.registry.run], { cwd: dir, env: { ...env,
+    REGISTRY_REF: 'ghcr.io/boxlite-ai/boxlite/api:missing', REMOTE: '', UNIT: 'ghcr-api', SOURCE_SHA: source } })
+  assert.equal(missing.status, 0)
+  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), '')
+  assert.equal(evaluate(build.if, { steps: { cache: { outputs: {} } } }), 'true')
   for (const job of [jobs.publish, jobs['publish-runner']]) {
     assert.ok(job.concurrency.group)
     assert.ok(job.steps.find(step => step.id === 'cache').with['registry-ref'])
     assert.match(job.steps.find(step => step.id === 'built').if, /steps.cache.outputs.hit != 'true'/)
-  }
-})
-
-test('a changed live draft pin falls back to the recorded cache manifest under the publisher lock', t => {
-  const { dir, env } = fixture(t)
-  const draft = 'sha256:' + hash('draft')
-  const steps = Object.fromEntries(cache.runs.steps.filter(step => step.id).map(step => [step.id, step]))
-  for (const [remote, draftHit, cacheHit] of [[draft, true, false], [manifest, false, true], [blob, false, false]]) {
-    writeFileSync(env.GITHUB_OUTPUT, '')
-    const result = spawnSync('bash', ['-c', steps.registry.run], { cwd: dir, env: { ...env, REMOTE: remote,
-      DRAFT_MANIFEST: draft.slice(7), MANIFEST: manifest.slice(7), REGISTRY_REF: 'ghcr.io/test/runner:tag' } })
-    assert.equal(result.status, 0)
-    const outputs = Object.fromEntries(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim().split('\n').filter(Boolean).map(line => line.split('=')))
-    const context = { inputs: { 'registry-ref': 'ghcr.io/test/runner:tag' }, steps: { download: { outcome: 'skipped' },
-      registry: { outputs }, select: { outputs: { key: 'cache' } }, draft: { outputs: {} }, verify: { outputs: {} } } }
-    assert.equal(evaluate(steps.draft.if, context), String(draftHit))
-    context.steps.draft.outputs.hit = String(draftHit)
-    assert.equal(evaluate(steps.restore.if, context), String(!draftHit && cacheHit))
-    context.steps.verify.outputs.hit = 'true'
-    assert.equal(evaluate(cache.outputs.hit.value, context), String(draftHit || cacheHit))
   }
 })
 
@@ -141,11 +137,10 @@ test('an unavailable registry cache probe leaves the normal publisher runnable',
   const build = jobs.publish.steps.find(step => step.id === 'built')
   for (const failure of ['login', 'install']) {
     const context = { inputs: { 'registry-ref': 'ghcr.io/test/image:tag' }, steps: {
-      select: { outputs: { key: 'prior-build', manifest: manifest.slice(7) } },
+      select: { outputs: { active: 'true' } },
       registry: { outputs: {} }, draft: { outputs: {} }, verify: { outputs: {} },
     } }
     const installed = failure !== 'install'
-    context.steps.lookup = { outputs: { 'cache-hit': 'true' } }
     assert.equal(evaluate(setup.if, context), 'true')
     context.steps[setup.id] = { outcome: installed ? 'success' : 'failure' }
     const probe = evaluate(registry.if, context) === 'true'
@@ -160,20 +155,4 @@ test('an unavailable registry cache probe leaves the normal publisher runnable',
     assert.equal(canProceed && evaluate(build.if, { steps: { cache: { outputs: { hit } } } }) === 'true', true,
       failure + ' failure prevented the image rebuild')
   }
-})
-
-test('an evicted registry cache entry skips ORAS, while a draft pin is checked directly', () => {
-  const steps = Object.fromEntries(cache.runs.steps.map(step => [step.id, step]))
-  const context = { inputs: { 'registry-ref': 'ghcr.io/test/image:tag' }, steps: {
-    select: { outputs: { key: 'previous-receipt' } }, lookup: { outputs: {} }, registry: { outputs: {} },
-  } }
-  const setup = cache.runs.steps.find(step => step.uses?.startsWith('oras-project/'))
-  assert.equal(evaluate(setup.if, context), 'false', 'evicted cache should skip ORAS installation')
-  assert.equal(evaluate(steps.lookup.if, context), 'true')
-  assert.equal(steps.lookup.with['lookup-only'], true)
-  assert.equal(steps.lookup['continue-on-error'], true)
-  assert.equal(evaluate(steps.restore.if, context), 'false')
-  context.steps.select.outputs.draft = 'retry-draft-2-ghcr-image'
-  assert.equal(evaluate(steps.lookup.if, context), 'false')
-  assert.equal(evaluate(steps.oras.if, context), 'true')
 })

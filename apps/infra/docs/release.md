@@ -96,9 +96,9 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 ### Retries
 
-**Re-run all jobs** checks the original producer's successful job record for this run, tag and source commit. It first checks the release draft for each platform’s complete set of files. Missing or invalid draft files fall through to the verified Actions Cache, then to a fresh build for that unit.
+A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. A component and platform group is eligible when the draft has every expected filename in the uploaded state. Missing groups try this run’s Actions Cache when available, then build.
 
-Draft filenames and SHA-256 digests must match the latest successful producer in the run. Downloads verify the asset ID, size and bytes.
+The planner reads the draft inventory directly, including on attempt one. It downloads selected files by asset ID. Draft reuse works before the release candidate manifest is written.
 
 After the retry planner finishes, draft transfers can run in parallel. A full release with no reusable files still schedules six staging jobs, each of which skips the transfer. Single-component publications skip staging and build the selected component and its prerequisites directly.
 
@@ -110,17 +110,11 @@ After the retry planner finishes, draft transfers can run in parallel. A full re
 | GHCR Runner | Runner binary | Yes |
 | macOS and Linux ARM64 builds | Other-platform draft staging and required build inputs | No |
 
-A failed targeted rebuild invalidates its prior receipt. A successful replacement whose draft upload is still pending can use its verified Actions Cache.
+A GHCR publisher resolves the version-and-source tag while holding the component’s publication lock. A live tag supplies its manifest digest for this run, even if the earlier run or its Actions Cache is unavailable. If the image is missing or lookup fails, the publisher builds and pushes it.
 
-Platform archives can be reused before the full draft manifest exists. Both restore paths check the declared wheel ABIs and the exact Linux x64 acceptance wheel.
+A reused draft group or image writes a producer record for this run and attempt. A new run builds its own candidate, requests dev acceptance and follows the usual approvals.
 
-Draft image pins must match the live tag. Without a draft pin, an evicted Actions Cache entry goes straight to rebuild.
-
-If ORAS setup, login or tag resolution fails during cache verification, the publisher rebuilds the image and reports the publication result. Runner reuse also verifies its input digest.
-
-Each recovered unit uploads fresh Actions Artifacts and records the original producer attempt.
-
-Each successful producer records its release scope, platform, attempt, check ID and digests as JSON. Retry selection matches the unit name case-sensitively and uses the SHA-256 of that record as its cache key. The ARM64 wheel uses the cache unit `wheels-linux-arm64-gnu` and uploads the Actions Artifact `wheels-ubuntu-24.04-arm`.
+Native build cache entries are specific to the run and the successful job. A later failed targeted rebuild supersedes an older cache receipt. The draft continues to supply the currently uploaded files until a successful publication replaces them.
 
 Each Runtime matrix job uploads the original tarball from the build directory after verifying that exactly one Runtime archive exists and matches its platform. The host runner needs only read access to the container-built archive.
 
@@ -128,9 +122,9 @@ The C SDK upload stages the exact archive and its `producer.json` together. A mi
 
 A partial rerun can copy an earlier job’s execution timeline under a new check ID. The planner keeps the original receipt, while a later build or failure supersedes it.
 
-The Runner build also checks the input C library digest. Each GHCR publisher checks the live tag against the cached manifest while holding its publication lock. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
+The Runner build also checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
 
-**Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. Starting a new release run or a standalone component publication builds fresh outputs.
+**Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. A standalone component publication builds fresh outputs. A new full release can reuse files and images by name and source SHA.
 
 For a failed production job, use **Re-run failed jobs** in the original release run. Before requesting approval and after approval, production checks the saved dev acceptance against the run ID, accepted attempt, candidate artifact ID, manifest digest, tag and source commit. A different candidate needs its own dev E2E.
 
