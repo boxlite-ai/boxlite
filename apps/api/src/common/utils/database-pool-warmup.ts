@@ -89,7 +89,7 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
   onApplicationBootstrap(): void {
     if (!this.config.get('database.pool.warmup.enabled') || this.config.get('skipConnections')) return
     if (!this.pool()) return
-    this.timer = setInterval(() => this.track(this.tick()), TICK_MS)
+    this.timer = setInterval(() => void this.tick(), TICK_MS)
     this.timer.unref()
   }
 
@@ -138,19 +138,25 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
 
   /** Replaces what was lost since the last tick, then proves one batch of the idle connections. */
   async tick(): Promise<void> {
-    // One tick at a time: a slow database must not stack probes on probes.
+    // One tick at a time: a slow database must not stack probes on probes. A
+    // skipped tick tracks nothing, so the run that holds clients stays in
+    // `inflight` for the shutdown to wait for.
     if (this.busy || this.lifecycle.signal.aborted) return
-    this.busy = true
-    try {
-      const pool = this.pool()
-      if (!pool) return
-      await this.fill(this.config.get('database.pool.max'), this.lifecycle.signal)
-      await this.pingBatch(pool)
-    } catch (error) {
-      this.logger.warn(`PG pool warmup tick failed: ${error instanceof Error ? error.message : error}`)
-    } finally {
-      this.busy = false
-    }
+    const run = (async () => {
+      this.busy = true
+      try {
+        const pool = this.pool()
+        if (!pool) return
+        await this.fill(this.config.get('database.pool.max'), this.lifecycle.signal)
+        await this.pingBatch(pool)
+      } catch (error) {
+        this.logger.warn(`PG pool warmup tick failed: ${error instanceof Error ? error.message : error}`)
+      } finally {
+        this.busy = false
+      }
+    })()
+    this.track(run)
+    await run
   }
 
   private pool(): Pool | undefined {

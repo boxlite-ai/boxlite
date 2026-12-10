@@ -450,6 +450,40 @@ describe('DatabasePoolWarmup', () => {
     expect(pool.idleCount).toBe(4)
   })
 
+  it('waits for a boot fill that a skipped tick could not replace', async () => {
+    const pool = fakePool(4)
+    const answers: Array<() => void> = []
+    pool.state.answer = () => new Promise<void>((resolve) => answers.push(resolve))
+    const { warmup } = build(pool)
+    let fire = () => undefined as void
+    jest.spyOn(global, 'setInterval').mockImplementation(((callback: () => void) => {
+      fire = callback
+      return { unref: () => undefined } as unknown as NodeJS.Timeout
+    }) as never)
+    jest.spyOn(global, 'clearInterval').mockImplementation(() => undefined)
+    warmup.onApplicationBootstrap()
+
+    const boot = warmup.warmAtBoot()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(pool.idleCount).toBe(0)
+
+    // The fill is parked on its probes when the interval fires; the skipped
+    // tick must not replace it in `inflight`.
+    fire()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    let done = false
+    const shutdown = warmup.beforeApplicationShutdown().then(() => {
+      done = true
+    })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(done).toBe(false)
+
+    for (const answer of answers.splice(0)) answer()
+    await Promise.all([boot, shutdown])
+    expect(pool.idleCount).toBe(4)
+  })
+
   it('discards only the connection that stops answering and replaces it on the next tick', async () => {
     const pool = fakePool(4)
     const { warmup } = build(pool)

@@ -107,10 +107,11 @@ databaseSuite('aggressive pool warmup on PostgreSQL', () => {
     if (observer?.isInitialized) await observer.destroy()
   })
 
-  async function pooled(enabled: boolean, port = connection().port) {
+  async function pooled(enabled: boolean, port = connection().port, host = connection().host) {
     const name = `poolwarm_${randomUUID().slice(0, 8)}`
     const db = await new DataSource({
       ...connection(),
+      host,
       port,
       entities: [],
       entitySkipConstructor: true,
@@ -196,7 +197,9 @@ databaseSuite('aggressive pool warmup on PostgreSQL', () => {
     const proxy = relay({ host: String(process.env.DB_HOST), port: Number(process.env.DB_PORT || 5432) })
     await proxy.listen()
     try {
-      const { db } = await pooled(true, proxy.port())
+      // The relay listens on loopback only: the pool connects to it directly
+      // and DB_HOST stays the relay's upstream.
+      const { db } = await pooled(true, proxy.port(), '127.0.0.1')
       const warmup = warmupOf(db)
       await warmup.warmAtBoot()
       expect(poolOf(db).totalCount).toBe(SIZE)
