@@ -124,8 +124,11 @@ JWT identity setup, rate limiting, and Redis transport use test doubles.
 
 ## Organization suspension
 
-Organization access caches organization records as JSON for 72 hours in Redis,
-with a 60-second process-local layer in front of it. On cache reads,
+Organization access caches organization records as JSON for 30 minutes in Redis,
+with a 60-second process-local layer in front of it. The shared TTL is the bound
+on how long a failed invalidation can keep a suspended or deleted organization
+reachable, and the invalidation itself retries with backoff before reporting
+failure. On cache reads,
 `suspendedUntil` is restored to a `Date` so temporary suspensions are enforced until their
 deadline on both cached and database reads. A null deadline keeps a suspension indefinite.
 

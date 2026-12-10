@@ -11,7 +11,7 @@ import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationUser } from '../entities/organization-user.entity'
 
-const ORGANIZATION_CACHE_TTL_SECONDS = 72 * 60 * 60
+const ORGANIZATION_CACHE_TTL_SECONDS = 30 * 60
 const ORGANIZATION_LOCAL_TTL_MS = 60_000
 const MEMBERSHIP_CACHE_TTL_SECONDS = 10
 const logger = new Logger('OrganizationAccessCache')

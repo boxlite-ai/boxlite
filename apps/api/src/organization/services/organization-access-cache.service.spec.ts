@@ -70,7 +70,7 @@ describe('OrganizationAccessCache', () => {
     expect(left).toEqual(right)
     expect(left).not.toBe(right)
     expect(left).toBeInstanceOf(Organization)
-    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 72 * 60 * 60 })
+    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 30 * 60 })
   })
 
   it('serves a repeated organization read from the local layer without touching Redis', async () => {
