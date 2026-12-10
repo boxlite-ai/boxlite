@@ -118,6 +118,15 @@ export class SpeculativeCreateAdmissionService {
       await this.creationQuota.trackCommitted(box.organizationId, box.id)
       // ADMITTED is the decision commit point. Later observation or notification
       // failures must not roll back the decision or release its valid quota.
+      //
+      // The fire-and-forget emit accepts one unrecoverable loss: if this
+      // process crashes, or the transition's commit acknowledgment is lost and
+      // the request aborts before reaching the emit, the ADMITTED event is
+      // never sent and the single BOX_CREATED webhook it drives is missing for
+      // good. That gap is not backfilled and the notification side accepts it;
+      // an outbox was rejected here to keep the fire-and-forget precedent this
+      // emit already has. Later writes still emit STATE_UPDATED, so subscribers
+      // keep tracking the box's lifecycle.
       void this.eventEmitter.emitAsync(BoxEvents.ADMITTED, new BoxCreatedEvent(admitted)).catch((error) => {
         this.logger.warn(`Failed to emit admitted Box event for ${box.id}: ${this.errorMessage(error)}`)
       })
