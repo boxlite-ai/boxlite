@@ -480,3 +480,121 @@ func TestDirectReportRetryDropsTheJobPayload(t *testing.T) {
 	reports := waitDirectReports(t, h, 1)
 	assertCompleted(t, reports[0])
 }
+
+// The primary report claims the entry's reporting loop at its first
+// updateJobStatus: a duplicate accept that arrives while that report is in
+// flight must lose the claim and send nothing, instead of racing the primary
+// with an overlapping report attempt.
+func TestDirectCreateDuplicateAcceptCannotReportWhileThePrimaryReports(t *testing.T) {
+	h := newHarness(t, nil)
+	backend := &directCreateBackend{fakeBackend: h.backend}
+	h.executor.backend = backend
+	job := directCreateJob()
+
+	firstReportArrived := make(chan struct{})
+	release := make(chan struct{})
+	var holdOnce sync.Once
+	h.reportHook = func() {
+		holdOnce.Do(func() {
+			close(firstReportArrived)
+			<-release
+		})
+	}
+
+	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	<-firstReportArrived
+
+	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	close(release)
+	reports := waitDirectReports(t, h, 1)
+	assertCompleted(t, reports[0])
+
+	// The settled entry reports nothing further, whatever replays arrive.
+	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.reported) != 1 {
+		t.Fatalf("callbacks after the settled report = %d, want 1", len(h.reported))
+	}
+}
+
+// The TTL sweep must not drop an entry whose report is still in flight: its
+// cached result is the only copy, and losing it would let a duplicate accept
+// re-execute a job that is mid-report.
+func TestDirectCreateCacheEvictionKeepsReportingEntries(t *testing.T) {
+	now := time.Now()
+	cache := newJobCache(time.Minute, 2, func() time.Time { return now })
+	reporting, _, err := cache.register("job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, _, err := cache.register("job-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := &jobResult{status: apiclient.JOBSTATUS_COMPLETED}
+	cache.complete(reporting, result)
+	now = now.Add(30 * time.Second)
+	cache.complete(settled, result)
+	if !cache.beginReport(reporting) {
+		t.Fatal("the primary report could not claim the entry")
+	}
+
+	// Both entries are past their TTL: the sweep keeps the reporting entry
+	// and drops only the settled one.
+	now = now.Add(10 * time.Minute)
+	if _, isNew, err := cache.register("job-3"); err != nil || !isNew {
+		t.Fatalf("registration after the sweep = new=%t, err=%v", isNew, err)
+	}
+	if current, isNew, err := cache.register("job-1"); err != nil || isNew || current != reporting {
+		t.Fatalf("reporting entry was evicted: new=%t, err=%v, entry=%v", isNew, err, current == reporting)
+	}
+	done, cached, reported := cache.snapshot(reporting)
+	if !done || cached == nil || cached.status != apiclient.JOBSTATUS_COMPLETED || reported {
+		t.Fatalf("reporting entry lost its cached result: done=%t result=%#v reported=%t", done, cached, reported)
+	}
+	if len(cache.entries) != 2 {
+		t.Fatalf("entries after the sweep = %d, want the reporting entry plus the new one", len(cache.entries))
+	}
+}
+
+// Capacity eviction must skip reporting entries too: the reporting entry's
+// expiry is the older one, so the evictor picks the settled entry instead.
+func TestDirectCreateCacheCapacityEvictionSkipsReportingEntries(t *testing.T) {
+	now := time.Now()
+	cache := newJobCache(time.Minute, 2, func() time.Time { return now })
+	reporting, _, err := cache.register("job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, _, err := cache.register("job-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := &jobResult{status: apiclient.JOBSTATUS_COMPLETED}
+	cache.complete(reporting, result)
+	now = now.Add(30 * time.Second)
+	cache.complete(settled, result)
+	if !cache.beginReport(reporting) {
+		t.Fatal("the primary report could not claim the entry")
+	}
+
+	if _, isNew, err := cache.register("job-3"); err != nil || !isNew {
+		t.Fatalf("registration under capacity pressure = new=%t, err=%v", isNew, err)
+	}
+	if current, isNew, err := cache.register("job-1"); err != nil || isNew || current != reporting {
+		t.Fatalf("reporting entry was capacity-evicted: new=%t, err=%v, entry=%v", isNew, err, current == reporting)
+	}
+	if len(cache.entries) != 2 {
+		t.Fatalf("entries after the eviction = %d, want the reporting entry plus the new one", len(cache.entries))
+	}
+}

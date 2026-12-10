@@ -276,10 +276,20 @@ func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry 
 	if e.reportCtx.Err() != nil {
 		return
 	}
+	// The primary report claims the entry's single report loop, the same
+	// claim retryDirectReport uses: a duplicate accept that snapshots the
+	// completed result while this report is in flight must not spawn an
+	// overlapping report attempt for the same job.
+	if directEntry != nil && !e.directJobCache().beginReport(directEntry) {
+		return
+	}
 	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
 	// Report status to API
 	reportErr := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage)
 	if reportErr != nil {
+		if directEntry != nil {
+			e.directJobCache().abandonReport(directEntry)
+		}
 		jobSpan.RecordError(reportErr)
 		jobSpan.SetStatus(codes.Error, "update job status failed")
 		jobLog.ErrorContext(ctx, "Failed to update job status", "error", reportErr)

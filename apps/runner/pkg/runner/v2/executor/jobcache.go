@@ -51,8 +51,12 @@ func (c *jobCache) register(jobID string) (*jobCacheEntry, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
+	// A reporting entry's cached result is the only copy of the report: the
+	// sweep must keep it until the in-flight report settles (reported, or
+	// abandoned back to evictable), or a duplicate accept would re-execute
+	// a job that is mid-report.
 	for id, entry := range c.entries {
-		if entry.done && !now.Before(entry.expiresAt) {
+		if entry.done && !entry.reporting && !now.Before(entry.expiresAt) {
 			delete(c.entries, id)
 		}
 	}
@@ -63,7 +67,7 @@ func (c *jobCache) register(jobID string) (*jobCacheEntry, bool, error) {
 		var oldestID string
 		var oldest time.Time
 		for id, entry := range c.entries {
-			if entry.done && (oldestID == "" || entry.expiresAt.Before(oldest)) {
+			if entry.done && !entry.reporting && (oldestID == "" || entry.expiresAt.Before(oldest)) {
 				oldestID = id
 				oldest = entry.expiresAt
 			}
