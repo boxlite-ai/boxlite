@@ -707,7 +707,7 @@ function workflowConfig(fullMatrix: string) {
 test('only ordinary queue entries remove macOS rows from the SDK matrices', t => {
   const changes = coverageWorkflow.jobs.changes
   const selection = changes.steps.find((step: any) => step.id === 'native')
-  assert.equal(selection.env.IS_RELEASE, '${{ steps.release.outputs.is-release }}')
+  assert.equal(selection.env.IS_RELEASE, '${{ steps.queue.outputs.is-release }}')
   const dir = mkdtempSync(join(tmpdir(), 'test-platforms-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   for (const [name, release, full] of [

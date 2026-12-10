@@ -216,8 +216,10 @@ and reports total coverage.
 
 ### CI sampling in the merge queue
 
-All PRs enter the merge queue. Test and Lint use the [shared classifier](../actions/is-release-pr/action.yml)
-to read the current title of the PR identified by the `gh-readonly-queue/<base>/pr-<number>-<sha>` ref.
+All PRs enter the merge queue. Test and Lint share a [queue CI planner](../actions/plan-merge-queue-ci/action.yml).
+It uses the [release classifier](../actions/is-release-pr/action.yml) to read the title of the PR identified
+by the `gh-readonly-queue/<base>/pr-<number>-<sha>` ref.
+
 A stable hash of the repository and PR number selects about one in ten ordinary PRs, with the same decision across requeues.
 
 Unselected entries skip the test suites and lint jobs, report both required conclusions, and skip Codecov uploads.

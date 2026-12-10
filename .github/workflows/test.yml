@@ -109,8 +109,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.release.outputs.run-queue-ci != 'false' }}
-      is-release: ${{ steps.release.outputs.is-release }}
+      run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false' }}
+      is-release: ${{ steps.queue.outputs.is-release }}
       linux-platforms: ${{ steps.native.outputs.linux-platforms }}
       linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
       linux-arm64: ${{ steps.native.outputs.linux-arm64-gnu }}
@@ -137,9 +137,9 @@ jobs:
       nix: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.nix == 'true' }}
     steps:
       - uses: actions/checkout@v5
-      - id: release
+      - id: queue
         if: github.event_name == 'merge_group'
-        uses: ./.github/actions/is-release-pr
+        uses: ./.github/actions/plan-merge-queue-ci
       - uses: ./.github/actions/setup-boxlite-runner
         if: *run-ci
       - name: Validate Makefile syntax
@@ -154,7 +154,7 @@ jobs:
         id: filter
         if: >-
           ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' &&
-              (github.event_name != 'merge_group' || steps.release.outputs.run-queue-ci != 'false') }}
+              (github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false') }}
         with:
           # In a merge queue, diff against the merge-group base/head (no PR base
           # exists). Empty on pull_request/push, where paths-filter ignores them.
@@ -383,7 +383,7 @@ jobs:
           PLATFORMS: ${{ steps.config.outputs.platforms }}
           PYTHON_MATRIX: ${{ steps.config.outputs.python-test-matrix }}
           NODE_MATRIX: ${{ steps.config.outputs.node-test-matrix }}
-          IS_RELEASE: ${{ steps.release.outputs.is-release }}
+          IS_RELEASE: ${{ steps.queue.outputs.is-release }}
         run: |
           jq -nr '
             def linux: .target | startswith("linux-");

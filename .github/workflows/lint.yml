@@ -47,7 +47,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.release.outputs.run-queue-ci != 'false' }}
+      run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false' }}
       platforms: ${{ steps.config.outputs.platforms }}
       rust-toolchain: ${{ steps.config.outputs.rust-toolchain }}
       rust: ${{ steps.filter.outputs.rust }}
@@ -59,9 +59,9 @@ jobs:
       install_script: ${{ steps.filter.outputs.install_script }}
     steps:
       - uses: actions/checkout@v5
-      - id: release
+      - id: queue
         if: github.event_name == 'merge_group'
-        uses: ./.github/actions/is-release-pr
+        uses: ./.github/actions/plan-merge-queue-ci
       - uses: ./.github/actions/ci-config
         id: config
         if: *run-ci
