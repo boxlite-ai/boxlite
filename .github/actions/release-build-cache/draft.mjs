@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { copyFile, lstat, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { digest } from './files.mjs'
 
 // Copy only named members, preserving the native smoke test without extracting archive paths.
 async function nodeTar(root, directory, target, files) {
@@ -49,6 +50,11 @@ export async function restoreDraft({ root, directory, unit, plan, run, attempt }
       for (const { name } of files) {
         await copyFile(join(directory, name), join(stage, prefix + name))
         outputs.push(prefix + name)
+      }
+      if (unit === 'runner') {
+        const [archive, checksum] = files
+        const hash = await digest(join(stage, archive.name))
+        await writeFile(join(stage, checksum.name), `${hash}  ${archive.name}\n`)
       }
       const origin = prefix + 'producer.json'
       await writeFile(join(stage, origin), JSON.stringify({ sha: plan.sha, run: Number(run), attempt: Number(attempt) }))

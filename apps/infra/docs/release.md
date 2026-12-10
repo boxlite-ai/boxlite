@@ -118,6 +118,8 @@ The C SDK upload stages the exact archive and its `producer.json` together. A mi
 
 A partial rerun can copy an earlier job’s execution timeline under a new check ID. The planner keeps the original receipt, while a later build or failure supersedes it.
 
+When restoring a draft Runner, `reuse` regenerates the `.sha256` file from the staged archive and uploads both together as `runner-linux-amd64`. The draft upload, GHCR check and release candidate consume that artifact.
+
 The Runner publisher reuses a GHCR layer only when it matches the local archive SHA-256. A repacked archive with different bytes is pushed under the component lock. The Runner build also checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
 
 **Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. A standalone component publication builds fresh outputs. A new full release can reuse files and images by name and source SHA.

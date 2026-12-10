@@ -3,14 +3,15 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { basename, delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 import { cacheKey } from '../../../.github/actions/release-build-cache/record.mjs'
+import { stageUnits } from '../../../.github/actions/stage-release-draft/stage.mjs'
 import { runScript } from './tests/release-cache-action.mjs'
 import { buildKey } from './release-build-plan.mjs'
 
@@ -175,4 +176,54 @@ test('Runner rebuilds its GHCR layer when the fresh archive differs from the bui
     assert.equal(evaluate(build.if, { steps: { cache: { outputs: { hit: String(hit) } } } }), String(!expected))
   }
   assert.equal(registry.env.DEPENDENCY, '${{ inputs.dependency }}')
+})
+
+test('a restored Runner with a stale checksum reuses GHCR and passes checksum verification in the candidate', async t => {
+  const { dir, env } = fixture(t)
+  env.GITHUB_RUN_ATTEMPT = '1'
+  const archive = 'boxlite-runner-' + tag + '-linux-amd64.tar.gz'
+  const checksum = archive + '.sha256'
+  const draft = { [archive]: 'runner bytes', [checksum]: hash('previous archive') + '  ' + archive + '\n' }
+  const group = 'runner-linux-amd64'
+  const artifactDir = join(dir, 'staged', group)
+  const result = await stageUnits({
+    plan: { tag, sha, attempt: 1, drafts: { runner: { files: Object.keys(draft).map(name => ({ name })) } } },
+    platforms: [], run: Number(env.GITHUB_RUN_ID),
+    download({ name }, destination) { writeFileSync(join(destination, name), draft[name]) },
+    client: {
+      uploadArtifact(name, paths) {
+        assert.equal(name, group)
+        mkdirSync(artifactDir, { recursive: true })
+        for (const file of paths) copyFileSync(file, join(artifactDir, basename(file)))
+      },
+    },
+  })
+  assert.deepEqual(result.prepared, ['runner'])
+
+  const pinsDir = join(dir, 'staged', 'ghcr-runner')
+  mkdirSync(pinsDir)
+  const registry = cache.runs.steps.find(step => step.id === 'registry')
+  const probe = spawnSync('bash', ['-ec', registry.run], { cwd: pinsDir, encoding: 'utf8', env: {
+    ...env, SOURCE_SHA: sha, UNIT: 'ghcr-runner', DEPENDENCY: join(artifactDir, archive),
+    REGISTRY_REF: 'ghcr.io/boxlite-ai/boxlite/runner:' + tag + '-' + sha,
+  } })
+  assert.equal(probe.status, 0, probe.stderr)
+  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim(), 'hit=true')
+
+  mkdirSync(join(dir, '.github'))
+  copyFileSync(join(root, '.github/ci-config.json'), join(dir, '.github/ci-config.json'))
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh
+case "$*" in
+  *commits/refs%2Ftags%2F*) echo '{"sha":"${sha}"}' ;;
+  *actions/runs/10/artifacts*) echo '[{"artifacts":[{"name":"${group}","id":1},{"name":"ghcr-runner","id":2}]}]' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 })
+  const candidate = join(dir, 'candidate')
+  const stage = spawnSync(process.execPath, [join(root, 'apps/infra/scripts/release-candidate.mjs'), 'component'], {
+    cwd: dir, encoding: 'utf8', env: { ...env, COMPONENT_GROUP: group, IMAGES: '[]', RELEASE_ASSET_DIR: candidate },
+  })
+  assert.equal(stage.status, 0, stage.stderr)
+  const verify = spawnSync('sha256sum', ['-c', checksum], { cwd: candidate, encoding: 'utf8' })
+  assert.equal(verify.status, 0, verify.stdout + verify.stderr)
 })
