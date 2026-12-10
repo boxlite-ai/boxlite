@@ -12,9 +12,13 @@ use boxlite_hypervisor::{X86Vm, X86VmState};
 use std::{path::Path, sync::mpsc};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::snapshot::{
-    export::Request,
-    state::{MachineState, VcpuRecord},
+use crate::{
+    bus::NamedDeviceSnapshot,
+    chipset::Chipset,
+    snapshot::{
+        export::Request,
+        state::{MachineState, VcpuRecord},
+    },
 };
 use crate::{
     config::MAX_VCPUS,
@@ -47,6 +51,8 @@ enum Command {
     Park(u64),
     #[cfg_attr(not(any(test, target_arch = "x86_64")), expect(dead_code))]
     Resume(u64),
+    #[cfg_attr(not(any(test, target_arch = "x86_64")), expect(dead_code))]
+    Resuming,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Export(Request),
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -54,10 +60,20 @@ enum Command {
         pending: u64,
         request: Request,
         platform: Box<X86VmState>,
+        devices: Vec<NamedDeviceSnapshot>,
         replies: Vec<Result<VcpuRecord>>,
     },
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Exporting,
+}
+
+#[cfg(any(test, target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DriveAction {
+    Idle,
+    KickVcpus,
+    PauseDevices(u64),
+    ResumeDevices(u64),
 }
 
 #[derive(Debug)]
@@ -101,15 +117,15 @@ impl LifecycleState {
 
 #[derive(Debug)]
 pub(crate) struct Lifecycle {
-    device_less: bool,
+    can_snapshot: bool,
     state: Mutex<LifecycleState>,
     changed: Condvar,
 }
 
 impl Lifecycle {
-    pub(crate) fn new(sender: EventSender, device_less: bool) -> Self {
+    pub(crate) fn new(sender: EventSender, can_snapshot: bool) -> Self {
         Self {
-            device_less,
+            can_snapshot,
             state: Mutex::new(LifecycleState {
                 status: VmStatus::Created,
                 #[cfg(any(test, target_arch = "x86_64"))]
@@ -150,7 +166,7 @@ impl Lifecycle {
         if state.is_terminal() {
             return Err(invalid());
         }
-        if !self.device_less {
+        if !self.can_snapshot {
             return Err(control_error(
                 "request_pause",
                 ControlReason::UnsupportedDevice,
@@ -198,7 +214,7 @@ impl Lifecycle {
         if state.is_terminal() {
             return Err(control_error("export", ControlReason::InvalidState));
         }
-        if !self.device_less {
+        if !self.can_snapshot {
             return Err(control_error("export", ControlReason::UnsupportedDevice));
         }
         if state.status != VmStatus::Paused || state.command.is_some() {
@@ -223,6 +239,7 @@ impl Lifecycle {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn advance_export(
         &self,
+        chipset: &Chipset,
         host: &impl X86Vm,
         count: u8,
     ) -> Option<(Request, Result<MachineState>)> {
@@ -234,6 +251,10 @@ impl Lifecycle {
             Some(Command::Export(request)) => {
                 state.command = Some(Command::Exporting);
                 drop(state);
+                let devices = match chipset.save_state() {
+                    Ok(devices) => devices,
+                    Err(error) => return Some((request, Err(error))),
+                };
                 let platform = match host.save_state() {
                     Ok(platform) => platform,
                     Err(error) => return Some((request, Err(error.into()))),
@@ -246,6 +267,7 @@ impl Lifecycle {
                     pending: u64::MAX,
                     request,
                     platform: Box::new(platform),
+                    devices,
                     replies: Vec::with_capacity(count.into()),
                 });
                 self.changed.notify_all();
@@ -253,16 +275,22 @@ impl Lifecycle {
             Some(Command::Capture {
                 request,
                 platform,
+                devices,
                 replies,
                 ..
             }) if replies.len() == usize::from(count) => {
                 state.command = Some(Command::Exporting);
                 drop(state);
                 let platform = *platform;
-                let machine = replies
-                    .into_iter()
-                    .collect::<Result<_>>()
-                    .map(|vcpus| MachineState { vcpus, platform });
+                let machine =
+                    replies
+                        .into_iter()
+                        .collect::<Result<_>>()
+                        .map(|vcpus| MachineState {
+                            vcpus,
+                            platform,
+                            devices,
+                        });
                 return Some((request, machine));
             }
             command => state.command = command,
@@ -339,34 +367,73 @@ impl Lifecycle {
         Ok(true)
     }
 
-    /// Handles commands and acknowledgements on the run thread. Returns
-    /// whether to kick workers that may still be inside the guest.
+    /// Handles commands and acknowledgements on the run thread without holding
+    /// the lifecycle lock across device pause/resume.
     #[cfg(any(test, target_arch = "x86_64"))]
-    pub(crate) fn drive(&self, count: u8) -> bool {
+    pub(crate) fn poll_drive(&self, count: u8) -> DriveAction {
         let mut state = self.state();
         if state.is_terminal() {
-            return false;
+            return DriveAction::Idle;
         }
         let pause_or_resume =
             |command: &mut Command| matches!(command, Command::Park(_) | Command::Resume(_));
         match state.command.take_if(pause_or_resume) {
             Some(Command::Park(epoch)) => {
                 state.start_pause(epoch);
-                return true;
+                return DriveAction::KickVcpus;
             }
             Some(Command::Resume(epoch)) if state.epoch == epoch => {
-                state.status = VmStatus::Running;
-                self.changed.notify_all();
+                state.command = Some(Command::Resuming);
+                return DriveAction::ResumeDevices(epoch);
             }
             _ => {}
         }
         let all = u64::MAX >> (u64::BITS - u32::from(count));
-        if state.status == VmStatus::Pausing && state.acknowledgements & all == all {
-            state.completed_epoch = state.epoch;
+        if state.status == VmStatus::Pausing
+            && state.acknowledgements & all == all
+            && state.command.is_none()
+        {
+            return DriveAction::PauseDevices(state.epoch);
+        }
+        DriveAction::Idle
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    pub(crate) fn complete_pause(&self, epoch: u64) {
+        let mut state = self.state();
+        if !state.is_terminal() && state.status == VmStatus::Pausing && state.epoch == epoch {
+            state.completed_epoch = epoch;
             state.status = VmStatus::Paused;
             self.changed.notify_all();
         }
-        false
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    pub(crate) fn complete_resume(&self, epoch: u64) {
+        let mut state = self.state();
+        if matches!(state.command, Some(Command::Resuming)) {
+            state.command = None;
+        }
+        if !state.is_terminal() && state.status == VmStatus::Paused && state.epoch == epoch {
+            state.status = VmStatus::Running;
+        }
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drive(&self, count: u8) -> bool {
+        match self.poll_drive(count) {
+            DriveAction::Idle => false,
+            DriveAction::KickVcpus => true,
+            DriveAction::PauseDevices(epoch) => {
+                self.complete_pause(epoch);
+                false
+            }
+            DriveAction::ResumeDevices(epoch) => {
+                self.complete_resume(epoch);
+                false
+            }
+        }
     }
 
     #[cfg(any(test, all(not(target_os = "linux"), target_arch = "x86_64")))]
@@ -404,7 +471,7 @@ impl Lifecycle {
             fn(&mut V, u8) -> Result<VcpuRecord>,
         >,
     ) -> Result<Option<Event>> {
-        if !self.device_less {
+        if !self.can_snapshot {
             return Ok(None);
         }
         let mut state = self.state();
