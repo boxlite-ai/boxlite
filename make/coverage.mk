@@ -165,6 +165,12 @@ coverage\:infra: _ensure-infra-deps
 		--exclude='**/*.test.*' --exclude='**/*.d.ts' \
 		--reporter=lcov --reporter=text-summary --reports-dir=target/coverage/infra \
 		$(MAKE) test:apps:infra
+	# The infra suite also loads a bundled copy of the Runner resolver. Collect
+	# its existing tests against native TypeScript for accurate source line numbers.
+	@node --conditions=development --experimental-test-coverage \
+		--test-coverage-include='**/mdeploy/stack/runner-binary.ts' \
+		--test-reporter=lcov --test apps/infra/mdeploy/test/runner-binary.test.ts \
+		> target/coverage/infra/runner.lcov
 
 coverage\:python\:integration: dev\:python _local-registry
 	@mkdir -p target/coverage/python

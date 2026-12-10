@@ -430,7 +430,7 @@ function checkCoverageJob(suite: string, command: string, report: string) {
 
 for (const [suite, command, report] of [
   ['plugins', 'make plugin:boxlite:coverage', 'target/coverage/plugins/coverage.xml'],
-  ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info'],
+  ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info,target/coverage/infra/runner.lcov'],
 ]) {
   test(`${suite} coverage runs on drafts and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
 }

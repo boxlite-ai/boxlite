@@ -415,7 +415,7 @@ jobs:
         if: needs.changes.outputs.infra == 'true'
         uses: codecov/codecov-action@v5
         with:
-          files: target/coverage/infra/lcov.info
+          files: target/coverage/infra/lcov.info,target/coverage/infra/runner.lcov
           flags: infra
           use_oidc: true
           disable_search: true
