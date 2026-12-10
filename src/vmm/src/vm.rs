@@ -109,7 +109,9 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// responsibility (to avoid hashing multi-GiB images and to allow CoW
     /// overlays).
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
-    /// logical `ram_len`, so callers should check their memory budget before importing.
+    /// logical `ram_len`, plus any plugged virtio-mem blocks, so callers should
+    /// check their memory budget before importing. Any virtio-mem device in the
+    /// snapshot is restored automatically with its original hotplug window.
     ///
     /// Call [`Self::run`] to install saved CPU and platform state, resume devices,
     /// and execute the guest. Reserve a pause through [`Self::control`] before
@@ -277,32 +279,65 @@ impl<H: HostVm> Vm<H> {
     where
         H: 'static,
     {
-        Self::with_restored_ram_with_devices(ram, machine, create, None, |_, _, _| Ok(()))
+        Self::with_restored_ram_with_devices(ram, machine, None, create, None, |_, _, _, _| {
+            Ok(None)
+        })
     }
 
-    /// Builds a VM around a validated snapshot image, optional console worker,
-    /// and device builder, restoring any saved device states in paused state.
+    /// Builds a VM around a validated snapshot image, optional hotplug RAM,
+    /// optional console worker, and device builder, restoring any saved device
+    /// states in paused state.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn with_restored_ram_with_devices(
         ram: GuestRam,
         mut machine: MachineState,
+        restored_hotplug: Option<crate::hotplug::RestoredHotplug>,
         create: impl FnOnce() -> boxlite_hypervisor::Result<H>,
         console: Option<ConsoleWorker>,
-        devices: impl FnOnce(&mut ChipsetBuilder, DeviceContext<'_>, &Arc<H>) -> Result<()>,
+        devices: impl FnOnce(
+            &mut ChipsetBuilder,
+            DeviceContext<'_>,
+            &Arc<H>,
+            Option<crate::hotplug::HotplugWindow>,
+        ) -> Result<Option<crate::devices::mem::VirtioMemHandle<H>>>,
     ) -> Result<Self>
     where
         H: 'static,
     {
         let device_states = std::mem::take(&mut machine.devices);
+        let hotplug_window = restored_hotplug
+            .as_ref()
+            .map(crate::hotplug::RestoredHotplug::window);
+        let mut virtio_mem = None;
         let mut vm = Self::with_ram(
             ram,
             machine.vcpus.len() as u8,
             create,
             true,
             VirtioWorkers::new,
-            devices,
+            |chipset, ctx, host_vm| {
+                virtio_mem = devices(chipset, ctx, host_vm, hotplug_window)?;
+                Ok(())
+            },
         )?;
         vm.console = Mutex::new(console);
+        if let Some(restored) = restored_hotplug {
+            let mem = virtio_mem
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| {
+                    Error::Snapshot(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "missing virtio-mem device for restored hotplug memory",
+                    ))
+                })?;
+            mem.lock()
+                .map_err(|_| {
+                    Error::Snapshot(std::io::Error::other("virtio-mem device lock is poisoned"))
+                })?
+                .install_restored_memory(restored)
+                .map_err(Error::Snapshot)?;
+        }
         let chipset = vm.chipset.as_ref().expect("live VM has a chipset");
         if !chipset.is_empty() || !device_states.is_empty() {
             if !chipset.is_empty() {

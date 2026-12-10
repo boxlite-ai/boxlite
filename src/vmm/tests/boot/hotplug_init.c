@@ -50,7 +50,14 @@ static word wait_for(int (*ready)(word, word), word base, word seconds) {
 }
 static const word MIB = 1UL << 20;
 static int grown(word now, word base) { return now >= base + 896 * MIB; }
+static int grown_snap(word now, word base) { return now >= base + 384 * MIB; }
+static int grown_more(word now, word base) { return now >= base + 640 * MIB; }
 static int shrunk(word now, word base) { return now <= base + 384 * MIB; }
+
+static int str_eq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
 
 /* x86_64 pagemap: 4 KiB pages with the PFN in bits 0–54 and present in bit 63. */
 static void check_written_gpa(word address, word length) {
@@ -74,26 +81,56 @@ static void check_written_gpa(word address, word length) {
     }
     if (!highest) finish(12);
     volatile word *sample = (volatile word *)(address + offset);
+    word saved = *sample;
     *sample = 0xb07117e;
     if (*sample != 0xb07117e) finish(13);
     long read = call(17, fd, (long)entries, sizeof(word),
                      (address + offset) / page * sizeof(word), 0, 0);
     if (read != sizeof(word) || !(entries[0] >> 63) ||
         (entries[0] & pfn_mask) != highest) finish(14);
+    *sample = saved;
     check(call(3, fd, 0, 0, 0, 0, 0), 15);
     print("HOTPLUG_GPA ", 12); number(highest * page);
 }
 
 __attribute__((used,noreturn)) void run(word argc, const char *const *argv) {
-    const char expected[] = "--hotplug-test";
     /* A kernel option after the separator would arrive as an extra argument. */
     if (argc != 2) finish(16);
-    for (word i = 0; i < sizeof(expected); i++)
-        if (argv[1][i] != expected[i]) finish(16);
+    int snapshot_mode = str_eq(argv[1], "--hotplug-snapshot-test");
+    if (!snapshot_mode && !str_eq(argv[1], "--hotplug-test")) finish(16);
 
-    const word use_bytes = 640 * MIB;
     word base = capacity();
     print("HOTPLUG_BASE ", 13); number(base);
+
+    if (snapshot_mode) {
+        const word keep_bytes = 384 * MIB;
+        word now = wait_for(grown_snap, base, 30);
+        if (!grown_snap(now, base)) finish(3);
+        long address = call(9, 0, keep_bytes, 3, 0x22, -1, 0);
+        check(address, 4);
+        word *memory = (word *)address;
+        for (word i = 0; i < keep_bytes / sizeof(word); i++) memory[i] = i ^ 0x5a5a;
+        check_written_gpa(address, keep_bytes);
+        print("HOTPLUG_READY\n", 14);
+        now = wait_for(grown_more, base, 60);
+        if (!grown_more(now, base)) finish(17);
+        for (word i = 0; i < keep_bytes / sizeof(word); i++)
+            if (memory[i] != (i ^ 0x5a5a)) finish(18);
+        check(call(11, address, keep_bytes, 0, 0, 0, 0), 6);
+        long extra = call(9, 0, 256 * MIB, 3, 0x22, -1, 0);
+        check(extra, 19);
+        word *extra_mem = (word *)extra;
+        for (word i = 0; i < (256 * MIB) / sizeof(word); i += 512) extra_mem[i] = i ^ 0xa5a5;
+        for (word i = 0; i < (256 * MIB) / sizeof(word); i += 512)
+            if (extra_mem[i] != (i ^ 0xa5a5)) finish(20);
+        check(call(11, extra, 256 * MIB, 0, 0, 0, 0), 21);
+        print("HOTPLUG_USED\n", 13);
+        now = wait_for(shrunk, base, 60);
+        print("HOTPLUG_SHRUNK ", 15); number(now);
+        finish(shrunk(now, base) ? 0 : 7);
+    }
+
+    const word use_bytes = 640 * MIB;
     /* The host requests +1024 MiB once it reads the base line. */
     word now = wait_for(grown, base, 30);
     print("HOTPLUG_GROWN ", 14); number(now);

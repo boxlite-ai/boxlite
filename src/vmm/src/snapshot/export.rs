@@ -35,6 +35,7 @@ pub(crate) fn drive(
             state.vcpus.len() as u32,
             &state.encode()?,
             ram,
+            state.hotplug.as_ref(),
         )
     });
     let _ = request.reply.send(lifecycle.finish_export(result));

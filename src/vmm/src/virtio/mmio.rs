@@ -1177,6 +1177,14 @@ impl BusDevice for MmioTransport {
         self.spec.snapshot
     }
 
+    fn hotplug_state(&self) -> Result<Option<crate::hotplug::HotplugSnapshot>> {
+        let guard = self
+            .device
+            .lock()
+            .map_err(|_| Error::Snapshot(io::Error::other("virtio device lock is poisoned")))?;
+        Ok(guard.hotplug_state())
+    }
+
     fn save_state(&self) -> Result<DeviceSnapshot> {
         let state = MmioTransport::save_state(self).map_err(snapshot_error_to_vmm)?;
         let payload = postcard::to_allocvec(&state)
