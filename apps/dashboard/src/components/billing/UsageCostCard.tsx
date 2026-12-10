@@ -206,39 +206,41 @@ export function UsageCostCard() {
               <p className="px-[6px] pb-2 font-sans text-meta uppercase tracking-[1.5px] text-foreground">
                 <span style={{ color: BRAND }}>▸</span> Per-Box Usage
               </p>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Box</TableHead>
-                    <TableHead className="text-right">Cost</TableHead>
-                    <TableHead className="text-right">CPU (vCPU·h)</TableHead>
-                    <TableHead className="text-right">Memory (GiB·h)</TableHead>
-                    <TableHead className="text-right">Disk (GiB·h)</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {items.map((box) => {
-                    const rowCost = estimateCostCents(box, unitPrices)
-                    return (
-                      <TableRow key={box.boxId}>
-                        <TableCell className="font-mono text-meta">{box.boxId}</TableCell>
-                        <TableCell className="text-right font-mono font-semibold tabular-nums text-foreground">
-                          {rowCost ? dollars(rowCost.total) : '—'}
-                        </TableCell>
-                        <TableCell className="text-right font-mono tabular-nums text-foreground">
-                          {hours(box.cpuHours)}
-                        </TableCell>
-                        <TableCell className="text-right font-mono tabular-nums text-foreground">
-                          {hours(box.memoryGibHours)}
-                        </TableCell>
-                        <TableCell className="text-right font-mono tabular-nums text-foreground">
-                          {hours(box.diskGibHours)}
-                        </TableCell>
-                      </TableRow>
-                    )
-                  })}
-                </TableBody>
-              </Table>
+              <div className="flex max-h-[380px] min-h-0 flex-col">
+                <Table>
+                  <TableHeader className="sticky top-0 z-10 bg-card">
+                    <TableRow className="bg-card hover:bg-card">
+                      <TableHead>Box</TableHead>
+                      <TableHead className="text-right">Cost</TableHead>
+                      <TableHead className="text-right">CPU (vCPU·h)</TableHead>
+                      <TableHead className="text-right">Memory (GiB·h)</TableHead>
+                      <TableHead className="text-right">Disk (GiB·h)</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {items.map((box) => {
+                      const rowCost = estimateCostCents(box, unitPrices)
+                      return (
+                        <TableRow key={box.boxId}>
+                          <TableCell className="font-mono text-meta">{box.boxId}</TableCell>
+                          <TableCell className="text-right font-mono font-semibold tabular-nums text-foreground">
+                            {rowCost ? dollars(rowCost.total) : '—'}
+                          </TableCell>
+                          <TableCell className="text-right font-mono tabular-nums text-foreground">
+                            {hours(box.cpuHours)}
+                          </TableCell>
+                          <TableCell className="text-right font-mono tabular-nums text-foreground">
+                            {hours(box.memoryGibHours)}
+                          </TableCell>
+                          <TableCell className="text-right font-mono tabular-nums text-foreground">
+                            {hours(box.diskGibHours)}
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
               <ResourcePagination
                 pageIndex={pageIndex}
                 pageSize={pageSize}

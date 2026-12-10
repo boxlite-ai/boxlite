@@ -6,7 +6,7 @@
 import type { OrganizationBoxUsageDto, OrganizationUsageDto } from '@boxlite-ai/api-client'
 import { http, HttpResponse } from 'msw'
 
-const BOXES = Array.from({ length: 14 }, (_, index) => ({
+const BOXES = Array.from({ length: 36 }, (_, index) => ({
   boxId: `box${(0x3f1a00 + index * 9137).toString(16)}k${index}`,
   cpu: [1, 2, 4, 8][index % 4],
   memory: [1, 4, 8, 16][index % 4],
