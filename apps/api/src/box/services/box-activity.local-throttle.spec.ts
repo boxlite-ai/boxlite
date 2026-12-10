@@ -105,6 +105,49 @@ describe('BoxActivityService local pre-throttle', () => {
     expect(redis.zadd).not.toHaveBeenCalled()
   })
 
+  it('keeps a rejected PTTL read from failing the heartbeat or arming a window', async () => {
+    const { service, redis, locks } = setup()
+    locks.lock.mockResolvedValue(false)
+    redis.pttl.mockRejectedValue(new Error('connection lost'))
+
+    // A throttle miss is a successful update: a failed PTTL refinement must
+    // not surface as a rejection, and it must not arm a local window.
+    await service.updateLastActivityAt('box', new Date(1))
+
+    // The window stayed un-armed, so the next heartbeat retries the remote
+    // path instead of being suppressed by a window anchored to nothing.
+    await service.updateLastActivityAt('box', new Date(2))
+
+    expect(redis.pttl).toHaveBeenCalledTimes(2)
+    expect(locks.lock).toHaveBeenCalledTimes(2)
+    expect(redis.zadd).not.toHaveBeenCalled()
+  })
+
+  it('answers the heartbeat when the PTTL read hangs past its deadline', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis, locks } = setup()
+      locks.lock.mockResolvedValue(false)
+      redis.pttl.mockReturnValue(new Promise(() => undefined))
+
+      // A silent Redis never rejects its PTTL: the deadline converts the hung
+      // read into the same "arm nothing" answer, and the singleflight entry
+      // settles instead of wedging every later heartbeat for the box.
+      const heartbeat = service.updateLastActivityAt('box', new Date(1))
+      const assertion = expect(heartbeat).resolves.toBeUndefined()
+      await jest.advanceTimersByTimeAsync(500)
+      await assertion
+
+      // The entry settled, so the next heartbeat starts a fresh attempt
+      // instead of joining a permanently pending one.
+      redis.pttl.mockResolvedValue(-2)
+      await service.updateLastActivityAt('box', new Date(2))
+      expect(locks.lock).toHaveBeenCalledTimes(2)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('arms the local window up to the lease deadline once the coalesced write lands', async () => {
     const { service, redis, locks } = setup()
     const pending = deferred<boolean>()
