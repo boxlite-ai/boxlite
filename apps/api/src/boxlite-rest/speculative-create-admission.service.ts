@@ -228,6 +228,11 @@ export class SpeculativeCreateAdmissionService {
 
   private async boundedRedisWait<T>(work: Promise<T>, timeoutMessage: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
+    // Promise.race already consumes work's rejection while it races below;
+    // this handle only covers a future refactor that creates the promise
+    // without ever passing it to the race, where the rejection would otherwise
+    // surface as unhandledRejection.
+    void work.catch(() => undefined)
     try {
       return await Promise.race([
         work,
