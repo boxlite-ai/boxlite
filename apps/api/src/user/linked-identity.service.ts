@@ -8,10 +8,21 @@ import { Injectable, Logger } from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { DataSource, EntityManager } from 'typeorm'
-import { apiKeyValidationCacheKey } from '../common/utils/api-key'
+import {
+  SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
+  apiKeyOrganizationBlockedCacheKey,
+  apiKeyRevokedCacheKey,
+  apiKeyValidationCacheKey,
+} from '../common/utils/api-key'
+import { ApiKey } from '../api-key/api-key.entity'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
 import { invalidateMembershipAccessCaches } from '../organization/services/organization-access-cache.service'
 import { User } from './user.entity'
+
+// A moved key's reseeded entry carries no owner, so reads resolve the user
+// fresh and upgrade the entry to the wrapped format with the full TTL; the
+// short lifetime bounds how long the bare entry serves on its own.
+const MOVED_KEY_VALIDATION_TTL_MS = 60_000
 
 interface Membership {
   organizationId: string
@@ -64,27 +75,24 @@ export class LinkedIdentityService {
         .where('user.id = :id', { id: secondaryUserId })
         .getOne()
       if (!secondary) {
-        return { memberships: [] as Membership[], keyHashes: [] as string[], movedCacheKeys: [] as string[] }
+        return { memberships: [] as Membership[], movedKeys: [] as ApiKey[], otherCacheKeys: [] as string[] }
       }
 
       await this.ensurePrimaryUser(em, primaryUserId, secondary)
       const memberships = await this.moveMemberships(em, primaryUserId, secondaryUserId)
-      const keyHashes = await this.moveApiKeys(em, primaryUserId, secondaryUserId)
+      const movedKeys = await this.moveApiKeys(em, primaryUserId, secondaryUserId)
       const [organizations]: [{ id: string }[], number] = await em.query(
         'UPDATE organization SET "createdBy" = $1 WHERE "createdBy" = $2 RETURNING id',
         [primaryUserId, secondaryUserId],
       )
 
       this.logger.log(
-        `Moved ${memberships.length} membership(s) and ${keyHashes.length} API key(s) from ${secondaryUserId} to ${primaryUserId}`,
+        `Moved ${memberships.length} membership(s) and ${movedKeys.length} API key(s) from ${secondaryUserId} to ${primaryUserId}`,
       )
-      const movedCacheKeys = [
-        ...keyHashes.map(apiKeyValidationCacheKey),
-        ...organizations.map(({ id }) => analyticsConsentCacheKey('creator', id)),
-      ]
-      return { memberships, keyHashes, movedCacheKeys }
+      const otherCacheKeys = organizations.map(({ id }) => analyticsConsentCacheKey('creator', id))
+      return { memberships, movedKeys, otherCacheKeys }
     })
-    await this.forgetCachedOwners(moved.movedCacheKeys)
+    await this.forgetCachedOwners(moved.movedKeys, moved.otherCacheKeys)
     await invalidateMembershipAccessCaches(
       this.redis,
       moved.memberships.flatMap((membership) => [
@@ -95,21 +103,49 @@ export class LinkedIdentityService {
   }
 
   /**
-   * ApiKeyStrategy caches a validated key with its owner for a few seconds.
-   * Until that entry goes, a moved key keeps authenticating as the secondary,
-   * which no longer belongs to any organization. Dropped after the move
-   * commits: any earlier, a request could read the old owner from the
-   * database and cache it again.
+   * ApiKeyStrategy caches a validated key with its owner. Until that entry
+   * goes, a moved key keeps authenticating as the secondary, which no longer
+   * belongs to any organization. Dropped after the move commits: any earlier,
+   * a request could read the old owner from the database and cache it again.
+   *
+   * Each moved key's entry is then reseeded with a short-lived copy of the key
+   * alone — never a tombstone, the key is still valid. The bare entry answers
+   * the next authentication immediately while the owner is resolved fresh from
+   * the database and the entry is upgraded to the wrapped format; without the
+   * reseed, a request that read the key before the commit could refill the
+   * deleted entry with the old owner for the full TTL.
    */
-  private async forgetCachedOwners(keys: string[]): Promise<void> {
-    if (keys.length === 0) {
+  private async forgetCachedOwners(movedKeys: ApiKey[], otherCacheKeys: string[]): Promise<void> {
+    const cacheKeys = [...movedKeys.map((key) => apiKeyValidationCacheKey(key.keyHash)), ...otherCacheKeys]
+    if (cacheKeys.length === 0) {
       return
     }
     try {
-      await this.redis.del(...keys)
+      await this.redis.del(...cacheKeys)
     } catch (error) {
       // The entries expire on their own; the move has committed and stands.
       this.logger.error('Could not drop cached owners after account link:', error)
+      return
+    }
+    await Promise.all(movedKeys.map((key) => this.reseedMovedKey(key)))
+  }
+
+  private async reseedMovedKey(apiKey: ApiKey): Promise<void> {
+    try {
+      const stored = await this.redis.eval(
+        SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
+        3,
+        apiKeyValidationCacheKey(apiKey.keyHash),
+        apiKeyOrganizationBlockedCacheKey(apiKey.organizationId),
+        apiKeyRevokedCacheKey(apiKey.keyHash),
+        JSON.stringify(apiKey),
+        MOVED_KEY_VALIDATION_TTL_MS,
+      )
+      if (stored !== 1) {
+        this.logger.warn(`Skipped reseeding the moved key ${apiKey.keyHash}: its fill guard rejected the entry`)
+      }
+    } catch (error) {
+      this.logger.warn(`Could not reseed the validation entry of moved key ${apiKey.keyHash}: ${error}`)
     }
   }
 
@@ -203,12 +239,14 @@ export class LinkedIdentityService {
    * working under the secondary's provider as a suffix, numbered when the
    * primary holds that name too, rather than one of them being dropped.
    *
-   * Returns the moved keys' hashes.
+   * Returns the moved keys as they stand after the move, so the caller can
+   * reseed their cache entries.
    */
-  private async moveApiKeys(em: EntityManager, primaryUserId: string, secondaryUserId: string): Promise<string[]> {
+  private async moveApiKeys(em: EntityManager, primaryUserId: string, secondaryUserId: string): Promise<ApiKey[]> {
     const provider = secondaryUserId.slice(0, secondaryUserId.indexOf('|'))
-    const keys: { organizationId: string; userId: string; name: string; keyHash: string }[] = await em.query(
-      `SELECT "organizationId", "userId", "name", "keyHash" FROM "api_key" WHERE "userId" IN ($1, $2)`,
+    const keys: ApiKey[] = await em.query(
+      `SELECT "organizationId", "userId", "name", "keyHash", "keyPrefix", "keySuffix", "permissions", "createdAt", "lastUsedAt", "expiresAt"
+       FROM "api_key" WHERE "userId" IN ($1, $2)`,
       [primaryUserId, secondaryUserId],
     )
     const slot = (organizationId: string, name: string) => `${organizationId}/${name}`
@@ -218,6 +256,7 @@ export class LinkedIdentityService {
     const incoming = keys.filter((key) => key.userId === secondaryUserId)
     // Every moved key that keeps its name holds it before a renamed key picks one.
     const taken = new Set([...held, ...incoming.map((key) => slot(key.organizationId, key.name))])
+    const moved: ApiKey[] = []
 
     for (const key of incoming) {
       let name = key.name
@@ -232,7 +271,8 @@ export class LinkedIdentityService {
         `UPDATE "api_key" SET "userId" = $1, "name" = $2 WHERE "organizationId" = $3 AND "userId" = $4 AND "name" = $5`,
         [primaryUserId, name, key.organizationId, secondaryUserId, key.name],
       )
+      moved.push({ ...key, userId: primaryUserId, name })
     }
-    return incoming.map((key) => key.keyHash)
+    return moved
   }
 }
