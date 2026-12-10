@@ -120,7 +120,9 @@ A partial rerun can copy an earlier job’s execution timeline under a new check
 
 When restoring a draft Runner, `reuse` compares the downloaded archive’s SHA-256 with the digest GitHub recorded for that release asset. A match regenerates the `.sha256` file and stages both files as `runner-linux-amd64` for the draft upload, GHCR check and release candidate. A missing or mismatched digest leaves the Runner on its normal build path while other components can still be reused.
 
-The Runner publisher reuses a GHCR layer only when it matches the local archive SHA-256. A repacked archive with different bytes is pushed under the component lock. The Runner build also checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
+The Runner publisher reuses a GHCR layer only when it matches the local archive SHA-256. A repacked archive with different bytes is pushed under the component lock. When the Runner build restores its own Actions Cache, it checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
+
+Draft components for the same release tag and source SHA can be reused independently. Rebuilding the Linux x64 C SDK at that SHA leaves the existing Runner eligible for reuse. To ship a Runner linked against the rebuilt library, also rebuild the Runner.
 
 **Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. A standalone component publication builds fresh outputs. A new full release can reuse files and images by name and source SHA.
 
