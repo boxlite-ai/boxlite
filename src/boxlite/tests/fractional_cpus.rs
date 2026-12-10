@@ -3,8 +3,9 @@
 
 mod common;
 
-use boxlite::{BoxCommand, BoxOptions, CloneOptions, ExportOptions};
+use boxlite::{BoxCommand, BoxOptions, BoxliteOptions, CloneOptions, ExportOptions};
 use common::box_test::BoxTestBase;
+use futures::StreamExt;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -18,6 +19,7 @@ async fn cgroup(bx: &boxlite::LiteBox) -> PathBuf {
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .unwrap();
+    assert!(relative.ends_with(&format!("/boxlite/{}", bx.id())));
     PathBuf::from("/sys/fs/cgroup").join(relative.trim_start_matches('/'))
 }
 
@@ -32,13 +34,13 @@ fn stats(path: &std::path::Path) -> HashMap<String, u64> {
         .collect()
 }
 
-async fn assert_quota(bx: &boxlite::LiteBox, cpus: f64) {
+async fn assert_quota(bx: &boxlite::LiteBox, cpus: f64, quota_us: u64) {
     let group = cgroup(bx).await;
     assert_eq!(
         std::fs::read_to_string(group.join("cpu.max"))
             .unwrap()
             .trim(),
-        format!("{} 100000", (cpus * 100_000.0) as u64)
+        format!("{quota_us} 100000")
     );
     assert_eq!(bx.info().await.unwrap().cpus, cpus);
 }
@@ -52,7 +54,7 @@ async fn fractional_cpus_enforces_shared_budget_and_survives_restart_snapshot_cl
     })
     .await;
     t.bx.start().await.unwrap();
-    assert_quota(&t.bx, 0.125).await;
+    assert_quota(&t.bx, 0.125, 12_500).await;
     assert_eq!(t.exec_stdout("nproc", &[]).await.trim(), "1");
 
     for workers in [1, 2] {
@@ -89,13 +91,13 @@ async fn fractional_cpus_enforces_shared_budget_and_survives_restart_snapshot_cl
     let restored = t.runtime.get(t.bx.id().as_str()).await.unwrap().unwrap();
     restored.snapshots().restore("limited").await.unwrap();
     restored.start().await.unwrap();
-    assert_quota(&restored, 0.125).await;
+    assert_quota(&restored, 0.125, 12_500).await;
 
     // Stop invalidates the handle; reconnect reads the saved configuration.
     restored.stop().await.unwrap();
     let reconnected = t.runtime.get(t.bx.id().as_str()).await.unwrap().unwrap();
     reconnected.start().await.unwrap();
-    assert_quota(&reconnected, 0.125).await;
+    assert_quota(&reconnected, 0.125, 12_500).await;
     reconnected.stop().await.unwrap();
 
     let source = t.runtime.get(t.bx.id().as_str()).await.unwrap().unwrap();
@@ -104,7 +106,7 @@ async fn fractional_cpus_enforces_shared_budget_and_survives_restart_snapshot_cl
         .await
         .unwrap();
     cloned.start().await.unwrap();
-    assert_quota(&cloned, 0.125).await;
+    assert_quota(&cloned, 0.125, 12_500).await;
     cloned.stop().await.unwrap();
     let archive_dir = tempfile::tempdir().unwrap();
     let archive = source
@@ -113,7 +115,7 @@ async fn fractional_cpus_enforces_shared_budget_and_survives_restart_snapshot_cl
         .unwrap();
     let imported = t.runtime.import_box(archive, None).await.unwrap();
     imported.start().await.unwrap();
-    assert_quota(&imported, 0.125).await;
+    assert_quota(&imported, 0.125, 12_500).await;
     imported.stop().await.unwrap();
     t.runtime
         .remove(imported.id().as_str(), true)
@@ -124,25 +126,39 @@ async fn fractional_cpus_enforces_shared_budget_and_survives_restart_snapshot_cl
 
 #[tokio::test]
 #[ignore = "requires KVM and a writable delegated cgroup v2 CPU controller"]
-async fn fractional_cpus_round_up_topology_and_integer_cpus_keep_existing_quota() {
-    for cpus in [1.5, 2.0] {
-        let t = BoxTestBase::with_options(BoxOptions {
-            cpus: Some(cpus),
-            ..common::alpine_opts()
-        })
-        .await;
-        t.bx.start().await.unwrap();
-        assert_eq!(t.exec_stdout("nproc", &[]).await.trim(), "2");
-        let group = cgroup(&t.bx).await;
-        if cpus == 2.0 {
-            assert!(
-                std::fs::read_to_string(group.join("cpu.max"))
-                    .unwrap()
-                    .starts_with("max ")
-            );
-        } else {
-            assert_quota(&t.bx, cpus).await;
-            let load = t.bx.exec(BoxCommand::new("sh").args(["-c", "yes >/dev/null & p1=$!; yes >/dev/null & p2=$!; sleep 6; kill $p1 $p2; wait; exit 0"])).await.unwrap();
+async fn linux_cpu_quota_matches_default_integer_and_fractional_topology() {
+    let home = common::home::PerTestBoxHome::new();
+    let runtime = common::TestRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    for (cpus, cap, guest_cpus, quota_us) in [
+        (None, None, "1", 100_000),
+        (Some(1.0), None, "1", 100_000),
+        (Some(2.0), None, "2", 200_000),
+        (Some(1.5), None, "2", 150_000),
+        (Some(4.5), Some(4), "5", 400_000),
+        (Some(0.125), Some(2), "1", 12_500),
+    ] {
+        let mut options = common::alpine_opts();
+        options.cpus = cpus;
+        options.advanced.security.resource_limits.max_cpu_time = cap;
+        let bx = runtime.create(options, None).await.unwrap();
+        bx.start().await.unwrap();
+        let mut nproc = bx.exec(BoxCommand::new("nproc")).await.unwrap();
+        let mut stdout = nproc.stdout().unwrap();
+        let mut output = String::new();
+        while let Some(chunk) = stdout.next().await {
+            output.push_str(&chunk);
+        }
+        assert_eq!(nproc.wait().await.unwrap().exit_code, 0);
+        assert_eq!(output.trim(), guest_cpus);
+        assert_quota(&bx, cpus.unwrap_or(1.0), quota_us).await;
+        if cpus == Some(1.5) && cap.is_none() {
+            let group = cgroup(&bx).await;
+            let load = bx.exec(BoxCommand::new("sh").args(["-c", "yes >/dev/null & p1=$!; yes >/dev/null & p2=$!; sleep 6; kill $p1 $p2; wait; exit 0"])).await.unwrap();
             tokio::time::sleep(Duration::from_secs(1)).await;
             let before = stats(&group);
             let started = Instant::now();
@@ -161,5 +177,6 @@ async fn fractional_cpus_round_up_topology_and_integer_cpus_keep_existing_quota(
             assert!(after["nr_throttled"] > before["nr_throttled"]);
             assert_eq!(load.wait().await.unwrap().exit_code, 0);
         }
+        runtime.remove(bx.id().as_str(), true).await.unwrap();
     }
 }

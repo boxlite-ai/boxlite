@@ -160,11 +160,11 @@ Kernel and cgroup behavior by case:
   `pids.max` or memory limits cause `clone3` to fail with `EAGAIN` or `ENOMEM`,
   spawn fails hard and never strips `CLONE_INTO_CGROUP` or retries without
   cgroup containment. By contrast, when the cgroup directory cannot be opened
-  or is read-only, undelegated, or not a cgroup v2 directory (`EBADF`,
-  `EACCES`, `EROFS`, `ENODEV`, `EOPNOTSUPP`, `ENOENT`, `EINVAL`, `EPERM`),
-  spawn follows the runtime's best-effort cgroup policy and retries
-  `clone3(CLONE_VM | CLONE_VFORK)` without `CLONE_INTO_CGROUP` while logging a
-  warning.
+  or `CLONE_INTO_CGROUP` is refused (`EBADF`, `EACCES`, `EROFS`, `ENODEV`,
+  `EOPNOTSUPP`, `ENOENT`, `EINVAL`, `EPERM`), spawn falls back to
+  `std::process::Command`, whose `pre_exec` hook joins the Box cgroup by
+  writing `cgroup.procs`. That join rejects the start when a CPU quota is
+  required and stays best-effort otherwise.
 - **Other fallbacks**: seccomp-blocked `clone3` (`ENOSYS`/`EPERM`),
   non-`x86_64`/`aarch64` architectures, and custom composite sandboxes fall
   back seamlessly to `std::process::Command`. The public `Jail::command()`

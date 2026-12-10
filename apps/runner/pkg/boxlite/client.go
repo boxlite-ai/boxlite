@@ -61,8 +61,9 @@ type Client struct {
 	// the readiness probe reads a host binary (mountpoint) a dev machine may
 	// not have. nil means the real exec runs — every production path lands
 	// there because NewClient sets neither.
-	testMountRunner func(*exec.Cmd) error
-	testProbeRunner func(context.Context, string) (bool, error)
+	testMountRunner  func(*exec.Cmd) error
+	testProbeRunner  func(context.Context, string) (bool, error)
+	testCpuQuotaHost func() error
 	// writeRecordSeam replaces the box volume mount record write when set —
 	// the same posture as testMountRunner replacing the mount exec: a test uses
 	// it to fail one specific record write without touching the filesystem.
@@ -463,7 +464,7 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
-func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
+func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (_ string, _ string, resultErr error) {
 	parentCtx := ctx
 	ctx, prepareSpan := otel.Tracer("runner").Start(ctx, "box.create_prepare")
 	prepareSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
@@ -501,6 +502,13 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	// inline so static analysis sees the validation on every path.
 	if strings.ContainsAny(boxDto.Id, "/\\") || strings.Contains(boxDto.Id, "..") {
 		return "", "", fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxDto.Id)
+	}
+	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
+	if !skipStart {
+		defer func() { c.logBoxStart(parentCtx, "create", boxDto.Id, cpus, resultErr) }()
+		if err := c.requireCpuQuotaHost(); err != nil {
+			return "", "", err
+		}
 	}
 
 	operation, err := c.checkpointOperations().Lock(ctx, boxDto.Id)
@@ -731,7 +739,6 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	// added below would publish that evidence for a Create that then returns
 	// an error, and the two would disagree with no way to tell which is right.
 	// TestCreateHasNoFallibleStepAfterStart enforces this.
-	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
 	if !skipStart {
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
@@ -786,7 +793,7 @@ func (c *Client) recordPulledImage(ctx context.Context, boxId string, bx boxInfo
 }
 
 // Start starts a stopped box and returns the runtime version.
-func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
+func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (_ string, resultErr error) {
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -814,6 +821,18 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	if err != nil {
 		return "", err
 	}
+	info, err := bx.Info(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { c.logBoxStart(ctx, "start", boxId, info.CPUs, resultErr) }()
+	// Only a stopped Box boots now and needs a host that can hold its quota.
+	if !info.Running {
+		if err := c.requireCpuQuotaHost(); err != nil {
+			return "", err
+		}
+	}
+
 	if err := bx.Start(ctx); err != nil {
 		return "", err
 	}

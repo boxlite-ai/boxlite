@@ -775,15 +775,16 @@ apps/e2e/
 3. Reference the issue / PR in the docstring so it survives the regression
 4. Run `pytest cases/test_yours.py -v` locally first
 
-## Fractional CPU acceptance
+## Linux CPU quota acceptance
 
-`make test:e2e E2E_ARGS=cases/fractional_cpus_acceptance.py` exercises SDK → Cloud API → Runner → VM creation and restart with `0.125`, `0.5`, and `1.5` CPUs.
-It reads the managed local Runner's SQLite metadata and the running process's cgroup to verify the actual `cpu.max`, as well as guest CPU topology and API query values.
+`make test:e2e E2E_ARGS=cases/fractional_cpus_acceptance.py` exercises SDK → Cloud API → Runner → VM creation and restart with `1`, `2`, `0.125`, `0.5`, and `1.5` CPUs.
+It uses the Runner's local SQLite metadata to verify the shim belongs to its own Box cgroup, then checks `cpu.max`, guest topology, and API values.
 The suite also calls the Runner v0 create/recover endpoints and verifies that rejected CPU values leave the running VM intact.
+
 Run this file explicitly against the managed local stack; remote-stage suites do not collect it by default.
 These tests require `BOXLITE_HOME_DIR` and the managed Runner URL/token; a missing or unreadable cgroup fails acceptance rather than silently skipping enforcement.
+
 Use `make test:fractional-cpus:acceptance` for local Runtime quota/lifecycle tests and `BOXLITE_REST_PATH_PREFIX= make test:integration:cli FILTER=fractional_cpus` for the real serve HTTP path and server restart.
-The membership policy remains best-effort in the product; the acceptance environment must successfully join the Box cgroup.
 
 ## Stage cloud acceptance
 

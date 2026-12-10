@@ -172,9 +172,9 @@ pub(super) fn kill_cgroup(box_id: &BoxID) -> bool {
     std::fs::write(&kill_file, "1").is_ok()
 }
 
-/// Failure classification for sandbox cgroup setup.
+/// Failure classification for cgroup setup.
 ///
-/// Keeps the public [`JailerError`] enum unchanged while letting [`BwrapSandbox`]
+/// Keeps the public [`JailerError`] enum unchanged while letting [`super::Jailer`]
 /// distinguish fatal replacement failures (where reusing an existing cgroup could
 /// carry a stale `kill_seq`) from host-level cgroup unavailability that degrades
 /// best-effort.
@@ -200,10 +200,7 @@ pub(crate) enum CgroupSetupError {
 /// - Failed to write resource limit configuration files
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn setup_cgroup(box_id: &str, config: &CgroupConfig) -> Result<PathBuf, JailerError> {
-    setup_cgroup_for_sandbox(box_id, config).map_err(|err| match err {
-        CgroupSetupError::ReplaceFailed(msg) => JailerError::Cgroup(msg),
-        CgroupSetupError::Unavailable(e) => e,
-    })
+    setup_cgroup_for_sandbox(box_id, config).map_err(setup_error)
 }
 
 fn ensure_delegation_for_setup(
@@ -216,20 +213,13 @@ fn ensure_delegation_for_setup(
         .map_err(|e| delegation_setup_error(box_cgroup, box_cgroup.is_dir(), e))
 }
 
-/// Crate-internal entry point for sandbox setup that distinguishes replacement
-/// failures from best-effort host cgroup unavailability.
+/// Crate-internal entry point that distinguishes replacement failures from
+/// best-effort host cgroup unavailability.
 pub(crate) fn setup_cgroup_for_sandbox(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
-    let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
-    let mut generation = Some(ensure_delegation_for_setup(
-        &DELEGATION,
-        &boxlite_cgroup,
-        &box_cgroup,
-    )?);
-    recreate_box_cgroup_sync(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation)?;
-    finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
+    setup_cgroup_with(box_id, config, write_existing_file)
 }
 
 /// Async counterpart to [`setup_cgroup_for_sandbox`] that uses
@@ -239,6 +229,40 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
+    setup_cgroup_with_async(box_id, config, write_existing_file).await
+}
+
+/// Create a fresh per-box cgroup and write its limits through `write_limit`.
+fn setup_cgroup_with(
+    box_id: &str,
+    config: &CgroupConfig,
+    write_limit: impl FnMut(&Path, &str) -> io::Result<()>,
+) -> Result<PathBuf, CgroupSetupError> {
+    let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
+    let mut generation = Some(ensure_delegation_for_setup(
+        &DELEGATION,
+        &boxlite_cgroup,
+        &box_cgroup,
+    )?);
+    recreate_box_cgroup_sync(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation)?;
+    finish_cgroup_setup(
+        box_id,
+        &boxlite_cgroup,
+        &box_cgroup,
+        generation,
+        config,
+        write_limit,
+    )
+}
+
+/// Async counterpart to [`setup_cgroup_with`] that uses `tokio::time::sleep`
+/// for `EBUSY` backoff so cancellation stops immediately without blocking
+/// Tokio workers or leaving a background thread running.
+async fn setup_cgroup_with_async(
+    box_id: &str,
+    config: &CgroupConfig,
+    write_limit: impl FnMut(&Path, &str) -> io::Result<()>,
+) -> Result<PathBuf, CgroupSetupError> {
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
     let mut generation = Some(ensure_delegation_for_setup(
         &DELEGATION,
@@ -246,7 +270,14 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
         &box_cgroup,
     )?);
     recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation).await?;
-    finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
+    finish_cgroup_setup(
+        box_id,
+        &boxlite_cgroup,
+        &box_cgroup,
+        generation,
+        config,
+        write_limit,
+    )
 }
 
 fn prepare_cgroup_setup(box_id: &str) -> Result<(PathBuf, PathBuf), CgroupSetupError> {
@@ -282,10 +313,17 @@ fn finish_cgroup_setup(
     box_cgroup: &Path,
     mut generation: Option<u64>,
     config: &CgroupConfig,
+    write_limit: impl FnMut(&Path, &str) -> io::Result<()>,
 ) -> Result<PathBuf, CgroupSetupError> {
     generation = DELEGATION.generation(boxlite_cgroup).or(generation);
     DELEGATION
-        .apply_limits(boxlite_cgroup, &mut generation, box_cgroup, config)
+        .apply_limits_with(
+            boxlite_cgroup,
+            &mut generation,
+            box_cgroup,
+            config,
+            write_limit,
+        )
         .map_err(CgroupSetupError::Unavailable)?;
 
     tracing::debug!(
@@ -295,6 +333,100 @@ fn finish_cgroup_setup(
     );
 
     Ok(box_cgroup.to_path_buf())
+}
+
+/// Create the Box cgroup with a CPU quota the start depends on. Every failure is
+/// returned: a Box must not boot with a weaker quota than requested.
+pub(super) fn setup_cpu_cgroup(box_id: &str, config: &CgroupConfig) -> Result<(), JailerError> {
+    let group = setup_cgroup_with(box_id, config, |path, value| {
+        write_limit_requiring_cpu_max(box_id, path, value)
+    })
+    .map_err(setup_error)?;
+    require_cgroup_kill(&group)
+}
+
+/// Async counterpart to [`setup_cpu_cgroup`].
+pub(super) async fn setup_cpu_cgroup_async(
+    box_id: &str,
+    config: &CgroupConfig,
+) -> Result<(), JailerError> {
+    let group = setup_cgroup_with_async(box_id, config, |path, value| {
+        write_limit_requiring_cpu_max(box_id, path, value)
+    })
+    .await
+    .map_err(setup_error)?;
+    require_cgroup_kill(&group)
+}
+
+/// Flatten the classification for a caller that cannot degrade.
+fn setup_error(err: CgroupSetupError) -> JailerError {
+    match err {
+        CgroupSetupError::ReplaceFailed(msg) => JailerError::Cgroup(msg),
+        CgroupSetupError::Unavailable(e) => e,
+    }
+}
+
+/// Write one limit; only `cpu.max` has to succeed.
+fn write_limit_requiring_cpu_max(box_id: &str, path: &Path, value: &str) -> io::Result<()> {
+    let written = write_existing_file(path, value);
+    if path.ends_with("cpu.max") {
+        return written;
+    }
+    if let Err(error) = written {
+        tracing::warn!(box_id, path = %path.display(), %error, "Cannot apply jailer resource limit");
+    }
+    Ok(())
+}
+
+// A detached bwrap launcher can leave descendants behind when only its PID is killed.
+fn require_cgroup_kill(group: &Path) -> Result<(), JailerError> {
+    let path = group.join("cgroup.kill");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map(|_| ())
+        .map_err(|error| {
+            JailerError::Cgroup(format!(
+                "Cannot open {} for Box cleanup: {error}",
+                path.display()
+            ))
+        })
+}
+
+pub(crate) fn verify_cpu_quota(
+    box_id: &str,
+    pid: u32,
+    cpu_max: (u64, u64),
+) -> Result<(), JailerError> {
+    let group = cgroup_path(box_id);
+    let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|error| {
+        JailerError::Cgroup(format!(
+            "Cannot read cgroup membership for PID {pid}: {error}"
+        ))
+    })?;
+    let actual = membership.lines().find_map(|line| line.strip_prefix("0::"));
+    if actual.and_then(|path| Path::new(path).strip_prefix("/").ok())
+        != group.strip_prefix(CGROUP_ROOT).ok()
+    {
+        return Err(JailerError::Cgroup(format!(
+            "PID {pid} belongs to {actual:?}, expected {}",
+            group.display()
+        )));
+    }
+    let path = group.join("cpu.max");
+    let actual = fs::read_to_string(&path)
+        .map_err(|error| JailerError::Cgroup(format!("Cannot read {}: {error}", path.display())))?;
+    let (quota_us, period_us) = cpu_max;
+    let expected = format!("{quota_us} {period_us}");
+    if actual.trim() != expected {
+        return Err(JailerError::Cgroup(format!(
+            "PID {pid}: {} contains {:?}, expected {expected}",
+            path.display(),
+            actual.trim()
+        )));
+    }
+    tracing::info!(box_id, pid, quota_us, period_us, "Box CPU quota verified");
+    Ok(())
 }
 
 static DELEGATION: LazyLock<DelegationCache> = LazyLock::new(DelegationCache::default);
@@ -335,6 +467,7 @@ impl DelegationCache {
         Ok(next)
     }
 
+    #[cfg(test)]
     fn write_child_file(
         &self,
         parent: &Path,
@@ -348,16 +481,6 @@ impl DelegationCache {
             || write_existing_file(path, value),
             |e| write_error(path, e),
         )
-    }
-
-    fn apply_limits(
-        &self,
-        parent: &Path,
-        generation: &mut Option<u64>,
-        box_cgroup: &Path,
-        config: &CgroupConfig,
-    ) -> Result<(), JailerError> {
-        self.apply_limits_with(parent, generation, box_cgroup, config, write_existing_file)
     }
 
     fn apply_limits_with(
@@ -404,6 +527,7 @@ impl DelegationCache {
         }
     }
 
+    #[cfg(test)]
     fn retry_missing(
         &self,
         parent: &Path,
@@ -723,29 +847,6 @@ fn enable_controllers(cgroup_path: &Path) -> Result<bool, JailerError> {
     }
 }
 
-use crate::runtime::cpu_count::CPU_PERIOD_US;
-
-/// Apply the explicit aggregate Box CPU bandwidth, preserving stricter legacy limits.
-pub(crate) fn set_cpu_max(
-    box_id: &str,
-    cpus: crate::runtime::cpu_count::CpuCount,
-    limits: &ResourceLimits,
-) -> Result<(), JailerError> {
-    let quota = cpu_quota_us(cpus, limits);
-    let parent = get_cgroup_base().join(BOXLITE_CGROUP);
-    let mut generation = DELEGATION.generation(&parent);
-    DELEGATION.write_child_file(
-        &parent,
-        &mut generation,
-        &parent.join(box_id).join("cpu.max"),
-        &format!("{quota} {CPU_PERIOD_US}"),
-    )
-}
-
-fn cpu_quota_us(cpus: crate::runtime::cpu_count::CpuCount, limits: &ResourceLimits) -> u64 {
-    cpus.cfs_quota_us(limits.max_cpu_time)
-}
-
 /// Apply resource limits to a cgroup.
 fn apply_limits<E>(
     config: &CgroupConfig,
@@ -801,26 +902,29 @@ pub fn add_process(box_id: &str, pid: u32) -> Result<(), JailerError> {
 /// Remove a cgroup.
 ///
 /// The cgroup must be empty (no processes) before removal.
-#[allow(dead_code)]
 pub fn remove_cgroup(box_id: &str) -> Result<(), JailerError> {
+    use std::time::{Duration, Instant};
+
     let cgroup_path = cgroup_path(box_id);
-
-    if cgroup_path.exists() {
-        fs::remove_dir(&cgroup_path).map_err(|e| {
-            JailerError::Cgroup(format!(
-                "Failed to remove cgroup at {}: {}",
-                cgroup_path.display(),
-                e
-            ))
-        })?;
-
-        tracing::debug!(
-            box_id = %box_id,
-            "Cgroup removed"
-        );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match fs::remove_dir(&cgroup_path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            // cgroup.kill signals descendants but does not wait for their exit.
+            Err(error)
+                if error.raw_os_error() == Some(libc::EBUSY) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                return Err(JailerError::Cgroup(format!(
+                    "Failed to remove cgroup at {}: {error}",
+                    cgroup_path.display()
+                )));
+            }
+        }
     }
-
-    Ok(())
 }
 
 /// Write to an existing cgroup file without `O_CREAT` so missing controllers surface as `ENOENT`.
@@ -952,37 +1056,6 @@ pub fn build_cgroup_procs_path(box_id: &str) -> Option<std::ffi::CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fractional_cpus_quota_respects_precision_and_legacy_budget() {
-        let mut limits = ResourceLimits::default();
-        for (cores, quota) in [(0.125, 12_500), (0.126, 12_600), (2.0, 200_000)] {
-            assert_eq!(
-                cpu_quota_us(
-                    crate::runtime::cpu_count::CpuCount::new(cores).unwrap(),
-                    &limits
-                ),
-                quota
-            );
-        }
-        limits.max_cpu_time = Some(1);
-        let legacy = CgroupConfig::from(&limits).cpu_max.unwrap();
-        assert_eq!(legacy, (1_000_000, 1_000_000));
-        assert_eq!(
-            cpu_quota_us(
-                crate::runtime::cpu_count::CpuCount::new(2.0).unwrap(),
-                &limits
-            ),
-            100_000
-        );
-        assert_eq!(
-            cpu_quota_us(
-                crate::runtime::cpu_count::CpuCount::new(0.5).unwrap(),
-                &limits
-            ),
-            50_000
-        );
-    }
 
     #[test]
     fn test_cgroup_path() {

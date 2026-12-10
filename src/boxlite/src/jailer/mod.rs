@@ -459,6 +459,8 @@ pub struct Jailer<S: Sandbox> {
     sandbox: S,
     /// Security configuration options.
     pub(crate) security: SecurityOptions,
+    #[cfg(target_os = "linux")]
+    pub(crate) cpu_max: Option<(u64, u64)>,
     /// Volume mounts (for sandbox path restrictions).
     pub(crate) volumes: Vec<VolumeSpec>,
     /// Typed mounts (for sandbox path restrictions).
@@ -484,15 +486,15 @@ pub struct Jailer<S: Sandbox> {
 
 impl<S: Sandbox> Jail for Jailer<S> {
     fn prepare(&self) -> BoxliteResult<()> {
-        if !self.security.jailer_enabled {
-            return Ok(());
+        if self.security.jailer_enabled {
+            self.prepare_sockets()?;
+            self.sandbox.setup(&self.setup_context())?;
         }
 
-        self.prepare_sockets()?;
+        #[cfg(target_os = "linux")]
+        self.setup_box_cgroup()?;
 
-        // Setup only needs launch metadata (e.g. cgroup limits). Compute the
-        // filesystem policy in command(), after the writable files exist.
-        self.sandbox.setup(&self.setup_context())
+        Ok(())
     }
 
     fn command(&self, binary: &Path, args: &[String]) -> Command {
@@ -507,10 +509,28 @@ impl<S: Sandbox> Jail for Jailer<S> {
             tracing::info!("Jailer disabled, running shim without sandbox isolation");
         }
 
-        // Pre-exec hook: PID file, FD preservation, FD cleanup, rlimits. The
-        // PID file goes first on purpose — see `pre_exec`'s module docs.
-        // Sandbox-specific pre_exec hooks (cgroup, Landlock) are already added
-        // by sandbox.apply() above — Command supports multiple pre_exec closures.
+        #[cfg(target_os = "linux")]
+        if self.cpu_max.is_some() || (self.security.jailer_enabled && self.sandbox.is_available()) {
+            use std::os::unix::process::CommandExt;
+            let required = self.cpu_max.is_some();
+            let cgroup_procs = cgroup::build_cgroup_procs_path(&self.box_id);
+            // The path is prepared in the parent. The hook uses only raw syscalls.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let result = cgroup_procs
+                        .as_deref()
+                        .ok_or(libc::ENOENT)
+                        .and_then(cgroup::add_self_to_cgroup_raw);
+                    if required {
+                        result.map_err(std::io::Error::from_raw_os_error)
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        }
+
+        // Apply common setup after the sandbox and cgroup pre-exec hooks.
         let resource_limits = self.security.resource_limits.clone();
         let pid_writer = self.pid_file_writer();
         pre_exec::add_pre_exec_hook(
@@ -659,11 +679,12 @@ pub(crate) struct LinuxSpawnPlan {
 #[cfg(target_os = "linux")]
 impl Jailer<PlatformSandbox> {
     pub(crate) async fn prepare_async(&self) -> BoxliteResult<()> {
-        if !self.security.jailer_enabled {
-            return Ok(());
+        if self.security.jailer_enabled {
+            self.prepare_sockets()?;
+            self.sandbox.setup_async(&self.setup_context()).await?;
         }
-        self.prepare_sockets()?;
-        self.sandbox.setup_async(&self.setup_context()).await
+
+        self.setup_box_cgroup_async().await
     }
 
     pub(crate) fn build_linux_spawn_plan(
@@ -677,19 +698,18 @@ impl Jailer<PlatformSandbox> {
 
         let (ctx, mut cmd) = self.prepare_base_command(binary, args);
 
-        let cgroup_dir = if self.security.jailer_enabled {
-            if self.sandbox.is_available() {
-                tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
-                self.sandbox.wrap_bwrap_command(&ctx, &mut cmd);
-                cgroup::is_cgroup_v2_available().then(|| cgroup::cgroup_path(&self.box_id))
-            } else {
-                tracing::warn!("Sandbox not available, falling back to direct command");
-                None
-            }
+        let sandbox_available = self.security.jailer_enabled && self.sandbox.is_available();
+        if sandbox_available {
+            tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
+            self.sandbox.wrap_bwrap_command(&ctx, &mut cmd);
+        } else if self.security.jailer_enabled {
+            tracing::warn!("Sandbox not available, falling back to direct command");
         } else {
             tracing::info!("Jailer disabled, running shim without sandbox isolation");
-            None
-        };
+        }
+        let cgroup_dir = (self.cpu_max.is_some()
+            || (sandbox_available && cgroup::is_cgroup_v2_available()))
+        .then(|| cgroup::cgroup_path(&self.box_id));
 
         Some(LinuxSpawnPlan {
             cmd,
@@ -699,6 +719,78 @@ impl Jailer<PlatformSandbox> {
             detach: self.detach,
             cgroup_dir,
         })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<S: Sandbox> Jailer<S> {
+    /// Create the per-box cgroup and write its limits.
+    ///
+    /// A CPU quota is a start requirement, so every failure rejects the start.
+    /// Without one the limits stay best-effort, except a stale per-box cgroup
+    /// that cannot be replaced.
+    fn setup_box_cgroup(&self) -> BoxliteResult<()> {
+        if self.cpu_max.is_none() && !self.security.jailer_enabled {
+            return Ok(());
+        }
+
+        let mut config = cgroup::CgroupConfig::from(&self.security.resource_limits);
+        if let Some(cpu_max) = self.cpu_max {
+            config.cpu_max = Some(cpu_max);
+            cgroup::setup_cpu_cgroup(&self.box_id, &config)?;
+            return Ok(());
+        }
+
+        Self::handle_cgroup_setup_result(
+            &self.box_id,
+            cgroup::setup_cgroup_for_sandbox(&self.box_id, &config),
+        )
+    }
+
+    /// Async counterpart to [`setup_box_cgroup`] whose `EBUSY` backoff yields to
+    /// the runtime instead of blocking a worker thread.
+    async fn setup_box_cgroup_async(&self) -> BoxliteResult<()> {
+        if self.cpu_max.is_none() && !self.security.jailer_enabled {
+            return Ok(());
+        }
+
+        let mut config = cgroup::CgroupConfig::from(&self.security.resource_limits);
+        if let Some(cpu_max) = self.cpu_max {
+            config.cpu_max = Some(cpu_max);
+            cgroup::setup_cpu_cgroup_async(&self.box_id, &config).await?;
+            return Ok(());
+        }
+
+        Self::handle_cgroup_setup_result(
+            &self.box_id,
+            cgroup::setup_cgroup_for_sandbox_async(&self.box_id, &config).await,
+        )
+    }
+
+    fn handle_cgroup_setup_result(
+        box_id: &str,
+        result: Result<PathBuf, cgroup::CgroupSetupError>,
+    ) -> BoxliteResult<()> {
+        match result {
+            Ok(path) => {
+                tracing::info!(id = %box_id, path = %path.display(), "Cgroup created");
+            }
+            Err(cgroup::CgroupSetupError::ReplaceFailed(detail)) => {
+                let diagnostic = crate::util::HostDiagnostic::new(
+                    "Failed to prepare box cgroup: previous box environment could not be reset",
+                    format!("box_id={box_id}: {detail}"),
+                );
+                tracing::error!(id = %box_id, error = %detail, "{}", diagnostic.operator());
+                return Err(boxlite_shared::errors::BoxliteError::Engine(
+                    diagnostic.into_client(),
+                ));
+            }
+            Err(cgroup::CgroupSetupError::Unavailable(e)) => {
+                tracing::warn!(id = %box_id, error = %e,
+                    "Cgroup setup failed (continuing without cgroup limits)");
+            }
+        }
+        Ok(())
     }
 }
 

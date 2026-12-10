@@ -15,13 +15,14 @@ import (
 )
 
 // RecoverBox destroys and recreates a box.
-func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.RecoverBoxDTO) error {
+func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.RecoverBoxDTO) (resultErr error) {
 	c.logger.Info("recover box", "box", boxId)
 
 	// Check before Destroy: a request that cannot be recreated must not cost
 	// the box it was meant to recover.
 	createDto := recoverCreateDto(boxId, recoverDto)
-	if _, err := dto.CPUAllocation(createDto.CpuQuota); err != nil {
+	cpus, err := dto.CPUAllocation(createDto.CpuQuota)
+	if err != nil {
 		return errdefs.ErrInvalidArgument.WithMessage(err.Error())
 	}
 	if _, err := dto.MemoryMiB(createDto.MemoryQuota); err != nil {
@@ -31,6 +32,10 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 		return err
 	}
 	if err := validateRecreatableSecrets(createDto.Secrets); err != nil {
+		return err
+	}
+	defer func() { c.logBoxStart(ctx, "recover", boxId, cpus, resultErr) }()
+	if err := c.requireCpuQuotaHost(); err != nil {
 		return err
 	}
 	// Volume mount failures must surface before Destroy. A read-only missing
@@ -43,7 +48,7 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 		c.logger.Warn("failed to destroy during recover", "error", err)
 	}
 
-	_, _, err := c.Create(ctx, createDto)
+	_, _, err = c.Create(ctx, createDto)
 	return err
 }
 

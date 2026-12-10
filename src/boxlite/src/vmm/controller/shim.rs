@@ -454,6 +454,12 @@ impl VmmController for ShimController {
         } else {
             crate::jailer::StagedShim::Unstaged
         };
+        // Reusing a cgroup after cgroup.kill can kill a new CLONE_INTO_CGROUP child
+        // before it runs on kernels without Linux commit 8e3599202166.
+        #[cfg(target_os = "linux")]
+        crate::jailer::cgroup::remove_cgroup(self.box_id.as_str()).inspect_err(|error| {
+            tracing::error!(box_id = %self.box_id, %error, "Cannot remove the previous Box cgroup");
+        })?;
         let spawner = ShimSpawner::new(
             &self.binary_path,
             &self.layout,

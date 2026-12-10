@@ -594,13 +594,20 @@ fn relative_program_path_and_current_dir() {
 
 #[test]
 fn child_guard_reaps_child_on_stdin_epipe() {
-    let env = TestEnv::new("no-fork-epipe");
+    let id = BoxIDMint::mint();
+    let env = TestEnv::new(id.as_str());
+    let scripts = tempfile::tempdir().unwrap();
+    let close_stdin = write_script(
+        scripts.path(),
+        "close.sh",
+        "dd bs=1 count=1 of=/dev/null 2>/dev/null",
+    );
     let mut options = BoxOptions::default();
     options.advanced.security.jailer_enabled = false;
 
-    // 2 MiB exceeds Linux's pipe buffer even on 64 KiB page kernels (1 MiB), triggering EPIPE against /bin/true.
+    // Read one byte so the shim stays alive through verification, then close stdin during the write.
     let big_config = "a".repeat(2 * 1024 * 1024);
-    let err = ShimSpawner::new(Path::new("/bin/true"), &env.layout, &env.box_id, &options)
+    let err = ShimSpawner::new(&close_stdin, &env.layout, &env.box_id, &options)
         .spawn(&big_config, true)
         .err()
         .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
@@ -625,6 +632,15 @@ fn child_guard_reaps_child_on_stdin_epipe() {
         Some(libc::ECHILD),
         "expected ECHILD proving zero zombies"
     );
+
+    let group = crate::jailer::cgroup::cgroup_path(id.as_str());
+    assert!(!group.exists(), "failed launch left a cgroup behind");
+    let drain = write_script(scripts.path(), "drain.sh", "cat >/dev/null");
+    let mut retry = ShimSpawner::new(&drain, &env.layout, &env.box_id, &options)
+        .spawn("{}", true)
+        .expect("the same Box can start after cleanup");
+    assert!(retry.child.wait().unwrap().success());
+    crate::jailer::cgroup::remove_cgroup(id.as_str()).unwrap();
 }
 
 #[test]
@@ -790,6 +806,17 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
     let probe_id = BoxIDMint::mint();
     let probe_dir = require_writable_cgroup_dir(probe_id.as_str());
     let _ = fs::remove_dir(&probe_dir);
+    // Keep the sleep symlink name for Nix's multicall coreutils binary.
+    let sleep = fs::read_link("/run/current-system/sw/bin/sleep")
+        .unwrap_or_else(|_| PathBuf::from("/bin/sleep"));
+    let shell_dependencies = if sleep.starts_with("/nix/store") {
+        vec![crate::jailer::PathAccess {
+            path: PathBuf::from("/nix/store"),
+            writable: false,
+        }]
+    } else {
+        Vec::new()
+    };
 
     for iter in 0..20 {
         let box_id = BoxIDMint::mint();
@@ -803,14 +830,24 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
             script_dir.path(),
             "probe.sh",
             &format!(
-                "cat /proc/self/cgroup > '{}'\n(cat /proc/self/cgroup > '{}'; sleep 30) &\nsleep 30",
+                "IFS= read -r group </proc/self/cgroup\n\
+                 printf '%s\\n' \"$group\" > '{}'\n\
+                 (IFS= read -r group </proc/self/cgroup; printf '%s\\n' \"$group\" > '{}'; exec '{sleep}' 30) &\n\
+                 exec '{sleep}' 30",
                 self_cg.display(),
-                child_cg.display()
+                child_cg.display(),
+                sleep = sleep.display(),
             ),
         );
 
-        let options = BoxOptions::default();
+        let mut options = BoxOptions::default();
+        if iter == 0 {
+            options.cpus = Some(1.5);
+            // The one-second cumulative RLIMIT_CPU can kill a busy VM during boot.
+            options.advanced.security.resource_limits.max_cpu_time = Some(1);
+        }
         let mut spawned = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+            .with_volume_access(shell_dependencies.clone())
             .spawn("{}", true)
             .unwrap();
 
@@ -831,7 +868,23 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
             "iter {iter}: host cgroup.procs must contain process tree"
         );
 
-        crate::jailer::reap_box(&box_id);
+        if iter == 0 {
+            assert_eq!(
+                fs::read_to_string(cgroup_dir.join("cpu.max"))
+                    .unwrap()
+                    .trim(),
+                "100000 100000"
+            );
+            let error = crate::jailer::cgroup::verify_cpu_quota(
+                box_id.as_str(),
+                spawned.child.id(),
+                (200_000, 100_000),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("expected 200000 100000"));
+        }
+
+        assert!(crate::jailer::reap_box(&box_id));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let procs_after =
@@ -849,7 +902,7 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
             .child
             .wait()
             .expect("iter direct child must be reaped after reap_box");
-        let _ = fs::remove_dir(&cgroup_dir);
+        crate::jailer::cgroup::remove_cgroup(box_id.as_str()).unwrap();
     }
 }
 
