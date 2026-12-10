@@ -204,13 +204,20 @@ export class BoxliteBoxController {
           },
           abort.signal,
         )
-          .catch(async (error) => {
+          .catch((error) => {
             // A startup failure aborts finalize mid-flight, so the rejection can
             // surface as the waiter's AbortError instead of the cause; keep the
             // persisted admission reason meaningful either way.
             const reason =
               (error as Error | undefined)?.name === 'AbortError' ? 'startup failed before admission completed' : error
-            await this.speculativeAdmission!.reject(box, reason)
+            // The reject() compensation runs in the background: a slow or hung
+            // Commerce/PG round-trip inside it must not delay the error this
+            // request is about to report. The persistent pending/rejected
+            // worker owns a failed reject, and done() is idempotent, so the
+            // background chain only tidies the in-flight token afterwards.
+            void this.speculativeAdmission!.reject(box, reason)
+              .catch(() => undefined)
+              .finally(() => void speculativeWork.done())
             abort.abort()
             throw error
           })
@@ -261,8 +268,18 @@ export class BoxliteBoxController {
             box = startup.box
             break
           }
-          case 'admission-failed':
-            throw first.error
+          case 'admission-failed': {
+            // The admitted guard's 409 and an abort are artifacts of the
+            // admission race itself, not answers about what failed: when a
+            // runner failure already settled the row to ERROR, one error-path
+            // read reports the persisted failure instead. Commercial
+            // rejections are not artifacts and report untouched.
+            const isArtifact =
+              first.error instanceof BoxConflictError || (first.error as Error | undefined)?.name === 'AbortError'
+            throw isArtifact
+              ? await this.persistedStartupFailureOrArtifact(box.id, organization.id, first.error)
+              : first.error
+          }
           case 'startup-failed': {
             // An AbortError startup rejection is the artifact of this handler
             // aborting finalize (or of a cancel from the admission side): a
@@ -282,6 +299,11 @@ export class BoxliteBoxController {
                 if (!settledArtifact) {
                   throw settled.error
                 }
+                // Both outcomes were race artifacts (an abort, or the admitted
+                // guard's 409 beside a readiness failure): the row may already
+                // carry the runner's persisted verdict, so one error-path read
+                // reports it.
+                throw await this.persistedStartupFailureOrArtifact(box.id, organization.id, first.error)
               }
             }
             throw first.error
@@ -309,6 +331,38 @@ export class BoxliteBoxController {
       // covers failures that happen before that work was ever created.
       if (!deferredAdmission) await speculativeWork?.done()
     }
+  }
+
+  /**
+   * One error-path read — the only extra SELECT the failure paths above pay:
+   * an admission artifact (the admitted guard's 409, an abort) says nothing
+   * about what failed, but the row often already carries the runner's
+   * persisted verdict. When it does, the persisted reason becomes the reported
+   * readiness failure; any other state, or a failed read, keeps the original
+   * error. Commercial rejections never reach this read: they are not artifacts
+   * and report untouched.
+   */
+  private async persistedStartupFailureOrArtifact(
+    boxId: string,
+    organizationId: string,
+    fallback: unknown,
+  ): Promise<unknown> {
+    try {
+      // Cache-off: the verdict may have been written moments ago by the job
+      // completion path, and a stale lookup entry must not hide it.
+      const current = await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+      if (current.state === BoxState.ERROR) {
+        return new BoxReadinessError({
+          message: `Box state transition failed: ${current.errorReason || 'Unknown error'}`,
+          code: 'BOX_STATE_TRANSITION_FAILED',
+          boxId,
+        })
+      }
+    } catch {
+      // A failed read leaves the original error standing, which was the answer
+      // before this recovery existed.
+    }
+    return fallback
   }
 
   private logCreateFailure(error: unknown, dto: CreateBoxDto, organizationId: string, boxId?: string): void {

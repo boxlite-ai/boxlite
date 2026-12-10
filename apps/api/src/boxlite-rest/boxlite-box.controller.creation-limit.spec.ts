@@ -126,7 +126,7 @@ describe('BoxliteBoxController creation limit', () => {
       isEnabled: jest.fn(() => true),
       start: jest.fn(() => work),
       finalize: jest.fn().mockReturnValue(new Promise((resolve) => (admit = resolve))),
-      reject: jest.fn(),
+      reject: jest.fn().mockResolvedValue(undefined),
     }
     const { controller, boxService } = makeController(speculativeAdmission)
     let settled = false
@@ -196,7 +196,7 @@ describe('BoxliteBoxController creation limit', () => {
       isEnabled: jest.fn(() => true),
       start: jest.fn(() => work),
       finalize: jest.fn(),
-      reject: jest.fn(),
+      reject: jest.fn().mockResolvedValue(undefined),
     }
     const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
     boxService.create.mockResolvedValue({ ...startedBox, creationAdmission: BoxCreationAdmission.ADMITTED })
@@ -230,7 +230,7 @@ describe('BoxliteBoxController creation limit', () => {
         admissionSignal = signal
         return new Promise(() => undefined)
       }),
-      reject: jest.fn(),
+      reject: jest.fn().mockResolvedValue(undefined),
     }
     const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
     boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
@@ -272,7 +272,7 @@ describe('BoxliteBoxController creation limit', () => {
           ),
         )
       }),
-      reject: jest.fn(),
+      reject: jest.fn().mockResolvedValue(undefined),
     }
     const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
     boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
@@ -290,8 +290,10 @@ describe('BoxliteBoxController creation limit', () => {
       BoxReadinessError,
     )
     expect(admissionSignal?.aborted).toBe(true)
-    // The token releases when the aborted finalize settles.
-    expect(work.done).toHaveBeenCalledTimes(1)
+    // The token releases when the aborted finalize settles: the admission
+    // chain's finally and the background reject cleanup each release it once,
+    // and the release is idempotent.
+    expect(work.done).toHaveBeenCalledTimes(2)
   })
 
   // A fast runner failure moves the box out of PENDING before the admitted
@@ -311,7 +313,7 @@ describe('BoxliteBoxController creation limit', () => {
       finalize: jest.fn(async () => {
         throw new BoxConflictError()
       }),
-      reject: jest.fn(),
+      reject: jest.fn().mockResolvedValue(undefined),
     }
     const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
     boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
@@ -347,7 +349,7 @@ describe('BoxliteBoxController creation limit', () => {
       finalize: jest.fn(async () => {
         throw commercialRejection
       }),
-      reject: jest.fn(),
+      reject: jest.fn().mockResolvedValue(undefined),
     }
     const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
     boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
@@ -362,6 +364,91 @@ describe('BoxliteBoxController creation limit', () => {
     await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBe(
       commercialRejection,
     )
+  })
+
+  // The reverse order of the guard-409 case above: admission settles first,
+  // while the waiter is still pending. The 409 is the race's own artifact, and
+  // the row already carries the runner's persisted verdict — so that verdict,
+  // not the 409, is what the caller sees. One error-path read pays for it.
+  it('reports the persisted ERROR reason when the admitted guard 409 wins the reverse race', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn(async () => {
+        throw new BoxConflictError()
+      }),
+      reject: jest.fn().mockResolvedValue(undefined),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
+    // The waiter never settles: the admission failure wins the race outright.
+    boxStateWaiter.waitForStarted.mockReturnValue(new Promise(() => undefined))
+    boxService.findOneByIdOrName.mockResolvedValue({
+      ...startedBox,
+      state: BoxState.ERROR,
+      errorReason: 'image pull failed',
+    })
+
+    const failure = await controller
+      .createBox(authContext as never, {} as never, Context.user())
+      .then(
+        () => undefined,
+        (error) => error,
+      )
+    expect(failure).toBeInstanceOf(BoxReadinessError)
+    expect((failure as { getResponse(): Record<string, unknown> }).getResponse()).toMatchObject({
+      code: 'BOX_STATE_TRANSITION_FAILED',
+      message: expect.stringContaining('image pull failed'),
+    })
+    // Exactly the one error-path read, uncached, organization-scoped.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', organization.id, undefined, undefined, false)
+  })
+
+  // The cleanup must not gate the answer: reject() runs in the background, so
+  // the 429 returns while the reject compensation is still in flight. A
+  // commercial rejection is not an admission-race artifact and is reported
+  // untouched — no error-path read, no swallowing.
+  it('answers the commercial 429 before the background reject cleanup settles', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    const commercialRejection = new BoxCreationLimitExceededError(4, 3)
+    let releaseReject!: () => void
+    const rejectGate = new Promise<void>((resolve) => {
+      releaseReject = resolve
+    })
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn(async () => {
+        throw commercialRejection
+      }),
+      reject: jest.fn(() => rejectGate),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
+    boxStateWaiter.waitForStarted.mockReturnValue(new Promise(() => undefined))
+
+    await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBe(
+      commercialRejection,
+    )
+    // The answer landed while the reject compensation is still in flight —
+    // awaiting it here would have timed out on the gate above.
+    expect(speculativeAdmission.reject).toHaveBeenCalledWith(expect.anything(), commercialRejection)
+    expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()
+    releaseReject()
+    await new Promise(setImmediate)
+    expect(work.done).toHaveBeenCalled()
   })
 
   it('does not wait for startup when the repository rejects at the limit', async () => {
