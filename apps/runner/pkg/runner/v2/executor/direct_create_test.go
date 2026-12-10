@@ -366,3 +366,117 @@ func TestDirectCreateIntakeSkipsAJobTheStartupReplayRegistered(t *testing.T) {
 		t.Fatalf("callbacks after duplicate dispatch = %d, want 1", len(h.reported))
 	}
 }
+
+// --- retryDirectReport -------------------------------------------------------
+
+func completedEntry(t *testing.T, h *harness) (*jobCacheEntry, *jobResult) {
+	t.Helper()
+	entry, _, err := h.executor.directJobCache().register(testJobId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := &jobResult{
+		status:         apiclient.JOBSTATUS_COMPLETED,
+		resultMetadata: `{"daemonVersion":"direct-daemon"}`,
+	}
+	h.executor.directJobCache().complete(entry, result)
+	return entry, result
+}
+
+// A duplicate accept racing a startup replay hands the same finished entry to
+// retryDirectReport; the reporting flag must arbitrate exactly one report
+// attempt for that result.
+func TestDirectReportRetryRunsExactlyOncePerEntry(t *testing.T) {
+	h := newHarness(t, nil)
+	entry, result := completedEntry(t, h)
+	job := directCreateJob()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.executor.retryDirectReport(context.Background(), job, entry, result)
+		}()
+	}
+	wg.Wait()
+
+	reports := waitDirectReports(t, h, 1)
+	assertCompleted(t, reports[0])
+
+	// A settled entry reports nothing further, whatever replays arrive.
+	h.executor.retryDirectReport(context.Background(), job, entry, result)
+	time.Sleep(30 * time.Millisecond)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.reported) != 1 {
+		t.Fatalf("callbacks after settled-entry replays = %d, want 1", len(h.reported))
+	}
+}
+
+// A failed report releases the reporting claim: the next replay must be able
+// to retry the report instead of finding it claimed forever.
+func TestDirectReportRetryFailureReleasesTheClaim(t *testing.T) {
+	h := newHarness(t, nil)
+	entry, result := completedEntry(t, h)
+	job := directCreateJob()
+
+	// 400 is non-retryable, so each attempt is exactly one callback.
+	setDirectReportStatus(h, http.StatusBadRequest)
+	h.executor.retryDirectReport(context.Background(), job, entry, result)
+	h.executor.retryDirectReport(context.Background(), job, entry, result)
+	h.mu.Lock()
+	attempts := len(h.reported)
+	h.mu.Unlock()
+	if attempts != 2 {
+		t.Fatalf("report attempts across a failed retry = %d, want 2", attempts)
+	}
+
+	// A succeeding attempt settles the entry and closes the window.
+	setDirectReportStatus(h, http.StatusOK)
+	h.executor.retryDirectReport(context.Background(), job, entry, result)
+	reports := waitDirectReports(t, h, 3)
+	assertCompleted(t, reports[2])
+	h.executor.retryDirectReport(context.Background(), job, entry, result)
+	time.Sleep(30 * time.Millisecond)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.reported) != 3 {
+		t.Fatalf("callbacks after the settled report = %d, want 3", len(h.reported))
+	}
+}
+
+// The retry reports on the executor's context, not the caller's: an HTTP
+// request that already returned (or a startup sequence that moved on) must
+// not own the report's lifetime.
+func TestDirectReportRetrySurvivesCallerCancellation(t *testing.T) {
+	h := newHarness(t, nil)
+	entry, result := completedEntry(t, h)
+	job := directCreateJob()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.executor.retryDirectReport(ctx, job, entry, result)
+
+	reports := waitDirectReports(t, h, 1)
+	assertCompleted(t, reports[0])
+}
+
+// The retry only reports the cached result: re-accepting a finished job must
+// drop the payload before spawning the retry instead of keeping its memory
+// alive for the report's lifetime.
+func TestDirectReportRetryDropsTheJobPayload(t *testing.T) {
+	h := newHarness(t, nil)
+	_, _ = completedEntry(t, h)
+	job := directCreateJob()
+
+	if err := acceptDirectCreate(h.executor, context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+
+	if payload := job.GetPayload(); payload != "" {
+		t.Fatalf("payload after a finished job was re-accepted = %q, want empty", payload)
+	}
+	reports := waitDirectReports(t, h, 1)
+	assertCompleted(t, reports[0])
+}

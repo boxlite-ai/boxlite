@@ -421,12 +421,19 @@ func (c *Client) preflightRecoveryVolumes(ctx context.Context, volumes []dto.Vol
 		if err := validateVolumeDTOShape(vol); err != nil {
 			return err
 		}
+		// The validated copy is what reaches every path below — the same
+		// posture the create-path sinks enforce: recovery derives mount paths
+		// from the id only after SafePathElement accepted it.
+		volumeID, err := validutil.SafePathElement(vol.VolumeId)
+		if err != nil {
+			return err
+		}
 		subpath := ""
 		if vol.Subpath != nil {
 			subpath = *vol.Subpath
 		}
 		if vol.Filestore == nil {
-			volumeIdPrefixed := fmt.Sprintf("%s%s", volumeMountPrefix, vol.VolumeId)
+			volumeIdPrefixed := volumeMountPrefix + volumeID
 			baseMountPath := filepath.Join(getVolumeMountBasePath(), volumeIdPrefixed)
 			if err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath); err != nil {
 				return err
@@ -449,13 +456,13 @@ func (c *Client) preflightRecoveryVolumes(ctx context.Context, volumes []dto.Vol
 			mutex.Unlock()
 			return err
 		}
-		err := c.ensureFilestoreMounted(ctx, ref, rootPath, mountKey)
+		err = c.ensureFilestoreMounted(ctx, ref, rootPath, mountKey)
 		mutex.Unlock()
 		if err != nil {
 			return err
 		}
 
-		dataDir := filestoreDataDir(rootPath, vol.VolumeId)
+		dataDir := filestoreDataDir(rootPath, volumeID)
 		info, err := lstatBounded(ctx, dataDir)
 		if err != nil {
 			if os.IsNotExist(err) && !vol.ReadOnly {
