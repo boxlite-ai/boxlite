@@ -198,6 +198,19 @@ test('a whole-run retry selects the draft before the build cache, while a target
   }
 })
 
+test('draft staging on BoxLite installs Node only for a planned transfer', () => {
+  const stage = load(readFileSync(new URL('.github/workflows/release-prepare-draft.yml', root))).jobs.stage
+  assert.equal(stage['runs-on'], 'boxlite')
+  const setup = stage.steps.findIndex(step => step.uses?.startsWith('actions/setup-node@'))
+  assert.ok(setup >= 0 && setup < stage.steps.findIndex(step => step.id === 'fetch'))
+  assert.equal(stage.steps[setup].with['node-version'], '22')
+  const unit = 'runner'
+  for (const [drafts, expected] of [[{}, 'false'], [{ [unit]: { files: [{ id: 123 }] } }, 'true']]) {
+    const context = { inputs: { plan: JSON.stringify({ drafts }) }, matrix: { unit } }
+    assert.equal(expression(stage.steps[setup].if, context), expected)
+  }
+})
+
 test('a component command can evaluate draft staging environment before the step is skipped', () => {
   const workflow = load(readFileSync(new URL('.github/workflows/release-prepare-draft.yml', root)))
   const fetch = workflow.jobs.stage.steps.find(step => step.id === 'fetch')

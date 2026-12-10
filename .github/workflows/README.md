@@ -29,7 +29,7 @@ The connection needs permission to register workers and quota for the requested
 
 In `mbuild-release`, BoxLite runs version checks, draft reuse planning, E2E waiver review jobs and failure reporting.
 The shared platform matrix and C SDK and Runner ref lookups also use BoxLite when the release workflow on `main` calls them.
-GitHub-hosted Ubuntu handles downloading and validating draft assets for reuse.
+Each `prepare-*` job stages its own draft asset group on BoxLite. When the plan lists files, the worker downloads them by asset ID, checks their sizes and digests, and uploads the verified group for the retry.
 
 Each Node build packs its platform archive. The Node packaging job collects those archives, and `mbuild-release` attaches the verified release files on GitHub-hosted Ubuntu.
 

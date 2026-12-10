@@ -14,7 +14,7 @@ jobs:
   stage:
     name: Stage draft ${{ matrix.unit || 'inventory' }}
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -22,12 +22,16 @@ jobs:
         unit: ${{ fromJSON(inputs.units || '[""]') }}
     steps:
       - uses: actions/checkout@v5
-        if: fromJSON(inputs.plan || '{}').drafts[matrix.unit].files[0].id != ''
+        if: &has-draft-files fromJSON(inputs.plan || '{}').drafts[matrix.unit].files[0].id != ''
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: *has-draft-files
+        with:
+          node-version: '22'
       - name: Verify the draft files by immutable asset ID
         id: fetch
-        if: fromJSON(inputs.plan || '{}').drafts[matrix.unit].files[0].id != ''
+        if: *has-draft-files
         env:
           GH_TOKEN: ${{ github.token }}
           DRAFT_FILES: ${{ toJSON(fromJSON(inputs.plan || '{}').drafts[matrix.unit].files) }}
