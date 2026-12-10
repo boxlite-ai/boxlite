@@ -151,12 +151,28 @@ class FileTransferTests(unittest.TestCase):
                  "s=socket.socket(socket.AF_UNIX); s.connect(" + repr(str(endpoint)) + "); "
                  "s.sendall(b'ready'); time.sleep(30)")
         parent = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c'," + repr(child) + "]); time.sleep(30)"
+
+        def cleanup_failed_shutdown(process):
+            try:
+                try:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                finally:
+                    process.wait(timeout=5)
+            finally:
+                try:
+                    process.stdin.close()
+                finally:
+                    process.stdout.close()
+
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(endpoint))
             listener.listen(1)
             listener.settimeout(5)
-            host = transfer_hosts.HostProcess([sys.executable, '-c', parent], self.root)
+            host = None
+            shutdown_verified = False
             try:
+                host = transfer_hosts.HostProcess([sys.executable, '-c', parent], self.root)
                 connection, _ = listener.accept()
                 with connection:
                     connection.settimeout(2)
@@ -167,12 +183,10 @@ class FileTransferTests(unittest.TestCase):
                         self.assertEqual(connection.recv(1), b'')
                     except socket.timeout:
                         self.fail('A descendant retained its socket after the host exited and cleanup completed')
+                shutdown_verified = True
             finally:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(host.process.pid, signal.SIGKILL)
-                host.process.wait(timeout=5)
-                host.process.stdin.close()
-                host.process.stdout.close()
+                if host is not None and not shutdown_verified:
+                    cleanup_failed_shutdown(host.process)
 
     def test_host_timeout_cleans_up_child(self):
         with patch.object(transfer_hosts, 'TIMEOUT', 0), self.assertRaises(transfer_hosts.TransferError):
