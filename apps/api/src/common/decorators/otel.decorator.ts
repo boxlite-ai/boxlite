@@ -399,7 +399,12 @@ export function withRequestInstrumentation(
     unit: 's',
     advice: { explicitBucketBoundaries: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1] },
   }))
-  const startedAt = performance.now()
+  // Measured from the request's ingress stamp rather than this middleware's
+  // own start: the metric must cover Node→Express dispatch the way the SERVER
+  // span's startTime does, or pre-route latency vanishes from the histogram.
+  // When nothing stamped ingress, requestTiming answers this middleware's
+  // clock and the duration is unchanged.
+  const startedAt = timing.monotonicStart
   let finished = false
 
   const finish = (error?: unknown, disconnected = false) => {
