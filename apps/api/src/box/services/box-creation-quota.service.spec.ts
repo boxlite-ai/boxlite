@@ -140,19 +140,6 @@ describe('BoxCreationQuotaService', () => {
     }
   })
 
-  // TRACK_ACTIVE returns -3 when a release committed after the track's
-  // observation: the count may now under-count the box until reconciliation,
-  // so the organization is marked dirty for the next pass. The caller's
-  // committed write stays alive exactly as with a failed eval.
-  it('marks the organization dirty when the track was fenced by a concurrent release', async () => {
-    const { service, redis } = makeService()
-    redis.eval.mockResolvedValue(-3)
-
-    await service.trackCommitted(organizationId, 'box-1')
-
-    expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
-  })
-
   it('fails closed when Redis admission is unavailable', async () => {
     const { service, redis } = makeService()
     redis.eval.mockRejectedValue(new Error('redis unavailable'))
@@ -219,9 +206,9 @@ describe('BoxCreationQuotaService', () => {
           return new Promise(() => undefined)
         }
         if (source.includes("'HGET'") && source.includes('~= ARGV[2]')) {
-          // KEYS: count, boxes, tombstone — ARGV: boxId, owned value, ts, ttl.
-          if (hash.get(args[3]) !== args[4]) return 0
-          hash.delete(args[3])
+          // KEYS: count, boxes — ARGV: boxId, owned value.
+          if (hash.get(args[2]) !== args[3]) return 0
+          hash.delete(args[2])
           count -= 1
           return count
         }
@@ -240,10 +227,10 @@ describe('BoxCreationQuotaService', () => {
 
       const release = redis.eval.mock.calls.find(([script]) => String(script).includes("'HGET'"))
       expect(release).toBeDefined()
-      expect(release![5]).toBe('box-1')
+      expect(release![4]).toBe('box-1')
       // The conditional release targets exactly the value this attempt's
       // ACQUIRE stored — never a bare box id.
-      expect(release![6]).toBe(storedValue)
+      expect(release![5]).toBe(storedValue)
       expect(hash.has('box-1')).toBe(false)
       expect(count).toBe(0)
       expect(persist).not.toHaveBeenCalled()
@@ -266,9 +253,9 @@ describe('BoxCreationQuotaService', () => {
           return new Promise(() => undefined)
         }
         if (source.includes("'HGET'") && source.includes('~= ARGV[2]')) {
-          // KEYS: count, boxes, tombstone — ARGV: boxId, owned value, ts, ttl.
-          if (hash.get(args[3]) !== args[4]) return 0
-          hash.delete(args[3])
+          // KEYS: count, boxes — ARGV: boxId, owned value.
+          if (hash.get(args[2]) !== args[3]) return 0
+          hash.delete(args[2])
           count -= 1
           return count
         }
