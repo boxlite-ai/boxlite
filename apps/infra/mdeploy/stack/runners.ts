@@ -85,8 +85,6 @@ export type RunnerRequest = {
   size: RunnerSize
   machineTypes?: Partial<Record<RunnerSize, string>>
   rootDiskGb: number
-  /** Exact cloud image reference for new hosts; omitted uses the provider's Ubuntu image. */
-  hostImage?: string
   /** GCP data volume at creation; omitted retains the provider default. Unsupported on AWS. */
   dataDiskGb?: number
   /**

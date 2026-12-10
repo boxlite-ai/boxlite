@@ -45,7 +45,7 @@ export class DeployConfigError extends Error {
 }
 
 /** The runner settings a config file decides. The fleet and the binary do not. */
-export type RunnerSettings = Pick<RunnerRequest, 'size' | 'rootDiskGb' | 'hostImage' | 'dataDiskGb' | 'machineTypes'>
+export type RunnerSettings = Pick<RunnerRequest, 'size' | 'rootDiskGb' | 'dataDiskGb' | 'machineTypes'>
 
 export type DeployConfig = {
   /** The stage file the block was read out of. */
@@ -250,19 +250,12 @@ const parseClickHouse = (
 
 const parseRunners = (raw: unknown, where: string, { partial }: { partial: boolean }): Partial<RunnerSettings> => {
   const block = assertObject(raw, where)
-  assertKeys(block, ['size', 'rootDiskGb', 'hostImage', 'dataDiskGb', 'machineTypes'], where, { partial: true })
+  assertKeys(block, ['size', 'rootDiskGb', 'dataDiskGb', 'machineTypes'], where, { partial: true })
   const missing = ['size', 'rootDiskGb'].filter((key) => !(key in block))
   if (!partial && missing.length) throw new DeployConfigError(`${where} must set ${missing.join(', ')}`)
   const parsed: Partial<RunnerSettings> = {}
   if ('size' in block) parsed.size = assertOneOf(block.size, RUNNER_SIZES, `${where}.size`)
   if ('rootDiskGb' in block) parsed.rootDiskGb = assertWholeNumber(block.rootDiskGb, `${where}.rootDiskGb`, DISK_BOUNDS)
-  if ('hostImage' in block) {
-    parsed.hostImage = assertPattern(
-      block.hostImage,
-      /^(ami-[a-f0-9]{8}(?:[a-f0-9]{9})?|projects\/[a-z][a-z0-9-]*\/global\/images\/[a-z][a-z0-9-]*)$/,
-      `${where}.hostImage`,
-    )
-  }
   if ('dataDiskGb' in block) parsed.dataDiskGb = assertWholeNumber(block.dataDiskGb, `${where}.dataDiskGb`, DISK_BOUNDS)
   if ('machineTypes' in block) {
     const path = `${where}.machineTypes`

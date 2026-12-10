@@ -50,7 +50,7 @@ import { run as mstage } from 'mstage/run'
 import { resolveScope } from 'mstage/scope'
 import { deployRoot } from './config.ts'
 import { spawnWith, type RunCommand } from './upgrade-runners.ts'
-import openCode from '../runner-image/opencode.json' with { type: 'json' }
+import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
 import { gcpRunnerArtifactsBucket, readWorkspaceVersion, runnerArtifactsBucket } from '../stack/runner-binary.ts'
 
