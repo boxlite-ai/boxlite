@@ -77,6 +77,10 @@ export class RunnerService {
   // invalidateRunnerCache) — the accepted tradeoff for never paying a shared
   // read on the hot path.
   private readonly runnerApiVersionCache = new TtlLruCache<string, string>(10_000, 60 * 60 * 1000)
+  // Candidate snapshots may serve scheduling for one second. Eligibility writes
+  // clear them; score and health changes become visible when the TTL expires.
+  private readonly topScoreRunnersCache = new TtlLruCache<string, Runner[]>(1_000, 1_000)
+  private runnerSelectionGeneration = 0
   // A global epoch bounds memory and prevents any invalidated in-flight read
   // from repopulating a local cache. Unrelated loads may merely lose one fill.
   private runnerLookupGeneration = 0
@@ -149,7 +153,7 @@ export class RunnerService {
 
     try {
       const savedRunner = await this.runnerRepository.save(runner)
-      this.invalidateRunnerCache(savedRunner.id)
+      this.invalidateRunnerCache(savedRunner.id, false, true)
       return { runner: savedRunner, apiKey }
     } catch (error) {
       if (error.code === '23505') {
@@ -359,20 +363,29 @@ export class RunnerService {
       runnerFilter.supportsPrivileged = true
     }
 
-    const runners = await this.runnerRepository.find({
-      where: runnerFilter,
-    })
+    const cacheKey = `available:${JSON.stringify(params)}`
+    const cached = this.topScoreRunnersCache.get(cacheKey)
+    if (cached) return cached.map((runner) => copyEntity(runner))
 
-    const { requiredCapability } = params
-    const eligible = runners.filter(
-      (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
-    )
-    if (requiredCapability !== undefined && eligible.length === 0 && runners.length > 0) {
-      this.logger.warn(
-        `No runner advertises ${requiredCapability}; ${runners.length} otherwise eligible runner(s) were filtered`,
+    const generation = this.runnerSelectionGeneration
+    const runners = await this.lookupSingleflight.run(`runner:available:${generation}:${cacheKey}`, async () => {
+      const candidates = await this.runnerRepository.find({ where: runnerFilter })
+      const { requiredCapability } = params
+      const eligible = candidates.filter(
+        (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
       )
-    }
-    return eligible.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
+      if (requiredCapability !== undefined && eligible.length === 0 && candidates.length > 0) {
+        this.logger.warn(
+          `No runner advertises ${requiredCapability}; ${candidates.length} otherwise eligible runner(s) were filtered`,
+        )
+      }
+      const topScored = eligible.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
+      if (topScored.length > 0 && generation === this.runnerSelectionGeneration) {
+        this.topScoreRunnersCache.set(cacheKey, topScored)
+      }
+      return topScored
+    })
+    return runners.map((runner) => copyEntity(runner))
   }
 
   /**
@@ -406,7 +419,7 @@ export class RunnerService {
       await em.delete(Runner, id)
       await this.eventEmitter.emitAsync(RunnerEvents.DELETED, new RunnerDeletedEvent(em, id))
     })
-    this.invalidateRunnerCache(id, true)
+    this.invalidateRunnerCache(id, true, true)
   }
 
   async updateRunnerHealth(
@@ -848,7 +861,7 @@ export class RunnerService {
                   await this.redis.del(redisKey)
                 }
                 if (decommissioned === 'decommissioned') {
-                  this.invalidateRunnerCache(runner.id)
+                  this.invalidateRunnerCache(runner.id, false, true)
                   this.logger.log(`Runner ${runner.id} has been decommissioned after 3 successful draining checks`)
                 }
               } else {
@@ -884,7 +897,7 @@ export class RunnerService {
       return entityManager.save(Runner, current)
     })
 
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, false, true)
     return runner
   }
 
@@ -910,7 +923,7 @@ export class RunnerService {
     })
 
     await this.redis.del(`runner:draining-check:${id}`)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, false, true)
     return runner
   }
 
@@ -956,7 +969,7 @@ export class RunnerService {
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
   ): Promise<UpdateResult> {
     const result = await this.runnerRepository.update(id, data)
-    this.invalidateRunnerCache(id, 'apiVersion' in data)
+    this.invalidateRunnerCache(id, 'apiVersion' in data, this.changesRunnerSelection(data))
     return result
   }
 
@@ -965,16 +978,26 @@ export class RunnerService {
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
   ): Promise<boolean> {
     const result = await this.runnerRepository.update({ id, state: Not(RunnerState.DECOMMISSIONED) }, data)
-    this.invalidateRunnerCache(id, 'apiVersion' in data)
+    this.invalidateRunnerCache(id, 'apiVersion' in data, this.changesRunnerSelection(data))
     return (result.affected ?? 0) > 0
+  }
+
+  private changesRunnerSelection(data: Partial<Runner>): boolean {
+    return ['state', 'unschedulable', 'draining', 'class', 'region', 'supportsPrivileged', 'capabilities'].some(
+      (field) => field in data,
+    )
   }
 
   // Public so controllers that write runners outside the entity subscriber
   // (the disk-expansion controller) can clear this instance's snapshot and the
   // shared query cache without a RunnerService write path of their own.
-  invalidateRunnerCache(runnerId: string, includeApiVersion = false): void {
+  invalidateRunnerCache(runnerId: string, includeApiVersion = false, includeCandidates = false): void {
     this.runnerLookupGeneration += 1
     this.runnerLookupCache.delete(runnerId)
+    if (includeCandidates) {
+      this.runnerSelectionGeneration += 1
+      this.topScoreRunnersCache.clear()
+    }
     if (includeApiVersion) this.runnerApiVersionCache.delete(runnerId)
     const cache = this.dataSource.queryResultCache
     if (!cache) return

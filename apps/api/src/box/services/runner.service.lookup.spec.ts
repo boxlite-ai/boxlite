@@ -7,10 +7,11 @@ import { RunnerService } from './runner.service'
 
 describe('RunnerService lookup caching', () => {
   function makeService() {
-    const runner = { id: 'runner-1', apiVersion: '2', state: 'ready' }
+    const runner = { id: 'runner-1', apiVersion: '2', state: 'ready', availabilityScore: 50 }
     const runnerRepository = {
       findOne: jest.fn().mockResolvedValue(runner),
       findOneOrFail: jest.fn().mockResolvedValue(runner),
+      find: jest.fn(),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     }
     const queryCache = { remove: jest.fn().mockResolvedValue(undefined) }
@@ -196,6 +197,86 @@ describe('RunnerService lookup caching', () => {
 
     expect(queryCache.remove).toHaveBeenCalledWith(['runner:lookup:by-id:runner-1', 'runner:apiVersion:runner-1'])
     expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+  })
+
+  it('coalesces identical available-runner reads and caches non-empty results', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    let release!: (value: (typeof runner)[]) => void
+    runnerRepository.find.mockReturnValue(new Promise<(typeof runner)[]>((resolve) => (release = resolve)))
+
+    const first = service.findAvailableRunners({})
+    const second = service.findAvailableRunners({})
+    await Promise.resolve()
+    release([runner])
+    const [left, right] = await Promise.all([first, second])
+    const cached = await service.findAvailableRunners({})
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(1)
+    expect(left[0]).not.toBe(right[0])
+    expect(cached[0]).not.toBe(left[0])
+  })
+
+  it('expires available-runner results after one second', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    runnerRepository.find.mockResolvedValue([runner])
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      await service.findAvailableRunners({})
+      now.mockReturnValue(1_999)
+      await service.findAvailableRunners({})
+      expect(runnerRepository.find).toHaveBeenCalledTimes(1)
+
+      now.mockReturnValue(2_000)
+      await service.findAvailableRunners({})
+      expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('does not cache an empty available-runner result', async () => {
+    const { service, runnerRepository } = makeService()
+    runnerRepository.find.mockResolvedValue([])
+
+    await service.findAvailableRunners({})
+    await service.findAvailableRunners({})
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
+
+  it('invalidates candidates after eligibility writes but not score-only writes', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    runnerRepository.find.mockResolvedValue([runner])
+
+    await service.findAvailableRunners({})
+    await (service as any).updateRunner(runner.id, { availabilityScore: 0 })
+    await service.findAvailableRunners({})
+    expect(runnerRepository.find).toHaveBeenCalledTimes(1)
+
+    await (service as any).updateRunner(runner.id, { state: 'busy' })
+    await service.findAvailableRunners({})
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not repopulate candidates from a pre-invalidation read', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    const releases: Array<(value: (typeof runner)[]) => void> = []
+    runnerRepository.find.mockImplementation(() => new Promise<(typeof runner)[]>((resolve) => releases.push(resolve)))
+
+    const staleRead = service.findAvailableRunners({})
+    await Promise.resolve()
+    await (service as any).updateRunner(runner.id, { state: 'busy' })
+    const freshRead = service.findAvailableRunners({})
+    await Promise.resolve()
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+
+    releases[1]([{ ...runner, availabilityScore: 90 }])
+    releases[0]([runner])
+    await Promise.all([staleRead, freshRead])
+    const cached = await service.findAvailableRunners({})
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+    expect(cached[0].availabilityScore).toBe(90)
   })
 })
 

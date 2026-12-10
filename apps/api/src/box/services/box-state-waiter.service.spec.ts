@@ -27,13 +27,20 @@ function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => P
 }
 
 describe('BoxStateWaiterService', () => {
-  it('uses a fresh read for the post-subscription gap check', async () => {
-    const { waiter, boxService } = makeWaiter()
-    const pending = waiter.waitForStarted('box-1', 'org-1', 0)
-    await new Promise((resolve) => setImmediate(resolve))
+  it('keeps the post-subscription gap check cached and defers the fresh read', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService, subscriber } = makeWaiter()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error) => error)
+    await jest.advanceTimersByTimeAsync(0)
 
-    expect(boxService.findOneByIdOrName.mock.calls[1]).toEqual(['box-1', 'org-1', undefined, undefined, false])
-    await expect(pending).rejects.toThrow()
+    expect(boxService.findOneByIdOrName.mock.calls[1]).toEqual(['box-1', 'org-1'])
+
+    await jest.advanceTimersByTimeAsync(2000)
+    expect(boxService.findOneByIdOrName.mock.calls[2]).toEqual(['box-1', 'org-1', undefined, undefined, false])
+
+    subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
+    await pending
+    jest.useRealTimers()
   })
 
   it('keeps the immediate ready path on the initial cached read', async () => {
@@ -46,18 +53,57 @@ describe('BoxStateWaiterService', () => {
   })
 
   it('aborts a pending wait and removes its callback and timer', async () => {
-    const { waiter } = makeWaiter()
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
     const controller = new AbortController()
     const pending = waiter
       .waitForStarted('box-1', 'org-1', 30, undefined, undefined, controller.signal)
       .catch((error) => error)
-    await new Promise((resolve) => setImmediate(resolve))
+    await jest.advanceTimersByTimeAsync(0)
 
     expect((waiter as any).callbacks.get('box-1')?.size).toBe(1)
     controller.abort()
 
     expect((await pending).name).toBe('AbortError')
     expect((waiter as any).callbacks.has('box-1')).toBe(false)
+
+    await jest.advanceTimersByTimeAsync(2000)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(2)
+    jest.useRealTimers()
+  })
+
+  it('fails the wait when the deferred fresh read uncovers a failed box', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error) => error)
+    await jest.advanceTimersByTimeAsync(0)
+
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-1',
+      state: BoxState.ERROR,
+      errorReason: 'image pull denied',
+    })
+    await jest.advanceTimersByTimeAsync(2000)
+
+    const error = await pending
+    expect(error).toBeInstanceOf(BoxReadinessError)
+    expect(error.getResponse()).toMatchObject({ code: 'BOX_STATE_TRANSITION_FAILED' })
+    jest.useRealTimers()
+  })
+
+  it('recovers a stale cache with one fresh read after the grace period', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error) => error)
+    await jest.advanceTimersByTimeAsync(0)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(2)
+
+    boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-1', state: BoxState.STARTED })
+    await jest.advanceTimersByTimeAsync(2000)
+
+    expect(await pending).toEqual({ id: 'box-1', state: BoxState.STARTED })
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(3)
+    jest.useRealTimers()
   })
 
   it('resolves concurrent waiters for the same box from one state event', async () => {
@@ -74,17 +120,20 @@ describe('BoxStateWaiterService', () => {
     ])
   })
 
-  it('reuses the create snapshot while preserving the post-subscription fresh read', async () => {
+  it('reuses the create snapshot and skips the fresh read when the event settles first', async () => {
+    jest.useFakeTimers()
     const { waiter, subscriber, boxService } = makeWaiter()
     const initial = { id: 'box-1', state: BoxState.CREATING }
     const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)
-    await new Promise((resolve) => setImmediate(resolve))
+    await jest.advanceTimersByTimeAsync(0)
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
 
     subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
     await expect(pending).resolves.toEqual({ id: 'box-1', state: BoxState.STARTED })
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    jest.useRealTimers()
   })
 
   it('serves a create snapshot that already sits at the target through the fresh read', async () => {

@@ -13,6 +13,26 @@ import { sanitizeBoxError } from '../utils/sanitize-error.util'
 import { RunnerAdapterV2 } from './runnerAdapter.v2'
 
 describe('RunnerAdapterV2 createBox', () => {
+  it('passes a committed Box snapshot into the conditional CREATE_BOX insert', async () => {
+    const jobService = { createJob: jest.fn().mockResolvedValue({}) } as any
+    const adapter = new RunnerAdapterV2({} as any, {} as any, jobService)
+    Object.assign(adapter, { config: { get: () => false } })
+    await adapter.init({ id: 'runner-1' } as any)
+    const box = { id: 'box-snapshot', state: 'unknown', desiredState: 'started', pending: true }
+
+    await adapter.createBox(box as any, 'base', undefined, false, true)
+
+    expect(jobService.createJob).toHaveBeenCalledWith(
+      null,
+      JobType.CREATE_BOX,
+      'runner-1',
+      ResourceType.BOX,
+      'box-snapshot',
+      expect.anything(),
+      { boxSnapshot: box },
+    )
+  })
+
   it.each([0.125, 0.126, 1.001, 1.5, 16])('preserves %s CPUs in the create job', async (cpu) => {
     const jobService = { createJob: jest.fn().mockResolvedValue(undefined) } as any
     const adapter = new RunnerAdapterV2({} as any, {} as any, jobService)

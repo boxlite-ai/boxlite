@@ -8,6 +8,7 @@ import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { BoxRepository } from '../../repositories/box.repository'
 import { Box } from '../../entities/box.entity'
 import { BoxState } from '../../enums/box-state.enum'
+import { BoxDesiredState } from '../../enums/box-desired-state.enum'
 import { BoxCreationAdmission } from '../../enums/box-creation-admission.enum'
 import { Runner } from '../../entities/runner.entity'
 import { DONT_SYNC_AGAIN, BoxAction, SYNC_AGAIN, SyncState } from './box.action'
@@ -52,7 +53,7 @@ export class BoxStartAction extends BoxAction {
 
   @WithMetric('box.start_action')
   @WithSpan()
-  async run(box: Box, lockCode: LockCode): Promise<SyncState> {
+  async run(box: Box, lockCode: LockCode, fenceCommittedSnapshot = false): Promise<SyncState> {
     // A commercially rejected Box is compensation's teardown target: whatever
     // its recorded desired state says, it must never be driven to STARTED.
     if (box.creationAdmission === BoxCreationAdmission.REJECTED) {
@@ -61,7 +62,7 @@ export class BoxStartAction extends BoxAction {
     }
     switch (box.state) {
       case BoxState.UNKNOWN: {
-        return this.handleRunnerBoxUnknownStateOnDesiredStateStart(box, lockCode)
+        return this.handleRunnerBoxUnknownStateOnDesiredStateStart(box, lockCode, fenceCommittedSnapshot)
       }
       case BoxState.STOPPED: {
         return this.handleRunnerBoxStoppedStateOnDesiredStateStart(box, lockCode)
@@ -80,8 +81,25 @@ export class BoxStartAction extends BoxAction {
     return DONT_SYNC_AGAIN
   }
 
-  private async handleRunnerBoxUnknownStateOnDesiredStateStart(box: Box, lockCode: LockCode): Promise<SyncState> {
+  private async handleRunnerBoxUnknownStateOnDesiredStateStart(
+    box: Box,
+    lockCode: LockCode,
+    fenceCommittedSnapshot: boolean,
+  ): Promise<SyncState> {
     const runner = await this.runnerService.findOneOrFail(box.runnerId)
+    if (fenceCommittedSnapshot && runner.apiVersion !== '2') {
+      const live = await this.boxRepository.findWithCheckpointState(box.id)
+      Object.assign(box, live.box)
+      if (
+        live.checkpointState?.activeJobId ||
+        String(box.state) === String(box.desiredState) ||
+        [BoxState.DESTROYED, BoxState.RESIZING].includes(box.state) ||
+        (box.state === BoxState.ERROR && box.desiredState !== BoxDesiredState.DESTROYED)
+      ) {
+        return DONT_SYNC_AGAIN
+      }
+      return this.run(box, lockCode)
+    }
     if (runner.state !== RunnerState.READY) {
       return DONT_SYNC_AGAIN
     }
@@ -91,7 +109,7 @@ export class BoxStartAction extends BoxAction {
       return DONT_SYNC_AGAIN
     }
 
-    const organization = await this.organizationService.findOne(box.organizationId)
+    const organization = await this.organizationService.findOne(box.organizationId, true)
 
     const volumes = await this.resolveBoxVolumes(box)
     const metadata = this.volumeMetadata({ ...organization?.boxMetadata }, volumes)
@@ -107,24 +125,25 @@ export class BoxStartAction extends BoxAction {
       return DONT_SYNC_AGAIN
     }
 
-    await runnerAdapter.createBox(
-      this.withVolumes(box, volumes),
-      image,
-      metadata,
-      await resolveNestedVirtualization(
-        box.organizationId,
-        this.organizationService,
-        runnerAdapter,
-        this.configService.getOrThrow('runnerHealthTimeout') * 1000,
-      ),
+    const dispatchBox = this.withVolumes(box, volumes)
+    const nestedVirtualization = await resolveNestedVirtualization(
+      box.organizationId,
+      this.organizationService,
+      runnerAdapter,
+      this.configService.getOrThrow('runnerHealthTimeout') * 1000,
     )
+    if (fenceCommittedSnapshot) {
+      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
+    } else {
+      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization)
+    }
 
     await this.updateBoxState(box, BoxState.CREATING, lockCode)
     return SYNC_AGAIN
   }
 
   private async handleRunnerBoxStoppedStateOnDesiredStateStart(box: Box, lockCode: LockCode): Promise<SyncState> {
-    const organization = await this.organizationService.findOne(box.organizationId)
+    const organization = await this.organizationService.findOne(box.organizationId, true)
 
     //  A stopped box restarts on its own runner. Cross-runner recovery is not supported.
     if (box.runnerId === null) {

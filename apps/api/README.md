@@ -124,7 +124,8 @@ JWT identity setup, rate limiting, and Redis transport use test doubles.
 
 ## Organization suspension
 
-Organization access caches organization records as JSON for 10 seconds. On cache reads,
+Organization access caches organization records as JSON for 72 hours in Redis,
+with a 60-second process-local layer in front of it. On cache reads,
 `suspendedUntil` is restored to a `Date` so temporary suspensions are enforced until their
 deadline on both cached and database reads. A null deadline keeps a suspension indefinite.
 
@@ -142,7 +143,12 @@ single in-flight load within the process. Suspension, unsuspension, email-verifi
 unsuspension, deletion, rename, default-region, network-egress, experimental-config and
 nested-virtualization writes invalidate the organization entry after commit; membership
 add, update, removal, account-link moves and custom-role changes invalidate the affected
-membership entries. A failed invalidation falls back to the TTL. Deleting a custom role
+membership entries. A failed invalidation falls back to the TTL. Static
+invalidation clears the shared Redis entry and the writing instance's local
+entry; other replicas may serve a changed organization from their local layer
+for up to 60 seconds, a window the author accepted because organization
+metadata changes rarely and the next Redis read after expiry self-corrects.
+Deleting a custom role
 removes its assignments and the role in one transaction and invalidates the memberships
 the assignment delete returned. The role delete is conditional on no assignment remaining,
 and an assignment that lands meanwhile is rolled back and retried so it is removed and
@@ -152,6 +158,23 @@ the delete waits on its key share without re-evaluating the conditional. No role
 is taken, so a concurrent assignment cannot deadlock with it.
 
 ## Request metadata caches
+
+API-key and resolved-user validation uses a shared Redis entry for three hours by default
+(`API_KEY_VALIDATION_CACHE_TTL_SECONDS=10800`), capped to expire five seconds before
+the API key itself. Cached expiry is checked again on every read. A successful
+user lookup is stored with the key in the same validation entry, with a
+60-second process-local principal layer in front of Redis; shared hits therefore
+avoid both the API-key and User PostgreSQL reads, including after the independent
+60-second user cache expires. Local invalidation is per writer instance: a role
+change or revoked key already cached by another process can be served there for
+up to 60 seconds; failed shared invalidation falls back to the three-hour TTL.
+Legacy entries containing only an API key remain
+readable and are upgraded after the next successful user lookup. Deleting an
+organization removes its API keys in the deletion transaction, then sets a
+seven-day organization-block marker and deletes their validation entries. Cache
+fills check that marker atomically so an in-flight database read cannot restore a
+deleted organization's key. Redis fill failures retain the existing behavior: a
+key already validated by PostgreSQL can still authenticate.
 
 API-key validation runs through one in-flight Promise per key hash within each API
 process, so concurrent requests presenting the same bearer token share a single
@@ -498,26 +521,26 @@ zero and positive balances and 49 remaining subscription lots, 25 expired.
 Both API processes used the same isolated Redis keyspace. A blocked stop
 callback held the sweep lease while collection and distribution continued.
 
-| Measurement | Result |
-| --- | ---: |
-| Sequential authenticated aggregate requests | 100 |
-| Organizations per response | 100 |
-| JSON response size | 10,561 bytes |
-| HTTP p99, including body transfer | 4.50 ms |
-| PostgreSQL query and mapping p99 | 3.11 ms |
-| HTTP timeouts | 0 |
-| Margin to the 10-second deadline at HTTP p99 | 9,995.50 ms |
+| Measurement                                  |       Result |
+| -------------------------------------------- | -----------: |
+| Sequential authenticated aggregate requests  |          100 |
+| Organizations per response                   |          100 |
+| JSON response size                           | 10,561 bytes |
+| HTTP p99, including body transfer            |      4.50 ms |
+| PostgreSQL query and mapping p99             |      3.11 ms |
+| HTTP timeouts                                |            0 |
+| Margin to the 10-second deadline at HTTP p99 |  9,995.50 ms |
 
 The request test measured elapsed milliseconds from acknowledged Redis
 publication to each API's in-memory update. It held the stop callback for
 185 seconds.
 
-| Wallet transition | API 1 | API 2 |
-| --- | ---: | ---: |
-| Nonnegative to negative | 4,962 | 4,962 |
+| Wallet transition                          | API 1 | API 2 |
+| ------------------------------------------ | ----: | ----: |
+| Nonnegative to negative                    | 4,962 | 4,962 |
 | Negative through ERROR and absence to zero | 4,933 | 4,936 |
-| Zero to negative | 4,930 | 4,935 |
-| Negative to positive | 4,848 | 4,853 |
+| Zero to negative                           | 4,930 | 4,935 |
+| Negative to positive                       | 4,848 | 4,853 |
 
 Both processes retained the same blocked version during the ERROR and
 missing-row collections. The other organization stayed allowed. Across six
@@ -845,8 +868,10 @@ because passport invokes it as `validate(token, verifiedCallback)`; a second fla
 would receive that callback.
 
 Fresh create passes the returned Box state into `waitForStarted` as the initial snapshot. The
-state waiter skips its pre-subscription database read but still performs the post-subscription
-uncached read that closes the event-registration race, so readiness semantics are unchanged.
+state waiter skips its pre-subscription database read, closes the event-registration race
+with a cached post-subscription read, and defers one uncached read behind a two-second
+grace period, so a wait settled by an event issues no database read at all; a stale cache
+entry costs at most the grace period before the uncached read corrects it.
 
 ## Runner state reports
 
@@ -2374,9 +2399,18 @@ start endpoint retains its existing startup wait; the Listener observes the orig
 ID and registers a JIT runner only after `running`. A lost creation response remains
 an uncertain outcome and must not trigger a blind retry or adoption by name.
 
-Ordinary fresh inserts carry their committed Box and a null checkpoint snapshot into
-CREATED reconciliation, skipping the lifecycle manager's repeated checkpoint read.
-Checkpoint recovery events omit that snapshot and retain the fresh checkpoint-state read.
+Ordinary fresh UNKNOWN v2 inserts carry their committed Box and a null checkpoint
+snapshot into CREATED reconciliation without a separate lifecycle-manager SELECT.
+The CREATE_BOX Job INSERT itself checks the Box lifecycle and committed
+`updatedAt` millisecond range; a superseded snapshot inserts no Job and cannot
+dispatch either direct or polled work. Secret-credential issuance shares the Job
+transaction and rolls back with that conflict. A committed DESTROYED event on a
+v2 runner reuses the same snapshot for its DESTROY_BOX Job INSERT under the same
+lifecycle check; a v0 runner re-reads the live Box instead and stops when a
+checkpoint job is active or the desired state has moved on. v0 fresh creates,
+checkpoint recovery, non-UNKNOWN create events, and ARCHIVED or already
+DESTROYED boxes retain the fresh checkpoint-state read because they do not have
+this INSERT fence.
 
 ### Creation quota index
 
@@ -2444,8 +2478,9 @@ conversion.
 
 Cold lookups for the same Box, runner, or image share an in-flight read, and a
 read that started before an invalidation cannot repopulate the local cache after
-it. Proxy lifecycle admission and the post-subscription readiness gap check bypass
-cached Box reads. Runner snapshots have a three-second local TTL, and invalidation
+it. Proxy lifecycle admission bypasses cached Box reads, and the post-subscription
+readiness gap check reads the cache first, deferring one uncached read behind a
+two-second grace period that also fires when the cached entry is stale. Runner snapshots have a three-second local TTL, and invalidation
 clears the local snapshot plus the shared entries when the version changes.
 `getRunnerApiVersion` keeps a one-hour process-local read-through cache on top of
 the shared one-hour query cache. Author tradeoff: invalidation of that layer is
@@ -2454,27 +2489,46 @@ visible to this replica for up to an hour or until its own next cold read —
 accepted because apiVersion is read on hot dispatch paths and almost never
 changes.
 
+Outside the exec-snapshot fast path, an already STARTED Box returns from
+`ensureReady` before acquiring the lifecycle lock or re-reading the Box. Any
+remaining resume wait and the full Runner lookup start together. Synchronous exec
+uses that same full Runner row for its capability check, so it performs one Runner
+lookup rather than separate narrow and full queries.
+
+Runner placement caches the ten highest-scoring candidates for one second per
+parameter set, with in-flight misses coalesced. Empty results are not cached;
+eligibility writes clear the candidates immediately, while score-only changes
+expire by TTL. `BoxStartAction` reads organization start metadata through the
+existing `OrganizationAccessCache`. Runner state reports carry the full Box read
+used for runner ownership into `updateState`, avoiding a second Box SELECT.
+Closing an existing usage period is one indexed conditional UPDATE rather than a
+SELECT followed by an entity save.
+
+Lifecycle drift reconciliation runs once per minute by default;
+`BOX_SYNC_STATES_CRON` overrides the cron expression. This reduces background
+scan pressure but also lengthens the interval before drift is repaired.
+
 Locked Box lookups bypass the shared in-flight read so one lock budget is never
 shared across callers.
 
-Digest catalog lookups have a ten-second local TTL, answered without touching
-shared state. Tag resolutions are cached for the same ten seconds behind a shared
-per-organization Redis epoch (`image:catalog-epoch:${organizationId}`): every
-writer bumps the epoch on invalidation, and a replica serves a tag entry only
-while the epoch it was minted under still stands, so a tag that rebinds upstream
-is picked up by the next create on every replica. The replica also stamps each
-tag entry with its organization's own local generation, so one organization's
-write retires only that organization's warm tag entries instead of every
-organization's. A Redis outage degrades to local-only invalidation
-instead of disabling the cache. Catalog misses are never
-cached, so a miss cannot hide a version row that became READY. Local catalog
-writes and image-related create failures invalidate that organization's entries,
-and an invalidated in-flight read cannot repopulate the cache. Author tradeoff: a
-tag resolution can pin its digest for up to one ten-second window, accepted in
-exchange for one Redis GET replacing the catalog JOIN on most tag creates.
-Registry credential routes
-are coalesced only while concurrent reads are in flight: sequential creates still
-revalidate additions and removals before selecting the runner image reference.
+Digest and tag catalog lookups share one process-local LRU (10,000 entries)
+whose entries do not expire by time: LRU eviction or an organization-level
+invalidation retires them, and misses are cached like hits so a not-yet-pulled
+ref costs one PG query until that organization's cache is invalidated. Local
+catalog writes and image-related create failures invalidate the writing
+instance's entries and carry the loader generation forward, so an invalidated
+in-flight read cannot repopulate the cache; concurrent reads for one key share
+a single in-flight load. There is no shared Redis layer and no cross-instance
+invalidation broadcast: another replica keeps a stale tag resolution until its
+own write/failure invalidation or LRU eviction, and the runner-side pull failure
+path refreshes it on the next create. Author tradeoff: a tag resolution can pin
+its digest indefinitely on a replica that sees no write or failure, accepted in
+exchange for removing both the catalog JOIN and the per-create Redis epoch GET
+from the hot path. Registry credential routes cache only the boolean
+proxy-routing decision (never credentials) for 60 seconds per
+organization/host/repository, coalesced while concurrent reads are in flight;
+a credential addition or removal can take up to 60 seconds to affect proxy
+routing.
 Commerce box-count, resource-limit, and plan-catalog caches retain bounded
 30-second windows, and a local entry promoted from a shared hit inherits the
 shared record's remaining window; a plan missing from a cached catalog triggers one

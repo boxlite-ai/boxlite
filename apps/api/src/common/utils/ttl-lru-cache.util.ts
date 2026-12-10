@@ -44,6 +44,10 @@ export class TtlLruCache<K, V> {
     this.entries.delete(key)
   }
 
+  clear(): void {
+    this.entries.clear()
+  }
+
   deleteWhere(predicate: (key: K, value: V) => boolean): void {
     for (const [key, entry] of this.entries) {
       if (predicate(key, entry.value)) this.entries.delete(key)

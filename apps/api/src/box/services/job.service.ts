@@ -13,6 +13,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
@@ -48,6 +49,11 @@ type RunnerStatusUpdate = {
 type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
   resolve: (job: Job) => void
   reject: (error: unknown) => void
+}
+
+type CreateJobOptions = {
+  direct?: boolean
+  boxSnapshot?: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'runnerId' | 'creationAdmission' | 'updatedAt'>
 }
 
 function sameRunnerStatusPayload(a: RunnerStatusUpdate, b: RunnerStatusUpdate): boolean {
@@ -95,7 +101,7 @@ export class JobService implements OnModuleDestroy {
     resourceType: ResourceTypeForJobType<T>,
     resourceId: string,
     payload?: string | Record<string, any>,
-    options: { direct?: boolean } = {},
+    options: CreateJobOptions = {},
   ): Promise<Job> {
     // Use provided manager if available, otherwise use default repository
     const repo = manager ? manager.getRepository(Job) : this.jobRepository
@@ -124,7 +130,11 @@ export class JobService implements OnModuleDestroy {
         job.directDispatching = true
       }
 
-      await repo.insert(job)
+      if (options.boxSnapshot) {
+        await this.insertJobAtSnapshot(repo, job, options.boxSnapshot)
+      } else {
+        await repo.insert(job)
+      }
 
       // Log with context-specific info
       const contextInfo = resourceId ? `${resourceType} ${resourceId}` : 'N/A'
@@ -135,6 +145,7 @@ export class JobService implements OnModuleDestroy {
 
       return job
     } catch (error) {
+      if (error instanceof BoxConflictError) throw error
       if (error.code === '23505') {
         if (
           error.constraint === 'IDX_UNIQUE_INCOMPLETE_JOB' ||
@@ -161,6 +172,63 @@ export class JobService implements OnModuleDestroy {
       }
       throw error
     }
+  }
+
+  private async insertJobAtSnapshot(
+    repo: Repository<Job>,
+    job: Job,
+    snapshot: NonNullable<CreateJobOptions['boxSnapshot']>,
+  ): Promise<void> {
+    const rows = (await repo.query(
+      `INSERT INTO job (
+         id, version, type, status, "runnerId", "resourceType", "resourceId",
+         payload, "resultMetadata", "traceContext", "errorMessage", "directDispatching",
+         "startedAt", "completedAt", "createdAt", "updatedAt"
+       )
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16
+       WHERE EXISTS (
+         SELECT 1 FROM box
+         WHERE id = $17
+           AND state = $18
+           AND "desiredState" = $19
+           AND pending = $20
+           AND "runnerId" = $21
+           AND "creationAdmission" = $22
+           AND "updatedAt" >= $23::timestamptz
+           AND "updatedAt" < ($23::timestamptz + interval '1 millisecond')
+       )
+       RETURNING *`,
+      [
+        job.id,
+        job.version,
+        job.type,
+        job.status,
+        job.runnerId,
+        job.resourceType,
+        job.resourceId,
+        job.payload,
+        job.resultMetadata ?? null,
+        job.traceContext === null ? null : JSON.stringify(job.traceContext),
+        job.errorMessage,
+        job.directDispatching,
+        job.startedAt,
+        job.completedAt,
+        job.createdAt,
+        job.updatedAt,
+        snapshot.id,
+        snapshot.state,
+        snapshot.desiredState,
+        snapshot.pending,
+        snapshot.runnerId,
+        snapshot.creationAdmission,
+        snapshot.updatedAt,
+      ],
+    )) as Job[]
+    if (rows.length !== 1) throw new BoxConflictError()
+    // PostgreSQL stores microseconds while Date carries milliseconds. Monotonic
+    // Box writes advance by at least 1ms, so the half-open range above identifies
+    // the committed snapshot without losing versions to timestamp truncation.
+    Object.assign(job, rows[0])
   }
 
   /** Best-effort wake-up for a committed job; polling recovers missed notifications. */

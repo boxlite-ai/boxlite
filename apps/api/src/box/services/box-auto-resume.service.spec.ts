@@ -44,17 +44,18 @@ describe('BoxAutoResumeService', () => {
     jest.restoreAllMocks()
     jest.useRealTimers()
   })
-  it('returns immediately for an already STARTED box', async () => {
-    const { service, admittedBox, waiter, redisLockProvider } = makeHarness({
+  it('reuses an already running snapshot without a second Box read or Redis lock', async () => {
+    const { service, admittedBox, boxService, waiter, redisLockProvider } = makeHarness({
       id: 'box-1',
       state: BoxState.STARTED,
       desiredState: BoxDesiredState.STARTED,
     })
 
     await service.ensureReady(admittedBox, organization)
+    expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
     expect(waiter.waitForStarted).not.toHaveBeenCalled()
-    expect(redisLockProvider.lock.mock.calls).toEqual([['box:box-1:state-change', 30]])
-    expect(redisLockProvider.unlock.mock.calls).toEqual([['box:box-1:state-change']])
+    expect(redisLockProvider.lock).not.toHaveBeenCalled()
+    expect(redisLockProvider.unlock).not.toHaveBeenCalled()
     expect(observed).toEqual([])
   })
 

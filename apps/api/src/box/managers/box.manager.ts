@@ -237,7 +237,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     }
   }
 
-  @Cron(CronExpression.EVERY_10_SECONDS, { name: 'sync-states' })
+  @Cron(process.env.BOX_SYNC_STATES_CRON || CronExpression.EVERY_MINUTE, { name: 'sync-states' })
   @TrackJobExecution()
   @WithInstrumentation()
   @LogExecution('sync-states')
@@ -337,15 +337,20 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
    * The box entity is mutated in-place by repository.update() on each iteration,
    * and the lock guarantees no concurrent modification.
    *
-   * A committed event snapshot seeds the loop, but the lock only serializes
-   * actors — it does not keep the snapshot current. Before the first dispatch
-   * the live row is re-read, so a snapshot that waited out a process pause
-   * cannot act on state another replica already superseded.
+   * A committed event snapshot seeds the loop. Fresh v2 CREATE_BOX and
+   * DESTROY_BOX jobs fence the snapshot in their INSERT; v0 falls back to a
+   * live read in the action. Events without a Job fence are re-read because
+   * the lock cannot keep a snapshot that waited out a pause current.
    */
   async syncInstanceState(
     boxId: string,
     force?: boolean,
-    committed?: { box: Box; checkpointState: BoxCheckpointState | null },
+    committed?: {
+      box: Box
+      checkpointState: BoxCheckpointState | null
+      createJobFence?: boolean
+      destroyJobFence?: boolean
+    },
   ): Promise<void> {
     // Track the start time of the sync operation.
     const startedAt = new Date()
@@ -362,7 +367,11 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
 
     try {
       let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
-      let snapshotUnvalidated = committed !== undefined
+      const fenceCommittedCreate = committed?.createJobFence === true && committed.box.state === BoxState.UNKNOWN
+      const fenceCommittedDestroy =
+        committed?.destroyJobFence === true &&
+        ![BoxState.ARCHIVED, BoxState.DESTROYED].includes(committed.box.state)
+      let snapshotUnvalidated = committed !== undefined && !fenceCommittedCreate && !fenceCommittedDestroy
 
       // Checkpoint import commits its configuration before ordinary lifecycle
       // reconciliation may start or stop the replacement.
@@ -401,7 +410,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
         try {
           switch (box.desiredState) {
             case BoxDesiredState.STARTED: {
-              actionResult = await this.boxStartAction.run(box, lockCode)
+              actionResult = await this.boxStartAction.run(box, lockCode, fenceCommittedCreate)
               break
             }
             case BoxDesiredState.STOPPED: {
@@ -409,7 +418,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
               break
             }
             case BoxDesiredState.DESTROYED: {
-              actionResult = await this.boxDestroyAction.run(box, lockCode)
+              actionResult = await this.boxDestroyAction.run(box, lockCode, fenceCommittedDestroy)
               break
             }
           }
@@ -495,7 +504,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @WithSpan()
   private async handleBoxDestroyedEvent(event: BoxDestroyedEvent) {
     const committed = event.committedState
-      ? { box: event.box, checkpointState: event.committedState.checkpointState }
+      ? { box: event.box, checkpointState: event.committedState.checkpointState, destroyJobFence: true }
       : undefined
     await this.syncInstanceState(event.box.id, undefined, committed)
   }
@@ -526,7 +535,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @WithSpan()
   private async handleBoxCreatedEvent(event: BoxCreatedEvent) {
     const committed = event.committedState
-      ? { box: event.box, checkpointState: event.committedState.checkpointState }
+      ? { box: event.box, checkpointState: event.committedState.checkpointState, createJobFence: true }
       : undefined
     await this.syncInstanceState(event.box.id, undefined, committed)
   }

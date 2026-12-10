@@ -18,8 +18,15 @@ import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
 import { ApiKeyStrategy } from '../auth/api-key.strategy'
-import { apiKeyValidationCacheKey, generateApiKeyHash } from '../common/utils/api-key'
-import { organizationMembershipCacheKey } from '../organization/services/organization-access-cache.service'
+import {
+  apiKeyValidationCacheKey,
+  generateApiKeyHash,
+  SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
+} from '../common/utils/api-key'
+import {
+  organizationAccessLocalCache,
+  organizationMembershipCacheKey,
+} from '../organization/services/organization-access-cache.service'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(() => ({
@@ -44,15 +51,22 @@ function fakeRedis() {
       values.delete(key)
       return value
     },
-    eval: async (_script: string, _keyCount: number, generationKey: string, valueKey: string, ...args: string[]) => {
+    eval: async (script: string, _keyCount: number, firstKey: string, secondKey: string, ...args: string[]) => {
+      if (script === SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE) {
+        // KEYS: [validation, orgBlocked, revoked]; ARGV: [payload, ttl].
+        const [revokedKey, value] = args
+        if (values.has(secondKey) || values.has(revokedKey)) return 0
+        values.set(firstKey, value)
+        return 1
+      }
       if (args.length === 0) {
-        generations.set(generationKey, (generations.get(generationKey) ?? 0) + 1)
-        values.delete(valueKey)
+        generations.set(firstKey, (generations.get(firstKey) ?? 0) + 1)
+        values.delete(secondKey)
         return 1
       }
       const [expectedGeneration, value] = args
-      if ((generations.get(generationKey) ?? 0).toString() !== expectedGeneration) return 0
-      values.set(valueKey, value)
+      if ((generations.get(firstKey) ?? 0).toString() !== expectedGeneration) return 0
+      values.set(secondKey, value)
       return 1
     },
   }
@@ -81,6 +95,10 @@ function fakeSocket() {
 const spanExporter = new InMemorySpanExporter()
 
 describe('BoxliteWsProxyService', () => {
+  beforeEach(() => {
+    organizationAccessLocalCache.clear()
+  })
+
   beforeAll(() => {
     trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] }))
     context.setGlobalContextManager(new AsyncLocalStorageContextManager())

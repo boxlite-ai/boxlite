@@ -836,6 +836,7 @@ export class BoxliteProxyController {
       throw error
     }
 
+    let resume = Promise.resolve()
     if (policy.autoResume && box.autoResume) {
       if (fromExecSnapshot) {
         // The snapshot is re-validated on read (org, runner, STARTED/STARTED,
@@ -844,11 +845,14 @@ export class BoxliteProxyController {
         // applies; the admission check already ran above.
         this.organizationService.assertOrganizationIsNotSuspended(authContext.organization)
       } else {
-        await this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+        resume = this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
       }
     }
 
-    const runner = await this.runnerService.findOne(box.runnerId)
+    const [resumeResult, runnerResult] = await Promise.allSettled([resume, this.runnerService.findOne(box.runnerId)])
+    if (resumeResult.status === 'rejected') throw resumeResult.reason
+    if (runnerResult.status === 'rejected') throw runnerResult.reason
+    const runner = runnerResult.value
     if (!runner) {
       throw new NotFoundException(`Runner for box ${boxId} not found`)
     }

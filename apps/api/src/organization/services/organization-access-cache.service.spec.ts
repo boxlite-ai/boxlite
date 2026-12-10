@@ -7,6 +7,7 @@ import {
   invalidateMembershipAccessCache,
   invalidateOrganizationAccessCache,
   OrganizationAccessCache,
+  organizationAccessLocalCache,
 } from './organization-access-cache.service'
 import { Organization } from '../entities/organization.entity'
 
@@ -44,7 +45,10 @@ class FakeRedis {
 }
 
 describe('OrganizationAccessCache', () => {
-  it('coalesces organization loads and returns independent objects with a 10-second TTL', async () => {
+  beforeEach(() => {
+    organizationAccessLocalCache.clear()
+  })
+  it('coalesces organization loads and returns independent objects with a 72-hour TTL', async () => {
     const redis = new FakeRedis()
     const cache = new OrganizationAccessCache(redis as any)
     let release!: (value: Record<string, unknown>) => void
@@ -60,7 +64,75 @@ describe('OrganizationAccessCache', () => {
     expect(left).toEqual(right)
     expect(left).not.toBe(right)
     expect(left).toBeInstanceOf(Organization)
-    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 10 })
+    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 72 * 60 * 60 })
+  })
+
+  it('serves a repeated organization read from the local layer without touching Redis', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest
+      .fn()
+      .mockResolvedValue(Object.assign(Object.create(Organization.prototype), { id: 'org-1', suspended: false }))
+    const getSpy = jest.spyOn(redis, 'get')
+
+    const first = await cache.getOrganization('org-1', loader as any)
+    const getCallsAfterLoad = getSpy.mock.calls.length
+    const second = await cache.getOrganization('org-1', loader as any)
+
+    expect(loader).toHaveBeenCalledTimes(1)
+    expect(second).toEqual(first)
+    expect(second).not.toBe(first)
+    expect(getSpy.mock.calls.length).toBe(getCallsAfterLoad)
+  })
+
+  it('promotes a shared hit into the local layer so later reads skip Redis', async () => {
+    const redis = new FakeRedis()
+    redis.values.set('organization:org-1', JSON.stringify({ id: 'org-1', suspended: false }))
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest.fn()
+    const getSpy = jest.spyOn(redis, 'get')
+
+    const first = await cache.getOrganization('org-1', loader as any)
+    expect(first).toBeInstanceOf(Organization)
+    expect(loader).not.toHaveBeenCalled()
+    const getCallsAfterSharedHit = getSpy.mock.calls.length
+
+    const second = await cache.getOrganization('org-1', loader as any)
+
+    expect(second).toEqual(first)
+    expect(second).not.toBe(first)
+    expect(getSpy.mock.calls.length).toBe(getCallsAfterSharedHit)
+  })
+
+  it('does not fill the local layer when the shared write fails', async () => {
+    const redis = new FakeRedis()
+    redis.failWrites = true
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest
+      .fn()
+      .mockResolvedValue(Object.assign(Object.create(Organization.prototype), { id: 'org-1', suspended: false }))
+
+    await cache.getOrganization('org-1', loader as any)
+    await cache.getOrganization('org-1', loader as any)
+
+    expect(loader).toHaveBeenCalledTimes(2)
+  })
+
+  it('drops the local entry when the shared invalidation runs', async () => {
+    const redis = new FakeRedis()
+    redis.values.set('organization:org-1', JSON.stringify({ id: 'org-1', suspended: false }))
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest
+      .fn()
+      .mockResolvedValue(Object.assign(Object.create(Organization.prototype), { id: 'org-1', suspended: false }))
+
+    await cache.getOrganization('org-1', loader as any)
+    expect(loader).not.toHaveBeenCalled()
+
+    await invalidateOrganizationAccessCache(redis as any, 'org-1')
+    await cache.getOrganization('org-1', loader as any)
+
+    expect(loader).toHaveBeenCalledTimes(1)
   })
 
   it('does not write an old organization result after invalidation', async () => {
@@ -120,6 +192,10 @@ describe('OrganizationAccessCache', () => {
 })
 
 describe('OrganizationAccessCache degraded Redis', () => {
+  beforeEach(() => {
+    organizationAccessLocalCache.clear()
+  })
+
   const org = (id: string, suspended = false) => Object.assign(new Organization(), { id, suspended })
 
   it('falls back to the loader when a cache read fails and still returns the loaded value', async () => {

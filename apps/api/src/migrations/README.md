@@ -216,6 +216,15 @@ compensation by `creationAdmissionUpdatedAt`. Admission transitions update only 
 they do not overwrite lifecycle columns, but both writes can contend for the same Box row lock.
 Rollback drops the partial index, CHECK, and three columns.
 
+### API hot-path indexes
+
+Pre-deploy migration `1795737600000` builds Runner API-key and Job scheduling,
+stale-job, and resource-history indexes concurrently. The three-column Job
+scheduling and resource-history indexes replace their old two-column versions;
+the new prefixes serve the old predicates, so retaining both would only add write
+amplification. Rollback recreates the original two-column indexes before dropping
+the replacements. All builds and drops require a nontransactional migration run.
+
 ## Member Scopes and Invitation Retries
 
 The historical tenant-scope migration remains in the chain. The Admin migration

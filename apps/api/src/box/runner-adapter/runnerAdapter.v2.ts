@@ -239,7 +239,14 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     box: Box,
     payload: Record<string, any>,
     direct: boolean,
+    fenceCommittedSnapshot: boolean,
   ): Promise<Job> {
+    if (fenceCommittedSnapshot) {
+      return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload, {
+        ...(direct ? { direct: true } : {}),
+        boxSnapshot: box,
+      })
+    }
     if (direct) {
       return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload, {
         direct: true,
@@ -443,6 +450,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     image: string,
     metadata?: { [key: string]: string },
     nestedVirtualization = false,
+    fenceCommittedSnapshot = false,
   ): Promise<StartBoxResponse | undefined> {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
@@ -504,7 +512,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
           },
           manager,
         )
-        return this.createCreateBoxJob(manager, box, { ...payload, secretCredential }, direct)
+        return this.createCreateBoxJob(manager, box, { ...payload, secretCredential }, direct, fenceCommittedSnapshot)
       })
       if (direct) {
         await this.dispatchDirectCreate(job)
@@ -512,7 +520,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         await this.jobService.notifyRunner(job.runnerId, job.id)
       }
     } else {
-      const job = await this.createCreateBoxJob(null, box, payload, direct)
+      const job = await this.createCreateBoxJob(null, box, payload, direct, fenceCommittedSnapshot)
       if (direct) await this.dispatchDirectCreate(job)
     }
 
@@ -546,8 +554,14 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     this.logger.debug(`Created STOP_BOX job for box ${boxId} on runner ${this.runner.id}`)
   }
 
-  async destroyBox(boxId: string): Promise<void> {
-    await this.jobService.createJob(null, JobType.DESTROY_BOX, this.runner.id, ResourceType.BOX, boxId)
+  async destroyBox(boxId: string, boxSnapshot?: Box): Promise<void> {
+    if (boxSnapshot) {
+      await this.jobService.createJob(null, JobType.DESTROY_BOX, this.runner.id, ResourceType.BOX, boxId, undefined, {
+        boxSnapshot,
+      })
+    } else {
+      await this.jobService.createJob(null, JobType.DESTROY_BOX, this.runner.id, ResourceType.BOX, boxId)
+    }
 
     this.logger.debug(`Created DESTROY_BOX job for box ${boxId} on runner ${this.runner.id}`)
   }

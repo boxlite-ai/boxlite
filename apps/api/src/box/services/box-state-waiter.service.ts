@@ -20,6 +20,11 @@ import { context } from '@opentelemetry/api'
 
 type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
 
+// Grace period before the post-subscribe fresh PG read. Events normally settle
+// the wait well inside it, so the fresh read only fires for stale caches or
+// genuinely long transitions.
+const FRESH_STATE_READ_FALLBACK_DELAY_MS = 2_000
+
 @Injectable()
 export class BoxStateWaiterService implements OnModuleDestroy {
   private readonly logger = new Logger(BoxStateWaiterService.name)
@@ -100,12 +105,14 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     return new Promise<BoxDto>((resolve, reject) => {
       let finished = false
       let timeout: NodeJS.Timeout
+      let freshReadTimer: NodeJS.Timeout | undefined
 
       const cleanup = () => {
         const callbacks = this.callbacks.get(boxId)
         callbacks?.delete(handleStateUpdated)
         if (callbacks?.size === 0) this.callbacks.delete(boxId)
         clearTimeout(timeout)
+        clearTimeout(freshReadTimer)
         signal?.removeEventListener('abort', abort)
       }
       const finish = async (eventBox: BoxStateUpdatedEvent['box']) => {
@@ -153,13 +160,39 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         return
       }
 
-      // Re-read after subscribing so an event between the first read and
-      // registration cannot leave this waiter sleeping until timeout.
+      // Re-read from the cache after subscribing so an event between the first
+      // read and registration cannot leave this waiter sleeping until timeout.
+      // A stale cache entry can survive that race, so one fresh PG read runs
+      // only after a short grace period: the optimistic path ends by event
+      // without this query, and the stale-cache path trades at most the grace
+      // period of extra latency for skipping the query in the common case.
       this.boxService
-        .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+        .findOneByIdOrName(boxId, organizationId)
         .then((box) => {
+          if (finished) return
           if (box.state === targetState) return finish(box)
           this.assertNotFailed(box.id, box.state, box.errorReason)
+          freshReadTimer = setTimeout(() => {
+            if (finished) return
+            this.boxService
+              .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+              .then((fresh) => {
+                if (finished) return
+                if (fresh.state === targetState) return finish(fresh)
+                this.assertNotFailed(fresh.id, fresh.state, fresh.errorReason)
+              })
+              .catch((error) => {
+                // A failed box the fresh read uncovered is exactly what this
+                // read exists to surface, so it fails the wait; only a read
+                // error is warn-only, because the event subscription and the
+                // timeout still bound the wait.
+                if (error instanceof BoxReadinessError || error instanceof BadRequestException) {
+                  fail(error)
+                  return
+                }
+                this.logger.warn(`Fresh state read for box ${boxId} failed: ${error}`)
+              })
+          }, FRESH_STATE_READ_FALLBACK_DELAY_MS)
         })
         .catch(fail)
 

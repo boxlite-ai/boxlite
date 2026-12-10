@@ -6,12 +6,12 @@
 import { Logger } from '@nestjs/common'
 import Redis from 'ioredis'
 import { Singleflight } from '../../common/utils/singleflight.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationUser } from '../entities/organization-user.entity'
 
-// Shares the `organization:<id>` key with OrganizationAccessGuard's inline cache,
-// so the TTL matches its window: whichever writer lands last sets the expiry.
-const ORGANIZATION_CACHE_TTL_SECONDS = 10
+const ORGANIZATION_CACHE_TTL_SECONDS = 72 * 60 * 60
+const ORGANIZATION_LOCAL_TTL_MS = 60_000
 const MEMBERSHIP_CACHE_TTL_SECONDS = 10
 const logger = new Logger('OrganizationAccessCache')
 
@@ -49,6 +49,12 @@ export type OrganizationMembershipReference = {
 // being served from the canonical entry. Every reader and writer of
 // `organization:<id>` goes through here.
 const PG_UUID = /^(?:\{[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}\}|[0-9a-f]{4}(?:-?[0-9a-f]{4}){7})$/
+
+// Module-level so the invalidation helpers below can retire the writing
+// instance's entry alongside the shared one. Local hits avoid Redis; shared
+// invalidation is not broadcast, so another instance may serve an organization
+// snapshot for up to 60 seconds. Exported for test isolation only.
+export const organizationAccessLocalCache = new TtlLruCache<string, string>(1_000, ORGANIZATION_LOCAL_TTL_MS)
 export function canonicalOrganizationId(organizationId: string): string {
   const spelled = organizationId.toLowerCase()
   if (!PG_UUID.test(spelled)) return spelled
@@ -76,7 +82,9 @@ async function invalidate(redis: Redis, cacheKey: string): Promise<void> {
 }
 
 export async function invalidateOrganizationAccessCache(redis: Redis, organizationId: string): Promise<void> {
-  await invalidate(redis, `organization:${canonicalOrganizationId(organizationId)}`)
+  const cacheKey = `organization:${canonicalOrganizationId(organizationId)}`
+  organizationAccessLocalCache.delete(cacheKey)
+  await invalidate(redis, cacheKey)
 }
 
 export async function invalidateMembershipAccessCache(
@@ -122,6 +130,7 @@ export class OrganizationAccessCache {
         }
         return organization
       },
+      organizationAccessLocalCache,
     )
   }
 
@@ -147,28 +156,44 @@ export class OrganizationAccessCache {
     ttlSeconds: number,
     loader: () => Promise<T | null>,
     parse: (raw: string) => T,
+    localCache?: TtlLruCache<string, string>,
   ): Promise<T | null> {
+    const local = localCache?.get(cacheKey)
+    if (local !== undefined) {
+      try {
+        return parse(local)
+      } catch {
+        localCache?.delete(cacheKey)
+      }
+    }
+
     // Redis is an accelerator here: a read or write that fails falls back to the
     // loader or the loaded value instead of turning a transient cache error into
     // a denied request.
     const cached = await this.readEntry(cacheKey)
     if (cached !== null) {
       try {
-        return parse(cached)
+        const parsed = parse(cached)
+        localCache?.set(cacheKey, cached)
+        return parsed
       } catch (error) {
         logger.warn(`Discarding unreadable cache entry ${cacheKey}: ${error}`)
       }
     }
 
     const generation = (await this.readGeneration(generationKey(cacheKey))) ?? '0'
-    const serialized = await this.singleflight.run<string | null>(`${cacheKey}:generation:${generation}`, async () => {
-      const value = await loader()
-      if (!value) return null
-      const raw = JSON.stringify(value)
-      await this.writeEntry(cacheKey, generation, raw, ttlSeconds)
-      return raw
-    })
-    return serialized === null ? null : parse(serialized)
+    const result = await this.singleflight.run<{ raw: string | null; cacheable: boolean }>(
+      `${cacheKey}:generation:${generation}`,
+      async () => {
+        const value = await loader()
+        if (!value) return { raw: null, cacheable: false }
+        const raw = JSON.stringify(value)
+        const cacheable = await this.writeEntry(cacheKey, generation, raw, ttlSeconds)
+        return { raw, cacheable }
+      },
+    )
+    if (result.raw !== null && result.cacheable) localCache?.set(cacheKey, result.raw)
+    return result.raw === null ? null : parse(result.raw)
   }
 
   private async readEntry(cacheKey: string): Promise<string | null> {
@@ -191,11 +216,21 @@ export class OrganizationAccessCache {
     }
   }
 
-  private async writeEntry(cacheKey: string, generation: string, raw: string, ttlSeconds: number): Promise<void> {
+  private async writeEntry(cacheKey: string, generation: string, raw: string, ttlSeconds: number): Promise<boolean> {
     try {
-      await this.redis.eval(SET_IF_GENERATION, 2, generationKey(cacheKey), cacheKey, generation, raw, ttlSeconds)
+      const stored = await this.redis.eval(
+        SET_IF_GENERATION,
+        2,
+        generationKey(cacheKey),
+        cacheKey,
+        generation,
+        raw,
+        ttlSeconds,
+      )
+      return stored === 1
     } catch (error) {
       logger.warn(`Could not fill ${cacheKey} in Redis; serving the loaded value: ${error}`)
+      return false
     }
   }
 }

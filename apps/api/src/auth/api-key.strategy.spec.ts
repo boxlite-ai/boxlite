@@ -25,6 +25,7 @@ function createStrategy() {
   const redis = {
     get: jest.fn().mockResolvedValue(null),
     setex: jest.fn(),
+    eval: jest.fn().mockResolvedValue(1),
   }
   const apiKeyService = {
     getApiKeyByValue: jest.fn().mockRejectedValue(new Error('not found')),
@@ -86,8 +87,10 @@ describe('ApiKeyStrategy', () => {
 
     // The unchanged invalidation key is also used by old API and identity-link instances.
     cache.delete(key)
-    await expect(strategy.validate('cached-key')).resolves.toBeNull()
-    expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('cached-key')
+    const fresh = createStrategy()
+    fresh.mocks.redis.get.mockImplementation(async (name: string) => cache.get(name) ?? null)
+    await expect(fresh.strategy.validate('cached-key')).resolves.toBeNull()
+    expect(fresh.mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('cached-key')
   })
 
   it('caches runner authentication before the user API-key lookup', async () => {
@@ -319,5 +322,98 @@ describe('ApiKeyStrategy', () => {
     await expect(strategy.validate('not-the-billing-secret')).resolves.toBeNull()
 
     expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('not-the-billing-secret')
+  })
+
+  it('serves the full principal from local and shared caches without API-key or User loaders', async () => {
+    const { strategy, mocks } = createStrategy()
+    const keyHash = generateApiKeyHash('principal-key')
+    const cached = JSON.stringify({
+      apiKey: {
+        userId: 'owner',
+        organizationId: 'org-1',
+        name: 'key',
+        permissions: ['write:boxes'],
+        expiresAt: null,
+      },
+      user: { userId: 'owner', role: 'user', email: 'owner@example.com' },
+    })
+    mocks.redis.get.mockImplementation(async (key: string) => (key === `api-key:validation:${keyHash}` ? cached : null))
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      await expect(strategy.validate('principal-key')).resolves.toMatchObject({
+        userId: 'owner',
+        organizationId: 'org-1',
+      })
+      await strategy.validate('principal-key')
+      expect(mocks.redis.get).toHaveBeenCalledTimes(1)
+
+      now.mockReturnValue(61_000)
+      await strategy.validate('principal-key')
+      expect(mocks.redis.get).toHaveBeenCalledTimes(2)
+      expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+      expect(mocks.userService.findOne).not.toHaveBeenCalled()
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('caps the shared validation TTL at the API key expiry', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.configService.get.mockImplementation((key: string) =>
+      key === 'apiKey.validationCacheTtlSeconds' ? 10_800 : undefined,
+    )
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'owner',
+      name: 'user-key',
+      expiresAt: new Date(Date.now() + 60_000),
+    })
+
+    await strategy.findApiKey('user-key')
+
+    const ttlMs = mocks.redis.eval.mock.calls[0][6] as number
+    expect(ttlMs).toBeGreaterThan(50_000)
+    expect(ttlMs).toBeLessThanOrEqual(55_000)
+  })
+
+  it('does not fill validation cache for a deleted organization', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.redis.eval.mockResolvedValue(0)
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'deleted-org',
+      userId: 'owner',
+      name: 'user-key',
+      expiresAt: null,
+    })
+
+    await expect(strategy.findApiKey('user-key')).rejects.toThrow('no longer active')
+  })
+
+  it('guards the cache fill with the per-key revocation tombstone', async () => {
+    const { strategy, mocks } = createStrategy()
+    const keyHash = generateApiKeyHash('user-key')
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'owner',
+      name: 'user-key',
+      expiresAt: null,
+    })
+
+    await strategy.findApiKey('user-key')
+
+    const [, keyCount, validationKey, orgBlockedKey, revokedKey] = mocks.redis.eval.mock.calls[0]
+    expect(keyCount).toBe(3)
+    expect(validationKey).toBe(`api-key:validation:${keyHash}`)
+    expect(orgBlockedKey).toBe('api-key:org-blocked:org-1')
+    expect(revokedKey).toBe(`api-key:revoked:${keyHash}`)
+  })
+
+  it('keeps a database-validated key available when the Redis cache fill fails', async () => {
+    const { strategy, mocks } = createStrategy()
+    const apiKey = { organizationId: 'org-1', userId: 'owner', name: 'user-key', expiresAt: null }
+    mocks.redis.eval.mockRejectedValue(new Error('Redis unavailable'))
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue(apiKey)
+
+    await expect(strategy.findApiKey('user-key')).resolves.toBe(apiKey)
   })
 })

@@ -1883,10 +1883,14 @@ export class BoxService {
     recoverable = false,
     errorReason?: string,
     reportedImage?: ReportedImage,
+    snapshot?: Box,
   ): Promise<void> {
-    const box = await this.boxRepository.findOne({
-      where: { id: boxId },
-    })
+    if (snapshot && snapshot.id !== boxId) throw new NotFoundException(`Box with ID ${boxId} not found`)
+    const box =
+      snapshot ??
+      (await this.boxRepository.findOne({
+        where: { id: boxId },
+      }))
 
     if (!box) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)

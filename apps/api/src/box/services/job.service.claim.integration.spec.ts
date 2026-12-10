@@ -8,6 +8,10 @@ import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Box } from '../entities/box.entity'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxState } from '../enums/box-state.enum'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { Job } from '../entities/job.entity'
@@ -19,6 +23,7 @@ const firstJobId = '00000000-0000-4000-8000-000000000001'
 const secondJobId = '00000000-0000-4000-8000-000000000002'
 const rejectedJobId = '00000000-0000-4000-8000-000000000003'
 const rejectConstraint = 'reject_one_in_progress_job'
+const fenceRunnerId = '00000000-0000-4000-8000-0000000000ee'
 
 function claimPendingJobs(service: JobService, runnerId: string, limit: number, declaredCapabilities?: string[]) {
   return (service as any).claimPendingJobs(runnerId, limit, declaredCapabilities) as Promise<
@@ -67,7 +72,7 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
     await dataSource.synchronize()
     repository = dataSource.getRepository(Job)
     boxRepository = dataSource.getRepository(Box)
-    service = new JobService(repository, boxRepository, {} as any, {} as any)
+    service = new JobService(repository, boxRepository, { lpush: jest.fn().mockResolvedValue(1) } as any, {} as any)
   })
 
   afterAll(async () => {
@@ -91,6 +96,21 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
   afterEach(async () => {
     await dataSource.query(`ALTER TABLE "${schemaName}"."job" DROP CONSTRAINT IF EXISTS "${rejectConstraint}"`)
   })
+
+  async function committedBox(name: string, overrides: Partial<Box> = {}): Promise<Box> {
+    const box = new Box('us', name)
+    box.id = randomUUID().replaceAll('-', '').slice(0, 12)
+    box.organizationId = '00000000-0000-4000-8000-0000000000ff'
+    box.runnerId = fenceRunnerId
+    box.osUser = 'boxlite'
+    box.state = BoxState.UNKNOWN
+    box.desiredState = BoxDesiredState.STARTED
+    box.pending = true
+    box.creationAdmission = BoxCreationAdmission.ADMITTED
+    Object.assign(box, overrides)
+    await boxRepository.insert(box)
+    return boxRepository.findOneByOrFail({ id: box.id })
+  }
 
   it('claims a persisted job without reconstructing the returned database row', async () => {
     const createdAt = new Date('2026-08-10T10:00:00.000Z')
@@ -145,5 +165,74 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
       order: { createdAt: 'ASC' },
     })
     expect(selected.map((job) => job.status)).toEqual([JobStatus.PENDING, JobStatus.PENDING])
+  })
+
+  it.each([false, true])('inserts a direct=%s CREATE_BOX job at a microsecond committed snapshot', async (direct) => {
+    const box = await committedBox(`fenced-${direct}`)
+    await dataSource.query(`UPDATE box SET "updatedAt" = '2026-08-10 10:00:00.123456+00' WHERE id = $1`, [box.id])
+    const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+    expect(snapshot.updatedAt.toISOString()).toBe('2026-08-10T10:00:00.123Z')
+
+    const job = await service.createJob(null, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+      direct,
+      boxSnapshot: snapshot,
+    })
+
+    expect(job.id).toBeDefined()
+    expect(job.status).toBe(direct ? JobStatus.IN_PROGRESS : JobStatus.PENDING)
+    expect(await repository.findOneByOrFail({ id: job.id })).toMatchObject({
+      directDispatching: direct,
+      status: direct ? JobStatus.IN_PROGRESS : JobStatus.PENDING,
+    })
+  })
+
+  it('fences a DESTROY_BOX job with the same committed Box snapshot', async () => {
+    const box = await committedBox('fenced-destroy', {
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.DESTROYED,
+    })
+    const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+
+    const job = await service.createJob(null, JobType.DESTROY_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+      boxSnapshot: snapshot,
+    })
+
+    expect(await repository.findOneByOrFail({ id: job.id })).toMatchObject({
+      type: JobType.DESTROY_BOX,
+      status: JobStatus.PENDING,
+    })
+  })
+
+  it('rejects a newer Box version even when the lifecycle fields still match', async () => {
+    const box = await committedBox('fenced-version')
+    await dataSource.query(`UPDATE box SET "updatedAt" = '2026-08-10 10:00:00.123456+00' WHERE id = $1`, [box.id])
+    const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+    await dataSource.query(`UPDATE box SET "updatedAt" = '2026-08-10 10:00:00.124456+00' WHERE id = $1`, [box.id])
+
+    await expect(
+      service.createJob(null, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+        direct: true,
+        boxSnapshot: snapshot,
+      }),
+    ).rejects.toBeInstanceOf(BoxConflictError)
+
+    expect(await repository.count()).toBe(0)
+  })
+
+  it('rejects a superseded snapshot and rolls back the enclosing transaction', async () => {
+    const box = await committedBox('fenced-stale')
+    const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+    await boxRepository.update(box.id, { state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED })
+
+    await expect(
+      dataSource.transaction(async (manager) => {
+        await service.createJob(manager, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+          direct: true,
+          boxSnapshot: snapshot,
+        })
+      }),
+    ).rejects.toBeInstanceOf(BoxConflictError)
+
+    expect(await repository.count()).toBe(0)
   })
 })

@@ -3,6 +3,7 @@ describe('speculative create optimization defaults', () => {
     'BOX_CREATION_QUOTA_REDIS_ENABLED',
     'BOX_CREATION_SPECULATIVE_CREATE_ENABLED',
     'BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT',
+    'API_KEY_VALIDATION_CACHE_TTL_SECONDS',
   ] as const
   const original = new Map(names.map((name) => [name, process.env[name]]))
 
@@ -27,6 +28,7 @@ describe('speculative create optimization defaults', () => {
     expect(config.boxCreationQuota.redisEnabled).toBe(false)
     expect(config.boxCreationSpeculativeCreate.enabled).toBe(false)
     expect(config.boxCreationSpeculativeCreate.inflightLimit).toBe(100)
+    expect(config.apiKey.validationCacheTtlSeconds).toBe(10_800)
   })
 
   it('allows the optimization and its resource bound to be explicitly enabled', () => {

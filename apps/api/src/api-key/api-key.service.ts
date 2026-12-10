@@ -18,11 +18,16 @@ import { TransactionalEvent } from '../common/events/transactional.event'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import {
+  apiKeyRevokedCacheKey,
   apiKeyValidationCacheKey,
   extractKeyDisplayPrefix,
   generateApiKeyHash,
   generateApiKeyValue,
 } from '../common/utils/api-key'
+
+// Matches the org-block tombstone window: long enough to cover any validation
+// entry TTL, short enough that a recreated key starts clean.
+const API_KEY_REVOKED_TTL_MS = 7 * 24 * 60 * 60 * 1000
 import { TypedConfigService } from '../config/typed-config.service'
 import { randomUUID } from 'crypto'
 import { Context } from '../common/context/context'
@@ -229,8 +234,14 @@ export class ApiKeyService {
     await this.invalidateApiKeyCache(apiKey.keyHash)
   }
 
+  // Tombstones first, then drops the validation entry: a request that read the
+  // key from PostgreSQL just before a delete committed cannot refill the entry
+  // afterwards, because its fill now meets the tombstone in the Lua guard and
+  // is rejected instead of caching the revoked answer for the full TTL.
   private async invalidateApiKeyCache(keyHash: string): Promise<void> {
     try {
+      const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
+      await this.redis.set(tombstoneKey, '1', 'PX', API_KEY_REVOKED_TTL_MS)
       const cacheKey = apiKeyValidationCacheKey(keyHash)
       await this.redis.del(cacheKey)
       this.logger.debug(`Invalidated cache for API key: ${cacheKey}`)

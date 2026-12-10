@@ -137,3 +137,28 @@ describe('ApiKeyService last-used pre-throttle', () => {
     expect(repository.update).not.toHaveBeenCalled()
   })
 })
+
+describe('ApiKeyService revocation cache invalidation', () => {
+  it('tombstones a deleted key before dropping its validation entry', async () => {
+    const ops: string[] = []
+    const apiKey = { id: 'key-1', keyHash: 'hash-1', organizationId: 'org-1', userId: 'user-1', name: 'key' }
+    const manager = { remove: jest.fn().mockResolvedValue(undefined) }
+    const repository = { findOne: jest.fn().mockResolvedValue(apiKey), manager }
+    const redis = {
+      set: jest.fn(async (key: string) => {
+        ops.push(`set:${key}`)
+        return 'OK'
+      }),
+      del: jest.fn(async (key: string) => {
+        ops.push(`del:${key}`)
+        return 1
+      }),
+    }
+    const service = new ApiKeyService(repository as never, {} as never, redis as never, {} as never)
+
+    await service.deleteApiKey('org-1', 'user-1', 'key')
+
+    expect(manager.remove).toHaveBeenCalledWith(apiKey)
+    expect(ops).toEqual(['set:api-key:revoked:hash-1', 'del:api-key:validation:hash-1'])
+  })
+})
