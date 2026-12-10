@@ -527,13 +527,21 @@ use `ExportOptions::full()` to request a full checkpoint. Local full export
 requires a running box and reconnects to a detached VM if needed. It does not
 start an inactive box. The current VMM checkpoint hook is a placeholder and
 returns `Unsupported`. REST export also returns `Unsupported` for full
-checkpoints without sending a request. Import rejects v8 archives and manifests
-carrying memory checkpoint metadata with `Unsupported` as soon as it reads the
-manifest; disk-only archives remain supported through v7.
+checkpoints without sending a request.
+
+`ArchiveManifest` is the disk-only manifest type (it does not carry a
+`memory_checkpoint` field). `FullCheckpointManifest`
+(`FullCheckpointManifest::FORMAT_VERSION = 1`) and `MemoryCheckpointMetadata`
+are separate types for full memory checkpoint manifests; all three are
+exported at the crate root. Disk-only import rejects `format: "full"`
+manifests, as well as legacy draft `version: 8` or legacy manifests with
+non-null `memory_checkpoint`, with `Unsupported` during preflight (`format:
+"disk"` manifests with any `memory_checkpoint`, including `null`, are rejected
+as invalid format); disk-only archives are supported through v7. See
+[Box archive formats](../../concepts/storage.md#box-archive-formats).
 
 Rust source migration: replace `ExportOptions {}` with `ExportOptions::default()`
-for disk-only export. If you construct a disk-only `ArchiveManifest` directly,
-set `memory_checkpoint: None`.
+for disk-only export.
 
 #### ExecutionsHandle
 

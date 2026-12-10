@@ -99,6 +99,61 @@ disk still uses it. A clone being registered or an incomplete disk check leaves
 the base in place. If the batch fails before any clone registers, the base can
 remain on disk.
 
+## Box archive formats
+
+BoxLite exports boxes as `.boxlite` archives using zstd-compressed tar (with
+v1 plain tar compatibility). The first archive member must be a regular file
+named `manifest.json` (read and write limit: `1 MiB`). Import preflights the
+manifest before creating a temporary extraction directory and rejects duplicate
+`manifest.json` entries, non-file members, and path traversal.
+
+BoxLite separates disk-only archives and full memory checkpoint archives into
+two independent formats and version namespaces:
+
+1. **Disk-only archives** (`LiteBox::export(ExportOptions::default(), ...)` and disk checkpoints):
+   - Versions `1`–`7` use a top-level integer `"version": 1..=7`. Export
+     automatically selects the minimum version required by the box configuration
+     (`3`–`7`).
+
+     | Version | Key format / feature |
+     |---------|----------------------|
+     | `1` | Plain tar archive |
+     | `2` | Zstd-compressed tar with SHA-256 disk checksum |
+     | `3` | `box_options` in manifest |
+     | `4` | Capability policy |
+     | `5` | Published ports |
+     | `6` | Fractional CPUs |
+     | `7` | Managed/typed mounts |
+
+   - Future disk-only versions (`>= 8`, such as planned `max_memory_mib`
+     support) use `"format": "disk"` and `"format_version": <n>` without
+     top-level `"version"` or `"memory_checkpoint"`, so older importers fail
+     closed due to the missing required `"version"` field and disk-only
+     evolution stays decoupled from full memory checkpoints. Any
+     `"memory_checkpoint"` field on a `"format": "disk"` manifest (including
+     `null`) is rejected as a format error. The current build supports
+     disk-only archives through version `7`.
+
+2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
+   - Use `"format": "full"` and `"format_version": 1`
+     (`FullCheckpointManifest::FORMAT_VERSION = 1`), omit top-level `"version"`
+     and `"guest_disk_checksum"`, and require
+     `"memory_checkpoint": { "memory_size_bytes": ... }` and `"box_options"`.
+   - The current local VMM backend does not enable full checkpoint export or
+     import. The disk-only importer rejects `"format": "full"` manifests—as
+     well as legacy draft bare `"version": 8` manifests or legacy
+     `version`-based manifests carrying a non-null `"memory_checkpoint"`—with
+     `Unsupported` during preflight (`"format": "disk"` manifests with any
+     `"memory_checkpoint"`, including `null`, are rejected as a format error).
+
+**Fail-closed rejection rules:**
+
+| Condition | Behavior |
+|-----------|----------|
+| Unknown or out-of-range version / `format_version` | Rejected during manifest preflight |
+| Mixed, partial, duplicate, or `null` discriminator fields (`format`, `format_version`, `version`) | Rejected during manifest parse/preflight |
+| Cross-format input (feeding a `"full"` archive to disk-only import or a disk-only archive to `FullCheckpointManifest`) | Rejected during manifest preflight |
+
 ## File copy conflicts
 
 With `CopyOptions::no_overwrite()`, local copies add new files into existing

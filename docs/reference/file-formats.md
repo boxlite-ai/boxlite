@@ -109,6 +109,13 @@ BoxLite caches OCI images under `~/.boxlite/images/` at the layer level, so imag
 layers store them once. Missing layers, manifests, and configs are downloaded again on the next
 pull.
 
+## Box archives
+
+BoxLite exports boxes as `.boxlite` files (zstd-compressed tar, or plain tar for
+v1) with `manifest.json` as the first archive member. Disk-only archives and
+full memory checkpoint archives use separate manifest formats and version
+namespaces; see [Box archive formats](../concepts/storage.md#box-archive-formats).
+
 ## SQLite database
 
 BoxLite keeps box configuration and state (`box_config`, `box_state`), the image index
