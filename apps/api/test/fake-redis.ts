@@ -63,6 +63,20 @@ export class FakeRedis {
       this.values.set(generationKey, payload)
       return 1
     }
+    if (numKeys === 5) {
+      // SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE: KEYS [validation v2,
+      // orgBlocked, revoked, userChanged, legacy], ARGV [wrappedPayload, ttlMs,
+      // flatPayload]. Mirrors the production guard order and the dual write
+      // (wrapped v2 entry plus flat legacy entry), returning the same codes:
+      // 0 while a tombstone exists, 2 when the user-changed marker skips only
+      // the refill, 1 on a successful fill.
+      const [revokedKey, userChangedKey, legacyKey, wrappedPayload, , flatPayload] = args
+      if (this.values.has(valueKey) || this.values.has(revokedKey)) return 0
+      if (this.values.has(userChangedKey)) return 2
+      this.values.set(generationKey, wrappedPayload)
+      if (legacyKey) this.values.set(legacyKey, flatPayload)
+      return 1
+    }
     const [expected, value] = args
     if ((this.generations.get(generationKey) ?? 0).toString() !== expected) return 0
     this.values.set(valueKey, value)
