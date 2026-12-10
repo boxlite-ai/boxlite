@@ -16,17 +16,17 @@ use crate::virtio::{
 };
 use backend::{Backend, FIRST_HOST_PORT, MAX_CONNECTIONS, MAX_PENDING, Mappings, ResetKey};
 use buffer::Buffer;
-use packet::{HEADER_LEN, HOST_CID, Header, Packet, RST};
+use packet::{HEADER_LEN, HOST_CID, Header, Packet, RECEIVE, REQUEST, RST, SEND, SHUTDOWN};
 use serde::{Deserialize, Serialize};
 use source::Reschedule;
 use std::{
     collections::{HashSet, VecDeque},
-    io,
+    io::{self, Read},
     os::unix::{fs::MetadataExt, net::UnixListener},
     path::PathBuf,
     sync::Arc,
 };
-use virtio_queue::{QueueState, Reader};
+use virtio_queue::{Queue, QueueOwnedT, QueueState, Reader};
 
 const RX: usize = 0;
 const TX: usize = 1;
@@ -259,7 +259,8 @@ impl VirtioDevice for Vsock {
 
     /// Saves the queue cursors with the prefetched RX chains recorded as never
     /// taken, plus every flow a restored backend must reset. Guest TX packets
-    /// still waiting for host capacity are in flight, so they refuse the save.
+    /// waiting for host capacity refuse the save, as does unconsumed teardown
+    /// or reuse of a port where a synthetic reset could hit a replacement.
     fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
         let Some(active) = self.active.as_ref() else {
             return Err(SnapshotError::InvalidState("vsock device is not active"));
@@ -281,6 +282,7 @@ impl VirtioDevice for Vsock {
         let Ok(states): Result<[QueueState; 3], _> = states.try_into() else {
             return Err(SnapshotError::InvalidState("vsock queue count mismatch"));
         };
+        active.check_snapshot_tx(states[TX], &resets)?;
         let snap = VsockSnapshot {
             cid: self.cid,
             ports_start: active.backend.ports_start(),
@@ -344,6 +346,15 @@ impl VirtioDevice for Vsock {
         if snap.queues.iter().any(|queue| !queue.ready) {
             return Err(DeviceError::NeedsReset("vsock snapshot queue is not ready"));
         }
+        if snap
+            .queues
+            .iter()
+            .any(|queue| queue.next_avail != queue.next_used)
+        {
+            return Err(DeviceError::NeedsReset(
+                "vsock snapshot queue indices diverge",
+            ));
+        }
         let states = snap.queues.map(QueueState::from);
         let queues = VirtQueues::restore(
             &states,
@@ -382,6 +393,48 @@ impl VirtioDevice for Vsock {
 }
 
 impl Active {
+    fn check_snapshot_tx(
+        &self,
+        state: QueueState,
+        resets: &[ResetKey],
+    ) -> Result<(), SnapshotError> {
+        if resets.is_empty() {
+            return Ok(());
+        }
+
+        // Inspect the published TX headers using a private cursor. The source
+        // keeps its descriptors and can process them normally on resume.
+        let bad_tx = SnapshotError::Device(bad_queue());
+        let mut queue = Queue::try_from(state).map_err(|_| bad_tx.clone())?;
+        let snapshot = vm_memory::GuestAddressSpace::memory(&self.ctx.memory);
+        let memory: &crate::memory::GuestMemoryMmap = &snapshot;
+        for chain in queue.iter(memory).map_err(|_| bad_tx.clone())? {
+            let mut reader = Reader::new(memory, chain).map_err(|_| bad_tx.clone())?;
+            let mut bytes = [0; HEADER_LEN];
+            reader.read_exact(&mut bytes).map_err(|_| bad_tx.clone())?;
+            let header = Header::decode(&bytes);
+            if header.src_cid != self.backend.cid() || header.dst_cid != HOST_CID {
+                continue;
+            }
+            let teardown = header.op == RST
+                || (header.op == SHUTDOWN && header.flags & (RECEIVE | SEND) == (RECEIVE | SEND));
+            // A connecting socket can receive RST through the guest's bound
+            // port even if the new REQUEST names a different host port.
+            if (teardown || header.op == REQUEST)
+                && resets.iter().any(|key| {
+                    key.guest == header.src_port
+                        && key.socket_type == header.socket_type
+                        && (header.op == REQUEST || key.host == header.dst_port)
+                })
+            {
+                return Err(SnapshotError::InvalidState(
+                    "vsock guest TX conflicts with a snapshot reset",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn process(&mut self) -> Result<(), DeviceError> {
         self.collect_rx()?;
         // A restored backend first resets every inherited flow. Guest TX waits

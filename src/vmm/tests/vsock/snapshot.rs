@@ -176,6 +176,36 @@ fn save_refuses_pending_guest_tx() {
     );
 }
 
+#[test]
+fn save_refuses_unconsumed_guest_tx_reusing_a_reset_key() {
+    let temp = Temp::new();
+    let path = temp.path("connect");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let mut h = Harness::new(vec![PortMapping::Connect { port: 2696, path }]);
+    h.guest_connect(2696);
+
+    for op in [RST, REQUEST] {
+        submit(
+            &mut h,
+            &Packet {
+                header: guest(op, 7000, 2696),
+                payload: vec![],
+            },
+        );
+    }
+    assert_eq!(
+        h.device.save_state(),
+        Err(SnapshotError::InvalidState(
+            "vsock guest TX conflicts with a snapshot reset"
+        ))
+    );
+
+    h.tick();
+    assert_eq!(h.next(RESPONSE).header.dst_port, 7000);
+    assert!(h.packets.is_empty());
+    assert_eq!(h.tx.take(&h.memory).len(), 2);
+}
+
 /// Every envelope and identity fault is refused before the device activates.
 #[test]
 fn restore_rejects_bad_envelopes_and_identities() {
@@ -231,6 +261,11 @@ fn restore_rejects_bad_envelopes_and_identities() {
     let mut bad = snap.clone();
     bad.queues[2].ready = false;
     cases.push((with(&bad), "vsock snapshot queue is not ready"));
+    for index in 0..snap.queues.len() {
+        let mut bad = snap.clone();
+        bad.queues[index].next_avail = 1;
+        cases.push((with(&bad), "vsock snapshot queue indices diverge"));
+    }
 
     for (bad, expected_reason) in cases {
         let mut target = Vsock::new(3, vec![]).unwrap();
@@ -294,11 +329,15 @@ fn mmio_snapshot_round_trips_the_full_reset_backlog() {
         config.desc = queue.desc_table;
         config.avail = queue.avail_ring;
         config.used = queue.used_ring;
+        if index == RX {
+            queue.next_avail = u16::MAX;
+            queue.next_used = u16::MAX;
+        }
         memory
-            .write_obj(u16::MAX, GuestAddress(queue.avail_ring + 2))
+            .write_obj(queue.next_avail.to_le(), GuestAddress(queue.avail_ring + 2))
             .unwrap();
         memory
-            .write_obj(u16::MAX, GuestAddress(queue.used_ring + 2))
+            .write_obj(queue.next_used.to_le(), GuestAddress(queue.used_ring + 2))
             .unwrap();
     }
     device.payload = postcard::to_allocvec(&snap).unwrap();
@@ -322,6 +361,25 @@ fn mmio_snapshot_round_trips_the_full_reset_backlog() {
     let again: VsockSnapshot = postcard::from_bytes(&device_state.payload).unwrap();
     assert_eq!(again, snap);
     assert_eq!(postcard::to_allocvec(&again.resets[0]).unwrap().len(), 10);
+
+    target.rx = Driver {
+        base: snap.queues[RX].desc_table,
+        data: base + 0x40000,
+        avail: snap.queues[RX].next_avail,
+        used: snap.queues[RX].next_used,
+    };
+    for _ in 0..SIZE {
+        target.rx.submit(&memory, &[], true, HEADER_LEN);
+    }
+    target.workers.resume().unwrap();
+    for key in &snap.resets {
+        let header = target.next(RST).header;
+        assert_eq!(
+            (header.dst_port, header.src_port, header.socket_type),
+            (key.guest, key.host, key.socket_type)
+        );
+    }
+    assert_eq!(target.read(0x70), 15);
 
     // One identity more still fits the envelope, so the refusal comes from the
     // device's own count guard.
