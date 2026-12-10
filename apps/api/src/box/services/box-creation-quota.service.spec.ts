@@ -500,6 +500,58 @@ describe('BoxCreationQuotaService', () => {
     }
   })
 
+  /**
+   * The scheduled pass acquires each organization's lease without the
+   * per-eval deadline, and a connected-but-silent Redis never rejects the
+   * SET NX: without a bounded signal one stuck acquisition hangs the
+   * waitForCompletion cron forever. The deadline aborts the wait under the
+   * 60s lease TTL, the catch marks the organization dirty for the next pass,
+   * and the remaining organizations still reconcile instead of queueing
+   * behind the stuck one.
+   */
+  it('aborts a stuck scheduled acquisition and keeps the remaining organizations', async () => {
+    const { service, redis, locks, lease } = makeService()
+    ;(redis as any).scan = jest.fn().mockResolvedValue(['0', []])
+    const otherOrganizationId = '22222222-2222-4222-8222-222222222222'
+    // The first org's lease acquire hangs forever, exactly like a
+    // connected-but-silent Redis: the mock mirrors the provider's contract
+    // of rejecting when the caller's signal aborts.
+    locks.acquireLease.mockImplementation(
+      (key: string, _ttl: number, signal?: AbortSignal) =>
+        key.includes(organizationId)
+          ? new Promise<never>((_, reject) => {
+              signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+            })
+          : Promise.resolve(lease),
+    )
+    const reconcile = jest.spyOn(service, 'reconcileOrganization').mockResolvedValue()
+    const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+    // Replace the production deadline with a short real one: the same wiring
+    // (a firing timeout signal) is exercised without waiting 30s.
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    const deadline = jest.spyOn(AbortSignal, 'timeout').mockImplementation(() => realTimeout(25))
+    ;(service as any).dirtyOrganizations.add(organizationId)
+    ;(service as any).dirtyOrganizations.add(otherOrganizationId)
+    try {
+      await service.reconcileDirty()
+
+      expect(deadline).toHaveBeenCalledWith(30_000)
+      expect(locks.acquireLease).toHaveBeenCalledWith(
+        `box:quota:{${encodeURIComponent(organizationId)}}:reconcile`,
+        60,
+        expect.any(AbortSignal),
+      )
+      expect(reconcile).toHaveBeenCalledTimes(1)
+      expect(reconcile).toHaveBeenCalledWith(otherOrganizationId, expect.anything(), 'fence-1')
+      expect(lease.release).toHaveBeenCalled()
+      expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
+      expect((service as any).dirtyOrganizations.has(otherOrganizationId)).toBe(false)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Redis quota reconciliation failed'))
+    } finally {
+      deadline.mockRestore()
+    }
+  })
+
   it('does not release an active Box observed after the PG snapshot', async () => {
     const { service, redis, dataSource } = makeService()
     dataSource.getRepository.mockReturnValue({ find: jest.fn().mockResolvedValue([]) })

@@ -153,6 +153,12 @@ const RECONCILE_BATCH_SIZE = 200
 // the retryable unavailable error instead of holding creates forever.
 const REINITIALIZE_ATTEMPTS = 3
 const REINITIALIZE_POLL_MS = 250
+// The scheduled pass acquires each organization's reconcile lease outside
+// the per-eval deadline, and a connected-but-silent Redis never rejects the
+// SET NX: the wait is bounded under the 60s lease TTL so one stuck
+// acquisition cannot hang the waitForCompletion cron past its own deadline.
+// The cron's catch marks the organization dirty for the next pass.
+const RECONCILE_CRON_DEADLINE_MS = 30_000
 // The request-path evals (acquire, trackCommitted, release) and the
 // cold-organization repair they trigger must outlive no longer than this: a
 // connected-but-silent Redis never rejects its commands, and acquire sits on
@@ -301,7 +307,8 @@ export class BoxCreationQuotaService {
     }
     for (const organizationId of organizations) {
       try {
-        if (!(await this.reconcileShared(organizationId))) this.dirtyOrganizations.add(organizationId)
+        const signal = AbortSignal.timeout(RECONCILE_CRON_DEADLINE_MS)
+        if (!(await this.reconcileShared(organizationId, signal))) this.dirtyOrganizations.add(organizationId)
       } catch (error) {
         this.dirtyOrganizations.add(organizationId)
         this.logger.warn(`Redis quota reconciliation failed for ${organizationId}: ${this.errorMessage(error)}`)
