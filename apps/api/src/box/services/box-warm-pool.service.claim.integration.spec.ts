@@ -79,7 +79,9 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
         { emit: jest.fn() } as never,
         {
           invalidate: jest.fn(),
+          invalidateAndWait: jest.fn().mockResolvedValue(undefined),
           invalidateOrgId: jest.fn(),
+          invalidateAuthToken: jest.fn(),
         } as never,
       ),
       runners,

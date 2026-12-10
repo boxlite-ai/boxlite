@@ -55,7 +55,7 @@ import { BoxEvents } from '../constants/box-events.constants'
     repository = new BoxRepository(
       db,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
     )
     const qr = db.createQueryRunner()
     try {

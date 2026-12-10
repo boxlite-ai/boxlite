@@ -124,7 +124,7 @@ describeIfDatabase('BoxService runner assignment under concurrency (integration,
     boxRepository = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
     )
 
     // Real candidate selection: findAvailableRunners / getRandomAvailableRunner /
