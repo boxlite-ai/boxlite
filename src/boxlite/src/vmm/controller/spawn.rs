@@ -1089,7 +1089,6 @@ mod tests {
     #[test]
     fn write_config_stdin_async_live_child_does_not_block_tokio_and_uses_neutral_client_error() {
         use std::os::fd::FromRawFd;
-        use std::time::{Duration, Instant};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let box_id = "test-live-box";
@@ -1120,19 +1119,16 @@ mod tests {
             .expect("build current_thread runtime");
 
         let err = rt.block_on(async {
-            let start = Instant::now();
-            let timer = async {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                start.elapsed()
-            };
             let write =
                 spawner.write_config_stdin_async(&mut guard, broken_pipe, "{\"test\":true}");
-            let (write_result, timer_elapsed) = tokio::join!(write, timer);
+            tokio::pin!(write);
+            let first_poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx))).await;
             assert!(
-                timer_elapsed < Duration::from_millis(35),
-                "10ms timer took {timer_elapsed:?}; write_config_stdin_async blocked the Tokio worker"
+                first_poll.is_pending(),
+                "write_config_stdin_async must yield Pending while waiting on a live child instead of blocking the worker"
             );
-            write_result.expect_err("write to broken pipe must fail")
+            write.await.expect_err("write to broken pipe must fail")
         });
 
         match err {
