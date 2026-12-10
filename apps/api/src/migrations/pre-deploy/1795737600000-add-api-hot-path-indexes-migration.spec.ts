@@ -29,7 +29,7 @@ describe('AddApiHotPathIndexes1795737600000', () => {
 
     const statements = runner.query.mock.calls.map(([sql]) => sql)
     expect(
-      statements.some((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public".idx_runner_api_key')),
+      statements.some((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public"."idx_runner_api_key"')),
     ).toBe(true)
     expect(statements.some((sql) => sql.includes('idx_runner_api_key') && sql.includes('ON "public".runner'))).toBe(
       true,
@@ -37,12 +37,14 @@ describe('AddApiHotPathIndexes1795737600000', () => {
     expect(statements.some((sql) => sql.includes('idx_job_runner_status_created_at'))).toBe(true)
     expect(statements.some((sql) => sql.includes("WHERE status = 'IN_PROGRESS'"))).toBe(true)
     expect(statements.some((sql) => sql.includes('idx_job_resource_created_at'))).toBe(true)
+    // The legacy names are quoted mixed-case identifiers: an unquoted DROP
+    // would fold to lowercase, miss them, and silently keep them in place.
     expect(
-      statements.some((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public".job_runnerId_status_index')),
+      statements.some((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public"."job_runnerId_status_index"')),
     ).toBe(true)
     expect(
       statements.some((sql) =>
-        sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public".job_resourceType_resourceId_index'),
+        sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public"."job_resourceType_resourceId_index"'),
       ),
     ).toBe(true)
   })
@@ -55,11 +57,16 @@ describe('AddApiHotPathIndexes1795737600000', () => {
 
     const statements = runner.query.mock.calls.map(([sql]) => sql)
     const restoreFirst = statements.findIndex((sql) => sql.includes('job_runnerId_status_index'))
-    const dropNew = statements.findIndex((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public".idx_job_'))
+    const dropNew = statements.findIndex((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public"."idx_job_'))
     expect(restoreFirst).toBeGreaterThanOrEqual(0)
     expect(dropNew).toBeGreaterThan(restoreFirst)
     expect(
-      statements.some((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public".idx_runner_api_key')),
+      statements.some((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public"."idx_runner_api_key"')),
+    ).toBe(true)
+    expect(
+      statements.some((sql) =>
+        sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS "job_runnerId_status_index" ON "public".job'),
+      ),
     ).toBe(true)
   })
 
@@ -83,7 +90,7 @@ describe('AddApiHotPathIndexes1795737600000', () => {
     const statements = runner.query.mock.calls.map(([sql]) => sql)
     expect(statements.some((sql) => sql.includes('ON "tenant_schema".runner ("apiKey")'))).toBe(true)
     expect(statements.some((sql) => sql.includes('ON "tenant_schema".job ("updatedAt")'))).toBe(true)
-    expect(statements.some((sql) => sql.includes('"tenant_schema".idx_runner_api_key'))).toBe(true)
+    expect(statements.some((sql) => sql.includes('"tenant_schema"."idx_runner_api_key"'))).toBe(true)
     expect(statements.some((sql) => sql.includes(`to_regclass(CASE WHEN $1::text IS NULL THEN 'runner'`))).toBe(true)
     expect(runner.query.mock.calls.find(([sql]) => sql.includes("THEN 'runner'"))?.[1]).toEqual(['tenant_schema'])
   })

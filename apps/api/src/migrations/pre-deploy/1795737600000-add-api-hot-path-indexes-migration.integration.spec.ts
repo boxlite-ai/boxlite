@@ -53,7 +53,9 @@ describeIfDatabase('API hot-path indexes (integration, real Postgres)', () => {
       FROM pg_class c
       LEFT JOIN pg_index i ON i.indexrelid = c.oid
       WHERE c.oid = to_regclass($1)`,
-      [`"${schema}".${name}`],
+      // The legacy names are mixed-case identifiers: unquoted, to_regclass
+      // would fold them to lowercase and miss the exact object.
+      [`"${schema}"."${name}"`],
     )
     return entry
   }
@@ -87,6 +89,13 @@ describeIfDatabase('API hot-path indexes (integration, real Postgres)', () => {
       "resourceId" uuid,
       "createdAt" timestamptz NOT NULL DEFAULT now(),
       "updatedAt" timestamptz NOT NULL DEFAULT now())`)
+    // The predecessors this migration replaces, exactly as 1741087887225
+    // installed them: quoted mixed-case identifiers. An unquoted DROP INDEX
+    // would fold the name to lowercase, miss these objects, and — with
+    // IF EXISTS — silently leave them in place, which the assertions below
+    // exist to catch.
+    await db.query(`CREATE INDEX "job_runnerId_status_index" ON "${schema}".job ("runnerId", status)`)
+    await db.query(`CREATE INDEX "job_resourceType_resourceId_index" ON "${schema}".job ("resourceType", "resourceId")`)
     runner = db.createQueryRunner()
   })
 

@@ -49,10 +49,10 @@ export class AddApiHotPathIndexes1795737600000 implements MigrationInterface {
     const runnerTable = await this.qualifiedTable(queryRunner, 'runner')
     const jobTable = await this.qualifiedTable(queryRunner, 'job')
     await queryRunner.query(
-      `CREATE INDEX CONCURRENTLY IF NOT EXISTS job_runnerId_status_index ON ${jobTable.qualified} ("runnerId", status)`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS "job_runnerId_status_index" ON ${jobTable.qualified} ("runnerId", status)`,
     )
     await queryRunner.query(
-      `CREATE INDEX CONCURRENTLY IF NOT EXISTS job_resourceType_resourceId_index ON ${jobTable.qualified} ("resourceType", "resourceId")`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS "job_resourceType_resourceId_index" ON ${jobTable.qualified} ("resourceType", "resourceId")`,
     )
     for (const index of [
       'idx_job_resource_created_at',
@@ -68,9 +68,12 @@ export class AddApiHotPathIndexes1795737600000 implements MigrationInterface {
 
   // PostgreSQL places indexes in the table's schema, even when another schema
   // comes first in search_path, so every name below is qualified with the
-  // table's actual schema instead of the connection's search_path.
+  // table's actual schema instead of the connection's search_path. The index
+  // name is quoted too: the legacy names are mixed-case identifiers created
+  // quoted (e.g. "job_runnerId_status_index"), and an unquoted DROP folds to
+  // lowercase, misses the object, and — with IF EXISTS — silently no-ops.
   private qualifiedIndex(schema: string, index: string): string {
-    return `"${schema}".${index}`
+    return `"${schema}"."${index}"`
   }
 
   private async qualifiedTable(queryRunner: QueryRunner, table: 'runner' | 'job'): Promise<TableTarget> {
