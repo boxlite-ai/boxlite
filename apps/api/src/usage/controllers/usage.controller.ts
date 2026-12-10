@@ -60,12 +60,12 @@ export class UsageController {
 
   @Get('/usage/boxes')
   @ApiOperation({
-    summary: 'Get organization usage and list-price cost per Box',
+    summary: 'Get organization archived resource usage per Box',
     operationId: 'getOrganizationBoxUsage',
   })
   @ApiResponse({
     status: 200,
-    description: 'Archived usage in the range, per Box and per bucket, priced at the current list prices.',
+    description: 'Archived resource usage totals and a paginated per-Box breakdown over the range.',
     type: OrganizationUsageDto,
   })
   @ApiParam({ name: 'organizationId', description: 'Organization ID', type: 'string' })

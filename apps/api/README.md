@@ -1595,36 +1595,34 @@ exported DTO schemas. Regenerate the clients together with other API DTO changes
 a second uncached generation to produce no changes. These checks do not establish production
 load capacity or historical completeness.
 
-## Organization usage and cost per Box
+## Organization usage per Box
 
-`GET /api/organizations/{organizationId}/usage/boxes` answers the console's Billing → Usage card:
-one organization's archived usage over `[from, to)`, per Box and per bucket, priced at Commerce's
-current list prices. Only organization owners may call it, like `/concurrency`.
+`GET /api/organizations/{organizationId}/usage/boxes` answers the console's Billing → Usage card
+with one organization's archived resource usage over `[from, to)`: organization-wide totals plus a
+sorted, paginated per-Box breakdown. Only organization owners may call it, like `/concurrency`.
 
 It reads `box_usage_periods_archive` only, so a running Box appears once its period closes (stop,
 or the 24-hour rollover) and the archive job moves it. A period counts by the same rule as
-`GET /v1/boxes/{boxId}/usage`, through the same `BoxUsageService.toDto`: it must last longer than
-zero and pass the usage export's validation, and its quantities are the exported values (memory
-rounded to six decimals). A period Commerce later rejects stays in the archive and is still counted.
+`GET /v1/boxes/{boxId}/usage`: it must last longer than zero and pass the usage export's validation
+(memory rounded to six decimals). A period Commerce later rejects stays in the archive and is still
+counted.
 
-`granularity` is `day` (default) or `hour`. `to` defaults to now and is clamped to now; `from`
-defaults to 30 days (`day`) or 24 hours (`hour`) before `to`. Ranges may span 92 days or 168 hours,
-the same caps as Commerce's usage series charted beside this card. Buckets start at `from`, are 24
-hours or 1 hour wide, and the last one ends at `to`; empty buckets are zero. These are the bucket
-rules of Commerce's usage series, so both charts line up for any range.
+`to` defaults to now and is clamped to now; `from` defaults to 30 days before `to`, and ranges may
+span up to 92 days. Callers may sort by `cpuHours` (default), `memoryGibHours` or `diskGibHours`
+(`sortOrder` `desc` or `asc`), paginate with `page` (default `1`) and `pageSize` (default `20`,
+maximum `100`), and optionally filter by `boxId`.
 
-Each total, Box and bucket carries `cpuHours`, `memoryGibHours`, `diskGibHours` and
-`costCents.{cpu,memory,disk,total}`, rounded to six decimals. Prices come from Commerce
-`GET /usage-prices` on every request, with a 2-second timeout, before the database read. An
-unset `BILLING_API_URL`, an unreachable Commerce or a malformed price list answers 503. List-price
-cost per Box differs from what Commerce settles by a few cents, because Commerce rounds the
-organization's cumulative usage.
+Each total and Box item carries `cpuHours`, `memoryGibHours` and `diskGibHours`, rounded to six
+decimals; `total` also includes `boxCount`. The endpoint returns pure metering quantities and does
+not call Commerce or compute currency amounts—the dashboard multiplies these quantities by
+Commerce's public `GET /usage-prices` list prices to display estimated costs.
 
-The read is bounded like the admin read: more than 200000 periods or 5000 Boxes answers 422. The
-query bounds `endAt` on both ends, `endAt < to + 7 days`, so a historical range scans only nearby
-periods on the `("organizationId", "endAt")` index. Periods roll over after 24 hours; a period
-open longer than seven days, which needs the rollover job stalled for about six days, would be
-missed for ranges ending before its last week.
+Aggregation runs in PostgreSQL under a 5-second `statement_timeout`. More than 200000 periods in
+the range answers 422, while per-Box pagination removes any Box-count cap. The query bounds `endAt`
+on both ends (`endAt < to + 7 days`) so a historical range scans only nearby periods on the
+`("organizationId", "endAt")` index. Periods roll over after 24 hours; a period open longer than
+seven days, which needs the rollover job stalled for about six days, would be missed for ranges
+ending before its last week.
 
 ## Organization activation evidence
 

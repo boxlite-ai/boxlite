@@ -4,19 +4,16 @@
  */
 
 import { NotFoundException } from '@nestjs/common'
-import axios from 'axios'
 import { randomUUID } from 'node:crypto'
 import { DataSource, Repository } from 'typeorm'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { AddBoxUsagePeriods1785250000000 } from '../../migrations/pre-deploy/1785250000000-add-box-usage-periods-migration'
 import { AddBoxUsageArchiveBoxIndex1795651200000 } from '../../migrations/pre-deploy/1795651200000-add-box-usage-archive-box-index-migration'
 import { AddBoxUsageArchiveOrgIndex1796256000000 } from '../../migrations/pre-deploy/1796256000000-add-box-usage-archive-org-index-migration'
-import { UsageConcurrencyGranularity } from '../dto/usage-concurrency.dto'
+import { OrganizationUsageSortBy, OrganizationUsageSortOrder } from '../dto/organization-usage.dto'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.entity'
-import { ARCHIVED_PERIODS_SQL, BoxUsageService, ORGANIZATION_PERIODS_SQL } from './box-usage.service'
-
-jest.mock('axios')
+import { ARCHIVED_PERIODS_SQL, BoxUsageService, buildOrganizationBoxUsageSql } from './box-usage.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 
@@ -55,10 +52,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
       await runner.release()
     }
     archive = db.getRepository(BoxUsagePeriodArchive)
-    service = new BoxUsageService(archive, { get: () => 'https://commerce.test' } as never)
-    ;(axios.get as jest.Mock).mockResolvedValue({
-      data: { prices: ['cpu', 'mem', 'disk'].map((code) => ({ code, unitPriceCents: 1 })) },
-    })
+    service = new BoxUsageService(archive)
   })
 
   afterAll(async () => {
@@ -180,7 +174,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
     }
   })
 
-  it("totals each Box's archived usage the same way the Box read lists it, leaving running periods out", async () => {
+  it("totals and paginates each Box's archived usage with Box-read parity, leaving running periods out", async () => {
     const other = 'zY9xW8vU7tS6'
     await archive.save([
       period(at('09:00:00'), at('11:00:00'), { cpu: 2, mem: 1000 / 1024, disk: 10 }),
@@ -194,10 +188,21 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
     const from = at('10:00:00')
     const to = at('13:00:00')
 
-    const usage = await service.getOrganizationUsage(organizationId, {
+    const page1 = await service.getOrganizationUsage(organizationId, {
       from,
       to,
-      granularity: UsageConcurrencyGranularity.HOUR,
+      sortBy: OrganizationUsageSortBy.CPU_HOURS,
+      sortOrder: OrganizationUsageSortOrder.DESC,
+      page: 1,
+      pageSize: 1,
+    })
+    const page2 = await service.getOrganizationUsage(organizationId, {
+      from,
+      to,
+      sortBy: OrganizationUsageSortBy.CPU_HOURS,
+      sortOrder: OrganizationUsageSortOrder.DESC,
+      page: 2,
+      pageSize: 1,
     })
 
     const listed = (await read()).periods.reduce((cpuHours, listedPeriod) => {
@@ -205,23 +210,29 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
       const end = Math.min(Date.parse(listedPeriod.end_at), to.getTime())
       return cpuHours + (end > start ? (listedPeriod.cpu * (end - start)) / 3_600_000 : 0)
     }, 0)
-    expect([...usage.boxes].sort((a, b) => a.boxId.localeCompare(b.boxId))).toEqual([
-      expect.objectContaining({ boxId, cpuHours: listed, memoryGibHours: 0.976563, diskGibHours: 25 }),
-      expect.objectContaining({ boxId: other, cpuHours: 16 }),
-    ])
     expect(listed).toBe(3.5)
-    expect(usage.buckets.map((bucket) => bucket.cpuHours)).toEqual([10, 8.5, 1])
+    expect(page1.total).toEqual({
+      boxCount: 2,
+      cpuHours: 19.5,
+      memoryGibHours: 0.976563,
+      diskGibHours: 25,
+    })
+    expect(page1.items).toEqual([{ boxId: other, cpuHours: 16, memoryGibHours: 0, diskGibHours: 0 }])
+    expect(page2.items).toEqual([{ boxId, cpuHours: listed, memoryGibHours: 0.976563, diskGibHours: 25 }])
   })
 
   it('reads a historical range through the organization index bounded on both ends', async () => {
     await db.query('SET enable_seqscan = off')
     try {
-      const plan: { 'QUERY PLAN': string }[] = await db.query(`EXPLAIN ${ORGANIZATION_PERIODS_SQL}`, [
+      const plan: { 'QUERY PLAN': string }[] = await db.query(`EXPLAIN ${buildOrganizationBoxUsageSql()}`, [
         organizationId,
         at('00:00:00'),
         new Date('2026-12-02T00:00:00.000Z'),
         new Date('2026-11-25T12:00:00.000Z'),
         200_001,
+        200_000,
+        20,
+        0,
       ])
       const text = plan.map((row) => row['QUERY PLAN']).join('\n')
       expect(text).toContain('box_usage_periods_archive_org_end_idx')

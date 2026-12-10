@@ -4,7 +4,7 @@ All URIs are relative to *http://localhost:3000*
 
 |Method | HTTP request | Description|
 |------------- | ------------- | -------------|
-|[**getOrganizationBoxUsage**](#getorganizationboxusage) | **GET** /organizations/{organizationId}/usage/boxes | Get organization usage and list-price cost per Box|
+|[**getOrganizationBoxUsage**](#getorganizationboxusage) | **GET** /organizations/{organizationId}/usage/boxes | Get organization archived resource usage per Box|
 |[**getOrganizationUsageConcurrency**](#getorganizationusageconcurrency) | **GET** /organizations/{organizationId}/concurrency | Get organization concurrency timeline|
 
 # **getOrganizationBoxUsage**
@@ -23,15 +23,23 @@ const configuration = new Configuration();
 const apiInstance = new UsageApi(configuration);
 
 let organizationId: string; //Organization ID
-let from: Date; //Start of the range. Defaults to 30 days (day) or 24 hours (hour) before `to`. (optional) (default to undefined)
+let from: Date; //Inclusive start of the range. Defaults to 30 days before `to`. (optional) (default to undefined)
 let to: Date; //Exclusive end of the range. Defaults to, and is clamped to, the current time. (optional) (default to undefined)
-let granularity: 'hour' | 'day'; //Width of each bucket, counted from `from`. (optional) (default to 'day')
+let sortBy: 'cpuHours' | 'memoryGibHours' | 'diskGibHours'; //Metric used to order Boxes. (optional) (default to 'cpuHours')
+let sortOrder: 'asc' | 'desc'; //Sort direction. (optional) (default to 'desc')
+let page: number; //1-based page number. (optional) (default to 1)
+let pageSize: number; //Maximum number of Boxes to return per page. (optional) (default to 20)
+let boxId: string; //Optional Box ID filter. (optional) (default to undefined)
 
 const { status, data } = await apiInstance.getOrganizationBoxUsage(
     organizationId,
     from,
     to,
-    granularity
+    sortBy,
+    sortOrder,
+    page,
+    pageSize,
+    boxId
 );
 ```
 
@@ -40,9 +48,13 @@ const { status, data } = await apiInstance.getOrganizationBoxUsage(
 |Name | Type | Description  | Notes|
 |------------- | ------------- | ------------- | -------------|
 | **organizationId** | [**string**] | Organization ID | |
-| **from** | [**Date**] | Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;. | (optional) defaults to undefined|
+| **from** | [**Date**] | Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;. | (optional) defaults to undefined|
 | **to** | [**Date**] | Exclusive end of the range. Defaults to, and is clamped to, the current time. | (optional) defaults to undefined|
-| **granularity** | [**&#39;hour&#39; &#124; &#39;day&#39;**] | Width of each bucket, counted from &#x60;from&#x60;. | (optional) defaults to 'day'|
+| **sortBy** | [**&#39;cpuHours&#39; &#124; &#39;memoryGibHours&#39; &#124; &#39;diskGibHours&#39;**] | Metric used to order Boxes. | (optional) defaults to 'cpuHours'|
+| **sortOrder** | [**&#39;asc&#39; &#124; &#39;desc&#39;**] | Sort direction. | (optional) defaults to 'desc'|
+| **page** | [**number**] | 1-based page number. | (optional) defaults to 1|
+| **pageSize** | [**number**] | Maximum number of Boxes to return per page. | (optional) defaults to 20|
+| **boxId** | [**string**] | Optional Box ID filter. | (optional) defaults to undefined|
 
 
 ### Return type
@@ -62,7 +74,7 @@ const { status, data } = await apiInstance.getOrganizationBoxUsage(
 ### HTTP response details
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
-|**200** | Archived usage in the range, per Box and per bucket, priced at the current list prices. |  -  |
+|**200** | Archived resource usage totals and a paginated per-Box breakdown over the range. |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 

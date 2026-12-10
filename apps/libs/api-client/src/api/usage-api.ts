@@ -32,15 +32,19 @@ export const UsageApiAxiosParamCreator = function (configuration?: Configuration
     return {
         /**
          * 
-         * @summary Get organization usage and list-price cost per Box
+         * @summary Get organization archived resource usage per Box
          * @param {string} organizationId Organization ID
-         * @param {Date} [from] Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+         * @param {Date} [from] Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
          * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
-         * @param {GetOrganizationBoxUsageGranularityEnum} [granularity] Width of each bucket, counted from &#x60;from&#x60;.
+         * @param {GetOrganizationBoxUsageSortByEnum} [sortBy] Metric used to order Boxes.
+         * @param {GetOrganizationBoxUsageSortOrderEnum} [sortOrder] Sort direction.
+         * @param {number} [page] 1-based page number.
+         * @param {number} [pageSize] Maximum number of Boxes to return per page.
+         * @param {string} [boxId] Optional Box ID filter.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        getOrganizationBoxUsage: async (organizationId: string, from?: Date, to?: Date, granularity?: GetOrganizationBoxUsageGranularityEnum, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+        getOrganizationBoxUsage: async (organizationId: string, from?: Date, to?: Date, sortBy?: GetOrganizationBoxUsageSortByEnum, sortOrder?: GetOrganizationBoxUsageSortOrderEnum, page?: number, pageSize?: number, boxId?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
             // verify required parameter 'organizationId' is not null or undefined
             assertParamExists('getOrganizationBoxUsage', 'organizationId', organizationId)
             const localVarPath = `/organizations/{organizationId}/usage/boxes`
@@ -74,8 +78,24 @@ export const UsageApiAxiosParamCreator = function (configuration?: Configuration
                     to;
             }
 
-            if (granularity !== undefined) {
-                localVarQueryParameter['granularity'] = granularity;
+            if (sortBy !== undefined) {
+                localVarQueryParameter['sortBy'] = sortBy;
+            }
+
+            if (sortOrder !== undefined) {
+                localVarQueryParameter['sortOrder'] = sortOrder;
+            }
+
+            if (page !== undefined) {
+                localVarQueryParameter['page'] = page;
+            }
+
+            if (pageSize !== undefined) {
+                localVarQueryParameter['pageSize'] = pageSize;
+            }
+
+            if (boxId !== undefined) {
+                localVarQueryParameter['boxId'] = boxId;
             }
 
             localVarHeaderParameter['Accept'] = 'application/json';
@@ -159,16 +179,20 @@ export const UsageApiFp = function(configuration?: Configuration) {
     return {
         /**
          * 
-         * @summary Get organization usage and list-price cost per Box
+         * @summary Get organization archived resource usage per Box
          * @param {string} organizationId Organization ID
-         * @param {Date} [from] Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+         * @param {Date} [from] Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
          * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
-         * @param {GetOrganizationBoxUsageGranularityEnum} [granularity] Width of each bucket, counted from &#x60;from&#x60;.
+         * @param {GetOrganizationBoxUsageSortByEnum} [sortBy] Metric used to order Boxes.
+         * @param {GetOrganizationBoxUsageSortOrderEnum} [sortOrder] Sort direction.
+         * @param {number} [page] 1-based page number.
+         * @param {number} [pageSize] Maximum number of Boxes to return per page.
+         * @param {string} [boxId] Optional Box ID filter.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        async getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, granularity?: GetOrganizationBoxUsageGranularityEnum, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<OrganizationUsageDto>> {
-            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationBoxUsage(organizationId, from, to, granularity, options);
+        async getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, sortBy?: GetOrganizationBoxUsageSortByEnum, sortOrder?: GetOrganizationBoxUsageSortOrderEnum, page?: number, pageSize?: number, boxId?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<OrganizationUsageDto>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationBoxUsage(organizationId, from, to, sortBy, sortOrder, page, pageSize, boxId, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['UsageApi.getOrganizationBoxUsage']?.[localVarOperationServerIndex]?.url;
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
@@ -200,16 +224,20 @@ export const UsageApiFactory = function (configuration?: Configuration, basePath
     return {
         /**
          * 
-         * @summary Get organization usage and list-price cost per Box
+         * @summary Get organization archived resource usage per Box
          * @param {string} organizationId Organization ID
-         * @param {Date} [from] Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+         * @param {Date} [from] Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
          * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
-         * @param {GetOrganizationBoxUsageGranularityEnum} [granularity] Width of each bucket, counted from &#x60;from&#x60;.
+         * @param {GetOrganizationBoxUsageSortByEnum} [sortBy] Metric used to order Boxes.
+         * @param {GetOrganizationBoxUsageSortOrderEnum} [sortOrder] Sort direction.
+         * @param {number} [page] 1-based page number.
+         * @param {number} [pageSize] Maximum number of Boxes to return per page.
+         * @param {string} [boxId] Optional Box ID filter.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, granularity?: GetOrganizationBoxUsageGranularityEnum, options?: RawAxiosRequestConfig): AxiosPromise<OrganizationUsageDto> {
-            return localVarFp.getOrganizationBoxUsage(organizationId, from, to, granularity, options).then((request) => request(axios, basePath));
+        getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, sortBy?: GetOrganizationBoxUsageSortByEnum, sortOrder?: GetOrganizationBoxUsageSortOrderEnum, page?: number, pageSize?: number, boxId?: string, options?: RawAxiosRequestConfig): AxiosPromise<OrganizationUsageDto> {
+            return localVarFp.getOrganizationBoxUsage(organizationId, from, to, sortBy, sortOrder, page, pageSize, boxId, options).then((request) => request(axios, basePath));
         },
         /**
          * 
@@ -233,16 +261,20 @@ export const UsageApiFactory = function (configuration?: Configuration, basePath
 export class UsageApi extends BaseAPI {
     /**
      * 
-     * @summary Get organization usage and list-price cost per Box
+     * @summary Get organization archived resource usage per Box
      * @param {string} organizationId Organization ID
-     * @param {Date} [from] Start of the range. Defaults to 30 days (day) or 24 hours (hour) before &#x60;to&#x60;.
+     * @param {Date} [from] Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
      * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
-     * @param {GetOrganizationBoxUsageGranularityEnum} [granularity] Width of each bucket, counted from &#x60;from&#x60;.
+     * @param {GetOrganizationBoxUsageSortByEnum} [sortBy] Metric used to order Boxes.
+     * @param {GetOrganizationBoxUsageSortOrderEnum} [sortOrder] Sort direction.
+     * @param {number} [page] 1-based page number.
+     * @param {number} [pageSize] Maximum number of Boxes to return per page.
+     * @param {string} [boxId] Optional Box ID filter.
      * @param {*} [options] Override http request option.
      * @throws {RequiredError}
      */
-    public getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, granularity?: GetOrganizationBoxUsageGranularityEnum, options?: RawAxiosRequestConfig) {
-        return UsageApiFp(this.configuration).getOrganizationBoxUsage(organizationId, from, to, granularity, options).then((request) => request(this.axios, this.basePath));
+    public getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, sortBy?: GetOrganizationBoxUsageSortByEnum, sortOrder?: GetOrganizationBoxUsageSortOrderEnum, page?: number, pageSize?: number, boxId?: string, options?: RawAxiosRequestConfig) {
+        return UsageApiFp(this.configuration).getOrganizationBoxUsage(organizationId, from, to, sortBy, sortOrder, page, pageSize, boxId, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**
@@ -260,12 +292,19 @@ export class UsageApi extends BaseAPI {
     }
 }
 
-export const GetOrganizationBoxUsageGranularityEnum = {
-    HOUR: 'hour',
-    DAY: 'day',
+export const GetOrganizationBoxUsageSortByEnum = {
+    CPU_HOURS: 'cpuHours',
+    MEMORY_GIB_HOURS: 'memoryGibHours',
+    DISK_GIB_HOURS: 'diskGibHours',
     UNKNOWN_DEFAULT_OPEN_API: '11184809',
 } as const;
-export type GetOrganizationBoxUsageGranularityEnum = typeof GetOrganizationBoxUsageGranularityEnum[keyof typeof GetOrganizationBoxUsageGranularityEnum];
+export type GetOrganizationBoxUsageSortByEnum = typeof GetOrganizationBoxUsageSortByEnum[keyof typeof GetOrganizationBoxUsageSortByEnum];
+export const GetOrganizationBoxUsageSortOrderEnum = {
+    ASC: 'asc',
+    DESC: 'desc',
+    UNKNOWN_DEFAULT_OPEN_API: '11184809',
+} as const;
+export type GetOrganizationBoxUsageSortOrderEnum = typeof GetOrganizationBoxUsageSortOrderEnum[keyof typeof GetOrganizationBoxUsageSortOrderEnum];
 export const GetOrganizationUsageConcurrencyGranularityEnum = {
     HOUR: 'hour',
     DAY: 'day',

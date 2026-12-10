@@ -27,7 +27,6 @@ type OrganizationBoxUsageDto struct {
 	MemoryGibHours float32 `json:"memoryGibHours"`
 	// GiB-hours
 	DiskGibHours float32 `json:"diskGibHours"`
-	CostCents UsageCostDto `json:"costCents"`
 	BoxId string `json:"boxId"`
 	AdditionalProperties map[string]interface{}
 }
@@ -38,12 +37,11 @@ type _OrganizationBoxUsageDto OrganizationBoxUsageDto
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewOrganizationBoxUsageDto(cpuHours float32, memoryGibHours float32, diskGibHours float32, costCents UsageCostDto, boxId string) *OrganizationBoxUsageDto {
+func NewOrganizationBoxUsageDto(cpuHours float32, memoryGibHours float32, diskGibHours float32, boxId string) *OrganizationBoxUsageDto {
 	this := OrganizationBoxUsageDto{}
 	this.CpuHours = cpuHours
 	this.MemoryGibHours = memoryGibHours
 	this.DiskGibHours = diskGibHours
-	this.CostCents = costCents
 	this.BoxId = boxId
 	return &this
 }
@@ -128,30 +126,6 @@ func (o *OrganizationBoxUsageDto) SetDiskGibHours(v float32) {
 	o.DiskGibHours = v
 }
 
-// GetCostCents returns the CostCents field value
-func (o *OrganizationBoxUsageDto) GetCostCents() UsageCostDto {
-	if o == nil {
-		var ret UsageCostDto
-		return ret
-	}
-
-	return o.CostCents
-}
-
-// GetCostCentsOk returns a tuple with the CostCents field value
-// and a boolean to check if the value has been set.
-func (o *OrganizationBoxUsageDto) GetCostCentsOk() (*UsageCostDto, bool) {
-	if o == nil {
-		return nil, false
-	}
-	return &o.CostCents, true
-}
-
-// SetCostCents sets field value
-func (o *OrganizationBoxUsageDto) SetCostCents(v UsageCostDto) {
-	o.CostCents = v
-}
-
 // GetBoxId returns the BoxId field value
 func (o *OrganizationBoxUsageDto) GetBoxId() string {
 	if o == nil {
@@ -189,7 +163,6 @@ func (o OrganizationBoxUsageDto) ToMap() (map[string]interface{}, error) {
 	toSerialize["cpuHours"] = o.CpuHours
 	toSerialize["memoryGibHours"] = o.MemoryGibHours
 	toSerialize["diskGibHours"] = o.DiskGibHours
-	toSerialize["costCents"] = o.CostCents
 	toSerialize["boxId"] = o.BoxId
 
 	for key, value := range o.AdditionalProperties {
@@ -207,7 +180,6 @@ func (o *OrganizationBoxUsageDto) UnmarshalJSON(data []byte) (err error) {
 		"cpuHours",
 		"memoryGibHours",
 		"diskGibHours",
-		"costCents",
 		"boxId",
 	}
 
@@ -241,7 +213,6 @@ func (o *OrganizationBoxUsageDto) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "cpuHours")
 		delete(additionalProperties, "memoryGibHours")
 		delete(additionalProperties, "diskGibHours")
-		delete(additionalProperties, "costCents")
 		delete(additionalProperties, "boxId")
 		o.AdditionalProperties = additionalProperties
 	}

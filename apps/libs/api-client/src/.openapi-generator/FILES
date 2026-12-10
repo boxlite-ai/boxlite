@@ -121,8 +121,8 @@ docs/OrganizationInvitation.md
 docs/OrganizationRole.md
 docs/OrganizationSuspension.md
 docs/OrganizationUnsuspension.md
-docs/OrganizationUsageBucketDto.md
 docs/OrganizationUsageDto.md
+docs/OrganizationUsageTotalDto.md
 docs/OrganizationUser.md
 docs/OrganizationsApi.md
 docs/OtelConfig.md
@@ -164,11 +164,9 @@ docs/UpdateOrganizationMemberAccess.md
 docs/UpdateOrganizationName.md
 docs/UpdateOrganizationRole.md
 docs/UpdateRegistryCredential.md
-docs/UsageAmountDto.md
 docs/UsageApi.md
 docs/UsageConcurrencyPointDto.md
 docs/UsageConcurrencySeriesDto.md
-docs/UsageCostDto.md
 docs/User.md
 docs/UserPublicKey.md
 docs/UsersApi.md
@@ -271,8 +269,8 @@ models/organization-invitation.ts
 models/organization-role.ts
 models/organization-suspension.ts
 models/organization-unsuspension.ts
-models/organization-usage-bucket-dto.ts
 models/organization-usage-dto.ts
+models/organization-usage-total-dto.ts
 models/organization-user.ts
 models/organization.ts
 models/otel-config.ts
@@ -310,10 +308,8 @@ models/update-organization-member-access.ts
 models/update-organization-name.ts
 models/update-organization-role.ts
 models/update-registry-credential.ts
-models/usage-amount-dto.ts
 models/usage-concurrency-point-dto.ts
 models/usage-concurrency-series-dto.ts
-models/usage-cost-dto.ts
 models/user-public-key.ts
 models/user.ts
 models/volume-dto.ts

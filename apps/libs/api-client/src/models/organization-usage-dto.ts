@@ -18,29 +18,17 @@
 import type { OrganizationBoxUsageDto } from './organization-box-usage-dto';
 // May contain unused imports in some cases
 // @ts-ignore
-import type { OrganizationUsageBucketDto } from './organization-usage-bucket-dto';
-// May contain unused imports in some cases
-// @ts-ignore
-import type { UsageAmountDto } from './usage-amount-dto';
+import type { OrganizationUsageTotalDto } from './organization-usage-total-dto';
 
 export interface OrganizationUsageDto {
     'from': Date;
     'to': Date;
-    'granularity': OrganizationUsageDtoGranularityEnum;
-    'total': UsageAmountDto;
+    'page': number;
+    'pageSize': number;
+    'total': OrganizationUsageTotalDto;
     /**
-     * Boxes with archived usage in the range.
+     * Page of Boxes with archived usage in the range.
      */
-    'boxes': Array<OrganizationBoxUsageDto>;
-    'buckets': Array<OrganizationUsageBucketDto>;
+    'items': Array<OrganizationBoxUsageDto>;
 }
-
-export const OrganizationUsageDtoGranularityEnum = {
-    HOUR: 'hour',
-    DAY: 'day',
-    UNKNOWN_DEFAULT_OPEN_API: '11184809',
-} as const;
-
-export type OrganizationUsageDtoGranularityEnum = typeof OrganizationUsageDtoGranularityEnum[keyof typeof OrganizationUsageDtoGranularityEnum];
-
 

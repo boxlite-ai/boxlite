@@ -7,10 +7,10 @@ Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
 **from** | **Date** |  | [default to undefined]
 **to** | **Date** |  | [default to undefined]
-**granularity** | **string** |  | [default to undefined]
-**total** | [**UsageAmountDto**](UsageAmountDto.md) |  | [default to undefined]
-**boxes** | [**Array&lt;OrganizationBoxUsageDto&gt;**](OrganizationBoxUsageDto.md) | Boxes with archived usage in the range. | [default to undefined]
-**buckets** | [**Array&lt;OrganizationUsageBucketDto&gt;**](OrganizationUsageBucketDto.md) |  | [default to undefined]
+**page** | **number** |  | [default to undefined]
+**pageSize** | **number** |  | [default to undefined]
+**total** | [**OrganizationUsageTotalDto**](OrganizationUsageTotalDto.md) |  | [default to undefined]
+**items** | [**Array&lt;OrganizationBoxUsageDto&gt;**](OrganizationBoxUsageDto.md) | Page of Boxes with archived usage in the range. | [default to undefined]
 
 ## Example
 
@@ -20,10 +20,10 @@ import { OrganizationUsageDto } from './api';
 const instance: OrganizationUsageDto = {
     from,
     to,
-    granularity,
+    page,
+    pageSize,
     total,
-    boxes,
-    buckets,
+    items,
 };
 ```
 

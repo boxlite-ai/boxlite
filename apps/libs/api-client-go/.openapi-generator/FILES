@@ -110,8 +110,8 @@ model_organization_invitation.go
 model_organization_role.go
 model_organization_suspension.go
 model_organization_unsuspension.go
-model_organization_usage_bucket_dto.go
 model_organization_usage_dto.go
+model_organization_usage_total_dto.go
 model_organization_user.go
 model_otel_config.go
 model_outbound_network_spec.go
@@ -148,10 +148,8 @@ model_update_organization_member_access.go
 model_update_organization_name.go
 model_update_organization_role.go
 model_update_registry_credential.go
-model_usage_amount_dto.go
 model_usage_concurrency_point_dto.go
 model_usage_concurrency_series_dto.go
-model_usage_cost_dto.go
 model_user.go
 model_user_public_key.go
 model_volume_dto.go

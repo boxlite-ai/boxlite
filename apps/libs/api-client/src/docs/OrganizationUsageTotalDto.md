@@ -1,4 +1,4 @@
-# UsageAmountDto
+# OrganizationUsageTotalDto
 
 
 ## Properties
@@ -8,18 +8,18 @@ Name | Type | Description | Notes
 **cpuHours** | **number** | vCPU-hours | [default to undefined]
 **memoryGibHours** | **number** | GiB-hours | [default to undefined]
 **diskGibHours** | **number** | GiB-hours | [default to undefined]
-**costCents** | [**UsageCostDto**](UsageCostDto.md) |  | [default to undefined]
+**boxCount** | **number** | Number of Boxes with archived usage in the range. | [default to undefined]
 
 ## Example
 
 ```typescript
-import { UsageAmountDto } from './api';
+import { OrganizationUsageTotalDto } from './api';
 
-const instance: UsageAmountDto = {
+const instance: OrganizationUsageTotalDto = {
     cpuHours,
     memoryGibHours,
     diskGibHours,
-    costCents,
+    boxCount,
 };
 ```
 

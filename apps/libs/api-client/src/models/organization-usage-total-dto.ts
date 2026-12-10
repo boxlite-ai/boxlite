@@ -13,11 +13,8 @@
  */
 
 
-// May contain unused imports in some cases
-// @ts-ignore
-import type { UsageCostDto } from './usage-cost-dto';
 
-export interface OrganizationUsageBucketDto {
+export interface OrganizationUsageTotalDto {
     /**
      * vCPU-hours
      */
@@ -30,8 +27,9 @@ export interface OrganizationUsageBucketDto {
      * GiB-hours
      */
     'diskGibHours': number;
-    'costCents': UsageCostDto;
-    'from': Date;
-    'to': Date;
+    /**
+     * Number of Boxes with archived usage in the range.
+     */
+    'boxCount': number;
 }
 

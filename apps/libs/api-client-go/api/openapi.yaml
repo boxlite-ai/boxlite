@@ -2288,8 +2288,7 @@ paths:
         schema:
           type: string
         style: simple
-      - description: Start of the range. Defaults to 30 days (day) or 24 hours (hour)
-          before `to`.
+      - description: Inclusive start of the range. Defaults to 30 days before `to`.
         explode: true
         in: query
         name: from
@@ -2308,16 +2307,59 @@ paths:
           format: date-time
           type: string
         style: form
-      - description: "Width of each bucket, counted from `from`."
+      - description: Metric used to order Boxes.
         explode: true
         in: query
-        name: granularity
+        name: sortBy
         required: false
         schema:
-          default: day
+          default: cpuHours
           enum:
-          - hour
-          - day
+          - cpuHours
+          - memoryGibHours
+          - diskGibHours
+          type: string
+        style: form
+      - description: Sort direction.
+        explode: true
+        in: query
+        name: sortOrder
+        required: false
+        schema:
+          default: desc
+          enum:
+          - asc
+          - desc
+          type: string
+        style: form
+      - description: 1-based page number.
+        explode: true
+        in: query
+        name: page
+        required: false
+        schema:
+          default: 1
+          minimum: 1
+          type: integer
+        style: form
+      - description: Maximum number of Boxes to return per page.
+        explode: true
+        in: query
+        name: pageSize
+        required: false
+        schema:
+          default: 20
+          maximum: 100
+          minimum: 1
+          type: integer
+        style: form
+      - description: Optional Box ID filter.
+        explode: true
+        in: query
+        name: boxId
+        required: false
+        schema:
+          maxLength: 200
           type: string
         style: form
       responses:
@@ -2326,15 +2368,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OrganizationUsageDto"
-          description: "Archived usage in the range, per Box and per bucket, priced\
-            \ at the current list prices."
+          description: Archived resource usage totals and a paginated per-Box breakdown
+            over the range.
       security:
       - bearer: []
       - oauth2:
         - openid
         - profile
         - email
-      summary: Get organization usage and list-price cost per Box
+      summary: Get organization archived resource usage per Box
       tags:
       - usage
   /shared-regions:
@@ -6601,37 +6643,12 @@ components:
       - points
       - to
       type: object
-    UsageCostDto:
+    OrganizationUsageTotalDto:
       example:
-        cpu: 5.962133916683182
-        memory: 5.637376656633329
-        disk: 2.3021358869347655
-        total: 7.061401241503109
-      properties:
-        cpu:
-          type: number
-        memory:
-          type: number
-        disk:
-          type: number
-        total:
-          type: number
-      required:
-      - cpu
-      - disk
-      - memory
-      - total
-      type: object
-    UsageAmountDto:
-      example:
-        cpuHours: 0.8008281904610115
-        memoryGibHours: 6.027456183070403
-        diskGibHours: 1.4658129805029452
-        costCents:
-          cpu: 5.962133916683182
-          memory: 5.637376656633329
-          disk: 2.3021358869347655
-          total: 7.061401241503109
+        cpuHours: 1.4658129805029452
+        memoryGibHours: 5.962133916683182
+        diskGibHours: 5.637376656633329
+        boxCount: 0
       properties:
         cpuHours:
           description: vCPU-hours
@@ -6642,24 +6659,21 @@ components:
         diskGibHours:
           description: GiB-hours
           type: number
-        costCents:
-          $ref: "#/components/schemas/UsageCostDto"
+        boxCount:
+          description: Number of Boxes with archived usage in the range.
+          minimum: 0
+          type: integer
       required:
-      - costCents
+      - boxCount
       - cpuHours
       - diskGibHours
       - memoryGibHours
       type: object
     OrganizationBoxUsageDto:
       example:
-        cpuHours: 9.301444243932576
-        memoryGibHours: 3.616076749251911
-        diskGibHours: 2.027123023002322
-        costCents:
-          cpu: 5.962133916683182
-          memory: 5.637376656633329
-          disk: 2.3021358869347655
-          total: 7.061401241503109
+        cpuHours: 7.061401241503109
+        memoryGibHours: 9.301444243932576
+        diskGibHours: 3.616076749251911
         boxId: boxId
       properties:
         cpuHours:
@@ -6671,109 +6685,34 @@ components:
         diskGibHours:
           description: GiB-hours
           type: number
-        costCents:
-          $ref: "#/components/schemas/UsageCostDto"
         boxId:
           type: string
       required:
       - boxId
-      - costCents
       - cpuHours
       - diskGibHours
       - memoryGibHours
-      type: object
-    OrganizationUsageBucketDto:
-      example:
-        cpuHours: 4.145608029883936
-        memoryGibHours: 7.386281948385884
-        diskGibHours: 1.2315135367772556
-        costCents:
-          cpu: 5.962133916683182
-          memory: 5.637376656633329
-          disk: 2.3021358869347655
-          total: 7.061401241503109
-        from: 2000-01-23T04:56:07.000+00:00
-        to: 2000-01-23T04:56:07.000+00:00
-      properties:
-        cpuHours:
-          description: vCPU-hours
-          type: number
-        memoryGibHours:
-          description: GiB-hours
-          type: number
-        diskGibHours:
-          description: GiB-hours
-          type: number
-        costCents:
-          $ref: "#/components/schemas/UsageCostDto"
-        from:
-          format: date-time
-          type: string
-        to:
-          format: date-time
-          type: string
-      required:
-      - costCents
-      - cpuHours
-      - diskGibHours
-      - from
-      - memoryGibHours
-      - to
       type: object
     OrganizationUsageDto:
       example:
         from: 2000-01-23T04:56:07.000+00:00
         to: 2000-01-23T04:56:07.000+00:00
-        granularity: hour
+        page: 1
+        pageSize: 60
         total:
-          cpuHours: 0.8008281904610115
-          memoryGibHours: 6.027456183070403
-          diskGibHours: 1.4658129805029452
-          costCents:
-            cpu: 5.962133916683182
-            memory: 5.637376656633329
-            disk: 2.3021358869347655
-            total: 7.061401241503109
-        boxes:
-        - cpuHours: 9.301444243932576
-          memoryGibHours: 3.616076749251911
-          diskGibHours: 2.027123023002322
-          costCents:
-            cpu: 5.962133916683182
-            memory: 5.637376656633329
-            disk: 2.3021358869347655
-            total: 7.061401241503109
+          cpuHours: 1.4658129805029452
+          memoryGibHours: 5.962133916683182
+          diskGibHours: 5.637376656633329
+          boxCount: 0
+        items:
+        - cpuHours: 7.061401241503109
+          memoryGibHours: 9.301444243932576
+          diskGibHours: 3.616076749251911
           boxId: boxId
-        - cpuHours: 9.301444243932576
-          memoryGibHours: 3.616076749251911
-          diskGibHours: 2.027123023002322
-          costCents:
-            cpu: 5.962133916683182
-            memory: 5.637376656633329
-            disk: 2.3021358869347655
-            total: 7.061401241503109
+        - cpuHours: 7.061401241503109
+          memoryGibHours: 9.301444243932576
+          diskGibHours: 3.616076749251911
           boxId: boxId
-        buckets:
-        - cpuHours: 4.145608029883936
-          memoryGibHours: 7.386281948385884
-          diskGibHours: 1.2315135367772556
-          costCents:
-            cpu: 5.962133916683182
-            memory: 5.637376656633329
-            disk: 2.3021358869347655
-            total: 7.061401241503109
-          from: 2000-01-23T04:56:07.000+00:00
-          to: 2000-01-23T04:56:07.000+00:00
-        - cpuHours: 4.145608029883936
-          memoryGibHours: 7.386281948385884
-          diskGibHours: 1.2315135367772556
-          costCents:
-            cpu: 5.962133916683182
-            memory: 5.637376656633329
-            disk: 2.3021358869347655
-            total: 7.061401241503109
-          from: 2000-01-23T04:56:07.000+00:00
-          to: 2000-01-23T04:56:07.000+00:00
       properties:
         from:
           format: date-time
@@ -6781,27 +6720,25 @@ components:
         to:
           format: date-time
           type: string
-        granularity:
-          enum:
-          - hour
-          - day
-          type: string
+        page:
+          minimum: 1
+          type: integer
+        pageSize:
+          maximum: 100
+          minimum: 1
+          type: integer
         total:
-          $ref: "#/components/schemas/UsageAmountDto"
-        boxes:
-          description: Boxes with archived usage in the range.
+          $ref: "#/components/schemas/OrganizationUsageTotalDto"
+        items:
+          description: Page of Boxes with archived usage in the range.
           items:
             $ref: "#/components/schemas/OrganizationBoxUsageDto"
           type: array
-        buckets:
-          items:
-            $ref: "#/components/schemas/OrganizationUsageBucketDto"
-          type: array
       required:
-      - boxes
-      - buckets
       - from
-      - granularity
+      - items
+      - page
+      - pageSize
       - to
       - total
       type: object

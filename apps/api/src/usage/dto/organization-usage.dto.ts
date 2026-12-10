@@ -5,14 +5,24 @@
 
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
 import { Type } from 'class-transformer'
-import { IsDate, IsEnum, IsOptional } from 'class-validator'
-import { UsageConcurrencyGranularity } from './usage-concurrency.dto'
+import { IsDate, IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator'
+
+export enum OrganizationUsageSortBy {
+  CPU_HOURS = 'cpuHours',
+  MEMORY_GIB_HOURS = 'memoryGibHours',
+  DISK_GIB_HOURS = 'diskGibHours',
+}
+
+export enum OrganizationUsageSortOrder {
+  ASC = 'asc',
+  DESC = 'desc',
+}
 
 export class OrganizationUsageQueryDto {
   @ApiPropertyOptional({
     type: String,
     format: 'date-time',
-    description: 'Start of the range. Defaults to 30 days (day) or 24 hours (hour) before `to`.',
+    description: 'Inclusive start of the range. Defaults to 30 days before `to`.',
   })
   @IsOptional()
   @Type(() => Date)
@@ -30,28 +40,58 @@ export class OrganizationUsageQueryDto {
   to?: Date
 
   @ApiPropertyOptional({
-    enum: UsageConcurrencyGranularity,
-    default: UsageConcurrencyGranularity.DAY,
-    description: 'Width of each bucket, counted from `from`.',
+    enum: OrganizationUsageSortBy,
+    default: OrganizationUsageSortBy.CPU_HOURS,
+    description: 'Metric used to order Boxes.',
   })
   @IsOptional()
-  @IsEnum(UsageConcurrencyGranularity)
-  granularity = UsageConcurrencyGranularity.DAY
-}
+  @IsEnum(OrganizationUsageSortBy)
+  sortBy?: OrganizationUsageSortBy
 
-/** List-price cost in USD cents, fractional. */
-export class UsageCostDto {
-  @ApiProperty()
-  cpu: number
+  @ApiPropertyOptional({
+    enum: OrganizationUsageSortOrder,
+    default: OrganizationUsageSortOrder.DESC,
+    description: 'Sort direction.',
+  })
+  @IsOptional()
+  @IsEnum(OrganizationUsageSortOrder)
+  sortOrder?: OrganizationUsageSortOrder
 
-  @ApiProperty()
-  memory: number
+  @ApiPropertyOptional({
+    type: 'integer',
+    minimum: 1,
+    default: 1,
+    description: '1-based page number.',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number
 
-  @ApiProperty()
-  disk: number
+  @ApiPropertyOptional({
+    type: 'integer',
+    minimum: 1,
+    maximum: 100,
+    default: 20,
+    description: 'Maximum number of Boxes to return per page.',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  pageSize?: number
 
-  @ApiProperty()
-  total: number
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: 200,
+    description: 'Optional Box ID filter.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  boxId?: string
 }
 
 export class UsageAmountDto {
@@ -63,22 +103,16 @@ export class UsageAmountDto {
 
   @ApiProperty({ description: 'GiB-hours' })
   diskGibHours: number
+}
 
-  @ApiProperty({ type: UsageCostDto })
-  costCents: UsageCostDto
+export class OrganizationUsageTotalDto extends UsageAmountDto {
+  @ApiProperty({ type: 'integer', minimum: 0, description: 'Number of Boxes with archived usage in the range.' })
+  boxCount: number
 }
 
 export class OrganizationBoxUsageDto extends UsageAmountDto {
   @ApiProperty()
   boxId: string
-}
-
-export class OrganizationUsageBucketDto extends UsageAmountDto {
-  @ApiProperty({ type: String, format: 'date-time' })
-  from: Date
-
-  @ApiProperty({ type: String, format: 'date-time' })
-  to: Date
 }
 
 export class OrganizationUsageDto {
@@ -88,15 +122,15 @@ export class OrganizationUsageDto {
   @ApiProperty({ type: String, format: 'date-time' })
   to: Date
 
-  @ApiProperty({ enum: UsageConcurrencyGranularity })
-  granularity: UsageConcurrencyGranularity
+  @ApiProperty({ type: 'integer', minimum: 1 })
+  page: number
 
-  @ApiProperty({ type: UsageAmountDto })
-  total: UsageAmountDto
+  @ApiProperty({ type: 'integer', minimum: 1, maximum: 100 })
+  pageSize: number
 
-  @ApiProperty({ type: [OrganizationBoxUsageDto], description: 'Boxes with archived usage in the range.' })
-  boxes: OrganizationBoxUsageDto[]
+  @ApiProperty({ type: OrganizationUsageTotalDto })
+  total: OrganizationUsageTotalDto
 
-  @ApiProperty({ type: [OrganizationUsageBucketDto] })
-  buckets: OrganizationUsageBucketDto[]
+  @ApiProperty({ type: [OrganizationBoxUsageDto], description: 'Page of Boxes with archived usage in the range.' })
+  items: OrganizationBoxUsageDto[]
 }

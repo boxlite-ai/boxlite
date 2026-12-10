@@ -16,46 +16,47 @@ import (
 	"fmt"
 )
 
-// checks if the UsageAmountDto type satisfies the MappedNullable interface at compile time
-var _ MappedNullable = &UsageAmountDto{}
+// checks if the OrganizationUsageTotalDto type satisfies the MappedNullable interface at compile time
+var _ MappedNullable = &OrganizationUsageTotalDto{}
 
-// UsageAmountDto struct for UsageAmountDto
-type UsageAmountDto struct {
+// OrganizationUsageTotalDto struct for OrganizationUsageTotalDto
+type OrganizationUsageTotalDto struct {
 	// vCPU-hours
 	CpuHours float32 `json:"cpuHours"`
 	// GiB-hours
 	MemoryGibHours float32 `json:"memoryGibHours"`
 	// GiB-hours
 	DiskGibHours float32 `json:"diskGibHours"`
-	CostCents UsageCostDto `json:"costCents"`
+	// Number of Boxes with archived usage in the range.
+	BoxCount int32 `json:"boxCount"`
 	AdditionalProperties map[string]interface{}
 }
 
-type _UsageAmountDto UsageAmountDto
+type _OrganizationUsageTotalDto OrganizationUsageTotalDto
 
-// NewUsageAmountDto instantiates a new UsageAmountDto object
+// NewOrganizationUsageTotalDto instantiates a new OrganizationUsageTotalDto object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewUsageAmountDto(cpuHours float32, memoryGibHours float32, diskGibHours float32, costCents UsageCostDto) *UsageAmountDto {
-	this := UsageAmountDto{}
+func NewOrganizationUsageTotalDto(cpuHours float32, memoryGibHours float32, diskGibHours float32, boxCount int32) *OrganizationUsageTotalDto {
+	this := OrganizationUsageTotalDto{}
 	this.CpuHours = cpuHours
 	this.MemoryGibHours = memoryGibHours
 	this.DiskGibHours = diskGibHours
-	this.CostCents = costCents
+	this.BoxCount = boxCount
 	return &this
 }
 
-// NewUsageAmountDtoWithDefaults instantiates a new UsageAmountDto object
+// NewOrganizationUsageTotalDtoWithDefaults instantiates a new OrganizationUsageTotalDto object
 // This constructor will only assign default values to properties that have it defined,
 // but it doesn't guarantee that properties required by API are set
-func NewUsageAmountDtoWithDefaults() *UsageAmountDto {
-	this := UsageAmountDto{}
+func NewOrganizationUsageTotalDtoWithDefaults() *OrganizationUsageTotalDto {
+	this := OrganizationUsageTotalDto{}
 	return &this
 }
 
 // GetCpuHours returns the CpuHours field value
-func (o *UsageAmountDto) GetCpuHours() float32 {
+func (o *OrganizationUsageTotalDto) GetCpuHours() float32 {
 	if o == nil {
 		var ret float32
 		return ret
@@ -66,7 +67,7 @@ func (o *UsageAmountDto) GetCpuHours() float32 {
 
 // GetCpuHoursOk returns a tuple with the CpuHours field value
 // and a boolean to check if the value has been set.
-func (o *UsageAmountDto) GetCpuHoursOk() (*float32, bool) {
+func (o *OrganizationUsageTotalDto) GetCpuHoursOk() (*float32, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -74,12 +75,12 @@ func (o *UsageAmountDto) GetCpuHoursOk() (*float32, bool) {
 }
 
 // SetCpuHours sets field value
-func (o *UsageAmountDto) SetCpuHours(v float32) {
+func (o *OrganizationUsageTotalDto) SetCpuHours(v float32) {
 	o.CpuHours = v
 }
 
 // GetMemoryGibHours returns the MemoryGibHours field value
-func (o *UsageAmountDto) GetMemoryGibHours() float32 {
+func (o *OrganizationUsageTotalDto) GetMemoryGibHours() float32 {
 	if o == nil {
 		var ret float32
 		return ret
@@ -90,7 +91,7 @@ func (o *UsageAmountDto) GetMemoryGibHours() float32 {
 
 // GetMemoryGibHoursOk returns a tuple with the MemoryGibHours field value
 // and a boolean to check if the value has been set.
-func (o *UsageAmountDto) GetMemoryGibHoursOk() (*float32, bool) {
+func (o *OrganizationUsageTotalDto) GetMemoryGibHoursOk() (*float32, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -98,12 +99,12 @@ func (o *UsageAmountDto) GetMemoryGibHoursOk() (*float32, bool) {
 }
 
 // SetMemoryGibHours sets field value
-func (o *UsageAmountDto) SetMemoryGibHours(v float32) {
+func (o *OrganizationUsageTotalDto) SetMemoryGibHours(v float32) {
 	o.MemoryGibHours = v
 }
 
 // GetDiskGibHours returns the DiskGibHours field value
-func (o *UsageAmountDto) GetDiskGibHours() float32 {
+func (o *OrganizationUsageTotalDto) GetDiskGibHours() float32 {
 	if o == nil {
 		var ret float32
 		return ret
@@ -114,7 +115,7 @@ func (o *UsageAmountDto) GetDiskGibHours() float32 {
 
 // GetDiskGibHoursOk returns a tuple with the DiskGibHours field value
 // and a boolean to check if the value has been set.
-func (o *UsageAmountDto) GetDiskGibHoursOk() (*float32, bool) {
+func (o *OrganizationUsageTotalDto) GetDiskGibHoursOk() (*float32, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -122,35 +123,35 @@ func (o *UsageAmountDto) GetDiskGibHoursOk() (*float32, bool) {
 }
 
 // SetDiskGibHours sets field value
-func (o *UsageAmountDto) SetDiskGibHours(v float32) {
+func (o *OrganizationUsageTotalDto) SetDiskGibHours(v float32) {
 	o.DiskGibHours = v
 }
 
-// GetCostCents returns the CostCents field value
-func (o *UsageAmountDto) GetCostCents() UsageCostDto {
+// GetBoxCount returns the BoxCount field value
+func (o *OrganizationUsageTotalDto) GetBoxCount() int32 {
 	if o == nil {
-		var ret UsageCostDto
+		var ret int32
 		return ret
 	}
 
-	return o.CostCents
+	return o.BoxCount
 }
 
-// GetCostCentsOk returns a tuple with the CostCents field value
+// GetBoxCountOk returns a tuple with the BoxCount field value
 // and a boolean to check if the value has been set.
-func (o *UsageAmountDto) GetCostCentsOk() (*UsageCostDto, bool) {
+func (o *OrganizationUsageTotalDto) GetBoxCountOk() (*int32, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return &o.CostCents, true
+	return &o.BoxCount, true
 }
 
-// SetCostCents sets field value
-func (o *UsageAmountDto) SetCostCents(v UsageCostDto) {
-	o.CostCents = v
+// SetBoxCount sets field value
+func (o *OrganizationUsageTotalDto) SetBoxCount(v int32) {
+	o.BoxCount = v
 }
 
-func (o UsageAmountDto) MarshalJSON() ([]byte, error) {
+func (o OrganizationUsageTotalDto) MarshalJSON() ([]byte, error) {
 	toSerialize,err := o.ToMap()
 	if err != nil {
 		return []byte{}, err
@@ -158,12 +159,12 @@ func (o UsageAmountDto) MarshalJSON() ([]byte, error) {
 	return json.Marshal(toSerialize)
 }
 
-func (o UsageAmountDto) ToMap() (map[string]interface{}, error) {
+func (o OrganizationUsageTotalDto) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["cpuHours"] = o.CpuHours
 	toSerialize["memoryGibHours"] = o.MemoryGibHours
 	toSerialize["diskGibHours"] = o.DiskGibHours
-	toSerialize["costCents"] = o.CostCents
+	toSerialize["boxCount"] = o.BoxCount
 
 	for key, value := range o.AdditionalProperties {
 		toSerialize[key] = value
@@ -172,7 +173,7 @@ func (o UsageAmountDto) ToMap() (map[string]interface{}, error) {
 	return toSerialize, nil
 }
 
-func (o *UsageAmountDto) UnmarshalJSON(data []byte) (err error) {
+func (o *OrganizationUsageTotalDto) UnmarshalJSON(data []byte) (err error) {
 	// This validates that all required properties are included in the JSON object
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
@@ -180,7 +181,7 @@ func (o *UsageAmountDto) UnmarshalJSON(data []byte) (err error) {
 		"cpuHours",
 		"memoryGibHours",
 		"diskGibHours",
-		"costCents",
+		"boxCount",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -197,15 +198,15 @@ func (o *UsageAmountDto) UnmarshalJSON(data []byte) (err error) {
 		}
 	}
 
-	varUsageAmountDto := _UsageAmountDto{}
+	varOrganizationUsageTotalDto := _OrganizationUsageTotalDto{}
 
-	err = json.Unmarshal(data, &varUsageAmountDto)
+	err = json.Unmarshal(data, &varOrganizationUsageTotalDto)
 
 	if err != nil {
 		return err
 	}
 
-	*o = UsageAmountDto(varUsageAmountDto)
+	*o = OrganizationUsageTotalDto(varOrganizationUsageTotalDto)
 
 	additionalProperties := make(map[string]interface{})
 
@@ -213,45 +214,45 @@ func (o *UsageAmountDto) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "cpuHours")
 		delete(additionalProperties, "memoryGibHours")
 		delete(additionalProperties, "diskGibHours")
-		delete(additionalProperties, "costCents")
+		delete(additionalProperties, "boxCount")
 		o.AdditionalProperties = additionalProperties
 	}
 
 	return err
 }
 
-type NullableUsageAmountDto struct {
-	value *UsageAmountDto
+type NullableOrganizationUsageTotalDto struct {
+	value *OrganizationUsageTotalDto
 	isSet bool
 }
 
-func (v NullableUsageAmountDto) Get() *UsageAmountDto {
+func (v NullableOrganizationUsageTotalDto) Get() *OrganizationUsageTotalDto {
 	return v.value
 }
 
-func (v *NullableUsageAmountDto) Set(val *UsageAmountDto) {
+func (v *NullableOrganizationUsageTotalDto) Set(val *OrganizationUsageTotalDto) {
 	v.value = val
 	v.isSet = true
 }
 
-func (v NullableUsageAmountDto) IsSet() bool {
+func (v NullableOrganizationUsageTotalDto) IsSet() bool {
 	return v.isSet
 }
 
-func (v *NullableUsageAmountDto) Unset() {
+func (v *NullableOrganizationUsageTotalDto) Unset() {
 	v.value = nil
 	v.isSet = false
 }
 
-func NewNullableUsageAmountDto(val *UsageAmountDto) *NullableUsageAmountDto {
-	return &NullableUsageAmountDto{value: val, isSet: true}
+func NewNullableOrganizationUsageTotalDto(val *OrganizationUsageTotalDto) *NullableOrganizationUsageTotalDto {
+	return &NullableOrganizationUsageTotalDto{value: val, isSet: true}
 }
 
-func (v NullableUsageAmountDto) MarshalJSON() ([]byte, error) {
+func (v NullableOrganizationUsageTotalDto) MarshalJSON() ([]byte, error) {
 	return json.Marshal(v.value)
 }
 
-func (v *NullableUsageAmountDto) UnmarshalJSON(src []byte) error {
+func (v *NullableOrganizationUsageTotalDto) UnmarshalJSON(src []byte) error {
 	v.isSet = true
 	return json.Unmarshal(src, &v.value)
 }

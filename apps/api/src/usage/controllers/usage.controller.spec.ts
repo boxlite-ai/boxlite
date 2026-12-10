@@ -45,7 +45,7 @@ describe('UsageController', () => {
 
   it('mounts per-Box usage under the organization and forwards the query', async () => {
     const getBoxUsage = Object.getOwnPropertyDescriptor(UsageController.prototype, 'getBoxUsage')?.value
-    const query = { granularity: UsageConcurrencyGranularity.HOUR }
+    const query = { page: 2, pageSize: 10 }
 
     await controller.getBoxUsage('org-1', query)
 

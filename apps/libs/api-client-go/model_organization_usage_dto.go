@@ -24,11 +24,11 @@ var _ MappedNullable = &OrganizationUsageDto{}
 type OrganizationUsageDto struct {
 	From time.Time `json:"from"`
 	To time.Time `json:"to"`
-	Granularity string `json:"granularity"`
-	Total UsageAmountDto `json:"total"`
-	// Boxes with archived usage in the range.
-	Boxes []OrganizationBoxUsageDto `json:"boxes"`
-	Buckets []OrganizationUsageBucketDto `json:"buckets"`
+	Page int32 `json:"page"`
+	PageSize int32 `json:"pageSize"`
+	Total OrganizationUsageTotalDto `json:"total"`
+	// Page of Boxes with archived usage in the range.
+	Items []OrganizationBoxUsageDto `json:"items"`
 	AdditionalProperties map[string]interface{}
 }
 
@@ -38,14 +38,14 @@ type _OrganizationUsageDto OrganizationUsageDto
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewOrganizationUsageDto(from time.Time, to time.Time, granularity string, total UsageAmountDto, boxes []OrganizationBoxUsageDto, buckets []OrganizationUsageBucketDto) *OrganizationUsageDto {
+func NewOrganizationUsageDto(from time.Time, to time.Time, page int32, pageSize int32, total OrganizationUsageTotalDto, items []OrganizationBoxUsageDto) *OrganizationUsageDto {
 	this := OrganizationUsageDto{}
 	this.From = from
 	this.To = to
-	this.Granularity = granularity
+	this.Page = page
+	this.PageSize = pageSize
 	this.Total = total
-	this.Boxes = boxes
-	this.Buckets = buckets
+	this.Items = items
 	return &this
 }
 
@@ -105,34 +105,58 @@ func (o *OrganizationUsageDto) SetTo(v time.Time) {
 	o.To = v
 }
 
-// GetGranularity returns the Granularity field value
-func (o *OrganizationUsageDto) GetGranularity() string {
+// GetPage returns the Page field value
+func (o *OrganizationUsageDto) GetPage() int32 {
 	if o == nil {
-		var ret string
+		var ret int32
 		return ret
 	}
 
-	return o.Granularity
+	return o.Page
 }
 
-// GetGranularityOk returns a tuple with the Granularity field value
+// GetPageOk returns a tuple with the Page field value
 // and a boolean to check if the value has been set.
-func (o *OrganizationUsageDto) GetGranularityOk() (*string, bool) {
+func (o *OrganizationUsageDto) GetPageOk() (*int32, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return &o.Granularity, true
+	return &o.Page, true
 }
 
-// SetGranularity sets field value
-func (o *OrganizationUsageDto) SetGranularity(v string) {
-	o.Granularity = v
+// SetPage sets field value
+func (o *OrganizationUsageDto) SetPage(v int32) {
+	o.Page = v
+}
+
+// GetPageSize returns the PageSize field value
+func (o *OrganizationUsageDto) GetPageSize() int32 {
+	if o == nil {
+		var ret int32
+		return ret
+	}
+
+	return o.PageSize
+}
+
+// GetPageSizeOk returns a tuple with the PageSize field value
+// and a boolean to check if the value has been set.
+func (o *OrganizationUsageDto) GetPageSizeOk() (*int32, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return &o.PageSize, true
+}
+
+// SetPageSize sets field value
+func (o *OrganizationUsageDto) SetPageSize(v int32) {
+	o.PageSize = v
 }
 
 // GetTotal returns the Total field value
-func (o *OrganizationUsageDto) GetTotal() UsageAmountDto {
+func (o *OrganizationUsageDto) GetTotal() OrganizationUsageTotalDto {
 	if o == nil {
-		var ret UsageAmountDto
+		var ret OrganizationUsageTotalDto
 		return ret
 	}
 
@@ -141,7 +165,7 @@ func (o *OrganizationUsageDto) GetTotal() UsageAmountDto {
 
 // GetTotalOk returns a tuple with the Total field value
 // and a boolean to check if the value has been set.
-func (o *OrganizationUsageDto) GetTotalOk() (*UsageAmountDto, bool) {
+func (o *OrganizationUsageDto) GetTotalOk() (*OrganizationUsageTotalDto, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -149,56 +173,32 @@ func (o *OrganizationUsageDto) GetTotalOk() (*UsageAmountDto, bool) {
 }
 
 // SetTotal sets field value
-func (o *OrganizationUsageDto) SetTotal(v UsageAmountDto) {
+func (o *OrganizationUsageDto) SetTotal(v OrganizationUsageTotalDto) {
 	o.Total = v
 }
 
-// GetBoxes returns the Boxes field value
-func (o *OrganizationUsageDto) GetBoxes() []OrganizationBoxUsageDto {
+// GetItems returns the Items field value
+func (o *OrganizationUsageDto) GetItems() []OrganizationBoxUsageDto {
 	if o == nil {
 		var ret []OrganizationBoxUsageDto
 		return ret
 	}
 
-	return o.Boxes
+	return o.Items
 }
 
-// GetBoxesOk returns a tuple with the Boxes field value
+// GetItemsOk returns a tuple with the Items field value
 // and a boolean to check if the value has been set.
-func (o *OrganizationUsageDto) GetBoxesOk() ([]OrganizationBoxUsageDto, bool) {
+func (o *OrganizationUsageDto) GetItemsOk() ([]OrganizationBoxUsageDto, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return o.Boxes, true
+	return o.Items, true
 }
 
-// SetBoxes sets field value
-func (o *OrganizationUsageDto) SetBoxes(v []OrganizationBoxUsageDto) {
-	o.Boxes = v
-}
-
-// GetBuckets returns the Buckets field value
-func (o *OrganizationUsageDto) GetBuckets() []OrganizationUsageBucketDto {
-	if o == nil {
-		var ret []OrganizationUsageBucketDto
-		return ret
-	}
-
-	return o.Buckets
-}
-
-// GetBucketsOk returns a tuple with the Buckets field value
-// and a boolean to check if the value has been set.
-func (o *OrganizationUsageDto) GetBucketsOk() ([]OrganizationUsageBucketDto, bool) {
-	if o == nil {
-		return nil, false
-	}
-	return o.Buckets, true
-}
-
-// SetBuckets sets field value
-func (o *OrganizationUsageDto) SetBuckets(v []OrganizationUsageBucketDto) {
-	o.Buckets = v
+// SetItems sets field value
+func (o *OrganizationUsageDto) SetItems(v []OrganizationBoxUsageDto) {
+	o.Items = v
 }
 
 func (o OrganizationUsageDto) MarshalJSON() ([]byte, error) {
@@ -213,10 +213,10 @@ func (o OrganizationUsageDto) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["from"] = o.From
 	toSerialize["to"] = o.To
-	toSerialize["granularity"] = o.Granularity
+	toSerialize["page"] = o.Page
+	toSerialize["pageSize"] = o.PageSize
 	toSerialize["total"] = o.Total
-	toSerialize["boxes"] = o.Boxes
-	toSerialize["buckets"] = o.Buckets
+	toSerialize["items"] = o.Items
 
 	for key, value := range o.AdditionalProperties {
 		toSerialize[key] = value
@@ -232,10 +232,10 @@ func (o *OrganizationUsageDto) UnmarshalJSON(data []byte) (err error) {
 	requiredProperties := []string{
 		"from",
 		"to",
-		"granularity",
+		"page",
+		"pageSize",
 		"total",
-		"boxes",
-		"buckets",
+		"items",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -267,10 +267,10 @@ func (o *OrganizationUsageDto) UnmarshalJSON(data []byte) (err error) {
 	if err = json.Unmarshal(data, &additionalProperties); err == nil {
 		delete(additionalProperties, "from")
 		delete(additionalProperties, "to")
-		delete(additionalProperties, "granularity")
+		delete(additionalProperties, "page")
+		delete(additionalProperties, "pageSize")
 		delete(additionalProperties, "total")
-		delete(additionalProperties, "boxes")
-		delete(additionalProperties, "buckets")
+		delete(additionalProperties, "items")
 		o.AdditionalProperties = additionalProperties
 	}
 
