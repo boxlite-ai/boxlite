@@ -106,6 +106,39 @@ describe('BoxStateWaiterService', () => {
     jest.useRealTimers()
   })
 
+  /**
+   * A cache read can hang forever (connected-but-silent Redis behind the
+   * TypeORM query cache). The fresh read is armed independently of that read's
+   * settlement, and the timeout's diagnostic read races its own deadline, so
+   * the wait still ends at — not after — its timeout.
+   */
+  it('still settles at the timeout when the post-subscribe cache read hangs', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    boxService.findOneByIdOrName.mockImplementation(
+      (_id: string, _organizationId: string, _returnDestroyed?: unknown, _lockTimeoutMs?: unknown, cacheOff?: boolean) =>
+        cacheOff === false
+          ? Promise.resolve({ id: 'box-1', state: BoxState.STARTING })
+          : new Promise(() => undefined),
+    )
+    const pending = waiter
+      .waitForStarted('box-1', 'org-1', 30, undefined, { id: 'box-1', state: BoxState.CREATING })
+      .catch((error) => error)
+
+    await jest.advanceTimersByTimeAsync(0)
+    await jest.advanceTimersByTimeAsync(2000)
+    // The fresh read fires even though the cache read never settled.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+
+    await jest.advanceTimersByTimeAsync(30_000)
+    await jest.advanceTimersByTimeAsync(2_000)
+
+    const error = await pending
+    expect(error).toBeInstanceOf(RequestTimeoutException)
+    expect(error.getResponse()).toMatchObject({ boxId: 'box-1' })
+    jest.useRealTimers()
+  })
+
   it('resolves concurrent waiters for the same box from one state event', async () => {
     const { waiter, subscriber } = makeWaiter()
     const first = waiter.waitForStarted('box-1', 'org-1', 5)

@@ -25,6 +25,10 @@ type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
 // genuinely long transitions.
 const FRESH_STATE_READ_FALLBACK_DELAY_MS = 2_000
 
+// Ceiling for the timeout's diagnostic read: it shares the cache lane the wait
+// already found hanging, so it must never outlive the timeout it explains.
+const TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS = 2_000
+
 @Injectable()
 export class BoxStateWaiterService implements OnModuleDestroy {
   private readonly logger = new Logger(BoxStateWaiterService.name)
@@ -166,33 +170,41 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // only after a short grace period: the optimistic path ends by event
       // without this query, and the stale-cache path trades at most the grace
       // period of extra latency for skipping the query in the common case.
+      //
+      // The timer is armed synchronously as an independent settlement path:
+      // arming it inside the cache read's `.then` would leave the waiter blind
+      // when that read never settles (a connected-but-silent Redis behind the
+      // TypeORM query cache), which used to hang the whole wait past its
+      // timeout. The timer no-ops once the wait has finished, so the optimistic
+      // path still pays no query.
+      freshReadTimer = setTimeout(() => {
+        if (finished) return
+        this.boxService
+          .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+          .then((fresh) => {
+            if (finished) return
+            if (fresh.state === targetState) return finish(fresh)
+            this.assertNotFailed(fresh.id, fresh.state, fresh.errorReason)
+          })
+          .catch((error) => {
+            // A failed box the fresh read uncovered is exactly what this
+            // read exists to surface, so it fails the wait; only a read
+            // error is warn-only, because the event subscription and the
+            // timeout still bound the wait.
+            if (error instanceof BoxReadinessError || error instanceof BadRequestException) {
+              fail(error)
+              return
+            }
+            this.logger.warn(`Fresh state read for box ${boxId} failed: ${error}`)
+          })
+      }, FRESH_STATE_READ_FALLBACK_DELAY_MS)
+
       this.boxService
         .findOneByIdOrName(boxId, organizationId)
         .then((box) => {
           if (finished) return
           if (box.state === targetState) return finish(box)
           this.assertNotFailed(box.id, box.state, box.errorReason)
-          freshReadTimer = setTimeout(() => {
-            if (finished) return
-            this.boxService
-              .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-              .then((fresh) => {
-                if (finished) return
-                if (fresh.state === targetState) return finish(fresh)
-                this.assertNotFailed(fresh.id, fresh.state, fresh.errorReason)
-              })
-              .catch((error) => {
-                // A failed box the fresh read uncovered is exactly what this
-                // read exists to surface, so it fails the wait; only a read
-                // error is warn-only, because the event subscription and the
-                // timeout still bound the wait.
-                if (error instanceof BoxReadinessError || error instanceof BadRequestException) {
-                  fail(error)
-                  return
-                }
-                this.logger.warn(`Fresh state read for box ${boxId} failed: ${error}`)
-              })
-          }, FRESH_STATE_READ_FALLBACK_DELAY_MS)
         })
         .catch(fail)
 
@@ -223,8 +235,11 @@ export class BoxStateWaiterService implements OnModuleDestroy {
    * `Retry-After` derived from it.
    *
    * Reading the box again costs a query, but only on a path that has already
-   * spent the full wait and is about to fail. Any failure to read it leaves
-   * the plain timeout, which was the whole answer before and is still true.
+   * spent the full wait and is about to fail. That read shares the cache lane
+   * with the wait's own reads, so it races a short deadline — a hung cache
+   * read (connected-but-silent Redis) must not extend a timeout that has
+   * already fired. Any failure to read it leaves the plain timeout, which was
+   * the whole answer before and is still true.
    */
   private async timedOut(
     boxId: string,
@@ -232,14 +247,32 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     targetState: BoxState,
   ): Promise<RequestTimeoutException> {
     const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
+    let deadline: NodeJS.Timeout | undefined
     try {
-      const box = await this.boxService.findOneByIdOrName(boxId, organizationId)
-      const { progress } = await this.toBoxDto(box)
-      if (progress) {
-        return new BoxPreparingImageTimeoutError(message, progress, boxId)
+      const read = await Promise.race([
+        this.boxService.findOneByIdOrName(boxId, organizationId).then(
+          (box) => ({ box, error: undefined as unknown }),
+          (error) => ({ box: undefined, error }),
+        ),
+        new Promise<{ box: undefined; error: unknown }>((resolve) => {
+          deadline = setTimeout(
+            () => resolve({ box: undefined, error: new Error(`diagnostic read exceeded its deadline`) }),
+            TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS,
+          )
+        }),
+      ])
+      if (read.box) {
+        const { progress } = await this.toBoxDto(read.box)
+        if (progress) {
+          return new BoxPreparingImageTimeoutError(message, progress, boxId)
+        }
+      } else {
+        this.logger.warn(`Failed to read what box ${boxId} was waiting on at timeout: ${read.error}`)
       }
     } catch (error) {
       this.logger.warn(`Failed to read what box ${boxId} was waiting on at timeout: ${error}`)
+    } finally {
+      clearTimeout(deadline)
     }
     // Startup outlives this wait. Keep its identity even if the progress read
     // failed so callers can inspect the existing box without creating another.
