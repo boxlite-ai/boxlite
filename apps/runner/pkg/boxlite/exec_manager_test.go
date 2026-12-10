@@ -263,9 +263,9 @@ func TestResolveFetchesARestartedMainThatAlreadyExited(t *testing.T) {
 	}
 }
 
-// A listed pending entry has not started its process yet. Recovery watches it
-// like a running session instead of settling for a cached result.
-func TestResolveWatchesAPendingExecutionUntilItExits(t *testing.T) {
+// A listed pending entry has no process yet. Recovery leaves it with the guest
+// instead of settling for a cached result, and adopts it once it runs.
+func TestResolveLeavesAPendingExecutionUnadopted(t *testing.T) {
 	manager := newQuietManager(t)
 	retained := registerStub(t, manager, "starting", &stubExecHandle{})
 	retained.BoxID, retained.recovered = "api-box", true
@@ -276,29 +276,30 @@ func TestResolveWatchesAPendingExecutionUntilItExits(t *testing.T) {
 		entries: []sdk.ExecutionInfo{{ExecutionID: "starting", Status: "pending", StartedAt: 1_000}},
 		handle:  starting,
 	}
-	t.Cleanup(func() { close(starting.done) })
+	var settle sync.Once
+	t.Cleanup(func() { settle.Do(func() { close(starting.done) }) })
 
+	_, err := manager.resolve(context.Background(), source, "starting", "api-box")
+	if !errors.Is(err, ErrExecNotFound) {
+		t.Fatalf("a pending entry was adopted or reused: %v", err)
+	}
+	if source.gets != 0 {
+		t.Fatalf("a pending entry acquired a control handle: gets=%d", source.gets)
+	}
+
+	source.entries[0].Status = "running"
 	current, err := manager.resolve(context.Background(), source, "starting", "api-box")
 	if err != nil || current == retained {
-		t.Fatalf("a pending entry settled for a cached result: execution=%v, err=%v", current, err)
+		t.Fatalf("a running entry was not recovered: execution=%v, err=%v", current, err)
 	}
-	select {
-	case <-current.Done:
-		t.Fatal("a pending entry settled before its process exited")
-	default:
-	}
-	if source.gets != 1 {
-		t.Fatalf("a pending entry did not recover a control handle: gets=%d", source.gets)
-	}
-
-	starting.done <- struct{}{}
+	settle.Do(func() { close(starting.done) })
 	select {
 	case <-current.Done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("the pending entry was not watched for its exit")
+		t.Fatal("the recovered entry was not watched for its exit")
 	}
 	if current.ExitCode != 42 {
-		t.Fatalf("pending entry exit was not recorded: %d", current.ExitCode)
+		t.Fatalf("recovered exit was not recorded: %d", current.ExitCode)
 	}
 }
 

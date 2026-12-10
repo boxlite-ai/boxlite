@@ -560,10 +560,14 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		}
 		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, id)
 	}
+	// A pending entry has no process yet, so there is nothing to control, watch
+	// or cache. It is adopted once the guest lists it running.
+	if info.Status == "pending" {
+		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, id)
+	}
 	// A completed entry settles for the cached result only while it is the same
-	// execution: a restarted main can exit before its next lookup. A pending
-	// entry is still starting, so it recovers a handle like a running one.
-	if cached != nil && info.Status == "completed" && cached.sameExecution(info.StartedAt) {
+	// execution: a restarted main can exit before its next lookup.
+	if cached != nil && info.Status != "running" && cached.sameExecution(info.StartedAt) {
 		return cached, nil
 	}
 	handle, err := source.get(ctx, id)
@@ -602,7 +606,7 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		// Nothing attaches to the replaced entry again; release its subscribers.
 		cached.closeOutput()
 	}
-	if info.Status != "completed" {
+	if info.Status == "running" {
 		go m.watchRecovered(execution)
 	}
 	return execution, nil

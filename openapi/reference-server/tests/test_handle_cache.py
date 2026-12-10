@@ -595,6 +595,38 @@ class ExecutionRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.status_code, 404)
         self._sessions(handle).get.assert_not_awaited()
 
+    async def test_get_execution_answers_pending_until_the_start_settles(self) -> None:
+        handle = self._box()
+        self._sessions(handle).list.return_value = [
+            _make_execution_info("starting", status="pending")
+        ]
+        execution = self._fake("starting")
+        self._sessions(handle).get.return_value = execution
+
+        body = await SERVER.get_execution("demo", "box-1", "starting", _auth={})
+
+        self.assertEqual((body["status"], body["exit_code"]), ("pending", None))
+        self.assertIsNone(body["duration_ms"])
+        refused = await SERVER.signal_execution(
+            "demo",
+            "box-1",
+            "starting",
+            SERVER.SignalRequest(signal=15),
+            _auth={},
+        )
+        self.assertEqual(refused.status_code, 409)
+        self.assertFalse(execution.killed)
+
+        # A start that fails settles like any other exit.
+        execution.finish(125)
+        active = SERVER.state.active_executions["starting"]
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if active.status != "pending":
+                break
+        body = await SERVER.get_execution("demo", "box-1", "starting", _auth={})
+        self.assertEqual((body["status"], body["exit_code"]), ("completed", 125))
+
     async def test_execution_from_another_box_is_not_recovered(self) -> None:
         self._box("box-2")
         execution = self._fake("exec-1")

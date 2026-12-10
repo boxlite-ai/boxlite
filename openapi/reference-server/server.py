@@ -570,6 +570,7 @@ async def get_active_execution_or_recover(
         started_at=datetime.fromtimestamp(
             info.started_at / 1000, tz=timezone.utc
         ),
+        status=info.status,
     )
     if info.status == "completed":
         await settle_execution(active)
@@ -578,7 +579,7 @@ async def get_active_execution_or_recover(
         if existing.box_id != canonical:
             raise execution_not_found(exec_id)
         return existing
-    if info.status == "running":
+    if info.status in ("running", "pending"):
         asyncio.create_task(watch_execution(active))
     return active
 
@@ -1166,7 +1167,9 @@ async def get_execution(
         "status": active.status,
         "exit_code": active.exit_code,
         "started_at": active.started_at.isoformat(),
-        "duration_ms": int(elapsed * 1000) if active.status != "running" else None,
+        "duration_ms": (
+            int(elapsed * 1000) if active.status not in ("running", "pending") else None
+        ),
         "error_message": active.error_message,
     }
 

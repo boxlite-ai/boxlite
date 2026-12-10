@@ -388,19 +388,25 @@ impl ExecutionRegistry {
 
     /// Settle a reservation whose start failed, so a client that saw it listed
     /// as pending reads the failure instead of finding the entry gone.
+    ///
+    /// The reservation's own drop is disarmed only once the record is in
+    /// place: a request cancelled on the way still settles as a cancelled
+    /// start.
     pub async fn fail_reservation(
         &self,
         reservation: &ExecutionReservation,
         detail: String,
     ) -> bool {
+        let settled = self
+            .settle_reserved_id(
+                &reservation.execution_id,
+                reservation.ticket,
+                &reservation.metadata,
+                detail,
+            )
+            .await;
         reservation.released.store(true, Ordering::Release);
-        self.settle_reserved_id(
-            &reservation.execution_id,
-            reservation.ticket,
-            &reservation.metadata,
-            detail,
-        )
-        .await
+        settled
     }
 
     /// A dropped, unpublished reservation belongs to a cancelled Exec.
@@ -1614,6 +1620,50 @@ mod release_tests {
         .expect("a dropped reservation must settle its execution id");
         let ExecutionLookup::Tombstone(snapshot) = settled else {
             panic!("a cancelled start must leave a terminal record");
+        };
+        assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
+        assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
+    }
+
+    /// A failed start whose request is cancelled while it waits for the
+    /// registry must still settle its reservation.
+    #[tokio::test]
+    async fn a_cancelled_failure_still_settles_its_reservation() {
+        let registry = ExecutionRegistry::new();
+        let reservation = registry
+            .reserve(
+                "cancelled-failure".into(),
+                reserved_metadata("cancelled-failure"),
+            )
+            .await
+            .expect("reservation must succeed");
+        let failure = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry
+                    .fail_reservation(&reservation, "spawn failed".to_owned())
+                    .await
+            })
+        };
+        {
+            let _held = registry.inner.lock().await;
+            tokio::task::yield_now().await;
+            failure.abort();
+            tokio::task::yield_now().await;
+        }
+
+        let settled = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(lookup) = registry.lookup("cancelled-failure").await {
+                    break lookup;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a cancelled failure must settle its execution id");
+        let ExecutionLookup::Tombstone(snapshot) = settled else {
+            panic!("a cancelled failure must leave a terminal record");
         };
         assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
         assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
