@@ -440,7 +440,7 @@ export const gcpClickHouseProvider =
         allowStoppingForUpdate: false,
       },
       // The startup script is not ignored: a rotated password must reach the host.
-      { ignoreChanges: ['bootDisk'], dependsOn: [...access, ...dependsOn] },
+      { ignoreChanges: ['bootDisk', 'machineType'], dependsOn: [...access, ...dependsOn] },
     )
 
     const firewall = new gcp.compute.Firewall('ClickHouseFirewall', {
