@@ -61,14 +61,25 @@ See the [App command reference](../../docs/reference/cli/app.md).
 
 ## GitHub CI (in development)
 
-`boxlite --context dev ci list` lists the selected BoxLite organization’s JIT Boxes, newest first, from the same inventory as the Dashboard.
-It uses the authentication of `boxlite api` and the context URL and path prefix of `boxlite ci connect`.
-Remote CI endpoints require HTTPS. Local HTTP is supported on `localhost`, `127.0.0.1` and `[::1]`.
-Each row includes the runner name, Box ID, assigned `owner/repo:run_id`, Box state and creation time.
-Unassigned runs show `—` in the table and `null` in JSON or YAML.
+Use the current BoxLite organization's REST context for CI commands. Remote endpoints require HTTPS. Local HTTP is supported on `localhost`, `127.0.0.1` and `[::1]`.
 
-Use `--page 2 --limit 25` for another page or `--format json` for structured output.
-The default page size is 25, with a maximum of 200.
+| Command | Result |
+| --- | --- |
+| `boxlite ci list` | Active CI Boxes, newest first, with the assigned GitHub run and job ID. |
+| `boxlite ci list -a -q` | IDs for all CI Boxes in the inventory, one per line. |
+| `boxlite ci job 149425331404 --repo boxlite-ai/boxlite` | Latest local job status, labels, run ID and confirmed Box ID. |
+| `boxlite ci status` | CI availability, occupied slots and effective slot limit. |
+| `boxlite ci connections` | Saved GitHub accounts, listener status and private-repository policy. |
+| `boxlite ci connections --remove boxlite-ai` | Disconnect the exact account in this organization. |
+| `boxlite ci limit` | Configured and effective CI limits. |
+
+Use `ci ls` as an alias for `ci list` and `--format json` or `--format yaml` for structured inventory. The CLI fetches successive inventory pages. Missing assignments display as `—` in tables and `null` in structured output.
+
+Organization CI readers can inspect public and private jobs belonging to their organization. Job lookups use BoxLite's saved records. If those records cannot identify the organization and repository, the API returns 404.
+
+Owners with `write:boxes` and `delete:boxes` can inspect connections and change limits. Use `boxlite ci limit 4` to set four slots, `boxlite ci limit 0` to pause new admissions, and `boxlite ci limit --reset` to inherit the account allowance.
+
+Disconnecting stops new jobs for the binding and lets running jobs finish. The server cancels pending browser authorizations in the organization and pending device authorizations for that CI App. A successful disconnect prints `Disconnected boxlite-ai.` for the example above.
 
 ### Connect a GitHub account
 

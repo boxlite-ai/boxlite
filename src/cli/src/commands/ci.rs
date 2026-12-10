@@ -1,4 +1,5 @@
 mod list;
+mod management;
 
 use anyhow::{Context, bail};
 use boxlite::BoxliteRestOptions;
@@ -23,6 +24,14 @@ enum CiCommand {
     /// List JIT Boxes and their assigned GitHub Actions runs.
     #[command(visible_alias = "ls")]
     List(list::ListArgs),
+    /// Show a locally observed GitHub Actions job in its repository.
+    Job(management::JobArgs),
+    /// Show hosted CI availability and occupied slots.
+    Status,
+    /// List saved GitHub connections or disconnect an account.
+    Connections(management::ConnectionArgs),
+    /// Show, set or reset the CI concurrency limit.
+    Limit(management::LimitArgs),
 }
 
 #[derive(Args, Debug)]
@@ -40,8 +49,23 @@ struct ConnectArgs {
 pub async fn execute(args: CiArgs, global: &GlobalFlags) -> anyhow::Result<()> {
     match args.command {
         CiCommand::Connect(args) => connect(args, global).await,
-        CiCommand::List(args) => list::execute(args, global).await,
+        CiCommand::List(args) => list::execute(args, &management_api(global).await?).await,
+        CiCommand::Job(args) => management::job(args, &management_api(global).await?).await,
+        CiCommand::Status => management::status(&management_api(global).await?).await,
+        CiCommand::Connections(args) => {
+            management::connections(args, &management_api(global).await?).await
+        }
+        CiCommand::Limit(args) => management::limit(args, &management_api(global).await?).await,
     }
+}
+
+async fn management_api(global: &GlobalFlags) -> anyhow::Result<crate::commands::app::Api> {
+    let api = crate::commands::app::Api::connect_with_base(global, None, async |options| {
+        context_base(&options)
+    })
+    .await?;
+    validate_ci_url(&api.base)?;
+    Ok(api)
 }
 
 async fn connect(args: ConnectArgs, global: &GlobalFlags) -> anyhow::Result<()> {
