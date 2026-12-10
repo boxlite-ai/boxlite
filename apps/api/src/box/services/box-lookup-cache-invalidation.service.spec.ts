@@ -186,7 +186,7 @@ describe('BoxLookupCacheInvalidationService', () => {
   it('deletes the exact auth-token key without a Redis key scan', async () => {
     const { service, del, exec } = makeService()
 
-    service.invalidate({ authToken: 'token-1' })
+    void service.invalidateAndWait({ authToken: 'token-1' })
     await Promise.resolve()
 
     expect(del).toHaveBeenCalledTimes(1)
@@ -200,7 +200,7 @@ describe('BoxLookupCacheInvalidationService', () => {
   it('deletes lookup keys and the token key when a full box is passed', async () => {
     const { service, del, exec } = makeService()
 
-    service.invalidate({
+    void service.invalidateAndWait({
       id: 'box-1',
       organizationId: 'org-1',
       name: 'name-1',
@@ -225,13 +225,13 @@ describe('BoxLookupCacheInvalidationService', () => {
     try {
       const { service, exec } = makeService()
 
-      service.invalidate({ id: 'box-1', organizationId: 'org-1', name: 'name-1', authToken: 'plaintext-token' })
-      service.invalidate({ authToken: 'plaintext-token' })
+      void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1', authToken: 'plaintext-token' })
+      void service.invalidateAndWait({ authToken: 'plaintext-token' })
       await Promise.resolve()
 
       exec.mockRejectedValue(new Error('Redis unavailable'))
-      service.invalidate({ id: 'box-2', organizationId: 'org-1', name: 'name-2', authToken: 'plaintext-token' })
-      service.invalidate({ authToken: 'plaintext-token' })
+      void service.invalidateAndWait({ id: 'box-2', organizationId: 'org-1', name: 'name-2', authToken: 'plaintext-token' })
+      void service.invalidateAndWait({ authToken: 'plaintext-token' })
       await new Promise((resolve) => setImmediate(resolve))
 
       for (const log of [...debug.mock.calls, ...warn.mock.calls]) {
@@ -245,7 +245,7 @@ describe('BoxLookupCacheInvalidationService', () => {
   it('invalidates current and previous ID/name variants in one pipeline', async () => {
     const { service, del, exec } = makeService()
 
-    service.invalidate({
+    void service.invalidateAndWait({
       id: 'box-1',
       organizationId: 'org-new',
       previousOrganizationId: 'org-old',
@@ -271,7 +271,7 @@ describe('BoxLookupCacheInvalidationService', () => {
     const redis = { pipeline: jest.fn() }
     const service = new BoxLookupCacheInvalidationService({ queryResultCache: undefined } as any, redis as any)
 
-    service.invalidate({ authToken: 'token-1' })
+    void service.invalidateAndWait({ authToken: 'token-1' })
 
     expect(redis.pipeline).not.toHaveBeenCalled()
   })
@@ -283,7 +283,7 @@ describe('BoxLookupCacheInvalidationService', () => {
       const { service, exec } = makeService()
       exec.mockRejectedValue(new Error('Redis unavailable'))
 
-      expect(() => service.invalidate({ authToken: 'token-1' })).not.toThrow()
+      await expect(service.invalidateAndWait({ authToken: 'token-1' })).resolves.toBeUndefined()
       await new Promise((resolve) => setImmediate(resolve))
 
       expect(debug).not.toHaveBeenCalled()
@@ -313,7 +313,7 @@ describe('BoxLookupCacheInvalidationService', () => {
         [null, 1],
       ])
 
-      service.invalidate({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+      void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
       await new Promise((resolve) => setImmediate(resolve))
 
       const failedKey = `typeorm:${boxLookupCacheKeyByName({ organizationId: 'org-1', returnDestroyed: false, boxName: 'name-1' })}`
@@ -335,7 +335,7 @@ describe('BoxLookupCacheInvalidationService', () => {
       // The token key rides last in the pipeline and is the one that failed.
       exec.mockResolvedValue([...Array.from({ length: 8 }, () => [null, 1] as [null, number]), [readonly, null]])
 
-      service.invalidate({ id: 'box-1', organizationId: 'org-1', name: 'name-1', authToken: 'plaintext-token' })
+      void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1', authToken: 'plaintext-token' })
       await new Promise((resolve) => setImmediate(resolve))
 
       expect(debug).not.toHaveBeenCalled()
@@ -355,7 +355,7 @@ describe('BoxLookupCacheInvalidationService', () => {
       const { service, exec } = makeService()
       exec.mockResolvedValue(Array.from({ length: 8 }, () => [null, 1] as [null, number]))
 
-      service.invalidate({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+      void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
       await new Promise((resolve) => setImmediate(resolve))
 
       expect(warn).not.toHaveBeenCalled()

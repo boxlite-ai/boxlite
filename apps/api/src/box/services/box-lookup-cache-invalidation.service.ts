@@ -161,10 +161,6 @@ export class BoxLookupCacheInvalidationService {
     )
   }
 
-  invalidate(args: InvalidateBoxLookupCacheArgs): void {
-    void this.invalidateAndWait(args)
-  }
-
   /** Awaitable invalidation for paths where a stale entry defeats a caller's
    * next lookup (admission commits, ownership changes). */
   async invalidateAndWait(args: InvalidateBoxLookupCacheArgs): Promise<void> {

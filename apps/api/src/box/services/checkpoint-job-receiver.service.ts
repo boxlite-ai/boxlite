@@ -153,7 +153,7 @@ export class CheckpointJobReceiver {
     // Only the committed pending:false write must reach the snapshot; an
     // unchanged Box row is already represented by whoever wrote it last.
     if (source && boxPendingCleared) {
-      await this.cache.invalidate({
+      await this.cache.invalidateAndWait({
         id: source.id,
         organizationId: source.organizationId,
         name: source.name,
@@ -311,7 +311,7 @@ export class CheckpointJobReceiver {
       recordBoxJobOutcome('box.create', changed.outcome, changed.box, changed.job)
       if (changed.outcome === JobStatus.COMPLETED)
         this.recordCheckpointUse(changed.job, changed.box.organizationId, changed.box.id, 'box_restored')
-      await this.cache.invalidate({
+      await this.cache.invalidateAndWait({
         id: changed.box.id,
         organizationId: changed.box.organizationId,
         name: changed.box.name,

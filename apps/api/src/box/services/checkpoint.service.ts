@@ -200,7 +200,7 @@ export class CheckpointService {
         // complete before notifyRunner settles, and a notification failure
         // must not leave the committed pending:true projection unwritten.
         sourceBox.pending = true
-        await this.cache.invalidate({
+        await this.cache.invalidateAndWait({
           id: sourceBox.id,
           organizationId: sourceBox.organizationId,
           name: sourceBox.name,
