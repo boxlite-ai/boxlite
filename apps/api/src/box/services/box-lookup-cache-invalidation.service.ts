@@ -27,6 +27,13 @@ import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 // DEL exactly the keys the cache wrote.
 const TYPEORM_CACHE_KEY_PREFIX = 'typeorm:'
 
+// The write paths here run after a committed write on the request path (admission
+// commits, checkpoint transitions, migration routing), and a connected-but-silent
+// Redis never rejects a pipeline. A local deadline turns that silent wait into a
+// logged miss so every caller stays bounded; a DEL that missed the deadline
+// expires with the cache TTL.
+const REDIS_DEADLINE_MS = 1000
+
 export type ExecAdmissionSnapshot = Pick<
   Box,
   | 'id'
@@ -215,7 +222,7 @@ export class BoxLookupCacheInvalidationService {
           BOX_LOOKUP_CACHE_TTL_MS,
           SNAPSHOT_WATERMARK_TTL_MS,
         )
-        const results = await pipeline.exec()
+        const results = await this.bounded(pipeline.exec(), 'Exec admission snapshot write')
         for (const [error] of results ?? []) {
           if (error) throw error
         }
@@ -223,13 +230,14 @@ export class BoxLookupCacheInvalidationService {
         // The watermark key is intentionally preserved here: it is the ordering
         // fence that outlives the projection, and deleting it would let a
         // delayed stale write-through pass unchecked.
-        await this.redis
-          .del(`box:exec-snapshot:v1:${args.id}`)
-          .catch((delError) =>
-            this.logger.warn(
-              `Fallback DEL of exec admission snapshot for ${args.id} failed: ${delError instanceof Error ? delError.message : String(delError)}`,
-            ),
-          )
+        await this.bounded(
+          this.redis.del(`box:exec-snapshot:v1:${args.id}`),
+          'Fallback DEL of exec admission snapshot',
+        ).catch((delError) =>
+          this.logger.warn(
+            `Fallback DEL of exec admission snapshot for ${args.id} failed: ${delError instanceof Error ? delError.message : String(delError)}`,
+          ),
+        )
         this.logger.warn(
           `Failed to write through exec admission snapshot for ${args.id}: ${error instanceof Error ? error.message : String(error)}`,
         )
@@ -321,8 +329,7 @@ export class BoxLookupCacheInvalidationService {
     // command-level failure — a replica's READONLY, a NOPERM — rides the
     // tuples while the promise itself succeeds, and would otherwise log as a
     // success.
-    return pipeline
-      .exec()
+    return this.bounded(pipeline.exec(), 'Box lookup cache invalidation pipeline')
       .then((results) => {
         const failedKeys: string[] = []
         keys.forEach((key, index) => {
@@ -342,5 +349,18 @@ export class BoxLookupCacheInvalidationService {
       .catch((error) =>
         this.logger.warn(`${failureMessage}: ${error instanceof Error ? error.message : String(error)}`),
       )
+  }
+
+  /** Race a Redis command against a local deadline. The deadline rejects the
+   * wait, not the command — a timed-out DEL may still have committed
+   * server-side, and a rejection that lands after the deadline won must not
+   * surface as an unhandled rejection. */
+  private bounded<T>(operation: Promise<T>, description: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${description} timed out`)), REDIS_DEADLINE_MS)
+    })
+    operation.catch(() => undefined)
+    return Promise.race([operation, deadline]).finally(() => clearTimeout(timer))
   }
 }

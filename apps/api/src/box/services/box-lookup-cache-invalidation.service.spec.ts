@@ -41,11 +41,14 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     pipeline.eval.mockReturnValue(pipeline)
     const get = jest.fn()
     const del = jest.fn().mockResolvedValue(1)
-    const service = new BoxLookupCacheInvalidationService({ queryResultCache: {} } as any, {
-      pipeline: () => pipeline,
-      get,
-      del,
-    } as any)
+    const service = new BoxLookupCacheInvalidationService(
+      { queryResultCache: {} } as any,
+      {
+        pipeline: () => pipeline,
+        get,
+        del,
+      } as any,
+    )
     return { service, pipeline, get, del }
   }
 
@@ -59,7 +62,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     expect(script).toContain('not existingReady')
     // The ordering fence (watermark) must outlive the projection: the guard
     // reads KEYS[2] whenever the projection is missing or unparseable.
-    expect(script).toContain('redis.call(\'GET\', KEYS[2])')
+    expect(script).toContain("redis.call('GET', KEYS[2])")
     expect(script).toContain("redis.call('SET', KEYS[2], tostring(incoming.updatedAt)")
     expect(keyCount).toBe(2)
     expect(key).toBe('box:exec-snapshot:v1:box-1')
@@ -178,7 +181,7 @@ describe('BoxLookupCacheInvalidationService', () => {
   function makeService() {
     const del = jest.fn()
     const exec = jest.fn().mockResolvedValue([[null, 1]])
-    const redis = { pipeline: jest.fn(() => ({ del, exec })) }
+    const redis = { pipeline: jest.fn(() => ({ del, exec })), del: jest.fn().mockResolvedValue(1) }
     const service = new BoxLookupCacheInvalidationService({ queryResultCache: {} } as any, redis as any)
     return { service, redis, del, exec }
   }
@@ -225,12 +228,22 @@ describe('BoxLookupCacheInvalidationService', () => {
     try {
       const { service, exec } = makeService()
 
-      void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1', authToken: 'plaintext-token' })
+      void service.invalidateAndWait({
+        id: 'box-1',
+        organizationId: 'org-1',
+        name: 'name-1',
+        authToken: 'plaintext-token',
+      })
       void service.invalidateAndWait({ authToken: 'plaintext-token' })
       await Promise.resolve()
 
       exec.mockRejectedValue(new Error('Redis unavailable'))
-      void service.invalidateAndWait({ id: 'box-2', organizationId: 'org-1', name: 'name-2', authToken: 'plaintext-token' })
+      void service.invalidateAndWait({
+        id: 'box-2',
+        organizationId: 'org-1',
+        name: 'name-2',
+        authToken: 'plaintext-token',
+      })
       void service.invalidateAndWait({ authToken: 'plaintext-token' })
       await new Promise((resolve) => setImmediate(resolve))
 
@@ -274,6 +287,69 @@ describe('BoxLookupCacheInvalidationService', () => {
     void service.invalidateAndWait({ authToken: 'token-1' })
 
     expect(redis.pipeline).not.toHaveBeenCalled()
+  })
+
+  // A connected-but-silent Redis never rejects the pipeline; the internal
+  // deadline must answer the invalidation within its window so a post-commit
+  // caller (201 responses, checkpoint transitions) is never held hostage, and
+  // the missed DEL expires with the cache TTL.
+  it('answers the invalidation within the internal deadline when a silent Redis never resolves the pipeline', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, exec } = makeService()
+      exec.mockReturnValue(new Promise(() => undefined))
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+
+      const invalidated = service.invalidateAndWait({ authToken: 'token-1' })
+      await jest.advanceTimersByTimeAsync(1_000)
+      await invalidated
+
+      expect(warn).toHaveBeenCalledWith(
+        'Failed to invalidate box lookup cache for an auth token: Box lookup cache invalidation pipeline timed out',
+      )
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  // The write-through rides the same deadline: a stalled snapshot pipeline is
+  // logged as a failed write-through, the fallback DEL runs bounded, and the
+  // lookup-key DEL after it races its own deadline instead of hanging.
+  it('bounds the write-through snapshot and the trailing DEL when a silent Redis stalls the pipelines', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis, exec } = makeService()
+      exec.mockReturnValue(new Promise(() => undefined))
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+
+      const invalidated = service.invalidateAndWait({
+        id: 'box-1',
+        organizationId: 'org-1',
+        name: 'name-1',
+        runnerId: 'runner-1',
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        autoResume: true,
+        autoStop: 0,
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+        updatedAt: new Date('2026-12-08T00:00:10Z'),
+      })
+      await jest.advanceTimersByTimeAsync(1_000)
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to write through exec admission snapshot for box-1'),
+      )
+      // The fallback DEL of the snapshot key raced the same deadline and
+      // resolved through the mock's redis.del.
+      expect(redis.del).toHaveBeenCalledWith('box:exec-snapshot:v1:box-1')
+
+      await jest.advanceTimersByTimeAsync(1_000)
+      await invalidated
+
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Failed to invalidate box lookup cache for box-1'))
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('warns instead of rejecting when the Redis delete fails', async () => {
@@ -335,7 +411,12 @@ describe('BoxLookupCacheInvalidationService', () => {
       // The token key rides last in the pipeline and is the one that failed.
       exec.mockResolvedValue([...Array.from({ length: 8 }, () => [null, 1] as [null, number]), [readonly, null]])
 
-      void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1', authToken: 'plaintext-token' })
+      void service.invalidateAndWait({
+        id: 'box-1',
+        organizationId: 'org-1',
+        name: 'name-1',
+        authToken: 'plaintext-token',
+      })
       await new Promise((resolve) => setImmediate(resolve))
 
       expect(debug).not.toHaveBeenCalled()

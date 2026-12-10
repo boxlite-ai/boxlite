@@ -281,15 +281,17 @@ export class BoxCreationQuotaService {
 
   async reconcileOrganization(organizationId: string, signal?: AbortSignal, fencingToken?: string): Promise<void> {
     const keys = this.keys(organizationId)
-    const begun = await this.redis.eval(
-      BEGIN_RECONCILIATION,
-      4,
-      keys.count,
-      keys.boxes,
-      keys.ready,
-      this.leaseKey(organizationId),
-      fencingToken ?? '',
-    )
+    const begun = (await this.bounded(
+      this.redis.eval(
+        BEGIN_RECONCILIATION,
+        4,
+        keys.count,
+        keys.boxes,
+        keys.ready,
+        this.leaseKey(organizationId),
+        fencingToken ?? '',
+      ),
+    )) as number
     this.assertLeaseOwned(begun)
     signal?.throwIfAborted()
     const startedAt = Date.now()
@@ -319,20 +321,22 @@ export class BoxCreationQuotaService {
     for (let offset = 0; offset < ids.length; offset += RECONCILE_BATCH_SIZE) {
       const batch = ids.slice(offset, offset + RECONCILE_BATCH_SIZE)
       signal?.throwIfAborted()
-      const ensured = await this.redis.eval(
-        ENSURE_ACTIVE,
-        3,
-        keys.count,
-        keys.boxes,
-        this.leaseKey(organizationId),
-        String(startedAt),
-        fencingToken ?? '',
-        ...batch,
-      )
+      const ensured = (await this.bounded(
+        this.redis.eval(
+          ENSURE_ACTIVE,
+          3,
+          keys.count,
+          keys.boxes,
+          this.leaseKey(organizationId),
+          String(startedAt),
+          fencingToken ?? '',
+          ...batch,
+        ),
+      )) as number
       this.assertLeaseOwned(ensured)
     }
 
-    const recorded = await this.redis.hgetall(keys.boxes)
+    const recorded = await this.bounded(this.redis.hgetall(keys.boxes) as Promise<Record<string, string>>)
     const now = Date.now()
     for (const [boxId, value] of Object.entries(recorded)) {
       signal?.throwIfAborted()
@@ -357,14 +361,16 @@ export class BoxCreationQuotaService {
       await this.releaseObserved(organizationId, boxId, value, fencingToken)
     }
     signal?.throwIfAborted()
-    const ready = (await this.redis.eval(
-      FINISH_RECONCILIATION,
-      4,
-      keys.count,
-      keys.boxes,
-      keys.ready,
-      this.leaseKey(organizationId),
-      fencingToken ?? '',
+    const ready = (await this.bounded(
+      this.redis.eval(
+        FINISH_RECONCILIATION,
+        4,
+        keys.count,
+        keys.boxes,
+        keys.ready,
+        this.leaseKey(organizationId),
+        fencingToken ?? '',
+      ),
     )) as number
     this.assertLeaseOwned(ready)
     if (ready === -1) throw new Error('Redis quota keys disappeared during reconciliation')
@@ -434,20 +440,28 @@ export class BoxCreationQuotaService {
    * server-side — so callers treat a timeout exactly like a failed eval: the
    * organization is marked dirty and reconciliation repairs the count. */
   private async evalBounded<T>(script: string, numKeys: number, ...args: string[]): Promise<T> {
+    return (await this.bounded(this.redis.eval(script, numKeys, ...args) as Promise<T>)) as T
+  }
+
+  /** Race any raw Redis wait against the same deadline as evalBounded. The
+   * reconciliation repair's BEGIN/hgetall/ENSURE_ACTIVE/FINISH commands and the
+   * ready-key scan are not evals, and a silent Redis never rejects them: the
+   * deadline turns that silent wait into the unavailable error, which the cron
+   * caller logs and marks dirty (retried next pass, lease released on the way
+   * out) and the create caller answers with the same retryable error as a
+   * failed acquire. The deadline rejects the wait, not the command — a
+   * rejection that lands after the deadline won must not surface as an
+   * unhandled rejection. */
+  private bounded<T>(operation: Promise<T>): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      return (await Promise.race([
-        this.redis.eval(script, numKeys, ...args) as Promise<T>,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5)),
-            QUOTA_EVAL_TIMEOUT_MS,
-          )
-        }),
-      ])) as T
-    } finally {
-      clearTimeout(timer)
-    }
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5)),
+        QUOTA_EVAL_TIMEOUT_MS,
+      )
+    })
+    operation.catch(() => undefined)
+    return Promise.race([operation, deadline]).finally(() => clearTimeout(timer))
   }
 
   private async releaseObserved(
@@ -457,16 +471,18 @@ export class BoxCreationQuotaService {
     fencingToken?: string,
   ): Promise<void> {
     const keys = this.keys(organizationId)
-    const released = await this.redis.eval(
-      RELEASE_OBSERVED,
-      3,
-      keys.count,
-      keys.boxes,
-      this.leaseKey(organizationId),
-      boxId,
-      fencingToken ?? '',
-      observedValue,
-    )
+    const released = (await this.bounded(
+      this.redis.eval(
+        RELEASE_OBSERVED,
+        3,
+        keys.count,
+        keys.boxes,
+        this.leaseKey(organizationId),
+        boxId,
+        fencingToken ?? '',
+        observedValue,
+      ),
+    )) as number
     this.assertLeaseOwned(released)
   }
 
@@ -552,7 +568,9 @@ export class BoxCreationQuotaService {
     const organizations = new Set<string>()
     let cursor = '0'
     do {
-      const [next, keys] = await this.redis.scan(cursor, 'MATCH', 'box:quota:{*}:ready', 'COUNT', 200)
+      const [next, keys] = await this.bounded(
+        this.redis.scan(cursor, 'MATCH', 'box:quota:{*}:ready', 'COUNT', 200) as Promise<[string, string[]]>,
+      )
       cursor = next
       for (const key of keys) {
         const match = /^box:quota:\{(.+)\}:ready$/.exec(key)

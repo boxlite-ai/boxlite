@@ -366,6 +366,38 @@ describe('BoxCreationQuotaService', () => {
     expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
   })
 
+  /**
+   * The scheduled reconciliation runs outside the create path: a silent Redis
+   * must not hang the cron forever. The deadline rejects the raw wait (here
+   * the hgetall observation between BEGIN and FINISH), the lease releases on
+   * the way out, and the organization stays dirty for the next pass — the cron
+   * itself resolves and logs instead of surfacing the unavailable error.
+   */
+  it('releases the lease and marks the organization dirty when a silent Redis stalls the scheduled repair', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis, dataSource, lease } = makeService()
+      ;(redis as any).scan = jest
+        .fn()
+        .mockResolvedValue(['0', [`box:quota:{${encodeURIComponent(organizationId)}}:ready`]])
+      // BEGIN succeeds; the repair then stalls on the raw hgetall observation.
+      redis.eval.mockResolvedValue(0)
+      redis.hgetall.mockReturnValue(new Promise(() => undefined))
+      dataSource.getRepository.mockReturnValue({ find: jest.fn().mockResolvedValue([]) })
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+      const cron = service.reconcileDirty()
+      await jest.advanceTimersByTimeAsync(1_000)
+      await cron
+
+      expect(lease.release).toHaveBeenCalled()
+      expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Redis quota reconciliation failed'))
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('does not release an active Box observed after the PG snapshot', async () => {
     const { service, redis, dataSource } = makeService()
     dataSource.getRepository.mockReturnValue({ find: jest.fn().mockResolvedValue([]) })
