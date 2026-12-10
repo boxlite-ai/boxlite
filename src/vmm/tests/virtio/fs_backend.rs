@@ -2232,6 +2232,119 @@ fn snapshot_skips_the_identities_of_a_removed_export() {
 }
 
 #[test]
+fn snapshot_accepts_a_new_mount_identity_after_cold_restore() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("child"), b"data").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: dir.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let child = fs.lookup(ctx(), root, c"child").unwrap();
+    fs.forget(ctx(), child.inode, 1);
+    fs.freeze();
+    let mut saved = fs.export_state("snapshot", (true, 0)).unwrap();
+    let remembered = &mut saved.identities[0];
+    assert_eq!(remembered.identity, child.attr.st_ino);
+    // Model a snapshot from another mount without requiring mount privileges.
+    remembered.mount_id += 1;
+    let first = state::encode(&state::FsSnapshot {
+        session: saved,
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+    let saved = state::decode(&first, "snapshot").unwrap();
+    let restored = AggregateFs::restore(
+        &saved.session,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dir.0).unwrap(),
+            read_only: false,
+        }],
+    )
+    .unwrap();
+    let reopened = restored.lookup(ctx(), root, c"child").unwrap();
+    assert_ne!(reopened.attr.st_ino, child.attr.st_ino);
+    restored.freeze();
+    let session = restored.export_state("snapshot", (true, 0)).unwrap();
+    state::encode(&state::FsSnapshot { session, ..saved }).unwrap();
+}
+
+#[test]
+fn snapshot_rejects_duplicate_visible_inodes_without_identity_rows() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("first"), b"first").unwrap();
+    fs::write(dir.0.join("second"), b"second").unwrap();
+    let fs = dir.backend();
+    let (root, other, _) = roots(&fs);
+    let first = fs.lookup(ctx(), root, c"first").unwrap();
+    let second = fs.lookup(ctx(), root, c"second").unwrap();
+    fs.freeze();
+    let mut session = fs.export_state("snapshot", (true, 0)).unwrap();
+    session.identities.clear();
+    let valid = state::FsSnapshot {
+        session,
+        queues: vec![QueueSnapshot::default(); 2],
+    };
+    let envelope = state::encode(&valid).unwrap();
+    let root_identity = fs.getattr(ctx(), root, None).unwrap().0.st_ino;
+    let mut accepted = Vec::new();
+    for (node_number, duplicate, export_root, case) in [
+        (second.inode, first.attr.st_ino, false, "two files"),
+        (second.inode, root_identity, false, "a file and an export"),
+        (other, root_identity, true, "two exports"),
+    ] {
+        let mut invalid = valid.clone();
+        invalid
+            .session
+            .nodes
+            .iter_mut()
+            .find(|node| node.node == node_number)
+            .unwrap()
+            .identity = duplicate;
+        if export_root {
+            invalid
+                .session
+                .exports
+                .iter_mut()
+                .find(|export| export.root == node_number)
+                .unwrap()
+                .identity = duplicate;
+        }
+        let snapshot = crate::virtio::DeviceSnapshot {
+            payload: postcard::to_allocvec(&invalid).unwrap(),
+            ..envelope.clone()
+        };
+        if state::decode(&snapshot, "snapshot").is_ok() {
+            accepted.push(case);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "duplicate identities accepted for {accepted:?}"
+    );
+}
+
+#[test]
+fn snapshot_rejects_diverged_queue_cursors() {
+    let fs = AggregateFs::new(Vec::new()).unwrap();
+    fs.freeze();
+    let mut saved = state::FsSnapshot {
+        session: fs.export_state("snapshot", (true, 0)).unwrap(),
+        queues: vec![QueueSnapshot::default(); 2],
+    };
+    let valid = state::encode(&saved).unwrap();
+    saved.queues[1].next_avail += 1;
+    let invalid = crate::virtio::DeviceSnapshot {
+        payload: postcard::to_allocvec(&saved).unwrap(),
+        ..valid
+    };
+    assert!(state::decode(&invalid, "snapshot").is_err());
+}
+
+#[test]
 fn snapshot_restore_replaces_a_saved_identity_key_with_the_reopened_one() {
     if !super::linux_tests::in_unprivileged_child() {
         return;

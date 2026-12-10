@@ -407,7 +407,7 @@ fn check_session(state: &FsState, tag: &str) -> Result<(), SnapshotError> {
     check_allocators(state, &nodes, &inodes, &handles)
 }
 
-/// A snapshot carries one queue state per queue the device serves.
+/// A snapshot carries one queue state per queue and no in-flight requests.
 fn check(snapshot: &FsSnapshot, tag: &str) -> Result<(), SnapshotError> {
     if snapshot.queues.len() != QUEUE_COUNT {
         refuse!(
@@ -415,11 +415,13 @@ fn check(snapshot: &FsSnapshot, tag: &str) -> Result<(), SnapshotError> {
             snapshot.queues.len()
         );
     }
+    if snapshot.queues.iter().any(|q| q.next_avail != q.next_used) {
+        refuse!("virtio-fs snapshot queue indices diverge");
+    }
     check_session(&snapshot.session, tag)
 }
 
-/// Returns each export by root, after checking that roots and names are unique
-/// and each name is one path component.
+/// Returns each export by root after validating names, roots and identities.
 fn check_exports(state: &FsState) -> Result<BTreeMap<u64, u64>, SnapshotError> {
     bound(state.exports.len(), MAX_EXPORTS, "export")?;
     let by_root: BTreeMap<u64, u64> = state
@@ -435,6 +437,13 @@ fn check_exports(state: &FsState) -> Result<BTreeMap<u64, u64>, SnapshotError> {
     if by_root.len() != state.exports.len() || names.len() != state.exports.len() {
         refuse!("two exports share a root or a name");
     }
+    let mut identities = BTreeSet::new();
+    if by_root
+        .values()
+        .any(|identity| !identities.insert(*identity))
+    {
+        refuse!("two exports share a visible inode number");
+    }
     if state
         .exports
         .iter()
@@ -446,30 +455,27 @@ fn check_exports(state: &FsState) -> Result<BTreeMap<u64, u64>, SnapshotError> {
 }
 
 /// Checks that every identity belongs to an export, keeps the aggregate root's
-/// number free, maps one host inode to one visible number and back, and never
-/// disagrees with a saved node about which host inode carries a number.
+/// number free, and maps each mount-specific host inode to one visible number
+/// and back. A row that carries a saved node's number must match that node.
 fn check_identities(
     state: &FsState,
     exports: &BTreeMap<u64, u64>,
     nodes: &Nodes,
 ) -> Result<(), SnapshotError> {
     bound(state.identities.len(), MAX_IDENTITIES, "identity")?;
-    if !state.fuse_initialized && !state.identities.is_empty() {
+    if state.identities.is_empty() {
+        return Ok(());
+    }
+    if !state.fuse_initialized {
         refuse!("uninitialized session cannot contain identities");
     }
-    let files: BTreeSet<(u64, u64, u64)> = nodes
-        .values()
-        .map(|node| (node.export_root, node.dev, node.ino))
-        .collect();
-    let carriers: BTreeMap<u64, (u64, u64, u64)> = nodes
-        .values()
-        .map(|node| (node.identity, (node.export_root, node.dev, node.ino)))
-        .collect();
+    let mut carriers: BTreeMap<u64, &NodeState> =
+        nodes.values().map(|&node| (node.identity, node)).collect();
     let mut keys = BTreeSet::new();
     let mut numbers = BTreeSet::new();
     for identity in &state.identities {
-        let file = (identity.export_root, identity.dev, identity.ino);
-        if !exports.contains_key(&identity.export_root) {
+        let (root, dev, ino) = (identity.export_root, identity.dev, identity.ino);
+        if !exports.contains_key(&root) {
             refuse!("an identity belongs to no export");
         }
         if identity.identity <= ROOT_ID {
@@ -478,12 +484,7 @@ fn check_identities(
                 identity.identity
             );
         }
-        if !keys.insert((
-            identity.export_root,
-            identity.dev,
-            identity.ino,
-            identity.mount_id,
-        )) {
+        if !keys.insert((root, dev, ino, identity.mount_id)) {
             refuse!("two identities share one host inode");
         }
         if !numbers.insert(identity.identity) {
@@ -492,12 +493,31 @@ fn check_identities(
                 identity.identity
             );
         }
-        if (files.contains(&file) || carriers.contains_key(&identity.identity))
-            && carriers.get(&identity.identity) != Some(&file)
+        // A matching identity row supplies the node's mount ID. Another mount
+        // can have the same device and inode under a different visible number.
+        if let Some(node) = carriers.remove(&identity.identity)
+            && (node.export_root, node.dev, node.ino) != (root, dev, ino)
         {
             refuse!(
                 "identity {} disagrees with a node about its host inode",
                 identity.identity
+            );
+        }
+    }
+    for node in carriers.into_values().filter(|node| {
+        node.node != node.export_root && matches!(node.location, NodeLocation::Path(_))
+    }) {
+        let (root, dev, ino) = (node.export_root, node.dev, node.ino);
+        // Without a mount ID, a reopenable child could replace an identity
+        // already recorded for the same host file on restore.
+        if keys
+            .range((root, dev, ino, 0)..=(root, dev, ino, u64::MAX))
+            .next()
+            .is_some()
+        {
+            refuse!(
+                "node {} has no mount ID to distinguish its host inode from a saved identity",
+                node.node
             );
         }
     }
@@ -517,6 +537,7 @@ fn check_nodes<'a>(
 ) -> Result<(Nodes<'a>, Highest), SnapshotError> {
     bound(state.nodes.len(), MAX_NODES, "node")?;
     let mut nodes = BTreeMap::new();
+    let mut identities = BTreeSet::new();
     let mut locals = BTreeSet::new();
     let mut inodes = BTreeMap::new();
     for node in &state.nodes {
@@ -532,6 +553,9 @@ fn check_nodes<'a>(
                 node.node,
                 node.identity
             );
+        }
+        if !identities.insert(node.identity) {
+            refuse!("two nodes share the visible inode number {}", node.identity);
         }
         if !exports.contains_key(&node.export_root) {
             refuse!("node {} belongs to no export", node.node);

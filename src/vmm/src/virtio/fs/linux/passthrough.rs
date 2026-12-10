@@ -209,6 +209,8 @@ pub(crate) fn file_handle(file: &File) -> io::Result<Option<FileHandle>> {
         header: libc::file_handle,
         bytes: [u8; MAX_HANDLE_BYTES],
     }
+    const _: () =
+        assert!(mem::size_of::<libc::file_handle>() == mem::offset_of!(FileHandleBuffer, bytes));
     let mut buffer = FileHandleBuffer {
         header: libc::file_handle {
             handle_bytes: MAX_HANDLE_BYTES as libc::c_uint,
@@ -218,13 +220,13 @@ pub(crate) fn file_handle(file: &File) -> io::Result<Option<FileHandle>> {
         bytes: [0_u8; MAX_HANDLE_BYTES],
     };
     let mut mount_id: libc::c_int = 0;
-    // SAFETY: the empty path addresses the owned descriptor; the header, the
-    // trailing bytes buffer and the mount ID stay alive for the call.
+    // SAFETY: the empty path addresses the owned descriptor. The pointer to the
+    // whole buffer allows the kernel to write both the header and its trailing bytes.
     let result = unsafe {
         libc::name_to_handle_at(
             file.as_raw_fd(),
             c"".as_ptr(),
-            &mut buffer.header,
+            (&raw mut buffer).cast::<libc::file_handle>(),
             &mut mount_id,
             libc::AT_EMPTY_PATH,
         )
