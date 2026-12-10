@@ -185,39 +185,6 @@ test('runtime uploads the single readable archive directly from its build locati
   assert.notEqual(verify().status, 0, 'missing archive')
 })
 
-test('a whole-run retry selects the draft before the build cache, while a targeted build ignores both', async () => {
-  const unit = 'c-linux-x64-gnu'
-  const plan = { attempt: 2, sources: { [unit]: { key: 'existing-cache' } }, drafts: { [unit]: { files: [] } } }
-  for (const [attempt, expected] of [[2, 'retry-draft-2-' + unit], [3, undefined]]) {
-    const selected = await runScript('select', { PLAN: JSON.stringify(plan), UNIT: unit, GITHUB_RUN_ATTEMPT: String(attempt) })
-    assert.equal(selected.draft, expected)
-    const context = { inputs: {}, steps: { select: { outputs: selected }, draft: { outputs: { hit: 'true' } } } }
-    assert.equal(expression(action.runs.steps.find(step => step.id === 'restore').if, context), 'false')
-  }
-})
-
-test('draft staging on BoxLite installs Node only for a planned transfer', () => {
-  const stage = load(readFileSync(new URL('.github/workflows/release-prepare-draft.yml', root))).jobs.stage
-  assert.equal(stage['runs-on'], 'boxlite')
-  const setup = stage.steps.findIndex(step => step.uses?.startsWith('actions/setup-node@'))
-  assert.ok(setup >= 0 && setup < stage.steps.findIndex(step => step.id === 'fetch'))
-  assert.equal(stage.steps[setup].with['node-version'], '22')
-  const unit = 'runner'
-  for (const [drafts, expected] of [[{}, 'false'], [{ [unit]: { files: [{ id: 123 }] } }, 'true']]) {
-    const context = { inputs: { plan: JSON.stringify({ drafts }) }, matrix: { unit } }
-    assert.equal(expression(stage.steps[setup].if, context), expected)
-  }
-})
-
-test('a component command can evaluate draft staging environment before the step is skipped', () => {
-  const workflow = load(readFileSync(new URL('.github/workflows/release-prepare-draft.yml', root)))
-  const fetch = workflow.jobs.stage.steps.find(step => step.id === 'fetch')
-  const env = (unit, plan) => expression(fetch.env.DRAFT_FILES, { matrix: { unit }, inputs: { plan } })
-  assert.doesNotThrow(() => env('', ''))
-  const files = [{ name: 'archive.tgz', id: 123 }]
-  assert.deepEqual(JSON.parse(env('node-linux-x64-gnu', JSON.stringify({ drafts: { 'node-linux-x64-gnu': { files } } }))), files)
-})
-
 test('a byte-valid Actions Cache must still contain exactly the declared wheels and the Linux acceptance client', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'wheel-cache-contract-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

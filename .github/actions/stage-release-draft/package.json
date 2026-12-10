@@ -1,0 +1,8 @@
+{
+  "name": "boxlite-stage-release-draft",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@actions/artifact": "6.3.1"
+  }
+}

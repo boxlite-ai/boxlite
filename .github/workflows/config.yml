@@ -5,6 +5,8 @@ name: Config
 on:
   workflow_call:
     inputs:
+      component: { type: string, default: '' }
+      prepared: { type: string, default: '[]' }
       spec_platform:
         description: Select all, linux-x64, or except-linux-x64.
         type: string
@@ -14,6 +16,10 @@ on:
       platforms:
         description: 'JSON array of platform configurations (os and target)'
         value: ${{ jobs.config.outputs.platforms }}
+
+      build-platforms:
+        description: Platforms still needing a native build.
+        value: ${{ jobs.config.outputs.build-platforms }}
 
       # === Version Configuration ===
       python-versions:
@@ -45,6 +51,7 @@ jobs:
       && 'boxlite' || 'ubuntu-latest' }}
     outputs:
       platforms: ${{ steps.config.outputs.platforms }}
+      build-platforms: ${{ steps.config.outputs.build-platforms }}
       python-versions: ${{ steps.config.outputs.python-versions }}
       node-versions: ${{ steps.config.outputs.node-versions }}
       node-build-version: ${{ steps.config.outputs.node-build-version }}
@@ -58,3 +65,5 @@ jobs:
         id: config
         with:
           spec_platform: ${{ inputs.spec_platform }}
+          component: ${{ inputs.component }}
+          prepared: ${{ inputs.prepared }}

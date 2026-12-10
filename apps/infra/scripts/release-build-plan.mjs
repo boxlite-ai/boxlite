@@ -56,11 +56,6 @@ export function planBuilds({ key, attempt, jobs }) {
   return { key, attempt, sources }
 }
 
-export function otherDraftUnits(drafts) {
-  return Object.keys(drafts).filter(unit =>
-    drafts[unit].files.length && unit !== 'runner' && !unit.endsWith('-linux-x64-gnu'))
-}
-
 function pages(path, field) {
   const data = execFileSync('gh', ['api', '--paginate', '--slurp', 'repos/' + process.env.GITHUB_REPOSITORY + '/actions/' + path],
     { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
@@ -92,6 +87,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     } catch (error) { console.warn('Draft lookup unavailable: ' + error.message) }
   }
   appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources, drafts, wheels, sha: SHA, tag: TAG }) + '\n')
-  const units = otherDraftUnits(drafts)
-  if (units.length) appendFileSync(GITHUB_OUTPUT, 'other_units=' + JSON.stringify(units) + '\n')
+  if (Object.keys(drafts).length) appendFileSync(GITHUB_OUTPUT, 'has_drafts=true\n')
 }

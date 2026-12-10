@@ -100,15 +100,9 @@ A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the 
 
 The planner reads the draft inventory directly, including on attempt one. It downloads selected files by asset ID. Draft reuse works before the release candidate manifest is written.
 
-After the retry planner finishes, draft transfers can run in parallel. A full release with no reusable files still schedules six staging jobs, each of which skips the transfer. Single-component publications skip staging and build the selected component and its prerequisites directly.
+The `resolve` job downloads reusable groups by asset ID on one BoxLite worker and stages their standard Actions artifacts. It marks a platform ready only after all its uploads succeed. A failed transfer schedules that platform for build.
 
-| Producer | Can start after | Required for dev |
-| --- | --- | --- |
-| GHCR images | Retry plan | Yes |
-| Linux x64 runtime, wheels, Node or C SDK | That component’s Linux x64 draft staging | Yes |
-| Runner binary | Runner draft staging and the Linux x64 C SDK | Yes, via GHCR Runner |
-| GHCR Runner | Runner binary | Yes |
-| macOS and Linux ARM64 builds | Other-platform draft staging and required build inputs | No |
+A first release with no draft files and a single-component publication skip transfer. Native builds run for missing units, while Node smoke tests, Go tests and dev E2E still run for reused artifacts. A targeted rerun executes the selected build with a fresh attempt.
 
 A GHCR publisher resolves the version-and-source tag while holding the component’s publication lock. A live tag supplies its manifest digest for this run, even if the earlier run or its Actions Cache is unavailable. If the image is missing or lookup fails, the publisher builds and pushes it.
 

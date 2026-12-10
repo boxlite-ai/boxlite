@@ -9,7 +9,6 @@ import test from 'node:test'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 import { selectRelease } from './release-selection.mjs'
-import * as retryPlan from './release-build-plan.mjs'
 
 const readWorkflow = (name) =>
   load(readFileSync(new URL('../../../.github/workflows/' + name + '.yml', import.meta.url), 'utf8'))
@@ -869,64 +868,22 @@ test('the installer and its smoke test use the release source checkout', () => {
   assert.equal(checkout.with.ref, steps.find(step => step.uses?.startsWith('actions/checkout@')).with.ref)
 })
 
-test('a first release and a full retry with no draft keep the build and packaging chains runnable', () => {
+test('resolve supplies draft artifacts before builds; empty and component runs skip transfer', () => {
   const jobs = release.jobs
-  const stage = readWorkflow('release-prepare-draft').jobs.stage
-  for (const attempt of [1, 3]) {
-    const github = { ref: 'refs/heads/main', run_attempt: attempt }
-    const outputs = { mode: 'release', builds: '["runtime","wheels","node","c","runner"]',
-      build_plan: JSON.stringify({ attempt, drafts: {} }), other_draft_units: '' }
-    for (const job of Object.values(jobs).filter(job => job.uses?.endsWith('/release-prepare-draft.yml'))) {
-      const caller = { github, needs: { resolve: { outputs } } }
-      assert.equal(evaluate(job.if, caller), true)
-      const inputs = { plan: evaluate(job.with.plan, caller),
-        units: job.with.units.startsWith('$') ? evaluate(job.with.units, caller) : job.with.units }
-      assert.equal(evaluate(stage.if, { github }), true)
-      const matrix = JSON.parse(evaluate('toJSON(' + expression(stage.strategy.matrix.unit) + ')', { inputs }))
-      assert.ok(matrix.length)
-      for (const unit of matrix) {
-        for (const step of stage.steps.slice(0, 2)) assert.equal(evaluate(step.if, { matrix: { unit }, inputs }), false)
-      }
-    }
+  assert.deepEqual(Object.keys(jobs).filter(name => name.startsWith('prepare-')), [])
+  assert.equal(jobs.resolve['runs-on'], 'boxlite-2vcpu-4gbmem-30gbdisk')
+  const stage = jobs.resolve.steps.find(step => step.uses === './.github/actions/stage-release-draft')
+  assert.ok(stage)
+  assert.equal(stage['continue-on-error'], true)
+  for (const [has_drafts, expected] of [['true', true], ['', false]]) {
+    const steps = { retry: { outputs: { has_drafts, plan: 'planned' } }, staged: { outputs: { plan: expected ? 'supplied' : '' } } }
+    assert.equal(evaluate(stage.if, { steps }), expected)
+    assert.equal(evaluate(jobs.resolve.outputs.build_plan, { steps }), expected ? 'supplied' : 'planned')
   }
-})
-
-test('staging a macOS wheel cannot delay GHCR or any Linux x64 dev input', () => {
-  const prerequisites = id => [release.jobs[id].needs ?? []].flat().flatMap(dep => [dep, ...prerequisites(dep)])
-  const wheelStaging = prerequisites('build-wheels-other').filter(dep => dep !== 'resolve')
-  assert.ok(wheelStaging.length, 'a planned macOS wheel is staged before its producer')
-  for (const id of ['publish', 'dev']) {
-    const shared = prerequisites(id).filter(dep => wheelStaging.includes(dep))
-    assert.deepEqual(shared, [], id + ' waits for non-Linux draft transfers')
-  }
-  assert.deepEqual(prerequisites('publish'), ['resolve'])
-  const producers = ['build-runtime', 'build-wheels', 'build-node', 'build-c']
-  const stages = producers.map(id => prerequisites(id).filter(dep => dep !== 'resolve'))
-  assert.ok(stages.every(stage => stage.length === 1))
-  assert.equal(new Set(stages.flat()).size, producers.length, 'Linux producers wait for different transfers')
-  const stageJob = readWorkflow('release-prepare-draft').jobs.stage
-  const fetch = stageJob.steps.find(step => step.id === 'fetch')
-  const drafts = { 'wheels-darwin-arm64': { files: [{ id: 17 }] }, 'ghcr-api': { files: [] } }
-  for (const producer of [...producers, 'build-runner-binary']) {
-    const stage = release.jobs[producer].needs.find(dep => dep.startsWith('prepare-'))
-    const [unit] = JSON.parse(release.jobs[stage].with.units)
-    const expected = producer === 'build-runner-binary' ? 'runner' : producer.slice('build-'.length) + '-linux-x64-gnu'
-    assert.equal(unit, expected)
-    const fetches = () => evaluate(fetch.if, { inputs: { plan: JSON.stringify({ drafts }) }, matrix: { unit } })
-    assert.equal(fetches(), false)
-    drafts[expected] = { files: [{ id: 18 }] }
-    assert.equal(fetches(), true)
-  }
-  const outputs = { build_plan: JSON.stringify({ drafts }), other_draft_units: JSON.stringify(retryPlan.otherDraftUnits(drafts)) }
-  const other = release.jobs[wheelStaging[0]].with
-  const caller = { needs: { resolve: { outputs } } }
-  const inputs = { plan: evaluate(other.plan, caller), units: evaluate(other.units, caller) }
-  const units = JSON.parse(evaluate('toJSON(' + expression(stageJob.strategy.matrix.unit) + ')', { inputs }))
-  assert.deepEqual(units, ['wheels-darwin-arm64'])
-  assert.equal(evaluate(fetch.if, { inputs, matrix: { unit: units[0] } }), true)
-  assert.ok(prerequisites('publish-runner').includes('build-runner-binary'))
-  assert.ok(prerequisites('build-runner-binary').includes('build-c'))
-  assert.ok(wheelStaging.every(stage => prerequisites('distribution').includes(stage)))
+  const testJob = readWorkflow('build-node').jobs.test
+  assert.equal(evaluate(testJob.if.replace('!cancelled()', 'true'), { needs: { config: { result: 'success', outputs: { 'build-platforms': '[]' } },
+    build: { result: 'skipped' } } }), true)
+  assert.equal(evaluate(testJob.if.replace('!cancelled()', 'true'), { needs: { config: { result: 'success' }, build: { result: 'failure' } } }), false)
 })
 
 for (const assignment of ["version = '1.2.3'", 'version="1.2.3"']) {

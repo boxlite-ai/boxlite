@@ -41,15 +41,14 @@ jobs:
       queue: max
     name: resolve ${{ inputs.tag }}
     if: ${{ github.ref == 'refs/heads/main' }}
-    runs-on: boxlite
+    runs-on: boxlite-2vcpu-4gbmem-30gbdisk
     permissions:
       contents: write
       actions: read
     outputs:
       verified_tag: ${{ steps.workspace_version.outputs.tag }}
       version_failed: ${{ steps.version.outcome == 'failure' || steps.ref.outcome == 'failure' || steps.workspace_version.outcome == 'failure' }}
-      build_plan: ${{ steps.retry.outputs.plan }}
-      other_draft_units: ${{ steps.retry.outputs.other_units }}
+      build_plan: ${{ steps.staged.outputs.plan || steps.retry.outputs.plan }}
       sha: ${{ steps.ref.outputs.sha }}
       source_sha: ${{ steps.source.outputs.sha }}
       mode: ${{ steps.selection.outputs.mode }}
@@ -227,59 +226,13 @@ jobs:
           WHEEL_IDENTIFIERS: ${{ runner.temp }}/wheel-ids
         run: node apps/infra/scripts/release-build-plan.mjs
 
-  prepare-runtime:
-    needs: resolve
-    if: &stage-release ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
-    uses: ./.github/workflows/release-prepare-draft.yml
-    permissions: { contents: write }
-    with:
-      plan: ${{ needs.resolve.outputs.build_plan }}
-      units: '["runtime-linux-x64-gnu"]'
-
-  prepare-wheels:
-    needs: resolve
-    if: *stage-release
-    uses: ./.github/workflows/release-prepare-draft.yml
-    permissions: { contents: write }
-    with:
-      plan: ${{ needs.resolve.outputs.build_plan }}
-      units: '["wheels-linux-x64-gnu"]'
-
-  prepare-node:
-    needs: resolve
-    if: *stage-release
-    uses: ./.github/workflows/release-prepare-draft.yml
-    permissions: { contents: write }
-    with:
-      plan: ${{ needs.resolve.outputs.build_plan }}
-      units: '["node-linux-x64-gnu"]'
-
-  prepare-c:
-    needs: resolve
-    if: &stage-images-or-release ${{ github.ref == 'refs/heads/main' && (needs.resolve.outputs.mode == 'release' || needs.resolve.outputs.mode == 'ghcr') }}
-    uses: ./.github/workflows/release-prepare-draft.yml
-    permissions: { contents: write }
-    with:
-      plan: ${{ needs.resolve.outputs.build_plan }}
-      units: '["c-linux-x64-gnu"]'
-
-  prepare-runner:
-    needs: resolve
-    if: *stage-images-or-release
-    uses: ./.github/workflows/release-prepare-draft.yml
-    permissions: { contents: write }
-    with:
-      plan: ${{ needs.resolve.outputs.build_plan }}
-      units: '["runner"]'
-
-  prepare-other:
-    needs: resolve
-    if: *stage-release
-    uses: ./.github/workflows/release-prepare-draft.yml
-    permissions: { contents: write }
-    with:
-      plan: ${{ needs.resolve.outputs.build_plan }}
-      units: ${{ needs.resolve.outputs.other_draft_units }}
+      - name: Supply reusable artifacts to this run
+        id: staged
+        if: steps.retry.outputs.has_drafts == 'true'
+        continue-on-error: true
+        uses: ./.github/actions/stage-release-draft
+        with:
+          plan: ${{ steps.retry.outputs.plan }}
 
   standalone-build:
     needs: resolve
@@ -297,10 +250,10 @@ jobs:
       linux_x64_only: ${{ inputs.command == 'publish-runner' }}
 
   build-runtime:
-    needs: [resolve, prepare-runtime]
+    needs: resolve
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
-      (needs.prepare-runtime.result == 'success' || needs.resolve.outputs.mode == 'component') &&
+      needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
     uses: ./.github/workflows/build-runtime.yml
     permissions:
@@ -314,10 +267,10 @@ jobs:
       tag: ${{ needs.resolve.outputs.verified_tag }}
 
   build-wheels:
-    needs: [resolve, prepare-wheels]
+    needs: resolve
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
-      (needs.prepare-wheels.result == 'success' || needs.resolve.outputs.mode == 'component') &&
+      needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
     uses: ./.github/workflows/build-wheels.yml
     with:
@@ -326,10 +279,10 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node:
-    needs: [resolve, prepare-node]
+    needs: resolve
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
-      (needs.prepare-node.result == 'success' || needs.resolve.outputs.mode == 'component') &&
+      needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
     uses: ./.github/workflows/build-node.yml
     with:
@@ -338,10 +291,10 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c:
-    needs: [resolve, prepare-c]
+    needs: resolve
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
-      (needs.prepare-c.result == 'success' || needs.resolve.outputs.mode == 'component') &&
+      needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
     uses: ./.github/workflows/build-c.yml
     with:
@@ -366,8 +319,8 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-runtime-other:
-    needs: [resolve, prepare-other]
-    if: *stage-release
+    needs: resolve
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-runtime.yml
     permissions:
       contents: read
@@ -380,7 +333,7 @@ jobs:
       tag: ${{ needs.resolve.outputs.verified_tag }}
 
   build-wheels-other:
-    needs: [resolve, prepare-other]
+    needs: resolve
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-wheels.yml
     with:
@@ -389,7 +342,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node-other:
-    needs: [resolve, prepare-other]
+    needs: resolve
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-node.yml
     with:
@@ -398,7 +351,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c-other:
-    needs: [resolve, prepare-other]
+    needs: resolve
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-c.yml
     with:
@@ -439,10 +392,10 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-runner-binary:
-    needs: [resolve, build-c, prepare-runner]
+    needs: [resolve, build-c]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
-      needs.build-c.result == 'success' && (needs.prepare-runner.result == 'success' || needs.resolve.outputs.mode == 'component') &&
+      needs.build-c.result == 'success' && needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'runner') }}
     uses: ./.github/workflows/build-runner-binary.yml
     with:

@@ -13,7 +13,7 @@ outputs:
     value: ${{ steps.pack.outputs.record }}
   hit:
     description: A draft asset group, published image, or cached build was restored
-    value: ${{ steps.draft.outputs.hit == 'true' || steps.registry.outputs.hit == 'true' || steps.verify.outputs.hit == 'true' }}
+    value: ${{ steps.registry.outputs.hit == 'true' || steps.verify.outputs.hit == 'true' }}
 runs:
   using: composite
   steps:
@@ -29,9 +29,6 @@ runs:
           const unit = process.env.UNIT
           if (plan.attempt !== Number(process.env.GITHUB_RUN_ATTEMPT)) return
           core.setOutput('active', 'true')
-          if (plan.drafts && Object.hasOwn(plan.drafts, unit)) {
-            core.setOutput('draft', 'retry-draft-' + plan.attempt + '-' + unit)
-          }
           if (!Object.hasOwn(plan.sources, unit)) return
           const { key, receipt } = plan.sources[unit]
           core.setOutput('key', key)
@@ -65,29 +62,8 @@ runs:
         jq -n --arg sha "$SOURCE_SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
           '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
         echo 'hit=true' >> "$GITHUB_OUTPUT"
-    - id: download
-      if: steps.select.outputs.draft != '' && inputs.registry-ref == ''
-      continue-on-error: true
-      uses: actions/download-artifact@v4
-      with:
-        name: ${{ steps.select.outputs.draft }}
-        path: ${{ runner.temp }}/release-draft-${{ inputs.unit }}
-    - id: draft
-      if: steps.download.outcome == 'success'
-      uses: actions/github-script@v8
-      env:
-        UNIT: ${{ inputs.unit }}
-        PLAN: ${{ inputs.plan }}
-        DIRECTORY: ${{ runner.temp }}/release-draft-${{ inputs.unit }}
-        ACTION_DIR: ${{ github.action_path }}
-      with:
-        script: |
-          const { restoreDraft } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/draft.mjs').href)
-          const { UNIT, PLAN, DIRECTORY, GITHUB_WORKSPACE, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env
-          core.setOutput('hit', await restoreDraft({ root: GITHUB_WORKSPACE, directory: DIRECTORY, unit: UNIT, plan: JSON.parse(PLAN),
-            run: GITHUB_RUN_ID, attempt: GITHUB_RUN_ATTEMPT }))
     - id: restore
-      if: inputs.registry-ref == '' && steps.draft.outputs.hit != 'true' && steps.select.outputs.key != ''
+      if: inputs.registry-ref == '' && steps.select.outputs.key != ''
       continue-on-error: true
       uses: actions/cache/restore@v4
       with:

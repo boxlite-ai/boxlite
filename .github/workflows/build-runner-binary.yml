@@ -62,6 +62,9 @@ jobs:
   build:
     name: Build Runner (linux-amd64)
     needs: resolve-ref
+    if: >-
+      ${{ !inputs.build_plan || fromJSON(inputs.build_plan).attempt != github.run_attempt ||
+      !contains(fromJSON(inputs.build_plan).prepared, 'runner') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

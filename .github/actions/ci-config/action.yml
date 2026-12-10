@@ -5,6 +5,12 @@ inputs:
   spec_platform:
     description: Select all, linux-x64, or except-linux-x64.
     default: all
+  component:
+    description: Release component used to filter prepared platforms.
+    default: ''
+  prepared:
+    description: JSON array of release units already supplied by resolve.
+    default: '[]'
   full-matrix:
     description: Test every version on every platform; false keeps all versions on Linux x64 and the latest elsewhere.
     default: 'true'
@@ -13,6 +19,9 @@ outputs:
   platforms:
     description: Build platforms.
     value: ${{ steps.config.outputs.platforms }}
+  build-platforms:
+    description: Selected platforms still needing a build.
+    value: ${{ steps.config.outputs.build-platforms }}
   python-versions:
     description: Supported Python versions.
     value: ${{ steps.config.outputs.python-versions }}
@@ -44,6 +53,8 @@ runs:
     - id: config
       shell: bash
       env:
+        COMPONENT: ${{ inputs.component }}
+        PREPARED: ${{ inputs.prepared }}
         SPEC_PLATFORM: ${{ inputs.spec_platform }}
         FULL_MATRIX: ${{ inputs.full-matrix }}
       run: |
@@ -59,6 +70,9 @@ runs:
         platforms=$(jq -ce --arg scope "${SPEC_PLATFORM:-all}" '[.platforms[] | select($scope == "all" or
           (($scope == "linux-x64") == (.target == "linux-x64-gnu")))] | select(length > 0)' "$config")
         jq -r --argjson platforms "$platforms" '.platforms = $platforms | to_entries[] | "\(.key)=\(.value | if type == "string" then . else tojson end)"' "$config" >> "$GITHUB_OUTPUT"
+        jq -rcn --argjson platforms "$platforms" --arg component "${COMPONENT:-}" --argjson prepared "${PREPARED:-[]}" '
+          $platforms | map(select(.target as $target | $prepared | index($component + "-" + $target) == null))
+          | "build-platforms=\(tojson)"' >> "$GITHUB_OUTPUT"
         for sdk in python node; do
           matrix=$(jq -c --arg sdk "$sdk" --arg full "$FULL_MATRIX" '
             .[$sdk + "-versions"] as $versions

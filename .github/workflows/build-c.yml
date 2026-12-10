@@ -46,6 +46,7 @@ jobs:
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
       platforms: ${{ steps.config.outputs.platforms }}
+      build-platforms: ${{ steps.config.outputs.build-platforms }}
       rust-toolchain: ${{ steps.config.outputs.rust-toolchain }}
       artifact-retention-days: ${{ steps.config.outputs.artifact-retention-days }}
     steps:
@@ -55,6 +56,8 @@ jobs:
       - uses: ./.github/actions/ci-config
         id: config
         with:
+          component: c
+          prepared: ${{ inputs.build_plan && fromJSON(inputs.build_plan).attempt == github.run_attempt && fromJSON(inputs.build_plan).prepared && toJSON(fromJSON(inputs.build_plan).prepared) || '[]' }}
           spec_platform: ${{ inputs.linux_x64_only && 'linux-x64' || inputs.spec_platform }}
       - name: Validate build commit
         id: ref
@@ -91,6 +94,7 @@ jobs:
   # ============================================================================
   build:
     name: Build (${{ matrix.target }})
+    if: needs.resolve-ref.outputs.build-platforms != '[]' || (inputs.build_plan && fromJSON(inputs.build_plan).attempt != github.run_attempt)
     needs: resolve-ref
     runs-on: >-
       ${{ matrix.os == 'ubuntu-latest' && !inputs.linux_x64_only && (inputs.full_release || !inputs.ref)
@@ -98,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.resolve-ref.outputs.platforms) }}
+        include: ${{ fromJSON(inputs.build_plan && fromJSON(inputs.build_plan).attempt != github.run_attempt && needs.resolve-ref.outputs.platforms || needs.resolve-ref.outputs.build-platforms) }}
 
     steps:
       - name: Install BoxLite worker build tools

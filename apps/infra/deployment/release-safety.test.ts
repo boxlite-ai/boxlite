@@ -1734,7 +1734,7 @@ test('a job calling a reusable workflow grants at least what that workflow asks 
     }
   }
   // Keep the permission sweep in sync with every local workflow call.
-  assert.equal(checked, 44, `expected every local reusable call to be swept, saw ${checked}`)
+  assert.equal(checked, 38, `expected every local reusable call to be swept, saw ${checked}`)
 })
 
 test('every reusable workflow is called with the inputs it declares', () => {
@@ -1774,7 +1774,7 @@ test('every reusable workflow is called with the inputs it declares', () => {
       checked += 1
     }
   }
-  assert.equal(checked, 44, `expected every reusable-workflow call swept, saw ${checked}`)
+  assert.equal(checked, 38, `expected every reusable-workflow call swept, saw ${checked}`)
 })
 
 /**
