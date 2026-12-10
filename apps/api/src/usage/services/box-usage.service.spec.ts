@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { OrganizationUsageSortBy, OrganizationUsageSortOrder } from '../dto/organization-usage.dto'
-import { BoxUsageService, buildOrganizationBoxUsageSql } from './box-usage.service'
+import { BoxUsageService, ORGANIZATION_BOX_USAGE_SQL } from './box-usage.service'
 
 const boxId = 'aB3cD4eF5gH6'
 const period = (startAt: string, endAt: string, resources: { cpu?: number; mem?: number; disk?: number } = {}) => ({
@@ -112,27 +111,21 @@ describe('BoxUsageService organization usage', () => {
     const result = await service().getOrganizationUsage('org-1', {
       from: new Date('2026-12-01T00:00:00.000Z'),
       to: new Date('2026-12-03T00:00:00.000Z'),
-      sortBy: OrganizationUsageSortBy.MEMORY_GIB_HOURS,
-      sortOrder: OrganizationUsageSortOrder.ASC,
       page: 2,
       pageSize: 1,
     })
 
     expect(managerQuery).toHaveBeenNthCalledWith(1, `SET LOCAL statement_timeout = '5s'`)
-    expect(managerQuery).toHaveBeenNthCalledWith(
-      2,
-      buildOrganizationBoxUsageSql(OrganizationUsageSortBy.MEMORY_GIB_HOURS, OrganizationUsageSortOrder.ASC, false),
-      [
-        'org-1',
-        new Date('2026-12-01T00:00:00.000Z'),
-        new Date('2026-12-10T00:00:00.000Z'),
-        new Date('2026-12-03T00:00:00.000Z'),
-        200_001,
-        200_000,
-        1,
-        1,
-      ],
-    )
+    expect(managerQuery).toHaveBeenNthCalledWith(2, ORGANIZATION_BOX_USAGE_SQL, [
+      'org-1',
+      new Date('2026-12-01T00:00:00.000Z'),
+      new Date('2026-12-10T00:00:00.000Z'),
+      new Date('2026-12-03T00:00:00.000Z'),
+      200_001,
+      200_000,
+      1,
+      1,
+    ])
     expect(result).toEqual({
       from: new Date('2026-12-01T00:00:00.000Z'),
       to: new Date('2026-12-03T00:00:00.000Z'),
@@ -148,7 +141,7 @@ describe('BoxUsageService organization usage', () => {
     })
   })
 
-  it('defaults to 30 days, clamps a future `to`, and forwards an optional boxId filter', async () => {
+  it('defaults to 30 days and clamps a future `to`', async () => {
     managerQuery.mockResolvedValueOnce(undefined).mockResolvedValueOnce([
       {
         periodCount: 0,
@@ -162,28 +155,22 @@ describe('BoxUsageService organization usage', () => {
 
     const result = await service().getOrganizationUsage('org-1', {
       to: new Date('2026-12-08T00:00:05.000Z'),
-      boxId: 'box-a',
     })
 
     expect(result.from).toEqual(new Date('2026-11-08T00:00:00.000Z'))
     expect(result.to).toEqual(now)
     expect(result.page).toBe(1)
     expect(result.pageSize).toBe(20)
-    expect(managerQuery).toHaveBeenNthCalledWith(
-      2,
-      buildOrganizationBoxUsageSql(OrganizationUsageSortBy.CPU_HOURS, OrganizationUsageSortOrder.DESC, true),
-      [
-        'org-1',
-        new Date('2026-11-08T00:00:00.000Z'),
-        new Date('2026-12-15T00:00:00.000Z'),
-        now,
-        200_001,
-        200_000,
-        20,
-        0,
-        'box-a',
-      ],
-    )
+    expect(managerQuery).toHaveBeenNthCalledWith(2, ORGANIZATION_BOX_USAGE_SQL, [
+      'org-1',
+      new Date('2026-11-08T00:00:00.000Z'),
+      new Date('2026-12-15T00:00:00.000Z'),
+      now,
+      200_001,
+      200_000,
+      20,
+      0,
+    ])
   })
 
   it.each([

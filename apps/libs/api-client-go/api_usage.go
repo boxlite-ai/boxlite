@@ -60,11 +60,8 @@ type UsageAPIGetOrganizationBoxUsageRequest struct {
 	organizationId string
 	from *time.Time
 	to *time.Time
-	sortBy *string
-	sortOrder *string
 	page *int32
 	pageSize *int32
-	boxId *string
 }
 
 // Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
@@ -79,18 +76,6 @@ func (r UsageAPIGetOrganizationBoxUsageRequest) To(to time.Time) UsageAPIGetOrga
 	return r
 }
 
-// Metric used to order Boxes.
-func (r UsageAPIGetOrganizationBoxUsageRequest) SortBy(sortBy string) UsageAPIGetOrganizationBoxUsageRequest {
-	r.sortBy = &sortBy
-	return r
-}
-
-// Sort direction.
-func (r UsageAPIGetOrganizationBoxUsageRequest) SortOrder(sortOrder string) UsageAPIGetOrganizationBoxUsageRequest {
-	r.sortOrder = &sortOrder
-	return r
-}
-
 // 1-based page number.
 func (r UsageAPIGetOrganizationBoxUsageRequest) Page(page int32) UsageAPIGetOrganizationBoxUsageRequest {
 	r.page = &page
@@ -100,12 +85,6 @@ func (r UsageAPIGetOrganizationBoxUsageRequest) Page(page int32) UsageAPIGetOrga
 // Maximum number of Boxes to return per page.
 func (r UsageAPIGetOrganizationBoxUsageRequest) PageSize(pageSize int32) UsageAPIGetOrganizationBoxUsageRequest {
 	r.pageSize = &pageSize
-	return r
-}
-
-// Optional Box ID filter.
-func (r UsageAPIGetOrganizationBoxUsageRequest) BoxId(boxId string) UsageAPIGetOrganizationBoxUsageRequest {
-	r.boxId = &boxId
 	return r
 }
 
@@ -156,20 +135,6 @@ func (a *UsageAPIService) GetOrganizationBoxUsageExecute(r UsageAPIGetOrganizati
 	if r.to != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "to", r.to, "form", "")
 	}
-	if r.sortBy != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "sortBy", r.sortBy, "form", "")
-	} else {
-		var defaultValue string = "cpuHours"
-		parameterAddToHeaderOrQuery(localVarQueryParams, "sortBy", defaultValue, "form", "")
-		r.sortBy = &defaultValue
-	}
-	if r.sortOrder != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "sortOrder", r.sortOrder, "form", "")
-	} else {
-		var defaultValue string = "desc"
-		parameterAddToHeaderOrQuery(localVarQueryParams, "sortOrder", defaultValue, "form", "")
-		r.sortOrder = &defaultValue
-	}
 	if r.page != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "page", r.page, "form", "")
 	} else {
@@ -183,9 +148,6 @@ func (a *UsageAPIService) GetOrganizationBoxUsageExecute(r UsageAPIGetOrganizati
 		var defaultValue int32 = 20
 		parameterAddToHeaderOrQuery(localVarQueryParams, "pageSize", defaultValue, "form", "")
 		r.pageSize = &defaultValue
-	}
-	if r.boxId != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "boxId", r.boxId, "form", "")
 	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}

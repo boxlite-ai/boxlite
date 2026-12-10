@@ -10,7 +10,7 @@ Name | Type | Description | Notes
 **page** | **number** |  | [default to undefined]
 **pageSize** | **number** |  | [default to undefined]
 **total** | [**OrganizationUsageTotalDto**](OrganizationUsageTotalDto.md) |  | [default to undefined]
-**items** | [**Array&lt;OrganizationBoxUsageDto&gt;**](OrganizationBoxUsageDto.md) | Page of Boxes with archived usage in the range. | [default to undefined]
+**items** | [**Array&lt;OrganizationBoxUsageDto&gt;**](OrganizationBoxUsageDto.md) | Page of Boxes ordered by CPU usage descending. | [default to undefined]
 
 ## Example
 

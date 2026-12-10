@@ -27,7 +27,7 @@ type OrganizationUsageDto struct {
 	Page int32 `json:"page"`
 	PageSize int32 `json:"pageSize"`
 	Total OrganizationUsageTotalDto `json:"total"`
-	// Page of Boxes with archived usage in the range.
+	// Page of Boxes ordered by CPU usage descending.
 	Items []OrganizationBoxUsageDto `json:"items"`
 	AdditionalProperties map[string]interface{}
 }

@@ -36,15 +36,12 @@ export const UsageApiAxiosParamCreator = function (configuration?: Configuration
          * @param {string} organizationId Organization ID
          * @param {Date} [from] Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
          * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
-         * @param {GetOrganizationBoxUsageSortByEnum} [sortBy] Metric used to order Boxes.
-         * @param {GetOrganizationBoxUsageSortOrderEnum} [sortOrder] Sort direction.
          * @param {number} [page] 1-based page number.
          * @param {number} [pageSize] Maximum number of Boxes to return per page.
-         * @param {string} [boxId] Optional Box ID filter.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        getOrganizationBoxUsage: async (organizationId: string, from?: Date, to?: Date, sortBy?: GetOrganizationBoxUsageSortByEnum, sortOrder?: GetOrganizationBoxUsageSortOrderEnum, page?: number, pageSize?: number, boxId?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+        getOrganizationBoxUsage: async (organizationId: string, from?: Date, to?: Date, page?: number, pageSize?: number, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
             // verify required parameter 'organizationId' is not null or undefined
             assertParamExists('getOrganizationBoxUsage', 'organizationId', organizationId)
             const localVarPath = `/organizations/{organizationId}/usage/boxes`
@@ -78,24 +75,12 @@ export const UsageApiAxiosParamCreator = function (configuration?: Configuration
                     to;
             }
 
-            if (sortBy !== undefined) {
-                localVarQueryParameter['sortBy'] = sortBy;
-            }
-
-            if (sortOrder !== undefined) {
-                localVarQueryParameter['sortOrder'] = sortOrder;
-            }
-
             if (page !== undefined) {
                 localVarQueryParameter['page'] = page;
             }
 
             if (pageSize !== undefined) {
                 localVarQueryParameter['pageSize'] = pageSize;
-            }
-
-            if (boxId !== undefined) {
-                localVarQueryParameter['boxId'] = boxId;
             }
 
             localVarHeaderParameter['Accept'] = 'application/json';
@@ -183,16 +168,13 @@ export const UsageApiFp = function(configuration?: Configuration) {
          * @param {string} organizationId Organization ID
          * @param {Date} [from] Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
          * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
-         * @param {GetOrganizationBoxUsageSortByEnum} [sortBy] Metric used to order Boxes.
-         * @param {GetOrganizationBoxUsageSortOrderEnum} [sortOrder] Sort direction.
          * @param {number} [page] 1-based page number.
          * @param {number} [pageSize] Maximum number of Boxes to return per page.
-         * @param {string} [boxId] Optional Box ID filter.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        async getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, sortBy?: GetOrganizationBoxUsageSortByEnum, sortOrder?: GetOrganizationBoxUsageSortOrderEnum, page?: number, pageSize?: number, boxId?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<OrganizationUsageDto>> {
-            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationBoxUsage(organizationId, from, to, sortBy, sortOrder, page, pageSize, boxId, options);
+        async getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, page?: number, pageSize?: number, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<OrganizationUsageDto>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationBoxUsage(organizationId, from, to, page, pageSize, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['UsageApi.getOrganizationBoxUsage']?.[localVarOperationServerIndex]?.url;
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
@@ -228,16 +210,13 @@ export const UsageApiFactory = function (configuration?: Configuration, basePath
          * @param {string} organizationId Organization ID
          * @param {Date} [from] Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
          * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
-         * @param {GetOrganizationBoxUsageSortByEnum} [sortBy] Metric used to order Boxes.
-         * @param {GetOrganizationBoxUsageSortOrderEnum} [sortOrder] Sort direction.
          * @param {number} [page] 1-based page number.
          * @param {number} [pageSize] Maximum number of Boxes to return per page.
-         * @param {string} [boxId] Optional Box ID filter.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, sortBy?: GetOrganizationBoxUsageSortByEnum, sortOrder?: GetOrganizationBoxUsageSortOrderEnum, page?: number, pageSize?: number, boxId?: string, options?: RawAxiosRequestConfig): AxiosPromise<OrganizationUsageDto> {
-            return localVarFp.getOrganizationBoxUsage(organizationId, from, to, sortBy, sortOrder, page, pageSize, boxId, options).then((request) => request(axios, basePath));
+        getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, page?: number, pageSize?: number, options?: RawAxiosRequestConfig): AxiosPromise<OrganizationUsageDto> {
+            return localVarFp.getOrganizationBoxUsage(organizationId, from, to, page, pageSize, options).then((request) => request(axios, basePath));
         },
         /**
          * 
@@ -265,16 +244,13 @@ export class UsageApi extends BaseAPI {
      * @param {string} organizationId Organization ID
      * @param {Date} [from] Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;.
      * @param {Date} [to] Exclusive end of the range. Defaults to, and is clamped to, the current time.
-     * @param {GetOrganizationBoxUsageSortByEnum} [sortBy] Metric used to order Boxes.
-     * @param {GetOrganizationBoxUsageSortOrderEnum} [sortOrder] Sort direction.
      * @param {number} [page] 1-based page number.
      * @param {number} [pageSize] Maximum number of Boxes to return per page.
-     * @param {string} [boxId] Optional Box ID filter.
      * @param {*} [options] Override http request option.
      * @throws {RequiredError}
      */
-    public getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, sortBy?: GetOrganizationBoxUsageSortByEnum, sortOrder?: GetOrganizationBoxUsageSortOrderEnum, page?: number, pageSize?: number, boxId?: string, options?: RawAxiosRequestConfig) {
-        return UsageApiFp(this.configuration).getOrganizationBoxUsage(organizationId, from, to, sortBy, sortOrder, page, pageSize, boxId, options).then((request) => request(this.axios, this.basePath));
+    public getOrganizationBoxUsage(organizationId: string, from?: Date, to?: Date, page?: number, pageSize?: number, options?: RawAxiosRequestConfig) {
+        return UsageApiFp(this.configuration).getOrganizationBoxUsage(organizationId, from, to, page, pageSize, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**
@@ -292,19 +268,6 @@ export class UsageApi extends BaseAPI {
     }
 }
 
-export const GetOrganizationBoxUsageSortByEnum = {
-    CPU_HOURS: 'cpuHours',
-    MEMORY_GIB_HOURS: 'memoryGibHours',
-    DISK_GIB_HOURS: 'diskGibHours',
-    UNKNOWN_DEFAULT_OPEN_API: '11184809',
-} as const;
-export type GetOrganizationBoxUsageSortByEnum = typeof GetOrganizationBoxUsageSortByEnum[keyof typeof GetOrganizationBoxUsageSortByEnum];
-export const GetOrganizationBoxUsageSortOrderEnum = {
-    ASC: 'asc',
-    DESC: 'desc',
-    UNKNOWN_DEFAULT_OPEN_API: '11184809',
-} as const;
-export type GetOrganizationBoxUsageSortOrderEnum = typeof GetOrganizationBoxUsageSortOrderEnum[keyof typeof GetOrganizationBoxUsageSortOrderEnum];
 export const GetOrganizationUsageConcurrencyGranularityEnum = {
     HOUR: 'hour',
     DAY: 'day',

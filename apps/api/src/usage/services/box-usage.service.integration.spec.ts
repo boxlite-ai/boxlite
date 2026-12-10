@@ -10,10 +10,9 @@ import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.c
 import { AddBoxUsagePeriods1785250000000 } from '../../migrations/pre-deploy/1785250000000-add-box-usage-periods-migration'
 import { AddBoxUsageArchiveBoxIndex1795651200000 } from '../../migrations/pre-deploy/1795651200000-add-box-usage-archive-box-index-migration'
 import { AddBoxUsageArchiveOrgIndex1796256000000 } from '../../migrations/pre-deploy/1796256000000-add-box-usage-archive-org-index-migration'
-import { OrganizationUsageSortBy, OrganizationUsageSortOrder } from '../dto/organization-usage.dto'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.entity'
-import { ARCHIVED_PERIODS_SQL, BoxUsageService, buildOrganizationBoxUsageSql } from './box-usage.service'
+import { ARCHIVED_PERIODS_SQL, BoxUsageService, ORGANIZATION_BOX_USAGE_SQL } from './box-usage.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 
@@ -188,22 +187,8 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
     const from = at('10:00:00')
     const to = at('13:00:00')
 
-    const page1 = await service.getOrganizationUsage(organizationId, {
-      from,
-      to,
-      sortBy: OrganizationUsageSortBy.CPU_HOURS,
-      sortOrder: OrganizationUsageSortOrder.DESC,
-      page: 1,
-      pageSize: 1,
-    })
-    const page2 = await service.getOrganizationUsage(organizationId, {
-      from,
-      to,
-      sortBy: OrganizationUsageSortBy.CPU_HOURS,
-      sortOrder: OrganizationUsageSortOrder.DESC,
-      page: 2,
-      pageSize: 1,
-    })
+    const page1 = await service.getOrganizationUsage(organizationId, { from, to, page: 1, pageSize: 1 })
+    const page2 = await service.getOrganizationUsage(organizationId, { from, to, page: 2, pageSize: 1 })
 
     const listed = (await read()).periods.reduce((cpuHours, listedPeriod) => {
       const start = Math.max(Date.parse(listedPeriod.start_at), from.getTime())
@@ -224,7 +209,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
   it('reads a historical range through the organization index bounded on both ends', async () => {
     await db.query('SET enable_seqscan = off')
     try {
-      const plan: { 'QUERY PLAN': string }[] = await db.query(`EXPLAIN ${buildOrganizationBoxUsageSql()}`, [
+      const plan: { 'QUERY PLAN': string }[] = await db.query(`EXPLAIN ${ORGANIZATION_BOX_USAGE_SQL}`, [
         organizationId,
         at('00:00:00'),
         new Date('2026-12-02T00:00:00.000Z'),

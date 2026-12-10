@@ -27,7 +27,7 @@ export interface OrganizationUsageDto {
     'pageSize': number;
     'total': OrganizationUsageTotalDto;
     /**
-     * Page of Boxes with archived usage in the range.
+     * Page of Boxes ordered by CPU usage descending.
      */
     'items': Array<OrganizationBoxUsageDto>;
 }

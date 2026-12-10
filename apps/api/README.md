@@ -1599,7 +1599,8 @@ load capacity or historical completeness.
 
 `GET /api/organizations/{organizationId}/usage/boxes` answers the console's Billing → Usage card
 with one organization's archived resource usage over `[from, to)`: organization-wide totals plus a
-sorted, paginated per-Box breakdown. Only organization owners may call it, like `/concurrency`.
+paginated per-Box breakdown ordered by CPU usage descending. Only organization owners may call it,
+like `/concurrency`.
 
 It reads `box_usage_periods_archive` only, so a running Box appears once its period closes (stop,
 or the 24-hour rollover) and the archive job moves it. A period counts by the same rule as
@@ -1608,9 +1609,8 @@ or the 24-hour rollover) and the archive job moves it. A period counts by the sa
 counted.
 
 `to` defaults to now and is clamped to now; `from` defaults to 30 days before `to`, and ranges may
-span up to 92 days. Callers may sort by `cpuHours` (default), `memoryGibHours` or `diskGibHours`
-(`sortOrder` `desc` or `asc`), paginate with `page` (default `1`) and `pageSize` (default `20`,
-maximum `100`), and optionally filter by `boxId`.
+span up to 92 days. Callers paginate with `page` (default `1`) and `pageSize` (default `20`,
+maximum `100`).
 
 Each total and Box item carries `cpuHours`, `memoryGibHours` and `diskGibHours`, rounded to six
 decimals; `total` also includes `boxCount`. The endpoint returns pure metering quantities and does

@@ -25,21 +25,15 @@ const apiInstance = new UsageApi(configuration);
 let organizationId: string; //Organization ID
 let from: Date; //Inclusive start of the range. Defaults to 30 days before `to`. (optional) (default to undefined)
 let to: Date; //Exclusive end of the range. Defaults to, and is clamped to, the current time. (optional) (default to undefined)
-let sortBy: 'cpuHours' | 'memoryGibHours' | 'diskGibHours'; //Metric used to order Boxes. (optional) (default to 'cpuHours')
-let sortOrder: 'asc' | 'desc'; //Sort direction. (optional) (default to 'desc')
 let page: number; //1-based page number. (optional) (default to 1)
 let pageSize: number; //Maximum number of Boxes to return per page. (optional) (default to 20)
-let boxId: string; //Optional Box ID filter. (optional) (default to undefined)
 
 const { status, data } = await apiInstance.getOrganizationBoxUsage(
     organizationId,
     from,
     to,
-    sortBy,
-    sortOrder,
     page,
-    pageSize,
-    boxId
+    pageSize
 );
 ```
 
@@ -50,11 +44,8 @@ const { status, data } = await apiInstance.getOrganizationBoxUsage(
 | **organizationId** | [**string**] | Organization ID | |
 | **from** | [**Date**] | Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;. | (optional) defaults to undefined|
 | **to** | [**Date**] | Exclusive end of the range. Defaults to, and is clamped to, the current time. | (optional) defaults to undefined|
-| **sortBy** | [**&#39;cpuHours&#39; &#124; &#39;memoryGibHours&#39; &#124; &#39;diskGibHours&#39;**] | Metric used to order Boxes. | (optional) defaults to 'cpuHours'|
-| **sortOrder** | [**&#39;asc&#39; &#124; &#39;desc&#39;**] | Sort direction. | (optional) defaults to 'desc'|
 | **page** | [**number**] | 1-based page number. | (optional) defaults to 1|
 | **pageSize** | [**number**] | Maximum number of Boxes to return per page. | (optional) defaults to 20|
-| **boxId** | [**string**] | Optional Box ID filter. | (optional) defaults to undefined|
 
 
 ### Return type

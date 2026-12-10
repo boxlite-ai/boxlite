@@ -5,18 +5,7 @@
 
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
 import { Type } from 'class-transformer'
-import { IsDate, IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator'
-
-export enum OrganizationUsageSortBy {
-  CPU_HOURS = 'cpuHours',
-  MEMORY_GIB_HOURS = 'memoryGibHours',
-  DISK_GIB_HOURS = 'diskGibHours',
-}
-
-export enum OrganizationUsageSortOrder {
-  ASC = 'asc',
-  DESC = 'desc',
-}
+import { IsDate, IsInt, IsOptional, Max, Min } from 'class-validator'
 
 export class OrganizationUsageQueryDto {
   @ApiPropertyOptional({
@@ -38,24 +27,6 @@ export class OrganizationUsageQueryDto {
   @Type(() => Date)
   @IsDate()
   to?: Date
-
-  @ApiPropertyOptional({
-    enum: OrganizationUsageSortBy,
-    default: OrganizationUsageSortBy.CPU_HOURS,
-    description: 'Metric used to order Boxes.',
-  })
-  @IsOptional()
-  @IsEnum(OrganizationUsageSortBy)
-  sortBy?: OrganizationUsageSortBy
-
-  @ApiPropertyOptional({
-    enum: OrganizationUsageSortOrder,
-    default: OrganizationUsageSortOrder.DESC,
-    description: 'Sort direction.',
-  })
-  @IsOptional()
-  @IsEnum(OrganizationUsageSortOrder)
-  sortOrder?: OrganizationUsageSortOrder
 
   @ApiPropertyOptional({
     type: 'integer',
@@ -82,16 +53,6 @@ export class OrganizationUsageQueryDto {
   @Min(1)
   @Max(100)
   pageSize?: number
-
-  @ApiPropertyOptional({
-    type: String,
-    maxLength: 200,
-    description: 'Optional Box ID filter.',
-  })
-  @IsOptional()
-  @IsString()
-  @MaxLength(200)
-  boxId?: string
 }
 
 export class UsageAmountDto {
@@ -131,6 +92,6 @@ export class OrganizationUsageDto {
   @ApiProperty({ type: OrganizationUsageTotalDto })
   total: OrganizationUsageTotalDto
 
-  @ApiProperty({ type: [OrganizationBoxUsageDto], description: 'Page of Boxes with archived usage in the range.' })
+  @ApiProperty({ type: [OrganizationBoxUsageDto], description: 'Page of Boxes ordered by CPU usage descending.' })
   items: OrganizationBoxUsageDto[]
 }

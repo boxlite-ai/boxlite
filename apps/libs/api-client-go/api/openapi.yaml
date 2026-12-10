@@ -2307,31 +2307,6 @@ paths:
           format: date-time
           type: string
         style: form
-      - description: Metric used to order Boxes.
-        explode: true
-        in: query
-        name: sortBy
-        required: false
-        schema:
-          default: cpuHours
-          enum:
-          - cpuHours
-          - memoryGibHours
-          - diskGibHours
-          type: string
-        style: form
-      - description: Sort direction.
-        explode: true
-        in: query
-        name: sortOrder
-        required: false
-        schema:
-          default: desc
-          enum:
-          - asc
-          - desc
-          type: string
-        style: form
       - description: 1-based page number.
         explode: true
         in: query
@@ -2352,15 +2327,6 @@ paths:
           maximum: 100
           minimum: 1
           type: integer
-        style: form
-      - description: Optional Box ID filter.
-        explode: true
-        in: query
-        name: boxId
-        required: false
-        schema:
-          maxLength: 200
-          type: string
         style: form
       responses:
         "200":
@@ -6730,7 +6696,7 @@ components:
         total:
           $ref: "#/components/schemas/OrganizationUsageTotalDto"
         items:
-          description: Page of Boxes with archived usage in the range.
+          description: Page of Boxes ordered by CPU usage descending.
           items:
             $ref: "#/components/schemas/OrganizationBoxUsageDto"
           type: array
