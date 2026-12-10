@@ -466,7 +466,7 @@ async fn control_upstream(status: &'static str) -> String {
 
 #[tokio::test]
 async fn control_handlers_admit_only_running_recovered_executions() {
-    for status in ["running", "completed"] {
+    for status in ["running", "completed", "pending"] {
         let mut state = lifecycle_state();
         let upstream = control_upstream(status).await;
         state.runtime = BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(upstream)).unwrap();
@@ -505,4 +505,25 @@ async fn control_handlers_admit_only_running_recovered_executions() {
             "resize on a {status} execution"
         );
     }
+}
+
+#[tokio::test]
+async fn get_execution_reports_a_pending_inventory_entry() {
+    let upstream = control_upstream("pending").await;
+    let mut state = lifecycle_state();
+    state.runtime = BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(upstream)).unwrap();
+    let response = get_execution(
+        axum::extract::State(Arc::new(state)),
+        axum::extract::Path((STUB_BOX_ID.to_string(), "exec-1".to_string())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"execution_id": "exec-1", "status": "pending"})
+    );
 }

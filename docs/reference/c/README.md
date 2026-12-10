@@ -934,10 +934,11 @@ with `boxlite_execution_on_stdout`, `boxlite_execution_on_stderr`, and
 read-only guest query. The callback owns its `CExecutionInfoList`; release it
 with `boxlite_free_execution_info_list`. Each entry contains `execution_id`,
 `argv`/`argc`, Unix-millisecond `started_at`, `tty`, `is_main_session`, and an
-owned `char *status` (`"running"` or `"completed"`). Completed includes successful,
-failed, and signaled executions; use get/wait for terminal results. The list owns
-each status string; do not free it separately. Created/stopped boxes return an
-empty list without starting; a paused box returns an invalid-state error.
+owned `char *status` (`"pending"`, `"running"`, or `"completed"`). Completed
+includes successful, failed, and signaled executions; use get/wait for terminal
+results. The list owns each status string; do not free it separately.
+Created/stopped boxes return an empty list without starting; a paused box
+returns an invalid-state error.
 
 Completed output normally remains for five minutes after output settles, followed
 by fifty-five minutes of terminal metadata. The output cache is bounded to

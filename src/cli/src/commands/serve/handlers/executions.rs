@@ -209,6 +209,8 @@ enum ExecutionControl {
         execution: boxlite::Execution,
         completed: bool,
     },
+    /// Listed by the guest, whose process has not started yet.
+    Pending,
 }
 
 impl ExecutionControl {
@@ -216,6 +218,7 @@ impl ExecutionControl {
         match self {
             Self::Registered(active) => active.execution(),
             Self::Recovered { execution, .. } => execution,
+            Self::Pending => unreachable!("running_execution_control rejects a pending entry"),
         }
     }
 }
@@ -239,15 +242,20 @@ async fn execution_control(
             .map(ExecutionControl::Registered);
     }
     drop(registry);
-    // Inventory distinguishes retained completion from a session still running.
-    // Guest calls hold no registry lock and never claim an output reader.
-    let completed = litebox
+    // Inventory distinguishes retained completion from a session still running
+    // or still starting. Guest calls hold no registry lock and never claim an
+    // output reader.
+    let listed = litebox
         .executions()
         .list()
         .await
         .map_err(|error| error_from_boxlite(&error))?
         .into_iter()
-        .any(|info| info.execution_id == exec_id && info.status == "completed");
+        .find(|info| info.execution_id == exec_id);
+    if listed.as_ref().is_some_and(|info| info.status == "pending") {
+        return Ok(ExecutionControl::Pending);
+    }
+    let completed = listed.is_some_and(|info| info.status == "completed");
     match litebox.executions().get(exec_id).await {
         Ok(execution) => {
             state
@@ -263,7 +271,8 @@ async fn execution_control(
 }
 
 /// Signal, kill and resize act on a running session. A retained completed
-/// entry is discoverable and waitable, not a control target.
+/// entry is discoverable and waitable, not a control target; a pending one
+/// answers not found until its process is running.
 #[allow(clippy::result_large_err)]
 async fn running_execution_control(
     state: &AppState,
@@ -273,7 +282,8 @@ async fn running_execution_control(
     match execution_control(state, box_id, exec_id).await? {
         ExecutionControl::Recovered {
             completed: true, ..
-        } => Err(error_response(
+        }
+        | ExecutionControl::Pending => Err(error_response(
             StatusCode::NOT_FOUND,
             format!("execution not found: {exec_id}"),
             "NotFoundError",
@@ -377,6 +387,13 @@ pub(in crate::commands::serve) async fn get_execution(
     };
     if let Some(terminal) = state.recovered_terminal(&canonical, &exec_id).await {
         return terminal_body(exec_id, &terminal);
+    }
+    if let ExecutionControl::Pending = &control {
+        return Json(serde_json::json!({
+            "execution_id": exec_id,
+            "status": "pending",
+        }))
+        .into_response();
     }
     let (status, exit_code) = match &control {
         ExecutionControl::Registered(active) if active.is_done() => {

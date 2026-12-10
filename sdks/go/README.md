@@ -165,8 +165,9 @@ fmt.Println(res.ExitCode, res.Stdout, res.StdoutTruncated)
 `box.Executions().List(ctx)` returns `[]ExecutionInfo` from the guest inventory,
 including its main process (`IsMainSession`). Fields are `ExecutionID` (canonical
 guest ID), `Argv`, `StartedAt` (Unix milliseconds), `TTY`, `IsMainSession`, and
-`Status` (`"running"` or `"completed"`, JSON key `status`). Completed includes
-successful, failed, and signaled executions; use `Get` and `Wait` for results.
+`Status` (`"pending"`, `"running"`, or `"completed"`, JSON key `status`). A pending
+entry's process has not started yet. Completed includes successful, failed, and
+signaled executions; use `Get` and `Wait` for results.
 Listing never boots the box; a stopped or not-yet-started box returns an empty
 slice, and a paused box returns an invalid-state error.
 

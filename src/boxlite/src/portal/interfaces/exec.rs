@@ -64,7 +64,7 @@ impl ExecutionInterface {
             .map(|info| {
                 let status = match info.status.as_str() {
                     "" => "running".to_owned(),
-                    "running" | "completed" => info.status,
+                    "pending" | "running" | "completed" => info.status,
                     _ => {
                         return Err(BoxliteError::Internal(
                             "invalid execution inventory status".into(),

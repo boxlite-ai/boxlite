@@ -391,8 +391,8 @@ invalidated by `stop()` raises `StoppedError` if the box was retained. If
 The REST client raises `UnsupportedError` for `include_memory=True` without
 sending an HTTP request.
 
-`executions().list()` returns running and retained completed sessions, so an
-execution whose handle was lost can be discovered by its guest ID.
+`executions().list()` returns pending, running and retained completed sessions,
+so an execution whose handle was lost can be discovered by its guest ID.
 Use `executions().get()` for a control handle and `wait()` for its result;
 use `executions().attach()` when retained output is available.
 Listing reads the guest's own registry and never boots or resumes a box.
@@ -615,7 +615,7 @@ operations synchronously through `SyncExecutions`.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `list()` | `() -> list[ExecutionInfo]` | List running and retained completed sessions, including the main command (async) |
+| `list()` | `() -> list[ExecutionInfo]` | List pending, running and retained completed sessions, including the main command (async) |
 | `get()` | `(execution_id: str) -> Execution` | Recover control without taking the output reader (async) |
 | `attach()` | `(execution_id: str, stdin=True) -> Execution` | Attach available output to a listed session (async) |
 
@@ -626,17 +626,17 @@ optional `execution_id`, which defaults to the main command session.
 
 ### `boxlite.ExecutionInfo`
 
-Metadata for one running or retained completed session. Spawn metadata comes
+Metadata for one pending, running or retained completed session. Spawn metadata comes
 from the guest registry; `status` reflects the recorded process state.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `execution_id` | `str` | Identifier accepted by `executions().attach()` and `executions().get()` |
 | `argv` | `list[str]` | The command as requested, program first |
-| `started_at` | `int` | Spawn time, Unix epoch milliseconds |
+| `started_at` | `int` | Time the guest accepted the start request, Unix epoch milliseconds |
 | `tty` | `bool` | Whether the session owns a PTY |
 | `is_main_session` | `bool` | `True` for the box's main command (the container init) |
-| `status` | `str` | `"running"` or `"completed"`; completed includes successful, failed, and signaled exits |
+| `status` | `str` | `"pending"`, `"running"`, or `"completed"`; completed includes successful, failed, and signaled exits |
 
 The main session's `execution_id` is the container id, the same convention the
 wire layer uses.

@@ -249,8 +249,9 @@ impl From<mpsc::UnboundedReceiver<BoxliteResult<ExecResult>>> for WaitReceiver {
     }
 }
 
-/// Spawn metadata and current status for a retained guest execution.
+/// Spawn metadata and current status for a guest execution.
 ///
+/// A session the guest accepted but has not started yet reports `pending`.
 /// Completed sessions remain discoverable within the guest's bounded cache.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ExecutionInfo {
@@ -260,7 +261,8 @@ pub struct ExecutionInfo {
     pub started_at: u64,
     pub tty: bool,
     pub is_main_session: bool,
-    /// `running` or `completed`; completion does not imply a successful exit.
+    /// `pending` while the guest is starting the process, then `running` or
+    /// `completed`; completion does not imply a successful exit.
     #[serde(
         default = "running_execution_status",
         deserialize_with = "deserialize_execution_status"
@@ -278,10 +280,10 @@ where
 {
     let status = <String as serde::Deserialize>::deserialize(deserializer)?;
     match status.as_str() {
-        "running" | "completed" => Ok(status),
+        "pending" | "running" | "completed" => Ok(status),
         _ => Err(serde::de::Error::unknown_variant(
             &status,
-            &["running", "completed"],
+            &["pending", "running", "completed"],
         )),
     }
 }
@@ -678,6 +680,28 @@ mod tests {
     fn test_box_command_user_whitespace_only_becomes_none() {
         let cmd = BoxCommand::new("id").user("  ");
         assert_eq!(cmd.user, None);
+    }
+
+    #[test]
+    fn execution_info_status_accepts_pending_and_rejects_unknown_values() {
+        for status in ["pending", "running", "completed"] {
+            let info: ExecutionInfo = serde_json::from_str(&format!(
+                r#"{{"execution_id":"a","argv":[],"started_at":0,"tty":false,"is_main_session":false,"status":"{status}"}}"#
+            ))
+            .expect("a documented status must decode");
+            assert_eq!(info.status, status);
+        }
+        let omitted: ExecutionInfo = serde_json::from_str(
+            r#"{"execution_id":"a","argv":[],"started_at":0,"tty":false,"is_main_session":false}"#,
+        )
+        .expect("an omitted status must decode");
+        assert_eq!(omitted.status, "running");
+        assert!(
+            serde_json::from_str::<ExecutionInfo>(
+                r#"{"execution_id":"a","argv":[],"started_at":0,"tty":false,"is_main_session":false,"status":"paused"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

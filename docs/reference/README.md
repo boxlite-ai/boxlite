@@ -116,11 +116,17 @@ Rejection of the box's init command during `start()` remains an error, so
 
 ### Unreleased: retained execution inventory
 
-Boxes expose running and retained completed executions through the SDK `executions`
+Boxes expose pending, running and retained completed executions through the SDK `executions`
 namespace (`box.executions().list()` in Python, Node, and Rust;
 `box.Executions().List(ctx)` in Go; `boxlite_box_executions_list` in C) and REST
-`GET /{prefix}/boxes/{box_id}/executions`. Each item adds `status: running | completed`
+`GET /{prefix}/boxes/{box_id}/executions`. Each item adds `status: pending | running | completed`
 while preserving its ID and spawn metadata. `boxlite top BOX` displays running entries.
+
+An execution is `pending` from the moment the guest accepts its start request
+until its process starts. `GET …/executions/{exec_id}` answers `pending` for it,
+and attach, kill, signal, and TTY resize answer `404` until it runs. A start that
+fails or is cancelled still completes, so a client that saw the entry pending
+finds it settled rather than gone; `wait()` reports exit code `125`.
 
 After terminal output settles, output normally remains for five minutes, then
 terminal metadata for fifty-five minutes. Capacity pressure can evict sooner,

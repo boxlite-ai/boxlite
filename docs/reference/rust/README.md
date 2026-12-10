@@ -542,11 +542,12 @@ starting the box.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `list` | `async fn list(&self) -> BoxliteResult<Vec<ExecutionInfo>>` | Snapshot running and retained completed sessions, including init; never boots a box |
+| `list` | `async fn list(&self) -> BoxliteResult<Vec<ExecutionInfo>>` | Snapshot pending, running and retained completed sessions, including init; never boots a box |
 | `get` | `async fn get(&self, execution_id: &str) -> BoxliteResult<Execution>` | Recover control and wait for a known session without taking its output reader |
 
-`executions().list()` returns `status: running | completed` alongside the canonical
-guest execution ID, argv, Unix-millisecond spawn time, PTY flag, and `is_main_session`.
+`executions().list()` returns `status: pending | running | completed` alongside the
+canonical guest execution ID, argv, Unix-millisecond spawn time, PTY flag, and `is_main_session`.
+A pending entry is still starting; it completes if the start fails or is cancelled.
 Completed includes failed and signalled exits. After terminal output settles,
 output normally remains for five minutes, followed by fifty-five minutes of terminal
 metadata. Capacity pressure can evict earlier; active readers can delay retirement.

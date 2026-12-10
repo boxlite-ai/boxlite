@@ -15,6 +15,7 @@ async fn mixed_inventory_only_prints_running_executions() {
     let executions: Vec<ExecutionInfo> = [
         ("live-id", "live-command", "running"),
         ("completed-id", "finished-command", "completed"),
+        ("pending-id", "starting-command", "pending"),
     ]
     .into_iter()
     .map(|(id, command, status)| ExecutionInfo {
@@ -74,6 +75,8 @@ async fn mixed_inventory_only_prints_running_executions() {
         assert!(output.contains("live-id"), "{args:?}: {output}");
         assert!(!output.contains("completed-id"), "{args:?}: {output}");
         assert!(!output.contains("finished-command"), "{args:?}: {output}");
+        assert!(!output.contains("pending-id"), "{args:?}: {output}");
+        assert!(!output.contains("starting-command"), "{args:?}: {output}");
     }
     server.abort();
 }

@@ -555,7 +555,7 @@ never starts the box.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `list()` | `() => Promise<ExecutionInfo[]>` | List running and retained completed sessions, including the main command; never starts a box |
+| `list()` | `() => Promise<ExecutionInfo[]>` | List pending, running and retained completed sessions, including the main command; never starts a box |
 | `get(id)` | `(executionId: string) => Promise<JsExecution>` | Recover control without taking the output reader |
 | `attach(id, stdin?)` | `(executionId: string, stdin?: boolean) => Promise<JsExecution>` | Recover available streams for a listed session |
 
@@ -1144,11 +1144,12 @@ interface ExecutionInfo {
   startedAt: number; // Unix epoch milliseconds
   tty: boolean;
   isMainSession: boolean;
-  status: string; // "running" or "completed"
+  status: string; // "pending", "running", or "completed"
 }
 ```
 
-The list includes running and retained completed sessions. Completed includes
+The list includes pending, running and retained completed sessions: pending
+until the process starts. Completed includes
 successful, failed, and signaled exits; use `executions().get(id)` and `wait()`
 for results. A created or stopped box returns `[]` without starting; a paused
 box returns an invalid-state error.

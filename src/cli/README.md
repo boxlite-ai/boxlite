@@ -26,7 +26,7 @@ The BoxLite CLI (`boxlite`) lets you create, run, and manage BoxLite boxes from 
 - **Exec** — Run commands in a running or safely resumable box
 - **Images** — Pull and list OCI images
 
-- **Executions** — List running guest executions with `boxlite top BOX` in table, JSON, YAML, or quiet output; retained completed entries remain available through SDK/REST inventory. Reattach with `boxlite attach BOX EXECUTION_ID`, or recover control with `boxlite kill BOX EXECUTION_ID` / `boxlite signal BOX EXECUTION_ID SIGNAL`.
+- **Executions** — List running guest executions with `boxlite top BOX` in table, JSON, YAML, or quiet output; pending and retained completed entries remain available through SDK/REST inventory. Reattach with `boxlite attach BOX EXECUTION_ID`, or recover control with `boxlite kill BOX EXECUTION_ID` / `boxlite signal BOX EXECUTION_ID SIGNAL`.
 - **Copy** — Copy files between host and box (`boxlite cp`)
 - **Output formats** — Table, JSON, or YAML for list/images
 - **Shell completion** — Bash, Zsh, Fish

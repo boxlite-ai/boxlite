@@ -275,8 +275,9 @@ for start, recovery, attach, and later control requests.
 
 What the list contains, and what it does not:
 
-- **Running and retained completed sessions.** `status` is `running` or
-  `completed`; a recorded exit is completed even before output finishes draining.
+- **Pending, running and retained completed sessions.** `status` is `pending`
+  until the guest starts the process, then `running` or `completed`; a recorded
+  exit is completed even before output finishes draining.
   Completion includes failed and signalled exits; use `get(id).wait()` for the result.
   After terminal output settles, the guest normally retains output for five minutes,
   then terminal metadata for another fifty-five minutes. Capacity can evict records

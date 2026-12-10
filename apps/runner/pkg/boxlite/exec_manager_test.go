@@ -263,6 +263,45 @@ func TestResolveFetchesARestartedMainThatAlreadyExited(t *testing.T) {
 	}
 }
 
+// A listed pending entry has not started its process yet. Recovery watches it
+// like a running session instead of settling for a cached result.
+func TestResolveWatchesAPendingExecutionUntilItExits(t *testing.T) {
+	manager := newQuietManager(t)
+	retained := registerStub(t, manager, "starting", &stubExecHandle{})
+	retained.BoxID, retained.recovered = "api-box", true
+	retained.created = time.UnixMilli(1_000)
+	close(retained.Done)
+	starting := &inventoryExecHandle{done: make(chan struct{})}
+	source := &inventoryExecutionSource{
+		entries: []sdk.ExecutionInfo{{ExecutionID: "starting", Status: "pending", StartedAt: 1_000}},
+		handle:  starting,
+	}
+	t.Cleanup(func() { close(starting.done) })
+
+	current, err := manager.resolve(context.Background(), source, "starting", "api-box")
+	if err != nil || current == retained {
+		t.Fatalf("a pending entry settled for a cached result: execution=%v, err=%v", current, err)
+	}
+	select {
+	case <-current.Done:
+		t.Fatal("a pending entry settled before its process exited")
+	default:
+	}
+	if source.gets != 1 {
+		t.Fatalf("a pending entry did not recover a control handle: gets=%d", source.gets)
+	}
+
+	starting.done <- struct{}{}
+	select {
+	case <-current.Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the pending entry was not watched for its exit")
+	}
+	if current.ExitCode != 42 {
+		t.Fatalf("pending entry exit was not recorded: %d", current.ExitCode)
+	}
+}
+
 func TestRetainedMainCleanupDoesNotEvictItsReplacement(t *testing.T) {
 	manager := newQuietManager(t)
 	retained := registerStub(t, manager, "main", &stubExecHandle{})

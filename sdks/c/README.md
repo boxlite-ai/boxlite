@@ -695,11 +695,11 @@ Drain the runtime as for other async operations. On success the callback owns
 the `CExecutionInfoList*` and must free it with
 `boxlite_free_execution_info_list`. Each record has `execution_id` (canonical
 guest ID), `argv`/`argc`, `started_at` (Unix milliseconds), `tty`,
-`is_main_session`, and an owned `status` string (`"running"` or `"completed"`).
-The main process is included. Completed includes successful, failed, and signaled
-executions; use get/wait for results. The list owns every status string; do not
-free it separately. Listing never boots a box; a stopped/unstarted box returns
-an empty list, and a paused box returns an invalid-state error.
+`is_main_session`, and an owned `status` string (`"pending"`, `"running"`, or
+`"completed"`). The main process is included. Completed includes successful, failed,
+and signaled executions; use get/wait for results. The list owns every status
+string; do not free it separately. Listing never boots a box; a stopped/unstarted
+box returns an empty list, and a paused box returns an invalid-state error.
 
 Completed output normally remains for five minutes after output settles, followed
 by fifty-five minutes of terminal metadata. The output cache is bounded to

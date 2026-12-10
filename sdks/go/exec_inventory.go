@@ -12,7 +12,8 @@ import (
 	"unsafe"
 )
 
-// ExecutionInfo describes a running or retained completed guest execution, including the main process.
+// ExecutionInfo describes a pending, running or retained completed guest
+// execution, including the main process.
 // ExecutionID is the canonical guest ID accepted by Executions.Get while retained.
 type ExecutionInfo struct {
 	ExecutionID string   `json:"execution_id"`
@@ -21,7 +22,8 @@ type ExecutionInfo struct {
 	StartedAt     uint64 `json:"started_at"`
 	TTY           bool   `json:"tty"`
 	IsMainSession bool   `json:"is_main_session"`
-	// Status is "running" or "completed", including failed and signaled exits.
+	// Status is "pending" until the process starts, then "running" or
+	// "completed"; completed includes failed and signaled exits.
 	Status string `json:"status"`
 }
 

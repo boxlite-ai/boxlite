@@ -7,6 +7,7 @@ async fn inventory_rpc_preserves_status_and_defaults_legacy_guest() {
         ("", "running"),
         ("running", "running"),
         ("completed", "completed"),
+        ("pending", "pending"),
     ] {
         *fixture.inventory.lock().unwrap() = vec![boxlite_shared::ExecutionInfo {
             execution_id: "retained-id".into(),

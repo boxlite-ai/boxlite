@@ -22,7 +22,7 @@ impl ExecutionsHandle {
         Self { backend }
     }
 
-    /// Discover running and retained completed sessions, including the main command.
+    /// Discover pending, running, and retained completed sessions, including the main command.
     /// Never starts or restarts a box. Retention is bounded, not durable history.
     pub async fn list(&self) -> BoxliteResult<Vec<ExecutionInfo>> {
         self.backend.list_executions().await
