@@ -626,7 +626,8 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
   git('-c', 'user.name=Fixture', '-c', 'user.email=ci@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'different')
   const other = git('rev-parse', 'HEAD')
   git('push', 'origin', other + ':refs/heads/other')
-  for (const path of ['apps/infra/scripts/release-candidate.mjs', '.github/ci-config.json']) {
+  for (const path of ['apps/infra/scripts/release-candidate.mjs', '.github/ci-config.json',
+    '.github/actions/release-build-cache/record.mjs', '.github/actions/release-build-cache/wheels.mjs']) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     copyFileSync(new URL(path, root), join(dir, path))
   }

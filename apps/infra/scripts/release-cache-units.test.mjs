@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { chownSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
-import { createRequire } from 'node:module'
+import { runScript } from './tests/release-cache-action.mjs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -20,14 +20,6 @@ const workflow = load(readFileSync(new URL('.github/workflows/build-wheels.yml',
 const platforms = JSON.parse(readFileSync(new URL('.github/ci-config.json', root))).platforms
 const scope = buildKey('v0.16.1', 'a'.repeat(40), 10)
 
-async function runScript(id, env) {
-  const script = action.runs.steps.find(step => step.id === id).with.script
-  const outputs = {}
-  const execute = new Function('core', 'process', 'require', 'return (async () => {' + script + '})()')
-  await execute({ setOutput: (name, value) => { outputs[name] = value } }, { env }, createRequire(import.meta.url))
-  return outputs
-}
-
 test('wheel cache receipts survive save, retry planning and verified restore for every platform and literal label', async t => {
   const steps = workflow.jobs.build_wheels.steps
   const unitFor = (id, platform) => steps.find(step => step.id === id).with.unit
@@ -37,14 +29,25 @@ test('wheel cache receipts survive save, retry planning and verified restore for
     return unitFor('saved', platform)
   })
   assert.equal(new Set(units).size, platforms.length)
-  for (const unit of new Set(['wheels-ubuntu-24.04-arm', ...units, 'wheels-平台 +_[]?,(v2)'])) {
+  const linuxX64 = ['cp312-manylinux_x86_64', 'manylinux_2_28_x86_64']
+  const linuxArm = ['cp312-manylinux_aarch64', 'manylinux_2_28_aarch64']
+  const wheelTags = {
+    'wheels-darwin-arm64': ['cp312-macosx_arm64', 'macosx_14_0_arm64'],
+    'wheels-linux-x64-gnu': linuxX64,
+    'wheels-linux-arm64-gnu': linuxArm,
+  }
+  assert.deepEqual(units.sort(), Object.keys(wheelTags).sort())
+  for (const [unit, [identifier, tag]] of Object.entries({ ...wheelTags, 'wheels-ubuntu-24.04-arm': linuxArm, 'wheels-平台 +_[]?,(v2)': linuxX64 })) {
     const dir = mkdtempSync(join(tmpdir(), 'wheel-cache-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const output = join(dir, 'wheelhouse')
     mkdirSync(output)
-    writeFileSync(join(output, 'boxlite.whl'), unit)
+    const wheel = 'boxlite-0.16.1-cp312-cp312-' + tag + '.whl'
+    writeFileSync(join(output, wheel), unit)
     writeFileSync(join(output, 'producer.json'), '{}')
-    const env = { ACTION_DIR: actionDir, GITHUB_WORKSPACE: dir, UNIT: unit, PLAN: JSON.stringify({key: scope}), CHECK_ID: '123', GITHUB_RUN_ATTEMPT: '1', MANIFEST: '' }
+    const plan = { key: scope, tag: 'v0.16.1', wheels: { [unit]: [identifier] } }
+    const env = { ACTION_DIR: actionDir, GITHUB_WORKSPACE: dir, UNIT: unit, PLAN: JSON.stringify(plan),
+      CHECK_ID: '123', GITHUB_RUN_ATTEMPT: '1', MANIFEST: '' }
     const saved = await runScript('pack', env)
     const job = { name: 'Build wheels', run_attempt: 1, check_run_url: 'checks/123', conclusion: 'success',
       steps: [{ name: 'Build cache receipt ' + saved.record, conclusion: 'success' }] }
@@ -54,7 +57,7 @@ test('wheel cache receipts survive save, retry planning and verified restore for
     rmSync(output, { recursive: true })
     const restored = await runScript('verify', { ...env, RECEIPT: source.receipt })
     assert.equal(restored.hit, true)
-    assert.equal(readFileSync(join(output, 'boxlite.whl'), 'utf8'), unit)
+    assert.equal(readFileSync(join(output, wheel), 'utf8'), unit)
   }
 })
 
@@ -192,5 +195,33 @@ test('a whole-run retry selects the draft before the build cache, while a target
     assert.equal(selected.draft, expected)
     const context = { steps: { select: { outputs: selected }, draft: { outputs: { hit: 'true' } } } }
     assert.equal(expression(action.runs.steps.find(step => step.id === 'restore').if, context), 'false')
+  }
+})
+
+test('a component command can evaluate draft staging environment before the step is skipped', () => {
+  const workflow = load(readFileSync(new URL('.github/workflows/mbuild-release.yml', root)))
+  const fetch = workflow.jobs['prepare-draft'].steps.find(step => step.id === 'fetch')
+  const env = (unit, plan) => expression(fetch.env.DRAFT_FILES, { matrix: { unit }, needs: { resolve: { outputs: { build_plan: plan } } } })
+  assert.doesNotThrow(() => env('', ''))
+  const files = [{ name: 'archive.tgz', id: 123 }]
+  assert.deepEqual(JSON.parse(env('node-linux-x64-gnu', JSON.stringify({ drafts: { 'node-linux-x64-gnu': { files } } }))), files)
+})
+
+test('a byte-valid Actions Cache must still contain exactly the declared wheels and the Linux acceptance client', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wheel-cache-contract-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const unit = 'wheels-linux-x64-gnu', group = join(dir, 'wheelhouse')
+  const accepted = 'boxlite-0.16.1-cp312-cp312-manylinux_2_28_x86_64.whl'
+  const plan = { key: scope, tag: 'v0.16.1', wheels: { [unit]: ['cp312-manylinux_x86_64'] } }
+  const env = { ACTION_DIR: actionDir, GITHUB_WORKSPACE: dir, UNIT: unit, PLAN: JSON.stringify(plan), CHECK_ID: '123', GITHUB_RUN_ATTEMPT: '1', MANIFEST: '' }
+  for (const [names, expected] of [[[accepted, accepted.replaceAll('cp312', 'cp39')], false], [[accepted.replace('2_28', '2_34')], false], [[accepted], true]]) {
+    mkdirSync(group)
+    for (const name of names) writeFileSync(join(group, name), name)
+    writeFileSync(join(group, 'producer.json'), '{}')
+    const saved = await runScript('pack', env)
+    rmSync(group, { recursive: true })
+    const verified = await runScript('verify', { ...env, RECEIPT: JSON.parse(saved.record).receipt })
+    assert.equal(verified.hit, expected)
+    if (expected) rmSync(group, { recursive: true })
   }
 })

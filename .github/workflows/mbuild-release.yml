@@ -222,7 +222,7 @@ jobs:
         id: fetch
         if: matrix.unit != ''
         env:
-          DRAFT_FILES: ${{ toJSON(fromJSON(needs.resolve.outputs.build_plan).drafts[matrix.unit].files) }}
+          DRAFT_FILES: ${{ toJSON(fromJSON(needs.resolve.outputs.build_plan || '{}').drafts[matrix.unit].files) }}
         run: node apps/infra/scripts/release-candidate.mjs download-draft
       - uses: actions/upload-artifact@v4
         if: steps.fetch.outcome == 'success'

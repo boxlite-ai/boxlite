@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { appendFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { readDraftUnits } from './release-candidate.mjs'
@@ -50,9 +51,10 @@ export function planBuilds({ key, attempt, jobs }) {
     if (job.run_attempt !== origin || typeof check !== 'string' || !/^[1-9]\d*$/.test(check) || check !== job.check_run_url?.split('/').pop()) continue
     if (typeof receipt !== 'string' || !hash.test(receipt)) continue
     if (unit.startsWith('ghcr-') ? typeof manifest !== 'string' || !hash.test(manifest) : manifest !== '') continue
-    sources[unit] = { key: cacheKey(source), receipt, manifest }
-    if (unit === 'runner' && /^sha256:[a-f0-9]{64}$/.test(record.dependency) && /^sha256:[a-f0-9]{64}$/.test(record.archive))
-      Object.assign(sources[unit], { dependency: record.dependency, archive: record.archive })
+    sources[unit] = { key: cacheKey(source), receipt, manifest, attempt: origin }
+    if (hash.test(record.assets ?? '')) sources[unit].assets = record.assets
+    for (const field of ['mainPackage', 'dependency'])
+      if (/^sha256:[0-9a-f]{64}$/.test(record[field] ?? '')) sources[unit][field] = record[field]
   }
   return { key, attempt, sources }
 }
@@ -77,13 +79,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn('Build cache lookup unavailable; rebuilding: ' + error.message)
     }
   }
-  let drafts = {}
+  let drafts = {}, wheels = {}
   if (attempt > 1 && process.env.RELEASE_ID) {
     try {
-      drafts = await readDraftUnits({ tag: TAG, sha: SHA, id: process.env.RELEASE_ID, sources })
+      const platforms = JSON.parse(execFileSync('git', ['show', SHA + ':.github/ci-config.json'])).platforms
+      const rows = (await readFile(process.env.WHEEL_IDENTIFIERS, 'utf8').catch(() => '')).trim().split(/\r?\n/).map(row => row.split('\t'))
+      wheels = Object.fromEntries(platforms.map(({ target, os }) =>
+        ['wheels-' + target, rows.filter(([group]) => group === 'wheels-' + os).map(([, id]) => id)]))
+      drafts = await readDraftUnits({ tag: TAG, sha: SHA, id: process.env.RELEASE_ID, sources, wheels, platforms })
     } catch (error) { console.warn('Draft lookup unavailable: ' + error.message) }
   }
-  appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources, drafts, sha: SHA, tag: TAG }) + '\n')
+  appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources, drafts, wheels, sha: SHA, tag: TAG }) + '\n')
   const units = Object.keys(drafts).filter(unit => drafts[unit].files.length)
   if (units.length) appendFileSync(GITHUB_OUTPUT, 'units=' + JSON.stringify(units) + '\n')
 }

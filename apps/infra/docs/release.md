@@ -76,11 +76,15 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 **Re-run all jobs** checks the original producer's successful job record for this run, tag and source commit. It first checks the release draft for each platform’s complete set of files. Missing or invalid draft files fall through to the verified Actions Cache, then to a fresh build for that unit.
 
-Draft recovery verifies the uploaded asset IDs, sizes and SHA-256 digests. Platform archives can be reused before the full draft manifest exists.
+Draft filenames and SHA-256 digests must match the latest successful producer in the run. Downloads verify the asset ID, size and bytes.
+
+A failed targeted rebuild invalidates its prior receipt. A successful replacement whose draft upload is still pending can use its verified Actions Cache.
+
+Platform archives can be reused before the full draft manifest exists. Both restore paths check the declared wheel ABIs and the exact Linux x64 acceptance wheel.
 
 Image pins come from the draft manifest and must match the live registry tag. Runner reuse also verifies its input digest.
 
-Every recovered unit uploads fresh Actions Artifacts for this attempt.
+Each recovered unit uploads fresh Actions Artifacts and records the original producer attempt.
 
 Each successful producer records its release scope, platform, attempt, check ID and digests as JSON. Retry selection matches the unit name case-sensitively and uses the SHA-256 of that record as its cache key. The ARM64 wheel uses the cache unit `wheels-linux-arm64-gnu` and uploads the Actions Artifact `wheels-ubuntu-24.04-arm`.
 

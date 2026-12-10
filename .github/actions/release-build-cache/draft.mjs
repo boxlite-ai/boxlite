@@ -71,7 +71,7 @@ export async function restoreDraft({ root, directory, unit, plan, run, attempt, 
         }
       }
       const origin = prefix + 'producer.json'
-      await writeFile(join(stage, origin), JSON.stringify({ sha: plan.sha, run: Number(run), attempt: Number(attempt) }))
+      await writeFile(join(stage, origin), JSON.stringify({ sha: plan.sha, run: Number(run), attempt: entry.attempt }))
       outputs.push(origin)
     } catch (error) {
       console.warn('Draft miss for ' + unit + ': ' + error.message)

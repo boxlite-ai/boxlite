@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 BoxLite AI
 
+import { assetSetDigest } from '../../../.github/actions/release-build-cache/record.mjs'
+import { linuxAcceptanceWheel, selectWheels, wheelPlatform } from '../../../.github/actions/release-build-cache/wheels.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -90,7 +92,7 @@ export function linuxClients(tag) {
   return {
     'cli-linux-x64-gnu': ['boxlite-cli-' + tag + '-x86_64-unknown-linux-gnu.tar.gz'],
     'c-sdk-linux-x64-gnu': ['boxlite-c-' + tag + '-linux-x64-gnu.tar.gz'],
-    'wheels-ubuntu-latest': ['boxlite-' + version + '-cp312-cp312-manylinux_2_28_x86_64.whl'],
+    'wheels-ubuntu-latest': [linuxAcceptanceWheel(tag)],
     'npm-linux-x64-gnu': [
       'boxlite-ai-boxlite-' + version + '.tgz',
       'boxlite-ai-boxlite-linux-x64-gnu-' + version + '.tgz',
@@ -292,46 +294,43 @@ async function syncDraft(candidate, releaseId, manifestOnly) {
   verify(inventory(), expected)
 }
 
-function wheelPlatform(id, tag) {
-  const match = /^(cp\d+)(t?)-(manylinux|macosx)_(x86_64|aarch64|arm64)$/.exec(id)
-  assert.ok(match, 'Unsupported wheel identifier: ' + id)
-  const [, python, threading, platform, arch] = match
-  const prefix = 'boxlite-' + tag.slice(1) + '-' + python + '-' + python + threading + '-'
-  const onPlatform = name => name.slice(0, -4).split('-').at(-1).split('.').some(part =>
-    part.startsWith(platform + '_') && part.endsWith('_' + arch))
-  return { onPlatform, matches: name => name.startsWith(prefix) && onPlatform(name) }
-}
-
-export function draftUnits({ tag, platforms, assets, identifiers, pins, sources }) {
+export function draftUnits({ tag, platforms, assets, wheels, pins, sources }) {
   const inventory = new Map(assets.filter(asset => asset.state === 'uploaded' && assetName.test(asset.name)
     && Number.isSafeInteger(asset.id) && asset.id > 0 && Number.isSafeInteger(asset.size) && asset.size > 0
     && digestPattern.test(asset.digest)).map(({ name, id, size, digest }) => [name, { name, id, size, digest }]))
   const units = {}
-  function add(unit, names, extra = {}) {
-    if (names.length && names.every(name => inventory.has(name))) units[unit] = { files: names.map(name => inventory.get(name)), ...extra }
+  function add(unit, names, supporting = []) {
+    const source = sources[unit]
+    if (!source?.assets || !names.length || !names.every(name => inventory.has(name))) return
+    const files = names.map(name => inventory.get(name))
+    if (assetSetDigest(files) === source.assets)
+      units[unit] = { files: [...supporting, ...files], attempt: source.attempt, dependency: source.dependency }
   }
   const version = tag.slice(1)
   const main = 'boxlite-ai-boxlite-' + version + '.tgz'
-  for (const { target, rust_target, os } of platforms) {
+  for (const { target, rust_target } of platforms) {
     assert.match(target, /^[a-z0-9-]+$/)
     add('c-' + target, [cArchiveName(tag, target)])
     add('runtime-' + target, ['boxlite-runtime-' + tag + '-' + target + '.tar.gz', 'boxlite-cli-' + tag + '-' + rust_target + '.tar.gz'])
-    add('node-' + target, [main, 'boxlite-ai-boxlite-' + target + '-' + version + '.tgz'])
-    const ids = identifiers.filter(([group]) => group === 'wheels-' + os).map(([, id]) => wheelPlatform(id, tag))
-    const wheels = [...inventory.keys()].filter(name => name.startsWith('boxlite-' + version + '-') && name.endsWith('.whl') && ids.some(id => id.onPlatform(name)))
-    if (ids.every(id => wheels.some(id.matches))) add('wheels-' + target, wheels)
+    const native = 'boxlite-ai-boxlite-' + target + '-' + version + '.tgz'
+    if (target === 'linux-x64-gnu') add('node-' + target, [main, native])
+    else if (inventory.has(main) && inventory.get(main).digest === sources['node-linux-x64-gnu']?.mainPackage)
+      add('node-' + target, [native], [inventory.get(main)])
+    const unit = 'wheels-' + target
+    add(unit, selectWheels(tag, unit, wheels[unit], [...inventory.keys()]))
   }
   const runner = 'boxlite-runner-' + tag + '-linux-amd64.tar.gz'
-  const previous = sources.runner
-  if (previous?.dependency && inventory.get(runner)?.digest === previous.archive)
-    add('runner', [runner, runner + '.sha256'], { dependency: previous.dependency })
+  if (sources.runner?.dependency) add('runner', [runner, runner + '.sha256'])
   if (pins) {
     for (const [image, digest] of Object.entries(pins.images ?? {})) {
-      if (/^[a-z][a-z0-9-]*$/.test(image) && digestPattern.test(digest))
-        units['ghcr-' + image] = { files: [], manifest: digest }
+      const unit = 'ghcr-' + image, source = sources[unit]
+      if (image !== 'runner' && /^[a-z][a-z0-9-]*$/.test(image) && digestPattern.test(digest) && source?.manifest === digest.slice(7))
+        units[unit] = { files: [], manifest: digest, attempt: source.attempt }
     }
-    if (digestPattern.test(pins.runner?.manifest) && digestPattern.test(pins.runner?.archive))
-      units['ghcr-runner'] = { files: [], manifest: pins.runner.manifest, dependency: pins.runner.archive }
+    const source = sources['ghcr-runner']
+    if (digestPattern.test(pins.runner?.manifest) && source?.manifest === pins.runner.manifest.slice(7)
+      && digestPattern.test(pins.runner.archive) && source.dependency === pins.runner.archive)
+      units['ghcr-runner'] = { files: [], manifest: pins.runner.manifest, dependency: source.dependency, attempt: source.attempt }
   }
   return units
 }
@@ -345,11 +344,10 @@ export async function downloadDraftFile(asset, directory) {
   assert.equal(await fileDigest(path), asset.digest)
 }
 
-export async function readDraftUnits({ tag, sha, id, sources }) {
+export async function readDraftUnits({ tag, sha, id, sources, wheels, platforms }) {
   const release = api('releases/' + numberId(id))
   assert.ok(release.draft && release.tag_name === tag, 'Expected the selected draft')
   await tagIdentity(tag, sha)
-  const platforms = JSON.parse(execFileSync('git', ['show', sha + ':.github/ci-config.json'])).platforms
   const assets = releaseAssets(id)
   const manifest = assets.find(asset => asset.name === metadata && asset.state === 'uploaded')
   let pins
@@ -363,9 +361,7 @@ export async function readDraftUnits({ tag, sha, id, sources }) {
       console.warn('Draft registry pins unavailable: ' + error.message)
     } finally { await rm(dir, { recursive: true, force: true }) }
   }
-  const rows = await readFile(process.env.WHEEL_IDENTIFIERS, 'utf8').catch(() => '')
-  const identifiers = rows.trim().split(/\r?\n/).filter(Boolean).map(row => row.split('\t'))
-  return draftUnits({ tag, platforms, assets, identifiers, pins, sources })
+  return draftUnits({ tag, platforms, assets, wheels, pins, sources })
 }
 
 async function repairComponent(tag, sha, releaseId, scope) {

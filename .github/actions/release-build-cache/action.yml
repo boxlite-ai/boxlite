@@ -90,6 +90,7 @@ runs:
       if: inputs.mode == 'restore' && steps.restore.outputs.cache-hit == 'true'
       uses: actions/github-script@v8
       env:
+        PLAN: ${{ inputs.plan }}
         RECEIPT: ${{ steps.select.outputs.receipt }}
         UNIT: ${{ inputs.unit }}
         DEPENDENCY: ${{ inputs.dependency }}
@@ -98,7 +99,7 @@ runs:
         script: |
           const { restoreFiles } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/files.mjs').href)
           const { UNIT, RECEIPT, DEPENDENCY, GITHUB_WORKSPACE } = process.env
-          const hit = await restoreFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY, digest: RECEIPT })
+          const hit = await restoreFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY, digest: RECEIPT, plan: JSON.parse(process.env.PLAN) })
           core.setOutput('hit', hit)
     - id: pack
       if: inputs.mode == 'save'
@@ -115,15 +116,10 @@ runs:
           const { saveFiles } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/files.mjs').href)
           const { UNIT, DEPENDENCY, GITHUB_WORKSPACE } = process.env
           const receipt = await saveFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY })
-          const { cacheKey } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/record.mjs').href)
-          let runnerInputs
-          if (UNIT === 'runner') {
-            const saved = JSON.parse(await require('node:fs/promises').readFile(require('node:path').join(GITHUB_WORKSPACE, '.release-build-cache/receipt.json')))
-            const archive = Object.keys(saved.files).find(name => name.endsWith('.tar.gz'))
-            runnerInputs = { dependency: 'sha256:' + saved.dependency, archive: 'sha256:' + saved.files[archive] }
-          }
+          const { cacheKey, draftProof } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/record.mjs').href)
+          const saved = JSON.parse(await require('node:fs/promises').readFile(require('node:path').join(GITHUB_WORKSPACE, '.release-build-cache/receipt.json')))
           const record = JSON.stringify({ scope: JSON.parse(process.env.PLAN).key, unit: UNIT, attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
-            check: process.env.CHECK_ID, receipt, manifest: process.env.MANIFEST, ...runnerInputs })
+            check: process.env.CHECK_ID, receipt, manifest: process.env.MANIFEST, ...draftProof(UNIT, saved) })
           core.setOutput('record', record)
           core.setOutput('key', cacheKey(record))
     - if: inputs.mode == 'save'
