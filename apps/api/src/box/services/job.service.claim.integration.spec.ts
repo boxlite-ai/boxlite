@@ -223,9 +223,19 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
     const box = await committedBox('fenced-stale')
     const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
     await boxRepository.update(box.id, { state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED })
+    // A valid sibling commit inside the same transaction is the rollback
+    // proof: the fenced insert below throws, and only a real rollback keeps
+    // the sibling's job out of the table (a transaction that survived would
+    // leave the count at 1).
+    const sibling = await committedBox('fenced-stale-sibling')
+    const siblingSnapshot = await boxRepository.findOneByOrFail({ id: sibling.id })
 
     await expect(
       dataSource.transaction(async (manager) => {
+        await service.createJob(manager, JobType.CREATE_BOX, sibling.runnerId, ResourceType.BOX, sibling.id, undefined, {
+          direct: true,
+          boxSnapshot: siblingSnapshot,
+        })
         await service.createJob(manager, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
           direct: true,
           boxSnapshot: snapshot,
