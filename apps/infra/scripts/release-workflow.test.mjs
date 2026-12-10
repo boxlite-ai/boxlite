@@ -112,7 +112,7 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
 test('only a full retry can restore, while fresh and selected jobs build and upload', () => {
   const action = load(readFileSync(new URL('../../../.github/actions/release-build-cache/action.yml', import.meta.url)))
   assert.equal(action.runs.steps.find(step => step.id === 'select').if, "inputs.mode == 'restore'")
-  assert.equal(action.runs.steps.find(step => step.id === 'restore').if, "steps.select.outputs.key != ''")
+  assert.match(action.runs.steps.find(step => step.id === 'restore').if, /steps\.select\.outputs\.key != ''/)
   const producers = [
     ...[['runtime','build'],['node','build'],['c','build'],['wheels','build_wheels'],['runner-binary','build']].map(
       ([file, id]) => readWorkflow('build-' + file).jobs[id]),
@@ -214,7 +214,9 @@ test('release admission checks caller, tag, reviewers and deployment attempt bef
   const e2eGuard = cloud.jobs.e2e.steps.find((step) => step.env?.DEPLOYMENT_ATTEMPT)
   for (const [attempt, sha, expected] of [
     ['2', base.RELEASE_SHA, 0],
-    ['1', base.RELEASE_SHA, 1],
+    ['1', base.RELEASE_SHA, 0],
+    ['3', base.RELEASE_SHA, 1],
+    ['invalid', base.RELEASE_SHA, 1],
     ['2', 'b'.repeat(40), 1],
   ]) {
     assert.equal(
@@ -420,9 +422,9 @@ test('build-only never enters deployment, checks, or reporting; failed E2E canno
     assert.equal(
       stamp({
         plan: { result: 'success', outputs: { deployment_attempt: '2' } },
-        e2e: { outputs: { release_result: result } },
+        e2e: { outputs: { release_result: result, e2e_attempt: '3' } },
       }),
-      result === 'success' ? '2' : '',
+      result === 'success' ? '3' : '',
     )
   }
   assert.equal(outputs.e2e_result.value, '${{ jobs.e2e.outputs.release_result }}')
@@ -746,6 +748,8 @@ test('single components select their producers and bypass rollout, including wit
         const evaluate = new Function('needs','results','inputs','github','contains','fromJSON','cancelled','return ' + condition)
         return Boolean(evaluate(state, statuses, inputs, { ref: 'refs/heads/main' }, (a,b) => a.includes(b), JSON.parse, () => false))
       }
+      assert.ok(allows('prepare-draft'))
+      needs['prepare-draft'].result = 'success'
       const enabled = []
       assert.equal(allows('standalone-build'), buildOnly)
       if (buildOnly) {
@@ -796,4 +800,19 @@ test('the installer and its smoke test use the release source checkout', () => {
   const checkout = steps.filter(step => step.uses?.startsWith('actions/checkout@'))
     .find(step => script.startsWith((step.with.path ? step.with.path + '/' : '') + 'scripts/'))
   assert.equal(checkout.with.ref, steps.find(step => step.uses?.startsWith('actions/checkout@')).with.ref)
+})
+
+test('a first release and a full retry with no draft keep the build and packaging chains runnable', () => {
+  const jobs = release.jobs, prepare = jobs['prepare-draft']
+  const ancestors = id => [id, ...[jobs[id].needs ?? []].flat().flatMap(ancestors)]
+  for (const id of ['build-go', 'build-runner-binary', 'package-runtime', 'package-node'])
+    assert.ok(ancestors(id).includes('prepare-draft'), id)
+  for (const attempt of [1, 3]) {
+    const github = { ref: 'refs/heads/main', run_attempt: attempt }, needs = { resolve: { outputs: { draft_units: '' } } }
+    assert.ok(new Function('github', 'needs', 'return ' + expression(prepare.if))(github, needs))
+    const units = new Function('fromJSON', 'needs', 'return ' + expression(prepare.strategy.matrix.unit))(JSON.parse, needs)
+    assert.deepEqual(units, [''])
+    for (const step of prepare.steps.slice(0, 2))
+      assert.equal(new Function('matrix', 'return ' + expression(step.if))({ unit: units[0] }), false)
+  }
 })

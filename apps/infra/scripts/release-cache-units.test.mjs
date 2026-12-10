@@ -183,3 +183,14 @@ test('runtime uploads the single readable archive directly from its build locati
   rmSync(join(dir, other))
   assert.notEqual(verify().status, 0, 'missing archive')
 })
+
+test('a whole-run retry selects the draft before the build cache, while a targeted build ignores both', async () => {
+  const unit = 'c-linux-x64-gnu'
+  const plan = { attempt: 2, sources: { [unit]: { key: 'existing-cache' } }, drafts: { [unit]: { files: [] } } }
+  for (const [attempt, expected] of [[2, 'retry-draft-2-' + unit], [3, undefined]]) {
+    const selected = await runScript('select', { PLAN: JSON.stringify(plan), UNIT: unit, GITHUB_RUN_ATTEMPT: String(attempt) })
+    assert.equal(selected.draft, expected)
+    const context = { steps: { select: { outputs: selected }, draft: { outputs: { hit: 'true' } } } }
+    assert.equal(expression(action.runs.steps.find(step => step.id === 'restore').if, context), 'false')
+  }
+})

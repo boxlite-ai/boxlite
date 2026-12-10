@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
+import { readDraftUnits } from './release-candidate.mjs'
 import { cacheKey, validUnit } from '../../../.github/actions/release-build-cache/record.mjs'
 
 export function buildKey(tag, sha, run) {
@@ -50,6 +51,8 @@ export function planBuilds({ key, attempt, jobs }) {
     if (typeof receipt !== 'string' || !hash.test(receipt)) continue
     if (unit.startsWith('ghcr-') ? typeof manifest !== 'string' || !hash.test(manifest) : manifest !== '') continue
     sources[unit] = { key: cacheKey(source), receipt, manifest }
+    if (unit === 'runner' && /^sha256:[a-f0-9]{64}$/.test(record.dependency) && /^sha256:[a-f0-9]{64}$/.test(record.archive))
+      Object.assign(sources[unit], { dependency: record.dependency, archive: record.archive })
   }
   return { key, attempt, sources }
 }
@@ -74,5 +77,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn('Build cache lookup unavailable; rebuilding: ' + error.message)
     }
   }
-  appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources }) + '\n')
+  let drafts = {}
+  if (attempt > 1 && process.env.RELEASE_ID) {
+    try {
+      drafts = await readDraftUnits({ tag: TAG, sha: SHA, id: process.env.RELEASE_ID, sources })
+    } catch (error) { console.warn('Draft lookup unavailable: ' + error.message) }
+  }
+  appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources, drafts, sha: SHA, tag: TAG }) + '\n')
+  const units = Object.keys(drafts).filter(unit => drafts[unit].files.length)
+  if (units.length) appendFileSync(GITHUB_OUTPUT, 'units=' + JSON.stringify(units) + '\n')
 }

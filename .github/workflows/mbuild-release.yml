@@ -47,6 +47,7 @@ jobs:
       actions: read
     outputs:
       build_plan: ${{ steps.retry.outputs.plan }}
+      draft_units: ${{ steps.retry.outputs.units }}
       sha: ${{ steps.ref.outputs.sha }}
       source_sha: ${{ steps.source.outputs.sha }}
       mode: ${{ steps.selection.outputs.mode }}
@@ -177,13 +178,60 @@ jobs:
           echo "names=$names" >> "$GITHUB_OUTPUT"
           echo "$SHA declares $names"
 
+      - name: Read the tagged wheel inventory for a full retry
+        if: inputs.command == 'publish' && github.run_attempt > 1
+        continue-on-error: true
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          set -euo pipefail
+          src=$(mktemp -d)
+          git archive "$SHA" .github/workflows/build-wheels.yml .github/ci-config.json sdks/python | tar -x -C "$src"
+          bash scripts/release/wheel-identifiers.sh "$src" > "$RUNNER_TEMP/wheel-ids.tmp"
+          mv "$RUNNER_TEMP/wheel-ids.tmp" "$RUNNER_TEMP/wheel-ids"
+
       - name: Select reusable builds from this release run
         if: inputs.command == 'publish'
         id: retry
         env:
           SHA: ${{ steps.ref.outputs.sha }}
           TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+          WHEEL_IDENTIFIERS: ${{ runner.temp }}/wheel-ids
         run: node apps/infra/scripts/release-build-plan.mjs
+
+  prepare-draft:
+    name: Stage draft ${{ matrix.unit || 'inventory' }}
+    needs: resolve
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # Draft visibility requires push access. Only trusted workflow code handles these bytes here.
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        unit: ${{ fromJSON(needs.resolve.outputs.draft_units || '[""]') }}
+    steps:
+      - uses: actions/checkout@v5
+        if: matrix.unit != ''
+        with:
+          persist-credentials: false
+      - name: Verify the draft files by immutable asset ID
+        id: fetch
+        if: matrix.unit != ''
+        env:
+          DRAFT_FILES: ${{ toJSON(fromJSON(needs.resolve.outputs.build_plan).drafts[matrix.unit].files) }}
+        run: node apps/infra/scripts/release-candidate.mjs download-draft
+      - uses: actions/upload-artifact@v4
+        if: steps.fetch.outcome == 'success'
+        with:
+          name: retry-draft-${{ github.run_attempt }}-${{ matrix.unit }}
+          path: retry-draft/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   standalone-build:
     needs: resolve
@@ -201,7 +249,7 @@ jobs:
       linux_x64_only: ${{ inputs.command == 'publish-runner' }}
 
   build-runtime:
-    needs: resolve
+    needs: [resolve, prepare-draft]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
     uses: ./.github/workflows/build-runtime.yml
     permissions:
@@ -215,7 +263,7 @@ jobs:
       tag: ${{ inputs.tag }}
 
   build-wheels:
-    needs: resolve
+    needs: [resolve, prepare-draft]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
     uses: ./.github/workflows/build-wheels.yml
     with:
@@ -224,7 +272,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node:
-    needs: resolve
+    needs: [resolve, prepare-draft]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
     uses: ./.github/workflows/build-node.yml
     with:
@@ -233,7 +281,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c:
-    needs: resolve
+    needs: [resolve, prepare-draft]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
     uses: ./.github/workflows/build-c.yml
     with:
@@ -255,7 +303,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-runtime-other:
-    needs: resolve
+    needs: [resolve, prepare-draft]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-runtime.yml
     permissions:
@@ -269,7 +317,7 @@ jobs:
       tag: ${{ inputs.tag }}
 
   build-wheels-other:
-    needs: resolve
+    needs: [resolve, prepare-draft]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-wheels.yml
     with:
@@ -278,7 +326,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node-other:
-    needs: resolve
+    needs: [resolve, prepare-draft]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-node.yml
     with:
@@ -287,7 +335,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c-other:
-    needs: resolve
+    needs: [resolve, prepare-draft]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-c.yml
     with:
@@ -341,7 +389,7 @@ jobs:
       group: mbuild-release-ghcr-${{ matrix.artifact }}-${{ inputs.tag }}
       queue: max
     name: publish ${{ inputs.tag }} · ${{ matrix.artifact }}
-    needs: [resolve]
+    needs: [resolve, prepare-draft]
     if: ${{ inputs.command == 'publish' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -709,7 +757,7 @@ jobs:
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' &&
       needs.dev.result == 'success' && needs.dev.outputs.e2e_result == 'failure' &&
-      needs.dev.outputs.failure_evidence_id != '' && needs.dev.outputs.deployment_attempt != '' }}
+      needs.dev.outputs.failure_evidence_id != '' && needs.dev.outputs.e2e_attempt == github.run_attempt }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -725,7 +773,7 @@ jobs:
       PINS: ${{ needs.dev.outputs.registry_digests }}
       FAILURE_JOB_ID: ${{ needs.dev.outputs.failure_job_id }}
       EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
-      DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+      E2E_ATTEMPT: ${{ needs.dev.outputs.e2e_attempt }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -772,9 +820,7 @@ jobs:
           overwrite: true
           if-no-files-found: error
       - id: grant
-        env:
-          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
-        run: echo "attempt=$DEPLOYMENT_ATTEMPT" >> "$GITHUB_OUTPUT"
+        run: echo "attempt=$E2E_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   accepted-candidate:
     name: Recover component from the public Release

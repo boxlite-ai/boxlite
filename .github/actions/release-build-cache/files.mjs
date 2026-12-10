@@ -24,7 +24,7 @@ function members(unit) {
   }
 }
 
-async function digest(file) {
+export async function digest(file) {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(file)) hash.update(chunk)
   return hash.digest('hex')

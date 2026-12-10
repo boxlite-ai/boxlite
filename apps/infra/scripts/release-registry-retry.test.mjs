@@ -98,6 +98,26 @@ test('a tag changed after resolve turns a verified local cache hit into a publis
   }
 })
 
+test('a changed live draft pin falls back to the recorded cache manifest under the publisher lock', t => {
+  const { dir, env } = fixture(t)
+  const draft = 'sha256:' + hash('draft')
+  const steps = Object.fromEntries(cache.runs.steps.filter(step => step.id).map(step => [step.id, step]))
+  for (const [remote, draftHit, cacheHit] of [[draft, true, false], [manifest, false, true], [blob, false, false]]) {
+    writeFileSync(env.GITHUB_OUTPUT, '')
+    const result = spawnSync('bash', ['-c', steps.registry.run], { cwd: dir, env: { ...env, REMOTE: remote,
+      DRAFT_MANIFEST: draft.slice(7), MANIFEST: manifest.slice(7), REGISTRY_REF: 'ghcr.io/test/runner:tag' } })
+    assert.equal(result.status, 0)
+    const outputs = Object.fromEntries(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim().split('\n').filter(Boolean).map(line => line.split('=')))
+    const context = { inputs: { 'registry-ref': 'ghcr.io/test/runner:tag' }, steps: { download: { outcome: 'skipped' },
+      registry: { outputs }, select: { outputs: { key: 'cache' } }, draft: { outputs: {} }, verify: { outputs: {} } } }
+    assert.equal(evaluate(steps.draft.if, context), String(draftHit))
+    context.steps.draft.outputs.hit = String(draftHit)
+    assert.equal(evaluate(steps.restore.if, context), String(!draftHit))
+    context.steps.verify.outputs.hit = 'true'
+    assert.equal(evaluate(cache.outputs.hit.value, context), String(draftHit || cacheHit))
+  }
+})
+
 test('a cached Runner must be anonymously downloadable before pins are uploaded', t => {
   const { dir, env } = fixture(t)
   const job = jobs['publish-runner']
