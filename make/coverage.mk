@@ -1,4 +1,4 @@
-PHONY_TARGETS += coverage\:cli coverage codecov coverage\:go\:checkpoint
+PHONY_TARGETS += coverage\:cli coverage codecov coverage\:go\:checkpoint coverage\:jailer\:cgroup
 
 # Match Codecov's exclusions locally: production guest and SDK code must not
 # disappear from the denominator just because their tests run separately.
@@ -87,6 +87,13 @@ coverage\:vmm\:boot: export VMM_GUEST_MOUNT_INIT := $(PROJECT_ROOT)/target/vmm/g
 coverage\:vmm\:boot: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) vmm\:guest-mount-init
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile ci --retries 0 --status-level pass \
 		-p boxlite-vmm --lib --run-ignored only --test-threads=1 -E 'test(boot::tests::) | test($(VMM_LINUX_SNAPSHOT_TESTS))'
+	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
+
+# Add Linux delegated-cgroup no-fork spawn tests to the unit profiles before CI upload.
+coverage\:jailer\:cgroup:
+	@cargo llvm-cov nextest --no-report --no-tests=fail --profile ci --retries 0 --status-level pass \
+		$(RUST_UNIT_CORE_ARGS) --run-ignored only --test-threads=1 \
+		-E 'test(no_fork_spawn_tests::cgroup_restart_after_reap_box_succeeds) | test(no_fork_spawn_tests::cgroup_persistent_ebusy_prevents_spawn) | test(no_fork_spawn_tests::cgroup_cancelled_spawn_async_stops_before_removal)'
 	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
 
 GO_SDK_COVERAGE_TAGS ?= boxlite_runner
