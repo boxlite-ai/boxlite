@@ -1075,6 +1075,61 @@ fn quiesce_succeeds_after_the_device_failed() {
 }
 
 #[test]
+fn quiesce_succeeds_when_peer_disconnects_with_tx_in_flight() {
+    let (mut h, peer) = Harness::connected();
+    h.tx(0, &packet(&[0x31; 60]));
+    let active = h.net.active.as_mut().unwrap();
+    active.collect(TX).unwrap();
+    active
+        .transmit_for_test(|_, _| Err(io::ErrorKind::WouldBlock.into()))
+        .unwrap();
+    assert!(active.tx.is_some());
+
+    drop(peer);
+    assert_eq!(h.net.quiesce(), Ok(()));
+    assert_eq!(
+        h.net.save_state(),
+        Err(SnapshotError::InvalidState("net TX frame is in flight"))
+    );
+}
+
+#[test]
+fn restore_refuses_diverged_rx_and_tx_cursors() {
+    let (mut h, _peer) = Harness::connected();
+    h.rx(0, 100);
+    let saved = h.net.save_state().unwrap();
+    let (snapshot, _) = postcard::take_from_bytes::<NetSnapshot>(&saved.payload).unwrap();
+    let path = SocketPath::new();
+    let _listener = UnixListener::bind(&path.0).unwrap();
+
+    let results = [RX, TX].map(|queue| {
+        let mut snapshot = snapshot.clone();
+        snapshot.queues[queue].next_avail = snapshot.queues[queue].next_used.wrapping_add(1);
+        let state = DeviceSnapshot {
+            payload: postcard::to_allocvec(&snapshot).unwrap(),
+            ..saved.clone()
+        };
+        let mut target = Net::new(path.0.clone(), MACS[0]);
+        target.set_features(FEATURES).unwrap();
+        target.restore_state(
+            state,
+            RestoreContext {
+                memory: h.memory.clone().into(),
+                interrupt: h.interrupt.clone(),
+                events: Arc::new(Registrar::new()),
+                waker: Arc::new(|| {}),
+                sender: h._event_loop.sender(),
+                event_idx: false,
+                indirect: false,
+            },
+        )
+    });
+
+    let error = DeviceError::NeedsReset("net snapshot queue indices diverge");
+    assert_eq!(results, [Err(error); 2]);
+}
+
+#[test]
 fn final_budgeted_read_completes_rx_even_when_tx_is_blocked() {
     let mut h = Harness::new(MACS[0]);
     let mut peer = h.activate(256);

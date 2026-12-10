@@ -104,8 +104,8 @@ fn snapshot_saves_prefetched_rx_as_never_taken_and_the_restored_device_reconnect
     assert!(registrar.state.lock().unwrap().sources.is_empty());
 }
 
-/// Peer backpressure leaves a frame in flight; quiesce pushes what it can and
-/// the save refuses the rest until the peer drains.
+/// Backpressure leaves a frame in flight. Saving succeeds once the worker
+/// completes TX after the peer drains.
 #[test]
 fn save_refuses_a_tx_frame_in_flight_until_the_peer_drains() {
     let mut h = Harness::new(MACS[0]);

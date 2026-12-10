@@ -139,23 +139,6 @@ impl VirtioDevice for Net {
         Ok(())
     }
 
-    /// Pushes a TX frame the peer refused while the device ran: it may have
-    /// drained since. A frame that still cannot finish stays in flight, and
-    /// `save_state` refuses it. A device without a stream, failed or never
-    /// activated, has nothing to push; `save_state` refuses a failed device.
-    fn quiesce(&mut self) -> Result<(), DeviceError> {
-        let result = match self.active.as_mut() {
-            Some(active) if !active.connecting => active.transmit(),
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
-            self.failed = true;
-            self.active = None;
-            return Err(error);
-        }
-        Ok(())
-    }
-
     /// Saves the queue cursors with the prefetched RX chains recorded as never
     /// taken, and the MAC. RX chains are only taken as deferred and completed
     /// in take order, so the pending heads are the consumed tail. A TX frame
@@ -218,6 +201,11 @@ impl VirtioDevice for Net {
         }
         if snap.mac != self.mac {
             return Err(DeviceError::NeedsReset("net snapshot MAC mismatch"));
+        }
+        if snap.queues.iter().any(|q| q.next_avail != q.next_used) {
+            return Err(DeviceError::NeedsReset(
+                "net snapshot queue indices diverge",
+            ));
         }
         let states = snap.queues.map(QueueState::from);
         let queues = VirtQueues::restore(

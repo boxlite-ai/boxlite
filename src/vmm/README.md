@@ -178,9 +178,9 @@ Completion interrupts follow the unchanged queue facade. Its current dependency
 ignores the ordinary NO_INTERRUPT flag without EVENT_IDX; fixing that shared
 behavior is a separate task.
 
-Snapshots advertise `Stopped`. `quiesce` pushes a TX frame the peer refused
-while the device ran. `save_state` refuses with `InvalidState` while a TX frame
-is in flight.
+Snapshots advertise `Stopped`. `quiesce` leaves pending socket I/O for the
+worker to resume. `save_state` returns `InvalidState` while a TX frame is in
+flight.
 
 `save_state` records the queue cursors with the prefetched RX chains as never
 taken (`VNET` v1) and the MAC, so the source keeps its buffers. `restore_state`
