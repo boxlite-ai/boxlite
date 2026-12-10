@@ -37,6 +37,14 @@ const AUDIT_LOG_QUICK_RANGES: QuickRangesConfig = {
 const ALL = 'all'
 const TARGET_ID_DEBOUNCE_MS = 300
 
+function getTargetFilterInput(type: ConsoleAuditTarget) {
+  const kind = type === 'api_key' ? 'name' : 'ID'
+  return {
+    ariaLabel: `Resource ${kind}`,
+    placeholder: `${CONSOLE_AUDIT_EVENTS[type].label} ${kind}`,
+  }
+}
+
 interface AuditLogsPaginationState {
   pageIndex: number
   pageSize: number
@@ -142,6 +150,7 @@ export function AuditLogsView({ target, refreshSignal }: AuditLogsViewProps) {
  * fixes the type and ID, leaving only its actions.
  */
 function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
+  const { selectedOrganization } = useSelectedOrganization()
   const [dateRange, setDateRange] = useState<DateRange>({ from: undefined, to: undefined })
   const [chosenType, setChosenType] = useState<ConsoleAuditTarget | typeof ALL>(ALL)
   const [action, setAction] = useState(ALL)
@@ -179,6 +188,19 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
     }),
     [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor, queryTarget, action],
   )
+
+  const filterScopeKey = useMemo(
+    () =>
+      JSON.stringify({
+        organizationId: selectedOrganization?.id,
+        from: dateRange.from?.toISOString(),
+        to: dateRange.to?.toISOString(),
+        target: queryTarget,
+        action: action === ALL ? undefined : action,
+      }),
+    [selectedOrganization?.id, dateRange.from, dateRange.to, queryTarget, action],
+  )
+  const targetFilterInput = chosenType === ALL ? undefined : getTargetFilterInput(chosenType)
 
   const {
     data = EMPTY_AUDIT_LOGS,
@@ -322,10 +344,10 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
               </SelectContent>
             </Select>
           )}
-          {!target && chosenType !== ALL && (
+          {!target && targetFilterInput && (
             <Input
-              aria-label="Resource ID"
-              placeholder={`${CONSOLE_AUDIT_EVENTS[chosenType].label} ID`}
+              aria-label={targetFilterInput.ariaLabel}
+              placeholder={targetFilterInput.placeholder}
               value={targetIdInput}
               onChange={(event) => setTargetIdInput(event.target.value)}
               className="w-[200px] shrink-0 font-mono"
@@ -347,6 +369,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
         }}
         showTarget={!target}
         resetScrollKey={JSON.stringify(queryParams)}
+        filterScopeKey={filterScopeKey}
       />
     </div>
   )

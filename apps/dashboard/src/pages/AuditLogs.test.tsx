@@ -193,6 +193,66 @@ describe('AuditLogsView', () => {
     await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
   })
 
+  it('labels the API key target filter as a name instead of an ID', async () => {
+    await render()
+    await choose('Resource type', 'API key')
+    expect(document.querySelector('input[aria-label="Resource ID"]')).toBeNull()
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Resource name"]')
+    expect(input).not.toBeNull()
+    expect(input?.placeholder).toBe('API key name')
+  })
+
+  it('hides stale rows while a new filter loads and clears the open event details', async () => {
+    const apiKeyEvent = {
+      id: 'evt-key-1',
+      actorId: 'user-1',
+      actorEmail: 'alice@example.com',
+      action: 'create',
+      targetType: 'api_key',
+      targetId: 'deploy',
+      statusCode: 201,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    }
+    const boxEvent = {
+      id: 'evt-box-1',
+      actorId: 'user-1',
+      actorEmail: 'alice@example.com',
+      action: 'create',
+      targetType: 'box',
+      targetId: 'box-7',
+      statusCode: 201,
+      createdAt: '2026-12-02T00:00:00.000Z',
+    }
+    let resolveBox!: (value: unknown) => void
+    state.getOrganizationAuditLogs
+      .mockReset()
+      .mockResolvedValueOnce({ data: { items: [apiKeyEvent], total: 1, page: 1, totalPages: 1 } })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveBox = resolve
+          }),
+      )
+
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('deploy')))
+
+    const row = [...host.querySelectorAll('tbody tr')].find((tr) => tr.textContent?.includes('deploy'))
+    expect(row).toBeDefined()
+    await act(async () => row?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
+    expect(document.body.textContent).toContain('evt-key-1')
+
+    await choose('Resource type', 'Box')
+    expect(host.textContent).not.toContain('deploy')
+    expect(document.body.textContent).not.toContain('evt-key-1')
+
+    await act(async () => {
+      resolveBox({ data: { items: [boxEvent], total: 1, page: 1, totalPages: 1 } })
+      await vi.waitFor(() => expect(host.textContent).toContain('box-7'))
+    })
+    expect(document.body.textContent).not.toContain('evt-key-1')
+  })
+
   it('offers no resource type filter on a single resource', async () => {
     await render({ type: 'box', id: 'box-1' })
     expect(document.querySelector('[aria-label="Resource type"]')).toBeNull()

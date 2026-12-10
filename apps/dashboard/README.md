@@ -353,12 +353,14 @@ Both entries need the `read:audit_logs` permission; members without it see neith
 opening either URL directly shows a request to ask an administrator instead of a failed read.
 
 Filters narrow from a time range to a resource type, then to that type's actions and one
-resource ID, all drawn from the same list and sent as `targetType`, `action` and `targetId`.
-Changing the type clears its action and ID; the ID applies after typing pauses. The Box tab
-fixes the type and ID, so it offers only actions, and the Box's Refresh button reloads its
-events. Pages hold 25 events; the table scrolls
-inside the page so the pager stays in view, and a new page or filter returns it to the first
-row. `start:mock` serves events of every shown type across several pages.
+resource ID (or key name for API keys), all drawn from the same list and sent as `targetType`,
+`action` and `targetId`. Changing the filter scope drops previous rows while the new query loads
+and closes any open event details; paging within the same scope keeps the current rows until the
+next page arrives. Changing the type clears its action and ID; the ID applies after typing pauses.
+The Box tab fixes the type and ID, so it offers only actions, and the Box's Refresh button reloads
+its events. Pages hold 25 events; the table scrolls inside the page so the pager stays in view,
+and a new page or filter returns it to the first row. `start:mock` serves events of every shown
+type across several pages.
 
 ## ASCII action buttons
 

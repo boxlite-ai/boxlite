@@ -31,6 +31,8 @@ interface Props {
   showTarget?: boolean
   /** Scroll the table back to its first row whenever this changes, such as on a new page or filter. */
   resetScrollKey?: string
+  /** Clear any open event details whenever the filter scope changes. */
+  filterScopeKey?: string
 }
 
 export function AuditLogTable({
@@ -43,9 +45,13 @@ export function AuditLogTable({
   totalItems,
   showTarget = true,
   resetScrollKey,
+  filterScopeKey,
 }: Props) {
   const columns = getColumns(showTarget)
   const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
+  useEffect(() => {
+    setSelectedLog(null)
+  }, [filterScopeKey])
   // The table scrolls inside its frame, not the window; Table renders that scroller as the frame's child.
   const frameRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
