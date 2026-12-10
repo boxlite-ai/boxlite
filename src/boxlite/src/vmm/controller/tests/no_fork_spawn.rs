@@ -606,9 +606,10 @@ fn child_guard_reaps_child_on_stdin_epipe() {
         .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
     assert!(
         err.to_string()
-            .contains("Failed to write config to shim stdin"),
+            .contains("startup process exited while receiving configuration"),
         "unexpected error: {err}"
     );
+    crate::util::assert_client_safe(&err.to_string(), &env.box_id);
 
     let pid_text = fs::read_to_string(env.layout.pid_file_path()).unwrap();
     let child_pid: u32 = pid_text.lines().next().unwrap().parse().unwrap();
@@ -647,14 +648,13 @@ fn stdin_epipe_reports_child_exit_status_and_stderr() {
         .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
     let msg = err.to_string();
     assert!(
-        msg.contains("Failed to write config to shim stdin"),
-        "missing EPIPE prefix in error: {msg}"
+        msg.contains("startup process exited while receiving configuration"),
+        "missing startup failure message in error: {msg}"
     );
+    crate::util::assert_client_safe(&msg, &env.box_id);
     assert!(
-        !msg.contains("shim-fatal-marker")
-            && !msg.to_ascii_lowercase().contains("stderr")
-            && !msg.contains(&env.box_id),
-        "client error leaked operator-only diagnostic details: {msg}"
+        !msg.contains("shim-fatal-marker"),
+        "client error leaked operator-only stderr marker: {msg}"
     );
 
     let pid_text = fs::read_to_string(env.layout.pid_file_path()).unwrap();
@@ -678,10 +678,19 @@ fn stdin_epipe_reports_child_exit_status_and_stderr() {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file));
-    let child = cmd.spawn().unwrap();
+    let mut child = cmd.spawn().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(42));
     let mut guard = super::ChildGuard::new(super::SpawnedChild::Std(child));
     let epipe = std::io::Error::from_raw_os_error(libc::EPIPE);
     let diagnostic = spawner.diagnose_stdin_failure(&mut guard, &epipe);
+    assert!(
+        diagnostic
+            .operator()
+            .contains("Failed to write config to shim stdin"),
+        "missing stdin write prefix in operator diagnostic: {}",
+        diagnostic.operator()
+    );
     assert!(
         diagnostic.operator().contains("exited with status 42"),
         "missing child exit status in operator diagnostic: {}",
@@ -697,11 +706,10 @@ fn stdin_epipe_reports_child_exit_status_and_stderr() {
         "missing box_id in operator diagnostic: {}",
         diagnostic.operator()
     );
+    crate::util::assert_client_safe(&diagnostic.client, &env.box_id);
     assert!(
-        !diagnostic.client.contains("shim-fatal-marker")
-            && !diagnostic.client.to_ascii_lowercase().contains("stderr")
-            && !diagnostic.client.contains(&env.box_id),
-        "client diagnostic leaked operator-only details: {}",
+        !diagnostic.client.contains("shim-fatal-marker"),
+        "client diagnostic leaked operator-only stderr marker: {}",
         diagnostic.client
     );
 }
@@ -1040,28 +1048,38 @@ fn cgroup_persistent_ebusy_prevents_spawn() {
     );
     let options = BoxOptions::default();
 
-    let err =
-        match ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options).spawn("{}", true) {
-            Ok(mut spawned) => {
-                let _ = spawned.child.kill();
-                let _ = spawned.child.wait();
-                panic!("persistent EBUSY when replacing cgroup must abort spawn");
-            }
-            Err(err) => err,
-        };
+    let spawner = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (spawn_res, timer_elapsed) = rt.block_on(async {
+        let timer_start = Instant::now();
+        tokio::join!(spawner.spawn_async("{}", true), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            timer_start.elapsed()
+        })
+    });
+
+    assert!(
+        timer_elapsed < Duration::from_millis(200),
+        "spawn_async blocked single-worker Tokio runtime for {timer_elapsed:?}"
+    );
+
+    let err = match spawn_res {
+        Ok(mut spawned) => {
+            let _ = spawned.child.kill();
+            let _ = spawned.child.wait();
+            panic!("persistent EBUSY when replacing cgroup must abort spawn");
+        }
+        Err(err) => err,
+    };
     let err_msg = err.to_string();
     assert!(
-        err_msg.contains("previous processes are still exiting"),
+        err_msg.contains("previous box environment could not be reset"),
         "unexpected error message: {err_msg}"
     );
-    assert!(
-        !err_msg.contains("/sys/fs/cgroup"),
-        "client error leaked host cgroup path: {err_msg}"
-    );
-    assert!(
-        !err_msg.contains(box_id.as_str()),
-        "client error leaked box_id: {err_msg}"
-    );
+    crate::util::assert_client_safe(&err_msg, box_id.as_str());
     assert!(
         !ran_marker.exists(),
         "shim script must not be spawned when cgroup replacement fails with EBUSY"

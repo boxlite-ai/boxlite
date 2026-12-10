@@ -403,7 +403,7 @@ impl VmmController for ShimController {
         .with_staged_shim(staged_shim)
         .with_nested_virtualization(config.nested_virtualization)
         .with_volume_access(config.volume_access.clone());
-        let spawned = spawner.spawn(&config_json, config.detach)?;
+        let spawned = spawner.spawn_async(&config_json, config.detach).await?;
         // spawn_duration: time to create Box subprocess
         let shim_spawn_duration = shim_spawn_start.elapsed();
 

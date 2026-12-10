@@ -309,14 +309,14 @@ impl<'a> ShimSpawner<'a> {
         builder
     }
 
-    /// Spawn the shim subprocess with jailer isolation and optional watchdog.
-    ///
-    /// When `detach` is false, creates a watchdog pipe so the shim detects
-    /// parent death via POLLHUP. When `detach` is true, no watchdog is created.
-    ///
-    /// # Returns
-    /// * `SpawnedShim` containing the child process and optional keepalive
-    pub fn spawn(&self, config_json: &str, detach: bool) -> BoxliteResult<SpawnedShim> {
+    fn build_jail_and_watchdog(
+        &self,
+        detach: bool,
+    ) -> BoxliteResult<(
+        crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        Option<watchdog::Keepalive>,
+        Option<watchdog::ChildSetup>,
+    )> {
         // 1. Create watchdog pipe (non-detached only)
         let (keepalive, child_setup) = if !detach {
             let (k, s) = watchdog::create()?;
@@ -334,9 +334,16 @@ impl<'a> ShimSpawner<'a> {
         }
 
         let jail = builder.build()?;
+        Ok((jail, keepalive, child_setup))
+    }
 
-        // 3. Setup pre-spawn isolation (cgroups on Linux, no-op on macOS)
-        jail.prepare()?;
+    fn finish_spawn(
+        &self,
+        jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        keepalive: Option<watchdog::Keepalive>,
+        child_setup: Option<watchdog::ChildSetup>,
+        config_json: &str,
+    ) -> BoxliteResult<SpawnedShim> {
         #[cfg(target_os = "linux")]
         self.apply_cpu_quota()?;
 
@@ -345,7 +352,7 @@ impl<'a> ShimSpawner<'a> {
         let stderr_file = self.create_stderr_file()?;
 
         #[cfg(target_os = "linux")]
-        let no_fork_guard = self.try_spawn_no_fork(&jail, no_args, &stderr_file, config_json)?;
+        let no_fork_guard = self.try_spawn_no_fork(jail, no_args, &stderr_file, config_json)?;
         #[cfg(not(target_os = "linux"))]
         let no_fork_guard: Option<ChildGuard> = None;
 
@@ -365,6 +372,44 @@ impl<'a> ShimSpawner<'a> {
             child: guard.disarm(),
             keepalive,
         })
+    }
+
+    /// Spawn the shim subprocess with jailer isolation and optional watchdog.
+    ///
+    /// When `detach` is false, creates a watchdog pipe so the shim detects
+    /// parent death via POLLHUP. When `detach` is true, no watchdog is created.
+    ///
+    /// # Returns
+    /// * `SpawnedShim` containing the child process and optional keepalive
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn spawn(&self, config_json: &str, detach: bool) -> BoxliteResult<SpawnedShim> {
+        let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
+
+        // 3. Setup pre-spawn isolation (cgroups on Linux, no-op on macOS)
+        jail.prepare()?;
+
+        self.finish_spawn(&jail, keepalive, child_setup, config_json)
+    }
+
+    /// Async counterpart to [`spawn`](Self::spawn) that offloads `jail.prepare()`
+    /// to Tokio's blocking pool (so cgroup drain retries never block async
+    /// worker threads) while keeping `clone3` / `cmd.spawn()` on the caller
+    /// thread to preserve `--die-with-parent` and cancellation semantics.
+    pub(crate) async fn spawn_async(
+        &self,
+        config_json: &str,
+        detach: bool,
+    ) -> BoxliteResult<SpawnedShim> {
+        let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
+
+        let jail = tokio::task::spawn_blocking(move || {
+            jail.prepare()?;
+            Ok::<_, BoxliteError>(jail)
+        })
+        .await
+        .map_err(|e| BoxliteError::Internal(format!("jailer prepare task failed: {e}")))??;
+
+        self.finish_spawn(&jail, keepalive, child_setup, config_json)
     }
 
     #[cfg(target_os = "linux")]
@@ -414,7 +459,7 @@ impl<'a> ShimSpawner<'a> {
 
         const STDERR_TAIL_BYTES: u64 = 2048;
 
-        let client = format!("Failed to write config to shim stdin: {err}");
+        let client = "Failed to start box: startup process exited while receiving configuration";
         let mut details = Vec::new();
         if let Some(status) = guard.try_wait_briefly(std::time::Duration::from_millis(50)) {
             if let Some(sig) = status.signal() {
@@ -443,9 +488,16 @@ impl<'a> ShimSpawner<'a> {
         }
 
         let operator = if details.is_empty() {
-            format!("box_id={}: {client}", self.box_id)
+            format!(
+                "box_id={}: Failed to write config to shim stdin: {err}",
+                self.box_id
+            )
         } else {
-            format!("box_id={}: {client} ({})", self.box_id, details.join("; "))
+            format!(
+                "box_id={}: Failed to write config to shim stdin: {err} ({})",
+                self.box_id,
+                details.join("; ")
+            )
         };
         HostDiagnostic::new(client, operator)
     }

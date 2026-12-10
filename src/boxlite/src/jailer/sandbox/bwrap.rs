@@ -47,19 +47,19 @@ impl Sandbox for BwrapSandbox {
 
         let cgroup_config = cgroup::CgroupConfig::from(ctx.resource_limits);
 
-        match cgroup::setup_cgroup(ctx.id, &cgroup_config) {
+        match cgroup::setup_cgroup_for_sandbox(ctx.id, &cgroup_config) {
             Ok(path) => {
                 tracing::info!(id = %ctx.id, path = %path.display(), "Cgroup created");
             }
-            Err(crate::jailer::JailerError::CgroupBusy(detail)) => {
+            Err(cgroup::CgroupSetupError::ReplaceFailed(detail)) => {
                 let diagnostic = crate::util::HostDiagnostic::new(
-                    "Failed to prepare box cgroup: previous processes are still exiting",
+                    "Failed to prepare box cgroup: previous box environment could not be reset",
                     format!("box_id={}: {detail}", ctx.id),
                 );
                 tracing::error!("{}", diagnostic.operator());
                 return Err(BoxliteError::Engine(diagnostic.into_client()));
             }
-            Err(e) => {
+            Err(cgroup::CgroupSetupError::Unavailable(e)) => {
                 tracing::warn!(id = %ctx.id, error = %e,
                     "Cgroup setup failed (continuing without cgroup limits)");
             }

@@ -45,10 +45,6 @@ pub enum JailerError {
     #[error("cgroup: {0}")]
     Cgroup(String),
 
-    /// Existing per-box cgroup could not be replaced because processes are still draining.
-    #[error("cgroup busy: {0}")]
-    CgroupBusy(String),
-
     /// Generic IO error (catch-all).
     #[error("io: {0}")]
     Io(#[from] io::Error),
