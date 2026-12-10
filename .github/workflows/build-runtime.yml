@@ -61,13 +61,17 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
-      - name: Check out release cache tooling
-        if: inputs.build_plan != ''
+      - name: Check out packaging tools from the workflow revision
         uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
           path: .release-ci
-          sparse-checkout: .github/actions/release-build-cache
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/release-build-cache/
+            /apps/infra/scripts/check-release-version.py
+            /scripts/build/package-runtime.sh
+            /scripts/build/cargo-runtime-dir.sh
           persist-credentials: false
 
       - name: Restore release build cache
@@ -78,6 +82,13 @@ jobs:
           mode: restore
           unit: runtime-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
+
+      - name: Resolve package version
+        if: steps.cache.outputs.hit != 'true'
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 .release-ci/apps/infra/scripts/check-release-version.py "${RELEASE_TAG#v}" < Cargo.toml > .release-ci/package-version
 
       - uses: ./.github/actions/setup-rust
         if: steps.cache.outputs.hit != 'true'
@@ -101,7 +112,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           script: |
-            bash scripts/build/package-runtime.sh "$BOXLITE_CI_TARGET"
+            bash .release-ci/scripts/build/package-runtime.sh "$BOXLITE_CI_TARGET" "$PWD" "$(cat .release-ci/package-version)"
 
       - name: Build and package runtime (macOS)
         if: steps.cache.outputs.hit != 'true' && (runner.os == 'macOS')
@@ -109,7 +120,7 @@ jobs:
           BOXLITE_CI_TARGET: ${{ matrix.target }}
         run: |
           make setup:build runtime
-          bash scripts/build/package-runtime.sh "$BOXLITE_CI_TARGET"
+          bash .release-ci/scripts/build/package-runtime.sh "$BOXLITE_CI_TARGET" "$PWD" "$(cat .release-ci/package-version)"
           command -v sccache &>/dev/null && sccache --show-stats || true
 
       - name: Verify runtime archive for upload
@@ -139,7 +150,7 @@ jobs:
         env:
           RUST_TARGET: ${{ matrix.rust_target }}
         run: |
-          VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          VERSION=$(cat .release-ci/package-version)
           CLI_BIN="target/release/boxlite"
           [ -f "$CLI_BIN" ] || { echo "ERROR: CLI binary not found at $CLI_BIN"; exit 1; }
           tar czf "boxlite-cli-v${VERSION}-$RUST_TARGET.tar.gz" -C target/release boxlite

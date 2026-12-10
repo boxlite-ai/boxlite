@@ -46,6 +46,7 @@ jobs:
       contents: write
       actions: read
     outputs:
+      verified_tag: ${{ steps.workspace_version.outputs.tag }}
       version_failed: ${{ steps.version.outcome == 'failure' || steps.ref.outcome == 'failure' || steps.workspace_version.outcome == 'failure' }}
       build_plan: ${{ steps.retry.outputs.plan }}
       other_draft_units: ${{ steps.retry.outputs.other_units }}
@@ -142,8 +143,9 @@ jobs:
           SHA: ${{ steps.ref.outputs.sha }}
         run: |
           set -euo pipefail
-          git show "$SHA:Cargo.toml" |
-            python3 "$GITHUB_WORKSPACE/apps/infra/scripts/check-release-version.py" "${TAG#v}"
+          version=$(git show "$SHA:Cargo.toml" |
+            python3 "$GITHUB_WORKSPACE/apps/infra/scripts/check-release-version.py" "${TAG#v}")
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
       - name: Notify release Slack that version checks passed
         if: steps.workspace_version.outcome == 'success'
@@ -302,7 +304,7 @@ jobs:
       spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
-      tag: ${{ inputs.tag }}
+      tag: ${{ needs.resolve.outputs.verified_tag }}
 
   build-wheels:
     needs: [resolve, prepare-wheels]
@@ -340,6 +342,7 @@ jobs:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       full_release: ${{ needs.resolve.outputs.mode == 'release' }}
+      release_tag: ${{ needs.resolve.outputs.verified_tag }}
       linux_x64_only: ${{ inputs.command == 'publish-runner' }}
 
   build-go:
@@ -367,7 +370,7 @@ jobs:
       spec_platform: except-linux-x64
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
-      tag: ${{ inputs.tag }}
+      tag: ${{ needs.resolve.outputs.verified_tag }}
 
   build-wheels-other:
     needs: [resolve, prepare-other]
@@ -396,6 +399,7 @@ jobs:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       full_release: ${{ needs.resolve.outputs.mode == 'release' }}
+      release_tag: ${{ needs.resolve.outputs.verified_tag }}
 
   build-go-other:
     needs: [resolve, build-c-other]
@@ -438,7 +442,7 @@ jobs:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       libboxlite_source: artifact
-      release_tag: ${{ inputs.tag }}
+      release_tag: ${{ needs.resolve.outputs.verified_tag }}
 
   publish:
     concurrency:

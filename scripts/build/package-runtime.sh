@@ -2,18 +2,22 @@
 # Build the release CLI and package the runtime reported by Cargo.
 set -euo pipefail
 
-if [[ $# -ne 1 || ! "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
-    printf 'Usage: %s <release-target>\n' "$0" >&2
+if [[ ($# -ne 1 && $# -ne 3) || ! "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
+    printf 'Usage: %s <release-target> [<source-root> <verified-version>]\n' "$0" >&2
     exit 2
 fi
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-project_root=$(cd "$script_dir/../.." && pwd)
+project_root=$(cd "${2:-$script_dir/../..}" && pwd)
 cd "$project_root"
 
-version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+if [[ $# -eq 3 ]]; then
+    version=$3
+else
+    version=$(python3 "$script_dir/../../apps/infra/scripts/check-release-version.py" < Cargo.toml)
+fi
 if [[ ! "$version" =~ ^[0-9][a-zA-Z0-9.+-]*$ ]]; then
-    printf 'Cannot determine the runtime release version from Cargo.toml\n' >&2
+    printf 'Invalid runtime archive version: %s\n' "$version" >&2
     exit 1
 fi
 archive="$project_root/boxlite-runtime-v${version}-$1.tar.gz"

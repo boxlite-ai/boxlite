@@ -78,6 +78,7 @@ jobs:
           path: .ci-tools
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /apps/infra/scripts/check-release-version.py
             /scripts/build/download-archive.sh
             /scripts/build/retry-fetch.sh
           persist-credentials: false
@@ -98,7 +99,7 @@ jobs:
           INPUT_SOURCE: ${{ inputs.libboxlite_source }}
         run: |
           set -euo pipefail
-          VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          VERSION=$(python3 .ci-tools/apps/infra/scripts/check-release-version.py "${RELEASE_TAG#v}" < Cargo.toml)
           SOURCE="$INPUT_SOURCE"
           if [[ -n "$RELEASE_TAG" ]]; then
             [[ "$RELEASE_TAG" == "v$VERSION" && "$SOURCE" == artifact ]] || exit 1

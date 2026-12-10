@@ -83,9 +83,16 @@ test('both release workflow steps read the same TOML value from the pinned commi
       MERGE_SHA: sha, SHA: sha, VERSION: '1.2.3', TAG: 'v1.2.3', GITHUB_REPOSITORY: 'example/boxlite',
       GITHUB_OUTPUT: join(dir, 'output') }
     for (const step of [prepare, publish]) {
+      writeFileSync(env.GITHUB_OUTPUT, '')
       const result = spawnSync('bash', ['-c', step.run], { cwd: dir, encoding: 'utf8', env })
       assert.equal(result.status, expected, [step.id, entry, result.stderr].join('\n'))
+      assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim(), expected === 0 ? 'tag=v1.2.3' : '')
     }
+  }
+  assert.equal(release.jobs.resolve.outputs.verified_tag, '${{ steps.workspace_version.outputs.tag }}')
+  for (const job of ['build-runtime', 'build-runtime-other', 'build-c', 'build-c-other', 'build-runner-binary']) {
+    const inputs = release.jobs[job].with
+    assert.equal(inputs.tag ?? inputs.release_tag, '${{ needs.resolve.outputs.verified_tag }}', job)
   }
 })
 
@@ -922,3 +929,50 @@ test('staging a macOS wheel cannot delay GHCR or any Linux x64 dev input', () =>
   assert.ok(prerequisites('build-runner-binary').includes('build-c'))
   assert.ok(wheelStaging.every(stage => prerequisites('distribution').includes(stage)))
 })
+
+for (const assignment of ["version = '1.2.3'", 'version="1.2.3"']) {
+  for (const [component, name, stepName, archive] of [
+    ['Runtime', 'build-runtime', 'Build and package runtime (Linux)', 'boxlite-runtime-v1.2.3-linux-x64-gnu.tar.gz'],
+    ['CLI', 'build-runtime', 'Package CLI binary', 'boxlite-cli-v1.2.3-x86_64-unknown-linux-gnu.tar.gz'],
+    ['C SDK', 'build-c', 'Package C SDK archive', 'boxlite-c-v1.2.3-linux-x64-gnu.tar.gz'],
+    ['Runner', 'build-runner-binary', 'Resolve artifact identity', 'boxlite-runner-v1.2.3-linux-amd64.tar.gz'],
+  ]) {
+    test(`${component} packages the workspace version from ${assignment}`, t => {
+      const dir = mkdtempSync(join(tmpdir(), 'boxlite-version-'))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const write = (path, data = 'fixture') => {
+        mkdirSync(dirname(join(dir, path)), { recursive: true })
+        writeFileSync(join(dir, path), data, { mode: 0o755 })
+      }
+      write('Cargo.toml', `[workspace.package]\n${assignment}\n[workspace.dependencies.dep]\nversion = "9.9.9"\n`)
+      write('target/release/boxlite')
+      write('target/release/libboxlite.a')
+      write('sdks/c/include/boxlite.h')
+      for (const binary of ['boxlite-shim', 'boxlite-guest', 'guest-mke2fs', 'guest-resize2fs']) write('runtime/' + binary)
+      for (const tools of ['', '.release-ci/']) {
+        write(tools + 'scripts/build/cargo-runtime-dir.sh', 'echo "$PWD/runtime"\n')
+        copyFileSync(join(workspace, 'scripts/build/package-runtime.sh'), join(dir, tools, 'scripts/build/package-runtime.sh'))
+      }
+      symlinkSync(join(workspace, 'apps'), join(dir, '.release-ci/apps'), 'dir')
+      symlinkSync(workspace, join(dir, '.ci-tools'), 'dir')
+      const output = join(dir, 'github-output')
+      const env = { ...process.env, TAG: 'v1.2.3', RELEASE_TAG: 'v1.2.3', INPUT_SOURCE: 'artifact',
+        TARGET: 'linux-x64-gnu', BOXLITE_CI_TARGET: 'linux-x64-gnu', RUST_TARGET: 'x86_64-unknown-linux-gnu',
+        BUILD_SHA: 'a'.repeat(40), GITHUB_OUTPUT: output }
+      const steps = readWorkflow(name).jobs.build.steps
+      const pack = steps.find(step => step.name === stepName)
+      const commands = []
+      if (name === 'build-runtime') commands.push(steps.find(step => step.name === 'Resolve package version').run)
+      commands.push(pack.run ?? pack.with.script)
+      for (const shell of commands) {
+        const result = spawnSync('bash', ['-eo', 'pipefail', '-c', shell], { cwd: dir, env, encoding: 'utf8' })
+        assert.equal(result.status, 0, result.stderr)
+      }
+      if (component === 'Runner') {
+        assert.ok(readFileSync(output, 'utf8').split('\n').includes('archive=' + archive))
+      } else {
+        assert.deepEqual(readdirSync(dir).filter(path => path.endsWith('.tar.gz')), [archive])
+      }
+    })
+  }
+}

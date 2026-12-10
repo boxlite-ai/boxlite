@@ -10,13 +10,17 @@ The merger posts the tag and draft link to `#release`, then dispatches `mbuild-r
 
 A failed tag write stops before draft creation and dispatch. The `#release` alert includes the tag, the expected merge commit and a **View run logs** button. Check the remote tag and the merged PR before recovery, since a failed response can follow a successful write.
 
+Before repairing the tag or manually dispatching, wait for every [Start product release](https://github.com/boxlite-ai/boxlite/actions/workflows/start-product-release.yml) attempt for this version to finish. A failed attempt can alert while another attempt is still preparing its dispatch.
+
+Inspect **Start publication on main** in each attempt and check the [release runs](https://github.com/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml) for `publish vX.Y.Z`. After a successful dispatch, wait for its run to appear and follow it, including when queued. If a response was lost, verify whether GitHub accepted the dispatch before issuing another request.
+
 | Remote tag | Recovery |
 |---|---|
 | Missing | Verify the merged PR's commit SHA and Cargo version. Use authorized release credentials to create the tag at that exact SHA, then follow the matching-tag checks below. |
-| Points to the expected commit | Inspect the GitHub Release and [release runs](https://github.com/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml) for `publish vX.Y.Z`. Follow the existing run if present. Dispatch manually only if the version is unpublished and the run is missing. |
+| Points to the expected commit | Follow any existing publication run. Dispatch manually only after confirming that the version is unpublished and no startup attempt or operator submitted a publication request. |
 | Points to another commit | Stop and investigate the conflicting tag before publishing. |
 
-A manual dispatch can create a missing draft or reuse an existing one. Both entry points parse `workspace.package.version` as TOML at the pinned commit.
+A manual dispatch can create a missing draft or reuse an existing one. Both entry points parse `workspace.package.version` as TOML at the pinned commit. Runtime, CLI, C SDK and Runner use the verified value for their archive names.
 
 ```bash
 TAG=v0.15.0

@@ -17,6 +17,9 @@ on:
         required: false
         default: ''
         type: string
+      release_tag:
+        description: Product tag verified against the source commit before packaging.
+        type: string
       full_release:
         description: 'Build the verified product release on the release matrix runners.'
         type: boolean
@@ -114,13 +117,15 @@ jobs:
           ref: ${{ needs.resolve-ref.outputs.sha }}
           submodules: recursive
 
-      - name: Check out release cache tooling
-        if: inputs.build_plan != ''
+      - name: Check out packaging tools from the workflow revision
         uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
           path: .release-ci
-          sparse-checkout: .github/actions/release-build-cache
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/release-build-cache/
+            /apps/infra/scripts/check-release-version.py
           persist-credentials: false
 
       - name: Restore release build cache
@@ -173,8 +178,9 @@ jobs:
         if: steps.cache.outputs.hit != 'true'
         env:
           TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          VERSION=$(python3 .release-ci/apps/infra/scripts/check-release-version.py "${RELEASE_TAG#v}" < Cargo.toml)
           ARCHIVE_DIR="boxlite-c-v${VERSION}-$TARGET"
 
           mkdir -p "${ARCHIVE_DIR}/lib" "${ARCHIVE_DIR}/include"

@@ -22,6 +22,9 @@ class PackageRuntimeTest(unittest.TestCase):
         self.scripts.mkdir(parents=True)
         for name in ("package-runtime.sh", "cargo-runtime-dir.sh"):
             shutil.copyfile(ROOT / "scripts" / "build" / name, self.scripts / name)
+        reader = Path("apps/infra/scripts/check-release-version.py")
+        (self.workspace / reader).parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / reader, self.workspace / reader)
         (self.workspace / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n')
         self.archive = self.workspace / "boxlite-runtime-v0.1.0-linux-x64-gnu.tar.gz"
 
