@@ -6,6 +6,7 @@
 import { Injectable, RequestTimeoutException } from '@nestjs/common'
 import { BoxService, ProxyAdmission } from './box.service'
 import { BoxStateWaiterService } from './box-state-waiter.service'
+import { OrganizationService } from '../../organization/services/organization.service'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 import { Box } from '../entities/box.entity'
@@ -45,6 +46,7 @@ export class BoxAutoResumeService {
   constructor(
     private readonly boxService: BoxService,
     private readonly boxStateWaiter: BoxStateWaiterService,
+    private readonly organizationService: OrganizationService,
     private readonly redisLockProvider: RedisLockProvider,
   ) {}
 
@@ -57,6 +59,11 @@ export class BoxAutoResumeService {
     timing: RequestTiming = requestTiming(),
     activeReplacement = false,
   ): Promise<void> {
+    // The ready fast path returns before ensureStartedForProxy, so the
+    // suspension check that always guards it must run here first: a suspended
+    // organization gets the same refusal whether its Box is running or not.
+    // Pure in-memory check, no I/O on the fast path.
+    this.organizationService.assertOrganizationIsNotSuspended(organization)
     if (isReady(admittedBox)) return
 
     const boxId = admittedBox.id

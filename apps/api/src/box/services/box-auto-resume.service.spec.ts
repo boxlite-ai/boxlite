@@ -6,13 +6,21 @@
 import { BoxAutoResumeService } from './box-auto-resume.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
-import { Logger, RequestTimeoutException } from '@nestjs/common'
+import { ForbiddenException, Logger, RequestTimeoutException } from '@nestjs/common'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 
-const organization = { id: 'org-1', suspended: false } as any
+function makeOrganization(suspended = false) {
+  return { id: 'org-1', suspended } as any
+}
 
-function makeHarness(initial: Record<string, unknown>) {
+function makeHarness(initial: Record<string, unknown>, suspended = false) {
   const boxService = { ensureStartedForProxy: jest.fn().mockResolvedValue(initial) }
+  const organizationService = { assertOrganizationIsNotSuspended: jest.fn() }
+  if (suspended) {
+    organizationService.assertOrganizationIsNotSuspended.mockImplementation(() => {
+      throw new ForbiddenException('Organization is suspended')
+    })
+  }
   const waiter = {
     waitForStarted: jest.fn().mockResolvedValue({ state: BoxState.STARTED }),
     waitForStopped: jest.fn().mockResolvedValue({ state: BoxState.STOPPED }),
@@ -23,8 +31,15 @@ function makeHarness(initial: Record<string, unknown>) {
   }
   return {
     admittedBox: initial as never,
-    service: new BoxAutoResumeService(boxService as never, waiter as never, redisLockProvider as never),
+    organization: makeOrganization(suspended),
+    service: new BoxAutoResumeService(
+      boxService as never,
+      waiter as never,
+      organizationService as never,
+      redisLockProvider as never,
+    ),
     boxService,
+    organizationService,
     waiter,
     redisLockProvider,
   }
@@ -45,7 +60,7 @@ describe('BoxAutoResumeService', () => {
     jest.useRealTimers()
   })
   it('reuses an already running snapshot without a second Box read or Redis lock', async () => {
-    const { service, admittedBox, boxService, waiter, redisLockProvider } = makeHarness({
+    const { service, admittedBox, organization, boxService, waiter, redisLockProvider } = makeHarness({
       id: 'box-1',
       state: BoxState.STARTED,
       desiredState: BoxDesiredState.STARTED,
@@ -59,8 +74,27 @@ describe('BoxAutoResumeService', () => {
     expect(observed).toEqual([])
   })
 
+  // The ready fast path returns before ensureStartedForProxy, where the
+  // suspension assertion used to live — a suspended organization with a
+  // running Box must be refused there too, not waved through to the proxy.
+  it('refuses a suspended organization even when the Box already reads as started', async () => {
+    const { service, admittedBox, organization, boxService, waiter, redisLockProvider } = makeHarness(
+      {
+        id: 'box-1',
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+      },
+      true,
+    )
+
+    await expect(service.ensureReady(admittedBox, organization)).rejects.toBeInstanceOf(ForbiddenException)
+    expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
+    expect(waiter.waitForStarted).not.toHaveBeenCalled()
+    expect(redisLockProvider.lock).not.toHaveBeenCalled()
+  })
+
   it('joins an in-flight Start and waits for STARTED', async () => {
-    const { service, admittedBox, waiter } = makeHarness({
+    const { service, admittedBox, organization, waiter } = makeHarness({
       id: 'box-1',
       state: BoxState.STARTING,
       desiredState: BoxDesiredState.STARTED,
@@ -79,7 +113,7 @@ describe('BoxAutoResumeService', () => {
   })
 
   it('waits for an in-flight Stop, submits Start, then waits for STARTED', async () => {
-    const { service, admittedBox, boxService, waiter } = makeHarness({
+    const { service, admittedBox, organization, boxService, waiter } = makeHarness({
       id: 'box-1',
       state: BoxState.STOPPING,
       desiredState: BoxDesiredState.STOPPED,
@@ -104,7 +138,7 @@ describe('BoxAutoResumeService', () => {
   })
 
   it('propagates timeout or transition failures', async () => {
-    const { service, admittedBox, waiter } = makeHarness({
+    const { service, admittedBox, organization, waiter } = makeHarness({
       id: 'box-1',
       state: BoxState.STARTING,
       desiredState: BoxDesiredState.STARTED,
@@ -117,7 +151,7 @@ describe('BoxAutoResumeService', () => {
 
   it('includes lifecycle-lock waiting in timeout accounting', async () => {
     jest.useFakeTimers()
-    const { service, admittedBox, redisLockProvider, boxService } = makeHarness({
+    const { service, admittedBox, organization, redisLockProvider, boxService } = makeHarness({
       id: 'box-1',
       state: BoxState.STOPPED,
     })

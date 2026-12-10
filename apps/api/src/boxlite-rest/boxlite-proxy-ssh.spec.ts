@@ -78,7 +78,12 @@ describe('BoxliteProxyController SSH routes', () => {
       const { call, boxService, autoResume, proxyHandler } = makeHarness({ state: 'starting', desiredState: 'started' })
       const lifecycle = { ensureStartedForProxy: jest.fn().mockResolvedValue({ id: 'box-uuid', ...running }) }
       const lock = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) }
-      const resume = new BoxAutoResumeService(lifecycle as never, {} as never, lock as never)
+      const resume = new BoxAutoResumeService(
+        lifecycle as never,
+        {} as never,
+        { assertOrganizationIsNotSuspended: () => undefined } as never,
+        lock as never,
+      )
       autoResume.ensureReady.mockImplementation(resume.ensureReady.bind(resume))
       const outcomes: string[] = []
       const dispose = subscribeBusinessEvents((event) => {
@@ -136,7 +141,12 @@ describe('BoxliteProxyController SSH routes', () => {
           return started
         })
         const lock = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) }
-        const resume = new BoxAutoResumeService(boxService as never, { waitForStarted } as never, lock as never)
+        const resume = new BoxAutoResumeService(
+          boxService as never,
+          { waitForStarted } as never,
+          { assertOrganizationIsNotSuspended: () => undefined } as never,
+          lock as never,
+        )
         autoResume.ensureReady.mockImplementation(resume.ensureReady.bind(resume))
 
         const request = call('configureSsh')
@@ -185,6 +195,7 @@ describe('BoxliteProxyController SSH routes', () => {
       const resume = new BoxAutoResumeService(
         boxService as never,
         { waitForStarted: jest.fn().mockResolvedValue(undefined) } as never,
+        { assertOrganizationIsNotSuspended: () => undefined } as never,
         lock as never,
       )
       autoResume.ensureReady.mockImplementation(resume.ensureReady.bind(resume))
