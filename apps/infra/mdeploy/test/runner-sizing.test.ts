@@ -111,18 +111,6 @@ const gcpProvider = (output: (value: any) => any) =>
     placement: { cloud: 'gcp', subnetwork: output('subnet'), serviceAccount: output('runner@example.invalid') } as any,
   })
 
-test('GCP selects the pinned image on new hosts while retaining existing host protection', (t) => {
-  const { resources, output } = captureResources(t)
-  const hostImage = 'projects/boxlite-images/global/images/runner-opencode-2-2-2'
-  const provider = gcpProvider(output)
-  assert.throws(() => provider({ ...requestFor(), hostImage: 'ami-0ab12345678901234' }), /GCP Runner hostImage/)
-  provider({ ...requestFor(), hostImage })
-  const host = resources.get('Runner')!
-  assert.equal(host.args.bootDisk.initializeParams.image, hostImage)
-  assert.ok(host.options.ignoreChanges.includes('bootDisk'))
-  assert.equal(host.options.protect, true)
-})
-
 test('GCP dev stages OpenCode through the Runner assignment and existing bucket grant', (t) => {
   const { resources, output } = captureResources(t)
   const provider = gcpProvider(output)
@@ -211,15 +199,9 @@ test('AWS refuses a GCP data disk size before creating resources', (t) => {
   const request = { ...requestFor(), dataDiskGb: 2048 }
   assert.throws(() => provider(request), /AWS runners do not support dataDiskGb; configure rootDiskGb instead/)
   assert.equal(resources.size, 0)
-  assert.throws(() => provider({ ...requestFor(), hostImage: 'projects/images/global/images/runner' }), /AWS Runner hostImage/)
-  const hostImage = 'ami-0ab12345678901234'
-  provider({ ...requestFor('2xlarge'), machineTypes: { '2xlarge': 'c8i.12xlarge' }, hostImage })
-  const host = resources.get('Runner')!
-  assert.equal(host.args.instanceType, 'c8i.12xlarge')
-  assert.equal(host.args.rootBlockDevice.volumeSize, 100)
-  assert.equal(host.args.ami, hostImage)
-  assert.ok(host.options.ignoreChanges.includes('ami'))
-  assert.equal(host.options.protect, true)
+  provider({ ...requestFor('2xlarge'), machineTypes: { '2xlarge': 'c8i.12xlarge' } })
+  assert.equal(resources.get('Runner')!.args.instanceType, 'c8i.12xlarge')
+  assert.equal(resources.get('Runner')!.args.rootBlockDevice.volumeSize, 100)
 })
 
 test('GCP orders configure-thp conditionally around converge-unit-environment depending on KRUN_USE_THP', async (t) => {

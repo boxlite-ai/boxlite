@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
-import openCode from '../runner-image/opencode.json' with { type: 'json' }
+import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { artifactFetchCommand } from './runner-binary.ts'
 
 const installRoot = '/opt/boxlite/agents/opencode'
-export const RUNNER_OPENCODE = `${installRoot}/${openCode.version}/${openCode.platform}/opencode`
+const RUNNER_OPENCODE = `${installRoot}/${openCode.version}/${openCode.platform}/opencode`
 export const OPEN_CODE_ARTIFACT = {
   prefix: `runner/opencode/${openCode.version}`,
   name: `${openCode.archiveSha256}.tar.gz`,
@@ -14,16 +14,10 @@ const hasOpenCode = `[ -f '${RUNNER_OPENCODE}' ] && [ ! -L '${RUNNER_OPENCODE}' 
   printf '%s  %s\n' '${openCode.executableSha256}' '${RUNNER_OPENCODE}' | sha256sum -c --status`
 const unavailable = `Managed OpenCode ${openCode.version} is unavailable on this Runner`
 
-/** Optional image content is checked locally. Runner startup can proceed without it. */
-export const checkRunnerOpenCode = `if ! ( ${hasOpenCode} ); then
-  echo '${unavailable}' >&2
-fi
-`
-
 export function renderStagedOpenCodePolicy(bucket: string) {
   const url = `gs://${bucket}/${OPEN_CODE_ARTIFACT.prefix}/${OPEN_CODE_ARTIFACT.name}`
   const download = artifactFetchCommand({ artifact: { transport: 'gcs' }, url, destination: '$work/archive.tar.gz' })
-  const asset = (name: string) => readFileSync(new URL(`../runner-image/${name}`, import.meta.url), 'base64')
+  const asset = (name: string) => readFileSync(new URL(`../runner-opencode/${name}`, import.meta.url), 'base64')
   const receipt = `${installRoot}/${openCode.version}/${openCode.platform}.sha256`
   const license = `${installRoot}/${openCode.version}/${openCode.platform}/LICENSE`
   const ready = `${hasOpenCode} &&

@@ -70,13 +70,6 @@ build\:apps: _ensure-apps-deps
 	@cd apps && yarn build
 	@echo "✅ apps workspace built → dist/apps"
 
-PHONY_TARGETS += build\:apps\:runner-host-image
-build\:apps\:runner-host-image: export _BOXLITE_RUNNER_IMAGE_BUILDER := $(value RUNNER_HOST_IMAGE_BUILDER)
-build\:apps\:runner-host-image:
-	@case "$$_BOXLITE_RUNNER_IMAGE_BUILDER" in amazon-ebs|googlecompute) ;; \
-	  *) echo "Set RUNNER_HOST_IMAGE_BUILDER to amazon-ebs or googlecompute" >&2; exit 1 ;; esac
-	@cd apps/infra/mdeploy/runner-image && packer init . && packer build -only="$$_BOXLITE_RUNNER_IMAGE_BUILDER.runner" .
-
 build\:apps\:api: _ensure-apps-deps
 	@cd apps && yarn nx run api:build --configuration=production --nxBail=true --output-style=stream
 	@cd apps && node --check dist/apps/api/main.js

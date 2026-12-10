@@ -17,7 +17,7 @@ import { isAbsolute, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { RunnerBuildError, buildRunner, inspectCheckout } from '../src/runner-build.ts'
-import openCode from '../runner-image/opencode.json' with { type: 'json' }
+import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
 import { readWorkspaceVersion } from '../stack/runner-binary.ts'
 import type { CommandResult, RunCommand } from '../src/upgrade-runners.ts'

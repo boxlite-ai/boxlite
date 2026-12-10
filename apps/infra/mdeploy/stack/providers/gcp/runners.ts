@@ -267,9 +267,6 @@ export const gcpRunnerProvider =
     dependsOn: any[]
   }): RunnerProvider =>
   (request: RunnerRequest): Runners => {
-    if (request.hostImage && !request.hostImage.startsWith('projects/')) {
-      throw new Error('GCP Runner hostImage must be a full image resource name')
-    }
     const labels = request.fleet.map(({ slot }) => runnerLabelValue(slot.controlPlaneRunnerName))
     if (new Set(labels).size !== labels.length) {
       throw new Error(
@@ -548,7 +545,7 @@ udevadm trigger --name-match=kvm || true`,
           // Explicitly, or the device is absent on a machine that can host it.
           advancedMachineFeatures: { enableNestedVirtualization: request.nestedVirtualization },
           bootDisk: {
-            initializeParams: { image: request.hostImage ?? IMAGE, size: request.rootDiskGb, type: DISK_TYPE },
+            initializeParams: { image: IMAGE, size: request.rootDiskGb, type: DISK_TYPE },
           },
           // Attached at create only: see `ignoreChanges` below.
           attachedDisks: [{ source: dataDisk.id, deviceName: DATA_DISK_DEVICE }],

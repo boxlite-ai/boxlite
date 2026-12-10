@@ -32,7 +32,6 @@
 import { RUNNER_ENV_FILE, runnerApiUrl } from './runner-boot.ts'
 import { enrolledInstanceEnvironment, SECRET_FETCH_INSTANCE_ID } from './runner-enrollment.ts'
 import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
-import { checkRunnerOpenCode } from './runner-opencode.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -524,8 +523,7 @@ export const renderUpgradePayload = (target: UpgradeTarget): string => {
 ${runnerInstallLock}
 ${preamble(target)}${guards(target, 'exit 0')}${swapSequence(target)}
 )
-${kernelDeployment(target.kernel, target.port).enforce}
-${checkRunnerOpenCode}`
+${kernelDeployment(target.kernel, target.port).enforce}`
 }
 
 /**
@@ -870,8 +868,7 @@ converge_unit_environment
     : ''
   return `${preamble(target)}${binary}upgrade_binary
 ${environment}
-${kernelDeployment(target.kernel, target.port).enforce}
-${checkRunnerOpenCode}`
+${kernelDeployment(target.kernel, target.port).enforce}`
 }
 
 /**

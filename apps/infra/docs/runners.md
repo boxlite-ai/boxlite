@@ -30,8 +30,8 @@ Use new image tags or digests when box-image bytes change; a runner can retain a
 
 A commit-based dev deployment that includes the Runner prepares OpenCode 2.2.2
 even if that commit's Runner package is already in the bucket. CI downloads and
-checks the pinned upstream archive, then stages it once in the existing Runner
-artifact bucket under `runner/opencode/<version>/<archive-sha256>.tar.gz`.
+checks the [pinned upstream archive](../mdeploy/runner-opencode/opencode.json),
+then stages it once in the existing Runner artifact bucket under `runner/opencode/<version>/<archive-sha256>.tar.gz`.
 
 ```text
 CI → checked archive in the dev bucket → OS Config on each Runner → read-only share at Box start
@@ -49,39 +49,7 @@ The host policy logs installation failures under the `boxlite-opencode` journal 
 and retries on a later policy check.
 Ordinary Box startup can proceed while OpenCode is unavailable. After a host
 reports a successful installation, use a new Box or cold-start an existing Box
-to pick up the share. See the Box and agent behavior below.
-
-## Runner host image with OpenCode
-
-The Runner host image contains a verified Linux amd64 OpenCode 2.2.2 executable.
-This is the Ubuntu boot image for the host. The Runner package and the user-selected Box images have separate releases.
-The [OpenCode manifest](../mdeploy/runner-image/opencode.json) pins the vendor asset and both SHA-256 digests.
-
-Use Packer 1.14 or newer and an authorized image-building account. Supply a concrete Ubuntu 24.04 amd64 source image
-and a unique output image name. The temporary build VM needs HTTPS access to the vendor release.
-On AWS, select a subnet that supports SSH from the builder. On GCP, use a subnet with outbound HTTPS
-and IAP SSH access from the builder. The target prints the resulting cloud image reference.
-
-```bash
-# AWS, with the region's exact Ubuntu AMI ID.
-PKR_VAR_aws_region=us-east-1 PKR_VAR_aws_subnet_id="$BUILD_SUBNET" \
-PKR_VAR_source_image="$UBUNTU_AMI" PKR_VAR_image_name=boxlite-runner-opencode-2-2-2-001 \
-make build:apps:runner-host-image RUNNER_HOST_IMAGE_BUILDER=amazon-ebs
-
-# GCP, with the exact Ubuntu image name from ubuntu-os-cloud.
-PKR_VAR_gcp_project="$PROJECT" PKR_VAR_gcp_zone=us-east5-a PKR_VAR_gcp_subnetwork="$BUILD_SUBNET" \
-PKR_VAR_source_image="$UBUNTU_IMAGE_NAME" PKR_VAR_image_name=boxlite-runner-opencode-2-2-2-001 \
-make build:apps:runner-host-image RUNNER_HOST_IMAGE_BUILDER=googlecompute
-```
-
-Set `deploy.runners.hostImage` to the output's regional AMI ID on AWS or
-`projects/PROJECT/global/images/IMAGE` on GCP. This selects the boot image for newly created hosts.
-An omitted value uses the provider's Ubuntu image. Existing hosts retain their boot disks and Box state.
-Use the [scale-out procedure](#scale-out) to add and qualify hosts before routing Agent traffic to them.
-
-The builder installs only verified bytes under `/opt/boxlite/agents/opencode/2.2.2/linux-amd64/`.
-Runner bootstrap and host convergence check the local file and report a missing or damaged executable as an optional capability.
-For image-based delivery, the build fetches the artifact and deployed hosts verify it locally.
+to pick up the share.
 
 Each eligible libkrun Box gets the Runner directory as a read-only share when its VM starts.
 The guest attaches the share at `/opt/boxlite/opencode/2.2.2` before the workload starts.
