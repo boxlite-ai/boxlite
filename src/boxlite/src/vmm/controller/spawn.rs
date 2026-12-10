@@ -8,6 +8,7 @@ use std::{
 use crate::jailer::{Jail, JailerBuilder, PathAccess, StagedShim};
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{BoxOptions, NetworkSpec};
+use crate::util::HostDiagnostic;
 use crate::util::configure_library_env;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -396,58 +397,57 @@ impl<'a> ShimSpawner<'a> {
     ) -> BoxliteResult<()> {
         if let Err(e) = stdin.write_all(config_json.as_bytes()) {
             drop(stdin);
-            let detail = self.diagnose_stdin_failure(guard);
-            return Err(BoxliteError::Engine(format!(
-                "Failed to write config to shim stdin: {e}{detail}"
-            )));
+            let diagnostic = self.diagnose_stdin_failure(guard, &e);
+            tracing::error!("{}", diagnostic.operator());
+            return Err(BoxliteError::Engine(diagnostic.into_client()));
         }
         Ok(())
     }
 
-    fn diagnose_stdin_failure(&self, guard: &mut ChildGuard) -> String {
-        const STDERR_TAIL_BYTES: usize = 2048;
+    fn diagnose_stdin_failure(
+        &self,
+        guard: &mut ChildGuard,
+        err: &std::io::Error,
+    ) -> HostDiagnostic {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::process::ExitStatusExt;
 
+        const STDERR_TAIL_BYTES: u64 = 2048;
+
+        let client = format!("Failed to write config to shim stdin: {err}");
         let mut details = Vec::new();
         if let Some(status) = guard.try_wait_briefly(std::time::Duration::from_millis(50)) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(sig) = status.signal() {
-                    details.push(format!("child killed by signal {sig}"));
-                } else if let Some(code) = status.code() {
-                    details.push(format!("child exited with status {code}"));
-                } else {
-                    details.push(format!("child exited ({status})"));
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                if let Some(code) = status.code() {
-                    details.push(format!("child exited with status {code}"));
-                } else {
-                    details.push(format!("child exited ({status})"));
-                }
-            }
-        }
-
-        if let Ok(bytes) = std::fs::read(self.layout.stderr_file_path()) {
-            let tail = if bytes.len() > STDERR_TAIL_BYTES {
-                &bytes[bytes.len() - STDERR_TAIL_BYTES..]
+            if let Some(sig) = status.signal() {
+                details.push(format!("child killed by signal {sig}"));
+            } else if let Some(code) = status.code() {
+                details.push(format!("child exited with status {code}"));
             } else {
-                &bytes[..]
-            };
-            let text = String::from_utf8_lossy(tail);
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                details.push(format!("shim stderr: {trimmed}"));
+                details.push(format!("child exited ({status})"));
             }
         }
 
-        if details.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", details.join("; "))
+        if let Ok(mut file) = std::fs::File::open(self.layout.stderr_file_path())
+            && let Ok(meta) = file.metadata()
+        {
+            let start = meta.len().saturating_sub(STDERR_TAIL_BYTES);
+            if file.seek(SeekFrom::Start(start)).is_ok() {
+                let mut buf = Vec::with_capacity(STDERR_TAIL_BYTES as usize);
+                if file.take(STDERR_TAIL_BYTES).read_to_end(&mut buf).is_ok() {
+                    let text = String::from_utf8_lossy(&buf);
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        details.push(format!("shim stderr: {trimmed}"));
+                    }
+                }
+            }
         }
+
+        let operator = if details.is_empty() {
+            format!("box_id={}: {client}", self.box_id)
+        } else {
+            format!("box_id={}: {client} ({})", self.box_id, details.join("; "))
+        };
+        HostDiagnostic::new(client, operator)
     }
 
     fn spawn_via_command(

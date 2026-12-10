@@ -185,6 +185,12 @@ pub(super) fn kill_cgroup(box_id: &BoxID) -> bool {
 /// - Failed to create the box-specific cgroup directory
 /// - Failed to write resource limit configuration files
 pub fn setup_cgroup(box_id: &str, config: &CgroupConfig) -> Result<PathBuf, JailerError> {
+    if !BoxID::is_valid(box_id) {
+        return Err(JailerError::Cgroup(format!(
+            "Invalid box_id for cgroup: {box_id:?}"
+        )));
+    }
+
     if !is_cgroup_v2_available() {
         tracing::warn!("Cgroup v2 not available, skipping cgroup setup");
         return Err(JailerError::Cgroup("Cgroup v2 not available".to_string()));
@@ -1309,5 +1315,16 @@ mod tests {
         fs::write(box_dir.join("sentinel"), b"x").unwrap();
         let err = recreate_cgroup_dir(&box_dir).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ENOTEMPTY));
+    }
+
+    #[test]
+    fn setup_cgroup_rejects_invalid_box_id() {
+        for invalid in ["", ".", "..", "../escape", "/abs", "a/b"] {
+            let err = setup_cgroup(invalid, &CgroupConfig::default()).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid box_id"),
+                "expected invalid box_id error for {invalid:?}, got: {err}"
+            );
+        }
     }
 }

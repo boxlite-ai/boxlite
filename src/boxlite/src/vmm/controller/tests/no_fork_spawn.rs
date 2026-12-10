@@ -640,7 +640,8 @@ fn stdin_epipe_reports_child_exit_status_and_stderr() {
     options.advanced.security.jailer_enabled = false;
 
     let big_config = "a".repeat(2 * 1024 * 1024);
-    let err = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options)
+    let spawner = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options);
+    let err = spawner
         .spawn(&big_config, true)
         .err()
         .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
@@ -650,12 +651,10 @@ fn stdin_epipe_reports_child_exit_status_and_stderr() {
         "missing EPIPE prefix in error: {msg}"
     );
     assert!(
-        msg.contains("exited with status 42"),
-        "missing child exit status in error: {msg}"
-    );
-    assert!(
-        msg.contains("shim-fatal-marker"),
-        "missing shim stderr in error: {msg}"
+        !msg.contains("shim-fatal-marker")
+            && !msg.to_ascii_lowercase().contains("stderr")
+            && !msg.contains(&env.box_id),
+        "client error leaked operator-only diagnostic details: {msg}"
     );
 
     let pid_text = fs::read_to_string(env.layout.pid_file_path()).unwrap();
@@ -671,6 +670,39 @@ fn stdin_epipe_reports_child_exit_status_and_stderr() {
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ECHILD),
         "expected ECHILD proving zero zombies"
+    );
+
+    // Verify HostDiagnostic operator output captures both child exit status and shim.stderr.
+    let stderr_file = File::create(env.layout.stderr_file_path()).unwrap();
+    let mut cmd = Command::new(&binary);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
+    let child = cmd.spawn().unwrap();
+    let mut guard = super::ChildGuard::new(super::SpawnedChild::Std(child));
+    let epipe = std::io::Error::from_raw_os_error(libc::EPIPE);
+    let diagnostic = spawner.diagnose_stdin_failure(&mut guard, &epipe);
+    assert!(
+        diagnostic.operator().contains("exited with status 42"),
+        "missing child exit status in operator diagnostic: {}",
+        diagnostic.operator()
+    );
+    assert!(
+        diagnostic.operator().contains("shim-fatal-marker"),
+        "missing shim stderr in operator diagnostic: {}",
+        diagnostic.operator()
+    );
+    assert!(
+        diagnostic.operator().contains(&env.box_id),
+        "missing box_id in operator diagnostic: {}",
+        diagnostic.operator()
+    );
+    assert!(
+        !diagnostic.client.contains("shim-fatal-marker")
+            && !diagnostic.client.to_ascii_lowercase().contains("stderr")
+            && !diagnostic.client.contains(&env.box_id),
+        "client diagnostic leaked operator-only details: {}",
+        diagnostic.client
     );
 }
 
@@ -855,7 +887,12 @@ fn cgroup_restart_after_reap_box_succeeds() {
     assert_eq!(fs::read_to_string(&stdin_out).unwrap(), "{\"run\":1}");
 
     // Stop path: reap_box writes cgroup.kill=1 and leaves cgroup_dir on disk.
-    crate::jailer::reap_box(&box_id);
+    use std::os::unix::fs::MetadataExt;
+    let ino1 = fs::metadata(&cgroup_dir).unwrap().ino();
+    assert!(
+        crate::jailer::reap_box(&box_id),
+        "reap_box must write cgroup.kill"
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let procs = fs::read_to_string(cgroup_dir.join("cgroup.procs")).unwrap_or_default();
@@ -881,6 +918,12 @@ fn cgroup_restart_after_reap_box_succeeds() {
     let mut spawned2 = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
         .spawn("{\"run\":2}", true)
         .expect("restart after reap_box must succeed");
+
+    let ino2 = fs::metadata(&cgroup_dir).unwrap().ino();
+    assert_ne!(
+        ino2, ino1,
+        "restart must recreate cgroup directory with a fresh inode"
+    );
 
     let cg2 = wait_for_file(&cgroup_out, Duration::from_secs(5));
     assert!(
