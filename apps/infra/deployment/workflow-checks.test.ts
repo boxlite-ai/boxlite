@@ -140,6 +140,15 @@ test('Linux x64 wheel packaging initializes the host Python used by cibuildwheel
   assert.equal(steps[python].with['python-version'], '3.11 - 3.13')
 })
 
+test('CodeQL downloads the official Linux x64 gzip bundle before extraction', () => {
+  const { steps } = workflow('codeql.yml').jobs.analyze
+  const init = steps.find((step: any) => step.uses?.startsWith('github/codeql-action/init@'))
+  assert.ok(init.with.tools, 'select a gzip release asset for download before extraction')
+  const bundle = new URL(init.with.tools)
+  assert.equal(bundle.origin, 'https://github.com')
+  assert.match(bundle.pathname, /^\/github\/codeql-action\/releases\/download\/codeql-bundle-v\d+\.\d+\.\d+\/codeql-bundle-linux64\.tar\.gz$/)
+})
+
 test('CodeQL places every language on its qualified runner and retains its build mode', () => {
   const job = workflow('codeql.yml').jobs.analyze
   assert.equal(job['runs-on'], '${{ matrix.runner }}')
@@ -193,9 +202,10 @@ for (const [path, expected] of [
   ['sdks/go/options.go', ['rust', 'go']],
   ['sdks/go/integration/archive/checkpoint_test.go', ['rust', 'go']],
   ['apps/runner/cmd/runner/main.go', ['go']],
-  ['apps/secret-server/internal/encryption/cipher.go', ['go']],
+  ['apps/secret-server/internal/encryption/cipher.go', ['go', 'api']],
   ['apps/secret-server/internal/encryption/cipher_test.go', ['go']],
-  ['apps/secret-server/go.mod', ['go']],
+  ['apps/secret-server/go.mod', ['go', 'api']],
+  ['apps/secret-server/tests/secret-list-api.sh', ['go', 'api']],
   ['sdks/python/boxlite/options.py', ['rust', 'python']],
   ['sdks/python/boxlite/sync_api/_ssh.py', ['rust', 'python']],
   ['sdks/python/tests/test_ssh_native_rest.py', ['rust', 'python']],

@@ -247,6 +247,8 @@ paths:
                 $ref: "#/components/schemas/Volume"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "408":
           $ref: "#/components/responses/RequestTimeoutError"
         "409":
@@ -316,6 +318,90 @@ paths:
   # -------------------------------------------------------------------------
   # Boxes
   # -------------------------------------------------------------------------
+  /secrets:
+    get:
+      operationId: listOrganizationSecrets
+      summary: List named secrets in the caller's organization
+      description: Requires read:secrets. Results are ordered by immutable secret ID.
+      parameters:
+        - name: pageSize
+          in: query
+          description: Maximum number of organization secrets per page
+          schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: Organization secrets with their stored routing policy and placeholder
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secrets]
+                properties:
+                  secrets:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OrganizationSecretListItem"
+                  next_page_token:
+                    type: string
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to list organization secrets
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+    post:
+      operationId: createOrganizationSecret
+      summary: Save a named secret for use by Boxes in the caller's organization
+      description: Requires the hosted secret store and write:secrets permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SecretSpec"
+      responses:
+        "201":
+          description: Secret created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationSecretIdentity"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to provision organization secrets
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+
+  /secrets/{secret_id}:
+    delete:
+      operationId: deleteOrganizationSecret
+      summary: Delete an unused named secret by ID
+      description: Requires write:secrets. A stopped Box retains its reference until destruction.
+      parameters:
+        - name: secret_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removal confirmed, including a repeated request by the owning organization
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to delete organization secrets
+        "404":
+          description: No organization secret with this ID belongs to the caller's organization
+        "409":
+          description: A Box still references the secret
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+
   /{prefix}/boxes:
     parameters:
       - $ref: "#/components/parameters/prefix"
@@ -360,6 +446,8 @@ paths:
                 $ref: "#/components/schemas/Box"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "408":
@@ -540,6 +628,8 @@ paths:
                 $ref: "#/components/schemas/Box"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -653,6 +743,8 @@ paths:
                 $ref: "#/components/schemas/SshStatus"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -964,6 +1056,8 @@ paths:
                 $ref: "#/components/schemas/ExecResponse"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "408":
@@ -1024,6 +1118,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ExecutionInfo"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
     delete:
@@ -1047,6 +1143,8 @@ paths:
           description: Execution killed and evicted.
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1186,6 +1284,8 @@ paths:
           description: WebSocket upgrade successful; bidirectional protocol begins.
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1220,6 +1320,8 @@ paths:
           description: Signal sent
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1254,6 +1356,8 @@ paths:
           description: TTY resized
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1316,6 +1420,8 @@ paths:
           description: Upload successful
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1362,6 +1468,8 @@ paths:
                 format: binary
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -2133,6 +2241,8 @@ paths:
                 $ref: "#/components/schemas/Checkpoint"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -2689,6 +2799,29 @@ components:
             upstream:
               value: {error: {message: "agent unavailable", type: UpstreamUnavailableError, code: upstream_unavailable, request_id: req_1}}
 
+    OperationForbidden:
+      description: |
+        Authorization failed, or the service refused the operation due to insufficient balance.
+        For operations that can manage an existing execution or configure SSH without waking
+        the Box, the balance check applies only when the operation needs to wake it.
+        After a top-up has been credited and synchronized, retry the operation.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/ErrorResponse"
+              - type: object
+                required: [error]
+                properties:
+                  error: {$ref: "#/components/schemas/InsufficientBalanceErrorModel"}
+          examples:
+            insufficientBalance:
+              value:
+                statusCode: 403
+                error: Forbidden
+                code: insufficient_balance
+                message: Insufficient balance. Top up your organization to continue.
+
     BadRequestError:
       description: Invalid request parameters or body, including malformed or duplicate Idempotency-Key headers and non-JSON keyed request bodies on hosted writes.
       content:
@@ -3220,12 +3353,28 @@ components:
           type: string
           description: Machine-readable reason returned by hosted APIs.
 
+    InsufficientBalanceErrorModel:
+      type: object
+      required: [message, type, code]
+      properties:
+        message:
+          type: string
+          example: Insufficient balance. Top up your organization to continue.
+        type:
+          type: string
+          enum:
+            - InsufficientBalanceError
+        code:
+          type: string
+          enum:
+            - insufficient_balance
+
     ErrorModel:
       type: object
       description: |
         Standard error response.
 
-        - `message` is human-readable text (English) for logs and
+        - `message` is human-readable text for logs and
           developer display.
         - `type` is a stable PascalCase identifier (K8s `Status.reason`
           style). Useful for log filtering. The canonical dispatch
@@ -3658,9 +3807,13 @@ components:
         secrets:
           type: array
           items:
-            $ref: "#/components/schemas/SecretSpec"
+            oneOf:
+              - $ref: "#/components/schemas/SecretSpec"
+              - $ref: "#/components/schemas/OrganizationSecretReference"
           description: |
             Secrets injected into a request header on outbound HTTPS requests.
+            Hosted requests may mix inline entries with organization secret references.
+            Each reference uses the stored injection policy and is resolved at Box creation.
             Requests to a secret's hosts replace only configured headers already
             present in the request. A host that echoes the
             injected header returns the value to the guest, so bind secrets only to
@@ -3764,10 +3917,14 @@ components:
             `volume_read_only_enabled`.
         sub_path:
           type: string
+          minLength: 1
           description: >
-            Relative subtree inside a `type=volume` source. It must already exist
-            and cannot traverse out through symlinks. Supported only when the
-            server advertises `typed_mounts_enabled`.
+            Relative subtree inside a `type=volume` source. It cannot traverse
+            out through symlinks. A local `boxlite serve` requires it to exist;
+            a cloud read-write mount creates missing directories inside the
+            volume, while every read-only mount requires it to exist and writes
+            nothing to the volume. Supported only when the server advertises
+            `typed_mounts_enabled`.
 
     VolumeSpec:
       type: object
@@ -4031,8 +4188,55 @@ components:
             layer enforces an inbound allowlist today, so inbound access is
             controlled by `mode` alone. Omit it, or send an empty array.
 
+    OrganizationSecretReference:
+      type: object
+      additionalProperties: false
+      required: [secret]
+      properties:
+        secret:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Name of a secret in the authenticated caller's organization.
+
+    OrganizationSecretIdentity:
+      type: object
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+
+    OrganizationSecretListItem:
+      type: object
+      required: [id, name, hosts, headers, placeholder]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        hosts:
+          type: array
+          items:
+            type: string
+          description: Stored list of hosts where the secret applies.
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Stored header templates with the literal {value} substitution marker.
+        placeholder:
+          type: string
+          description: Stored guest placeholder, including any custom value supplied at creation.
+
     SecretSpec:
       type: object
+      additionalProperties: false
       description: Secret injected into a request header on outbound HTTPS requests to its hosts
       required: [name, value, hosts, headers]
       properties:

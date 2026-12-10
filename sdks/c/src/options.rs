@@ -9,7 +9,7 @@ use crate::util::c_str_to_string;
 use crate::{CBoxliteError, CBoxliteOptions};
 
 pub struct OptionsHandle {
-    pub options: BoxOptions,
+    pub options: boxlite::CreateBoxOptions,
     pub name: Option<String>,
     pub(crate) checkpoint_override: bool,
     pub(crate) checkpoint_selected: bool,
@@ -74,7 +74,8 @@ mod required_headers_tests {
             options: BoxOptions {
                 rootfs: boxlite::RootfsSpec::RootfsPath(rootfs.to_string_lossy().into_owned()),
                 ..Default::default()
-            },
+            }
+            .into(),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
@@ -205,6 +206,26 @@ pub unsafe extern "C" fn boxlite_options_add_bind_mount(
 ) {
     unsafe { mark_checkpoint_override(opts) };
     options_add_bind_mount(opts, host_path, guest_path, read_only)
+}
+
+/// Bind a directory from a cloud-managed volume root.
+///
+/// `sub_path` is a relative path below `host_path`; an empty string selects
+/// the whole root. The Go SDK validates it before calling this entry point;
+/// raw C callers must do the same, because invalid values otherwise fail later
+/// when the guest starts. When `read_only` is zero, the guest may create
+/// missing subpath components inside `host_path`. A read-only mount never
+/// creates or modifies the volume.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_options_add_bind_mount_subdir(
+    opts: *mut CBoxliteOptions,
+    host_path: *const c_char,
+    guest_path: *const c_char,
+    sub_path: *const c_char,
+    read_only: c_int,
+) {
+    unsafe { mark_checkpoint_override(opts) };
+    options_add_bind_mount_subdir(opts, host_path, guest_path, sub_path, read_only)
 }
 
 /// Mount a managed volume, addressed by its server-assigned id **or** by its
@@ -365,6 +386,29 @@ pub unsafe extern "C" fn boxlite_options_add_secret_with_headers(
     }
 }
 
+/// Add a hosted organization secret by name in request order.
+/// # Safety
+/// A non-null options pointer must reference a live, exclusively accessible handle.
+/// A non-null name must reference a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_options_add_secret_reference(
+    opts: *mut CBoxliteOptions,
+    name: *const c_char,
+) -> BoxliteErrorCode {
+    let Some(opts) = (unsafe { opts.as_mut() }) else {
+        return BoxliteErrorCode::InvalidArgument;
+    };
+    let Ok(name) = (unsafe { c_str_to_string(name) }) else {
+        return BoxliteErrorCode::InvalidArgument;
+    };
+    if name.is_empty() {
+        return BoxliteErrorCode::InvalidArgument;
+    }
+    opts.checkpoint_override = true;
+    opts.options.secrets.push_reference(name);
+    BoxliteErrorCode::Ok
+}
+
 /// Deprecated: use `boxlite_options_set_auto_delete_interval`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_options_set_auto_remove(opts: *mut CBoxliteOptions, val: c_int) {
@@ -508,7 +552,8 @@ pub unsafe fn options_new(
             options: BoxOptions {
                 rootfs: RootfsSpec::Image(image_str),
                 ..Default::default()
-            },
+            }
+            .into(),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
@@ -616,6 +661,30 @@ pub unsafe fn options_add_bind_mount(
                 read_only: read_only != 0,
                 ..VolumeSpec::bind_mount(h, g)
             });
+        }
+    }
+}
+
+pub unsafe fn options_add_bind_mount_subdir(
+    handle: *mut OptionsHandle,
+    host_path: *const c_char,
+    guest_path: *const c_char,
+    sub_path: *const c_char,
+    read_only: c_int,
+) {
+    unsafe {
+        if handle.is_null() || host_path.is_null() || guest_path.is_null() || sub_path.is_null() {
+            return;
+        }
+        if let (Ok(h), Ok(g), Ok(s)) = (
+            c_str_to_string(host_path),
+            c_str_to_string(guest_path),
+            c_str_to_string(sub_path),
+        ) {
+            (*handle)
+                .options
+                .volumes
+                .push(VolumeSpec::cloud_bind_mount(h, g, s, read_only != 0));
         }
     }
 }
@@ -879,6 +948,38 @@ mod headers_map_tests {
     use std::ptr;
 
     #[test]
+    fn bind_mount_subdir_ffi_maps_the_cloud_contract() {
+        let host = CString::new("/mnt/boxlite-volume-id").unwrap();
+        let guest = CString::new("/workspace").unwrap();
+        let sub_path = CString::new("team/backend").unwrap();
+        let mut handle = OptionsHandle {
+            options: BoxOptions::default().into(),
+            name: None,
+            checkpoint_override: false,
+            checkpoint_selected: false,
+        };
+
+        unsafe {
+            options_add_bind_mount_subdir(
+                &mut handle,
+                host.as_ptr(),
+                guest.as_ptr(),
+                sub_path.as_ptr(),
+                1,
+            );
+        }
+
+        let volume = handle.options.volumes.first().expect("map the C volume");
+        assert_eq!(volume.managed_volume.as_deref(), Some(""));
+        assert_eq!(volume.host_path, "/mnt/boxlite-volume-id");
+        assert_eq!(volume.guest_path, "/workspace");
+        assert_eq!(volume.sub_path.as_deref(), Some("team/backend"));
+        assert!(volume.cloud_volume);
+        assert!(volume.read_only);
+        volume.validate().expect("the FFI mapping must stay valid");
+    }
+
+    #[test]
     fn secret_headers_ffi_preserves_templates() {
         let name = CString::new("bot").unwrap();
         let value = CString::new("token").unwrap();
@@ -889,7 +990,7 @@ mod headers_map_tests {
         let empty = CString::new("").unwrap();
         for (template_ptr, expected) in [(template.as_ptr(), "Bot {value}"), (empty.as_ptr(), "")] {
             let mut handle = OptionsHandle {
-                options: BoxOptions::default(),
+                options: BoxOptions::default().into(),
                 name: None,
                 checkpoint_override: false,
                 checkpoint_selected: false,
@@ -907,7 +1008,11 @@ mod headers_map_tests {
                     1,
                 );
             }
-            let wire = serde_json::to_value(&handle.options.secrets[0]).unwrap();
+            let options = BoxOptions::try_from(handle.options.clone()).unwrap();
+            let [secret] = options.secrets.as_slice() else {
+                panic!("expected one inline secret")
+            };
+            let wire = serde_json::to_value(secret).unwrap();
             assert_eq!(wire["headers"]["Authorization"], expected);
         }
     }

@@ -159,6 +159,9 @@ impl<'a> Context<'a> {
 struct Failure(Value);
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0["code"] == "insufficient_balance" {
+            f.write_str("insufficient_balance: ")?;
+        }
         f.write_str(self.0["message"].as_str().unwrap_or("App operation failed"))
     }
 }

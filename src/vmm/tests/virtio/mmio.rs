@@ -1794,7 +1794,7 @@ fn e2e_pause_save_restore_resume_preserves_queue_and_pipe_continuity() {
 
     let pause_workers = Arc::clone(&workers1);
     let pause_handle = std::thread::spawn(move || pause_workers.pause());
-    std::thread::sleep(Duration::from_millis(50));
+    wait_until(|| workers1.is_pausing("pipe-e2e"));
     gate.open();
     pause_handle.join().unwrap().unwrap();
     assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 1);
@@ -1836,7 +1836,12 @@ fn e2e_pause_save_restore_resume_preserves_queue_and_pipe_continuity() {
     workers2.resume().unwrap();
 
     // Without issuing any new QueueNotify or pipe write, chain #1 completes solely from pending_kicks.
-    wait_until(|| memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap() == 2);
+    wait_until(|| {
+        memory
+            .load::<u16>(GuestAddress(USED + 2), Ordering::Acquire)
+            .unwrap()
+            == 2
+    });
     assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 12)).unwrap(), 1);
     assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 16)).unwrap(), 24);
     assert_eq!(pipe_events2.load(Ordering::SeqCst), 0);
@@ -1854,7 +1859,12 @@ fn e2e_pause_save_restore_resume_preserves_queue_and_pipe_continuity() {
     memory.write_obj(2u16, GuestAddress(AVAIL + 8)).unwrap();
     memory.write_obj(3u16, GuestAddress(AVAIL + 2)).unwrap();
     transport2.write(0x050, &0u32.to_le_bytes());
-    wait_until(|| memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap() == 3);
+    wait_until(|| {
+        memory
+            .load::<u16>(GuestAddress(USED + 2), Ordering::Acquire)
+            .unwrap()
+            == 3
+    });
     assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 20)).unwrap(), 2);
     assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 24)).unwrap(), 36);
 
@@ -2016,7 +2026,7 @@ fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
 
     let pause_workers = Arc::clone(&workers1);
     let pause_handle = std::thread::spawn(move || pause_workers.pause());
-    std::thread::sleep(Duration::from_millis(50));
+    wait_until(|| workers1.is_pausing("multi-q"));
     gate.open();
     pause_handle.join().unwrap().unwrap();
     assert_eq!(*seen1.lock().unwrap(), [0]);

@@ -1,3 +1,4 @@
+import { balanceError } from './billing'
 import { UpstreamError } from './errors'
 
 export interface JsonRequest {
@@ -46,6 +47,7 @@ export async function requestJson<T>(service: string, req: JsonRequest): Promise
     }
   }
   if (!res.ok) {
+    if (res.status === 403 && res.headers.get('X-BoxLite-Error-Code') === 'insufficient_balance') throw balanceError()
     const msg =
       typeof parsed === 'object' && parsed && 'message' in parsed
         ? String((parsed as { message: unknown }).message)

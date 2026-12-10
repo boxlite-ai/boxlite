@@ -8,6 +8,7 @@ import { AsciiButton } from '@/components/ascii'
 import { QuickstartAgentHandoff } from '@/components/QuickstartAgentHandoff'
 import { QuickstartRecipeHeader, type QuickstartPreview } from '@/components/first-run/QuickstartRecipeHeader'
 import { CODING_AGENT_MARKS } from '@/assets/AgentLogos'
+import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { QuickstartCopyButton } from '@/components/QuickstartCopyButton'
 import {
   Dialog,
@@ -328,9 +329,21 @@ function InterfacePicker({
 }) {
   if (quiet) {
     return (
-      <Tabs value={selected} onValueChange={onSelect} className="min-w-0 max-w-full">
+      <Tabs
+        value={selected}
+        onValueChange={(id) => {
+          onSelect(id)
+          recordConsoleTabSelection('quickstart_sdk_tab_selected', id)
+        }}
+        className="min-w-0 max-w-full"
+      >
         <div className="-mx-1 -my-1 overflow-x-auto p-1">
-          <TabsList variant="underline" aria-label="SDK or CLI" className="w-max min-w-full">
+          <TabsList
+            variant="underline"
+            aria-label="SDK or CLI"
+            className="w-max min-w-full"
+            data-console-tab-selections
+          >
             {QUICKSTART_INTERFACES.map((item) => (
               <TabsTrigger key={item.id} value={item.id}>
                 <QuickstartInterfaceIcon icon={item.icon} />
@@ -461,6 +474,7 @@ function InlineCodeSteps({
               </span>
               <QuickstartCopyButton
                 quiet
+                consoleAction="quickstart_code_copied"
                 copied={copiedTarget === part.id}
                 onClick={() => void onCopy(part.code, part.id)}
               />
@@ -616,6 +630,7 @@ function OnboardingGuideContent({
                 <code className="quickstart-code min-w-0 flex-1 break-all">{createdKey.value}</code>
                 <QuickstartCopyButton
                   quiet
+                  consoleAction="quickstart_code_copied"
                   copied={copiedTarget === 'api-key'}
                   onClick={() => void copyText(createdKey.value ?? '', 'api-key')}
                 />
@@ -662,6 +677,7 @@ function OnboardingGuideContent({
                 <span className="font-sans text-meta tracking-normal text-muted-foreground">Local terminal</span>
                 <QuickstartCopyButton
                   quiet
+                  consoleAction="quickstart_code_copied"
                   copied={copiedTarget === 'install'}
                   onClick={() => void copyText(activeExample.install, 'install')}
                 />
@@ -690,6 +706,7 @@ function OnboardingGuideContent({
             </pre>
             <QuickstartCopyButton
               quiet
+              consoleAction="quickstart_code_copied"
               label="Copy full example"
               copied={copiedTarget === 'code'}
               onClick={() =>

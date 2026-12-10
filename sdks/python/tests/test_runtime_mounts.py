@@ -10,7 +10,7 @@ native_present = importlib.util.find_spec("boxlite.boxlite") is not None
 sync_present = False
 if native_present:
     from boxlite import Boxlite, BoxliteRestOptions, MountOptions, SimpleBox
-    from boxlite.errors import NotFoundError, UnsupportedError
+    from boxlite.errors import InvalidArgumentError, NotFoundError, UnsupportedError
 
     # greenlet is an optional dependency of the sync API. An environment with
     # the native extension but without it must skip the sync test instead of
@@ -114,30 +114,69 @@ def stopped_box(replies, record):
 
 
 @pytest.mark.asyncio
-async def test_runtime_mounts_async_and_simple_box(mount_server):
+@pytest.mark.parametrize("selector", [None, "my-data"])
+async def test_runtime_mounts_async_and_simple_box(mount_server, selector):
     url, replies, requests, record = mount_server
+    volume_id = "7adf5f5d-9830-4424-894e-58b36e97cc87" if selector else None
+    source = "" if selector else "/host/project"
+    record.update(source=source, managed_volume=volume_id)
     runtime = Boxlite.rest(BoxliteRestOptions(url=url))
     box = await runtime.get(BOX)
     async with SimpleBox(
         image="alpine:latest", runtime=runtime, name=BOX, reuse_existing=True
     ) as simple:
         mount = simple.mount
-        added = await mount.add(MountOptions(source="/host/project", target=TARGET))
-        assert fields(added) == ("/host/project", TARGET, False, "mounted")
-        assert posted_mount(requests) == {
-            "source": "/host/project",
-            "target": TARGET,
-            "read_only": False,
-        }
+        added = await mount.add(
+            MountOptions(source=source, managed_volume=selector, target=TARGET)
+        )
+        assert fields(added) == (source, TARGET, False, "mounted")
+        assert added.managed_volume == volume_id
+        assert added.sub_path is None
+        expected = {"source": source, "target": TARGET, "read_only": False}
+        if selector:
+            expected["managed_volume"] = selector
+        assert posted_mount(requests) == expected
         record["state"] = "detaching"
-        assert (await box.mount.list())[0].state == "detaching"
-        assert (await mount.get(TARGET)).state == "detaching"
+        record["sub_path"] = "team/backend" if selector else None
+        for info in [(await box.mount.list())[0], await mount.get(TARGET)]:
+            assert info.state == "detaching"
+            assert info.managed_volume == volume_id
+            assert info.sub_path == record["sub_path"]
         await mount.remove(TARGET)
         assert ("DELETE", DETAIL, "") in requests
         replies["GET", DETAIL] = (200, None)
         replies["GET", COLLECTION] = (200, {"mounts": []})
         assert await mount.get(TARGET) is None
         assert await mount.list() == []
+
+
+@pytest.mark.asyncio
+async def test_volume_sub_path_crosses_the_rest_boundary(mount_server):
+    url, _replies, requests, record = mount_server
+    volume_id = "7adf5f5d-9830-4424-894e-58b36e97cc87"
+    record.update(
+        source="",
+        managed_volume=volume_id,
+        sub_path="team/backend",
+        state="mounted",
+    )
+    runtime = Boxlite.rest(BoxliteRestOptions(url=url))
+    box = await runtime.get(BOX)
+
+    added = await box.mount.add(
+        MountOptions(managed_volume="my-data", sub_path="team/backend", target=TARGET)
+    )
+
+    assert added.managed_volume == volume_id
+    assert added.sub_path == "team/backend"
+    assert posted_mount(requests) == {
+        "source": "",
+        "target": TARGET,
+        "read_only": False,
+        "managed_volume": "my-data",
+        "sub_path": "team/backend",
+    }
+    assert (await box.mount.get(TARGET)).sub_path == "team/backend"
 
 
 @pytest.mark.skipif(not sync_present, reason="greenlet not installed")
@@ -210,6 +249,16 @@ async def test_absent_and_unsupported_mounts_keep_their_error_classes(mount_serv
         await box.mount.get(TARGET)
     with pytest.raises(NotFoundError, match="no mount"):
         await box.mount.remove(TARGET)
+    replies["POST", COLLECTION] = (
+        400,
+        {"error": {"code": "invalid_argument", "message": "mixed sources"}},
+    )
+    with pytest.raises(InvalidArgumentError, match="mixed sources"):
+        await box.mount.add(
+            MountOptions(
+                source="/host/project", managed_volume="my-data", target=TARGET
+            )
+        )
 
     # Capabilities are static for a server, so each client reads them once.
     replies["GET", "/v1/config"] = (

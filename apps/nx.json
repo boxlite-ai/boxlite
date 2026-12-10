@@ -46,6 +46,7 @@
     "tsApiClient": [
       "apiClient",
       "{workspaceRoot}/hack/ts-client/postprocess.mjs",
+      "{workspaceRoot}/hack/ts-client/prepare-openapi.mjs",
       "{workspaceRoot}/hack/ts-client/type-request-function.mjs"
     ]
   },

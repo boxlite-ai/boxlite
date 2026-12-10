@@ -1,4 +1,4 @@
-You are building an app on BoxLite Cloud. First read {{AGENT_URL}} and follow it exactly.
+Read the Applet agent guide at {{AGENT_URL}} before building and deploying this app on BoxLite.
 
 export BOXLITE_API_URL={{API_URL}}
 App: {{APP}}

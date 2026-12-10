@@ -50,7 +50,8 @@
 # and the credential step says so by name.
 #
 # The main suite reads [profiles.p1]. Dev and stage additionally test private access
-# with p2 as owner, p2_readonly in the same org, and p1 in a different org.
+# and named secrets with p2 as owner and p1 in a different org.
+# Private access also uses p2_readonly in p2's org.
 # The image catalog lane also uses p2, isolating its quota from the main suite.
 # Profiles are written to ~/.boxlite/credentials.toml and every request is
 # `Authorization: Bearer <token>` (apps/e2e/lib/e2e_auth.py).
@@ -122,6 +123,9 @@ run-name: E2E cloud against ${{ inputs.stage || 'dev' }}${{ inputs.tag && format
 on:
   workflow_call:
     outputs:
+      failure_job_id:
+        description: Check run containing the failed E2E logs
+        value: ${{ jobs.e2e.outputs.failure_job_id }}
       failure_evidence_id:
         description: Immutable artifact recording verified clients and a failed release test
         value: ${{ jobs.e2e.outputs.failure_evidence_id }}
@@ -278,6 +282,7 @@ jobs:
     cache-mode: read
     outputs:
       release_result: ${{ steps.acceptance.outputs.result }}
+      failure_job_id: ${{ steps.verdict.outputs.result == 'failure' && job.check_run_id || '' }}
       failure_evidence_id: ${{ steps.verdict.outputs.result == 'failure' && steps.receipt.outputs.artifact-id || '' }}
     env:
       # Precedence: a dispatch input overrides for one run; otherwise the
@@ -509,6 +514,12 @@ jobs:
           bash scripts/ci/install-e2e-release.sh c
           make build:e2e:release-drivers
 
+      - name: Build Quickstart examples
+        if: ${{ (inputs.stage || 'dev') == 'dev' }}
+        env:
+          QUICKSTART_CLIENTS: ${{ inputs.tag && 'release' || 'source' }}
+        run: make build:e2e:quickstart
+
       # ── Python SDK (maturin + PyO3) ──────────────────────────────
       - name: Build & install Python SDK
         if: ${{ inputs.tag == '' }}
@@ -531,7 +542,9 @@ jobs:
         run: bash scripts/ci/install-e2e-release.sh python
 
       - name: Install pytest dependencies
-        run: pip install --break-system-packages --quiet pytest pytest-asyncio pytest-timeout greenlet
+        run: >-
+          pip install --break-system-packages --quiet
+          pytest pytest-asyncio pytest-timeout greenlet playwright==1.58.0 pyyaml
 
       # ── Run pytest ───────────────────────────────────────────────
       # --ignore rationale:
@@ -557,7 +570,7 @@ jobs:
         id: identity
         continue-on-error: &capture-release-e2e ${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}
         if: ${{ (inputs.stage || 'dev') == 'dev' || inputs.stage == 'stage' }}
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-identities.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
@@ -571,7 +584,7 @@ jobs:
             --junit-xml=${{ github.workspace }}/pytest-identities.xml
         run: |
           unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX
-          make test:rest:e2e AUTH=api-key FILTER=preview_private_identity_permissions
+          make test:rest:e2e AUTH=api-key FILTER='preview_private_identity_permissions or named_secret_cloud'
 
       # Catalog lifecycle tests must reach the registry even if the main
       # suite's organization has exhausted its image slots. Reuse the SDK
@@ -601,8 +614,10 @@ jobs:
           BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-junit.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p1
+          BOXLITE_E2E_QUICKSTART: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
           BOXLITE_E2E_DOMAIN: ${{ (inputs.stage || 'dev') == 'dev' && vars.BOXLITE_E2E_DOMAIN || '' }}
           PYTEST_ADDOPTS: >-
+            cloud/test_swagger.py
             --ignore=cases/test_c_entry.py --ignore=cases/test_c_coverage.py
             --ignore=cases/test_go_entry.py --ignore=cases/test_go_coverage.py
             --ignore=cases/test_node_entry.py --ignore=cases/test_exec_timeout.py
@@ -612,7 +627,7 @@ jobs:
             --junit-xml=${{ github.workspace }}/pytest-junit.xml
         run: |
           set -euo pipefail
-          selection='not preview_private_identity_permissions'
+          selection='not (preview_private_identity_permissions or named_secret_cloud)'
           if [ "$STAGE" = prod ]; then
             export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -m smoke"
             selection=''

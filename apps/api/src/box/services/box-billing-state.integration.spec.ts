@@ -28,6 +28,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxStoppedEvent } from '../events/box-stopped.event'
 import { BoxRepository } from '../repositories/box.repository'
+import { BillingSnapshots, COLLECTION_STATE } from './billing-snapshots'
 import { BoxBillingStateService } from './box-billing-state.service'
 import { BoxService } from './box.service'
 
@@ -67,6 +68,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
   let ownsSchema = false
   let boxService: BoxService
   let events: EventEmitter2
+  let snapshots: BillingSnapshots
   let worker: BoxBillingStateService
   let config: TypedConfigService
   let log: jest.SpyInstance
@@ -78,15 +80,23 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
   let responseStatus = 200
   let responsePath = '/internal/billing-states'
   let responseOverride: unknown
-  let requestGate: { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> } | undefined
+  let requestGate:
+    | { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred>; stream?: boolean }
+    | undefined
+
+  // Move the shared HTTP deadline forward for acceptance cases spanning multiple cycles.
+  async function cycle(): Promise<void> {
+    await redis.hdel(COLLECTION_STATE, 'nextPollAt')
+    await worker.reconcile()
+    await worker.sweep()
+  }
 
   function locks(): RedisLockProvider {
     const provider = new RedisLockProvider(redis)
     const acquire = provider.acquireLease.bind(provider)
     jest.spyOn(provider, 'acquireLease').mockImplementation((key, ttl, signal) => {
-      const isolated = `${schemaName}:${key}`
-      lockKeys.add(isolated)
-      return acquire(isolated, ttl, signal)
+      lockKeys.add(key)
+      return acquire(key, ttl, signal)
     })
     return provider
   }
@@ -162,9 +172,11 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
       port: Number(process.env.REDIS_PORT || 6379),
       username: process.env.REDIS_USERNAME || undefined,
       password: process.env.REDIS_PASSWORD || undefined,
+      keyPrefix: schemaName + ':',
       lazyConnect: true,
     })
     await redis.connect()
+    snapshots = new BillingSnapshots(redis)
 
     events = new EventEmitter2()
     events.on(BoxEvents.STOPPED, (event: BoxStoppedEvent) => stopped.push(event))
@@ -181,12 +193,18 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
       void (async () => {
         const path = request.url || ''
         requests.push({ path, authorization: request.headers.authorization })
-        if (requestGate) {
-          requestGate.entered.resolve()
-          await requestGate.release.promise
-        }
         response.statusCode = path === responsePath ? responseStatus : 404
         response.setHeader('content-type', 'application/json')
+        if (requestGate) {
+          // A partial response keeps an idle timeout alive while the overall deadline elapses.
+          const heartbeat = requestGate.stream ? setInterval(() => response.write(' '), 500) : undefined
+          requestGate.entered.resolve()
+          try {
+            await requestGate.release.promise
+          } finally {
+            clearInterval(heartbeat)
+          }
+        }
         const evaluatedAt = new Date().toISOString()
         response.end(
           JSON.stringify(
@@ -225,7 +243,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
     responseOverride = undefined
     requestGate = undefined
     log.mockClear()
-    worker = new BoxBillingStateService(config, repository, boxService, locks())
+    worker = new BoxBillingStateService(config, repository, boxService, locks(), snapshots)
   })
 
   afterEach(async () => {
@@ -233,7 +251,8 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
     await module?.close()
     module = undefined
     await worker?.beforeApplicationShutdown()
-    if (lockKeys.size) await redis.del(...lockKeys, ...Array.from(lockKeys, (key) => `{${key}}:checkpoint`))
+    if (lockKeys.size)
+      await redis.del(...lockKeys, ...Array.from(lockKeys).flatMap((key) => [`{${key}}:checkpoint`, `{${key}}:state`]))
     lockKeys.clear()
   })
 
@@ -253,7 +272,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
   it.each(['POSITIVE', 'ZERO'])('A1: %s preserves Running Boxes and user stop/start', async (state) => {
     states.set(organizationId, state)
     const box = await runningBox()
-    await worker.reconcile()
+    await cycle()
     expect(stopped).toHaveLength(0)
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
       state: BoxState.STARTED,
@@ -263,7 +282,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
     await boxService.stop(box.id, organizationId, Context.user())
     await expectStopIntent(box)
     await finishStopAndRestart(box)
-    await worker.reconcile()
+    await cycle()
     expect(stopped).toHaveLength(1)
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
       desiredState: BoxDesiredState.STARTED,
@@ -298,6 +317,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
           // Expose the real stop method without registering BoxService's unrelated crons.
           { provide: BoxService, useValue: { stop: boxService.stop.bind(boxService) } },
           { provide: RedisLockProvider, useValue: locks() },
+          { provide: BillingSnapshots, useValue: snapshots },
         ],
       }).compile()
       await module.init()
@@ -350,11 +370,11 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
   it.each(['POSITIVE', 'ZERO'])('A3: recovery to %s allows restart without another automatic stop', async (state) => {
     const box = await runningBox()
     states.set(organizationId, 'NEGATIVE')
-    await worker.reconcile()
+    await cycle()
     await expectStopIntent(box)
     states.set(organizationId, state)
     await finishStopAndRestart(box)
-    await worker.reconcile()
+    await cycle()
     expect(stopped).toHaveLength(1)
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
       state: BoxState.STARTED,
@@ -390,7 +410,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
       let run: Promise<void> | undefined
 
       try {
-        run = worker.reconcile()
+        run = cycle()
         await completed.promise
         expect(requests).toHaveLength(1)
         await expectStopIntent(first)
@@ -412,7 +432,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
         expect(requests).toHaveLength(1)
 
         offsetMs = 0
-        await worker.reconcile()
+        await cycle()
 
         expect(stopped.map((event) => event.box.id)).toEqual([first.id])
         for (const box of remaining) {
@@ -464,7 +484,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
         lock: { mode: 'pessimistic_write' },
       })
 
-      run = worker.reconcile()
+      run = cycle()
       expect(await blockedBy(blockerPid)).toBe(operationPid)
       expect(await settlesWithin(run, 2_000)).toBe(true)
 
@@ -479,7 +499,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
       })
       expect(log.mock.calls).toEqual(
         expect.arrayContaining([
-          [expect.objectContaining({ event: 'billing_poll_completed', failureCount: 1, stopAcceptedCount: 1 })],
+          [expect.objectContaining({ event: 'billing_sweep_completed', failureCount: 1, stopAcceptedCount: 1 })],
         ]),
       )
 
@@ -489,7 +509,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
         pending: false,
       })
       expect(stopped.map((event) => event.box.id)).toEqual([other.id])
-      await worker.reconcile()
+      await cycle()
       await expectStopIntent(first)
       expect(stopped.map((event) => event.box.id)).toEqual([other.id, first.id])
 
@@ -537,7 +557,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
         await blocker.connect()
         await blocker.startTransaction()
         ;[{ pid: blockerPid }] = await blocker.query('SELECT pg_backend_pid()::int AS pid')
-        run = worker.reconcile()
+        run = cycle()
         expect(await blockedBy(blockerPid)).toEqual(expect.any(Number))
         if (shutdown) closing = worker.beforeApplicationShutdown()
 
@@ -547,8 +567,8 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
         expect(await redis.exists(...lockKeys)).toBe(0)
         await blocker.rollbackTransaction()
         expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ pending: false })
-        worker = new BoxBillingStateService(config, repository, boxService, locks())
-        await worker.reconcile()
+        worker = new BoxBillingStateService(config, repository, boxService, locks(), snapshots)
+        await cycle()
         await expectStopIntent(box)
       } finally {
         const ending = worker.beforeApplicationShutdown()
@@ -574,7 +594,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
       await release.promise
       return updateWhere(...args)
     })
-    const run = worker.reconcile()
+    const run = cycle()
     try {
       await entered.promise
       await repository.update(box.id, { updateData: { organizationId: nextOrganization, createdAt: new Date() } })
@@ -632,12 +652,13 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
         repository,
         boxService,
         locks(),
+        snapshots,
       )
       responsePath = '/gateway/internal/billing-states'
       states.set(organizationId, 'NEGATIVE')
       const box = await runningBox()
 
-      await worker.reconcile()
+      await cycle()
 
       await expectStopIntent(box)
       expect(publicRequests).toEqual([])
@@ -656,6 +677,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
     const application = await Test.createTestingModule({
       providers: [{ provide: BoxBillingStateService, useValue: worker }],
     }).compile()
+    jest.spyOn(worker, 'onApplicationBootstrap').mockResolvedValue(undefined)
     const app = application.createNestApplication({ logger: false })
     const blocker = dataSource.createQueryRunner()
     let run: Promise<void> | undefined
@@ -670,7 +692,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
         where: { id: first.id },
         lock: { mode: 'pessimistic_write' },
       })
-      run = worker.reconcile()
+      run = cycle()
       expect(await blockedBy(pid)).toEqual(expect.any(Number))
 
       closing = app.close()
@@ -686,7 +708,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
         })
       }
       expect(await redis.exists(...lockKeys)).toBe(0)
-      await worker.reconcile()
+      await cycle()
       expect(requests).toHaveLength(1)
     } finally {
       try {
@@ -701,10 +723,10 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
   it('A4: restart while still NEGATIVE produces a second Stop intent on the next sweep', async () => {
     const box = await runningBox()
     states.set(organizationId, 'NEGATIVE')
-    await worker.reconcile()
+    await cycle()
     await expectStopIntent(box)
     await finishStopAndRestart(box)
-    await worker.reconcile()
+    await cycle()
     await expectStopIntent(box)
     expect(stopped.filter((event) => event.box.id === box.id)).toHaveLength(2)
     expect(requests).toHaveLength(2)
@@ -714,10 +736,10 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
     const box = await runningBox()
     states.set(organizationId, 'NEGATIVE')
     requestGate = { entered: deferred(), release: deferred() }
-    const first = worker.reconcile()
+    const first = cycle()
     try {
       await requestGate.entered.promise
-      const other = new BoxBillingStateService(config, repository, boxService, locks())
+      const other = new BoxBillingStateService(config, repository, boxService, locks(), snapshots)
       await other.reconcile()
       expect(requests).toHaveLength(1)
       expect(stopped).toHaveLength(0)
@@ -733,15 +755,69 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
     const box = await runningBox()
     states.set(organizationId, 'NEGATIVE')
     responseStatus = status
-    await worker.reconcile()
+    await cycle()
     expect(stopped).toHaveLength(0)
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
       desiredState: BoxDesiredState.STARTED,
       pending: false,
     })
     responseStatus = 200
-    await worker.reconcile()
+    await cycle()
     await expectStopIntent(box)
+  })
+
+  it('times out a stalled HTTP read at ten seconds and shares its completion-relative retry deadline', async () => {
+    states.set(organizationId, 'NEGATIVE')
+    await worker.reconcile()
+    const baseline = await redis.hmget(COLLECTION_STATE, 'version', 'lastSuccessfulAt', 'batchId')
+    await redis.hdel(COLLECTION_STATE, 'nextPollAt')
+    requestGate = { entered: deferred(), release: deferred(), stream: true }
+    const run = worker.reconcile()
+    await requestGate.entered.promise
+    const startedAt = Date.now()
+    try {
+      await run
+      const endedAt = Date.now()
+      expect(endedAt - startedAt).toBeGreaterThanOrEqual(9_800)
+      expect(endedAt - startedAt).toBeLessThan(12_000)
+      expect(await redis.hmget(COLLECTION_STATE, 'version', 'lastSuccessfulAt', 'batchId')).toEqual(baseline)
+      expect(await snapshots.nextPollAt()).toBeGreaterThanOrEqual(endedAt + 29_500)
+      expect(await snapshots.nextPollAt()).toBeLessThanOrEqual(endedAt + 30_000)
+      await new BoxBillingStateService(config, repository, boxService, locks(), snapshots).reconcile()
+      expect(requests).toHaveLength(2)
+    } finally {
+      requestGate.release.resolve()
+      await run
+    }
+  }, 20_000)
+
+  it('continues collecting and publishing admission while the previous batch has an in-flight stop', async () => {
+    const first = await runningBox()
+    await runningBox()
+    states.set(organizationId, 'NEGATIVE')
+    const entered = deferred()
+    const release = deferred()
+    const stop = jest.spyOn(boxService, 'stop').mockImplementationOnce(async () => {
+      entered.resolve()
+      await release.promise
+      return first
+    })
+    await worker.reconcile()
+    const sweep = worker.sweep()
+    try {
+      await entered.promise
+      states.set(organizationId, 'ZERO')
+      await redis.hdel(COLLECTION_STATE, 'nextPollAt')
+      await worker.reconcile()
+      expect(await snapshots.admission()).toMatchObject({ negativeOrganizationIds: [] })
+      release.resolve()
+      await sweep
+      expect(stop).toHaveBeenCalledTimes(1)
+    } finally {
+      release.resolve()
+      await sweep
+      stop.mockRestore()
+    }
   })
 
   it('isolates explicit errors and absent entries from eligible rows', async () => {
@@ -755,7 +831,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
       }),
     )
 
-    await worker.reconcile()
+    await cycle()
 
     await expectStopIntent(eligible)
     expect(stopped.map((event) => event.box.id)).toEqual([eligible.id])
@@ -779,7 +855,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
       await blocker.startTransaction()
       const [{ pid }] = await blocker.query('SELECT pg_backend_pid()::int AS pid')
       await blocker.query(`LOCK TABLE "${schemaName}"."box" IN ACCESS EXCLUSIVE MODE`)
-      run = worker.reconcile()
+      run = cycle()
       expect(await blockedBy(pid)).toEqual(expect.any(Number))
 
       expect(await settlesWithin(run, 2_000)).toBe(true)
@@ -788,7 +864,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
       expect(await redis.exists(...lockKeys)).toBe(0)
 
       await blocker.rollbackTransaction()
-      await worker.reconcile()
+      await cycle()
       await expectStopIntent(box)
     } finally {
       const closing = worker.beforeApplicationShutdown()
@@ -801,7 +877,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
   it('keeps all rows unchanged for an empty snapshot', async () => {
     const box = await runningBox()
 
-    await worker.reconcile()
+    await cycle()
 
     expect(stopped).toHaveLength(0)
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
@@ -819,7 +895,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
   ])('ignores invalid snapshot data: %s', async (_description, body) => {
     const box = await runningBox()
     responseOverride = body
-    await worker.reconcile()
+    await cycle()
     expect(stopped).toHaveLength(0)
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
       desiredState: BoxDesiredState.STARTED,

@@ -39,10 +39,8 @@ const LOGIN_NONCE_COOKIE = 'bxl_login'
 export const sessionName = async (ctx: Ctx, app: AppRow, env: EnvRow) =>
   hostCookieName(SESSION_COOKIE_NAME, await appSecure(ctx, app, env))
 export const loginNonceName = (secure: boolean) => hostCookieName(LOGIN_NONCE_COOKIE, secure)
-export const AUTH_PATH = '/auth/'
-export const authCookiePath = (ctx: Pick<Ctx, 'config'>) =>
-  new URL(ctx.config.publicUrl).pathname.replace(/\/$/, '') + AUTH_PATH
-const CALLBACK_PATH = '/auth/callback/'
+export const AUTH_PATH = '/api/apps/auth/'
+export const authBaseUrl = (ctx: Pick<Ctx, 'config'>) => new URL(AUTH_PATH, ctx.config.publicUrl).href
 
 /** Providers BoxLite runs its own OAuth app for (the "BoxLite-managed keys"). */
 export function configuredProviders(ctx: Pick<Ctx, 'config'>): string[] {
@@ -86,7 +84,7 @@ export async function appProviders(ctx: Pick<Ctx, 'store' | 'config'>, app: AppR
  * app env the sign-in belongs to.
  */
 export const redirectUri = (ctx: Pick<Ctx, 'config'>, provider: string) =>
-  `${ctx.config.publicUrl}${CALLBACK_PATH}${provider}`
+  `${authBaseUrl(ctx)}callback/${provider}`
 
 /** `iss` of the identity JWT. */
 export const identityIssuer = (ctx: Pick<Ctx, 'config'>) => `${ctx.config.publicUrl}/auth`

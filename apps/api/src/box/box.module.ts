@@ -5,6 +5,8 @@
  */
 
 import { Module } from '@nestjs/common'
+import { BoxSecretCleanupService } from './services/box-secret-cleanup.service'
+import { OrgSecretRetirementService } from './services/org-secret-retirement.service'
 import { SecretCredentialService } from './services/secret-credential.service'
 import { SecretCredentialController } from './controllers/secret-credential.controller'
 import { DataSource } from 'typeorm'
@@ -46,8 +48,8 @@ import { JobService } from './services/job.service'
 import { JobStateHandlerService } from './services/job-state-handler.service'
 import { Job } from './entities/job.entity'
 import { BoxLookupCacheInvalidationService } from './services/box-lookup-cache-invalidation.service'
+import { TypedConfigService } from '../config/typed-config.service'
 import { BoxAccessGuard } from './guards/box-access.guard'
-import { RunnerAccessGuard } from './guards/runner-access.guard'
 import { RegionRunnerAccessGuard } from './guards/region-runner-access.guard'
 import { RegionBoxAccessGuard } from './guards/region-box-access.guard'
 import { ProxyGuard } from './guards/proxy.guard'
@@ -58,6 +60,7 @@ import { BoxActivityService } from './services/box-activity.service'
 import { BoxStateWaiterService } from './services/box-state-waiter.service'
 import { BoxAutoResumeService } from './services/box-auto-resume.service'
 import { BoxMigrationService } from './services/box-migration.service'
+import { BillingSnapshots } from './services/billing-snapshots'
 import { BoxBillingStateService } from './services/box-billing-state.service'
 import { BoxMigrationJobReceiver } from './services/box-migration-job-receiver.service'
 import { Tunnel } from './entities/tunnel.entity'
@@ -125,6 +128,8 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     FeatureUsageController,
   ],
   providers: [
+    BoxSecretCleanupService,
+    OrgSecretRetirementService,
     SecretCredentialService,
     SecretServerClient,
     CheckpointService,
@@ -154,6 +159,7 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     BoxAutoResumeService,
     BoxMigrationService,
     BoxBillingStateService,
+    BillingSnapshots,
     BoxMigrationManager,
     BoxMigrationJobReceiver,
     TunnelService,
@@ -168,21 +174,23 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     RunnerDiskExpansionService,
     GcpDiskClient,
     BoxAccessGuard,
-    RunnerAccessGuard,
     RegionRunnerAccessGuard,
     RegionBoxAccessGuard,
     ProxyGuard,
     {
       provide: BoxRepository,
-      inject: [DataSource, EventEmitter2, BoxLookupCacheInvalidationService],
+      inject: [DataSource, EventEmitter2, BoxLookupCacheInvalidationService, TypedConfigService],
       useFactory: (
         dataSource: DataSource,
         eventEmitter: EventEmitter2,
         boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
-      ) => new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService),
+        configService: TypedConfigService,
+      ) => new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService, configService),
     },
   ],
   exports: [
+    OrgSecretRetirementService,
+    SecretServerClient,
     CheckpointService,
     CheckpointRecoverService,
     BoxService,

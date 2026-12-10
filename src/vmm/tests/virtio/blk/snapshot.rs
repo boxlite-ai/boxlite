@@ -71,10 +71,11 @@ const INDIRECT_FLAG: u16 = 4;
 
 const BLK_SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VBLK");
 const BLK_SNAPSHOT_VERSION: u32 = 1;
-const MAX_BLK_SNAPSHOT_PAYLOAD_LEN: usize = 256;
+const MAX_BLK_SNAPSHOT_PAYLOAD_LEN: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct TestBlkSnapshot {
+    block_id: String,
     negotiated_features: u64,
     capacity_sectors: u64,
     read_only: bool,
@@ -115,7 +116,7 @@ fn restore_ctx_with(
 fn cold_raw_blk(path: &Path, read_only: bool, features: u64) -> VirtioBlk {
     let backend = ImagoBackend::open(path, DiskFormat::Raw, read_only).unwrap();
     let (_handle, controls) = control::channel().unwrap();
-    let mut blk = VirtioBlk::new(Box::new(backend), controls);
+    let mut blk = VirtioBlk::new("test-disk".into(), Box::new(backend), controls);
     blk.set_features(features).unwrap();
     blk
 }
@@ -162,6 +163,16 @@ struct E2eBlkHarness {
 
 impl E2eBlkHarness {
     fn new(path: &Path, format: DiskFormat, read_only: bool, memory: Arc<GuestMemoryMmap>) -> Self {
+        Self::with_id("test-disk", path, format, read_only, memory)
+    }
+
+    fn with_id(
+        block_id: &str,
+        path: &Path,
+        format: DiskFormat,
+        read_only: bool,
+        memory: Arc<GuestMemoryMmap>,
+    ) -> Self {
         let events = EventLoop::new().unwrap();
         let workers = Arc::new(VirtioWorkers::new(events.sender()).unwrap());
         let vm = Arc::new(MockVm::new());
@@ -171,7 +182,11 @@ impl E2eBlkHarness {
         )));
         let backend = ImagoBackend::open(path, format, read_only).unwrap();
         let (handle, controls) = control::channel().unwrap();
-        let dev = Arc::new(Mutex::new(VirtioBlk::new(Box::new(backend), controls)));
+        let dev = Arc::new(Mutex::new(VirtioBlk::new(
+            block_id.into(),
+            Box::new(backend),
+            controls,
+        )));
         let worker = workers.add(
             Arc::clone(&dev) as Arc<Mutex<dyn VirtioDevice>>,
             Arc::clone(&irq) as Arc<dyn VirtioInterrupt>,
@@ -558,23 +573,31 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
     let base_snap = decode_blk_snap(&valid);
     let features = fixture.blk.spec().features;
 
+    // block_id mismatches
+    let mut wrong_id = base_snap.clone();
+    wrong_id.block_id = "other-disk".into();
+    let mut empty_id = base_snap.clone();
+    empty_id.block_id.clear();
+
     // Negotiated mismatch & unsupported feature bit
-    let mut mismatch_feat = base_snap;
+    let mut mismatch_feat = base_snap.clone();
     mismatch_feat.negotiated_features = features & !VIRTIO_BLK_F_DISCARD;
-    let mut unsupported_feat = base_snap;
+    let mut unsupported_feat = base_snap.clone();
     unsupported_feat.negotiated_features = features | (1u64 << 40);
 
     // DiskInfo mismatches
-    let mut flipped_ro = base_snap;
+    let mut flipped_ro = base_snap.clone();
     flipped_ro.read_only = true;
-    let mut smaller_cap = base_snap;
+    let mut smaller_cap = base_snap.clone();
     smaller_cap.capacity_sectors -= 1;
-    let mut larger_cap = base_snap;
+    let mut larger_cap = base_snap.clone();
     larger_cap.capacity_sectors += 1;
-    let mut bad_discard = base_snap;
+    let mut bad_discard = base_snap.clone();
     bad_discard.discard_sector_alignment += 1;
 
     for (bad_snap, expected_reason) in [
+        (wrong_id, "block snapshot id mismatch"),
+        (empty_id, "block snapshot id mismatch"),
         (mismatch_feat, "block snapshot feature mismatch"),
         (unsupported_feat, "block snapshot feature mismatch"),
         (flipped_ro, "block snapshot read-only mismatch"),
@@ -684,27 +707,27 @@ fn restore_state_rejects_invalid_queue_and_active_device() {
         );
     }
 
-    let mut unready = base_snap;
+    let mut unready = base_snap.clone();
     let mut q = QueueState::from(unready.queue);
     q.ready = false;
     unready.queue = QueueSnapshot::from(q);
 
-    let mut bad_max = base_snap;
+    let mut bad_max = base_snap.clone();
     let mut q = QueueState::from(bad_max.queue);
     q.max_size = 128;
     bad_max.queue = QueueSnapshot::from(q);
 
-    let mut bad_event_idx = base_snap;
+    let mut bad_event_idx = base_snap.clone();
     let mut q = QueueState::from(bad_event_idx.queue);
     q.event_idx_enabled = true;
     bad_event_idx.queue = QueueSnapshot::from(q);
 
-    let mut zero_avail = base_snap;
+    let mut zero_avail = base_snap.clone();
     let mut q = QueueState::from(zero_avail.queue);
     q.avail_ring = 0;
     zero_avail.queue = QueueSnapshot::from(q);
 
-    let mut oob_ram = base_snap;
+    let mut oob_ram = base_snap.clone();
     let mut q = QueueState::from(oob_ram.queue);
     q.desc_table = MEMORY_BYTES as u64 + 0x1000;
     oob_ram.queue = QueueSnapshot::from(q);
@@ -767,7 +790,7 @@ fn restore_state_rolls_back_backend_source_when_control_registration_fails() {
         state,
     };
     let (_handle, controls) = control::channel().unwrap();
-    let mut target = VirtioBlk::new(Box::new(backend), controls);
+    let mut target = VirtioBlk::new("test-disk".into(), Box::new(backend), controls);
     target.set_features(features).unwrap();
 
     let failing_reg = Arc::new(FailingSecondRegistrar::new());
@@ -1112,4 +1135,74 @@ fn e2e_features_ok_inactive_roundtrip_and_transport_rollback_retry() {
     let (st3, data3) = h3.read_sectors(16, 512);
     assert_eq!(st3, VIRTIO_BLK_S_OK);
     assert_eq!(data3, vec![0xCCu8; 512]);
+}
+
+// 11. Swapping two same-geometry disks with different block_ids is rejected on restore.
+#[test]
+fn e2e_swapped_same_geometry_disks_are_rejected_on_restore() {
+    let dir = tempdir().unwrap();
+    let root_path = dir.path().join("root.raw");
+    let data_path = dir.path().join("data.raw");
+    let mut root_bytes = vec![0u8; IMAGE_BYTES as usize];
+    root_bytes[..512].fill(0x11);
+    std::fs::write(&root_path, &root_bytes).unwrap();
+    let mut data_bytes = vec![0u8; IMAGE_BYTES as usize];
+    data_bytes[..512].fill(0x22);
+    std::fs::write(&data_path, &data_bytes).unwrap();
+
+    let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEMORY_BYTES)]).unwrap());
+
+    let mut root_src =
+        E2eBlkHarness::with_id("root", &root_path, DiskFormat::Raw, false, Arc::clone(&mem));
+    let offered = root_src.offered_features();
+    root_src.bring_up(offered);
+    let (st, buf) = root_src.read_sectors(0, 512);
+    assert_eq!(st, VIRTIO_BLK_S_OK);
+    assert_eq!(buf, vec![0x11u8; 512]);
+    root_src.workers.pause().unwrap();
+    let saved_root = postcard_transport_roundtrip(&root_src.transport.save_state().unwrap());
+    drop(root_src);
+
+    // Same capacity/read_only/discard geometry, but swapped to block_id = "data" and data.raw.
+    let mut swapped_dst =
+        E2eBlkHarness::with_id("data", &data_path, DiskFormat::Raw, false, Arc::clone(&mem));
+    swapped_dst.workers.pause().unwrap();
+    assert_eq!(
+        swapped_dst.transport.restore_state(saved_root.clone()),
+        Err(SnapshotError::Device(DeviceError::NeedsReset(
+            "block snapshot id mismatch"
+        )))
+    );
+    assert_eq!(swapped_dst.status(), 0);
+    drop(swapped_dst);
+
+    // Matching block_id ("root") restores cleanly and reads root.raw data.
+    let mut matching_dst =
+        E2eBlkHarness::with_id("root", &root_path, DiskFormat::Raw, false, Arc::clone(&mem));
+    matching_dst.workers.pause().unwrap();
+    matching_dst.transport.restore_state(saved_root).unwrap();
+    matching_dst.workers.resume().unwrap();
+    matching_dst.next_avail = 1;
+    matching_dst.next_used = 1;
+    let (st2, buf2) = matching_dst.read_sectors(0, 512);
+    assert_eq!(st2, VIRTIO_BLK_S_OK);
+    assert_eq!(buf2, vec![0x11u8; 512]);
+}
+
+#[test]
+fn save_state_rejects_oversized_block_id() {
+    let dir = tempdir().unwrap();
+    let path = raw_image(dir.path());
+    let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEMORY_BYTES)]).unwrap());
+    let oversized_id = "x".repeat(MAX_BLK_SNAPSHOT_PAYLOAD_LEN);
+    let mut h = E2eBlkHarness::with_id(&oversized_id, &path, DiskFormat::Raw, false, mem);
+    let offered = h.offered_features();
+    h.bring_up(offered);
+    h.workers.pause().unwrap();
+    assert_eq!(
+        h.transport.save_state(),
+        Err(SnapshotError::InvalidState(
+            "block snapshot payload exceeds limit"
+        ))
+    );
 }

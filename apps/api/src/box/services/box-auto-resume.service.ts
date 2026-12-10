@@ -16,6 +16,7 @@ import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { beginBoxOperation } from '../utils/box-operation.util'
 import { RequestTiming, requestTiming } from '../../common/utils/request-timing.util'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 export const AUTO_RESUME_TIMEOUT_SECONDS = 30
 
@@ -48,11 +49,13 @@ export class BoxAutoResumeService {
   ) {}
 
   /** Submit or join Start and return only after the Box is actually STARTED. */
+  @WithInstrumentation('box.auto_resume')
   async ensureReady(
     admittedBox: ResumeBox,
     organization: Organization,
     admit?: ProxyAdmission,
     timing: RequestTiming = requestTiming(),
+    activeReplacement = false,
   ): Promise<void> {
     const boxId = admittedBox.id
     let confirmedAt: number | undefined
@@ -70,7 +73,7 @@ export class BoxAutoResumeService {
       })
     let finish = isReady(admittedBox) ? undefined : begin()
     try {
-      let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted)
+      let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted, activeReplacement)
       const stopping =
         box.state === BoxState.STOPPING ||
         (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STOPPED)
@@ -78,7 +81,7 @@ export class BoxAutoResumeService {
       finish ??= begin()
       if (stopping) {
         await this.boxStateWaiter.waitForStopped(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS)
-        box = await this.submitOrJoinStart(box.id, organization, admit, onStarted)
+        box = await this.submitOrJoinStart(box.id, organization, admit, onStarted, activeReplacement)
       }
       if (box.state !== BoxState.STARTED) {
         await this.boxStateWaiter.waitForStarted(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS, onStarted)
@@ -91,11 +94,13 @@ export class BoxAutoResumeService {
     }
   }
 
+  @WithInstrumentation('box.auto_resume_start')
   private async submitOrJoinStart(
     boxId: string,
     organization: Organization,
     admit: ProxyAdmission | undefined,
     onStarted: () => void,
+    activeReplacement: boolean,
   ): Promise<Box> {
     const lockKey = getStateChangeLockKey(boxId)
     const deadline = Date.now() + AUTO_RESUME_TIMEOUT_SECONDS * 1000
@@ -107,7 +112,9 @@ export class BoxAutoResumeService {
     }
 
     try {
-      const box = await this.boxService.ensureStartedForProxy(boxId, organization, admit)
+      const box = activeReplacement
+        ? await this.boxService.ensureStartedForProxy(boxId, organization, admit, true)
+        : await this.boxService.ensureStartedForProxy(boxId, organization, admit)
       if (isReady(box)) onStarted()
       return box
     } finally {

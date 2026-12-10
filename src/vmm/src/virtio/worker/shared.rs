@@ -557,6 +557,22 @@ impl WorkerRuntime for SharedRuntime {
         self.slot(slot).kicks.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    fn is_pausing(&self, device: &str) -> bool {
+        self.shared
+            .slots()
+            .iter()
+            .any(|slot| slot.name == device && slot.lock().phase == Phase::Pausing)
+    }
+
+    #[cfg(test)]
+    fn is_stopping(&self, device: &str) -> bool {
+        self.shared
+            .slots()
+            .iter()
+            .any(|slot| slot.name == device && slot.lock().phase == Phase::Stopping)
+    }
+
     fn shutdown(&self) -> Result<(), ShutdownError> {
         let mut lifecycle = lock(&self.lifecycle);
         self.shared.closed.store(true, Ordering::SeqCst);

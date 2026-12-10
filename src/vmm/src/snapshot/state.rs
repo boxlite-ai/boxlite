@@ -6,7 +6,7 @@ use std::{collections::HashSet, io};
 use boxlite_hypervisor::{X86VcpuState, X86VmState};
 use serde::{Deserialize, Serialize};
 
-use super::image::{VERSION_V1, VERSION_V2};
+use super::image::{VERSION_V2, VERSION_V3};
 use crate::{Error, Result, bus::NamedDeviceSnapshot, config::MAX_VCPUS, hotplug::HotplugSnapshot};
 
 const CR0_PG: u64 = 1 << 31;
@@ -49,7 +49,7 @@ impl MachineState {
             return Err(invalid("invalid machine vCPU count"));
         }
         let (state, trailing) = match version {
-            VERSION_V1 => {
+            VERSION_V2 => {
                 let ((vcpus, platform, devices), trailing) = postcard::take_from_bytes::<(
                     Vec<VcpuRecord>,
                     X86VmState,
@@ -66,7 +66,7 @@ impl MachineState {
                     trailing,
                 )
             }
-            VERSION_V2 => postcard::take_from_bytes::<Self>(bytes).map_err(decode_error)?,
+            VERSION_V3 => postcard::take_from_bytes::<Self>(bytes).map_err(decode_error)?,
             _ => return Err(invalid("unsupported snapshot version")),
         };
         if !trailing.is_empty() {
@@ -108,8 +108,8 @@ impl MachineState {
             }
         }
         let has_virtio_mem = state.devices.iter().any(|entry| entry.name == "virtio-mem");
-        if version != VERSION_V1 && state.hotplug.is_none() {
-            return Err(invalid("v2 snapshot missing hotplug state"));
+        if version != VERSION_V2 && state.hotplug.is_none() {
+            return Err(invalid("v3 snapshot missing hotplug state"));
         }
         if state.hotplug.is_some() != has_virtio_mem {
             return Err(invalid(

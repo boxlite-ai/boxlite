@@ -182,7 +182,8 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
     let (valid, _) = snapshot(2, &payload);
     for (offset, value) in [
         (0, 0),   // magic
-        (8, 3),   // version
+        (8, 1),   // legacy v1 version rejected
+        (8, 4),   // unknown future version
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -232,6 +233,33 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
             io::ErrorKind::InvalidData
         );
     }
+}
+
+#[test]
+fn v1_snapshot_is_rejected_with_version_mismatch_before_machine_decode() {
+    #[derive(serde::Serialize)]
+    struct V1MachineState<'a> {
+        vcpus: &'a [VcpuRecord],
+        platform: &'a X86VmState,
+    }
+
+    let state = machine(1);
+    let v1_payload = postcard::to_allocvec(&V1MachineState {
+        vcpus: &state.vcpus,
+        platform: &state.platform,
+    })
+    .unwrap();
+    let mut v1_file = Vec::with_capacity(image::HEADER_LEN + v1_payload.len());
+    v1_file.extend_from_slice(image::MAGIC);
+    v1_file.extend_from_slice(&1u32.to_le_bytes());
+    v1_file.extend_from_slice(&1u32.to_le_bytes());
+    v1_file.extend_from_slice(&(PAGE as u64).to_le_bytes());
+    v1_file.extend_from_slice(&(v1_payload.len() as u64).to_le_bytes());
+    v1_file.extend_from_slice(&v1_payload);
+
+    let error = reject_before_host_prepare(v1_file.as_slice());
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "unknown snapshot magic or version");
 }
 
 #[test]
@@ -459,7 +487,7 @@ fn host_creation_and_failed_registration_are_constructor_errors() {
 }
 
 #[test]
-fn hotplug_cross_validation_and_v2_header_rules_fail_before_prepare() {
+fn hotplug_cross_validation_and_v3_header_rules_fail_before_prepare() {
     use crate::{
         bus::{DeviceSnapshot, NamedDeviceSnapshot},
         hotplug::HotplugSnapshot,
@@ -479,49 +507,49 @@ fn hotplug_cross_validation_and_v2_header_rules_fail_before_prepare() {
         },
     };
 
-    // v2 without hotplug is rejected.
+    // v3 without hotplug is rejected.
     let mut m_no_hp = machine(1);
     m_no_hp.devices.push(dummy_mem_dev.clone());
-    let (mut s_v2, _) = snapshot(1, &postcard::to_allocvec(&m_no_hp).unwrap());
-    s_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let (mut s_v3, _) = snapshot(1, &postcard::to_allocvec(&m_no_hp).unwrap());
+    s_v3[8..12].copy_from_slice(&3u32.to_le_bytes());
     assert_eq!(
-        reject_before_host_prepare(s_v2.as_slice()).kind(),
+        reject_before_host_prepare(s_v3.as_slice()).kind(),
         io::ErrorKind::InvalidData
     );
 
-    // v1 with virtio-mem device (missing hotplug metadata) is rejected.
-    let (s_v1_mem, _) = snapshot(1, &m_no_hp.encode().unwrap());
+    // v2 with virtio-mem device (missing hotplug metadata) is rejected.
+    let (s_v2_mem, _) = snapshot(1, &m_no_hp.encode().unwrap());
     assert_eq!(
-        reject_before_host_prepare(s_v1_mem.as_slice()).kind(),
+        reject_before_host_prepare(s_v2_mem.as_slice()).kind(),
         io::ErrorKind::InvalidData
     );
 
-    // v2 with hotplug but without virtio-mem device is rejected.
+    // v3 with hotplug but without virtio-mem device is rejected.
     let mut m_orphan_hp = machine(1);
     m_orphan_hp.hotplug = Some(valid_hp.clone());
     let (mut s_orphan, _) = snapshot(1, &m_orphan_hp.encode().unwrap());
-    s_orphan[8..12].copy_from_slice(&2u32.to_le_bytes());
+    s_orphan[8..12].copy_from_slice(&3u32.to_le_bytes());
     assert_eq!(
         reject_before_host_prepare(s_orphan.as_slice()).kind(),
         io::ErrorKind::InvalidData
     );
 
-    // v1 with trailing hotplug bytes in memory is rejected before host_vm creation.
-    let (s_v1, m_v1) = snapshot(1, &machine(1).encode().unwrap());
-    let mut m_trailing = m_v1.clone();
+    // v2 with trailing hotplug bytes in memory is rejected before host_vm creation.
+    let (s_v2, m_v2) = snapshot(1, &machine(1).encode().unwrap());
+    let mut m_trailing = m_v2.clone();
     m_trailing.extend_from_slice(&[0u8; 64]);
-    let err = from_readers::<MockVm, _>(&mut s_v1.as_slice(), &mut m_trailing.as_slice(), |_| {
+    let err = from_readers::<MockVm, _>(&mut s_v2.as_slice(), &mut m_trailing.as_slice(), |_| {
         Ok(|| Ok(MockVm::new()))
     })
     .unwrap_err();
     assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
 
-    // MachineState::decode accepts v2 and rejects unknown snapshot versions explicitly.
-    let mut m_valid_v2 = machine(1);
-    m_valid_v2.devices.push(dummy_mem_dev);
-    m_valid_v2.hotplug = Some(valid_hp);
-    let encoded_v2 = m_valid_v2.encode().unwrap();
-    assert!(MachineState::decode(&encoded_v2, 1, 2).is_ok());
-    let err = MachineState::decode(&encoded_v2, 1, 3).unwrap_err();
+    // MachineState::decode accepts v3 and rejects unknown snapshot versions explicitly.
+    let mut m_valid_v3 = machine(1);
+    m_valid_v3.devices.push(dummy_mem_dev);
+    m_valid_v3.hotplug = Some(valid_hp);
+    let encoded_v3 = m_valid_v3.encode().unwrap();
+    assert!(MachineState::decode(&encoded_v3, 1, 3).is_ok());
+    let err = MachineState::decode(&encoded_v3, 1, 4).unwrap_err();
     assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
 }

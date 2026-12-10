@@ -76,6 +76,9 @@ host read/write permissions are checked by the kernel for each operation.
 A writable export may modify an existing writable file in a non-writable
 directory, while creating files there still fails with EACCES. The export's
 read-only policy separately rejects mutations with EROFS.
+The mounted aggregate root only lists the exports and stays read-only: MKDIR,
+CREATE, MKNOD and SYMLINK on it return EROFS, so writable access goes through a
+mounted export.
 Guest LOOKUP and accepted READDIRPLUS entries retain root inodes independently
 of open handles. FORGET releases those references; rejected READDIRPLUS entries
 and plain READDIR create no persistent lookup ownership.
@@ -805,16 +808,16 @@ for the vCPU thread to exit. If the VM is terminal at the final lifecycle check,
 `finish_export` returns `TerminalOutcome`.
 
 The state file starts with a 32-byte little-endian header with the magic
-`BXLVMST1` (`version = 1` without hotplug, `version = 2` with `virtio-mem`
+`BXLVMST1` (`u32` version `2` without hotplug, `version = 3` with `virtio-mem`
 hotplug), followed by Postcard machine state with vCPU records in ID order,
 named device snapshots (`<= 32` devices, unique non-empty names, `<= 64 KiB`
-payload each), and (in v2) the `HotplugSnapshot` window base, `requested`
-target, and per-128 MiB-slot plugged-block bitmaps. The memory file contains the header's declared boot RAM
-byte count in guest physical address order (skipping the `[3 GiB, 4 GiB)` PCI
-hole), followed in v2 by the plugged 2 MiB hotplug blocks in ascending
-`(slot, block)` order (leaving unplugged blocks in partially filled slots as
-untouched zero pages and empty slots unmapped). Machine state targets the same
-host and KVM environment.
+payload each), and (in v3) the `HotplugSnapshot` window base, `requested`
+target, and per-128 MiB-slot plugged-block bitmaps. The memory file contains
+the header's declared boot RAM byte count in guest physical address order
+(skipping the `[3 GiB, 4 GiB)` PCI hole), followed in v3 by the plugged 2 MiB
+hotplug blocks in ascending `(slot, block)` order (leaving unplugged blocks in
+partially filled slots as untouched zero pages and empty slots unmapped).
+Machine state targets the same host and KVM environment.
 
 ### Restoring a snapshot
 
@@ -828,6 +831,10 @@ restorable devices in the same slot order as `Vm::new` (legacy devices,
 kernel cmdline), maps and publishes any restored hotplug slots into
 `GuestMemoryView`, pauses the virtio workers, and restores all saved device
 states while paused (so virtqueues residing in hotplug memory pass validation).
+Each active `virtio-blk` slot validates its saved `block_id` and disk geometry
+so swapped slots are rejected; verifying that each supplied disk copy or qcow2
+overlay belongs to the same checkpoint is the snapshot caller's responsibility,
+since `boxlite-vmm` does not hash image contents on pause or restore.
 Image I/O, host VM creation, RAM registration, and device restoration errors are
 returned by the constructor.
 
@@ -992,10 +999,12 @@ through `ActivationContext`.
   `MmioInterrupt::save_state` and `restore_state`) persist and restore
   register, queue, interrupt, and active device state for devices declaring
   `SnapshotSupport::Stopped`. `restore_state` requires a cold reset
-  transport, validates all invariants and ready-queue guest memory before
-  mutating state, restores interrupt registers without pulsing the edge line,
-  and rolls back worker preparation, device state, and interrupt registers if
-  `prepare`, `device.restore_state`, or `start` fails.
+  transport, validates all invariants and (for active snapshots) ready-queue
+  guest memory before mutating state while preserving staged `QueueReady`
+  registers on inactive `FEATURES_OK` snapshots without validating ring memory,
+  restores interrupt registers without pulsing the edge line, and rolls back
+  worker preparation and interrupt registers (with best-effort device reset)
+  if `prepare`, `device.restore_state`, or `start` fails.
 
 ## Virtio workers
 
@@ -1009,11 +1018,11 @@ replace the shared one without changing the transport, the devices or `Vm`.
   one `virtio-worker` thread that starts at the first `start`. Every device's
   `on_event` runs there under the device lock. A synchronous request can block
   other devices; the common one-chain budget bounds work count, not duration.
-- **Generations.** Each slot is stopped, prepared, running, halted, stopping
-  or failed. `prepare` opens a generation and clears its kicks; `stop` and
-  `cancel_prepare` close it with its sources, and kicks and sources never
-  reach a later generation. `stop` waits up to 300 s for the event in flight
-  and never joins the thread.
+- **Generations.** Each slot is stopped, prepared, running, pausing, paused,
+  halted, stopping or failed. `prepare` opens a generation and clears its
+  kicks; `stop` and `cancel_prepare` close it with its sources, and kicks and
+  sources never reach a later generation. `stop` waits up to 300 s for the event
+  in flight and never joins the thread.
 - **Kicks.** `kick(index)` sets the queue's bit and wakes the poller only when
   the bit was clear. Each pass delivers one `QueueKick` per set bit, so kicks
   that arrive before their event runs coalesce, and one that arrives during
@@ -1181,17 +1190,19 @@ took, and then announces that slot on the kernel command line.
   flushing; otherwise it flushes the backend while keeping the activation and
   control doorbell intact. `save_state` requires an active device with no
   deferred chains and encodes `BlkSnapshot` (`format = "VBLK"`, `version = 1`,
-  bounded to 256 payload bytes) containing negotiated features, `DiskInfo`
-  (`capacity_sectors`, `read_only`, `discard_sector_alignment`), and the single
-  `QueueSnapshot`. `restore_state` validates the cold state, envelope, strict
-  `postcard` payload (no trailing bytes), feature/`event_idx`/`indirect`
-  consistency, host `DiskInfo` match, `next_avail == next_used`, and queue
-  state before calling `attach_active`; if registering the control doorbell
-  fails, any registered backend source is deregistered and the device stays
-  cold. Same-process pause/resume keeps the existing control doorbell
-  registered so `DiskSender::grow` requests queued before or during a pause
-  run on resume; cold restore registers a fresh control doorbell on the
-  restored device.
+  bounded to 512 payload bytes) containing `block_id`, negotiated features,
+  `DiskInfo` (`capacity_sectors`, `read_only`, `discard_sector_alignment`), and
+  the single `QueueSnapshot`. `restore_state` validates the cold state,
+  envelope, strict `postcard` payload (no trailing bytes), matching non-empty
+  `block_id`, feature/`event_idx`/`indirect` consistency, host `DiskInfo` match,
+  `next_avail == next_used`, and queue state before calling `attach_active`; if
+  registering the control doorbell fails, any registered backend source is
+  deregistered and the device stays cold. Same-process pause/resume keeps the
+  existing control doorbell registered so `DiskSender::grow` requests queued
+  before or during a pause run on resume; cold restore registers a fresh
+  control doorbell on the restored device. Verifying that the supplied disk
+  copy or qcow2 overlay matches the checkpoint's image contents is the snapshot
+  caller's responsibility.
 - **Known limits.** The imago backend runs on the shared worker thread, so
   a slow disk stalls every other virtio device while a request runs; a
   thread-pool or io_uring engine behind the same contract is a follow-up.
@@ -1363,29 +1374,75 @@ queue error cannot suppress notification of earlier published completions.
 
 Regular OPEN/CREATE return `DIRECT_IO`, not host `O_DIRECT`; entry/attribute
 timeouts are zero and writeback is not negotiated. Directory handles do not
-enable data caching. Linux boot tests check coordinated host rewrites through an
-open guest descriptor, reject shared mappings with ENODEV and read private mappings.
-
-Operations run under the host's existing authority, without changing credentials,
-capabilities or umask. CREATE/MKDIR/MKNOD/SYMLINK accept each uid/gid only when
-it is zero or matches the host; other identities get EPERM. SETATTR retains the
-source's host-authority semantics.
+enable data caching. INIT advertises `FUSE_DIRECT_IO_ALLOW_MMAP` and
+`FUSE_ALLOW_IDMAP` when the guest offers extended INIT flags. Shared and private
+mappings work: a `MAP_SHARED` write reaches the host on `msync`, `munmap` or
+kernel writeback, while `MAP_PRIVATE` writes remain copy-on-write private. A
+mapping sees later host rewrites only after a direct write in the same range
+invalidates its pages; a direct read flushes dirty mapped pages and
+keeps the mapping's cached pages. Linux boot tests check coordinated host
+rewrites through an open guest descriptor and read both mappings.
+Mapped writeback uses the requested file offset even when the guest originally
+opened the file with `O_APPEND`. Ordinary writes select atomic append from the
+current request's `O_APPEND` flag, including after guest `F_SETFL` changes.
+Each submitted descriptor prefix appends in one host operation; a short write
+returns its completed byte count. The original host handle stays open through
+permission changes, rename and unlink; writes do not reopen the file.
+If host policy denies clearing `O_APPEND` when opening a handle, ordinary
+append writes remain available, but nonempty positional and mapped writes
+fail with `EPERM` before consuming data. This limitation lasts until close,
+even if the host policy changes. An append-open target of `COPY_FILE_RANGE`
+returns `EBADF`.
+Operations retain host credentials and process umask. CREATE/MKDIR/MKNOD/SYMLINK
+accept each uid/gid only when it is zero or matches the host; other identities
+get EPERM. `FUSE_ALLOW_IDMAP` lets the guest agent's idmapped mounts present
+the export's host owner as the container user. CREATE/MKDIR and regular-file
+MKNOD preserve the host's inherited default ACL instead of restoring mode bits
+over it. Guest umask masking remains in effect; full POSIX ACL negotiation is
+not enabled.
+For writes flagged `FUSE_WRITE_KILL_SUIDGID`, as libkrun does, and for every
+writeback, the calling thread temporarily drops effective CAP_FSETID so the
+host kernel clears privileges during the write. The original capability is
+restored on success, failure and unwind; restoration failure terminates the
+process rather than reusing a thread with changed authority.
+The opt-in foreign-owner regression test runs as root, or requires subordinate
+UID/GID ranges and `newuidmap`/`newgidmap`. Run it with
+`make test:unit:vmm CARGOTEST_FILTER='parity_foreign_owned_setuid_write_without_fowner --ignored --nocapture'`.
+It checks both flagged and mapped-writeback writes with CAP_FSETID but without
+CAP_FOWNER, including unchanged ownership and capability restoration.
+SETATTR retains the source's host-authority semantics.
 Read-only enforcement also covers truncating opens and metadata changes.
-Raw parent lookup is refused for every export directory; nested listings omit
-host `..`, so an anchored directory moved outside an export cannot expose its
-new host parent. Symlink contents are resolved in the guest.
-FIFO/device/socket creation and data opens, credential switching, killpriv and
-creation security contexts are unsupported.
+Raw parent lookup is refused for every export directory. Nested directory
+streams include `..` after verifying that its host parent belongs to the same
+export. Failed verification omits that entry, preserving isolation when a host
+directory is moved outside the export. Symlink contents are resolved in the guest.
+MKNOD creates regular files, FIFOs and socket nodes with rdev 0, and those
+nodes accept metadata changes. Device nodes cannot be created; among device
+nodes the host already holds in an export, only rename whiteouts (character
+devices with device number 0:0) accept metadata changes. Data opens of special
+files, credential switching, OPEN/CREATE killpriv flags and creation security
+contexts are unsupported.
 
 FSYNC/FSYNCDIR finish the host sync before replying and propagate errors;
 FLUSH and RELEASE (including RELEASE_FLUSH) do not promise durability.
+SYNCFS runs syncfs(2) on every registered export root and any retired export
+still retained by live nodes or handles, keeping a persistent readable root
+descriptor per export so `errseq_t` writeback errors remain observable across
+calls. One guest syncfs costs one whole-filesystem sync per export and stalls
+the shared worker until they finish; an export root that cannot be opened for
+reading fails with its host error after the other exports were synced.
 FORGET/BATCH_FORGET/DESTROY use zero reply
 bytes but still complete the descriptor. Reset clears session state and objects
 after the caller has stopped callbacks; it keeps export roots and ID counters.
 
-Unsupported POLL/IOCTL requests return ENOSYS for Linux's standard opt-out;
-these do not claim a backend operation succeeded. Other unsupported operations,
-including SYNCFS, return EOPNOTSUPP rather than a kernel-cached success.
+Unhandled opcodes return ENOSYS for Linux's standard feature fallback, including
+STATX falling back to GETATTR without birth time. IOCTL returns EOPNOTSUPP, which
+the guest sees as ENOTSUP. RENAME2 passes NOREPLACE, EXCHANGE and WHITEOUT to the
+host, and EXCHANGE combines with no other flag; a WHITEOUT rename leaves a
+character device with rdev 0:0 under the old name. LSEEK hands negative SEEK_DATA
+and SEEK_HOLE offsets to the host. Host syscall ENOSYS errors from implemented
+operations remain translated to EOPNOTSUPP so one export cannot disable a
+feature for the entire connection.
 Implemented FSYNC/FSYNCDIR always perform host synchronization and propagate errors.
 
 `VmConfig::filesystem` optionally configures one aggregate device with a mount

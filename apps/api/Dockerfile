@@ -45,7 +45,7 @@ COPY apps/libs/ci-listener/ libs/ci-listener/
 COPY apps/libs/runner-api-client/ libs/runner-api-client/
 COPY apps/libs/api-client/ libs/api-client/
 COPY apps/libs/analytics-api-client/ libs/analytics-api-client/
-# Bundle the platform contracts and the downloadable hosted Apps document.
+# Bundle the contracts used by the platform API.
 COPY openapi/box.openapi.yaml openapi/admin.openapi.yaml openapi/apps.openapi.yaml ../openapi/
 COPY apps/libs/cloud-app-shared/ libs/cloud-app-shared/
 

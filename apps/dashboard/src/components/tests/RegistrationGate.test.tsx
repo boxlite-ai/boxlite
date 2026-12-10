@@ -12,10 +12,13 @@ import { ErrorBoundaryFallback } from '../ErrorBoundaryFallback'
 const api = vi.hoisted(() => ({ userApi: { getAuthenticatedUser: vi.fn() }, register: vi.fn() }))
 const widgetMount = vi.hoisted(() => vi.fn())
 const auth = vi.hoisted(() => ({ user: { profile: { sub: 'auth0|user' } } }))
+const config = vi.hoisted(() => ({ turnstileEnabled: true }))
 const businessMount = vi.fn()
 const businessUnmount = vi.fn()
 vi.mock('@/hooks/useApi', () => ({ useApi: () => api }))
-vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ turnstile: { sitekey: 'sitekey', action: 'signup' } }) }))
+vi.mock('@/hooks/useConfig', () => ({
+  useConfig: () => ({ turnstile: config.turnstileEnabled ? { sitekey: 'sitekey', action: 'signup' } : undefined }),
+}))
 vi.mock('react-oidc-context', () => ({ useAuth: () => auth }))
 vi.mock('../Turnstile', () => ({
   Turnstile: ({ onToken }: { onToken: (value: string | null) => void }) => {
@@ -32,7 +35,7 @@ function Business() {
     businessMount()
     return () => businessUnmount()
   }, [])
-  return <p>Business at {location.pathname + location.search}</p>
+  return <p>Business at {location.pathname + location.search + location.hash}</p>
 }
 
 const required = () => new RegistrationError('Complete registration to continue', 'registration_required')
@@ -44,6 +47,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.clearAllMocks()
   auth.user.profile.sub = 'auth0|user'
+  config.turnstileEnabled = true
   onlineManager.setOnline(true)
   api.register.mockReset()
   api.userApi.getAuthenticatedUser.mockReset().mockRejectedValue(required())
@@ -66,11 +70,11 @@ async function flush() {
     else await new Promise((resolve) => setTimeout(resolve, 0))
   })
 }
-async function render() {
+async function render(path = '/dashboard/boxes?template=python') {
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={['/dashboard/boxes?template=python']}>
+        <MemoryRouter initialEntries={[path]}>
           <ErrorBoundary FallbackComponent={ErrorBoundaryFallback}>
             <RegistrationGate key={auth.user.profile.sub}>
               <Business />
@@ -95,6 +99,78 @@ async function click(text: string) {
 }
 
 describe('RegistrationGate', () => {
+  it('checks an invited account before mounting business even without Turnstile', async () => {
+    config.turnstileEnabled = false
+    let resolve!: (value: typeof userResponse) => void
+    api.userApi.getAuthenticatedUser.mockReturnValue(
+      new Promise((done) => {
+        resolve = done
+      }),
+    )
+    await render('/dashboard/boxes?template=python&referral-code=7KMNP4XZQ2#details')
+
+    expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ headers: { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' } }),
+    )
+    expect(businessMount).not.toHaveBeenCalled()
+    await act(async () => resolve(userResponse))
+    await flush()
+    expect(businessMount).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).toContain('Business at /dashboard/boxes?template=python#details')
+    expect(api.register).not.toHaveBeenCalled()
+  })
+
+  it('keeps the referral for the Turnstile submission and clears it after confirmation', async () => {
+    api.register.mockResolvedValue(userResponse.data)
+    await render('/dashboard?referral-code=7KMNP4XZQ2')
+    expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ headers: { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' } }),
+    )
+    expect(businessMount).not.toHaveBeenCalled()
+    await click('Complete challenge')
+    api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
+    await click('Create account')
+
+    expect(api.register).toHaveBeenCalledExactlyOnceWith('token-1', '7KMNP4XZQ2')
+    expect(api.userApi.getAuthenticatedUser.mock.calls[1][0]).not.toHaveProperty('headers')
+    expect(businessMount).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).not.toContain('referral-code')
+  })
+
+  it('retries a temporary Commerce error with the same referral', async () => {
+    config.turnstileEnabled = false
+    api.userApi.getAuthenticatedUser
+      .mockRejectedValueOnce(new RegistrationError('Retry the lookup', 'referral_unavailable'))
+      .mockResolvedValueOnce(userResponse)
+    await render('/dashboard?referral-code=7KMNP4XZQ2')
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe('Retry the lookup')
+    expect(businessMount).not.toHaveBeenCalled()
+    await click('Try again')
+    expect(api.userApi.getAuthenticatedUser.mock.calls.map(([options]) => options.headers)).toEqual([
+      { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' },
+      { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' },
+    ])
+    expect(businessMount).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['bad-code', '7KMNP4XZQ2'])(
+    'waits for an explicit decision when a referral is rejected (%s)',
+    async (code) => {
+      config.turnstileEnabled = false
+      api.userApi.getAuthenticatedUser.mockRejectedValue(
+        new RegistrationError('Code not found', 'invalid_referral_code'),
+      )
+      await render(`/dashboard?referral-code=${code}`)
+
+      expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledTimes(code === 'bad-code' ? 0 : 1)
+      expect(businessMount).not.toHaveBeenCalled()
+      expect(document.body.textContent).toContain('Referral link is invalid')
+      await click('Continue without referral')
+      expect(businessMount).toHaveBeenCalledTimes(1)
+      expect(document.body.textContent).not.toContain('referral-code')
+    },
+  )
+
   it('waits for a fresh account check when cached user data is available offline', async () => {
     client.setQueryData(['users', 'registration', 'auth0|user'], userResponse.data)
     onlineManager.setOnline(false)
@@ -274,7 +350,7 @@ describe('RegistrationGate', () => {
       button('Create account').click()
     })
     expect(api.register).toHaveBeenCalledTimes(1)
-    expect(api.register).toHaveBeenCalledWith('token-1')
+    expect(api.register).toHaveBeenCalledWith('token-1', undefined)
     expect(button('Creating account…').disabled).toBe(true)
     api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
     await act(async () => complete(userResponse.data))

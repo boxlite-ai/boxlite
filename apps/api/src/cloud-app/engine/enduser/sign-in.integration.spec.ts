@@ -10,6 +10,8 @@ import type { Spec } from '../spec'
 
 const appOrigin = 'https://crm.example.test'
 const apiOrigin = 'https://api.example.test'
+const authBase = apiOrigin + '/api/apps/auth/'
+const githubCallback = authBase + 'callback/github'
 const describeDatabase = process.env.DB_HOST ? describe : describe.skip
 jest.setTimeout(90000)
 
@@ -29,7 +31,7 @@ describeDatabase('App end-user sign-in', () => {
       .toString()
     ctx = buildCtx(
       {
-        publicUrl: apiOrigin,
+        publicUrl: apiOrigin + '/api/internal/apps',
         managementUrl: apiOrigin,
         sessionSecret: 'test-session-secret',
         identityPrivateKey,
@@ -95,16 +97,21 @@ describeDatabase('App end-user sign-in', () => {
     const login = await visitor('/.boxlite/auth/login?provider=github&next=/app/issues')
     expect(login.status).toBe(302)
     const nonce = cookieFor(login, '__Host-bxl_login')
-    const start = await api.request(login.headers.get('location')!)
+    const startUrl = new URL(login.headers.get('location')!)
+    expect(startUrl.origin + startUrl.pathname).toBe(authBase + 'start')
+    const start = await api.request(startUrl)
     const target = new URL(start.headers.get('location')!)
     expect(target.origin + target.pathname).toBe('https://github.com/login/oauth/authorize')
-    expect(target.searchParams.get('redirect_uri')).toBe(apiOrigin + '/auth/callback/github')
-    const verifier = start.headers.getSetCookie()[0].split(';')[0]
+    expect(target.searchParams.get('redirect_uri')).toBe(githubCallback)
+    const cookie = start.headers.getSetCookie()[0]
+    expect(cookie.split('; ')).toContain('Path=/api/apps/auth/')
+    const verifier = cookie.split(';')[0]
     providerFetch.mockImplementation(async (input, init) => {
       switch (String(input)) {
         case 'https://github.com/login/oauth/access_token': {
           const body = new URLSearchParams(String(init.body))
           expect(body.get('code')).toBe('sample-code')
+          expect(body.get('redirect_uri')).toBe(githubCallback)
           expect(createHash('sha256').update(body.get('code_verifier')!).digest('base64url')).toBe(
             target.searchParams.get('code_challenge'),
           )
@@ -118,13 +125,15 @@ describeDatabase('App end-user sign-in', () => {
           throw new Error('Unexpected OAuth URL: ' + String(input))
       }
     })
-    const callback = await api.request(
-      apiOrigin +
-        '/auth/callback/github?' +
-        new URLSearchParams({ code: 'sample-code', state: target.searchParams.get('state')! }),
-      { headers: { cookie: verifier } },
-    )
+    const callbackUrl = new URL(target.searchParams.get('redirect_uri')!)
+    callbackUrl.search = new URLSearchParams({
+      code: 'sample-code',
+      state: target.searchParams.get('state')!,
+    }).toString()
+    const callback = await api.request(callbackUrl, { headers: { cookie: verifier } })
     expect(callback.status).toBe(302)
+    const expired = callback.headers.getSetCookie()[0].split('; ')
+    expect(expired).toEqual(expect.arrayContaining(['Path=/api/apps/auth/', 'Max-Age=0']))
     const handoff = callback.headers.get('location')!
     expect(new URL(handoff).origin).toBe(appOrigin)
     const complete = await site.request(handoff, { headers: { cookie: nonce } })
@@ -144,7 +153,7 @@ describeDatabase('App end-user sign-in', () => {
     const auth = '/envs/main/auth'
     expect(await (await manage(auth)).json()).toMatchObject({ enabled: true, users: 1 })
     expect(await (await manage(auth + '/redirect-uris')).json()).toContainEqual(
-      expect.objectContaining({ provider: 'github', status: 'ready' }),
+      expect.objectContaining({ provider: 'github', status: 'ready', redirect_uri: githubCallback }),
     )
     expect(await (await manage(auth + '/users?search=casey')).json()).toMatchObject([{ id: me.id, active_sessions: 1 }])
     expect(await (await manage(auth + '/users/export')).text()).toContain('casey@example.test,Casey,github')
@@ -275,7 +284,7 @@ describeDatabase('App end-user sign-in', () => {
     }
     const start = await api.request(location)
     const state = new URL(start.headers.get('location')!).searchParams.get('state')!
-    const callback = apiOrigin + '/auth/callback/github?state=' + state
+    const callback = githubCallback + '?state=' + state
     const verifier = start.headers.getSetCookie()[0].split(';')[0]
     expect((await api.request(callback + '&code=sample')).status).toBe(400)
     expect((await api.request(callback + '&error=access_denied', { headers: { cookie: verifier } })).status).toBe(400)
@@ -285,7 +294,7 @@ describeDatabase('App end-user sign-in', () => {
     expect(await failed.text()).toMatch(/GitHub sign-in failed/)
     expect(
       (
-        await api.request(apiOrigin + '/auth/callback/github', {
+        await api.request(githubCallback, {
           method: 'POST',
           body: new URLSearchParams({ state: 'expired', code: 'code' }),
         })
@@ -395,7 +404,7 @@ describeDatabase('App end-user sign-in', () => {
     expect(startUrl.searchParams.get('host')).toBe(verified)
     const start = await api.request(startUrl)
     const state = new URL(start.headers.get('location')!).searchParams.get('state')!
-    expect((await api.request(apiOrigin + '/auth/callback/github?error=cancelled&state=' + state)).status).toBe(400)
+    expect((await api.request(githubCallback + '?error=cancelled&state=' + state)).status).toBe(400)
     expect(check).toHaveBeenCalledWith(expect.objectContaining({ id: env.id }), verified)
   })
   it('shows only the configured sign-in methods and reports unavailable or disabled sign-in', async () => {

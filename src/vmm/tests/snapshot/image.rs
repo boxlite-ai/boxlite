@@ -42,7 +42,7 @@ mod linux {
     }
 
     #[test]
-    fn v1_header_and_packed_ram_skip_mmio_and_respect_chunk_boundaries() {
+    fn v2_header_and_packed_ram_skip_mmio_and_respect_chunk_boundaries() {
         let ranges = X86_LAYOUT.ranges(MMIO_HOLE_START + PAGE as u64).unwrap();
         assert_eq!(
             ranges,
@@ -84,7 +84,7 @@ mod linux {
         assert_eq!(memory_writer.writes, [MIB, PAGE, PAGE]);
         let (header, body) = state_writer.output.split_at(32);
         assert_eq!(&header[..8], b"BXLVMST1");
-        assert_eq!(&header[8..12], &1u32.to_le_bytes());
+        assert_eq!(&header[8..12], &2u32.to_le_bytes());
         assert_eq!(&header[12..16], &2u32.to_le_bytes());
         assert_eq!(&header[16..24], &((MIB + 2 * PAGE) as u64).to_le_bytes());
         assert_eq!(&header[24..32], &(machine.len() as u64).to_le_bytes());
@@ -113,7 +113,8 @@ mod linux {
         ));
         for (field, value) in [
             (0..1, &[0][..]), // magic
-            (8..9, &[3]),     // version
+            (8..9, &[1]),     // legacy v1 version rejected
+            (8..9, &[4]),     // unknown future version
             (12..13, &[0]),   // zero vCPUs
             (12..13, &[65]),
             (16..24, &0u64.to_le_bytes()), // RAM length
@@ -241,7 +242,7 @@ mod linux {
     }
 
     #[test]
-    fn v2_image_streams_only_plugged_hotplug_blocks() {
+    fn v3_image_streams_only_plugged_hotplug_blocks() {
         use crate::{
             hotplug::{BLOCK_SIZE, HotplugMemory, HotplugSnapshot, HotplugWindow},
             mock_vm::MockVm,
@@ -276,7 +277,7 @@ mod linux {
         let mut state = Vec::new();
         let mut memory = Vec::new();
         write_to(&mut state, &mut memory, 1, b"state", &ram, Some(&snap)).unwrap();
-        assert_eq!(&state[8..12], &2u32.to_le_bytes());
+        assert_eq!(&state[8..12], &3u32.to_le_bytes());
         assert_eq!(memory.len(), PAGE + 2 * BLOCK_SIZE as usize);
         assert_eq!(
             &memory[PAGE..PAGE + BLOCK_SIZE as usize],
@@ -287,7 +288,7 @@ mod linux {
             vec![0xbb; BLOCK_SIZE as usize].as_slice()
         );
 
-        // 0 plugged blocks writes 0 extra bytes even in v2.
+        // 0 plugged blocks writes 0 extra bytes even in v3.
         let empty_snap = HotplugSnapshot {
             base,
             requested: 0,
@@ -296,7 +297,7 @@ mod linux {
         let mut state0 = Vec::new();
         let mut mem0 = Vec::new();
         write_to(&mut state0, &mut mem0, 1, b"state", &ram, Some(&empty_snap)).unwrap();
-        assert_eq!(&state0[8..12], &2u32.to_le_bytes());
+        assert_eq!(&state0[8..12], &3u32.to_le_bytes());
         assert_eq!(mem0.len(), PAGE);
     }
 }

@@ -714,21 +714,33 @@ jobs:
     permissions:
       contents: read
       actions: read
+      deployments: read
+    outputs:
+      binding: ${{ steps.request.outputs.binding }}
+    env: &waiver-subject
+      TAG: ${{ inputs.tag }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      CANDIDATE: ${{ needs.dev.outputs.candidate_id }}
+      DIGEST: ${{ needs.dev.outputs.candidate_digest }}
+      PINS: ${{ needs.dev.outputs.registry_digests }}
+      FAILURE_JOB_ID: ${{ needs.dev.outputs.failure_job_id }}
+      EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
+      DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Bind this attempt and freeze prior waiver reviews
+        id: request
+        run: node apps/infra/scripts/release-e2e-override.mjs request
       - name: Notify release reviewers of failed tests
         continue-on-error: true
         env:
-          TAG: ${{ inputs.tag }}
-          EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
-          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: node apps/infra/scripts/release-pipeline.mjs override-request
 
   e2e-override:
-    name: Review failed dev E2E
+    name: Review failed dev E2E · ${{ inputs.tag }} · attempt ${{ github.run_attempt }}
     needs: [resolve, dev, request-e2e-override]
     if: github.ref == 'refs/heads/main' && needs.request-e2e-override.result == 'success'
     environment: release-e2e-override
@@ -736,6 +748,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      deployments: read
+    env: *waiver-subject
     outputs:
       attempt: ${{ steps.grant.outputs.attempt }}
     steps:
@@ -749,13 +763,7 @@ jobs:
           path: e2e-evidence
       - name: Verify the failed candidate and record its review
         env:
-          TAG: ${{ inputs.tag }}
-          SHA: ${{ needs.resolve.outputs.sha }}
-          CANDIDATE: ${{ needs.dev.outputs.candidate_id }}
-          DIGEST: ${{ needs.dev.outputs.candidate_digest }}
-          PINS: ${{ needs.dev.outputs.registry_digests }}
-          EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
-          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+          WAIVER_REQUEST: ${{ needs.request-e2e-override.outputs.binding }}
         run: node apps/infra/scripts/release-e2e-override.mjs
       - uses: actions/upload-artifact@v4
         with:

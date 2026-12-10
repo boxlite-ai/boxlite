@@ -7,11 +7,20 @@ import { Check, ChevronRight, Copy, MoreHorizontal, Search } from '@/components/
 import { Button } from '@/components/ui/button'
 import { ResourceSectionHeading } from '@/components/ResourceLayout'
 import { Spinner } from '@/components/ui/spinner'
+import { BOXLITE_APPLET_AGENT_GUIDE_URL } from '@/constants/ExternalLinks'
 import { cn } from '@/lib/utils'
 import { useAppsScope } from '@/lib/apps/client'
 import { forwardRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 
 export { Panel } from '@/components/ascii'
+
+export function AppletAgentGuideLink() {
+  return (
+    <a href={BOXLITE_APPLET_AGENT_GUIDE_URL} target="_blank" rel="noreferrer" className="resource-guide-link">
+      Applet agent guide
+    </a>
+  )
+}
 
 /** App sections share the same heading hierarchy as other Console resources. */
 export function SectionTitle({ title, count, right }: { title: string; count?: ReactNode; right?: ReactNode }) {

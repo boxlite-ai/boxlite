@@ -120,6 +120,10 @@ const ALARM_FLAG: u8 = 0x20;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
+/// Bounds of guest RTC seconds representable by `guest_time_nanos().div_euclid(NANOS_PER_SECOND)`.
+const MIN_GUEST_SECOND: i64 = i64::MIN.div_euclid(NANOS_PER_SECOND);
+const MAX_GUEST_SECOND: i64 = i64::MAX.div_euclid(NANOS_PER_SECOND);
+const MAX_ARMED_TARGET_SECOND: i64 = MAX_GUEST_SECOND + SECONDS_PER_DAY;
 /// Resample an armed alarm within one RTC tick after the host clock jumps.
 const ALARM_RECHECK: Duration = Duration::from_secs(1);
 /// The Gregorian calendar repeats every 400 years, an era of this many days.
@@ -512,6 +516,25 @@ impl BusDevice for CmosRtc {
         if armed_pair.is_some() != (clock_running && alarm_fields.is_some()) {
             return Err(invalid("CMOS armed state does not match registers"));
         }
+        if let Some((target_second, observed_second)) = armed_pair {
+            if !(MIN_GUEST_SECOND..=MAX_GUEST_SECOND).contains(&observed_second) {
+                return Err(invalid("CMOS armed observed_second out of range"));
+            }
+            if !(MIN_GUEST_SECOND + 1..=MAX_ARMED_TARGET_SECOND).contains(&target_second) {
+                return Err(invalid("CMOS armed target_second out of range"));
+            }
+            let delta = target_second - observed_second;
+            if delta > SECONDS_PER_DAY {
+                return Err(invalid(
+                    "CMOS armed target_second exceeds one day ahead of observed_second",
+                ));
+            }
+            if !snap.matched && delta <= 0 {
+                return Err(invalid(
+                    "unmatched CMOS armed target_second must be after observed_second",
+                ));
+            }
+        }
 
         let armed =
             armed_pair
@@ -594,7 +617,7 @@ impl Armed {
     fn after(fields: AlarmFields, current_second: i64) -> Self {
         let ahead = fields.seconds_to_next_match(current_second.rem_euclid(SECONDS_PER_DAY));
         Self {
-            target_second: current_second + ahead,
+            target_second: current_second.saturating_add(ahead),
             observed_second: current_second,
             fields,
         }
@@ -689,9 +712,12 @@ impl Alarm {
             }
 
             let armed = state.armed.as_ref().expect("alarm is armed");
-            let seconds = armed.target_second - now.div_euclid(NANOS_PER_SECOND);
-            let remaining = Duration::from_secs(seconds as u64)
-                - Duration::from_nanos(now.rem_euclid(NANOS_PER_SECOND) as u64);
+            let seconds = armed
+                .target_second
+                .saturating_sub(now.div_euclid(NANOS_PER_SECOND))
+                .max(0) as u64;
+            let remaining = Duration::from_secs(seconds)
+                .saturating_sub(Duration::from_nanos(now.rem_euclid(NANOS_PER_SECOND) as u64));
             state = self
                 .changed
                 .wait_timeout(state, remaining.min(ALARM_RECHECK))

@@ -1813,7 +1813,7 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
     ));
 }
 
-fn build_virtio_mem_v2_snapshot(
+fn build_virtio_mem_v3_snapshot(
     hotplug_base: u64,
     queue_in_hotplug: bool,
     active: bool,
@@ -1985,10 +1985,10 @@ fn virtio_mem_restore_validates_memory_len_and_unmaps_on_chipset_failure() {
         snapshot::restore::{from_readers, from_readers_with_devices},
     };
 
-    let (state, memory) = build_virtio_mem_v2_snapshot(1 << 32, true, true, false);
+    let (state, memory) = build_virtio_mem_v3_snapshot(1 << 32, true, true, false);
     let cfg = RestoreConfig::default();
 
-    // Device-less restore rejects hotplug v2 snapshots before prepare/allocation.
+    // Device-less restore rejects hotplug v3 snapshots before prepare/allocation.
     let err = from_readers::<MockVm, fn() -> boxlite_hypervisor::Result<MockVm>>(
         &mut state.as_slice(),
         &mut memory.as_slice(),
@@ -2034,7 +2034,7 @@ fn virtio_mem_restore_validates_memory_len_and_unmaps_on_chipset_failure() {
     assert_eq!(maps, 2); // 1 boot RAM + 1 hotplug slot
     assert_eq!(unmaps, 2);
 
-    // Non-file stream (memory_len: None) rejects v2 truncation and trailing bytes.
+    // Non-file stream (memory_len: None) rejects v3 truncation and trailing bytes.
     let (trunc_backend, _) = backend(Failure::None);
     let err = from_readers_with_devices(
         &mut state.as_slice(),
@@ -2074,7 +2074,7 @@ fn virtio_mem_restore_supports_queues_in_hotplug_memory_and_gates_controls() {
     }
 
     // 1. Inactive virtio-mem snapshot round-trips cleanly and keeps controls inactive.
-    let (inactive_state, inactive_mem) = build_virtio_mem_v2_snapshot(1 << 32, false, false, true);
+    let (inactive_state, inactive_mem) = build_virtio_mem_v3_snapshot(1 << 32, false, false, true);
     let (inactive_backend, _inactive_obs) = backend(Failure::None);
     let mut restored_inactive = from_readers_with_devices(
         &mut inactive_state.as_slice(),
@@ -2109,7 +2109,7 @@ fn virtio_mem_restore_supports_queues_in_hotplug_memory_and_gates_controls() {
     assert_eq!(runner.join().unwrap().unwrap(), VmExit::StopRequested);
 
     // 2. Active virtio-mem whose virtqueue resides inside hotplug RAM (1 << 32).
-    let (active_state, active_mem) = build_virtio_mem_v2_snapshot(1 << 32, true, true, true);
+    let (active_state, active_mem) = build_virtio_mem_v3_snapshot(1 << 32, true, true, true);
     let (active_backend, _active_obs) = backend(Failure::None);
     let mut restored_active = from_readers_with_devices(
         &mut active_state.as_slice(),

@@ -31,6 +31,12 @@
  * one with it would take every box running on it.
  */
 
+import { randomUUID } from 'node:crypto'
+import {
+  checkSecretFetchEnrollment,
+  ENROLLED_RUNNER_POLICY,
+  SECRET_FETCH_INSTANCE_ID,
+} from '../../runner-enrollment.ts'
 import type { Placement } from '../../network.ts'
 import type { RunnerProvider, RunnerRequest, Runners } from '../../runners.ts'
 import { RUNNER_PORT, RUNNER_TOKEN_VARIABLE, runnerDataDiskNameFor, runnerPolicyBatches } from '../../runners.ts'
@@ -42,6 +48,7 @@ import {
   registrationPayload,
 } from '../../runner-registration.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
+import { thpDeployment } from '../../runner-thp.ts'
 import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
 import { splitSecretRef } from './secret-env.ts'
 import { volumeConditionFor } from './storage.ts'
@@ -162,8 +169,11 @@ export const runnerLabelValue = (controlPlaneRunnerName: string): string =>
  * boot the service account's grants may not have propagated, and a host that
  * gave up would run without the credentials it needs rather than not run.
  */
-const startWrapper = (secrets: { name: string; secret: string; version: string }[]): BootPlatform['startWrapper'] =>
-  secrets.length === 0
+const startWrapper = (
+  secrets: { name: string; secret: string; version: string }[],
+  requireEnrollment: boolean,
+): BootPlatform['startWrapper'] =>
+  secrets.length === 0 && !requireEnrollment
     ? null
     : {
         path: '/usr/local/bin/boxlite-runner-start.sh',
@@ -173,6 +183,7 @@ cat > /usr/local/bin/boxlite-runner-start.sh << 'STARTWRAP'
 # Re-fetch every secret on each start, so a rotation needs a restart rather
 # than a redeploy. Fail-closed: a host that cannot read one does not start.
 set -o pipefail
+${requireEnrollment ? checkSecretFetchEnrollment : ''}
 fetch() {
   local name="$1" secret="$2" version="$3" value=""
   for attempt in 1 2 3 4 5; do
@@ -207,10 +218,34 @@ chmod +x /usr/local/bin/boxlite-runner-start.sh
  */
 const VOLUME_BACKEND = 'gcs'
 
+/** Only `"1"` enables `KRUN_USE_THP` in `bwrap.rs`; keep step ordering consistent with runtime opt-in. */
+const isThpOptInEnabled = (raw?: string): boolean => {
+  if (raw === undefined || raw === '') return false
+  if (typeof raw !== 'string') {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  const value = (parsed as Record<string, unknown>).KRUN_USE_THP
+  if (value !== undefined && typeof value !== 'string') {
+    throw new Error('BOXLITE_RUNNER_ENV requires valid environment names and single-line string values')
+  }
+  return value === '1'
+}
+
 export const gcpRunnerProvider =
   ({
     project,
-    zone,
+    zone: stageZone,
+    runnerZones,
+    legacyFleetZone,
     placement,
     artifactsBucket,
     volumePrefix,
@@ -221,6 +256,8 @@ export const gcpRunnerProvider =
     project: string
     /** A zone. An instance is zonal even where its subnet is not. */
     zone: string
+    runnerZones?: ReadonlyMap<string, string>
+    legacyFleetZone?: string
     placement: Extract<Placement, { cloud: 'gcp' }>
     /** Where a build-mode binary is staged. Read-only, and only under `runner/`. */
     artifactsBucket: string
@@ -239,6 +276,7 @@ export const gcpRunnerProvider =
         'GCP runner labels must be unique; DEFAULT_RUNNER_NAME overlaps another runner after normalization',
       )
     }
+    const thp = thpDeployment()
     const platform: BootPlatform = {
       // Google's metadata server. `Metadata-Flavor` is what distinguishes a
       // real request from a browser that wandered onto the address.
@@ -246,8 +284,8 @@ export const gcpRunnerProvider =
       installVolumeMount: `# gcsfuse, which is what mounts a box volume here.
 curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
 echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt gcsfuse-noble main" > /etc/apt/sources.list.d/gcsfuse.list
-apt-get update
-apt-get install -y gcsfuse`,
+apt_with_lock_retry update
+apt_with_lock_retry install -y gcsfuse`,
       /*
        * What `scripts/deploy/gcp/setup-kvm.sh` does, made part of the boot.
        *
@@ -267,6 +305,7 @@ udevadm control --reload-rules
 udevadm trigger --name-match=kvm || true`,
       // Box state on a disk of its own: see `renderDataDiskMount`.
       prepareHome: PREPARE_HOME,
+      prepareThp: thp.install,
       startWrapper: null,
       unitEnvironment: {
         /*
@@ -299,16 +338,8 @@ udevadm trigger --name-match=kvm || true`,
          * grants below are for.
          */
         VOLUME_STORAGE_BACKEND: VOLUME_BACKEND,
-        /*
-         * The identity of the disks the control plane grows online, written at
-         * boot beside the rest of the unit environment. The stage-level pair
-         * travels here; the per-host disk name joins in the instance loop
-         * below, because only the instance knows which host it is. The OS
-         * policy below converges the same three onto the hosts whose boot
-         * script predates them.
-         */
+        // Each host's disk name and zone are set when rendering its boot script.
         GCP_PROJECT_ID: project,
-        GCP_ZONE: zone,
       },
     }
 
@@ -422,9 +453,11 @@ udevadm trigger --name-match=kvm || true`,
       })
     }
 
-    const assignments = request.fleet
+    const assignments = request.fleet.map(assignment => ({
+      ...assignment, zone: runnerZones?.get(assignment.slot.resourceName) ?? stageZone,
+    }))
 
-    const instances = assignments.map(({ slot, token }) => {
+    const instances = assignments.map(({ slot, token, zone }) => {
       const userData = $resolve([
         request.apiUrl,
         request.otlpUrl,
@@ -445,6 +478,7 @@ udevadm trigger --name-match=kvm || true`,
         return renderRunnerBoot({
           apiUrl: apiUrl as string,
           otlpUrl: otlpUrl as string,
+          reservedEnvironment: request.deploySecretFetch ? ['SECRET_SERVER_URL', SECRET_FETCH_INSTANCE_ID] : [],
           // Plain strings: the binary comes from the checkout, not from another
           // resource, so there is nothing here to resolve.
           binary: request.binary,
@@ -473,7 +507,11 @@ udevadm trigger --name-match=kvm || true`,
             // store delivered. Every host but the first has its own.
             [RUNNER_TOKEN_VARIABLE]: hostToken as string,
           },
-          platform: { ...platform, startWrapper: startWrapper(secrets) },
+          platform: {
+            ...platform,
+            unitEnvironment: { ...platform.unitEnvironment, GCP_ZONE: zone },
+            startWrapper: startWrapper(secrets, Boolean(request.deploySecretFetch)),
+          },
         })
       })
 
@@ -589,141 +627,6 @@ udevadm trigger --name-match=kvm || true`,
     })
 
     /*
-     * How a new binary reaches the hosts above, which the boot script cannot.
-     *
-     * `metadataStartupScript` is fixed at create and the instance
-     * is protected, so a deploy that changes the binary changes nothing on a
-     * host that already exists — "at boot" means "never" here.
-     *
-     * Declared as a desired state rather than pushed as a command: the OS
-     * Config agent on each host evaluates `validate` and runs `enforce` only
-     * when it answers 101. What that buys is the permission: an assignment is
-     * project IAM (`osconfig.osPolicyAssignmentAdmin`), where the tunnelled ssh
-     * it replaces needed OS Login — a POSIX identity granted per person, which
-     * an account outside the instance's organization cannot be given at all.
-     *
-     * Observe one canary before the parallel fleet; allow time for convergence.
-     */
-    // Both addresses are Outputs, so the rendered pair is one too — and each
-    // field has to be unwrapped on its own before it can be handed to a script
-    // slot. Resolved together and not cast, for the reason the boot script above
-    // records: an unresolved Output renders as Pulumi's `[toString]` refusal
-    // text, and this one would converge the whole fleet onto it.
-    const unitEnvPolicy = $resolve([
-      request.apiUrl,
-      request.otlpUrl,
-      request.registryProxyHost ?? '',
-      request.environment.BOXLITE_RUNNER_ENV ?? '',
-    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv]) =>
-      renderUnitEnvironmentPolicyScripts({
-        apiUrl: apiUrl as string,
-        otlpUrl: otlpUrl as string,
-        volumeBackend: VOLUME_BACKEND,
-        registryProxyHost: (proxyHost as string) || null,
-        runnerEnv: runnerEnv as string,
-        // The disks the control plane grows online are named here and
-        // nowhere else: the policy derives each host's from the same
-        // function the disk resource below creates under, so a grant or a
-        // report spelling the name a second time cannot drift from it.
-        dataDiskIdentity: {
-          app: $app.name,
-          stage: $app.stage,
-          project,
-          zone,
-          hosts: assignments.map(({ slot }) => slot.nameTag),
-        },
-      }),
-    )
-    const unitEnvScripts = {
-      validate: unitEnvPolicy.apply((rendered: { validate: string }) => rendered.validate),
-      enforce: unitEnvPolicy.apply((rendered: { enforce: string }) => rendered.enforce),
-    }
-    const scripts = renderPolicyScripts({
-      identity: request.binary.identity,
-      binary: request.binary,
-      port: RUNNER_PORT,
-    })
-    let previousBatch: any
-    for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
-      previousBatch = new gcp.osconfig.OsPolicyAssignment(
-        batch.resourceName,
-        {
-          name: batch.name,
-          project,
-          // Zonal, like the hosts it selects.
-          location: zone,
-          description: `BoxLite runner binary ${request.binary.identity}`,
-          instanceFilter: {
-            // AND stage and runner within each entry; entries themselves are ORed.
-            // Dev and stage may share a project and logical runner names.
-            inclusionLabels: batch.hosts.map(({ slot }) => ({
-              labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
-            })),
-          },
-          osPolicies: [
-            {
-              id: 'runner-binary',
-              mode: 'ENFORCEMENT',
-              resourceGroups: [
-                {
-                  resources: [
-                    {
-                      id: 'swap-binary',
-                      exec: {
-                        validate: { interpreter: 'NONE', script: scripts.validate },
-                        enforce: { interpreter: 'NONE', script: scripts.enforce },
-                      },
-                    },
-                  ],
-                },
-              ],
-            },
-            {
-              id: 'runner-nfs-client',
-              mode: 'ENFORCEMENT',
-              resourceGroups: [
-                {
-                  resources: [
-                    {
-                      id: 'install-nfs-common',
-                      pkg: { desiredState: 'INSTALLED', apt: { name: 'nfs-common' } },
-                    },
-                  ],
-                },
-              ],
-            },
-            // The binary and environment policies can restart the runner; the NFS package
-            // is independent so a current binary cannot skip installation on an older host.
-            {
-              id: 'runner-unit-env',
-              mode: 'ENFORCEMENT',
-              resourceGroups: [
-                {
-                  resources: [
-                    {
-                      id: 'converge-unit-environment',
-                      exec: {
-                        validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
-                        enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
-                      },
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-          rollout: batch.rollout,
-          skipAwaitRollout: false,
-        },
-        {
-          // Scoped updates skip the VM resources, so artifact access is also a direct prerequisite.
-          dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
-          customTimeouts: { create: '40m', update: '40m' },
-        },
-      )
-    }
-
-    /*
      * The rows the API will not seed.
      *
      * Only when there are any: a single-host fleet is complete the moment the
@@ -733,11 +636,12 @@ udevadm trigger --name-match=kvm || true`,
      * inputs that change the answer.
      */
     const extras = extraRunnersOf(assignments)
+    const registered = [...instances, ...dependsOn]
     if (extras.length > 0) {
       const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
         registrationPayload({ runners: extras, tokens: tokens as string[] }),
       )
-      new command.local.Command(
+      const registration = new command.local.Command(
         'RegisterExtraRunners',
         {
           // A local command runs from the engine's own cwd, so the directory
@@ -747,6 +651,7 @@ udevadm trigger --name-match=kvm || true`,
           create: REGISTER_RUNNERS_COMMAND,
           update: REGISTER_RUNNERS_COMMAND,
           environment: {
+            REGISTRATION_CLOUD: 'gcp',
             API_URL: request.apiUrl,
             // Sealed in state rather than handed over plain. `local.Command`
             // marks nothing on this resource secret, so an admin-scoped
@@ -767,6 +672,206 @@ udevadm trigger --name-match=kvm || true`,
         // After the hosts exist and after the API answers: the script waits on
         // /api/health, but a row created before its host is a row nothing holds.
         { dependsOn: [...instances, ...dependsOn] },
+      )
+      registered.push(registration)
+    }
+
+    let fetchUrl = request.environment.SECRET_SERVER_URL
+    let enrolledIds: $util.Output<string[]> | undefined
+    if (request.deploySecretFetch) {
+      // Full apply reads both live identities: a same-name VM or its API row may have been replaced.
+      // A managed command keeps API calls out of previews and untargeted component updates.
+      const lookup = 'node scripts/resolve-gcp-runner-registry.mjs'
+      const identities = assignments.map(({ slot, token, zone }) => ({
+        zone,
+        name: slot.controlPlaneRunnerName,
+        token,
+        vmName: slot.nameTag,
+      }))
+      const registry = new command.local.Command(
+        'SecretServerRunnerRegistry',
+        {
+          dir: registrationDir(),
+          create: lookup,
+          update: lookup,
+          triggers: [randomUUID()],
+          logging: 'none',
+          addPreviousOutputInEnv: false,
+          environment: { API_URL: request.apiUrl, GCP_PROJECT: project, GCP_ZONE: stageZone },
+          stdin: $util.secret($jsonStringify(identities)),
+        },
+        { dependsOn: registered },
+      )
+      const fetch = request.deploySecretFetch(registry.stdout)
+      fetchUrl = fetch.url
+      enrolledIds = fetch.enrolledInstanceIds
+    }
+
+    /*
+     * How a new binary reaches the hosts above, which the boot script cannot.
+     *
+     * `metadataStartupScript` is fixed at create and the instance
+     * is protected, so a deploy that changes the binary changes nothing on a
+     * host that already exists — "at boot" means "never" here.
+     *
+     * Declared as a desired state rather than pushed as a command: the OS
+     * Config agent on each host evaluates `validate` and runs `enforce` only
+     * when it answers 101. What that buys is the permission: an assignment is
+     * project IAM (`osconfig.osPolicyAssignmentAdmin`), where the tunnelled ssh
+     * it replaces needed OS Login — a POSIX identity granted per person, which
+     * an account outside the instance's organization cannot be given at all.
+     *
+     * Observe one canary before the parallel fleet; allow time for convergence.
+     */
+    // Both addresses are Outputs, so the rendered pair is one too — and each
+    // field has to be unwrapped on its own before it can be handed to a script
+    // slot. Resolved together and not cast, for the reason the boot script above
+    // records: an unresolved Output renders as Pulumi's `[toString]` refusal
+    // text, and this one would converge the whole fleet onto it.
+    const environmentFor = (zone: string, hosts: string[]) => {
+      const unitEnvPolicy = $resolve([
+        request.apiUrl,
+        request.otlpUrl,
+        request.registryProxyHost ?? '',
+        request.environment.BOXLITE_RUNNER_ENV ?? '',
+        fetchUrl ?? null,
+        enrolledIds ?? null,
+      ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl, secretFetchInstanceIds]) =>
+        renderUnitEnvironmentPolicyScripts({
+          apiUrl: apiUrl as string,
+          otlpUrl: otlpUrl as string,
+          volumeBackend: VOLUME_BACKEND,
+          registryProxyHost: (proxyHost as string) || null,
+          runnerEnv: runnerEnv as string,
+          secretServerUrl,
+          secretFetchInstanceIds,
+          // The disks the control plane grows online are named here and
+          // nowhere else: the policy derives each host's from the same
+          // function the disk resource below creates under, so a grant or a
+          // report spelling the name a second time cannot drift from it.
+          dataDiskIdentity: {
+            app: $app.name,
+            stage: $app.stage,
+            project,
+            zone,
+            hosts,
+          },
+        }),
+      )
+      const unitEnvScripts = {
+        validate: unitEnvPolicy.apply((rendered: { validate: string }) => rendered.validate),
+        enforce: unitEnvPolicy.apply((rendered: { enforce: string }) => rendered.enforce),
+      }
+      return {
+        id: 'converge-unit-environment',
+        exec: {
+          validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
+          enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
+        },
+      }
+    }
+    const scripts = renderPolicyScripts({
+      identity: request.binary.identity,
+      binary: request.binary,
+      port: RUNNER_PORT,
+      requireServingVersion: Boolean(request.deploySecretFetch),
+    })
+    const thpStep = {
+      id: 'configure-thp',
+      exec: {
+        validate: { interpreter: 'NONE', script: thp.policyScripts.validate },
+        enforce: { interpreter: 'NONE', script: thp.policyScripts.enforce },
+      },
+    }
+    const swapBinaryStep = {
+      id: 'swap-binary',
+      exec: {
+        validate: { interpreter: 'NONE', script: scripts.validate },
+        enforce: { interpreter: 'NONE', script: scripts.enforce },
+      },
+    }
+    const thpOptIn = $resolve([request.environment.BOXLITE_RUNNER_ENV ?? '']).apply(([runnerEnv]) =>
+      isThpOptInEnabled(runnerEnv as string | undefined),
+    )
+    // Gate KRUN_USE_THP=1 activation on host THP convergence. When disabled,
+    // opt-out, unrelated environment updates, and enrolled swap-binary complete
+    // before configure-thp on the current host, while a configure-thp failure
+    // still leaves that policy non-compliant: runner:update polls canary
+    // compliance for 900s and stops before the fleet assignment until repaired,
+    // whereas mdeploy only awaits the canary assignment rollout LRO.
+    const resourcesByZone = new Map(Array.from(new Set(assignments.map(host => host.zone)), zone => {
+      const hosts = assignments.filter(host => host.zone === zone).map(({ slot }) => slot.nameTag)
+      const environmentStep = environmentFor(zone, hosts)
+      const enrolledResources = thpOptIn.apply((optIn: boolean) =>
+        optIn ? [thpStep, environmentStep, swapBinaryStep] : [environmentStep, swapBinaryStep, thpStep],
+      )
+      const unitEnvResources = thpOptIn.apply((optIn: boolean) =>
+        optIn ? [thpStep, environmentStep] : [environmentStep, thpStep],
+      )
+      return [zone, { enrolledResources, unitEnvResources }] as const
+    }))
+    let previousBatch: any
+    for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
+      const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
+      previousBatch = new gcp.osconfig.OsPolicyAssignment(
+        batch.resourceName,
+        {
+          name: batch.name,
+          project,
+          // Zonal, like the hosts it selects.
+          location: batch.zone,
+          description: `BoxLite runner binary ${request.binary.identity}`,
+          instanceFilter: {
+            // AND stage and runner within each entry; entries themselves are ORed.
+            // Dev and stage may share a project and logical runner names.
+            inclusionLabels: batch.hosts.map(({ slot }) => ({
+              labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
+            })),
+          },
+          osPolicies: [
+            {
+              id: request.deploySecretFetch ? ENROLLED_RUNNER_POLICY : 'runner-binary',
+              mode: 'ENFORCEMENT',
+              resourceGroups: [
+                {
+                  // OS Config applies resources within a group in order.
+                  resources: request.deploySecretFetch ? enrolledResources : [swapBinaryStep],
+                },
+              ],
+            },
+            {
+              id: 'runner-nfs-client',
+              mode: 'ENFORCEMENT',
+              resourceGroups: [
+                {
+                  resources: [
+                    {
+                      id: 'install-nfs-common',
+                      pkg: { desiredState: 'INSTALLED', apt: { name: 'nfs-common' } },
+                    },
+                  ],
+                },
+              ],
+            },
+            ...(request.deploySecretFetch
+              ? []
+              : [
+                  {
+                    id: 'runner-unit-env',
+                    mode: 'ENFORCEMENT',
+                    resourceGroups: [{ resources: unitEnvResources }],
+                  },
+                ]),
+          ],
+          rollout: batch.rollout,
+          skipAwaitRollout: false,
+        },
+        {
+          aliases: batch.zone === legacyFleetZone && batch.resourceName !== 'RunnerBinary' ? [{ name: 'RunnerBinaryFleet' }] : [],
+          // Scoped updates skip the VM resources, so artifact access is also a direct prerequisite.
+          dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
+          customTimeouts: { create: '40m', update: '40m' },
+        },
       )
     }
 

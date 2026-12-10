@@ -42,7 +42,9 @@ coverage\:lcov:
 
 coverage\:cli:
 	@bash "$(SCRIPT_DIR)/test/with-cli-binary.sh" --coverage \
-		cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) -p boxlite-cli --bins --test auth --test ssh_cloud --test custom_kernel_rc --test checkpoint $(NEXTEST_FILTER) -- --skip ::vm_install::
+		cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) -p boxlite-cli --bins \
+		--test auth --test ssh_cloud --test custom_kernel_rc --test checkpoint --test api --test app_manage --test app_workload \
+		$(NEXTEST_FILTER) -- --skip ::vm_install::
 
 coverage\:runtime:
 	@cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) \

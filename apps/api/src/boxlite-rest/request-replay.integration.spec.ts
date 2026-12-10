@@ -3,6 +3,9 @@
  * Copyright 2026 BoxLite AI
  * SPDX-License-Identifier: AGPL-3.0
  */
+import { billingAdmission } from '../box/services/billing-admission'
+import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
+import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { request as httpRequest } from 'node:http'
@@ -19,6 +22,7 @@ import {
   Post,
   Res,
   UseInterceptors,
+  UseGuards,
   UsePipes,
 } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
@@ -99,8 +103,9 @@ class ProbeController {
 }
 
 @Controller('v1/boxes')
-class VolumeWriteController {
+class BoxCreateController {
   @Post()
+  @UseGuards(BoxVolumeAttachmentGuard, BillingAdmissionGuard)
   create() {
     return { id: ++effects }
   }
@@ -127,7 +132,7 @@ integration('Replay HTTP contract with shared Redis', () => {
     await redis.ping()
     for (let i = 0; i < 2; i++) {
       const module = await Test.createTestingModule({
-        controllers: [ProbeController, VolumeWriteController],
+        controllers: [ProbeController, BoxCreateController],
         providers: [
           AuditInterceptor,
           BoxRequestReplayService,
@@ -194,6 +199,33 @@ integration('Replay HTTP contract with shared Redis', () => {
     } while (Date.now() < deadline)
     throw new Error('Response persistence did not complete')
   }
+
+  it('retries the same creation key once after credit recovers and checks admission on replay', async () => {
+    const key = randomUUID()
+    const before = effects
+    try {
+      billingAdmission.replace([org])
+      const denied = await send(key, 'boxes')
+      expect(denied.status).toBe(403)
+      expect(JSON.parse(denied.text)).toMatchObject({
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+        path: '/api/v1/boxes',
+      })
+      expect(effects).toBe(before)
+      billingAdmission.replace([])
+      const created = await send(key, 'boxes', {}, 1)
+      expect(created.status).toBe(201)
+      await completed(key)
+      billingAdmission.replace([org])
+      expect((await send(key, 'boxes')).status).toBe(403)
+      billingAdmission.replace([])
+      expect((await send(key, 'boxes')).text).toBe(created.text)
+      expect(effects).toBe(before + 1)
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
 
   it('replays canonical input across aliases and rejects changed input without another effect', async () => {
     const key = randomUUID()

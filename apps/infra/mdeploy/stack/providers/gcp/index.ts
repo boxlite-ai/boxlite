@@ -35,6 +35,7 @@ import { gcpRegistryCredentialStoreProvider } from './registry-credentials.ts'
 import { gcpRegistryProxyProvider } from './registry-proxy.ts'
 import { gcpRunnerProvider } from './runners.ts'
 import { gcpStorageProvider } from './storage.ts'
+import { deploySecretServer, type SecretServerSettings } from './secret-server.ts'
 
 const onGcp = <T extends { cloud: string }>(value: T, what: string): Extract<T, { cloud: 'gcp' }> => {
   if (value.cloud !== 'gcp') throw new Error(`The GCP stack was handed ${value.cloud} ${what}`)
@@ -50,21 +51,7 @@ const gkeHost = (host: WorkloadHost): Extract<WorkloadHost, { cloud: 'gcp'; runt
   return value
 }
 
-/**
- * A zone in the stage's region: the one declared, or the region's first.
- *
- * An instance is zonal even where a subnet is not, so the two resources that
- * are machines — ClickHouse and the runners — need one. The default is derived
- * because "the first one" is what a stage with nothing to say about placement
- * means, and the override exists because that default can simply be unavailable:
- * a machine family is stocked per zone, and `asia-southeast1-a` refuses an N4
- * with `stockout` while `-b` creates one. A derived-only zone makes that a
- * deploy nothing can fix without editing this file.
- *
- * Exported because the roll asks the same question: `runner-update.ts` has to
- * list and reach the hosts a deploy created, and a second spelling of this
- * default is how the two come to disagree about where a fleet lives.
- */
+/** Default for zonal stage resources and new runner slots without an explicit runnerZone. */
 export const zoneIn = (region: string, declared: string | null): string => declared ?? `${region}-a`
 
 export const gcpStackProviders = ({
@@ -73,6 +60,8 @@ export const gcpStackProviders = ({
   project,
   appShort,
   zone: declaredZone = null,
+  runnerZones = new Map<string, string>(),
+  legacyFleetZone,
   domain,
   dashboardDomain = null,
   zoneId,
@@ -83,6 +72,9 @@ export const gcpStackProviders = ({
   otelOpenapiEnabled = false,
   clickStackConsumer = null,
   notificationChannels = [],
+  secretServer = {},
+  releaseImageManifest,
+  apiOnly,
 }: {
   stage: string
   region: string
@@ -95,6 +87,8 @@ export const gcpStackProviders = ({
   appShort: string
   /** The zone machines are created in, or null for the region's first. */
   zone?: string | null
+  runnerZones?: Map<string, string>
+  legacyFleetZone?: string
   /** The stage's own domain. `api.<domain>` is where the control plane answers. */
   domain: string
   /** Where the dashboard is served, or null for the stage domain itself. */
@@ -115,11 +109,35 @@ export const gcpStackProviders = ({
   /** Who may read the ClickHouse reader password; see `clickstack.ts`. */
   clickStackConsumer?: string | null
   notificationChannels?: string[]
+  secretServer?: SecretServerSettings
+  releaseImageManifest?: string
+  apiOnly?: boolean
 }): StackProviders => {
   const zone = zoneIn(region, declaredZone)
+  const secretServerEnvironment = new Map([
+    ['dev', 'dev'],
+    ['stage', 'staging'],
+    ['prod', 'production'],
+  ]).get(stage)
 
   return {
-    images: gcpImages({ stage, region, project }),
+    images: gcpImages({ stage, region, project, releaseImageManifest, apiOnly }),
+    ...(secretServerEnvironment && {
+      secretServer: ({ network, database, image }) =>
+        deploySecretServer({
+          project,
+          region,
+          appShort,
+          domain,
+          database,
+          image,
+          settings: secretServer,
+          environment: secretServerEnvironment,
+          subnetwork: placement(network, 'api').subnetwork,
+          apiAccount: placement(network, 'api').serviceAccount,
+          runnerAccount: placement(network, 'runner').serviceAccount,
+        }),
+    }),
     network: gcpNetworkProvider({ project, region, appShort }),
     storage: gcpStorageProvider({ project, region, appShort }),
     // Cloud Run hosts the API, the collector and the registry proxy; GKE exists
@@ -131,6 +149,7 @@ export const gcpStackProviders = ({
         project,
         region,
         clientAccount: placement(network, 'api').serviceAccount,
+        deploySecretServer: secretServerEnvironment !== undefined,
         dependsOn: network.ready,
       }),
     cache: ({ network }) =>
@@ -179,7 +198,7 @@ export const gcpStackProviders = ({
         dependencies,
         project,
         region,
-        // The zone the runner data disks live in, which bounds the disk grant.
+        diskZones: [...new Set(runnerZones.values())].sort(),
         zone,
         domain,
         dashboardDomain,
@@ -232,6 +251,8 @@ export const gcpStackProviders = ({
     mintRunnerToken: (name) => new random.RandomPassword(name, { length: 64, special: false }).result,
     runners: ({ network, adminApiKey, regionId, dependsOn }) =>
       gcpRunnerProvider({
+        runnerZones,
+        legacyFleetZone,
         project,
         zone,
         placement: placement(network, 'runner'),

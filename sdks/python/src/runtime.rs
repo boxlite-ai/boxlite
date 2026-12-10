@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder};
-use boxlite::{BoxArchive, BoxOptions, BoxliteOptions, BoxliteRuntime};
+use boxlite::{BoxArchive, BoxliteOptions, BoxliteRuntime};
 use pyo3::prelude::*;
 
 use crate::box_handle::PyBox;
@@ -84,7 +84,7 @@ impl PyBoxlite {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = BoxOptions::try_from(options).map_err(map_err)?;
+        let opts = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let handle = runtime.create(opts, name).await.map_err(map_err)?;
             Ok(PyBox {
@@ -149,7 +149,7 @@ impl PyBoxlite {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = BoxOptions::try_from(options).map_err(map_err)?;
+        let opts = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (handle, created) = runtime.get_or_create(opts, name).await.map_err(map_err)?;
             Ok((

@@ -256,11 +256,13 @@ export interface JsManagedVolumeSpec {
   /** Managed volume, by server-assigned id or by name — the server resolves either. */
   managedVolume: string;
   guestPath: string;
+  /** Mount without write access when the server advertises read-only support. */
+  readOnly?: boolean;
   /**
-   * Read-only managed mounts are not implemented yet; `true` is rejected
-   * rather than silently downgraded to read-write.
+   * Relative directory below the managed volume. Requires the server's typed
+   * mounts capability; omitted means the whole volume.
    */
-  readOnly?: false;
+  subPath?: string;
 }
 
 export interface JsHostPathVolumeSpec {
@@ -377,7 +379,7 @@ export interface JsBoxOptions {
   advanced?: JsAdvancedBoxOptions;
   security?: JsSecurityOptions;
   healthCheck?: JsHealthCheckOptions;
-  secrets?: JsSecret[];
+  secrets?: (JsSecret | { secret: string })[];
 }
 
 export interface JsOptions {
@@ -531,6 +533,15 @@ export interface JsExecResult {
   errorMessage?: string;
 }
 
+export interface JsSyncExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  errorMessage?: string;
+}
+
 export interface JsExecStdout {
   next(): Promise<string | null>;
 }
@@ -644,9 +655,12 @@ export interface JsSshHandle {
 }
 
 export interface MountOptions {
-  source: string;
+  source?: string;
   target: string;
   readOnly?: boolean;
+  managedVolume?: string;
+  /** An existing directory inside `managedVolume`; needs `managedVolume`. */
+  subPath?: string;
 }
 
 /**
@@ -661,11 +675,13 @@ export interface MountInfo {
   target: string;
   readOnly: boolean;
   state: MountState;
+  managedVolume: string | null;
+  subPath: string | null;
 }
 
-/** Runtime directory mounts of one box, reached as `box.mount`. */
+/** Runtime directory and managed volume mounts of one box, reached as `box.mount`. */
 export interface MountHandle {
-  /** Deliver a directory; a stopped box saves it for its next start. */
+  /** Deliver a directory, a local managed volume, or one directory of a volume; a stopped box saves it for its next start. */
   add(options: MountOptions): Promise<MountInfo>;
   /** Fails with code `not_found` when no mount is at `target`. */
   remove(target: string): Promise<void>;
@@ -791,6 +807,15 @@ export interface JsBox {
     timeoutSecs?: number | null,
     workingDir?: string | null,
   ): Promise<JsExecution>;
+  execSync(
+    command: string,
+    args?: string[] | null,
+    env?: Array<[string, string]> | null,
+    user?: string | null,
+    timeoutSecs?: number | null,
+    workingDir?: string | null,
+    maxOutputBytes?: number | null,
+  ): Promise<JsSyncExecResult>;
   readonly snapshot: JsSnapshotHandle;
   readonly network: JsNetworkHandle;
   readonly ssh: JsSshHandle;

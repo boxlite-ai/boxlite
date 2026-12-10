@@ -89,6 +89,8 @@ substitution, security enforcement, network policy and directory volumes at
 guest-to-host writes, stop and removal; security enforcement checks mixed
 read-only and writable exports. Secret-substitution cases are configuration
 checks, and mount ID-mapping output is diagnostic rather than an acceptance assertion.
+With `ENGINE=native`, M3 also runs `runtime_mounts`: host directories and managed
+volumes added, listed and removed at runtime, including mounts declared at creation.
 Kernel/guest probes are run separately with `make test:integration:vmm:native`,
 `make test:integration:vmm:linux` and `make test:integration:vmm:mounts`.
 

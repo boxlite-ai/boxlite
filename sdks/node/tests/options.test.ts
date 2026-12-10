@@ -330,6 +330,30 @@ describe("SimpleBoxOptions", () => {
     ]);
   });
 
+  test("passes managed volume subPath and readOnly to native options", async () => {
+    const { SimpleBox } = await import("../lib/simplebox.js");
+    const box = new SimpleBox({
+      volumes: [
+        {
+          managedVolume: "vol_01K2EXAMPLE",
+          guestPath: "/workspace",
+          readOnly: true,
+          subPath: "team/backend",
+        },
+      ],
+    });
+    const nativeOptions = (box as any)._boxOpts;
+
+    expect(nativeOptions.volumes).toEqual([
+      {
+        managedVolume: "vol_01K2EXAMPLE",
+        guestPath: "/workspace",
+        readOnly: true,
+        subPath: "team/backend",
+      },
+    ]);
+  });
+
   test("accepts secrets with explicit header templates", () => {
     const secret: Secret = {
       name: "openai",

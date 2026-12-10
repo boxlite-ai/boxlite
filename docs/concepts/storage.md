@@ -21,6 +21,11 @@ Image Layers          Rootfs Builder              Box Rootfs
 - DNS configuration injection
 - Copy-on-write snapshot creation
 
+The minimal guest rootfs is cached separately from the container rootfs. BoxLite checks
+artifact metadata (size, modification time, and inode, plus device and change time) to
+reuse an unchanged guest rootfs without rereading and validating the binaries or
+rebuilding the ext4 image. A cache miss triggers full artifact validation and a rebuild.
+
 ### ext4 image disk cache
 
 On a cache miss, concurrent requests in the same process for the same image
@@ -29,6 +34,9 @@ installs the disk in the cache, waiting requests reuse it. Cache hits and builds
 for other image digests or reserve sizes do not wait for that build.
 
 ## Volume management
+
+When neither volumes nor mount specs are configured, BoxLite skips volume resolution,
+including volume lookups and user mount setup.
 
 **Supported volume types:**
 
@@ -48,6 +56,44 @@ configuration references that id. See [Mounting volumes](../guides/volumes.md).
 - Thin provisioning (allocate on write)
 - Snapshot support
 - Shared base images across Boxes
+
+When BoxLite creates a container rootfs COW child, it writes the QCOW2 header
+without calling `fsync`, so box startup does not wait for a disk flush. The OS
+page cache retains completed writes across an application crash, but a host crash
+or power loss before writeback can lose the new header.
+
+## Online disk snapshots
+
+A local libkrun box can take a snapshot of its managed ext4 container disk while it runs.
+BoxLite attempts to freeze guest filesystems, sends `SIGSTOP` to the shim, and
+copies the writable QCOW2 layer to `snapshots/<name>/disk.qcow2` before sending
+`SIGCONT`. The box continues to write its original disk.
+
+Online copies share the source disk's existing backing images. Administrators must
+keep those images available and read-only for the lifetime of the snapshot.
+
+Guest filesystem freezing is best effort. Snapshot restore requires a stopped box.
+
+An interruption before registration in SQLite can leave a snapshot directory
+behind. Online and stopped snapshot creation both reject an existing directory
+with the requested name, even if the directory has no snapshot record.
+
+## Online disk clones
+
+Cloning a running box uses the same QCOW2 copy operation. A batch shares one
+base copy under `bases/`, and each clone writes to its own COW layer. The source
+box resumes writing its original disk before the base and clones are registered.
+
+```text
+Attempt guest freeze → SIGSTOP → synchronous QCOW2 copy → SIGCONT → thaw if frozen
+```
+
+On a single-threaded Tokio runtime, other tasks on that thread wait for the copy to finish.
+
+Removing a box can reclaim its clone base when no registered box or managed
+disk still uses it. A clone being registered or an incomplete disk check leaves
+the base in place. If the batch fails before any clone registers, the base can
+remain on disk.
 
 ## File copy conflicts
 
@@ -80,3 +126,8 @@ REST copy-out currently extracts with overwrite enabled and does not enforce
 
 BoxLite keeps boxes, images, and its database under `~/.boxlite` by default. The directory's
 layout is in [File formats](../reference/file-formats.md#home-directory).
+
+The SQLite database uses write-ahead logging (WAL) with `synchronous=NORMAL`.
+SQLite syncs at checkpoints rather than on every WAL commit, reducing write
+latency. The database remains consistent and commits survive an application
+crash, but a host crash or power loss can roll back recent commits.

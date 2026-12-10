@@ -149,11 +149,25 @@ pub(crate) trait WorkerRuntime: Send + Sync {
     fn shutdown(&self) -> Result<(), ShutdownError>;
 
     /// Pauses event delivery across all devices and quiesces each device
-    /// without closing its sources or joining the worker thread.
+    /// without closing its sources or joining the worker thread. The caller
+    /// must first stop vCPUs so no concurrent `stop`, `prepare`, or `start`
+    /// runs while pausing.
     fn pause(&self) -> Result<(), PauseError>;
 
     /// Resumes all devices and re-enables event delivery.
     fn resume(&self) -> Result<(), PauseError>;
+
+    /// Whether `device` is currently in `Phase::Pausing`.
+    #[cfg(test)]
+    fn is_pausing(&self, _device: &str) -> bool {
+        false
+    }
+
+    /// Whether `device` is currently in `Phase::Stopping`.
+    #[cfg(test)]
+    fn is_stopping(&self, _device: &str) -> bool {
+        false
+    }
 }
 
 /// The virtio workers of one VM.
@@ -218,6 +232,16 @@ impl VirtioWorkers {
     )]
     pub(crate) fn resume(&self) -> Result<(), PauseError> {
         self.runtime.resume()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pausing(&self, device: &str) -> bool {
+        self.runtime.is_pausing(device)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_stopping(&self, device: &str) -> bool {
+        self.runtime.is_stopping(device)
     }
 }
 

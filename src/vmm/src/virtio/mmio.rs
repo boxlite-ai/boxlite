@@ -327,6 +327,11 @@ impl MmioTransport {
 
     /// Captures the transport's register, queue, interrupt, and active device
     /// state for snapshot persistence.
+    ///
+    /// The caller must stop all vCPUs first and ensure virtio workers are
+    /// paused/quiesced before calling `save_state`, because interrupt
+    /// registers, device state, and pending worker kicks are read sequentially
+    /// rather than under a single lock.
     pub(crate) fn save_state(&self) -> std::result::Result<MmioTransportState, SnapshotError> {
         if self.spec.snapshot != SnapshotSupport::Stopped {
             return Err(SnapshotError::Unsupported);
@@ -367,8 +372,10 @@ impl MmioTransport {
 
     /// Restores the transport (and active device) from a saved snapshot.
     ///
-    /// Requires the transport to be in its cold reset state and rolls back any
-    /// partial side effects if activation or worker startup fails.
+    /// Requires the transport to be in its cold reset state. If preparation,
+    /// interrupt/device restoration, or worker startup fails, worker preparation
+    /// and interrupt registers are rolled back and device reset is attempted on
+    /// a best-effort basis.
     pub(crate) fn restore_state(
         &mut self,
         mut state: MmioTransportState,
@@ -596,8 +603,14 @@ impl MmioTransport {
     }
 
     fn best_effort_device_reset(&self) {
-        if let Ok(mut device) = self.device.lock() {
-            let _ = device.reset();
+        if let Ok(mut device) = self.device.lock()
+            && let Err(error) = device.reset()
+        {
+            tracing::warn!(
+                device = self.spec.name,
+                %error,
+                "best-effort virtio device reset failed during restore rollback"
+            );
         }
     }
 

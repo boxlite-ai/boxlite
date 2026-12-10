@@ -63,6 +63,30 @@ unsafe extern "C" fn host_statx(
     result as libc::c_int
 }
 
+thread_local! {
+    static SYNCFS_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SYNCFS_LAST_FD: std::cell::Cell<libc::c_int> = const { std::cell::Cell::new(-1) };
+}
+
+pub(super) fn reset_syncfs_calls() {
+    SYNCFS_CALLS.with(|calls| calls.set(0));
+    SYNCFS_LAST_FD.with(|fd| fd.set(-1));
+}
+
+pub(super) fn syncfs_calls() -> u32 {
+    SYNCFS_CALLS.with(|calls| calls.get())
+}
+
+// Interpose only in the test binary, counting the host calls that production
+// issues through libc::syncfs.
+#[unsafe(export_name = "syncfs")]
+unsafe extern "C" fn host_syncfs(fd: libc::c_int) -> libc::c_int {
+    SYNCFS_CALLS.with(|calls| calls.set(calls.get() + 1));
+    SYNCFS_LAST_FD.with(|last| last.set(fd));
+    // SAFETY: forward the libc ABI argument unchanged to the Linux syscall.
+    unsafe { libc::syscall(libc::SYS_syncfs, fd) as libc::c_int }
+}
+
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
@@ -140,11 +164,41 @@ impl Read for Input {
     }
 }
 impl ZeroCopyReader for Input {
-    fn read_to(&mut self, file: &File, count: usize, offset: u64) -> io::Result<usize> {
+    fn read_to(
+        &mut self,
+        file: &File,
+        count: usize,
+        offset: u64,
+        append: bool,
+    ) -> io::Result<usize> {
         let start = self.0.position() as usize;
         let bytes = self.0.get_ref();
         let count = count.min(bytes.len().saturating_sub(start));
-        let written = file.write_at(&bytes[start..start + count], offset)?;
+        let written = if append {
+            use std::os::fd::AsRawFd;
+            let iovec = libc::iovec {
+                iov_base: bytes[start..start + count].as_ptr().cast_mut().cast(),
+                iov_len: count,
+            };
+            // SAFETY: the cursor bytes and descriptor remain alive during append.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pwritev2,
+                    file.as_raw_fd(),
+                    &iovec,
+                    1,
+                    0 as libc::c_long,
+                    0 as libc::c_long,
+                    libc::RWF_APPEND as libc::c_long,
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            result as usize
+        } else {
+            file.write_at(&bytes[start..start + count], offset)?
+        };
         self.0.set_position((start + written) as u64);
         Ok(written)
     }
@@ -189,6 +243,93 @@ fn write(fs: &PassthroughFs, inode: u64, handle: u64, bytes: &[u8]) -> io::Resul
         false,
         0,
     )
+}
+
+#[test]
+fn syncfs_reuses_persistent_root_descriptor_and_reports_unreadable_export_root() {
+    let directory = Directory::new();
+    let fs = directory.backend();
+    reset_syncfs_calls();
+    fs.syncfs().unwrap();
+    let first_fd = SYNCFS_LAST_FD.with(|fd| fd.get());
+    assert_eq!(syncfs_calls(), 1);
+    assert!(first_fd >= 0);
+    // Subsequent calls reuse the persistent readable descriptor even after
+    // host permissions tighten, preserving errseq_t sampling across calls.
+    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o333)).unwrap();
+    fs.syncfs().unwrap();
+    assert_eq!(syncfs_calls(), 2);
+    assert_eq!(SYNCFS_LAST_FD.with(|fd| fd.get()), first_fd);
+
+    // A backend created over an initially unreadable export root cannot open
+    // the persistent descriptor and reports EACCES on syncfs.
+    let unreadable_fs = directory.backend();
+    let denied = unreadable_fs.syncfs();
+    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o700)).unwrap();
+    error(denied, libc::EACCES);
+    assert_eq!(syncfs_calls(), 2);
+}
+
+#[test]
+fn rename_whiteout_rejects_disallowed_creation_credentials() {
+    let directory = Directory::new();
+    fs::write(directory.0.join("src"), b"keep").unwrap();
+    let fs = directory.backend();
+    let bad_uid = Context {
+        uid: foreign(ctx().uid),
+        gid: ctx().gid,
+        pid: 0,
+    };
+    let bad_gid = Context {
+        uid: ctx().uid,
+        gid: foreign(ctx().gid),
+        pid: 0,
+    };
+    for bad in [bad_uid, bad_gid] {
+        error(
+            fs.rename(bad, 1, c"src", 1, c"dst", libc::RENAME_WHITEOUT),
+            libc::EPERM,
+        );
+    }
+    assert_eq!(fs::read(directory.0.join("src")).unwrap(), b"keep");
+    assert!(!directory.0.join("dst").exists());
+}
+
+#[test]
+fn create_mkdir_mknod_on_non_directory_parent_return_enotdir() {
+    let directory = Directory::new();
+    fs::write(directory.0.join("file"), b"plain").unwrap();
+    let fs = directory.backend();
+    let file = fs.lookup(ctx(), 1, c"file").unwrap().inode;
+    error(
+        fs.create(
+            ctx(),
+            file,
+            c"child",
+            0o644,
+            false,
+            libc::O_RDWR as u32,
+            0,
+            Extensions::default(),
+        ),
+        libc::ENOTDIR,
+    );
+    error(
+        fs.mkdir(ctx(), file, c"sub", 0o755, 0, Extensions::default()),
+        libc::ENOTDIR,
+    );
+    error(
+        fs.mknod(
+            ctx(),
+            file,
+            c"fifo",
+            libc::S_IFIFO | 0o644,
+            0,
+            0,
+            Extensions::default(),
+        ),
+        libc::ENOTDIR,
+    );
 }
 
 #[test]
@@ -656,24 +797,144 @@ fn malformed_components_never_mutate_or_escape_the_share() {
 }
 
 #[test]
+fn metadata_changes_reach_whiteouts_but_not_other_host_device_nodes() {
+    const CHILD: &str = "BOXLITE_FS_PARITY_DEVICE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new("unshare")
+            // Root in a private user and mount namespace can place a device
+            // node inside the export without creating one on the host.
+            .arg("-Urm")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .expect("start isolated user and mount namespace");
+        assert!(status.success(), "namespace setup or test failed: {status}");
+        return;
+    }
+    let directory = Directory::new();
+    let fs = directory.backend();
+    std::fs::write(directory.0.join("white"), b"moved").unwrap();
+    std::fs::File::create(directory.0.join("device")).unwrap();
+    fs.rename(ctx(), 1, c"white", 1, c"moved", libc::RENAME_WHITEOUT)
+        .unwrap();
+    let target = CString::new(directory.0.join("device").as_os_str().as_encoded_bytes()).unwrap();
+    // Dropped before the backend and directory, which are declared earlier: a
+    // descriptor the backend still holds would keep an eager unmount busy.
+    struct DetachOnDrop(CString);
+    impl Drop for DetachOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: the name is the mount this test created.
+            unsafe {
+                libc::umount2(self.0.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    }
+    // SAFETY: the bind mount stays inside the child's private mount namespace,
+    // and the guard removes it before the directory is deleted, also on panic.
+    assert_eq!(
+        unsafe {
+            libc::mount(
+                c"/dev/null".as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        },
+        0,
+        "bind mount of /dev/null: {}",
+        std::io::Error::last_os_error()
+    );
+    let _mount = DetachOnDrop(target);
+    let whiteout = fs.lookup(ctx(), 1, c"white").unwrap();
+    let device = fs.lookup(ctx(), 1, c"device").unwrap();
+    assert_eq!(
+        (whiteout.attr.st_mode & libc::S_IFMT, whiteout.attr.st_rdev),
+        (libc::S_IFCHR, 0)
+    );
+    assert_eq!(device.attr.st_mode & libc::S_IFMT, libc::S_IFCHR);
+    assert_ne!(device.attr.st_rdev, 0);
+    let mut attr = whiteout.attr;
+    attr.st_mode = libc::S_IFCHR;
+    fs.setattr(ctx(), whiteout.inode, attr, None, SetattrValid::MODE)
+        .unwrap();
+    attr = device.attr;
+    attr.st_mode = libc::S_IFCHR | 0o600;
+    error(
+        fs.setattr(ctx(), device.inode, attr, None, SetattrValid::MODE),
+        libc::EOPNOTSUPP,
+    );
+}
+
+#[test]
 fn special_files_symlink_targets_and_unsupported_extensions_are_not_opened() {
+    use std::os::unix::fs::FileTypeExt;
     let directory = Directory::new();
     let fs = directory.backend();
     let (file, handle) = create(&fs, ctx(), 1, c"file");
     write(&fs, file.inode, handle, b"unchanged").unwrap();
-    for kind in [libc::S_IFIFO, libc::S_IFCHR, libc::S_IFBLK, libc::S_IFSOCK] {
+    // FIFO and socket nodes reach the host with rdev 0; device nodes, any
+    // other rdev and non-regular CREATE modes stay unsupported.
+    for (name, kind) in [(c"fifo", libc::S_IFIFO), (c"socket", libc::S_IFSOCK)] {
+        let node = fs
+            .mknod(
+                ctx(),
+                1,
+                name,
+                kind | 0o640,
+                0,
+                0o022,
+                Extensions::default(),
+            )
+            .unwrap();
+        assert_eq!(node.attr.st_mode & libc::S_IFMT, kind);
+        let metadata = fs::metadata(directory.0.join(name.to_str().unwrap())).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o640 & !0o022);
+        assert_eq!(metadata.file_type().is_fifo(), kind == libc::S_IFIFO);
+        assert_eq!(metadata.file_type().is_socket(), kind == libc::S_IFSOCK);
+        // Metadata changes reach special nodes; only regular files resize.
+        let mut attr = node.attr;
+        attr.st_mode = kind | 0o600;
+        fs.setattr(ctx(), node.inode, attr, None, SetattrValid::MODE)
+            .unwrap();
+        attr.st_mtime = 1_700_000_000;
+        attr.st_mtime_nsec = 0;
+        fs.setattr(ctx(), node.inode, attr, None, SetattrValid::MTIME)
+            .unwrap();
+        let changed = fs.getattr(ctx(), node.inode, None).unwrap().0;
+        assert_eq!(
+            (changed.st_mode & 0o777, changed.st_mtime),
+            (0o600, 1_700_000_000)
+        );
+        attr.st_size = 0;
+        error(
+            fs.setattr(ctx(), node.inode, attr, None, SetattrValid::SIZE),
+            libc::EINVAL,
+        );
+        fs.unlink(ctx(), 1, name).unwrap();
+    }
+    for (kind, rdev) in [
+        (libc::S_IFCHR, 0),
+        (libc::S_IFBLK, 0),
+        (libc::S_IFIFO, 5),
+        (libc::S_IFSOCK, 5),
+    ] {
         error(
             fs.mknod(
                 ctx(),
                 1,
                 c"special",
                 kind | 0o600,
-                0,
+                rdev,
                 0,
                 Extensions::default(),
             ),
             libc::EOPNOTSUPP,
         );
+    }
+    for kind in [libc::S_IFIFO, libc::S_IFCHR, libc::S_IFBLK, libc::S_IFSOCK] {
         error(
             fs.create(
                 ctx(),

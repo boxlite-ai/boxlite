@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import type { Agent } from 'node:http'
+import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
+import { billingAdmission } from '../box/services/billing-admission'
+import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
 import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
@@ -18,6 +22,7 @@ import {
   Next,
   UseGuards,
   Logger,
+  BadRequestException,
   NotFoundException,
   ConflictException,
   HttpCode,
@@ -28,8 +33,10 @@ import {
   Header,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
-import { createProxyMiddleware, fixRequestBody, Options } from 'http-proxy-middleware'
+import { createProxyMiddleware, errorResponsePlugin, fixRequestBody } from 'http-proxy-middleware'
 import { Request, Response, NextFunction } from 'express'
+import type { IncomingMessage } from 'node:http'
+import { context, propagation, type Context as TelemetryContext } from '@opentelemetry/api'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
@@ -43,19 +50,54 @@ import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { reportedBoxState } from '../box/utils/box-state.util'
 import { Box } from '../box/entities/box.entity'
+import { Runner } from '../box/entities/runner.entity'
+import { OrganizationService } from '../organization/services/organization.service'
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { requestTiming } from '../common/utils/request-timing.util'
+import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
 import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-event.util'
 import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
+import { startTimedOperation, TimedOperation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
 
-type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
+const RUNNER_ROUTE = Symbol('runnerRoute')
+type RunnerProxyRequest = Request & {
+  [RUNNER_ROUTE]: {
+    target: string
+    agent: Agent
+    path: string
+    apiKey: string
+    timeout: number
+    boxId: string
+    context: TelemetryContext
+  }
+}
+
+type ProxyActivityPolicy = { activity: boolean; autoResume: boolean; guestWork?: boolean }
+const GUEST_WORK: ProxyActivityPolicy = { activity: true, autoResume: true, guestWork: true }
 const USER_OPERATION: ProxyActivityPolicy = { activity: true, autoResume: true }
 const OBSERVATION_ONLY: ProxyActivityPolicy = { activity: false, autoResume: false }
+// Allow up to 300s sync exec plus auto-resume, network, and kill overhead.
+const EXEC_PROXY_TIMEOUT_MS = 6 * 60 * 1000
+const SYNC_EXEC_CAPABILITY = 'sync-exec'
+
+function isSyncExecRequest(body: unknown): boolean {
+  return typeof body === 'object' && body !== null && (body as { sync?: unknown }).sync === true
+}
+
+function requireSyncExecCapability(runner: Runner, boxId: string): void {
+  if (!runner.capabilities?.includes(SYNC_EXEC_CAPABILITY)) {
+    throw new BadRequestException({
+      message: `Runner for box ${boxId} does not support synchronous exec`,
+      code: 'unsupported',
+    })
+  }
+}
 
 // The runner can implicitly boot a stopped box on exec, so disabled cloud
 // auto-resume must be enforced before forwarding the request.
@@ -114,14 +156,145 @@ function requireSshRunning(box: Box, boxId: string): void {
 export class BoxliteProxyController {
   private readonly logger = new Logger(BoxliteProxyController.name)
 
+  private readonly proxyTimings = new WeakMap<
+    Request,
+    { connection: TimedOperation; upstream: TimedOperation; ttfb: TimedOperation }
+  >()
+
+  private readonly proxyCloseHandlers = new WeakMap<Request, () => void>()
+
+  private readonly runnerProxy = createProxyMiddleware<RunnerProxyRequest, Response>({
+    plugins: [errorResponsePlugin],
+    secure: false,
+    changeOrigin: true,
+    autoRewrite: true,
+    router: (req, _res, options) => {
+      // The middleware gives each request its own options copy before routing.
+      options.proxyTimeout = req[RUNNER_ROUTE].timeout
+      options.agent = req[RUNNER_ROUTE].agent
+      return req[RUNNER_ROUTE].target
+    },
+    pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
+    on: {
+      proxyReq: (outgoing, req, res) => {
+        const target = req[RUNNER_ROUTE].target
+        const protocol = target.toLowerCase().startsWith('https:') ? 'https' : 'http'
+        const attributes = {
+          component: BoxliteProxyController.name,
+          method: 'proxyToRunner',
+          box_id: req[RUNNER_ROUTE].boxId,
+          'runner.protocol': protocol,
+          ...(typeof req.params?.execId === 'string' ? { execution_id: req.params.execId } : {}),
+        }
+        const metricAttributes: Record<string, string> = {
+          component: BoxliteProxyController.name,
+          method: 'proxyToRunner',
+          protocol,
+          reused_socket: 'unknown',
+        }
+        const parent = req[RUNNER_ROUTE].context
+        const upstream = startTimedOperation('box.runner_proxy_upstream', attributes, metricAttributes, parent)
+        this.proxyTimings.set(req, {
+          connection: startRunnerConnectionInstrumentation(
+            'box.runner_proxy_connect',
+            outgoing,
+            protocol,
+            attributes,
+            metricAttributes,
+            upstream.ctx,
+          ),
+          upstream,
+          ttfb: startTimedOperation('box.runner_proxy_ttfb', attributes, metricAttributes, parent),
+        })
+        const onClientClose = () => {
+          if (res.writableFinished) return
+          res.off('close', onClientClose)
+          const error = new Error('client closed before upstream response')
+          const timing = this.proxyTimings.get(req)
+          timing?.connection.finish('error', error)
+          timing?.ttfb.finish('error', error)
+          timing?.upstream.finish('error', error)
+        }
+        this.proxyCloseHandlers.set(req, onClientClose)
+        res.once('close', onClientClose)
+        if (res.destroyed && !res.writableFinished) onClientClose()
+        const recordSocket = () => {
+          const reused = outgoing.reusedSocket === true
+          metricAttributes.reused_socket = String(reused)
+          const timing = this.proxyTimings.get(req)
+          timing?.upstream.setAttributes({ 'runner.reused_socket': reused })
+          timing?.ttfb.setAttributes({ 'runner.reused_socket': reused })
+        }
+        outgoing.once('socket', recordSocket)
+        if (outgoing.socket) recordSocket()
+        outgoing.setHeader('Authorization', `Bearer ${req[RUNNER_ROUTE].apiKey}`)
+        propagation.inject(upstream.ctx, {}, { set: (_carrier, key, value) => outgoing.setHeader(key, value) })
+        outgoing.once('timeout', () => {
+          const error = new Error('upstream request timed out')
+          const timing = this.proxyTimings.get(req)
+          timing?.connection.finish('timeout', error)
+          timing?.ttfb.finish('timeout', error)
+          timing?.upstream.finish('timeout', error)
+        })
+        outgoing.once('error', (error) => {
+          res.off('close', onClientClose)
+          const timing = this.proxyTimings.get(req)
+          timing?.connection.finish('error', error)
+          timing?.ttfb.finish('error', error)
+          timing?.upstream.finish('error', error)
+        })
+        fixRequestBody(outgoing, req)
+      },
+      proxyRes: (proxyRes, request, response) => {
+        const timing = this.proxyTimings.get(request)
+        this.proxyTimings.delete(request)
+        const responseAttributes = { 'http.status_code': proxyRes.statusCode ?? 0 }
+        const onClientClose = this.proxyCloseHandlers.get(request)
+        this.proxyCloseHandlers.delete(request)
+        if (onClientClose) response.off('close', onClientClose)
+        trackReplayUpstream(proxyRes, request, response)
+        timing?.ttfb.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
+        proxyRes.once('end', () => {
+          timing?.upstream.finish(
+            (proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success',
+            undefined,
+            responseAttributes,
+          )
+        })
+        proxyRes.once('error', (error) => {
+          timing?.ttfb.finish('error', error)
+          timing?.upstream.finish('error', error)
+        })
+        proxyRes.once('close', () => {
+          if (!proxyRes.readableEnded) {
+            const error = new Error('upstream response closed early')
+            timing?.ttfb.finish('error', error)
+            timing?.upstream.finish('error', error)
+          }
+        })
+      },
+      error: (error: Error & { code?: string }, req) => {
+        const timing = this.proxyTimings.get(req)
+        this.proxyTimings.delete(req)
+        const status = error.code === 'ETIMEDOUT' ? 'timeout' : 'error'
+        timing?.connection.finish(status, error)
+        timing?.ttfb.finish(status, error)
+        timing?.upstream.finish(status, error)
+      },
+    },
+  })
+
   constructor(
     private readonly boxService: BoxService,
     private readonly runnerService: RunnerService,
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
+    private readonly proxyAgents: RunnerProxyAgents,
+    private readonly organizationService: OrganizationService,
   ) {}
 
   @All(':boxId/exec')
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @Audit({
     action: AuditAction.EXECUTE,
@@ -137,19 +310,28 @@ export class BoxliteProxyController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
-    return this.proxyToRunner(
-      authContext,
-      boxId,
-      (runnerBoxId) => `/v1/boxes/${runnerBoxId}/exec`,
-      req,
-      res,
-      next,
-      USER_OPERATION,
-      {
-        operation: req.method === 'POST' ? 'box.exec' : undefined,
-        admit: req.method === 'POST' ? requireExecReady : undefined,
-      },
-    )
+    const proxy = () =>
+      this.proxyToRunner(
+        authContext,
+        boxId,
+        (runnerBoxId) => `/v1/boxes/${runnerBoxId}/exec`,
+        req,
+        res,
+        next,
+        GUEST_WORK,
+        {
+          operation: req.method === 'POST' ? 'box.exec' : undefined,
+          admit: req.method === 'POST' ? requireExecReady : undefined,
+          admitRunner: req.method === 'POST' && isSyncExecRequest(req.body) ? requireSyncExecCapability : undefined,
+          proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
+        },
+      )
+    return req.method === 'POST'
+      ? withResponseInstrumentation('box.exec.http', res, proxy, {
+          component: BoxliteProxyController.name,
+          method: 'proxyExec',
+        })
+      : proxy()
   }
 
   @All(':boxId/executions/:execId/signal')
@@ -277,6 +459,7 @@ export class BoxliteProxyController {
   // a NestJS 404, which is the correct answer.
 
   @All(':boxId/files')
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @Audit({
     action: AuditAction.UPLOAD_FILES,
@@ -300,8 +483,8 @@ export class BoxliteProxyController {
       req,
       res,
       next,
-      USER_OPERATION,
-      { proxyTimeoutMs: 0, operation: req.method === 'PUT' ? 'box.file_upload' : undefined },
+      GUEST_WORK,
+      { proxyTimeoutMs: 0, transfer: true, operation: req.method === 'PUT' ? 'box.file_upload' : undefined },
     )
   }
 
@@ -473,9 +656,10 @@ export class BoxliteProxyController {
     // AutoStop sweeper cannot reap the box we are about to hand out; the
     // sweeper rechecks this Redis-buffered timestamp after taking its state
     // lock.
-    await this.boxService
-      .updateLastActivityAt(box.id, new Date())
-      .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
+    if (!billingAdmission.isBlocked(organizationId))
+      await this.boxService
+        .updateLastActivityAt(box.id, new Date())
+        .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
 
     // Refuse at once a box the CONNECT could never wake. A box it can wake
     // gets its URI as it is: the proxy wakes it on the CONNECT, and waits for
@@ -519,16 +703,91 @@ export class BoxliteProxyController {
     res: Response,
     next: NextFunction,
     policy: ProxyActivityPolicy,
+    opts?: {
+      ws?: boolean
+      proxyTimeoutMs?: number
+      admit?: ProxyAdmission
+      admitRunner?: (runner: Runner, boxId: string) => void
+      operation?: ProxiedOperation
+      transfer?: boolean
+    },
+  ) {
+    if (res.destroyed || res.writableEnded) return
+    const parentContext = context.active()
+    const attributes = { component: BoxliteProxyController.name, method: 'proxyToRunner' }
+    const setup = startTimedOperation('box.runner_proxy_setup', attributes, attributes, parentContext)
+    let request: RunnerProxyRequest | undefined
+    let setupError: unknown
+    try {
+      request = await context.with(setup.ctx, () =>
+        this.prepareRunnerProxy(authContext, boxId, targetPathForRunnerBox, req, res, parentContext, policy, opts),
+      )
+      // Readiness may have started the Box, so this refusal is not retryable.
+      if (policy.guestWork && billingAdmission.isBlocked(authContext.organizationId)) {
+        throw new InsufficientBalanceError()
+      }
+    } catch (error) {
+      setupError = error
+      throw error
+    } finally {
+      const closedEarly = res.destroyed && !res.writableFinished
+      setup.finish(setupError === undefined && !closedEarly ? 'success' : 'error', setupError)
+    }
+    if (!request || res.destroyed || res.writableEnded) return
+    return context.with(parentContext, () => this.runnerProxy(request, res, next))
+  }
+
+  private async prepareRunnerProxy(
+    authContext: OrganizationAuthContext,
+    boxId: string,
+    targetPathForRunnerBox: (runnerBoxId: string) => string,
+    req: Request,
+    res: Response,
+    parentContext: TelemetryContext,
+    policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.
-    opts?: { ws?: boolean; proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: {
+      proxyTimeoutMs?: number
+      admit?: ProxyAdmission
+      admitRunner?: (runner: Runner, boxId: string) => void
+      operation?: ProxiedOperation
+      transfer?: boolean
+    },
   ) {
-    const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    let fromExecSnapshot = false
+    const box = await (async (): Promise<Box | null> => {
+      if (opts?.operation !== 'box.exec') return this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+      // Admission hot path: a validated STARTED snapshot answers with one Redis
+      // GET; a miss or an invalid snapshot falls back to the full lookup.
+      const snapshot = await this.boxService.findStartedExecAdmissionById(boxId, authContext.organizationId)
+      if (snapshot) {
+        fromExecSnapshot = true
+        return snapshot
+      }
+      return this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    })()
     if (!box) {
       throw new NotFoundException(`Box ${boxId} not found`)
     }
 
     req[AUDIT_TARGET_ID] = box.id
+    if (policy.guestWork) billingAdmission.assertAllowed(box.organizationId)
+    if (policy.activity && billingAdmission.isBlocked(box.organizationId)) {
+      try {
+        opts?.admit?.(box, boxId)
+      } catch (err) {
+        if (err instanceof Error) throw noEffect(err)
+        throw err
+      }
+      if (
+        box.autoResume &&
+        (box.desiredState === BoxDesiredState.STOPPED || [BoxState.STOPPED, BoxState.STOPPING].includes(box.state))
+      ) {
+        billingAdmission.assertAllowed(box.organizationId)
+      }
+      policy = OBSERVATION_ONLY
+    }
     if (opts?.operation) {
       this.recordProxiedOperation(opts.operation, box, requestContext(req), res)
     }
@@ -547,7 +806,7 @@ export class BoxliteProxyController {
       // still activity for its whole lifetime, not just its first request.
       // Refresh the idle timer periodically so the AutoStop sweeper does not
       // reap the box mid-transfer; stop once the response completes or errors.
-      const stopHeartbeat = this.startActivityHeartbeat(box.id, box.autoStop)
+      const stopHeartbeat = this.startActivityHeartbeat(box.id, box.autoStop, box.organizationId)
       let stopped = false
       const stop = (): void => {
         if (stopped) return
@@ -569,7 +828,15 @@ export class BoxliteProxyController {
     }
 
     if (policy.autoResume && box.autoResume) {
-      await this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+      if (fromExecSnapshot) {
+        // The snapshot is re-validated on read (org, runner, STARTED/STARTED,
+        // not pending), so there is nothing to start and no state-change lock
+        // to join. Only the suspended gate from ensureStartedForProxy still
+        // applies; the admission check already ran above.
+        this.organizationService.assertOrganizationIsNotSuspended(authContext.organization)
+      } else {
+        await this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+      }
     }
 
     const runner = await this.runnerService.findOne(box.runnerId)
@@ -577,29 +844,26 @@ export class BoxliteProxyController {
       throw new NotFoundException(`Runner for box ${boxId} not found`)
     }
 
+    opts?.admitRunner?.(runner, boxId)
+
     const targetUrl = runner.apiUrl || runner.proxyUrl
     if (!targetUrl) {
       throw new NotFoundException(`Runner endpoint for box ${boxId} not found`)
     }
 
-    const proxyOptions: Options = {
-      target: targetUrl,
-      secure: false,
-      changeOrigin: true,
-      autoRewrite: true,
-      ws: opts?.ws ?? false,
-      pathRewrite: () => targetPathForRunnerBox(box.id),
-      on: {
-        proxyReq: (proxyReq, originalReq) => {
-          proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
-          fixRequestBody(proxyReq, originalReq)
-        },
-        proxyRes: trackReplayUpstream,
+    const request = Object.assign(req, {
+      [RUNNER_ROUTE]: {
+        target: targetUrl,
+        // Transfers never share capacity with exec and termination requests.
+        agent: opts?.transfer ? this.proxyAgents.forTransfer(targetUrl) : this.proxyAgents.forTarget(targetUrl),
+        path: targetPathForRunnerBox(box.id),
+        apiKey: runner.apiKey,
+        timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
+        boxId: box.id,
+        context: parentContext,
       },
-      proxyTimeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
-    }
-
-    return createProxyMiddleware(proxyOptions)(req, res, next)
+    })
+    return request
   }
 
   /**
@@ -633,12 +897,13 @@ export class BoxliteProxyController {
     else if (res.destroyed || res.closed) onClose()
   }
 
-  private startActivityHeartbeat(boxId: string, autoStopSeconds: number): () => void {
+  private startActivityHeartbeat(boxId: string, autoStopSeconds: number, organizationId: string): () => void {
     // Half the autoStop window (in ms) so the idle deadline can never lapse
     // between two beats, however the sweeper samples it. Redis writes are
     // throttled by the activity service's own per-box lock.
     const intervalMs = autoStopSeconds * 500
     const timer = setInterval(() => {
+      if (billingAdmission.isBlocked(organizationId)) return
       void this.boxService
         .updateLastActivityAt(boxId, new Date())
         .catch((err) => this.logger.warn(`updateLastActivityAt heartbeat failed for ${boxId}: ${err}`))

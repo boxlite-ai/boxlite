@@ -7,7 +7,6 @@
 import { Controller, Get, Post, Body, Param, Query, UseGuards, Logger, Req, NotFoundException } from '@nestjs/common'
 import { Request } from 'express'
 import { ApiOAuth2, ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiParam, ApiQuery } from '@nestjs/swagger'
-import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
 import { RunnerContextDecorator } from '../../common/decorators/runner-context.decorator'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
@@ -24,7 +23,7 @@ import { JobAccessGuard } from '../guards/job-access.guard'
 
 @ApiTags('jobs')
 @Controller('jobs')
-@UseGuards(CombinedAuthGuard, RunnerAuthGuard)
+@UseGuards(RunnerAuthGuard)
 @ApiOAuth2(['openid', 'profile', 'email'])
 @ApiBearerAuth()
 export class JobController {
@@ -101,6 +100,13 @@ export class JobController {
     type: Number,
     description: 'Maximum number of jobs to return (default: 10, max: 100)',
   })
+  @ApiQuery({
+    name: 'capabilities',
+    required: false,
+    type: String,
+    description:
+      'Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it.',
+  })
   @ApiResponse({
     status: 200,
     description:
@@ -112,11 +118,16 @@ export class JobController {
     @RunnerContextDecorator() runnerContext: RunnerContext,
     @Query('timeout') timeout?: number,
     @Query('limit') limit?: number,
+    @Query('capabilities') capabilities?: string,
   ): Promise<PollJobsResponseDto> {
     this.logger.debug(`Runner ${runnerContext.runnerId} polling for jobs (timeout: ${timeout}s, limit: ${limit})`)
 
     const timeoutSeconds = timeout ? Math.min(Number(timeout), 60) : 30
     const limitNumber = limit ? Math.min(Number(limit), 100) : 10
+    const declaredCapabilities = (capabilities ?? '')
+      .split(',')
+      .map((capability) => capability.trim())
+      .filter(Boolean)
 
     // Create AbortSignal from request's 'close' event
     const abortController = new AbortController()
@@ -132,6 +143,7 @@ export class JobController {
         limitNumber,
         timeoutSeconds,
         abortController.signal,
+        declaredCapabilities,
       )
       this.logger.debug(`Returning ${jobs.length} jobs to runner ${runnerContext.runnerId}`)
       return { jobs }
@@ -189,7 +201,6 @@ export class JobController {
     description: 'Job status updated successfully',
     type: JobDto,
   })
-  @UseGuards(JobAccessGuard)
   async updateJobStatus(
     @RunnerContextDecorator() runnerContext: RunnerContext,
     @Param('jobId') jobId: string,
@@ -197,8 +208,9 @@ export class JobController {
   ): Promise<JobDto> {
     this.logger.debug(`Runner ${runnerContext.runnerId} updating job ${jobId} status to ${updateJobStatusDto.status}`)
 
-    const job = await this.jobService.updateJobStatus(
+    const job = await this.jobService.updateRunnerJobStatus(
       jobId,
+      runnerContext.runnerId,
       updateJobStatusDto.status,
       updateJobStatusDto.errorMessage,
       updateJobStatusDto.resultMetadata,

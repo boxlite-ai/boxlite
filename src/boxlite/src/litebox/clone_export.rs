@@ -35,12 +35,17 @@ impl BoxImpl {
                     .box_manager
                     .store()
                     .mounts(id.as_str())?
-                    .apply_to_boot(&mut options);
+                    .apply_to_boot(&mut options)?;
             }
             Ok(options)
         })
         .await
         .map_err(|error| BoxliteError::Internal(format!("copy options task: {error}")))?
+    }
+
+    /// Refuse a copy that cannot boot before the caller changes any disk.
+    async fn check_copy_options(&self) -> BoxliteResult<()> {
+        self.options_for_copy().await.map(drop)
     }
 
     pub(crate) async fn clone_box(
@@ -59,10 +64,9 @@ impl BoxImpl {
 
     /// Batch clone: create N clones sharing a single base disk layer.
     ///
-    /// Three-phase flow (snapshot-as-base):
-    ///   A. Inside quiesce bracket (VM paused): create disk layer (rename + COW child).
-    ///   B. Outside quiesce bracket (VM resumed): create N thin overlay headers.
-    ///   C. Provision each clone atomically with its layer dependency.
+    /// Copy the running box's top layer under quiesce, or fork the disk of a stopped box.
+    /// Then create N thin overlays and provision each clone with its layer dependency.
+    /// A copy that cannot boot is refused before any disk changes.
     pub(crate) async fn clone_boxes(
         &self,
         _options: crate::runtime::options::CloneOptions,
@@ -97,32 +101,47 @@ impl BoxImpl {
                 )));
             }
 
-            // Phase A: Create shared base layer inside quiesce bracket (VM paused).
-            // This is the same operation as snapshot creation: rename + COW child.
-            let source_box_id = self.id().to_string();
-            let layer = {
-                let src_disks = src_disks.clone();
-                let source_box_id = source_box_id.clone();
+            // A copy that cannot boot is refused here, before the fork: a
+            // refused copy leaves no base layer behind.
+            self.check_copy_options().await?;
 
-                self.with_quiesce_async(async {
-                    rt.base_disk_mgr.create_base_disk(
-                        &src_disks,
-                        BaseDiskKind::CloneBase,
-                        None,
-                        &source_box_id,
-                    )
+            let layer = self
+                .with_operation(async {
+                    let status = self.state.read().status;
+                    let base_manager = &rt.base_disk_mgr;
+                    match status {
+                        BoxStatus::Running => {
+                            let (id, file) = base_manager.reserve_clone_base()?;
+                            let disk_info = self
+                                .copy_with_quiesce(|| {
+                                    crate::disk::copy_qcow2(&src_container, file.path())
+                                })
+                                .await?;
+                            base_manager.publish_clone_base(id, file, disk_info, self.id().as_str())
+                        }
+                        BoxStatus::Paused | BoxStatus::Stopping | BoxStatus::Unknown => {
+                            Err(BoxliteError::InvalidState(format!(
+                                "cannot clone a box in state {status}; stop the box first"
+                            )))
+                        }
+                        _ => base_manager.create_base_disk(
+                            &src_disks,
+                            BaseDiskKind::CloneBase,
+                            None,
+                            self.id().as_str(),
+                        ),
+                    }
                 })
-                .await?
-            };
+                .await?;
 
             // base_path is a flat file (e.g., bases/{nanoid}.qcow2)
             let shared_container = layer.disk_info.to_path_buf();
 
-            // Read virtual size from the shared base for overlay creation.
-            let container_vsize = Qcow2Helper::qcow2_virtual_size(&shared_container)?;
-            // Before any staging directory exists: once one does, a caller that
-            // gives up must still get its clone, so nothing may await between
-            // staging and provisioning.
+            let container_vsize = layer.disk_info.container_disk_bytes;
+            // Thaw commits state during a running box's capture, so a copy takes
+            // the options read after it. Before any staging directory exists:
+            // once one does, a caller that gives up must still get its clone, so
+            // nothing may await between staging and provisioning.
             let copy_options = self.options_for_copy().await?;
 
             // Phase B: Create N container overlay headers (VM is resumed, fast).
@@ -383,10 +402,16 @@ fn do_export_finalize(
 
 #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
 mod tests {
+    use std::path::PathBuf;
+
+    use boxlite_shared::errors::BoxliteError;
+
+    use crate::disk::Qcow2Helper;
+    use crate::disk::constants::filenames as disk_filenames;
     use crate::litebox::mounts::MountOptions;
     use crate::litebox::mounts::tests::Fixture;
     use crate::litebox::state::BoxStatus;
-    use crate::runtime::options::MountSpec;
+    use crate::runtime::options::{CloneOptions, MountSpec, VolumeSpec};
 
     #[tokio::test]
     async fn a_copy_boots_with_the_mounts_the_box_boots_with() {
@@ -411,6 +436,8 @@ mod tests {
                     source: added.path().into(),
                     target: "/added".into(),
                     read_only: true,
+                    managed_volume: None,
+                    sub_path: None,
                 });
                 Ok(())
             })
@@ -430,5 +457,50 @@ mod tests {
             1,
             "the box's own configuration stays as created"
         );
+    }
+
+    #[tokio::test]
+    async fn a_clone_refused_by_its_mounts_leaves_no_base_disk() {
+        let cloud_root = tempfile::tempdir_in("/tmp").unwrap();
+        let fx = Fixture::with_legacy_volumes(
+            BoxStatus::Stopped,
+            vec![VolumeSpec::cloud_bind_mount(
+                cloud_root.path().to_str().unwrap(),
+                "/cloud",
+                "team",
+                true,
+            )],
+        );
+        let disks = fx.config.box_home.join("disks");
+        let container = disks.join(disk_filenames::CONTAINER_DISK);
+        Qcow2Helper::create_disk(&container, true).unwrap();
+        fx.runtime
+            .box_manager
+            .store()
+            .update_mounts(fx.id.as_str(), |mounts| {
+                mounts.declare(MountOptions {
+                    source: PathBuf::new(),
+                    target: "/work".into(),
+                    read_only: false,
+                    managed_volume: Some("data".into()),
+                    sub_path: Some("team/backend".into()),
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let error = fx
+            .handle()
+            .clone_boxes(CloneOptions::default(), 1, Vec::new())
+            .await
+            .err()
+            .expect("the clone is refused");
+        assert!(matches!(error, BoxliteError::InvalidState(_)), "{error}");
+        // The refusal came before the fork: no base layer was published for
+        // the source box, and nothing references one.
+        let published = std::fs::read_dir(fx.runtime.layout.bases_dir())
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(published, 0);
     }
 }

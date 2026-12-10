@@ -58,6 +58,38 @@ static LIFECYCLE_LOCK: RwLock<()> = RwLock::new(());
 type StageFlight = Mutex<Option<Arc<MemoEntry>>>;
 type StageFlights = HashMap<(PathBuf, PathBuf), Weak<StageFlight>>;
 static STAGE_FLIGHTS: LazyLock<Mutex<StageFlights>> = LazyLock::new(Mutex::default);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AsyncFlightKey {
+    cache_dir: PathBuf,
+    source_key: PathBuf,
+    fingerprints: Vec<FileFingerprint>,
+}
+type AsyncStageFlight = tokio::sync::OnceCell<Result<PathBuf, AsyncStageError>>;
+type AsyncStageFlights = HashMap<AsyncFlightKey, Weak<AsyncStageFlight>>;
+static ASYNC_STAGE_FLIGHTS: LazyLock<Mutex<AsyncStageFlights>> = LazyLock::new(Mutex::default);
+
+#[derive(Clone)]
+enum AsyncStageError {
+    Storage(String),
+    Engine(String),
+}
+
+impl AsyncStageError {
+    fn from_err(err: BoxliteError) -> Self {
+        match err {
+            BoxliteError::Storage(msg) => Self::Storage(msg),
+            BoxliteError::Engine(msg) => Self::Engine(msg),
+            other => Self::Engine(other.to_string()),
+        }
+    }
+
+    fn into_err(self) -> BoxliteError {
+        match self {
+            Self::Storage(msg) => BoxliteError::Storage(msg),
+            Self::Engine(msg) => BoxliteError::Engine(msg),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedRuntimeFile {
@@ -187,7 +219,7 @@ pub(crate) fn plan_bwrap_shim_mounts(binary: &Path) -> BwrapShimMountPlan {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct FileFingerprint {
     name: OsString,
     len: u64,
@@ -475,6 +507,138 @@ impl Drop for StagingGuard {
     }
 }
 
+struct ShimSources<'a> {
+    name: &'a OsStr,
+    dir: &'a Path,
+    source_key: PathBuf,
+    files: Vec<FileFingerprint>,
+}
+
+fn resolve_shim_sources(shim_path: &Path) -> io::Result<ShimSources<'_>> {
+    let name = shim_path
+        .file_name()
+        .filter(|name| !name.is_empty() && *name != STAMP)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid shim filename"))?;
+    let dir = shim_parent_dir(shim_path);
+    // Key by the logical shim path so adjacent firmware stays part of its identity.
+    let source_key = dir.canonicalize()?.join(name);
+    let files = collect_sources(shim_path, dir, name)?;
+    Ok(ShimSources {
+        name,
+        dir,
+        source_key,
+        files,
+    })
+}
+
+/// Non-blocking hot path that reuses an already-staged shim without waiting on the lifecycle
+/// write lock or entering `spawn_blocking`.
+#[allow(dead_code)]
+pub(crate) fn try_stage_shim_cached(shim_path: &Path, cache_dir: &Path) -> Option<PathBuf> {
+    let sources = resolve_shim_sources(shim_path).ok()?;
+    try_stage_shim_cached_from_sources(&sources, cache_dir, &LIFECYCLE_LOCK)
+}
+
+#[cfg(test)]
+fn try_stage_shim_cached_with_lock(s: &Path, c: &Path, l: &RwLock<()>) -> Option<PathBuf> {
+    let sources = resolve_shim_sources(s).ok()?;
+    try_stage_shim_cached_from_sources(&sources, c, l)
+}
+
+fn try_stage_shim_cached_from_sources(
+    sources: &ShimSources<'_>,
+    cache_dir: &Path,
+    lock: &RwLock<()>,
+) -> Option<PathBuf> {
+    let entry = memoized_digest(&sources.source_key, &sources.files)?;
+    let target = cache_dir.join(&entry.digest);
+    let _lock = lock.try_read()?;
+    let stamp = complete_stamp(&target, &entry.fingerprints)?;
+    (!refresh_due(&stamp, SystemTime::now()))
+        .then(|| target.canonicalize().unwrap_or(target).join(sources.name))
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
+    let (mut missing, mut cur) = (Vec::new(), path);
+    loop {
+        if let Ok(canon) = cur.canonicalize() {
+            return missing.into_iter().rev().fold(canon, |acc, p| acc.join(p));
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
+        cur = match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+    }
+}
+
+/// Async entry point: hits `try_stage_shim_cached` inline, or coalesces cold misses
+/// per `(cache_dir, source_key, fingerprints)` wave so at most one `spawn_blocking(stage_shim)`
+/// runs while the initializing caller stays active.
+pub(crate) async fn stage_shim_async(shim_path: &Path, cache_dir: &Path) -> BoxliteResult<PathBuf> {
+    stage_shim_async_with(shim_path, cache_dir, &LIFECYCLE_LOCK, |shim, cache| {
+        let (shim, cache) = (shim.to_path_buf(), cache.to_path_buf());
+        async move {
+            tokio::task::spawn_blocking(move || stage_shim(&shim, &cache))
+                .await
+                .map_err(|e| BoxliteError::Engine(format!("Failed to join shim staging: {e}")))?
+        }
+    })
+    .await
+}
+
+async fn stage_shim_async_with<Fut: std::future::Future<Output = BoxliteResult<PathBuf>>>(
+    shim_path: &Path,
+    cache_dir: &Path,
+    lock: &RwLock<()>,
+    cold: impl FnOnce(&Path, &Path) -> Fut,
+) -> BoxliteResult<PathBuf> {
+    let Ok(sources) = resolve_shim_sources(shim_path) else {
+        return cold(shim_path, cache_dir).await;
+    };
+    if let Some(path) = try_stage_shim_cached_from_sources(&sources, cache_dir, lock) {
+        return Ok(path);
+    }
+
+    let key = AsyncFlightKey {
+        cache_dir: canonicalize_with_missing_tail(cache_dir),
+        source_key: sources.source_key.clone(),
+        fingerprints: sources.files.clone(),
+    };
+    let flight = {
+        let mut flights = ASYNC_STAGE_FLIGHTS.lock();
+        flights.retain(|_, f| f.strong_count() != 0);
+        let entry = flights.entry(key.clone()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let f = Arc::new(tokio::sync::OnceCell::new());
+            *entry = Arc::downgrade(&f);
+            f
+        })
+    };
+
+    let res = flight
+        .get_or_init(|| async {
+            let outcome = match try_stage_shim_cached_from_sources(&sources, cache_dir, lock) {
+                Some(path) => Ok(path),
+                None => cold(shim_path, cache_dir)
+                    .await
+                    .map_err(AsyncStageError::from_err),
+            };
+            let mut flights = ASYNC_STAGE_FLIGHTS.lock();
+            let cur = flights.get(&key).and_then(Weak::upgrade);
+            if cur.is_some_and(|e| Arc::ptr_eq(&e, &flight)) {
+                flights.remove(&key);
+            }
+            outcome
+        })
+        .await;
+
+    res.clone().map_err(AsyncStageError::into_err)
+}
+
 pub(crate) fn stage_shim(shim_path: &Path, cache_dir: &Path) -> BoxliteResult<PathBuf> {
     stage(shim_path, cache_dir).map_err(|err| {
         BoxliteError::Storage(format!(
@@ -513,14 +677,12 @@ fn stage_with_timeout(
     digest: impl FnOnce(&Path, &Path, &[FileFingerprint], SystemTime) -> io::Result<Arc<MemoEntry>>,
 ) -> io::Result<PathBuf> {
     let deadline = Instant::now() + timeout;
-    let name = shim_path
-        .file_name()
-        .filter(|name| !name.is_empty() && *name != STAMP)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid shim filename"))?;
-    let dir = shim_parent_dir(shim_path);
-    // Key by the logical shim path so adjacent firmware stays part of its identity.
-    let source_key = dir.canonicalize()?.join(name);
-    let files = collect_sources(shim_path, dir, name)?;
+    let ShimSources {
+        name,
+        dir,
+        source_key,
+        files,
+    } = resolve_shim_sources(shim_path)?;
     if let Some(entry) = memoized_digest(&source_key, &files)
         && let Some(path) = cached_path(cache_dir, name, &entry)
     {
@@ -1367,5 +1529,222 @@ mod tests {
             );
             assert!(holder.join().unwrap().is_ok());
         });
+    }
+
+    fn stage_stable(shim: &Path, cache: &Path) -> PathBuf {
+        let now = SystemTime::now() + 2 * RACY_STAT_WINDOW;
+        stage_with(shim, cache, now, digest_at).unwrap()
+    }
+
+    fn test_flight_key(shim: &Path, cache: &Path) -> AsyncFlightKey {
+        let s = resolve_shim_sources(shim).unwrap();
+        AsyncFlightKey {
+            cache_dir: canonicalize_with_missing_tail(cache),
+            source_key: s.source_key,
+            fingerprints: s.files,
+        }
+    }
+
+    async fn wait_flight_count(key: &AsyncFlightKey, expected: usize) {
+        let count = || {
+            let map = ASYNC_STAGE_FLIGHTS.lock();
+            map.get(key).map_or(0, Weak::strong_count)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if count() == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("timed out waiting for {expected} flight subscribers");
+    }
+
+    #[test]
+    fn try_stage_shim_cached_hot_hit_invalidation_and_write_lock() {
+        let (_root, shim, cache) = fixture();
+        let lock = RwLock::new(());
+        let hot = || try_stage_shim_cached_with_lock(&shim, &cache, &lock);
+        assert_eq!(hot(), None);
+        let staged = stage_stable(&shim, &cache);
+        assert_eq!(hot(), Some(staged.clone()));
+        let guard = lock.write();
+        assert_eq!(hot(), None);
+        drop(guard);
+        assert_eq!(hot(), Some(staged.clone()));
+        fs::remove_file(staged.with_file_name(STAMP)).unwrap();
+        assert_eq!(hot(), None);
+        fs::remove_dir_all(staged.parent().unwrap()).unwrap();
+        let staged = stage_stable(&shim, &cache);
+        assert_eq!(hot(), Some(staged));
+        fs::write(shim.with_file_name("libkrunfw.so.5"), b"firmware").unwrap();
+        assert_eq!(hot(), None);
+        let staged = stage_stable(&shim, &cache);
+        let old = SystemTime::now() - STAMP_REFRESH_INTERVAL - Duration::from_secs(5);
+        let ft = FileTime::from_system_time(old);
+        set_file_mtime(staged.with_file_name(STAMP), ft).unwrap();
+        assert_eq!(hot(), None);
+        assert_eq!(stage_stable(&shim, &cache), staged);
+        assert_eq!(hot(), Some(staged.clone()));
+        fs::write(staged.with_file_name("libkrunfw.so.5"), b"x").unwrap();
+        assert_eq!(hot(), None);
+    }
+
+    async fn run_async_wave(
+        n: usize,
+        shim: &Path,
+        cache: &Path,
+        fail: bool,
+    ) -> (Vec<BoxliteResult<PathBuf>>, u64, Arc<RwLock<()>>) {
+        let (lock, calls) = (Arc::new(RwLock::new(())), Arc::new(AtomicU64::new(0)));
+        let key = test_flight_key(shim, cache);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (go_tx, go_rx) = tokio::sync::watch::channel(false);
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                let (s, c) = (shim.to_path_buf(), cache.to_path_buf());
+                let (l, cnt, tx, mut go) = (lock.clone(), calls.clone(), tx.clone(), go_rx.clone());
+                tokio::spawn(async move {
+                    stage_shim_async_with(&s, &c, &l, |s, c| {
+                        let (s, c) = (s.to_path_buf(), c.to_path_buf());
+                        async move {
+                            cnt.fetch_add(1, Ordering::SeqCst);
+                            let _ = tx.send(()).await;
+                            let _ = go.wait_for(|&v| v).await;
+                            if fail {
+                                Err(BoxliteError::Storage("cold fail".into()))
+                            } else {
+                                Ok(stage_stable(&s, &c))
+                            }
+                        }
+                    })
+                    .await
+                })
+            })
+            .collect();
+        rx.recv().await.unwrap();
+        wait_flight_count(&key, n).await;
+        let _ = go_tx.send(true);
+        let mut out = Vec::with_capacity(n);
+        for h in handles {
+            out.push(h.await.unwrap());
+        }
+        (out, calls.load(Ordering::SeqCst), lock)
+    }
+
+    #[tokio::test]
+    async fn stage_shim_async_coalesces_cold_wave_and_skips_cold_when_hot() {
+        let (_root, shim, cache) = fixture();
+        let (res, calls, lock) = run_async_wave(16, &shim, &cache, false).await;
+        let paths: Vec<_> = res.into_iter().map(Result::unwrap).collect();
+        assert_eq!(calls, 1);
+        assert!(paths.iter().all(|p| p == &paths[0]));
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"shim");
+        let hot = stage_shim_async_with(&shim, &cache, &lock, |_, _| async {
+            unreachable!("hot hit must not invoke cold path")
+        })
+        .await
+        .unwrap();
+        assert_eq!(hot, paths[0]);
+    }
+
+    #[tokio::test]
+    async fn stage_shim_async_shares_error_and_retries_fresh_on_next_wave() {
+        let (_root, shim, cache) = fixture();
+        let (res, calls, lock) = run_async_wave(8, &shim, &cache, true).await;
+        for r in res {
+            assert!(matches!(r.unwrap_err(), BoxliteError::Storage(m) if m == "cold fail"));
+        }
+        assert_eq!(calls, 1);
+        let eng = AsyncStageError::from_err(BoxliteError::Engine("join".into())).into_err();
+        assert!(matches!(eng, BoxliteError::Engine(m) if m == "join"));
+        let retried = AtomicU64::new(0);
+        let ok = stage_shim_async_with(&shim, &cache, &lock, |s, c| {
+            let (s, c) = (s.to_path_buf(), c.to_path_buf());
+            retried.fetch_add(1, Ordering::SeqCst);
+            async move { stage_shim(&s, &c) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(retried.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&ok).unwrap(), b"shim");
+    }
+
+    #[tokio::test]
+    async fn stage_shim_async_leader_abort_hands_off_and_reclaims() {
+        let (_root, shim, cache) = fixture();
+        let key = test_flight_key(&shim, &cache);
+        let (lock, calls) = (Arc::new(RwLock::new(())), Arc::new(AtomicU64::new(0)));
+        let spawn_pending = |tx: tokio::sync::mpsc::Sender<()>| {
+            let (s, c, l, n) = (shim.clone(), cache.clone(), lock.clone(), calls.clone());
+            tokio::spawn(async move {
+                stage_shim_async_with(&s, &c, &l, |_, _| async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    let _ = tx.send(()).await;
+                    std::future::pending::<BoxliteResult<PathBuf>>().await
+                })
+                .await
+            })
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let solo = spawn_pending(tx);
+        rx.recv().await.unwrap();
+        solo.abort();
+        assert!(solo.await.unwrap_err().is_cancelled());
+        wait_flight_count(&key, 0).await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let leader = spawn_pending(tx);
+        rx.recv().await.unwrap();
+        let (s, c, l, n) = (shim.clone(), cache.clone(), lock.clone(), calls.clone());
+        let waiter = tokio::spawn(async move {
+            stage_shim_async_with(&s, &c, &l, |s, c| {
+                let (s, c) = (s.to_path_buf(), c.to_path_buf());
+                n.fetch_add(1, Ordering::SeqCst);
+                async move { stage_shim(&s, &c) }
+            })
+            .await
+        });
+        wait_flight_count(&key, 2).await;
+        tokio::task::yield_now().await;
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        assert_eq!(fs::read(waiter.await.unwrap().unwrap()).unwrap(), b"shim");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn stage_shim_async_separates_flight_on_firmware_change_and_symlink_cache() {
+        let (root, shim, _) = fixture();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(root.path(), &link).unwrap();
+        let cache = link.join("shims");
+        let before = canonicalize_with_missing_tail(&cache);
+        let (lock, (tx, mut rx)) = (Arc::new(RwLock::new(())), tokio::sync::mpsc::channel(1));
+        let (go_tx, mut go_rx) = tokio::sync::watch::channel(false);
+        let (s, c, l) = (shim.clone(), cache.clone(), lock.clone());
+        let leader = tokio::spawn(async move {
+            stage_shim_async_with(&s, &c, &l, |s, c| {
+                let (s, c) = (s.to_path_buf(), c.to_path_buf());
+                async move {
+                    let old = stage_stable(&s, &c);
+                    let _ = tx.send(()).await;
+                    let _ = go_rx.wait_for(|&go| go).await;
+                    Ok(old)
+                }
+            })
+            .await
+        });
+        rx.recv().await.unwrap();
+        fs::write(shim.with_file_name("libkrunfw.so.5"), b"fw").unwrap();
+        let new_path = stage_shim_async(&shim, &cache).await.unwrap();
+        assert_eq!(new_path, stage_shim_async(&shim, &cache).await.unwrap());
+        assert_eq!(before, cache.canonicalize().unwrap());
+        let fw = new_path.with_file_name("libkrunfw.so.5");
+        assert_eq!(fs::read(&fw).unwrap(), b"fw");
+        let _ = go_tx.send(true);
+        let old_path = leader.await.unwrap().unwrap();
+        assert_ne!(old_path, new_path);
+        assert!(!old_path.with_file_name("libkrunfw.so.5").exists());
     }
 }

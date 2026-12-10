@@ -210,6 +210,13 @@ func (a *UsersAPIService) CreateUserExecute(r UsersAPICreateUserRequest) (*http.
 type UsersAPIGetAuthenticatedUserRequest struct {
 	ctx context.Context
 	ApiService UsersAPI
+	xBoxLiteReferralCode *string
+}
+
+// Referral code of the inviting organization; read only on the request that creates the account
+func (r UsersAPIGetAuthenticatedUserRequest) XBoxLiteReferralCode(xBoxLiteReferralCode string) UsersAPIGetAuthenticatedUserRequest {
+	r.xBoxLiteReferralCode = &xBoxLiteReferralCode
+	return r
 }
 
 func (r UsersAPIGetAuthenticatedUserRequest) Execute() (*User, *http.Response, error) {
@@ -267,6 +274,9 @@ func (a *UsersAPIService) GetAuthenticatedUserExecute(r UsersAPIGetAuthenticated
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if r.xBoxLiteReferralCode != nil {
+		parameterAddToHeaderOrQuery(localVarHeaderParams, "X-BoxLite-Referral-Code", r.xBoxLiteReferralCode, "simple", "")
+	}
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
 		return localVarReturnValue, nil, err
@@ -288,6 +298,27 @@ func (a *UsersAPIService) GetAuthenticatedUserExecute(r UsersAPIGetAuthenticated
 		newErr := &GenericOpenAPIError{
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
+		}
+		if localVarHTTPResponse.StatusCode == 422 {
+			var v map[string]interface{}
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+					newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+					newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
+			var v map[string]interface{}
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+					newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+					newErr.model = v
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
 	}

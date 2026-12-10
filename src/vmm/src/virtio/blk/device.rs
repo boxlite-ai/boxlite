@@ -30,10 +30,11 @@ use crate::{
 
 const SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VBLK");
 const SNAPSHOT_VERSION: u32 = 1;
-const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 256;
+const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct BlkSnapshot {
+    block_id: String,
     negotiated_features: u64,
     capacity_sectors: u64,
     read_only: bool,
@@ -44,6 +45,7 @@ struct BlkSnapshot {
 /// A virtio block device.
 pub(crate) struct VirtioBlk {
     spec: DeviceSpec,
+    block_id: String,
     negotiated: u64,
     config: BlkConfig,
     disk_info: DiskInfo,
@@ -65,13 +67,13 @@ struct ActiveState {
 }
 
 impl VirtioBlk {
-    /// Builds the device over an open backend; `controls` brings its grow
-    /// requests.
+    /// Builds the device over an open backend; `block_id` binds the slot's
+    /// snapshot identity, and `controls` brings its grow requests.
     ///
     /// A synchronous backend runs every request inside `on_event`, so one
     /// kick does at most the queue size times `MAX_REQUEST_BYTES` of I/O on
     /// the shared worker thread before another device runs.
-    pub(crate) fn new(backend: Box<dyn DiskBackend>, controls: Controls) -> Self {
+    pub(crate) fn new(block_id: String, backend: Box<dyn DiskBackend>, controls: Controls) -> Self {
         let disk_info = backend.disk_info();
         let mut features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_SEG_MAX | VIRTIO_F_INDIRECT_DESC;
         if disk_info.read_only {
@@ -88,6 +90,7 @@ impl VirtioBlk {
                 queue_max: QUEUE_MAXIMUM,
                 snapshot: SnapshotSupport::Stopped,
             },
+            block_id,
             negotiated: 0,
             config: BlkConfig::new(&disk_info),
             disk_info,
@@ -355,6 +358,7 @@ impl VirtioDevice for VirtioBlk {
         }
         let queue = QueueSnapshot::from(states.pop().expect("checked single queue state"));
         let snap = BlkSnapshot {
+            block_id: self.block_id.clone(),
             negotiated_features: self.negotiated,
             capacity_sectors: self.disk_info.capacity_sectors,
             read_only: self.disk_info.read_only,
@@ -363,6 +367,11 @@ impl VirtioDevice for VirtioBlk {
         };
         let payload = postcard::to_allocvec(&snap)
             .map_err(|_| SnapshotError::InvalidState("encoding block snapshot failed"))?;
+        if payload.len() > MAX_SNAPSHOT_PAYLOAD_LEN {
+            return Err(SnapshotError::InvalidState(
+                "block snapshot payload exceeds limit",
+            ));
+        }
         Ok(DeviceSnapshot {
             format: SNAPSHOT_FORMAT,
             version: SNAPSHOT_VERSION,
@@ -393,6 +402,9 @@ impl VirtioDevice for VirtioBlk {
             .map_err(|_| DeviceError::NeedsReset("invalid block snapshot payload"))?;
         if !trailing.is_empty() {
             return Err(DeviceError::NeedsReset("trailing bytes in block snapshot"));
+        }
+        if snap.block_id.is_empty() || snap.block_id != self.block_id {
+            return Err(DeviceError::NeedsReset("block snapshot id mismatch"));
         }
         if snap.negotiated_features != self.negotiated {
             return Err(DeviceError::NeedsReset("block snapshot feature mismatch"));

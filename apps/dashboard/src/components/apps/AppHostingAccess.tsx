@@ -6,6 +6,7 @@ import { httpStatusOf } from '@/lib/apps/client'
 import { useMutation } from '@tanstack/react-query'
 import { AgentLogos } from './AgentLogos'
 import { AppHostingIllustration } from './AppHostingIllustration'
+import { AppletAgentGuideLink } from './spec'
 
 export function AppHostingAccess({ organizationId }: { organizationId: string }) {
   const api = useApi()
@@ -25,7 +26,7 @@ export function AppHostingAccess({ organizationId }: { organizationId: string })
         <div className="max-w-lg space-y-3">
           <h2 className="font-display text-section font-semibold">From insight to a cloud app.</h2>
           <p className="text-body leading-relaxed text-muted-foreground">
-            Bring an idea to your coding agent. Build it, deploy it, and let BoxLite keep it running.
+            Share the <AppletAgentGuideLink /> with your coding agent to build and deploy your app on BoxLite.
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-3 py-2">

@@ -112,7 +112,11 @@ pub struct NetConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RestoreConfig {
     /// The disks to attach on cold restore, in slot order (`vda`, `vdb`, ...).
-    /// Must match the snapshot's disk layout.
+    /// Each active slot must match the saved `block_id` and disk geometry
+    /// (`capacity_sectors`, `read_only`, `discard_sector_alignment`).
+    /// `boxlite-vmm` does not hash disk image contents; callers must verify
+    /// that each supplied disk copy (or qcow2 overlay) belongs to the same
+    /// checkpoint.
     pub disks: Vec<DiskConfig>,
 }
 
