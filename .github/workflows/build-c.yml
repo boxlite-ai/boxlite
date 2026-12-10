@@ -40,7 +40,9 @@ permissions:
 jobs:
   resolve-ref:
     name: Prepare build configuration and commit
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.workflow_ref == format('{0}/.github/workflows/mbuild-release.yml@refs/heads/main', github.repository)
+      && 'boxlite' || 'ubuntu-latest' }}
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
       platforms: ${{ steps.config.outputs.platforms }}

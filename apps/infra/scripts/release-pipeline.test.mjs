@@ -124,6 +124,21 @@ const cliHarness = (t) => {
   }
 }
 
+test('release notifications reject invalid identities and commands before contacting Slack', t => {
+  const cli = cliHarness(t)
+  for (const [command, environment, expected] of [
+    ['tag-failed', { TAG: 'latest', MERGE_SHA: 'a'.repeat(40) }, 'Expected a verified tag and merge SHA'],
+    ['tag-failed', { MERGE_SHA: 'bad' }, 'Expected a verified tag and merge SHA'],
+    ['started', { TAG: 'v1.2.3-rc.1' }, 'Expected a verified release tag'],
+    ['unknown-command', {}, 'Unknown release pipeline command'],
+  ]) {
+    const result = cli(command, environment)
+    assert.equal(result.status, 1)
+    assert.ok(result.stderr.includes(expected), result.stderr)
+    assert.deepEqual(result.requests, [])
+  }
+})
+
 test('release Slack links to the created draft or the run that verified or rejected the version', t => {
   const cli = cliHarness(t)
   const runUrl = 'https://github.com/' + repo + '/actions/runs/10'

@@ -41,7 +41,7 @@ jobs:
       queue: max
     name: resolve ${{ inputs.tag }}
     if: ${{ github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     permissions:
       contents: write
       actions: read
@@ -66,6 +66,11 @@ jobs:
           # Tags and the commits they name, and main, which the containment
           # check below compares against. A shallow checkout carries neither.
           fetch-depth: 0
+
+      - &release-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Select builds and publication scope
         id: selection
@@ -205,6 +210,8 @@ jobs:
           SHA: ${{ steps.ref.outputs.sha }}
         run: |
           set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends python3-venv
           src=$(mktemp -d)
           git archive "$SHA" .github/workflows/build-wheels.yml .github/ci-config.json sdks/python | tar -x -C "$src"
           bash scripts/release/wheel-identifiers.sh "$src" > "$RUNNER_TEMP/wheel-ids.tmp"
@@ -818,7 +825,7 @@ jobs:
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' &&
       needs.dev.result == 'success' && needs.dev.outputs.e2e_result == 'failure' &&
       needs.dev.outputs.failure_evidence_id != '' && needs.dev.outputs.e2e_attempt == github.run_attempt }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     permissions:
       contents: read
       actions: read
@@ -838,6 +845,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - *release-node
       - name: Bind this attempt and freeze prior waiver reviews
         id: request
         run: node apps/infra/scripts/release-e2e-override.mjs request
@@ -852,7 +860,7 @@ jobs:
     needs: [resolve, dev, request-e2e-override]
     if: github.ref == 'refs/heads/main' && needs.request-e2e-override.result == 'success'
     environment: release-e2e-override
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     permissions:
       contents: read
       actions: read
@@ -864,6 +872,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - *release-node
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.dev.outputs.failure_evidence_id }}
@@ -1295,11 +1304,12 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - *release-node
       - name: Report release failure to Slack
         env:
           TAG: ${{ inputs.tag }}

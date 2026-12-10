@@ -27,6 +27,10 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
 | GitHub-hosted Ubuntu | API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
+In `mbuild-release`, BoxLite runs version checks, draft reuse planning, E2E waiver review jobs and failure reporting.
+The shared platform matrix and C SDK and Runner ref lookups also use BoxLite when the release workflow on `main` calls them.
+GitHub-hosted Ubuntu handles downloading and validating draft assets for reuse.
+
 Each Node build packs its platform archive. The Node packaging job collects those archives, and `mbuild-release` attaches the verified release files on GitHub-hosted Ubuntu.
 
 Runtime, wheel and Node jobs load the BoxLite worker setup from the workflow commit before checking out the requested SDK or runtime source.

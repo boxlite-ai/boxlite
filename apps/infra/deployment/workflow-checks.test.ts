@@ -70,6 +70,35 @@ for (const [name, job, runner] of [
   })
 }
 
+for (const job of ['resolve', 'request-e2e-override', 'e2e-override', 'report']) {
+  test(`release metadata job ${job} runs its scripts with Node 22 on BoxLite`, () => {
+    const definition = workflow('mbuild-release.yml').jobs[job]
+    assert.equal(definition['runs-on'], 'boxlite')
+    const setup = definition.steps.findIndex((step: any) =>
+      step.uses?.startsWith('actions/setup-node@') && step.with['node-version'] === '22')
+    const script = definition.steps.findIndex((step: any) => /\bnode\s/.test(step.run ?? ''))
+    assert.ok(setup >= 0 && setup < script, 'install Node before the first release script')
+  })
+}
+
+for (const [file, job] of [['config.yml', 'config'], ['build-c.yml', 'resolve-ref'], ['build-runner-binary.yml', 'resolve-ref']]) {
+  test(`shared release preparation ${file}/${job} selects BoxLite only for the main publisher`, () => {
+    const repository = 'boxlite-ai/boxlite'
+    const selection = workflow(file).jobs[job]['runs-on']
+    for (const [caller, expected] of [
+      ['mbuild-release.yml@refs/heads/main', 'boxlite'],
+      ['mbuild-release.yml@refs/heads/feature', 'ubuntu-latest'],
+      ['mdeploy-all.yml@refs/heads/main', 'ubuntu-latest'],
+    ]) {
+      const github = { repository, workflow_ref: `${repository}/.github/workflows/${caller}` }
+      const context = JSON.parse(JSON.stringify({ github }), data.reviver)
+      const ast = new Parser(new Lexer(selection.slice(3, -2).trim()).lex().tokens, ['github'], []).parse()
+      const runner = new Evaluator(ast, context).evaluate().coerceString()
+      assert.equal(runner, expected, caller)
+    }
+  })
+}
+
 for (const [name, job, downloads] of [
   ['test.yml', 'dashboard', '8'],
   ['api-client-drift.yml', 'check-generated-clients', '4'],

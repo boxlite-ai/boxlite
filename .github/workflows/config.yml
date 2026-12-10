@@ -40,7 +40,9 @@ on:
 jobs:
   config:
     name: Load configuration
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.workflow_ref == format('{0}/.github/workflows/mbuild-release.yml@refs/heads/main', github.repository)
+      && 'boxlite' || 'ubuntu-latest' }}
     outputs:
       platforms: ${{ steps.config.outputs.platforms }}
       python-versions: ${{ steps.config.outputs.python-versions }}

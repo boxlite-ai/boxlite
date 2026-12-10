@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -70,6 +70,21 @@ test('a version that is not a stable release names which side was wrong', () => 
     () => selectRunnerBinary({ environment: {}, workspaceVersion: '0.10.0-alpha' }),
     /the workspace version "0.10.0-alpha" is not a stable semantic version/,
   )
+})
+
+test('workspace lookup skips a non-directory but surfaces an unreadable manifest before its parent', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mdeploy-workspace-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  writeFileSync(join(root, 'Cargo.toml'), "[workspace.package]\nversion = '2.3.4'\n")
+  const file = join(root, 'config-file')
+  writeFileSync(file, '')
+  assert.equal(readWorkspaceVersion({ from: file }), '2.3.4')
+
+  const nested = join(root, 'nested')
+  const manifest = join(nested, 'Cargo.toml')
+  mkdirSync(manifest, { recursive: true })
+  assert.throws(() => readWorkspaceVersion({ from: nested }), error =>
+    error instanceof RunnerBinaryError && error.message.includes(`could not read workspace Cargo.toml at ${manifest}`))
 })
 
 test('the workspace version is read from the Cargo.toml above the config', () => {
