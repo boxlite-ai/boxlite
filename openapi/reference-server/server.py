@@ -559,6 +559,21 @@ async def get_active_execution_or_recover(
     if info is None:
         raise execution_not_found(exec_id)
 
+    started_at = datetime.fromtimestamp(info.started_at / 1000, tz=timezone.utc)
+    if info.status == "pending":
+        # The guest has not started the process, so there is nothing to control
+        # or watch yet. The entry stays uncached: every request reads the
+        # inventory again until the guest lists it running or completed.
+        return ActiveExecution(
+            the_execution=None,
+            box_id=canonical,
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            status="pending",
+            started_at=started_at,
+        )
+
     # Control-only: status/signal/resize do not claim the output reader.
     execution = await box_handle.executions().get(exec_id)
     active = ActiveExecution(
@@ -567,10 +582,7 @@ async def get_active_execution_or_recover(
         stdout=None,
         stderr=None,
         stdin=None,
-        started_at=datetime.fromtimestamp(
-            info.started_at / 1000, tz=timezone.utc
-        ),
-        status=info.status,
+        started_at=started_at,
     )
     if info.status == "completed":
         await settle_execution(active)
@@ -579,7 +591,7 @@ async def get_active_execution_or_recover(
         if existing.box_id != canonical:
             raise execution_not_found(exec_id)
         return existing
-    if info.status in ("running", "pending"):
+    if info.status == "running":
         asyncio.create_task(watch_execution(active))
     return active
 

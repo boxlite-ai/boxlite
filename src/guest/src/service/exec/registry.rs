@@ -1637,20 +1637,14 @@ mod release_tests {
             )
             .await
             .expect("reservation must succeed");
-        let failure = {
-            let registry = registry.clone();
-            tokio::spawn(async move {
-                registry
-                    .fail_reservation(&reservation, "spawn failed".to_owned())
-                    .await
-            })
-        };
         {
             let _held = registry.inner.lock().await;
-            tokio::task::yield_now().await;
-            failure.abort();
-            tokio::task::yield_now().await;
+            let failure = registry.fail_reservation(&reservation, "spawn failed".to_owned());
+            tokio::pin!(failure);
+            assert!(futures::poll!(&mut failure).is_pending());
         }
+        // Cancelling the request drops the failure together with its reservation.
+        drop(reservation);
 
         let settled = tokio::time::timeout(Duration::from_secs(1), async {
             loop {

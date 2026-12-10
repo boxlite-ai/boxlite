@@ -595,11 +595,10 @@ class ExecutionRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.status_code, 404)
         self._sessions(handle).get.assert_not_awaited()
 
-    async def test_get_execution_answers_pending_until_the_start_settles(self) -> None:
+    async def test_pending_is_answered_until_the_guest_lists_it_running(self) -> None:
         handle = self._box()
-        self._sessions(handle).list.return_value = [
-            _make_execution_info("starting", status="pending")
-        ]
+        info = _make_execution_info("starting", status="pending")
+        self._sessions(handle).list.return_value = [info]
         execution = self._fake("starting")
         self._sessions(handle).get.return_value = execution
 
@@ -616,15 +615,36 @@ class ExecutionRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(refused.status_code, 409)
         self.assertFalse(execution.killed)
+        self.assertNotIn("starting", SERVER.state.active_executions)
+        self._sessions(handle).get.assert_not_awaited()
 
-        # A start that fails settles like any other exit.
-        execution.finish(125)
-        active = SERVER.state.active_executions["starting"]
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if active.status != "pending":
-                break
+        # The process starts: the next request finds it running and controls it.
+        info.status = "running"
         body = await SERVER.get_execution("demo", "box-1", "starting", _auth={})
+        self.assertEqual(body["status"], "running")
+        resized = await SERVER.resize_execution_tty(
+            "demo",
+            "box-1",
+            "starting",
+            SERVER.ResizeRequest(cols=80, rows=24),
+            _auth={},
+        )
+        self.assertEqual(resized.status_code, 204)
+        self.assertEqual(execution.resized, (24, 80))
+
+    async def test_failed_start_is_read_after_it_was_pending(self) -> None:
+        handle = self._box()
+        info = _make_execution_info("failed", status="pending")
+        self._sessions(handle).list.return_value = [info]
+        execution = self._fake("failed")
+        self._sessions(handle).get.return_value = execution
+        pending = await SERVER.get_execution("demo", "box-1", "failed", _auth={})
+        self.assertEqual(pending["status"], "pending")
+
+        info.status = "completed"
+        execution.finish(125)
+        body = await SERVER.get_execution("demo", "box-1", "failed", _auth={})
+
         self.assertEqual((body["status"], body["exit_code"]), ("completed", 125))
 
     async def test_execution_from_another_box_is_not_recovered(self) -> None:
