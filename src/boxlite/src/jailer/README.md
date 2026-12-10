@@ -169,6 +169,15 @@ Kernel and cgroup behavior by case:
   non-`x86_64`/`aarch64` architectures, and custom composite sandboxes fall
   back seamlessly to `std::process::Command`. The public `Jail::command()`
   contract and its `pre_exec` hook remain unchanged for direct callers.
+- **Restart after `cgroup.kill` and stdin failure diagnostics**: `reap_box`
+  terminates the box process tree via `cgroup.kill`, which increments the
+  cgroup's kernel `kill_seq`; on Linux 6.14+, `clone3(CLONE_INTO_CGROUP)`
+  into a cgroup with a bumped `kill_seq` delivers `SIGKILL` to the new child.
+  To obtain a fresh cgroup inode with `kill_seq == 0`, `setup_cgroup` removes
+  and recreates any existing per-box cgroup directory before spawn (briefly
+  retrying `EBUSY` while exiting tasks drain). When writing the JSON config to
+  the shim's stdin pipe fails, `ShimSpawner` also reports the child's exit
+  status or signal and the tail of `shim.stderr`.
 
 #### macOS Implementation
 

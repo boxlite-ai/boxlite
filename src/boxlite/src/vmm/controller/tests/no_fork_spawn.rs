@@ -627,6 +627,54 @@ fn child_guard_reaps_child_on_stdin_epipe() {
 }
 
 #[test]
+fn stdin_epipe_reports_child_exit_status_and_stderr() {
+    let env = TestEnv::new("no-fork-epipe-diag");
+    let script_dir = tempfile::tempdir().unwrap();
+    let binary = write_script(
+        script_dir.path(),
+        "fail_fast.sh",
+        "echo 'shim-fatal-marker' >&2\nexit 42",
+    );
+
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = false;
+
+    let big_config = "a".repeat(2 * 1024 * 1024);
+    let err = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options)
+        .spawn(&big_config, true)
+        .err()
+        .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Failed to write config to shim stdin"),
+        "missing EPIPE prefix in error: {msg}"
+    );
+    assert!(
+        msg.contains("exited with status 42"),
+        "missing child exit status in error: {msg}"
+    );
+    assert!(
+        msg.contains("shim-fatal-marker"),
+        "missing shim stderr in error: {msg}"
+    );
+
+    let pid_text = fs::read_to_string(env.layout.pid_file_path()).unwrap();
+    let child_pid: u32 = pid_text.lines().next().unwrap().parse().unwrap();
+
+    let mut status: i32 = 0;
+    let ret = unsafe { libc::waitpid(child_pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    assert_eq!(
+        ret, -1,
+        "ChildGuard must have already reaped child {child_pid}"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD),
+        "expected ECHILD proving zero zombies"
+    );
+}
+
+#[test]
 fn public_jail_command_contract_preserved() {
     let env = TestEnv::new("no-fork-jail-cmd");
     let script_dir = tempfile::tempdir().unwrap();
@@ -763,6 +811,99 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
             .expect("iter direct child must be reaped after reap_box");
         let _ = fs::remove_dir(&cgroup_dir);
     }
+}
+
+#[test]
+#[ignore = "requires Linux writable cgroup v2 and bubblewrap"]
+fn cgroup_restart_after_reap_box_succeeds() {
+    assert!(
+        crate::jailer::bwrap::is_available(),
+        "test requires bubblewrap"
+    );
+    let box_id = BoxIDMint::mint();
+    let probe_dir = require_writable_cgroup_dir(box_id.as_str());
+    let _ = fs::remove_dir(&probe_dir);
+
+    let env = TestEnv::new(box_id.as_str());
+    let cgroup_dir = crate::jailer::cgroup::cgroup_path(box_id.as_str());
+
+    let script_dir = tempfile::tempdir().unwrap();
+    let stdin_out = env.layout.logs_dir().join("stdin.txt");
+    let cgroup_out = env.layout.logs_dir().join("self_cgroup.txt");
+    let binary = write_script(
+        script_dir.path(),
+        "restart_probe.sh",
+        &format!(
+            "cat > '{}'\ncat /proc/self/cgroup > '{}'\nsleep 30",
+            stdin_out.display(),
+            cgroup_out.display()
+        ),
+    );
+
+    let options = BoxOptions::default();
+
+    // First start: verify stdin is received and child runs inside the box cgroup.
+    let mut spawned1 = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+        .spawn("{\"run\":1}", true)
+        .expect("initial spawn must succeed");
+
+    let cg1 = wait_for_file(&cgroup_out, Duration::from_secs(5));
+    assert!(
+        cg1.contains(box_id.as_str()),
+        "first run escaped cgroup: {cg1}"
+    );
+    assert_eq!(fs::read_to_string(&stdin_out).unwrap(), "{\"run\":1}");
+
+    // Stop path: reap_box writes cgroup.kill=1 and leaves cgroup_dir on disk.
+    crate::jailer::reap_box(&box_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let procs = fs::read_to_string(cgroup_dir.join("cgroup.procs")).unwrap_or_default();
+        if procs.trim().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cgroup.procs not empty after reap_box: {procs}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    spawned1
+        .child
+        .wait()
+        .expect("first child must be reaped after reap_box");
+    // Intentionally do NOT call fs::remove_dir(&cgroup_dir), matching production stop().
+
+    let _ = fs::remove_file(&stdin_out);
+    let _ = fs::remove_file(&cgroup_out);
+
+    // Second start with the same box_id must succeed without kernel kill_seq SIGKILL.
+    let mut spawned2 = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+        .spawn("{\"run\":2}", true)
+        .expect("restart after reap_box must succeed");
+
+    let cg2 = wait_for_file(&cgroup_out, Duration::from_secs(5));
+    assert!(
+        cg2.contains(box_id.as_str()),
+        "second run escaped cgroup: {cg2}"
+    );
+    assert_eq!(fs::read_to_string(&stdin_out).unwrap(), "{\"run\":2}");
+
+    crate::jailer::reap_box(&box_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let procs = fs::read_to_string(cgroup_dir.join("cgroup.procs")).unwrap_or_default();
+        if procs.trim().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cgroup.procs not empty after second reap_box: {procs}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = spawned2.child.wait();
+    let _ = fs::remove_dir(&cgroup_dir);
 }
 
 #[test]

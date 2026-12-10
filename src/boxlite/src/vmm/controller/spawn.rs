@@ -130,6 +130,27 @@ impl ChildGuard {
         Self(Some(child))
     }
 
+    fn try_wait_briefly(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let child = self.0.as_mut()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5).min(deadline - now));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     fn disarm(mut self) -> SpawnedChild {
         self.0.take().expect("ChildGuard already disarmed")
     }
@@ -359,18 +380,74 @@ impl<'a> ShimSpawner<'a> {
         self.configure_env(&mut plan.cmd);
         match super::linux_spawn::spawn_no_fork(&plan, stderr_file)? {
             super::linux_spawn::NoForkOutcome::Spawned { pid, stdin_write } => {
-                let guard = ChildGuard::new(SpawnedChild::from_pid(pid));
-                Self::write_config_stdin(stdin_write, config_json)?;
+                let mut guard = ChildGuard::new(SpawnedChild::from_pid(pid));
+                self.write_config_stdin(&mut guard, stdin_write, config_json)?;
                 Ok(Some(guard))
             }
             super::linux_spawn::NoForkOutcome::FallbackToCommand => Ok(None),
         }
     }
 
-    fn write_config_stdin(mut stdin: impl std::io::Write, config_json: &str) -> BoxliteResult<()> {
-        stdin
-            .write_all(config_json.as_bytes())
-            .map_err(|e| BoxliteError::Engine(format!("Failed to write config to shim stdin: {e}")))
+    fn write_config_stdin(
+        &self,
+        guard: &mut ChildGuard,
+        mut stdin: impl std::io::Write,
+        config_json: &str,
+    ) -> BoxliteResult<()> {
+        if let Err(e) = stdin.write_all(config_json.as_bytes()) {
+            drop(stdin);
+            let detail = self.diagnose_stdin_failure(guard);
+            return Err(BoxliteError::Engine(format!(
+                "Failed to write config to shim stdin: {e}{detail}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn diagnose_stdin_failure(&self, guard: &mut ChildGuard) -> String {
+        const STDERR_TAIL_BYTES: usize = 2048;
+
+        let mut details = Vec::new();
+        if let Some(status) = guard.try_wait_briefly(std::time::Duration::from_millis(50)) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = status.signal() {
+                    details.push(format!("child killed by signal {sig}"));
+                } else if let Some(code) = status.code() {
+                    details.push(format!("child exited with status {code}"));
+                } else {
+                    details.push(format!("child exited ({status})"));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Some(code) = status.code() {
+                    details.push(format!("child exited with status {code}"));
+                } else {
+                    details.push(format!("child exited ({status})"));
+                }
+            }
+        }
+
+        if let Ok(bytes) = std::fs::read(self.layout.stderr_file_path()) {
+            let tail = if bytes.len() > STDERR_TAIL_BYTES {
+                &bytes[bytes.len() - STDERR_TAIL_BYTES..]
+            } else {
+                &bytes[..]
+            };
+            let text = String::from_utf8_lossy(tail);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                details.push(format!("shim stderr: {trimmed}"));
+            }
+        }
+
+        if details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", details.join("; "))
+        }
     }
 
     fn spawn_via_command(
@@ -402,9 +479,9 @@ impl<'a> ShimSpawner<'a> {
         // configs (>16KB on macOS, >64KB on Linux), write_all blocks until the
         // child drains the buffer — which it does as its first action in main().
         let stdin = child.stdin.take();
-        let guard = ChildGuard::new(SpawnedChild::Std(child));
+        let mut guard = ChildGuard::new(SpawnedChild::Std(child));
         if let Some(stdin) = stdin {
-            Self::write_config_stdin(stdin, config_json)?;
+            self.write_config_stdin(&mut guard, stdin, config_json)?;
         }
         Ok(guard)
     }

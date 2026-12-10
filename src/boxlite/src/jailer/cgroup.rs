@@ -204,7 +204,7 @@ pub fn setup_cgroup(box_id: &str, config: &CgroupConfig) -> Result<PathBuf, Jail
     DELEGATION.retry_missing(
         &boxlite_cgroup,
         &mut generation,
-        || create_cgroup_dir(&box_cgroup).map(|_| ()),
+        || recreate_cgroup_dir(&box_cgroup),
         |e| create_error(&box_cgroup, e),
     )?;
     generation = DELEGATION.generation(&boxlite_cgroup).or(generation);
@@ -349,6 +349,50 @@ fn create_cgroup_dir(path: &Path) -> io::Result<bool> {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+/// Create a fresh per-box cgroup directory, replacing any leftover directory from
+/// a previous run so the kernel assigns a new cgroup inode with `kill_seq == 0`.
+fn recreate_cgroup_dir(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {
+            remove_dir_retrying_busy(path)?;
+            fs::create_dir(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_dir_retrying_busy(path: &Path) -> io::Result<()> {
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+    remove_dir_retrying_busy_with(path, MAX_WAIT, |p| fs::remove_dir(p), std::thread::sleep)
+}
+
+fn remove_dir_retrying_busy_with(
+    path: &Path,
+    max_wait: std::time::Duration,
+    mut remove_dir: impl FnMut(&Path) -> io::Result<()>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(5);
+    loop {
+        match remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                let elapsed = start.elapsed();
+                if elapsed >= max_wait {
+                    return Err(e);
+                }
+                let remaining = max_wait.saturating_sub(elapsed);
+                sleep(delay.min(remaining));
+                delay = (delay * 2).min(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1190,5 +1234,80 @@ mod tests {
             "1800"
         );
         assert_eq!(fs::read_to_string(box_dir.join("pids.max")).unwrap(), "128");
+    }
+
+    #[test]
+    fn remove_dir_retrying_busy_retries_ebusy_and_times_out() {
+        let dummy = Path::new("/tmp/unused-cgroup-dir");
+
+        // NotFound means already removed.
+        let mut calls = 0;
+        remove_dir_retrying_busy_with(
+            dummy,
+            std::time::Duration::from_millis(50),
+            |_| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            },
+            |_| panic!("NotFound must not sleep"),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+
+        // Two EBUSY responses followed by Ok(()) succeeds after backoff sleeps.
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        remove_dir_retrying_busy_with(
+            dummy,
+            std::time::Duration::from_millis(500),
+            |_| {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from_raw_os_error(libc::EBUSY))
+                } else {
+                    Ok(())
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(5),
+                std::time::Duration::from_millis(10),
+            ]
+        );
+
+        // Persistent EBUSY exceeding budget returns EBUSY.
+        let err = remove_dir_retrying_busy_with(
+            dummy,
+            std::time::Duration::from_millis(15),
+            |_| Err(io::Error::from_raw_os_error(libc::EBUSY)),
+            std::thread::sleep,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+    }
+
+    #[test]
+    fn recreate_cgroup_dir_replaces_existing_empty_dir() {
+        let parent = tempfile::tempdir().unwrap();
+        let box_dir = parent.path().join("box-1");
+
+        // First creation succeeds.
+        recreate_cgroup_dir(&box_dir).unwrap();
+        assert!(box_dir.is_dir());
+
+        // Recreating an existing empty directory removes and recreates it.
+        recreate_cgroup_dir(&box_dir).unwrap();
+        assert!(box_dir.is_dir());
+
+        // Unlike create_cgroup_dir, recreate_cgroup_dir attempts remove_dir on an
+        // existing directory (observable on regular filesystems via ENOTEMPTY).
+        fs::write(box_dir.join("sentinel"), b"x").unwrap();
+        let err = recreate_cgroup_dir(&box_dir).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTEMPTY));
     }
 }
