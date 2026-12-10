@@ -1,5 +1,5 @@
 use super::*;
-use crate::vmm::controller::{ShimHandler, SpawnedShim};
+use crate::vmm::controller::{ShimHandler, SpawnedChild, SpawnedShim};
 use std::{os::unix::process::CommandExt, process::Command};
 
 #[tokio::test]
@@ -51,7 +51,7 @@ async fn owned_shim_stop_with_host_auto_reaping() {
         let pid = child.id() as libc::pid_t;
         let handler = ShimHandler::from_spawned(
             SpawnedShim {
-                child,
+                child: SpawnedChild::Std(child),
                 keepalive: None,
             },
             box_impl.id().clone(),

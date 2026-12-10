@@ -10,6 +10,7 @@ import { PoolBackend, RunnerSession } from './pool'
 
 export interface ExecutionHost {
   workers: WorkerExecutor
+  creationRejection?: PoolBackend['creationRejection']
   /** A host may fence an undispatched create with its original-ID ledger. */
   rejectUndispatchedCreate?(name: string, effect: string): Promise<never>
   /** Cleanup may retain original-resource authority after admission is revoked. */
@@ -182,6 +183,9 @@ export class GitHubExecutionBackend implements PoolBackend {
   }
   admit(signal?: AbortSignal): Promise<void> {
     return this.check('admission', signal)
+  }
+  creationRejection() {
+    return this.host.creationRejection?.()
   }
   async runners(
     beforeMutation: (effect: RunnerEffect) => Promise<void>,

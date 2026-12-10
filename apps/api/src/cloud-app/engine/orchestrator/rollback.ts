@@ -1,4 +1,5 @@
 /** Deployment kind `rollback`: a copy of #N's spec, an optional database restore, and a switch to #N's release; plus the rollback checks. */
+import { assertAppComputeAllowed } from '../billing'
 import type { EnvRow } from '../db'
 import type { Ctx } from '../ctx'
 import type { Spec } from '../spec'
@@ -63,6 +64,7 @@ export async function runRollback(job: Job, sv: SupervisorLink): Promise<number>
   await job.step(
     'start',
     async () => {
+      assertAppComputeAllowed(job.app.org_id)
       await resources.ensureRunning(env.id, async (l) => await job.log(l), job.signal)
       await store.updateEnv(env.id, { requested_deployment: job.dep.number })
       job.setRelease(release, true)
@@ -70,7 +72,10 @@ export async function runRollback(job: Job, sv: SupervisorLink): Promise<number>
       await sv.call(
         'start',
         release,
-        async () => await supervisor.rollback(env.box_url!, env.control_secret, release),
+        async () => {
+          assertAppComputeAllowed(job.app.org_id)
+          await supervisor.rollback(env.box_url!, env.control_secret, release)
+        },
         job.signal,
       )
       return await sv.waitLive(env.id, release, job.signal)

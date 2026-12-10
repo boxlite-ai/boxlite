@@ -13,7 +13,7 @@
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    fmt,
+    fmt, io,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -23,8 +23,8 @@ use std::{
 use boxlite_hypervisor::VcpuExit;
 
 use crate::{
-    bus::{BusDevice, BusRange, Buses, Target},
-    error::{Error, Result},
+    bus::{BusDevice, BusRange, Buses, NamedDeviceSnapshot, SnapshotSupport, Target},
+    error::{ControlReason, Error, Result},
     events::EventSender,
     irq::{IrqChip, IrqLine},
 };
@@ -198,7 +198,7 @@ pub(crate) struct ChipsetBuilder {
     event_sender: EventSender,
     buses: Buses,
     line_owners: BTreeMap<u32, &'static str>,
-    devices: Vec<Arc<Mutex<dyn BusDevice>>>,
+    devices: Vec<(&'static str, Arc<Mutex<dyn BusDevice>>)>,
     conflicts: Vec<Conflict>,
 }
 
@@ -270,7 +270,7 @@ impl ChipsetBuilder {
                 }),
             }
         }
-        self.devices.push(device);
+        self.devices.push((name, device));
         Ok(())
     }
 
@@ -279,6 +279,15 @@ impl ChipsetBuilder {
     pub(crate) fn build(self) -> Result<Chipset> {
         if !self.conflicts.is_empty() {
             return Err(Error::ChipsetConflicts(self.conflicts));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.devices.len());
+        for (name, _) in &self.devices {
+            if name.is_empty() || !seen.insert(*name) {
+                return Err(Error::Control {
+                    operation: "chipset build",
+                    reason: ControlReason::InvalidState,
+                });
+            }
         }
         self.irq_chip.armed.store(true, Ordering::Release);
         Ok(Chipset {
@@ -322,7 +331,7 @@ pub(crate) struct Chipset {
     buses: Buses,
     /// Every device, kept alive for the chipset's lifetime; the buses hold
     /// the same references.
-    _devices: Vec<Arc<Mutex<dyn BusDevice>>>,
+    _devices: Vec<(&'static str, Arc<Mutex<dyn BusDevice>>)>,
 }
 
 impl Chipset {
@@ -341,6 +350,98 @@ impl Chipset {
     /// The buses, whose counters show the accesses no device claimed.
     pub(crate) fn buses(&self) -> &Buses {
         &self.buses
+    }
+
+    /// Whether every registered device supports stop-and-copy snapshots.
+    pub(crate) fn supports_snapshot(&self) -> bool {
+        self._devices.iter().all(|(_, device)| {
+            device
+                .lock()
+                .is_ok_and(|guard| guard.snapshot_support() == SnapshotSupport::Stopped)
+        })
+    }
+
+    /// Pauses every registered device in registration order. If any device
+    /// fails, previously paused devices are resumed in reverse order.
+    pub(crate) fn pause_devices(&self) -> Result<()> {
+        for (idx, (_, device)) in self._devices.iter().enumerate() {
+            let result = device
+                .lock()
+                .map_err(|_| Error::Snapshot(io::Error::other("device lock poisoned")))
+                .and_then(|mut guard| guard.pause());
+            if let Err(err) = result {
+                for (_, prev) in self._devices[..idx].iter().rev() {
+                    if let Ok(mut prev_guard) = prev.lock() {
+                        let _ = prev_guard.resume();
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resumes every registered device in registration order.
+    pub(crate) fn resume_devices(&self) -> Result<()> {
+        for (_, device) in &self._devices {
+            device
+                .lock()
+                .map_err(|_| Error::Snapshot(io::Error::other("device lock poisoned")))?
+                .resume()?;
+        }
+        Ok(())
+    }
+
+    /// Saves every registered device's state in registration order.
+    pub(crate) fn save_state(&self) -> Result<Vec<NamedDeviceSnapshot>> {
+        let mut states = Vec::with_capacity(self._devices.len());
+        for (name, device) in &self._devices {
+            let state = device
+                .lock()
+                .map_err(|_| Error::Snapshot(io::Error::other("device lock poisoned")))?
+                .save_state()?;
+            states.push(NamedDeviceSnapshot {
+                name: (*name).to_string(),
+                state,
+            });
+        }
+        Ok(states)
+    }
+
+    /// Restores every registered device's state after verifying an exact 1:1
+    /// match between `states` and the registered device names.
+    pub(crate) fn restore_state(&self, states: Vec<NamedDeviceSnapshot>) -> Result<()> {
+        let mut by_name = BTreeMap::new();
+        for entry in states {
+            if by_name.insert(entry.name.clone(), entry.state).is_some() {
+                return Err(Error::Snapshot(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate device snapshot: {}", entry.name),
+                )));
+            }
+        }
+        for (name, _) in &self._devices {
+            if !by_name.contains_key(*name) {
+                return Err(Error::Snapshot(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing device snapshot: {name}"),
+                )));
+            }
+        }
+        if by_name.len() != self._devices.len() {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected extra device snapshot",
+            )));
+        }
+        for (name, device) in &self._devices {
+            let state = by_name.remove(*name).expect("checked exact 1:1 match");
+            device
+                .lock()
+                .map_err(|_| Error::Snapshot(io::Error::other("device lock poisoned")))?
+                .restore_state(state)?;
+        }
+        Ok(())
     }
 }
 

@@ -5,6 +5,7 @@
 
 import { INestApplication, Logger, RequestTimeoutException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
+import { EventEmitter } from 'node:events'
 import { AddressInfo } from 'node:net'
 import { Reflector } from '@nestjs/core'
 import { lastValueFrom, Subject } from 'rxjs'
@@ -22,6 +23,7 @@ import { BoxStateWaiterService } from '../services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../services/checkpoint-recover.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxReadinessInterceptor } from './box-readiness.interceptor'
 
@@ -173,15 +175,31 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         now += 800
         return box
       })
+      let subscriber: EventEmitter | undefined
       if (path === 'waiter') {
         boxService.create.mockImplementation(async () => {
           now += 25
           return { ...started, state: BoxState.CREATING }
         })
-        const service = new BoxStateWaiterService(boxService as never, {} as never)
+        // The controller hands the CREATING snapshot to the waiter, so the real
+        // service goes through its subscription path; deliver the started event.
+        const stub = new EventEmitter() as any
+        stub.subscribe = jest.fn().mockResolvedValue(1)
+        stub.quit = jest.fn().mockResolvedValue(undefined)
+        subscriber = stub
+        const service = new BoxStateWaiterService(boxService as never, { duplicate: () => stub } as never)
         waiter.waitForStarted.mockImplementation(service.waitForStarted.bind(service))
       }
-      const response = await post(path === 'waiter' ? '/api/v1/boxes' : '/api/v1/boxes/box-1/start')
+      const pending = post(path === 'waiter' ? '/api/v1/boxes' : '/api/v1/boxes/box-1/start')
+      if (path === 'waiter') {
+        await new Promise((resolve) => setImmediate(resolve))
+        subscriber!.emit(
+          'message',
+          BOX_EVENT_CHANNEL,
+          JSON.stringify({ box: { id: started.id, state: BoxState.STARTED } }),
+        )
+      }
+      const response = await pending
       expect(response.status).toBe(201)
       expect((await response.json()).status).toBe('running')
       expect(Number(observed[1]['operation.duration_ms'])).toBe(25)

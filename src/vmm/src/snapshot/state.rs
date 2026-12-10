@@ -1,21 +1,24 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io;
+use std::{collections::HashSet, io};
 
 use boxlite_hypervisor::{X86VcpuState, X86VmState};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, config::MAX_VCPUS};
+use crate::{Error, Result, bus::NamedDeviceSnapshot, config::MAX_VCPUS};
 
 const CR0_PG: u64 = 1 << 31;
 const CR4_PAE: u64 = 1 << 5;
 const EFER_LMA: u64 = 1 << 10;
+const MAX_DEVICES: usize = 32;
+const MAX_DEVICE_PAYLOAD_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct MachineState {
     pub(crate) vcpus: Vec<VcpuRecord>,
     pub(crate) platform: X86VmState,
+    pub(crate) devices: Vec<NamedDeviceSnapshot>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -61,6 +64,21 @@ impl MachineState {
         }
         if state.platform.pit.is_none() {
             return Err(invalid("missing PIT state"));
+        }
+        if state.devices.len() > MAX_DEVICES {
+            return Err(invalid("too many device snapshots"));
+        }
+        let mut seen = HashSet::with_capacity(state.devices.len());
+        for entry in &state.devices {
+            if entry.name.is_empty() {
+                return Err(invalid("empty device snapshot name"));
+            }
+            if !seen.insert(entry.name.as_str()) {
+                return Err(invalid("duplicate device snapshot name"));
+            }
+            if entry.state.payload.len() > MAX_DEVICE_PAYLOAD_BYTES {
+                return Err(invalid("device snapshot payload exceeds limit"));
+            }
         }
         Ok(state)
     }

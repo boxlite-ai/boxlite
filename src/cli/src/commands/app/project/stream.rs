@@ -201,6 +201,17 @@ pub(in super::super) async fn follow(
             .get("error")
             .filter(|v| v.is_object())
             .unwrap_or(&result["error"]);
+        if let Some(mut refusal) = error
+            .as_object()
+            .filter(|_| error["code"] == "insufficient_balance")
+            .cloned()
+        {
+            refusal.insert("deployment".into(), json!(number));
+            refusal
+                .entry("next")
+                .or_insert_with(|| json!(boxlite::INSUFFICIENT_BALANCE_NEXT));
+            return Err(detailed_failure(Value::Object(refusal)));
+        }
         let step = error["step"].as_str().or_else(|| {
             detail["steps"]
                 .as_array()?

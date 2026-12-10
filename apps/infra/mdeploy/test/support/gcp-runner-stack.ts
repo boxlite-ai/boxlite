@@ -3,7 +3,7 @@ import type { RunnerRequest } from '../../stack/runners.ts'
 import { gcpRunnerProvider } from '../../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../../stack/runner-binary.ts'
 
-export function mockRunnerStack(t: TestContext) {
+export function mockRunnerStack(t: TestContext, runnerZones?: ReadonlyMap<string, string>) {
   const output = (value: any): any => ({ value, apply: (fn: (value: any) => any) => output(fn(value)) })
   const secretInputs = new WeakSet<object>()
   const resources = new Map<string, { args: any; options: any; resource: any }>()
@@ -46,6 +46,7 @@ export function mockRunnerStack(t: TestContext) {
   const provider = gcpRunnerProvider({
     project: 'project',
     zone: 'us-east5-a',
+    runnerZones,
     volumePrefix: 'boxlite-volume',
     artifactsBucket: 'artifacts',
     adminApiKey: 'admin',

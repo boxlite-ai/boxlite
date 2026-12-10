@@ -290,6 +290,7 @@ describe('API timing trace relationships', () => {
       boxActivityService: { updateLastActivityAt: jest.fn().mockResolvedValue(undefined) },
       organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
       eventEmitter: { emit: jest.fn() },
+      findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       findOneByIdOrName: BoxService.prototype.findOneByIdOrName,
       updateLastActivityAt: BoxService.prototype.updateLastActivityAt,
       ensureStartedForProxy: BoxService.prototype.ensureStartedForProxy,
@@ -310,6 +311,7 @@ describe('API timing trace relationships', () => {
       autoResume,
       {} as any,
       { forTarget: () => ({}), forTransfer: () => ({}) } as never,
+      { assertOrganizationIsNotSuspended: () => undefined } as never,
     )
     const req = {
       method: 'POST',

@@ -36,6 +36,8 @@ How to build, test, and change the code.
 
 Dated root-cause analyses and design studies, newest first.
 
+### November 11–23, 2026
+
 - 2026-11-23 · [Memory and VMState checkpoint API](investigations/2026-11-23-checkpoint-memory-vmstate-api.md): Defines full checkpoint options, capability checks, and the implementation order across the runtime, REST API, CLI, and SDKs.
 - 2026-11-23 · [Create Box subscription value](investigations/2026-11-23-create-box-subscription-value.md): catalog-derived subscription savings beside the PAYG estimate, billing-state rules, and draft-preserving plan access.
 
@@ -46,6 +48,8 @@ Dated root-cause analyses and design studies, newest first.
 - 2026-11-13 · [Filestore instance discovery](investigations/2026-11-13-filestore-instance-discovery.md): API-resolved NFS targets, explicit backend selection, and deterministic instance assignment.
 - 2026-11-11 · [CI resource labels](investigations/2026-11-11-ci-resource-labels.md): job-selected Box resources, quota enforcement and original-operation recovery.
 
+### November 6–10, 2026
+
 - 2026-11-10 · [One-shot Python stdin](investigations/2026-11-10-python-one-shot-stdin-eof.md): input ownership, EOF delivery, and streaming controls.
 - 2026-11-10 · [Desktop left navigation](investigations/2026-11-10-desktop-left-navigation.md): sidebar layout, hover preview and navigation behavior.
 - 2026-11-10 · [Desktop visual refinement](investigations/2026-11-10-desktop-visual-refinement.md): resource view consistency and desktop review findings.
@@ -53,12 +57,18 @@ Dated root-cause analyses and design studies, newest first.
 - 2026-11-06 · [CI capacity summary](investigations/2026-11-06-ci-capacity-meter.md): inline slot occupancy and owner capacity editing beside the runner filter.
 - 2026-11-06 · [SSH connection dialog](investigations/ssh-connection-dialog.md): progressive connection steps, saved-key recovery, and backend-compatible SSH controls.
 - 2026-11-06 · [Registration email policy](investigations/2026-11-06-registration-email-policy.md): disposable-domain rejection at platform account creation with existing-user access preserved.
+
+### September–November 4, 2026
+
 - 2026-11-04 · [CLI-managed SSH setup](investigations/ssh-quick-configuration.md): historical credential and printed-command design, superseded by direct OpenSSH login.
 - 2026-11-02 · [VMM virtio-net device](investigations/2026-11-02-vmm-virtio-net.md): guest queue framing, gvproxy stream backpressure, event contracts and device-only qualification.
 - 2026-10-28 · [Agent REST API design](investigations/2026-10-28-agent-rest-api-design.md): nine HTTP operations for agents, turns and interaction, with snapshot, retry and event-recovery contracts.
 - 2026-10-23 · [Organization activity facts](investigations/organization-activation-facts.md): lifecycle timestamps, transaction boundaries, and migration availability.
 - 2026-10-08 · [CLI device authorization discovery](investigations/cli-device-authorization.md)
 - 2026-09-18 · [Main command exit codes](investigations/box-exit-code-on-box-info.md): runner-backed reads, absent values, and notification-path boundaries.
+
+### July 2026 and earlier
+
 - 2026-07-19 · [Reaper: one wait, one place](investigations/reaper-exit-slot.md)
 - 2026-07-15 · [Collapse `start_attached` into `attach` and `start`](investigations/collapse-start-attached.md)
 - 2026-07-14 · [Container init creation via the zygote](investigations/init-build-via-zygote.md)

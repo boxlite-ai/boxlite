@@ -35,7 +35,7 @@ export interface StateDatabase {
 }
 
 export class StateConflict extends Error {
-  constructor() {
+  constructor(readonly writeKey?: string) {
     super('Listener state version changed; reload durable facts before retrying')
   }
 }

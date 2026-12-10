@@ -78,7 +78,14 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
     image: 'registry/api:commit',
     port: 3000,
     domain: 'dev.example.com',
-    environment: { CLOUD_APP_PROCESS_ROLE: 'api', CLOUD_APP_SOURCE_BUCKET: 'source-bucket', RUN_MIGRATIONS: 'true' },
+    environment: {
+      CLOUD_APP_PROCESS_ROLE: 'api',
+      CLOUD_APP_SOURCE_BUCKET: 'source-bucket',
+      RUN_MIGRATIONS: 'true',
+      // What a stage would set for the API's warm floor; the worker must
+      // override it, not inherit it.
+      DB_POOL_MIN: '20',
+    },
     secrets: { NEON_API_KEY: out('projects/cloud-test/secrets/neon/versions/1') },
     capabilities: [{ kind: 'manage-app-source', storage }],
   })
@@ -99,6 +106,7 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
   const env = Object.fromEntries(container.envs.map((item: any) => [item.name, item]))
   assert.equal(env.CLOUD_APP_PROCESS_ROLE.value, 'worker')
   assert.equal(env.RUN_MIGRATIONS.value, 'false')
+  assert.equal(env.DB_POOL_MIN.value, '0')
   assert.equal(env.NEON_API_KEY.value, undefined)
   assert.deepEqual(env.NEON_API_KEY.valueSource.secretKeyRef, { secret: 'neon', version: '1' })
   const grant = created.get('ApiCapability0')!

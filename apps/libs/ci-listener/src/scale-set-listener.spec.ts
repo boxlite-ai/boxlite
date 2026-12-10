@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { GitHubExecutionBackend } from './execution/backend'
+import { WorkerPool } from './execution/pool'
 import { WorkQueue } from './execution/work-queue'
 import { ExecutionJournal } from './execution/journal'
 import { scopeKey, decodeScope, ExecutionScope } from './execution/model'
@@ -312,6 +313,9 @@ const scenarios = [
   'recovers an acknowledged JIT upload',
   'takes over after acquisition before the ledger commit',
   'retries a redelivered offer with its original charged slot',
+  'rechecks a mixed offer after worker cleanup with quota open',
+  'rechecks a mixed offer after worker cleanup with quota paused',
+  'rechecks a mixed offer after worker cleanup with a second conflict',
   'releases an interrupted request omitted from the replacement session',
   'retains an interrupted acquisition that Actions still counts without a reoffer',
   'keeps the second hold after a delayed start confirms the first assignment',
@@ -1418,8 +1422,37 @@ for (const storage of ['sqlite', 'postgres'])
               }
               return fixture.fetch(input, options)
             })
-            fixture.publish(1, 0, [123])
-            await until(() => fixture.acknowledged.includes(1))
+            if (scenario.includes('redelivery')) {
+              const advance = ExecutionJournal.prototype.advance
+              const withdrawal = jest.spyOn(ExecutionJournal.prototype, 'advance').mockImplementation(async function (
+                this: ExecutionJournal,
+                ...args
+              ) {
+                const row = await advance.apply(this, args)
+                if (args[3].box?.phase === 'absent' && args[3].runner?.phase === 'absent') {
+                  // Let worker recovery finish deleting this reservation before the listener resumes.
+                  await until(() =>
+                    observe.mock.calls.some(
+                      ([e]) => e.event === 'ci-worker-released' && e.allocation === row.record.key,
+                    ),
+                  )
+                }
+                return row
+              })
+              try {
+                fixture.publish(1, 0, [123])
+                await until(() => fixture.acknowledged.includes(1) || fixture.sessions.length > 2)
+                expect(fixture.acknowledged).toEqual([1])
+                expect(fixture.sessions).toHaveLength(2)
+                expect(await journal.used(scope.organization)).toBe(0)
+                expect(observe).toHaveBeenCalledWith(expect.objectContaining({ event: 'ci-worker-released' }))
+              } finally {
+                withdrawal.mockRestore()
+              }
+            } else {
+              fixture.publish(1, 0, [123])
+              await until(() => fixture.acknowledged.includes(1))
+            }
             expect(refreshes).toBe(1)
             expect(fixture.acquired).toEqual(paused ? [] : [[123]])
             expect(attempts).toBe(paused ? 1 : 2)
@@ -1820,6 +1853,64 @@ for (const storage of ['sqlite', 'postgres'])
             }
             expect(fixture.acquired).toEqual([[32]])
             expect(await journal.used('tenant')).toBe(1)
+            return
+          }
+          if (scenario.startsWith('rechecks a mixed offer')) {
+            maximum = 4
+            const paused = scenario.endsWith('paused')
+            const conflictsAgain = scenario.endsWith('second conflict')
+            let resumeRecovery!: () => void
+            const admissionStarted = new Promise<void>((resolve) => {
+              resumeRecovery = resolve
+            })
+            const balance = WorkerPool.prototype.balanceScaleSets
+            const planner = jest.spyOn(WorkerPool.prototype, 'balanceScaleSets').mockImplementation(async function (
+              this: WorkerPool,
+              ...args
+            ) {
+              await admissionStarted
+              return balance.apply(this, args)
+            })
+            const permits = ExecutionJournal.prototype.permitsChargedRetry
+            const admission = jest.spyOn(ExecutionJournal.prototype, 'permitsChargedRetry')
+            admission.mockImplementationOnce(async function (this: ExecutionJournal, lease, scopeKey, policy) {
+              const allowed = await permits.call(this, lease, scopeKey, policy)
+              // Complete the cancellation after the listener counts slots and checks the original quota.
+              resumeRecovery()
+              await until(async () => (await journal.workers(lease, scopeKey)).rows.length === 1)
+              if (paused) maximum = 0
+              return allowed
+            })
+            if (conflictsAgain)
+              admission.mockImplementationOnce(async function (this: ExecutionJournal, lease, scopeKey, policy) {
+                const allowed = await permits.call(this, lease, scopeKey, policy)
+                await journal.reserve(lease, scopeKey, null, policy, { labels: ['boxlite'], scaleSet: 8 })
+                return allowed
+              })
+            try {
+              fixture.publish(1, 0, [31])
+              await until(() => fixture.acknowledged.includes(1))
+              fixture.loseBeforeAcquire = true
+              fixture.publish(2, 0, [32])
+              await until(() => fixture.sessions.length === 2)
+              fixture.publish(
+                3,
+                0,
+                [32],
+                [{ messageType: 'JobCompleted', runnerRequestId: 31, runnerId: 0, runnerName: '', result: 'canceled' }],
+              )
+              await until(() => fixture.acknowledged.includes(3) || fixture.sessions.length > 2)
+              expect(fixture.acknowledged).toEqual(conflictsAgain ? [1] : [1, 3])
+              expect(fixture.sessions).toHaveLength(conflictsAgain ? 3 : 2)
+              expect(fixture.acquired).toEqual(paused || conflictsAgain ? [[31]] : [[31], [32]])
+              expect(admission).toHaveBeenCalledTimes(2)
+              const failures = report.mock.calls.filter(([, , context]) => context?.stage === 'persist-target')
+              expect(failures).toHaveLength(conflictsAgain ? 1 : 0)
+            } finally {
+              resumeRecovery()
+              admission.mockRestore()
+              planner.mockRestore()
+            }
             return
           }
           if (scenario === 'retries a redelivered offer with its original charged slot') {

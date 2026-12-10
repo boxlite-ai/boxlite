@@ -5,6 +5,8 @@ How BoxLite's code fits together, for contributors: the runtime, and the hosted 
 
 ## Design documents
 
+- [Outbound connection and replacement contract](outbound-contract.md): shared target ownership,
+  transport selection, conditional updates, revision acknowledgements, and recovery examples.
 - [Hosted platform](platform/README.md): how the `apps/` services fit together, their
   [interfaces](platform/api.md), and their [data model](platform/schema.md).
 - [VMM](vmm/README.md): BoxLite's own VMM, which is replacing libkrun.
@@ -354,7 +356,11 @@ re-verify `exists()`, and lookup errors are never cached (evicting any stale ent
 ### Jailer (security isolation)
 
 Defense-in-depth sandbox around the shim process. The layers, platforms, and configuration are
-described in [Security](../../concepts/security.md).
+described in [Security](../../concepts/security.md). On Linux 5.7+ (`x86_64`/`aarch64`),
+`ShimSpawner` spawns the shim via a no-fork `clone3(CLONE_VM | CLONE_VFORK | CLONE_INTO_CGROUP)`
+path with atomic cgroup v2 placement and pre-`execve` setup; see the
+[Jailer threat model](../../../src/boxlite/src/jailer/README.md#no-fork-linux-spawn-and-atomic-cgroup-placement)
+for fallback conditions and contracts.
 
 On Linux, `bwrap` user-namespace capability probing (`src/boxlite/src/jailer/bwrap.rs`) uses a
 double-checked lock to singleflight concurrent cold starts, caching only successful probes so
@@ -590,6 +596,7 @@ Defined in `src/shared/proto/boxlite/v1/service.proto`:
 
 ```protobuf
 service Guest {
+  rpc Bootstrap(GuestBootstrapRequest) returns (GuestBootstrapResponse);
   rpc Init(GuestInitRequest) returns (GuestInitResponse);
   rpc Ping(PingRequest) returns (PingResponse);
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
@@ -662,16 +669,21 @@ Host                              Guest (Box)
   │                                 │
   │◀─── ready notification ─────────│ (vsock connect to port 2696)
   │                                 │
-  │──── Guest.Init ────────────────▶│ (mounts, rootfs, network)
-  │◀─── GuestInitResponse ──────────│
-  │                                 │
-  │──── Container.Init ────────────▶│ (OCI container setup)
-  │◀─── ContainerInitResponse ──────│
+  │──── Guest.Bootstrap ───────────▶│ (volumes, network, OCI container setup)
+  │◀─── GuestBootstrapResponse ─────│ (container result, guest info, started flag)
   │                                 │
   │──── Execution.ExecStream ──────▶│ (run commands)
   │◀─── started / output / exit ────│
   │                                 │
 ```
+
+`Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. It can
+also start init for a fresh boot with no user main command or published ports.
+Attach-before-start leaves init staged for a later `Container.Start`. The host
+falls back to the separate `Guest.Init` and `Container.Init` RPCs only when
+`Guest.Bootstrap` returns `Unimplemented`; it uses `Ping` on that path only if
+it needs to check a guest version or capability. Other bootstrap errors are
+reported without replaying initialization.
 
 ## SDK architecture
 
