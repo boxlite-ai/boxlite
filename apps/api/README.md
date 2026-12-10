@@ -182,12 +182,18 @@ made the change, serves the previous entry until that layer expires. Revocations
 the key under the unversioned `api-key:revoked:<hash>` and delete both validation names, so
 a revocation on this release clears both replica generations at once; a revocation performed
 by a replica on the earlier release cannot delete the versioned entry, which expires with
-its own TTL, and the flat entries its racing refills recreate are never read here. Failed
+its own TTL, and the flat entries its racing refills recreate are never read here. Two
+lifetimes bound how long a revoked key can keep authenticating on this release: the shared
+entry's TTL (three hours by default; the first rollout runs at the reduced
+`API_KEY_VALIDATION_CACHE_TTL_SECONDS` value and pre-existing entries keep the TTL they
+were written with), and the 60-second local principal layer in front of it — a revocation
+on another replica clears the shared entries but cannot evict a warm local principal, so
+the worst case is the configured TTL plus one local window. Failed
 shared invalidation falls back to the three-hour TTL. Legacy entries containing only an API
 key remain readable and are upgraded after the next successful user lookup — an account link
-relies on that: it deletes each moved key's entry and reseeds it with a short-lived key-only
-copy, so the next lookup serves the key immediately and re-resolves the new owner instead of
-caching the old one for the full TTL.
+relies on that: it deletes each moved key's entry, tombstones the moved user and reseeds the
+keys with a short-lived key-only copy, so the next lookup serves the key immediately and
+re-resolves the new owner instead of caching the old one for the full TTL.
 Deleting an
 organization removes its API keys in the deletion transaction, then sets a
 seven-day organization-block marker and deletes their validation entries. Cache

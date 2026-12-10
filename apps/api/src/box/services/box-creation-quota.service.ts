@@ -595,9 +595,11 @@ export class BoxCreationQuotaService {
    * hold every later cron pass past its own deadline. The deadline rejects
    * the wait, not the repair: an in-flight repair is never aborted (it
    * belongs to the caller that started it), and a repair the cron started
-   * still carries the timed signal below, so expiry releases its lease. A
-   * repair that keeps running past the expiry stays in the shared map until
-   * it settles, and the catch marks the organization dirty for the next
+   * still carries the timed signal below, so expiry releases its lease. The
+   * deadline also retires the stalled entry, so the next pass starts a fresh
+   * repair instead of joining one that may never settle — a repair that keeps
+   * running past expiry finishes detached, its own finally identity-guarding
+   * any replacement, and the catch marks the organization dirty for this
    * pass. */
   private async boundedReconcileWait(organizationId: string): Promise<boolean> {
     const repair = this.reconcileShared(organizationId, AbortSignal.timeout(RECONCILE_CRON_DEADLINE_MS))
@@ -606,10 +608,17 @@ export class BoxCreationQuotaService {
       return (await Promise.race([
         repair,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5)),
-            RECONCILE_CRON_DEADLINE_MS,
-          )
+          timer = setTimeout(() => {
+            // Retire the entry on expiry: a repair still pending after its own
+            // signal fired is stalled on something that cannot be joined
+            // usefully. Without this, single-replica deployments keep joining
+            // the same dead promise and return false 429s even after Redis and
+            // PostgreSQL recover. The identity check inside reconcileShared's
+            // finally protects any replacement from the old repair's late
+            // settle.
+            this.reconciliations.delete(organizationId)
+            reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5))
+          }, RECONCILE_CRON_DEADLINE_MS)
         }),
       ])) as boolean
     } finally {

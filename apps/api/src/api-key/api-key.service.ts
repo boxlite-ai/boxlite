@@ -143,11 +143,19 @@ export class ApiKeyService {
   // otherwise reject every validation fill for the remaining TTL and the key
   // would 401 until the tombstone expires. Startup-only, so a failure just
   // warns; the next request refills from PostgreSQL and the entry is dropped
-  // there.
+  // there. The del is raced against a startup deadline: a connected-but-silent
+  // Redis must not hold bootstrap hostage — an unresolved cleanup leaves the
+  // tombstone in place (the recreated key stays rejected until it is cleared)
+  // and the warn keeps that diagnosable.
   private async clearRevocationTombstone(keyHash: string): Promise<void> {
     const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
     try {
-      await this.redis.del(tombstoneKey)
+      await Promise.race([
+        this.redis.del(tombstoneKey),
+        setTimeout(5_000).then(() => {
+          throw new Error('revocation-tombstone cleanup deadline exceeded')
+        }),
+      ])
     } catch (error) {
       this.logger.warn(`Could not clear the revocation tombstone ${tombstoneKey}: ${error}`)
     }
@@ -260,25 +268,44 @@ export class ApiKeyService {
   // is rejected instead of caching the revoked answer for the full TTL. Both
   // validation names go — the wrapped entry this release reads and the flat
   // twin replicas on the previous release read — so the revocation clears
-  // both replica generations at once. The two writes fail separately and are
-  // each retried: a lost tombstone would let a refill race republish the
-  // revoked entry for the remaining TTL, and the entries — not the marker —
-  // are what keep serving a revoked key.
+  // both replica generations at once. The marker write is raced against a
+  // short deadline (see below): a rejection retries like the delete, but a
+  // silent stall must never postpone the eviction of a revoked key.
   private async invalidateApiKeyCache(keyHash: string): Promise<void> {
     const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
     const cacheKey = apiKeyValidationCacheKey(keyHash)
     const legacyCacheKey = apiKeyValidationCacheKeyLegacy(keyHash)
+    // The marker write is raced against a short deadline: a rejection retries
+    // like the delete, but a silent stall (no reply, no rejection) would hang
+    // this loop forever and postpone the eviction of a revoked key past every
+    // retry — after one bounded attempt the marker is left unresolved and the
+    // deletes proceed; a marker that lands late only accelerates a refill
+    // block.
     for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        await this.redis.set(tombstoneKey, '1', 'PX', API_KEY_REVOKED_TTL_MS)
-        break
-      } catch (error) {
+      const write = this.redis.set(tombstoneKey, '1', 'PX', API_KEY_REVOKED_TTL_MS)
+      let writeError: unknown
+      const outcome = await Promise.race([
+        write.then(
+          () => 'settled' as const,
+          (error: unknown) => {
+            writeError = error
+            return 'rejected' as const
+          },
+        ),
+        setTimeout(2_000).then(() => 'stalled' as const),
+      ])
+      if (outcome === 'settled') break
+      if (outcome === 'rejected') {
         if (attempt === 2) {
-          this.logger.error(`Error tombstoning revoked API key ${tombstoneKey} (keyHash ${keyHash}):`, error)
+          this.logger.error(`Error tombstoning revoked API key ${tombstoneKey} (keyHash ${keyHash}):`, writeError)
         } else {
           await setTimeout(50 * 2 ** attempt)
         }
+        continue
       }
+      void write.catch(() => undefined)
+      this.logger.warn(`Tombstone write stalled past 2s (keyHash ${keyHash}); proceeding with the deletes and leaving the marker unresolved`)
+      break
     }
     for (let attempt = 0; attempt < 3; attempt++) {
       try {

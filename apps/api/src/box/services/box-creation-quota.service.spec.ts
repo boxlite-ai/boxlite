@@ -654,9 +654,10 @@ describe('BoxCreationQuotaService', () => {
       await assertion
 
       expect(deadline).toHaveBeenCalledWith(30_000)
-      // The joined repair was never aborted and its entry survives — only a
-      // settled repair removes itself.
-      expect((service as any).reconciliations.get(organizationId)).toBe(hung)
+      // The deadline retires the stalled entry (its own signal has long
+      // fired and its lease is already released), so the next tick starts a
+      // fresh repair instead of joining a promise that may never settle.
+      expect((service as any).reconciliations.get(organizationId)).toBeUndefined()
       expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
       expect((service as any).dirtyOrganizations.has(otherOrganizationId)).toBe(false)
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('Redis quota reconciliation failed'))
