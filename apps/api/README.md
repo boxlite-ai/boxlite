@@ -841,8 +841,10 @@ first requests do not pay fresh physical-connection setup. Warmup is skipped ent
 `skipConnections` is enabled or the floor is `0`, logs failures, and bounds the startup wait
 to 30 seconds before proceeding to `listen()`.
 
-`DB_POOL_AGGRESSIVE_WARMUP_ENABLED=true` holds the pool at its ceiling instead of its floor: the floor
-becomes `DB_POOL_MAX`, and the boot warmup fills to the ceiling in rounds of five connections. Each
+`DB_POOL_AGGRESSIVE_WARMUP_ENABLED` holds the pool at its ceiling instead of its floor by
+default — the floor becomes `DB_POOL_MAX`, and the boot warmup fills to the ceiling in
+rounds of five connections; set `DB_POOL_AGGRESSIVE_WARMUP_ENABLED=false` to fall back to
+the floor. Each
 opened connection stays checked out until it has answered `SELECT 1` and the fill ends, because
 pg-pool hands a released client to the next caller and the pool would never grow. `DatabasePoolWarmup`
 then ticks every ten seconds to replace what was lost and to prove one batch of the idle connections.
@@ -2060,13 +2062,16 @@ deadline, and proxying does not retry non-idempotent POSTs.
 ## Speculative commercial admission
 
 `BOX_CREATION_QUOTA_REDIS_ENABLED` and `BOX_CREATION_SPECULATIVE_CREATE_ENABLED` are
-independent and default to false. Speculative creation requires both. When enabled,
-a fresh create persists `creationAdmission=pending`, dispatches Runner creation, and
+independent and default to true; set either to `false` to opt out. Speculative creation
+requires both. A fresh create persists `creationAdmission=pending`, dispatches Runner creation, and
 resolves Commerce concurrency and per-box limits concurrently with startup. A
 warm-pool claim has no startup to overlap: it reserves quota only after every check
 that can refuse the request, so a refusal never holds a slot, and persists
 `creationAdmission=admitted` directly. A successful response still requires both
-`admitted` and `STARTED`; checkpoint creation retains synchronous admission.
+`admitted` and `STARTED`; checkpoint creation retains synchronous admission. The
+pre-deploy migrations must run before the first deployment that serves traffic with
+these defaults, and rolling back to a build without them reintroduces the mixed
+fleet windows described below.
 
 Only commercial checks move after dispatch. Authentication, organization and data
 permissions, suspension, local validation, registry admission, image resolution,
@@ -2345,8 +2350,9 @@ The jsonb guard is `pg_input_is_valid`, the reason for the PostgreSQL 16 floor a
 
 ## Direct CREATE_BOX dispatch
 
-`RUNNER_DIRECT_CREATE_ENABLED=true` lets a fresh CREATE_BOX skip the runner's long-poll.
-It defaults to false and has no organization override. Only an ordinary fresh CREATE_BOX
+`RUNNER_DIRECT_CREATE_ENABLED` lets a fresh CREATE_BOX skip the runner's long-poll; it
+defaults to true and `RUNNER_DIRECT_CREATE_ENABLED=false` falls back to the long-poll
+chain. It has no organization override. Only an ordinary fresh CREATE_BOX
 assigned to a READY v2 runner whose latest heartbeat declares `direct-create-v1` and that
 has an `apiUrl` is dispatched directly: the API inserts the job as `IN_PROGRESS` and POSTs
 it to the runner's authenticated `POST /internal/jobs/:jobId/direct-create`, which

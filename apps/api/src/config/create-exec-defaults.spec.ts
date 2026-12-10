@@ -22,11 +22,11 @@ describe('speculative create optimization defaults', () => {
     return require('./configuration').configuration
   }
 
-  it('keeps speculative create and Redis quota opt-in with a bounded in-flight default', () => {
+  it('defaults speculative create and the Redis quota on with a bounded in-flight default', () => {
     const config = read()
 
-    expect(config.boxCreationQuota.redisEnabled).toBe(false)
-    expect(config.boxCreationSpeculativeCreate.enabled).toBe(false)
+    expect(config.boxCreationQuota.redisEnabled).toBe(true)
+    expect(config.boxCreationSpeculativeCreate.enabled).toBe(true)
     expect(config.boxCreationSpeculativeCreate.inflightLimit).toBe(100)
     expect(config.apiKey.validationCacheTtlSeconds).toBe(10_800)
   })

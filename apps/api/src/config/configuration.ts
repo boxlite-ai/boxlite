@@ -85,7 +85,7 @@ function databasePool(): {
   if (idleTimeoutMillis > 2_147_483_647) {
     throw new Error('DB_POOL_IDLE_TIMEOUT_MS exceeds the Node.js timer limit')
   }
-  const enabled = process.env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED === 'true'
+  const enabled = process.env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED !== 'false'
   return {
     max: effectiveMax,
     // pg-pool evicts an idle client only while the pool holds more than the
@@ -898,10 +898,10 @@ const configuration = {
     apiKey: process.env.BILLING_API_KEY,
   },
   boxCreationQuota: {
-    redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED === 'true',
+    redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED !== 'false',
   },
   boxCreationSpeculativeCreate: {
-    enabled: process.env.BOX_CREATION_SPECULATIVE_CREATE_ENABLED === 'true',
+    enabled: process.env.BOX_CREATION_SPECULATIVE_CREATE_ENABLED !== 'false',
     inflightLimit: requiredCount(
       process.env.BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT,
       100,
@@ -1052,7 +1052,7 @@ const configuration = {
     enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
   },
   runnerDirectCreate: {
-    enabled: process.env.RUNNER_DIRECT_CREATE_ENABLED === 'true',
+    enabled: process.env.RUNNER_DIRECT_CREATE_ENABLED !== 'false',
   },
   runnerHealthTimeout: parseInt(process.env.RUNNER_HEALTH_TIMEOUT_SECONDS || '3', 10),
   warmPool: {
