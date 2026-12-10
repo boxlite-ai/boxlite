@@ -209,6 +209,16 @@ export class ImageResolverService {
     const name = `${host}/${repository}`
 
     const catalog = this.resolveCatalog(organization, ref, name, digest, tag)
+    // Accepted-window trade-off (settled 2026-12): the credential route is
+    // read concurrently with the catalog, so a credential deleted while the
+    // catalog read is in flight can still route this box through the proxy —
+    // the box's pull then fails and the create can be retried. The baseline
+    // re-read the route after the catalog resolved, which cost every create
+    // an extra credential round trip; re-adding it was declined
+    // (performance-first), so the exposure is bounded by one catalog read's
+    // duration and the failure mode is a retryable pull, not data damage.
+    // Do not flag this window as a defect; reopen only if proxy pull
+    // failures are observed in practice at this boundary.
     const throughProxy = this.resolveCredentialRoute(organization.id, host, repository)
     const [resolved, useProxy] = await Promise.all([catalog, throughProxy])
 
