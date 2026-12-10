@@ -3,7 +3,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { IngressTransaction, ListenerState } from './state/store'
 import { Json, StateConflict, StateCorrupt } from './state/database'
 import { parseResourceLabels } from './resource-labels'
-import { JobIdentityConflict, JobObservation, jobObservationChanges } from './job-observation'
+import { JobIdentityConflict, JobObservation, jobObservationChanges, JobRejection } from './job-observation'
 
 export interface WakeHint {
   installationId: number
@@ -189,7 +189,10 @@ export class ListenerInbox {
       ])
     })
   }
-  async receive(notification: VerifiedWebhook): Promise<'stored' | 'duplicate'> {
+  async receive(
+    notification: VerifiedWebhook,
+    admission?: (labels: string[]) => JobRejection | undefined,
+  ): Promise<'stored' | 'duplicate'> {
     const observation = notification.observation
       ? { ...notification.observation, labels: [...notification.observation.labels] }
       : undefined
@@ -261,8 +264,9 @@ export class ListenerInbox {
       )
         throw new WebhookError(409, 'Job identity conflicts with a previous notification')
       let changes
+      const rejection = observation?.status === 'queued' ? admission?.(observation.labels) : undefined
       try {
-        changes = observation && fact ? jobObservationChanges(rows.get(fact), hint, observation) : []
+        changes = observation && fact ? jobObservationChanges(rows.get(fact), hint, observation, rejection) : []
       } catch (error) {
         if (error instanceof JobIdentityConflict) throw new WebhookError(409, error.message)
         throw error
@@ -279,7 +283,7 @@ export class ListenerInbox {
           },
         },
         ...changes,
-        ...(notice && observation?.status === 'queued' && changes.length
+        ...(notice && observation?.status === 'queued' && changes.length && !rejection
           ? [
               {
                 key: notice,
@@ -287,7 +291,7 @@ export class ListenerInbox {
                 payload: { ...hint, labels: [...observation.labels] } as unknown as Json,
               },
             ]
-          : notice && priorNotice && observation?.status !== 'queued'
+          : notice && priorNotice && (observation?.status !== 'queued' || rejection)
             ? [{ key: notice, expected: priorNotice.version }]
             : []),
       ])

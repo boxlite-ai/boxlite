@@ -55,6 +55,7 @@ export class BoxAutoResumeService {
     organization: Organization,
     admit?: ProxyAdmission,
     timing: RequestTiming = requestTiming(),
+    activeReplacement = false,
   ): Promise<void> {
     const boxId = admittedBox.id
     let confirmedAt: number | undefined
@@ -72,7 +73,7 @@ export class BoxAutoResumeService {
       })
     let finish = isReady(admittedBox) ? undefined : begin()
     try {
-      let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted)
+      let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted, activeReplacement)
       const stopping =
         box.state === BoxState.STOPPING ||
         (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STOPPED)
@@ -80,7 +81,7 @@ export class BoxAutoResumeService {
       finish ??= begin()
       if (stopping) {
         await this.boxStateWaiter.waitForStopped(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS)
-        box = await this.submitOrJoinStart(box.id, organization, admit, onStarted)
+        box = await this.submitOrJoinStart(box.id, organization, admit, onStarted, activeReplacement)
       }
       if (box.state !== BoxState.STARTED) {
         await this.boxStateWaiter.waitForStarted(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS, onStarted)
@@ -99,6 +100,7 @@ export class BoxAutoResumeService {
     organization: Organization,
     admit: ProxyAdmission | undefined,
     onStarted: () => void,
+    activeReplacement: boolean,
   ): Promise<Box> {
     const lockKey = getStateChangeLockKey(boxId)
     const deadline = Date.now() + AUTO_RESUME_TIMEOUT_SECONDS * 1000
@@ -110,7 +112,9 @@ export class BoxAutoResumeService {
     }
 
     try {
-      const box = await this.boxService.ensureStartedForProxy(boxId, organization, admit)
+      const box = activeReplacement
+        ? await this.boxService.ensureStartedForProxy(boxId, organization, admit, true)
+        : await this.boxService.ensureStartedForProxy(boxId, organization, admit)
       if (isReady(box)) onStarted()
       return box
     } finally {

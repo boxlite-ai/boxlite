@@ -655,9 +655,12 @@ export interface JsSshHandle {
 }
 
 export interface MountOptions {
-  source: string;
+  source?: string;
   target: string;
   readOnly?: boolean;
+  managedVolume?: string;
+  /** An existing directory inside `managedVolume`; needs `managedVolume`. */
+  subPath?: string;
 }
 
 /**
@@ -672,11 +675,13 @@ export interface MountInfo {
   target: string;
   readOnly: boolean;
   state: MountState;
+  managedVolume: string | null;
+  subPath: string | null;
 }
 
-/** Runtime directory mounts of one box, reached as `box.mount`. */
+/** Runtime directory and managed volume mounts of one box, reached as `box.mount`. */
 export interface MountHandle {
-  /** Deliver a directory; a stopped box saves it for its next start. */
+  /** Deliver a directory, a local managed volume, or one directory of a volume; a stopped box saves it for its next start. */
   add(options: MountOptions): Promise<MountInfo>;
   /** Fails with code `not_found` when no mount is at `target`. */
   remove(target: string): Promise<void>;

@@ -16,7 +16,8 @@ import { Tunnel } from '../entities/tunnel.entity'
 // window bounds only inbound and box-state changes, and a lookup racing a revoke.
 const ACCESS_CACHE_TTL_SECONDS = 3
 
-type ActiveTunnel = Pick<Tunnel, 'id' | 'accessMode' | 'tokenHash' | 'authGeneration'>
+type TunnelOwner = { organizationId: string; activityExtendsLifetime: boolean }
+type ActiveTunnel = Pick<Tunnel, 'id' | 'accessMode' | 'tokenHash' | 'authGeneration'> & TunnelOwner
 
 @Injectable()
 export class TunnelService {
@@ -86,6 +87,8 @@ export class TunnelService {
     return {
       id: tunnel.id,
       boxId,
+      organizationId: tunnel.organizationId,
+      activityExtendsLifetime: tunnel.activityExtendsLifetime,
       port,
       isPublic,
       authGeneration: tunnel.authGeneration,
@@ -109,19 +112,27 @@ export class TunnelService {
   }
 
   async isPublicAccessAllowed(boxId: string, port: number): Promise<boolean> {
+    return (await this.publicTunnelOwner(boxId, port)) !== null
+  }
+
+  async publicTunnelOwner(boxId: string, port: number): Promise<TunnelOwner | null> {
     this.assertPort(port)
-    return (await this.activeTunnel(boxId, port))?.accessMode === 'public'
+    const tunnel = await this.activeTunnel(boxId, port)
+    if (tunnel?.accessMode !== 'public') return null
+    return { organizationId: tunnel.organizationId, activityExtendsLifetime: tunnel.activityExtendsLifetime }
   }
 
   private async activeTunnel(boxId: string, port: number): Promise<ActiveTunnel | null> {
     const cacheKey = this.accessCacheKey(boxId, port)
     const cached = await this.redis.get(cacheKey)
     if (cached) {
-      return JSON.parse(cached) as ActiveTunnel | null
+      const tunnel = JSON.parse(cached) as ActiveTunnel | null
+      if (!tunnel || tunnel.organizationId) return tunnel
     }
     const tunnel = await this.tunnels
       .createQueryBuilder('tunnel')
       .innerJoin('tunnel.box', 'box')
+      .addSelect(['box.organizationId', 'box.autoStop', 'box.autoDelete'])
       .where('tunnel.box_id = :boxId', { boxId })
       .andWhere('tunnel.port = :port', { port })
       .andWhere('tunnel.revoked_at IS NULL')
@@ -131,6 +142,8 @@ export class TunnelService {
     const active = tunnel
       ? {
           id: tunnel.id,
+          organizationId: tunnel.box!.organizationId,
+          activityExtendsLifetime: tunnel.box!.autoStop > 0 || tunnel.box!.autoDelete > 0,
           accessMode: tunnel.accessMode,
           tokenHash: tunnel.tokenHash,
           authGeneration: tunnel.authGeneration,

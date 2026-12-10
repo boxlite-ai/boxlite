@@ -460,13 +460,20 @@ The default polling deadline is two minutes. Network waits occur outside SQL tra
 
 A failed admission or repository discovery leaves original allocations eligible for cleanup. Rediscovering a scope invalidates pending drain decisions before they can close an undispatched worker.
 
+Hosted CI checks the installation owner's local billing state at webhook admission, before reserving capacity, and before creating a Runner Box. An accepted webhook still returns 204. The workflow job's `job-fact/<installation>/<job>` stores `rejection.code` and `rejection.message` on a billing refusal. Replayed deliveries and repository scans leave that job settled. A refused reservation releases quota and stores the same reason in `worker-rejection/<worker>` once the listener confirms that creation never happened. Other organizations and new jobs after a top-up can continue to reserve capacity.
+
 An idle poll with pending acquisitions reconciles them against statistics for that set. An explicit zero acquired and zero assigned releases the hold. A missing acquired count preserves it.
+
+When the listener withdraws an undispatched reservation, it marks the Box and runner absent and returns quota in the same transaction.
+Worker recovery removes the allocation and its memberships. The listener can acknowledge the persisted target even if recovery finishes first.
 
 A completed long poll can carry an older capacity estimate. The listener rechecks the current policy and charges shared quota before acquiring offers.
 
 Ten assigned jobs with ten reserved slots and no workers in flight dispatch ten Box creates in one pass. Each worker commits its create intent before calling the Box service. The next pass counts those starts toward the target. The same transaction advances the scope activity version using its locked, current membership count.
 
 A redelivered offer and a retry after a session-token refresh both recheck the held slots and current quota policy. The retry intent records the scope’s observed allocation version in the same transaction. If a Box starts, begins closing, or becomes absent after the worker count was read, the listener rechecks capacity before retrying the request.
+
+One message can cancel one job and reoffer another. If worker cleanup changes scope membership before the retry intent commits, the listener recounts eligible slots and reads the current quota once more. It acquires the reoffered job only after the guarded write succeeds. A second conflict leaves the message available for redelivery.
 
 If a scope drain released those reservations, the set must obtain new quota. Held reservations start a Box only when GitHub confirms assigned demand.
 

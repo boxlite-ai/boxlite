@@ -56,6 +56,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
   let dispatcher: McpDispatcher | undefined
   let runnerCalls = 0
   const boxService = {
+    findStartedExecAdmissionById: jest.fn(async () => null),
     findOneByIdOrName: jest.fn(async (id: string) => ({
       id,
       organizationId,

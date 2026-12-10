@@ -58,7 +58,10 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
       `CREATE TABLE "${appSchema}".apps (id TEXT PRIMARY KEY, org_id UUID NOT NULL, name TEXT NOT NULL, deleted_at TIMESTAMPTZ)`,
     )
     await source.query(
-      `CREATE TABLE "${appSchema}".envs (id TEXT PRIMARY KEY, app_id TEXT NOT NULL REFERENCES "${appSchema}".apps(id), name TEXT NOT NULL, public_url TEXT)`,
+      `CREATE TABLE "${appSchema}".envs (id TEXT PRIMARY KEY, app_id TEXT NOT NULL REFERENCES "${appSchema}".apps(id), name TEXT NOT NULL, public_url TEXT, live_deployment INTEGER)`,
+    )
+    await source.query(
+      `CREATE TABLE "${appSchema}".deployments (env_id TEXT NOT NULL REFERENCES "${appSchema}".envs(id) ON DELETE CASCADE, number INTEGER NOT NULL, release INTEGER, PRIMARY KEY (env_id, number))`,
     )
     await source.query(
       `CREATE TABLE "${appSchema}".activity (id BIGSERIAL PRIMARY KEY, app_id TEXT NOT NULL, env TEXT, actor TEXT NOT NULL, action TEXT NOT NULL, detail JSONB, ts TIMESTAMPTZ NOT NULL)`,
@@ -109,7 +112,7 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
     subscriptions.read.mockReset().mockResolvedValue({ status: 'unavailable', expiresAt: 0 })
     subscriptions.refresh.mockReset().mockImplementation(() => subscriptions.read())
     await source.query(
-      `TRUNCATE "${schema}".custom_domain_config, "${schema}".domain, "${schema}".organization, "${appSchema}".activity, "${appSchema}".envs, "${appSchema}".apps`,
+      `TRUNCATE "${schema}".custom_domain_config, "${schema}".domain, "${schema}".organization, "${appSchema}".activity, "${appSchema}".deployments, "${appSchema}".envs, "${appSchema}".apps`,
     )
     await source.query(`INSERT INTO "${schema}".organization (id, domain_count_limit) VALUES ($1, 5), ($2, 5)`, [
       ORG,

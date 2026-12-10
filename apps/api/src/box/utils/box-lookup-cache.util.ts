@@ -4,6 +4,15 @@
  */
 
 export const BOX_LOOKUP_CACHE_TTL_MS = 10_000
+
+/**
+ * TTL of the exec-snapshot ordering fence (`box:exec-snapshot-wm:v1:<id>`).
+ * The watermark stores the last accepted write-through timestamp and must
+ * outlive the projection (10s) so delayed stale write-throughs stay rejected
+ * after the projection expires; one hour covers offline-queue flushes and
+ * retries, and self-cleans boxes that stop being written.
+ */
+export const SNAPSHOT_WATERMARK_TTL_MS = 3_600_000
 export const BOX_ORG_ID_CACHE_TTL_MS = 60_000
 
 type BoxLookupCacheKeyArgs = {
