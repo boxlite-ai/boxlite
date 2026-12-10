@@ -49,14 +49,24 @@ export class AddBoxCreationAdmission1796083200000 implements MigrationInterface 
     // Dropping the columns strands in-flight speculative work: a pending or
     // rejected Box could never be compensated afterwards. Destroyed rejected
     // tombstones are already compensated and only wait out the cleanup
-    // retention window — they must not block the rollback.
-    const [{ stranded }] = await queryRunner.query(
-      `SELECT count(*)::int AS stranded FROM "box" WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`,
+    // retention window — they must not block the rollback. The scan runs only
+    // while the column it reads still exists: a rollback interrupted after
+    // the DROP, or run against a table that has already lost the columns, is
+    // then retryable instead of failing on a missing column — the drops
+    // themselves are all IF EXISTS.
+    const admissionColumn = await queryRunner.query(
+      `SELECT 1 AS present FROM pg_attribute
+      WHERE attrelid = to_regclass('box') AND attname = 'creationAdmission' AND NOT attisdropped`,
     )
-    if (stranded > 0) {
-      throw new Error(
-        `Cannot revert box creation admission: ${stranded} box(es) are still pending or rejected; drain or destroy them first`,
+    if (admissionColumn.length > 0) {
+      const [{ stranded }] = await queryRunner.query(
+        `SELECT count(*)::int AS stranded FROM "box" WHERE "creationAdmission" <> 'admitted' AND "state" <> 'destroyed'`,
       )
+      if (stranded > 0) {
+        throw new Error(
+          `Cannot revert box creation admission: ${stranded} box(es) are still pending or rejected; drain or destroy them first`,
+        )
+      }
     }
     await queryRunner.query('DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"')
     // Bound the ACCESS EXCLUSIVE wait the column DROP takes on the hot box

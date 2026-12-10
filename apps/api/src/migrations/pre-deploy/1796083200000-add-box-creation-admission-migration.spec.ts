@@ -59,7 +59,7 @@ describe('AddBoxCreationAdmission1796083200000', () => {
     const runner = {
       query: jest.fn(async (sql: string) => {
         statements.push(sql)
-        return sql.includes('SELECT count(*)') ? [{ stranded: 0 }] : undefined
+        return sql.includes('pg_attribute') ? [{ present: 1 }] : sql.includes('SELECT count(*)') ? [{ stranded: 0 }] : undefined
       }),
     }
 
@@ -70,12 +70,30 @@ describe('AddBoxCreationAdmission1796083200000', () => {
     expect(statements.join('\n')).toContain('DROP COLUMN IF EXISTS "creationAdmission"')
   })
 
+  it('skips the stranded scan when the admission column is already gone', async () => {
+    const statements: string[] = []
+    const runner = {
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql)
+        return sql.includes('pg_attribute') ? [] : undefined
+      }),
+    }
+
+    await new AddBoxCreationAdmission1796083200000().down(runner as any)
+
+    // A rollback interrupted after the DROP stays retryable: no stranded scan
+    // against a missing column, and the guarded drops still run.
+    expect(statements.join('\n')).not.toContain('SELECT count(*)')
+    expect(statements.join('\n')).toContain('DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"')
+    expect(statements.join('\n')).toContain('DROP COLUMN IF EXISTS "creationAdmission"')
+  })
+
   it('refuses rollback while boxes remain pending or rejected', async () => {
     const statements: string[] = []
     const runner = {
       query: jest.fn(async (sql: string) => {
         statements.push(sql)
-        return sql.includes('SELECT count(*)') ? [{ stranded: 3 }] : undefined
+        return sql.includes('pg_attribute') ? [{ present: 1 }] : sql.includes('SELECT count(*)') ? [{ stranded: 3 }] : undefined
       }),
     }
 
@@ -84,7 +102,8 @@ describe('AddBoxCreationAdmission1796083200000', () => {
     )
     // Destroyed rejected tombstones are already compensated and only wait out
     // the 24h cleanup retention window — they must not block the rollback.
-    expect(statements[0]).toContain(`AND "state" <> 'destroyed'`)
+    const strandedAt = statements.findIndex((statement) => statement.includes('SELECT count(*)'))
+    expect(statements[strandedAt]).toContain(`AND "state" <> 'destroyed'`)
     // The guard must fire before any destructive statement runs.
     expect(runner.query).not.toHaveBeenCalledWith(expect.stringContaining('DROP INDEX'))
     expect(runner.query).not.toHaveBeenCalledWith(expect.stringContaining('DROP COLUMN'))

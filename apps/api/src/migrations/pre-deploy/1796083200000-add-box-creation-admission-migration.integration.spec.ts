@@ -84,6 +84,22 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
     await runner.release()
   })
 
+  it('stays retryable when the columns are already gone', async () => {
+    const runner = dataSource.createQueryRunner()
+    const migration = new AddBoxCreationAdmission1796083200000()
+    await migration.up(runner)
+    await migration.down(runner)
+    // A rollback that already ran — or one interrupted after the DROP — must
+    // not fail on the missing column the stranded scan reads: it skips the
+    // scan and the IF EXISTS drops turn into no-ops.
+    await migration.down(runner)
+    const columns = await runner.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = 'box'`,
+    )
+    expect(columns.map((row) => row.column_name)).toEqual(['id', 'state'])
+    await runner.release()
+  })
+
   it('ignores destroyed rejected tombstones when deciding whether rollback is safe', async () => {
     // Compensation only destroys: a rejected Box's tombstone waits out the 24h
     // cleanup retention as state=destroyed, and blocking the rollback on rows
