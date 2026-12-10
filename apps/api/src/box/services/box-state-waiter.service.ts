@@ -6,98 +6,120 @@
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { BadRequestException, Injectable, Logger, OnModuleDestroy, RequestTimeoutException } from '@nestjs/common'
+import { context } from '@opentelemetry/api'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
-import { BoxDto, BoxProgressDto } from '../dto/box.dto'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { BadRequestError } from '../../exceptions/bad-request.exception'
+import { BoxDto } from '../dto/box.dto'
 import { Box } from '../entities/box.entity'
+import { BoxState } from '../enums/box-state.enum'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
-import { BoxState } from '../enums/box-state.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
+import { reportedBoxState } from '../utils/box-state.util'
 import { BoxService } from './box.service'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
-import { context } from '@opentelemetry/api'
 
-// A caller that passes the row it just INSERTed sets freshFromInsert: that box
-// cannot have a cache entry yet, so the waiter skips the post-subscribe cached
-// re-read — on the create path that read is a guaranteed TypeORM cache miss
-// plus a backfill SET. The skip applies only when the event subscription was
-// already established when the wait began: a warm subscription receives
-// everything published after the snapshot, while a subscription that still has
-// to be set up (first wait after boot, or after a failed subscription) loses
-// events published before its SUBSCRIBE lands, and only the re-read recovers
-// those promptly. The 2s fresh-read timer below stays armed as the backstop,
-// so even a mislabeled box settles on its true state.
-type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'> & { freshFromInsert?: boolean }
-
-// What the timeout's diagnostic read answers: the box row, the enrichment it
-// needed to explain a mid-pull wait, or the error that lost the race.
-type TimedOutDiagnosticRead = {
-  box: Box | undefined
-  progress: BoxProgressDto | undefined
-  error: unknown
-}
-
-// Grace period before the post-subscribe fresh PG read. Events normally settle
-// the wait well inside it, so the fresh read only fires for stale caches or
-// genuinely long transitions.
+const HEARTBEAT_INTERVAL_MS = 5000
+const SUBSCRIBER_COMMAND_TIMEOUT_MS = 1000
 const FRESH_STATE_READ_FALLBACK_DELAY_MS = 2_000
-
-// Ceiling for the timeout's diagnostic read: it shares the cache lane the wait
-// already found hanging, so it must never outlive the timeout it explains.
 const TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS = 2_000
+
+type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'> & { freshFromInsert?: boolean }
+interface WaitOptions {
+  onReached?: () => void
+  initialBox?: InitialWaitBox
+  recoveryBox?: BoxDto
+  signal?: AbortSignal
+}
 
 @Injectable()
 export class BoxStateWaiterService implements OnModuleDestroy {
   private readonly logger = new Logger(BoxStateWaiterService.name)
-  private readonly callbacks = new Map<string, Set<(event: BoxStateUpdatedEvent) => void>>()
+  private readonly callbacks = new Map<string, Set<(box: Box) => void>>()
   private redisSubscriber?: Redis
-  private subscription?: Promise<void>
-  // Flipped on by the SUBSCRIBE acknowledgement, back off by a failed
-  // subscription. A freshFromInsert wait may only skip its post-subscribe
-  // re-read when this was already true before the wait began.
   private subscriptionReady = false
+  private awaitSubscription?: () => Promise<boolean>
+  private heartbeat?: NodeJS.Timeout
 
   constructor(
     private readonly boxService: BoxService,
     @InjectRedis() private readonly redis: Redis,
   ) {}
 
-  async onModuleDestroy() {
-    if (this.redisSubscriber) await this.redisSubscriber.quit()
+  onModuleDestroy() {
+    clearInterval(this.heartbeat)
+    const subscriber = this.redisSubscriber
+    this.redisSubscriber = undefined
+    this.subscriptionReady = false
+    subscriber?.disconnect()
   }
 
   @WithInstrumentation('box.state_subscription')
-  private ensureSubscribed(): Promise<void> {
-    if (this.subscription) return this.subscription
-    this.redisSubscriber = this.redis.duplicate()
-    this.redisSubscriber.on('error', (error: Error) =>
-      this.logger.warn(`box state subscriber connection error: ${error.message}`),
-    )
-    this.redisSubscriber.on('message', (channel, message) => {
+  private ensureSubscribed(): Promise<boolean> {
+    if (this.awaitSubscription) return this.awaitSubscription()
+    const subscriber = this.redis.duplicate({
+      lazyConnect: true,
+      enableAutoPipelining: false,
+      enableOfflineQueue: false,
+      autoResubscribe: false,
+      autoResendUnfulfilledCommands: false,
+      connectTimeout: SUBSCRIBER_COMMAND_TIMEOUT_MS,
+      commandTimeout: SUBSCRIBER_COMMAND_TIMEOUT_MS,
+      disconnectTimeout: 0,
+    })
+    this.redisSubscriber = subscriber
+    let probe: Promise<boolean> | undefined
+
+    const check = (): Promise<boolean> => {
+      if (subscriber !== this.redisSubscriber || subscriber.status !== 'ready') return Promise.resolve(false)
+      if (probe) return probe
+
+      const connection = subscriber.stream
+      const command = this.subscriptionReady ? subscriber.ping() : subscriber.subscribe(BOX_EVENT_CHANNEL)
+      const attempt = command
+        .then(() => {
+          if (probe !== attempt || subscriber.stream !== connection || subscriber.status !== 'ready') return false
+          this.subscriptionReady = true
+          return true
+        })
+        .catch((error) => {
+          // A failed probe belongs to the stream that sent it.
+          if (probe === attempt && subscriber.stream === connection && subscriber.status === 'ready') {
+            this.logger.warn(`Box event subscriber did not respond: ${error}`)
+            connection.destroy()
+          }
+          return false
+        })
+        .finally(() => {
+          if (probe === attempt) probe = undefined
+        })
+      probe = attempt
+      return attempt
+    }
+
+    subscriber.on('ready', () => void check())
+    subscriber.on('close', () => {
+      probe = undefined
+      this.subscriptionReady = false
+    })
+    subscriber.on('error', (error) => this.logger.warn(`Box event subscriber connection failed: ${error.message}`))
+    subscriber.on('message', (channel, message) => {
       if (channel !== BOX_EVENT_CHANNEL) return
       try {
-        const event = JSON.parse(message) as BoxStateUpdatedEvent
-        for (const callback of this.callbacks.get(event.box.id) ?? []) callback(event)
+        const { box } = JSON.parse(message) as BoxStateUpdatedEvent
+        for (const callback of this.callbacks.get(box.id) ?? []) callback(box)
       } catch (error) {
-        this.logger.error('Failed to parse box state updated event:', error)
+        this.logger.error('Failed to process box state updated event:', error)
       }
     })
-    this.subscription = this.redisSubscriber
-      .subscribe(BOX_EVENT_CHANNEL)
-      .then(() => {
-        this.subscriptionReady = true
-      })
-      .catch((error) => {
-        this.subscription = undefined
-        this.subscriptionReady = false
-        // The abandoned duplicate keeps its reconnect loop alive forever; tear
-        // it down so a failed subscription doesn't leak a socket per attempt.
-        this.redisSubscriber?.disconnect()
-        this.redisSubscriber = undefined
-        throw error
-      })
-    return this.subscription
+    this.heartbeat = setInterval(() => void check(), HEARTBEAT_INTERVAL_MS).unref()
+    const initialSubscription = subscriber.connect().then(check, () => false)
+    this.awaitSubscription = async () => {
+      await initialSubscription
+      return subscriber.status === 'ready' && (this.subscriptionReady || (await check()))
+    }
+    return initialSubscription
   }
 
   waitForStarted(
@@ -108,11 +130,19 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     initialBox?: InitialWaitBox,
     signal?: AbortSignal,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox, signal)
+    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, {
+      onReached: onStarted,
+      initialBox,
+      signal,
+    })
   }
 
   waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
     return this.waitForState(boxId, organizationId, BoxState.STOPPED, timeoutSeconds)
+  }
+
+  waitForStartedOrCurrent(box: BoxDto, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
+    return this.waitForState(box.id, organizationId, BoxState.STARTED, timeoutSeconds, { recoveryBox: box })
   }
 
   @WithInstrumentation('box.state_wait')
@@ -121,75 +151,79 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     organizationId: string,
     targetState: BoxState,
     timeoutSeconds: number,
-    onReached?: () => void,
-    initialBox?: InitialWaitBox,
-    signal?: AbortSignal,
+    options: WaitOptions = {},
   ): Promise<BoxDto> {
+    const { onReached, initialBox, recoveryBox, signal } = options
     if (signal?.aborted) throw this.abortError()
-    const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))
-    if (current.state === targetState) {
-      onReached?.()
-      // A snapshot skips the pre-subscription read; one that already sits at the
-      // target re-reads for the complete representation.
-      const box: Box = initialBox ? await this.boxService.findOneByIdOrName(boxId, organizationId) : (current as Box)
-      return this.toBoxDto(box, { lastActivityAt: box.updatedAt })
+    let current = recoveryBox ?? initialBox
+    if (recoveryBox?.state === targetState) return recoveryBox
+
+    if (!current || current.state === targetState) {
+      const box = await this.boxService.findOneByIdOrName(boxId, organizationId)
+      if (signal?.aborted) throw this.abortError()
+      const state = reportedBoxState(box)
+      if (state === targetState) {
+        onReached?.()
+        return this.toBoxDto(box, { lastActivityAt: box.updatedAt })
+      }
+      current = { id: box.id, state, errorReason: box.errorReason }
     }
-    const subscriptionWasReady = this.subscriptionReady
-    await this.ensureSubscribed()
-    this.assertNotFailed(current.id, current.state, current.errorReason)
+    if (!recoveryBox) this.assertNotFailed(current.id, current.state, current.errorReason)
 
     const waitContext = context.active()
     return new Promise<BoxDto>((resolve, reject) => {
       let finished = false
-      let timeout: NodeJS.Timeout
+      let latestBox: Box | undefined
       let freshReadTimer: NodeJS.Timeout | undefined
 
-      const cleanup = () => {
+      const claimResult = () => {
+        if (finished) return false
+        finished = true
         const callbacks = this.callbacks.get(boxId)
-        callbacks?.delete(handleStateUpdated)
+        callbacks?.delete(handleBox)
         if (callbacks?.size === 0) this.callbacks.delete(boxId)
         clearTimeout(timeout)
         clearTimeout(freshReadTimer)
         signal?.removeEventListener('abort', abort)
-      }
-      const finish = async (eventBox: BoxStateUpdatedEvent['box']) => {
-        if (finished) return
-        finished = true
-        cleanup()
-        try {
-          onReached?.()
-          resolve(
-            await context.with(waitContext, () =>
-              this.toBoxDto(eventBox, {
-                lastActivityAt: eventBox.updatedAt ? new Date(eventBox.updatedAt) : undefined,
-              }),
-            ),
-          )
-        } catch (error) {
-          reject(error)
-        }
+        return true
       }
       const fail = (error: unknown) => {
-        if (finished) return
-        finished = true
-        cleanup()
-        reject(error)
+        if (claimResult()) reject(error)
       }
       const abort = () => fail(this.abortError())
-      const handleStateUpdated = (event: BoxStateUpdatedEvent) => {
-        if (event.box.state === targetState) {
-          finish(event.box).catch(fail)
+      const handleBox = (box: Box) => {
+        if (finished) return
+        latestBox = box
+        const state = reportedBoxState(box)
+        if (state === targetState) {
+          if (claimResult()) {
+            resolve(
+              context.with(waitContext, async () => {
+                onReached?.()
+                return this.toBoxDto(box, {
+                  lastActivityAt: !recoveryBox && box.updatedAt ? new Date(box.updatedAt) : undefined,
+                })
+              }),
+            )
+          }
           return
         }
         try {
-          this.assertNotFailed(event.box.id, event.box.state, event.box.errorReason)
+          this.assertNotFailed(box.id, state, box.errorReason, Boolean(recoveryBox))
         } catch (error) {
           fail(error)
         }
       }
 
+      const timeout = setTimeout(() => {
+        if (!claimResult()) return
+        resolve(
+          context.with(waitContext, () => this.atDeadline(boxId, organizationId, targetState, options, latestBox)),
+        )
+      }, timeoutSeconds * 1000)
+
       const callbacks = this.callbacks.get(boxId) ?? new Set()
-      callbacks.add(handleStateUpdated)
+      callbacks.add(handleBox)
       this.callbacks.set(boxId, callbacks)
       signal?.addEventListener('abort', abort, { once: true })
       if (signal?.aborted) {
@@ -197,140 +231,112 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         return
       }
 
-      // Re-read from the cache after subscribing so an event between the first
-      // read and registration cannot leave this waiter sleeping until timeout.
-      // A box handed over as freshFromInsert skips this read only when the
-      // subscription was already established before the wait: it was INSERTed
-      // by this very request, so the shared cache cannot hold an entry yet,
-      // and a warm subscription receives every event published after the
-      // snapshot. When the subscription still had to be set up, events
-      // published before its SUBSCRIBE acknowledgement are lost for good, so
-      // the read runs — it is the only prompt recovery inside that window.
-      // The fresh-read timer below stays armed as the backstop for either
-      // race.
-      //
-      // The timer is armed synchronously as an independent settlement path:
-      // arming it inside the cache read's `.then` would leave the waiter blind
-      // when that read never settles (a connected-but-silent Redis behind the
-      // TypeORM query cache), which used to hang the whole wait past its
-      // timeout. The timer no-ops once the wait has finished, so the optimistic
-      // path still pays no query.
-      freshReadTimer = setTimeout(() => {
-        if (finished) return
-        this.boxService
-          .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-          .then((fresh) => {
-            if (finished) return
-            if (fresh.state === targetState) return finish(fresh)
-            this.assertNotFailed(fresh.id, fresh.state, fresh.errorReason)
-          })
-          .catch((error) => {
-            // A failed box the fresh read uncovered is exactly what this
-            // read exists to surface, so it fails the wait; only a read
-            // error is warn-only, because the event subscription and the
-            // timeout still bound the wait.
-            if (error instanceof BoxReadinessError || error instanceof BadRequestException) {
-              fail(error)
-              return
-            }
-            this.logger.warn(`Fresh state read for box ${boxId} failed: ${error}`)
-          })
-      }, FRESH_STATE_READ_FALLBACK_DELAY_MS)
+      if (!recoveryBox) {
+        // Arm the fresh read independently of the subscription and cached read.
+        // A fast notification cancels it. A stalled Redis connection cannot delay it.
+        freshReadTimer = setTimeout(() => {
+          this.boxService
+            .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+            .then(handleBox)
+            .catch((error) => {
+              if (finished) return
+              if (error instanceof BoxReadinessError || error instanceof BadRequestException) {
+                fail(error)
+                return
+              }
+              this.logger.warn(`Fresh state read for box ${boxId} failed: ${error}`)
+            })
+        }, FRESH_STATE_READ_FALLBACK_DELAY_MS)
 
-      if (!initialBox?.freshFromInsert || !subscriptionWasReady) {
-        this.boxService
-          .findOneByIdOrName(boxId, organizationId)
-          .then((box) => {
-            if (finished) return
-            if (box.state === targetState) return finish(box)
-            this.assertNotFailed(box.id, box.state, box.errorReason)
-          })
-          .catch(fail)
+        // A newly inserted Box has no cache entry. Skip the immediate read only
+        // when the subscription was already active as we registered the callback.
+        if (initialBox?.freshFromInsert && this.subscriptionReady && this.redisSubscriber?.status === 'ready') return
       }
 
-      timeout = setTimeout(() => {
-        // `.catch` as well as `.then`: this is the last thing that can settle
-        // the wait, so anything that escapes here leaves the caller's request
-        // hanging until it gives up rather than failing it.
-        void context
-          .with(waitContext, () => this.timedOut(boxId, organizationId, targetState))
-          .then(fail)
-          .catch(fail)
-      }, timeoutSeconds * 1000)
+      // Close the gap between the initial read and subscription on the event path.
+      // The request's deadline also applies while Redis is connecting.
+      void this.ensureSubscribed()
+        .then(async (subscribed) => {
+          if (!subscribed || finished || recoveryBox) return
+          handleBox(await this.boxService.findOneByIdOrName(boxId, organizationId))
+        })
+        .catch(fail)
     })
   }
 
   @WithInstrumentation('box.state_wait_dto')
-  private async toBoxDto(box: BoxStateUpdatedEvent['box'], options: { lastActivityAt?: Date } = {}): Promise<BoxDto> {
+  private async toBoxDto(box: Box, options: { lastActivityAt?: Date } = {}): Promise<BoxDto> {
     return this.boxService.toBoxDto(box, options)
   }
 
-  /**
-   * The timeout to report, told apart by what the box was waiting on.
-   *
-   * A box whose image is still being pulled is the one case where "timed out"
-   * on its own misleads: the wait is bounded by this service, not by the box,
-   * and the pull carries on after the request is answered. So the failure
-   * carries the same `progress` the box's own representation would, and a
-   * `Retry-After` derived from it.
-   *
-   * Reading the box again costs a query, but only on a path that has already
-   * spent the full wait and is about to fail. That read and the enrichment it
-   * feeds share the cache lane with the wait's own reads, so both race a short
-   * deadline — a hung cache read (connected-but-silent Redis), in the lookup
-   * or the DTO build, must not extend a timeout that has already fired. Any
-   * failure to read it leaves the plain timeout, which was the whole answer
-   * before and is still true.
-   */
-  private async timedOut(
+  private async atDeadline(
     boxId: string,
     organizationId: string,
     targetState: BoxState,
-  ): Promise<RequestTimeoutException> {
-    const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
+    { onReached, recoveryBox }: WaitOptions,
+    latestBox?: Box,
+  ): Promise<BoxDto> {
+    const observation = this.readDeadlineState(boxId, organizationId, targetState, recoveryBox, latestBox)
+    if (recoveryBox) return (await observation).dto
+
+    // Keep the REST diagnostic read and DTO enrichment under the same deadline.
     let deadline: NodeJS.Timeout | undefined
     try {
-      // The lookup and its enrichment share the cache lane the wait already
-      // found hanging, so both wait inside the same deadline: a hung read —
-      // the lookup or the DTO build — must not extend a timeout that has
-      // already fired. Each branch resolves its own rejection, so a failure
-      // landing after the deadline won cannot surface as unhandled.
-      const read = await Promise.race([
-        this.boxService.findOneByIdOrName(boxId, organizationId).then(
-          async (box): Promise<TimedOutDiagnosticRead> => ({
-            box,
-            progress: (await this.toBoxDto(box)).progress,
-            error: undefined,
-          }),
-          (error): TimedOutDiagnosticRead => ({ box: undefined, progress: undefined, error }),
-        ),
-        new Promise<TimedOutDiagnosticRead>((resolve) => {
-          deadline = setTimeout(
-            () =>
-              resolve({
-                box: undefined,
-                progress: undefined,
-                error: new Error(`diagnostic read exceeded its deadline`),
-              }),
-            TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS,
-          )
+      const result = await Promise.race([
+        observation,
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => {
+            this.logger.warn(`Deadline lookup for box ${boxId} exceeded its diagnostic deadline`)
+            reject(new RequestTimeoutException({
+              message: `Timed out waiting for box ${boxId} to reach ${targetState}`,
+              boxId,
+            }))
+          }, TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS)
         }),
       ])
-      if (read.box) {
-        if (read.progress) {
-          return new BoxPreparingImageTimeoutError(message, read.progress, boxId)
-        }
-      } else {
-        this.logger.warn(`Failed to read what box ${boxId} was waiting on at timeout: ${read.error}`)
-      }
-    } catch (error) {
-      this.logger.warn(`Failed to read what box ${boxId} was waiting on at timeout: ${error}`)
+      if (result.reached) onReached?.()
+      return result.dto
     } finally {
       clearTimeout(deadline)
     }
-    // Startup outlives this wait. Keep its identity even if the progress read
-    // failed so callers can inspect the existing box without creating another.
-    return new RequestTimeoutException({ message, boxId })
+  }
+
+  private async readDeadlineState(
+    boxId: string,
+    organizationId: string,
+    targetState: BoxState,
+    recoveryBox?: BoxDto,
+    latestBox?: Box,
+  ): Promise<{ dto: BoxDto; reached: boolean }> {
+    let box: Box | undefined
+    try {
+      const found = await this.boxService.findOneByIdOrName(boxId, organizationId, true)
+      if (found.id === boxId) box = found
+    } catch (error) {
+      this.logger.warn(`Failed to read box ${boxId} at the state wait deadline: ${error}`)
+    }
+
+    if (box) {
+      const state = reportedBoxState(box)
+      if (state === targetState) {
+        return { dto: await this.toBoxDto(box), reached: true }
+      }
+      this.assertNotFailed(box.id, state, box.errorReason, Boolean(recoveryBox))
+    }
+    if (recoveryBox) {
+      const observed = box ?? latestBox
+      return { dto: observed ? await this.toBoxDto(observed) : recoveryBox, reached: false }
+    }
+
+    const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
+    if (box) {
+      const dto = await this.toBoxDto(box).catch((error) => {
+        this.logger.warn(`Failed to read what box ${boxId} was waiting on at timeout: ${error}`)
+        return undefined
+      })
+      if (dto?.progress) throw new BoxPreparingImageTimeoutError(message, dto.progress, boxId)
+    }
+    throw new RequestTimeoutException({ message, boxId })
   }
 
   private abortError(): Error {
@@ -339,15 +345,16 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     return error
   }
 
-  private assertNotFailed(boxId: string, state: BoxState, errorReason?: string | null) {
+  private assertNotFailed(boxId: string, state: BoxState, errorReason?: string | null, dashboardRecovery = false) {
     if (state === BoxState.ERROR) {
+      if (dashboardRecovery) throw new BadRequestError(`Box failed to start: ${errorReason}`)
       throw new BoxReadinessError({
         message: `Box state transition failed: ${errorReason || 'Unknown error'}`,
         code: 'BOX_STATE_TRANSITION_FAILED',
         boxId,
       })
     }
-    if (state === BoxState.DESTROYED || state === BoxState.DESTROYING) {
+    if (!dashboardRecovery && (state === BoxState.DESTROYED || state === BoxState.DESTROYING)) {
       throw new BadRequestException('Box has been destroyed and cannot be resumed')
     }
   }
