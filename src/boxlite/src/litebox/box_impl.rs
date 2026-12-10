@@ -46,6 +46,7 @@ use crate::{BoxID, BoxInfo};
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod mounts;
 mod operations;
+pub(crate) mod outbound;
 pub(crate) use operations::{BoxEvent, BoxRun};
 use operations::{StopCommit, StopReason};
 
@@ -174,6 +175,8 @@ pub(crate) struct BoxImpl {
     background_starts_finished: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     background_start_finished: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    outbound_before_persist: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl BoxImpl {
@@ -219,6 +222,8 @@ impl BoxImpl {
             background_starts_finished: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             background_start_finished: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            outbound_before_persist: None,
         }
     }
 
@@ -2042,34 +2047,41 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
 
 #[async_trait::async_trait]
 impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
+    async fn outbound_status(&self) -> BoxliteResult<crate::net::OutboundStatus> {
+        self.read_outbound_status().await
+    }
+
+    async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshot> {
+        self.persisted_outbound().await
+    }
+
+    async fn replace_outbound_snapshot(
+        &self,
+        replacement: crate::net::OutboundReplacement,
+    ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
+        self.replace_outbound_control(
+            replacement.candidate().clone(),
+            Some(replacement.expected().clone()),
+        )
+        .await
+    }
+
     async fn update_outbound(
         &self,
         policy: crate::runtime::options::OutboundNetworkConfig,
     ) -> BoxliteResult<()> {
-        self.with_operation(async {
-            if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
-                return Err(BoxliteError::InvalidState(
-                    "outbound policy updates require a running box".into(),
-                ));
+        let candidate = crate::net::OutboundSnapshot {
+            policy,
+            revision: crate::net::OutboundRevision::fresh(),
+        };
+        match self.replace_outbound_control(candidate, None).await? {
+            crate::net::OutboundReplaceOutcome::Applied => Ok(()),
+            crate::net::OutboundReplaceOutcome::PreconditionFailed => {
+                Err(BoxliteError::InvalidState(
+                    "outbound backend revision changed; retry the complete update".into(),
+                ))
             }
-            let live = self.ensure_booted_locked(false).await?;
-            let backend = live.network.as_deref().ok_or_else(|| {
-                BoxliteError::Unsupported("box networking is disabled".into())
-            })?;
-            let previous = backend.outbound().await?;
-            backend.set_outbound(&policy).await?;
-            if let Err(error) = self.runtime.box_manager.save_outbound(&self.config.id, &policy) {
-                if let Err(rollback) = backend.set_outbound(&previous).await {
-                    return Err(BoxliteError::InvalidState(format!(
-                        "outbound policy persistence failed ({error}); rollback failed ({rollback}); live policy is uncertain, retry the complete update"
-                    )));
-                }
-                return Err(error);
-            }
-            self.state.write().outbound_policy = Some(policy);
-            Ok(())
-        })
-        .await
+        }
     }
 
     async fn tunnel(&self, target: SocketAddr, options: TunnelOptions) -> BoxliteResult<BoxTunnel> {
@@ -2126,6 +2138,9 @@ mod tests {
     mod execution_recovery;
     mod host_reaping;
     mod operation_lock;
+    #[cfg(feature = "gvproxy")]
+    mod outbound_recovery;
+    mod outbound_revision;
     mod watcher_lifetime;
 
     fn published_ports(info: &BoxInfo) -> Option<&[PublishedPort]> {
@@ -2464,13 +2479,22 @@ mod tests {
         gate: Arc<StartGate>,
         configure: impl FnOnce(&mut LiveState),
     ) -> StartFixture {
+        running_box_for_start_test_with_runtime(gate, |_| {}, configure).await
+    }
+
+    async fn running_box_for_start_test_with_runtime(
+        gate: Arc<StartGate>,
+        configure_runtime: impl FnOnce(&mut RuntimeImpl),
+        configure_live: impl FnOnce(&mut LiveState),
+    ) -> StartFixture {
         let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
-        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        let mut runtime = RuntimeImpl::new_for_test(BoxliteOptions {
             home_dir: temp_dir.path().to_path_buf(),
             image_registries: vec![],
             ..Default::default()
         })
         .expect("create runtime");
+        configure_runtime(Arc::get_mut(&mut runtime).expect("new runtime has one owner"));
         let (guest_session, server) = start_stub_guest(gate).await;
 
         let id = BoxIDMint::mint();
@@ -2530,7 +2554,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             None,
         );
-        configure(&mut live);
+        configure_live(&mut live);
         assert!(box_impl.live.set(live).is_ok(), "install live state");
 
         StartFixture {

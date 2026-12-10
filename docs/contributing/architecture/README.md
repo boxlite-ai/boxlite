@@ -160,6 +160,11 @@ this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
 still permits a restart; attach-before-start still permits preparing a fresh box.
 
+Outbound status preserves the installed rules and revision, including legacy
+rules that fail the current replacement validator. If a replacement takes
+effect but its SQLite commit fails, Runtime retains the pending revision when
+the predecessor has no valid write representation.
+
 Recovery preserves the shim's OS start-time fingerprint when the PID file provides one.
 If the PID is reused, the watcher observes the original shim's exit and leaves the replacement process alone.
 
