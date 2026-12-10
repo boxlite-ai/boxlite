@@ -2320,8 +2320,11 @@ stale-job sweep or runner recovery rather than risk a second native Create, and 
 simply advances to `CREATING` and converges through the callback or the sweep — the
 create call does not fail the Box. A running runner deduplicates repeats by job ID and
 re-sends only an unconfirmed terminal callback without repeating native Create; that
-cache is process-local and bounded, and the startup `IN_PROGRESS` replay registers
-through the same cache, so a restart can never re-execute a job the intake accepted.
+cache is process-local and bounded, so the dedup guarantee holds within a single
+runner process only — a restart recovers with an empty cache, and the startup
+`IN_PROGRESS` replay re-registers the job, which recovery may therefore re-execute.
+Existing-box adoption through `runtime.GetOrCreate` is what keeps a repeated
+`CREATE_BOX` idempotent across a restart.
 The dispatch itself stays out of the replay's way: a direct row is inserted with the
 internal `directDispatching` flag set, `GET /jobs?status=IN_PROGRESS` (the replay's
 only data source) excludes flagged rows, and every dispatch exit clears the flag — the

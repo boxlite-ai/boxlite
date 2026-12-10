@@ -518,7 +518,8 @@ or `archived`.
 available for control-plane diagnosis and compensation, but proxy, WebSocket attach,
 and tunnel creation reject them. Admission transitions are conditional UPDATEs and
 invalidate Box lookup variants. Rejected rows are soft-deleted by the compensation
-worker after no active CREATE/DESTROY job remains.
+worker after no PENDING or IN_PROGRESS job remains for the Box (any lifecycle job —
+create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 
 | Column | Type | Notes |
 | ------ | ---- | ----- |
@@ -538,7 +539,7 @@ worker after no active CREATE/DESTROY job remains.
 | `pending` | `boolean` | default `false` |
 | `creationAdmission` | `text` | `pending` \| `admitted` \| `rejected`; existing rows default `admitted` |
 | `creationAdmissionReason` | `text` | nullable rejection reason |
-| `creationAdmissionUpdatedAt` | `timestamptz` | nullable; application-stamped on new writes and admission transitions |
+| `creationAdmissionUpdatedAt` | `timestamptz` | nullable; speculative insertion stamps it, admission transitions update it with the PostgreSQL clock (`now()`), other inserts leave it null |
 | `recoverable` | `boolean` | default `false` |
 | `errorReason` | `character varying` | nullable |
 | `cpu` | `double precision` | default `2`; CPU allocation in cores, precision `0.001` |
