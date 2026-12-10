@@ -65,12 +65,14 @@ describe('ApiKeyStrategy', () => {
     jest.mocked(recordApiModuleCacheAccess).mockClear()
   })
 
-  it('translates historical cached grants without separating the revocation cache', async () => {
+  it('serves a bare historical grant under the v2 key and ignores entries left by the pre-v2 name', async () => {
     const { strategy, mocks } = createStrategy()
-    const key = `api-key:validation:${generateApiKeyHash('cached-key')}`
+    const keyHash = generateApiKeyHash('cached-key')
+    // Entries written before the wrapped format keep the bare key shape, and the
+    // pre-v2 key name is no longer read at all: its entries age out untouched.
     const cache = new Map([
       [
-        key,
+        `api-key:validation:v2:${keyHash}`,
         JSON.stringify({
           userId: 'owner',
           organizationId: 'org-1',
@@ -78,6 +80,7 @@ describe('ApiKeyStrategy', () => {
           permissions: ['read:tenant', 'write:tenant', 'write:boxes', 'read:runners', 'write:regions'],
         }),
       ],
+      [`api-key:validation:${keyHash}`, JSON.stringify({ userId: 'owner', organizationId: 'org-1', name: 'key' })],
     ])
     mocks.redis.get.mockImplementation(async (name: string) => cache.get(name) ?? null)
     mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
@@ -85,12 +88,22 @@ describe('ApiKeyStrategy', () => {
     expect(principal).toMatchObject({ apiKey: { permissions: ['read:members', 'write:members', 'write:boxes'] } })
     expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
 
-    // The unchanged invalidation key is also used by old API and identity-link instances.
-    cache.delete(key)
     const fresh = createStrategy()
     fresh.mocks.redis.get.mockImplementation(async (name: string) => cache.get(name) ?? null)
-    await expect(fresh.strategy.validate('cached-key')).resolves.toBeNull()
+    fresh.mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      userId: 'owner',
+      organizationId: 'org-1',
+      name: 'key',
+      permissions: [],
+    })
+    fresh.mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+    cache.delete(`api-key:validation:v2:${keyHash}`)
+    await expect(fresh.strategy.validate('cached-key')).resolves.toMatchObject({ userId: 'owner' })
     expect(fresh.mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('cached-key')
+
+    // The refill lands under the versioned key only.
+    const validationKey = fresh.mocks.redis.eval.mock.calls[0][2]
+    expect(validationKey).toBe(`api-key:validation:v2:${keyHash}`)
   })
 
   it('caches runner authentication before the user API-key lookup', async () => {
@@ -176,7 +189,7 @@ describe('ApiKeyStrategy', () => {
 
   it('rejects a cached key that expired since it was cached', async () => {
     const { strategy, mocks } = createStrategy()
-    const key = `api-key:validation:${generateApiKeyHash('stale-key')}`
+    const key = `api-key:validation:v2:${generateApiKeyHash('stale-key')}`
     mocks.redis.get.mockImplementation(async (name: string) =>
       name === key
         ? JSON.stringify({
@@ -337,7 +350,7 @@ describe('ApiKeyStrategy', () => {
       },
       user: { userId: 'owner', role: 'user', email: 'owner@example.com' },
     })
-    mocks.redis.get.mockImplementation(async (key: string) => (key === `api-key:validation:${keyHash}` ? cached : null))
+    mocks.redis.get.mockImplementation(async (key: string) => (key === `api-key:validation:v2:${keyHash}` ? cached : null))
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
     try {
       await expect(strategy.validate('principal-key')).resolves.toMatchObject({
@@ -403,7 +416,7 @@ describe('ApiKeyStrategy', () => {
 
     const [, keyCount, validationKey, orgBlockedKey, revokedKey] = mocks.redis.eval.mock.calls[0]
     expect(keyCount).toBe(3)
-    expect(validationKey).toBe(`api-key:validation:${keyHash}`)
+    expect(validationKey).toBe(`api-key:validation:v2:${keyHash}`)
     expect(orgBlockedKey).toBe('api-key:org-blocked:org-1')
     expect(revokedKey).toBe(`api-key:revoked:${keyHash}`)
   })

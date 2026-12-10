@@ -1,4 +1,5 @@
 import { ApiKeyService } from './api-key.service'
+import { generateApiKeyHash } from '../common/utils/api-key'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -139,9 +140,9 @@ describe('ApiKeyService last-used pre-throttle', () => {
 })
 
 describe('ApiKeyService revocation cache invalidation', () => {
-  it('tombstones a deleted key before dropping its validation entry', async () => {
+  function makeInvalidationService(keyHash: string) {
     const ops: string[] = []
-    const apiKey = { id: 'key-1', keyHash: 'hash-1', organizationId: 'org-1', userId: 'user-1', name: 'key' }
+    const apiKey = { id: 'key-1', keyHash, organizationId: 'org-1', userId: 'user-1', name: 'key' }
     const manager = { remove: jest.fn().mockResolvedValue(undefined) }
     const repository = { findOne: jest.fn().mockResolvedValue(apiKey), manager }
     const redis = {
@@ -155,10 +156,78 @@ describe('ApiKeyService revocation cache invalidation', () => {
       }),
     }
     const service = new ApiKeyService(repository as never, {} as never, redis as never, {} as never)
+    const error = jest.spyOn((service as any).logger, 'error').mockImplementation(() => undefined)
+    return { service, redis, ops, error, apiKey, manager }
+  }
+
+  it('tombstones a deleted key before dropping its validation entry', async () => {
+    const { service, ops, apiKey, manager } = makeInvalidationService('hash-1')
 
     await service.deleteApiKey('org-1', 'user-1', 'key')
 
     expect(manager.remove).toHaveBeenCalledWith(apiKey)
-    expect(ops).toEqual(['set:api-key:revoked:hash-1', 'del:api-key:validation:hash-1'])
+    expect(ops).toEqual(['set:api-key:revoked:hash-1', 'del:api-key:validation:v2:hash-1'])
+  })
+
+  it('still drops the validation entry when the tombstone write is rejected', async () => {
+    const { service, redis, ops, error } = makeInvalidationService('hash-2')
+    redis.set.mockRejectedValue(new Error('Redis unavailable'))
+
+    await service.deleteApiKey('org-1', 'user-1', 'key')
+
+    expect(ops).toEqual(['del:api-key:validation:v2:hash-2'])
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('hash-2'), expect.any(Error))
+  })
+
+  it('retries the validation-entry delete and logs the key hash when every attempt fails', async () => {
+    const { service, redis, error } = makeInvalidationService('hash-3')
+    redis.del.mockRejectedValue(new Error('Redis unavailable'))
+
+    await service.deleteApiKey('org-1', 'user-1', 'key')
+
+    expect(redis.del).toHaveBeenCalledTimes(3)
+    expect(redis.del).toHaveBeenCalledWith('api-key:validation:v2:hash-3')
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('keyHash hash-3'), expect.any(Error))
+  })
+})
+
+describe('ApiKeyService ensureApiKeyValue tombstone clearing', () => {
+  function makeEnsureService(existing: object | null) {
+    const repository = { findOne: jest.fn().mockResolvedValue(existing), save: jest.fn(async (entity: object) => entity) }
+    const redis = { set: jest.fn().mockResolvedValue('OK'), del: jest.fn().mockResolvedValue(1) }
+    const service = new ApiKeyService(repository as never, {} as never, redis as never, {} as never)
+    const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+    return { service, repository, redis, warn }
+  }
+
+  it('drops a revocation tombstone after re-persisting the key row', async () => {
+    const { service, redis, repository } = makeEnsureService(null)
+
+    await service.ensureApiKeyValue('org-1', 'user-1', 'ci', [], 'blk_test_value', {} as never)
+
+    expect(repository.save).toHaveBeenCalled()
+    expect(redis.del).toHaveBeenCalledWith(`api-key:revoked:${generateApiKeyHash('blk_test_value')}`)
+  })
+
+  it('drops the tombstone when the row already exists with the same hash', async () => {
+    const { service, redis } = makeEnsureService({
+      organizationId: 'org-1',
+      userId: 'user-1',
+      name: 'ci',
+      keyHash: generateApiKeyHash('blk_test_value'),
+    })
+
+    await service.ensureApiKeyValue('org-1', 'user-1', 'ci', [], 'blk_test_value', {} as never)
+
+    expect(redis.del).toHaveBeenCalledWith(`api-key:revoked:${generateApiKeyHash('blk_test_value')}`)
+  })
+
+  it('keeps startup alive when the tombstone delete fails', async () => {
+    const { service, redis, warn } = makeEnsureService(null)
+    redis.del.mockRejectedValue(new Error('Redis unavailable'))
+
+    await expect(service.ensureApiKeyValue('org-1', 'user-1', 'ci', [], 'blk_test_value', {} as never)).resolves.toBeDefined()
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('api-key:revoked'))
   })
 })

@@ -165,11 +165,19 @@ the API key itself. Cached expiry is checked again on every read. A successful
 user lookup is stored with the key in the same validation entry, with a
 60-second process-local principal layer in front of Redis; shared hits therefore
 avoid both the API-key and User PostgreSQL reads, including after the independent
-60-second user cache expires. Local invalidation is per writer instance: a role
-change or revoked key already cached by another process can be served there for
-up to 60 seconds; failed shared invalidation falls back to the three-hour TTL.
-Legacy entries containing only an API key remain
-readable and are upgraded after the next successful user lookup. Deleting an
+60-second user cache expires. The shared entry lives under `api-key:validation:v2:<hash>`;
+entries written by earlier formats are orphaned and age out instead of being read
+with the wrong shape. A role or email change deletes the user entry and the
+affected keys' shared validation entries right after the write commits, so the
+new role reaches the next shared read at once. Local invalidation is per writer
+instance: a role change or revoked key already cached by another process can be
+served there for up to 60 seconds; failed shared invalidation falls back to the
+three-hour TTL. Legacy entries containing only an API key remain
+readable and are upgraded after the next successful user lookup — an account
+link relies on that: it deletes each moved key's entry and reseeds it with a
+short-lived key-only copy, so the next lookup serves the key immediately and
+re-resolves the new owner instead of caching the old one for the full TTL.
+Deleting an
 organization removes its API keys in the deletion transaction, then sets a
 seven-day organization-block marker and deletes their validation entries. Cache
 fills check that marker atomically so an in-flight database read cannot restore a

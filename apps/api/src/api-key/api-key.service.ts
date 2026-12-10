@@ -30,6 +30,7 @@ import {
 const API_KEY_REVOKED_TTL_MS = 7 * 24 * 60 * 60 * 1000
 import { TypedConfigService } from '../config/typed-config.service'
 import { randomUUID } from 'crypto'
+import { setTimeout } from 'timers/promises'
 import { Context } from '../common/context/context'
 import { mutationFailureType, recordOutcomes } from '../common/utils/business-event.util'
 import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
@@ -124,13 +125,31 @@ export class ApiKeyService {
 
     if (existingKey) {
       if (existingKey.keyHash === keyHash) {
+        await this.clearRevocationTombstone(keyHash)
         return { apiKey: existingKey, value }
       }
 
       await this.deleteWithEntityManager(this.apiKeyRepository.manager, existingKey)
     }
 
-    return this.createApiKey(organizationId, userId, name, permissions, ctx, expiresAt, value)
+    const created = await this.createApiKey(organizationId, userId, name, permissions, ctx, expiresAt, value)
+    await this.clearRevocationTombstone(keyHash)
+    return created
+  }
+
+  // A persisted row proves this value is live again, so the tombstone an
+  // earlier delete of the same value left behind must go: the fill guard would
+  // otherwise reject every validation fill for the remaining TTL and the key
+  // would 401 until the tombstone expires. Startup-only, so a failure just
+  // warns; the next request refills from PostgreSQL and the entry is dropped
+  // there.
+  private async clearRevocationTombstone(keyHash: string): Promise<void> {
+    const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
+    try {
+      await this.redis.del(tombstoneKey)
+    } catch (error) {
+      this.logger.warn(`Could not clear the revocation tombstone ${tombstoneKey}: ${error}`)
+    }
   }
 
   async getApiKeys(organizationId: string, userId?: string): Promise<ApiKey[]> {
@@ -237,16 +256,30 @@ export class ApiKeyService {
   // Tombstones first, then drops the validation entry: a request that read the
   // key from PostgreSQL just before a delete committed cannot refill the entry
   // afterwards, because its fill now meets the tombstone in the Lua guard and
-  // is rejected instead of caching the revoked answer for the full TTL.
+  // is rejected instead of caching the revoked answer for the full TTL. The
+  // two writes fail separately: a rejected tombstone must not skip the delete,
+  // and the entry — not the marker — is what keeps serving a revoked key, so
+  // only the delete is retried.
   private async invalidateApiKeyCache(keyHash: string): Promise<void> {
+    const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
+    const cacheKey = apiKeyValidationCacheKey(keyHash)
     try {
-      const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
       await this.redis.set(tombstoneKey, '1', 'PX', API_KEY_REVOKED_TTL_MS)
-      const cacheKey = apiKeyValidationCacheKey(keyHash)
-      await this.redis.del(cacheKey)
-      this.logger.debug(`Invalidated cache for API key: ${cacheKey}`)
     } catch (error) {
-      this.logger.error('Error invalidating API key cache:', error)
+      this.logger.error(`Error tombstoning revoked API key ${tombstoneKey} (keyHash ${keyHash}):`, error)
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.redis.del(cacheKey)
+        this.logger.debug(`Invalidated cache for API key: ${cacheKey}`)
+        return
+      } catch (error) {
+        if (attempt === 2) {
+          this.logger.error(`Error invalidating API key cache ${cacheKey} (keyHash ${keyHash}):`, error)
+          return
+        }
+        await setTimeout(50 * 2 ** attempt)
+      }
     }
   }
 

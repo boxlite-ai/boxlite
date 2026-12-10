@@ -100,9 +100,13 @@ export function generateApiKeyHash(value: string): string {
  * The Redis key under which ApiKeyStrategy caches a validated key, owner
  * included. Whatever deletes a key or changes its owner drops this entry, or
  * the old answer keeps authenticating until it expires.
+ *
+ * `v2` holds the wrapped `{ apiKey, user }` value. The version suffix orphans
+ * entries written under earlier formats so they age out instead of being read
+ * with the wrong shape.
  */
 export function apiKeyValidationCacheKey(keyHash: string): string {
-  return `api-key:validation:${keyHash}`
+  return `api-key:validation:v2:${keyHash}`
 }
 
 export function apiKeyOrganizationBlockedCacheKey(organizationId: string): string {
@@ -114,7 +118,8 @@ export function apiKeyOrganizationBlockedCacheKey(organizationId: string): strin
  * deleted, so a request that read the key from PostgreSQL before the delete
  * committed cannot refill the 3h validation entry afterwards: its fill lands
  * after the tombstone and the Lua guard rejects it. Keyed by hash, so a
- * recreated key (new hash) is unaffected.
+ * recreated key (new hash) is unaffected. Deliberately unversioned: every
+ * writer and the fill guard agree on this one name across release skew.
  */
 export function apiKeyRevokedCacheKey(keyHash: string): string {
   return `api-key:revoked:${keyHash}`

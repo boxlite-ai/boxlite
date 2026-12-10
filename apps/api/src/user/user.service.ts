@@ -26,6 +26,8 @@ import { UserAlreadyExistsException } from './user-already-exists.exception'
 import { CommerceInternalClient } from '../commerce/commerce-internal.client'
 import { CommerceUnavailableError } from '../commerce/commerce.errors'
 import { ReferralRegistrationException } from '../exceptions/referral-registration.exception'
+import { ApiKey } from '../api-key/api-key.entity'
+import { apiKeyValidationCacheKey } from '../common/utils/api-key'
 
 function registrationExceptionType(error: unknown): string {
   if (error instanceof ReferralRegistrationException) {
@@ -183,6 +185,11 @@ export class UserService {
       throw new NotFoundException(`User with ID ${userId} not found.`)
     }
 
+    // The validation entry stores the role and email next to the key for three
+    // hours; a change to either must not wait for that TTL.
+    const roleChanged = !!updateUserDto.role && updateUserDto.role !== user.role
+    const emailChanged = !!updateUserDto.email && updateUserDto.email !== user.email
+
     if (updateUserDto.name) {
       user.name = updateUserDto.name
     }
@@ -208,6 +215,9 @@ export class UserService {
 
     const saved = await this.userRepository.save(user)
     await this.invalidateAuthenticationCache(userId)
+    if (roleChanged || emailChanged) {
+      await this.invalidateApiKeyValidationEntries(userId)
+    }
     return saved
   }
 
@@ -221,5 +231,23 @@ export class UserService {
     await this.redis.del(`api-key:user:${userId}`).catch((error) => {
       this.logger.warn(`Could not evict cached user ${userId}: ${error}`)
     })
+  }
+
+  /**
+   * The shared validation entry answers authentication with the cached role for
+   * its full TTL, so a role or email change deletes the entries of every key
+   * the user owns right after the write commits. Plain DEL, like the deletion
+   * path: the keys themselves stay valid, and a writer instance's 60-second
+   * local principal layer is the only remaining stale window.
+   */
+  private async invalidateApiKeyValidationEntries(userId: string): Promise<void> {
+    if (!this.redis) return
+    try {
+      const keys = await this.dataSource.getRepository(ApiKey).find({ where: { userId }, select: ['keyHash'] })
+      if (keys.length === 0) return
+      await this.redis.del(keys.map((key) => apiKeyValidationCacheKey(key.keyHash)))
+    } catch (error) {
+      this.logger.warn(`Could not evict cached validation entries of user ${userId}: ${error}`)
+    }
   }
 }
