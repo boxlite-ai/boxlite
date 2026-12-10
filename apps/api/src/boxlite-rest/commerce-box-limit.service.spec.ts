@@ -365,6 +365,32 @@ describe('CommerceBoxLimitService', () => {
     )
   })
 
+  // A refresh that answers with an HTTP response (401/403/429) is not a
+  // transient unavailability: answering it as an absent plan would leave the
+  // subscription silently unlimited while Commerce is rejecting the token.
+  it('fails closed when the plan catalog refresh rejects with 4xx', async () => {
+    let catalogRequests = 0
+    get.mockImplementation(async (url: string) => {
+      if (String(url).includes('/organization/')) {
+        return { data: { plan: { planId: 'pro', entitlements: 'active' } } }
+      }
+      // The first catalog answer predates the newer plan, forcing the
+      // coalesced refresh; the refresh itself answers 401.
+      if (catalogRequests === 0) {
+        catalogRequests += 1
+        return { data: [{ id: 'starter', concurrencyLimit: 2 }] }
+      }
+      throw Object.assign(new Error('unauthorized'), { response: { status: 401 } })
+    })
+    const { service, redis } = makeService()
+
+    const error = await service.resolveMaxCreatedBoxes('org-1').catch((caught) => caught)
+
+    expectUnavailable(error)
+    expect(get.mock.calls.filter(([url]) => String(url).endsWith('/billing/plan'))).toHaveLength(2)
+    expect(redis.set.mock.calls.filter(([key]) => String(key).startsWith('commerce:box-limit:'))).toHaveLength(0)
+  })
+
   it('falls back to fetching the plan catalog over HTTP when the catalog cache read fails', async () => {
     mockCommerce(catalog, { plan: { planId: 'pro' } })
     const catalogKey = 'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling'

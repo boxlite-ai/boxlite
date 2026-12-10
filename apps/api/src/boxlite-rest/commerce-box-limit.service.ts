@@ -206,16 +206,21 @@ export class CommerceBoxLimitService {
 
     // A plan missing from a cached catalog only means the cache predates the
     // plan. One coalesced refresh past every cache layer checks the catalog's
-    // current answer before capping anything; its failure is answered the same
-    // as an absent plan rather than blocking admission.
+    // current answer before capping anything: a transient refresh failure
+    // (transport error, 5xx) is answered like an unavailable Commerce and
+    // allows creation temporarily, while an authenticated rejection or any
+    // other refresh failure fails closed like the initial lookup does.
     if (organizationPlan && organizationPlan.entitlements !== 'suspended' && !selectedPlan) {
       try {
         selectedPlan = findPlan(await this.fetchPlanCatalog(baseUrl, requestConfig, true))
-      } catch {
-        this.logger.warn(
-          `Commerce plan catalog refresh for organization ${organizationId} failed; leaving Box creation unlimited`,
-        )
-        return { maxCreatedBoxes: undefined, isCacheable: false }
+      } catch (error) {
+        if (this.isTemporarilyUnavailable(error)) {
+          this.logger.warn(
+            `Commerce plan catalog refresh for organization ${organizationId} is unavailable (${this.unavailabilityReason(error)}); temporarily allowing Box creation`,
+          )
+          return { maxCreatedBoxes: undefined, isCacheable: false }
+        }
+        throw new BoxCreationAdmissionUnavailableError('Commerce plan service is unavailable')
       }
     }
 
