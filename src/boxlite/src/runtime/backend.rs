@@ -271,6 +271,22 @@ pub(crate) trait BoxNetworkBackend: Send + Sync {
         ))
     }
 
+    async fn outbound_recovery_status(&self) -> BoxliteResult<crate::net::OutboundRecoveryStatus> {
+        Err(BoxliteError::Unsupported(
+            "this backend does not support boot-bound outbound recovery".into(),
+        ))
+    }
+
+    async fn recover_outbound_snapshot(
+        &self,
+        _boot_id: &str,
+        _replacement: crate::net::OutboundReplacement,
+    ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
+        Err(BoxliteError::Unsupported(
+            "this backend does not support boot-bound outbound recovery".into(),
+        ))
+    }
+
     async fn replace_outbound_snapshot(
         &self,
         _replacement: crate::net::OutboundReplacement,

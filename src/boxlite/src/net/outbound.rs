@@ -15,7 +15,8 @@ impl OutboundRevision {
         Self("initial".into())
     }
 
-    pub(crate) fn fresh() -> Self {
+    /// Allocate a fresh identity for a trusted replacement coordinator.
+    pub fn fresh() -> Self {
         Self(uuid::Uuid::new_v4().simple().to_string())
     }
 
@@ -87,6 +88,15 @@ pub struct OutboundStatus {
     pub pending_revision: Option<OutboundRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_error: Option<String>,
+}
+
+/// Private Runner readback binding an observed policy to the current Box boot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundRecoveryStatus {
+    #[serde(flatten)]
+    pub status: OutboundStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
 }
 
 /// Validated internal compare-and-swap operation with a coordinator-owned ID.

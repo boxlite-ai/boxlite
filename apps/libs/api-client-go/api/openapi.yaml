@@ -4172,7 +4172,8 @@ components:
           - $ref: "#/components/schemas/NetworkMode"
           description: Whether the guest may reach out
         allow_net:
-          description: Outbound allowlist in force; empty means unrestricted egress
+          description: "Effective outbound allowlist. When enabled, an empty list\
+            \ leaves egress unrestricted."
           example:
           - api.openai.com
           - 10.0.0.0/8

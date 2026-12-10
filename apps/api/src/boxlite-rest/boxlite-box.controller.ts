@@ -45,6 +45,7 @@ import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
 import { recordBoxRequested } from '../box/utils/box-business-event.util'
 import { Box } from '../box/entities/box.entity'
+import { validateHostedOutboundHeaders } from './request-replay-policy'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxResponseDto, ListBoxesResponseDto } from './dto/box-response.dto'
@@ -471,7 +472,9 @@ export class BoxliteBoxController {
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
     @Body() dto: OutboundNetworkSpecDto,
+    @Req() request: Request,
   ): Promise<OutboundNetworkSpecDto> {
+    validateHostedOutboundHeaders(request.headers)
     const box = await this.boxService.setOutboundNetwork(
       boxId,
       { mode: dto.mode, allow_net: dto.allow_net ?? [] },

@@ -6,7 +6,7 @@
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
 **mode** | [**NetworkMode**](NetworkMode.md) | Whether the guest may reach out | [default to undefined]
-**allow_net** | **Array&lt;string&gt;** | Outbound allowlist in force; empty means unrestricted egress | [default to undefined]
+**allow_net** | **Array&lt;string&gt;** | Effective outbound allowlist. When enabled, an empty list leaves egress unrestricted. | [default to undefined]
 
 ## Example
 

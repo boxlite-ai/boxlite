@@ -31,6 +31,12 @@ def commit_claude_fixture(repo, *extra_files):
 class PackageTests(unittest.TestCase):
     def setUp(self):
         """Copy actual plugin resources into an isolated package root."""
+        # Git hooks export variables that would redirect fixture Git commands to the parent worktree.
+        git_local_variables = subprocess.check_output(['git', 'rev-parse', '--local-env-vars'], text=True)
+        for name in git_local_variables.splitlines():
+            value = os.environ.pop(name, None)
+            if value is not None:
+                self.addCleanup(os.environ.__setitem__, name, value)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / 'plugin'

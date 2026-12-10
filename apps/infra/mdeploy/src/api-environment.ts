@@ -35,6 +35,12 @@ export class ApiEnvironmentError extends Error {
 
 const optional = (environment: Environment, key: string): string | null => environment[key]?.trim() || null
 
+export function resolveApiRunMigrations(environment: Environment): 'true' | 'false' {
+  const value = optional(environment, 'RUN_MIGRATIONS') ?? 'true'
+  if (value !== 'true' && value !== 'false') throw new ApiEnvironmentError('RUN_MIGRATIONS must be true or false')
+  return value
+}
+
 /** A stage flag, rejected here rather than at the service's boot. */
 const flag = (environment: Environment, key: string): boolean => {
   const value = optional(environment, key) ?? 'false'
@@ -381,6 +387,7 @@ export const apiEnvironmentFrom = ({
 }): { environment: Record<string, string>; secrets: Record<string, string>; filestoreProjects: string[] } => {
   const domain = optional(environment, 'STACK_DOMAIN')
   if (!domain) throw new ApiEnvironmentError('STACK_DOMAIN is required — every URL the API composes starts with it')
+  const runMigrations = resolveApiRunMigrations(environment)
   const hosts = publicHostsFor({ domain, dashboardDomain: optional(environment, 'DASHBOARD_DOMAIN') })
 
   // The API's own group, before it is split by channel. Read once: `held`
@@ -418,16 +425,8 @@ export const apiEnvironmentFrom = ({
       ...(optional(environment, 'STACK_USER_DOMAIN')
         ? { CLOUD_APP_DOMAIN: optional(environment, 'STACK_USER_DOMAIN') as string }
         : {}),
-      /*
-       * The API applies its own schema at boot, on both clouds.
-       *
-       * Carried over from the incumbent stack (`stack/api.ts`), which sets it
-       * unconditionally and always has. Dropping it in the port was invisible
-       * against a database that already had a schema and fatal against one that
-       * did not: the first deploy of a new stage comes up, connects, and exits
-       * on `42P01 undefined_table` with nothing in the deploy having failed.
-       */
-      RUN_MIGRATIONS: 'true',
+      // Bootstrap an empty database by default. Phased deployments apply migration jobs before startup.
+      RUN_MIGRATIONS: runMigrations,
       /*
        * The container still requires `PORT`; only the channel differs.
        *

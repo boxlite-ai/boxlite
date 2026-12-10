@@ -3,6 +3,10 @@
 //! These constants define the virtual network topology and must
 //! remain consistent across the host runtime and network backend.
 
+/// The local Runtime rejected an outbound update before dispatch.
+#[doc(hidden)]
+pub const OUTBOUND_REQUIRES_RUNNING: &str = "outbound policy updates require a running box";
+
 /// Virtual network subnet configuration
 pub const SUBNET: &str = "192.168.127.0/24";
 

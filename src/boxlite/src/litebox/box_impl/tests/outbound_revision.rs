@@ -1,6 +1,7 @@
 //! Controlled backend outcomes with the real Runtime lock and SQLite store.
 use super::*;
-use crate::litebox::box_impl::outbound::OutboundControl;
+use crate::litebox::box_impl::outbound::{OutboundControl, OutboundWrite};
+use crate::litebox::network::NetworkHandle;
 use crate::net::{
     OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
     OutboundSnapshot, OutboundSnapshotStatus,
@@ -232,6 +233,87 @@ fn database(bx: &BoxImpl) -> rusqlite::Connection {
     rusqlite::Connection::open(bx.runtime.layout.db_dir().join("boxlite.db")).unwrap()
 }
 
+fn set_fixture_boot(bx: &BoxImpl, started_at: chrono::DateTime<chrono::Utc>) {
+    let mut state = bx.state.write();
+    state.set_pid(Some(2_000_000_000));
+    state.started_at = Some(started_at);
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+}
+
+#[tokio::test]
+async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let network = NetworkHandle::new(bx.clone());
+    let started_at = chrono::Utc::now();
+    set_fixture_boot(bx, started_at);
+    let earlier_boot = network
+        .outbound_recovery_status()
+        .await
+        .unwrap()
+        .boot_id
+        .unwrap();
+    set_fixture_boot(bx, started_at + chrono::Duration::seconds(1));
+    assert_eq!(
+        bx.outbound_snapshot().await.unwrap().revision.as_str(),
+        "initial"
+    );
+
+    let result = network
+        .recover_outbound_snapshot(
+            &earlier_boot,
+            replacement("initial", snapshot("rev-other-boot", NetworkMode::Disabled)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result, OutboundReplaceOutcome::PreconditionFailed);
+    assert!(backend.calls.lock().unwrap().is_empty());
+    let current_boot = network
+        .outbound_recovery_status()
+        .await
+        .unwrap()
+        .boot_id
+        .unwrap();
+    assert_ne!(current_boot, earlier_boot);
+    assert_eq!(
+        network
+            .recover_outbound_snapshot(
+                &current_boot,
+                replacement(
+                    "initial",
+                    snapshot("rev-current-boot", NetworkMode::Disabled)
+                ),
+            )
+            .await
+            .unwrap(),
+        OutboundReplaceOutcome::Applied
+    );
+}
+
+#[tokio::test]
+async fn outbound_recovery_confirms_a_reserved_candidate_already_live() {
+    let (fixture, backend) = fixture(Reply::BeforeApply).await;
+    let bx = &fixture.box_impl;
+    set_fixture_boot(bx, chrono::Utc::now());
+    let candidate = snapshot("rev-live", NetworkMode::Disabled);
+    let request = replacement("initial", candidate.clone());
+    assert!(bx.replace_outbound_snapshot(request.clone()).await.is_err());
+    backend.observed.lock().unwrap().snapshot = candidate.clone();
+
+    let boot = bx
+        .outbound_recovery_status()
+        .await
+        .unwrap()
+        .boot_id
+        .unwrap();
+    let result = bx.recover_outbound_snapshot(&boot, request).await.unwrap();
+
+    assert_eq!(result, OutboundReplaceOutcome::Applied);
+    assert_eq!(bx.outbound_snapshot().await.unwrap(), candidate);
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn outbound_revision_persists_matching_candidate_and_rejects_stale_writer() {
     let (fixture, backend) = fixture(Reply::Ack).await;
@@ -404,7 +486,9 @@ async fn outbound_revision_preserves_live_policy_when_local_predecessor_differs(
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let mut candidate = snapshot("rev-b", NetworkMode::Enabled);
     candidate.policy.allow_net = vec!["api.example.com".to_string()];
-    let result = bx.replace_outbound_control(candidate.clone(), None).await;
+    let result = bx
+        .replace_outbound_control(candidate.clone(), OutboundWrite::Complete)
+        .await;
 
     assert!(result.is_err());
     assert_eq!(backend.calls.lock().unwrap().len(), 1);
@@ -422,7 +506,10 @@ async fn outbound_revision_persistence_failure_restores_with_fresh_identity() {
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let result = bx
-        .replace_outbound_control(snapshot("rev-b", NetworkMode::Disabled), None)
+        .replace_outbound_control(
+            snapshot("rev-b", NetworkMode::Disabled),
+            OutboundWrite::Complete,
+        )
         .await;
     db.execute_batch("DROP TRIGGER reject_candidate").unwrap();
     assert!(matches!(result, Err(BoxliteError::Database(_))));
@@ -467,7 +554,7 @@ async fn outbound_revision_cannot_restore_unrepresentable_predecessor() {
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let candidate = snapshot("rev-b", NetworkMode::Disabled);
     let error = bx
-        .replace_outbound_control(candidate.clone(), None)
+        .replace_outbound_control(candidate.clone(), OutboundWrite::Complete)
         .await
         .unwrap_err();
 
@@ -490,7 +577,10 @@ async fn outbound_revision_stale_restoration_preserves_uncertainty() {
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let result = bx
-        .replace_outbound_control(snapshot("rev-b", NetworkMode::Disabled), None)
+        .replace_outbound_control(
+            snapshot("rev-b", NetworkMode::Disabled),
+            OutboundWrite::Complete,
+        )
         .await;
     db.execute_batch("DROP TRIGGER reject_candidate").unwrap();
     assert!(result.unwrap_err().to_string().contains("uncertain"));
@@ -620,7 +710,9 @@ async fn outbound_revision_keeps_applied_identity_if_restoration_exceeds_wire_li
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let candidate = snapshot("rev-b", NetworkMode::Disabled);
-    let result = bx.replace_outbound_control(candidate.clone(), None).await;
+    let result = bx
+        .replace_outbound_control(candidate.clone(), OutboundWrite::Complete)
+        .await;
     db.execute_batch("DROP TRIGGER reject_candidate").unwrap();
     assert_eq!(
         backend.calls.lock().unwrap().len(),
@@ -908,7 +1000,7 @@ async fn outbound_revision_waits_for_an_eligible_restoration() {
     db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
     let candidate = snapshot("rev-b", NetworkMode::Disabled);
     assert!(
-        bx.replace_outbound_control(candidate.clone(), None)
+        bx.replace_outbound_control(candidate.clone(), OutboundWrite::Complete)
             .await
             .is_err()
     );
@@ -992,7 +1084,10 @@ async fn outbound_revision_restoration_persistence_failure_retains_pending_evide
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_confirmation BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.pending') IS NULL BEGIN SELECT RAISE(ABORT, 'confirmation rejected'); END;").unwrap();
     let error = bx
-        .replace_outbound_control(snapshot("rev-b", NetworkMode::Disabled), None)
+        .replace_outbound_control(
+            snapshot("rev-b", NetworkMode::Disabled),
+            OutboundWrite::Complete,
+        )
         .await
         .unwrap_err();
     db.execute_batch("DROP TRIGGER reject_confirmation")
@@ -1530,7 +1625,7 @@ async fn outbound_revision_preserves_pending_intent_when_sqlite_is_busy_after_ac
     let (fixture, backend) = fixture(Reply::AppliedThenHeld).await;
     let bx = &fixture.box_impl;
     let candidate = snapshot("rev-b", NetworkMode::Disabled);
-    let update = bx.replace_outbound_control(candidate.clone(), None);
+    let update = bx.replace_outbound_control(candidate.clone(), OutboundWrite::Complete);
     tokio::pin!(update);
     tokio::select! {
         _ = backend.entered.notified() => {}

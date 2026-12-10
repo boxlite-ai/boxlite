@@ -31,8 +31,8 @@ pub mod gvproxy;
 mod outbound;
 
 pub use outbound::{
-    OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
-    OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
+    OutboundApplicationState, OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement,
+    OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
 };
 
 pub use gvproxy::GvproxyBackend;

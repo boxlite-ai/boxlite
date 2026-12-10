@@ -50,6 +50,7 @@ import { AdminModule } from './admin/admin.module'
 import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
+import { MigrationDataSource } from './migrations/migration-data-source'
 import { CloudAppModule } from './cloud-app/cloud-app.module'
 
 @Module({
@@ -79,6 +80,7 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
     }),
     TypeOrmModule.forRootAsync({
       inject: [TypedConfigService],
+      dataSourceFactory: async (options) => new MigrationDataSource(options!),
       useFactory: (configService: TypedConfigService) => {
         return {
           type: 'postgres',
@@ -88,6 +90,7 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
           password: configService.getOrThrow('database.password'),
           database: configService.getOrThrow('database.database'),
           autoLoadEntities: true,
+          installExtensions: false,
           migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
           migrationsTransactionMode: 'each',
           migrationsRun: configService.get('runMigrations') || !configService.getOrThrow('production'),

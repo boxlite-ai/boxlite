@@ -8,6 +8,9 @@
     {"id": "hostname-and-ipv4", "policy": {"mode": "enabled", "allow_net": ["api.example.com", "*.example.org", "192.0.2.8", "198.51.100.0/24"]}, "valid": true},
     {"id": "invalid-mode", "policy": {"mode": "unknown", "allow_net": []}, "valid": false},
     {"id": "invalid-hostname", "policy": {"mode": "enabled", "allow_net": ["bad..example.com"]}, "valid": false},
+    {"id": "numeric-host-wildcard-ipv4", "policy": {"mode": "enabled", "allow_net": ["*.192.0.2.1"]}, "valid": false},
+    {"id": "numeric-host-wildcard-long-label", "policy": {"mode": "enabled", "allow_net": ["*.1234.0.2.1"]}, "valid": false},
+    {"id": "numeric-host-bare-long-label", "policy": {"mode": "enabled", "allow_net": ["1234.0.2.1"]}, "valid": false},
     {"id": "unsupported-ipv6", "policy": {"mode": "enabled", "allow_net": ["2001:db8::/32"]}, "valid": false},
     {"id": "unsupported-proxy", "policy": {"mode": "enabled", "allow_net": [], "proxy": "proxy-main"}, "valid": false},
     {"id": "unsupported-deny", "policy": {"mode": "enabled", "allow_net": [], "deny_net": ["192.0.2.0/24"]}, "valid": false}

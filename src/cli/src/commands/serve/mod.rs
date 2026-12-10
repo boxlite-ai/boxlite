@@ -5,6 +5,7 @@
 
 mod browser_guard;
 mod handlers;
+mod outbound_replay;
 mod types;
 mod web_console;
 
@@ -2250,6 +2251,7 @@ pub async fn execute(args: ServeArgs, global: &GlobalFlags) -> anyhow::Result<()
     // turn it into a proxy merely because a credential profile or REST URL is
     // present in the environment.
     let options = global.resolve_runtime_options()?;
+    let replay_path = options.home_dir.join("serve-outbound-replay.db");
     let runtime = global.create_runtime_with_options(options)?;
 
     let state = Arc::new(AppState {
@@ -2268,8 +2270,12 @@ pub async fn execute(args: ServeArgs, global: &GlobalFlags) -> anyhow::Result<()
     tokio::spawn(reaper_loop(Arc::clone(&state)));
 
     let guard = browser_guard::BrowserGuard::new(&args.host, &args.allowed_hosts);
-    let app = serve_app(state.clone(), guard)
+    let mut app = serve_app(state.clone(), guard)
         .layer(axum::Extension(global.experimental_features().clone()));
+    match outbound_replay::ReplayStore::open(&replay_path) {
+        Ok(store) => app = app.layer(axum::Extension(Arc::new(store))),
+        Err(error) => tracing::warn!(%error, "outbound idempotency storage unavailable"),
+    }
     let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port)).await?;
     let addr = listener.local_addr()?;
     check_bound_addr(addr, args.api_key.as_deref())?;
@@ -2301,6 +2307,7 @@ mod tests {
 
     mod executions;
     mod mounts;
+    mod outbound;
     mod ssh;
 
     #[test]

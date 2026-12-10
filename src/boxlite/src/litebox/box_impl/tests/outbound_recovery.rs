@@ -1,6 +1,7 @@
 //! Coordinator cancellation at the real gvproxy ACK / SQLite commit boundary.
 //! The VM and guest session are fixtures; the backend, IPC and store are real.
 use super::*;
+use crate::litebox::box_impl::outbound::OutboundWrite;
 use crate::net::gvproxy::{GvproxyBackend, GvproxyInstance, control_socket_path};
 use crate::net::{
     OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
@@ -227,7 +228,7 @@ async fn recovery_after_ack(restart_backend: bool) {
         );
         assert_eq!(
             recovered
-                .replace_outbound_control(next.clone(), None)
+                .replace_outbound_control(next.clone(), OutboundWrite::Complete)
                 .await
                 .unwrap(),
             OutboundReplaceOutcome::Applied
