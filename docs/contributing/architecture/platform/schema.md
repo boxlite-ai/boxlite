@@ -542,6 +542,7 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `creationAdmissionUpdatedAt` | `timestamptz` | nullable; speculative insertion stamps it, admission transitions update it with the PostgreSQL clock (`now()`), other inserts leave it null |
 | `recoverable` | `boolean` | default `false` |
 | `errorReason` | `character varying` | nullable |
+| `runnerReported` | `boolean` | default `false`; whose words `errorReason` carries. `true` marks the runner's own failure report (its `recoverable` claim travels verbatim); `false` marks a failure this control plane hit while answering the runner. The create-completion recovery keys on the false side: a runner-reported failure never recovers |
 | `cpu` | `double precision` | default `2`; CPU allocation in cores, precision `0.001` |
 | `gpu` | `integer` | default `0` |
 | `mem` | `integer` | default `4`; compatibility GiB ceiling |
@@ -954,6 +955,7 @@ A unit of work handed to exactly one runner. Optimistic-locked through
 | `resultMetadata`          | `character varying` | nullable; JSON text                                   |
 | `traceContext`            | `jsonb`             | nullable                                              |
 | `errorMessage`            | `text`              | nullable                                              |
+| `directDispatching`       | `boolean`           | default `false`; a direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST resolves, and while the flag is set the row stays invisible to the startup recovery listing. Every dispatch exit (the intake's 202, an ambiguous outcome, or the fallback requeue) clears it in the same UPDATE. Polled jobs never set it |
 | `startedAt`               | `timestamptz`       | nullable                                              |
 | `completedAt`             | `timestamptz`       | nullable                                              |
 | `createdAt` / `updatedAt` | `timestamptz`       |                                                       |

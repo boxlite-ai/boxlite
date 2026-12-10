@@ -246,11 +246,20 @@ credential-policy enforcement or deployed infrastructure behavior.
 Box lookups by ID, name and auth token are served through TypeORM query-result
 cache entries (10 second lookup TTL, 60 second org-ID TTL). Committed Box writes
 invalidate these entries through `BoxLookupCacheInvalidationService`, whose
-invalidation is awaited outside the database transaction so cache calls never
-extend transaction scope.
+invalidation runs outside the database transaction so cache calls never extend
+transaction scope. Where a stale entry would defeat the caller's next
+out-of-band step — admission commits, checkpoint transitions, checkpoint and
+migration job receivers — the caller awaits `invalidateAndWait`, which races a
+1s local deadline: a connected-but-silent Redis answers after that deadline and
+the missed DEL expires with the cache TTL. All other writes treat the
+invalidation as fire-and-forget.
 
 Committed Box writes also write through a STARTED exec-admission snapshot to
-Redis under `box:exec-snapshot:v1:<boxId>`. The snapshot is an intentionally
+Redis under `box:exec-snapshot:v1:<boxId>`. An admission commit
+(`PENDING -> ADMITTED`) rides the same write-through with the admitted
+projection and its DB-monotonic stamp, so the first exec after the create
+response reads the admitted snapshot instead of a stale pre-commit cache row.
+The snapshot is an intentionally
 partial projection (id, organizationId, name, runnerId, state, desiredState,
 pending, autoResume, autoStop, updatedAt). Every committed Box write stamps
 `updatedAt` from one DB-side monotonic source
@@ -2471,12 +2480,15 @@ the response lease does not issue a separate UPDATE. API-key `lastUsedAt` and Bo
 activity use bounded process-local pre-throttles before their existing Redis
 coordination; a non-positive throttle TTL disables the pre-throttle entirely, so
 every update buffers remotely. A Box-activity window is armed when the remote
-attempt completes — including when another replica held the throttle lease — and
-concurrent callers coalesce through the process singleflight with an in-loader
-double-check. Author tradeoff: activity is approximate telemetry, and under
-cross-replica lock contention a full local window can suppress a write — accepted
-so a lost lease race does not send every caller back to Redis. Failed writes are not cached locally, and a signaled activity caller
-never shares another request's cancellation boundary. Runner attach reuses only a
+attempt completes — including when another replica held the throttle lease, in
+which case the window covers only the holder's remaining lease life (Redis
+`PTTL`; a missing lease arms nothing) — so cross-replica contention cannot
+suppress a write past the holder's expiry, and the next heartbeat after it
+retries the remote path. Concurrent callers coalesce through the process
+singleflight with an in-loader double-check. Author tradeoff: activity is
+approximate telemetry. Failed writes are not cached locally, and a signaled
+activity caller never shares another request's cancellation boundary. Runner
+attach reuses only a
 live, non-recovered execution already held by that runner. Missing, completed, or
 recovered executions use the normal box-resolution and attach path; box mismatches
 remain errors.
@@ -2514,7 +2526,7 @@ such a delivery releases the Box's state-change Redis lock: the create request
 holds no lock across its job, so the lock under that key belongs to whichever
 lifecycle operation holds it now.
 
-Run `make test:apps:api TEST_FILES='box-activity|box.repository.spec|box.service|box-state-waiter|job-state-handler|job.service.runner-status|runner.service|commerce-box-limit|image-|organization-box-limits|ttl-lru-cache'`.
+Run `make test:apps:api TEST_FILES='box-activity|box.repository|box.service|box-state-waiter|job-state-handler|job.service.runner-status|runner.service|commerce-box-limit|image-|organization-box-limits|ttl-lru-cache'`.
 Set the normal loopback `DB_*` variables to execute the real-PostgreSQL CTE cases;
 without `DB_HOST`, that integration suite skips.
 
