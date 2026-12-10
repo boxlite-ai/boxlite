@@ -119,11 +119,12 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(updated.updatedAt).toBeInstanceOf(Date)
     expect(updated.getResultMetadata()).toBeNull()
     // A transition into a terminal status dispatches the completion handler
-    // once. A CREATE_BOX COMPLETED redelivery dispatches again — its
-    // conditional effect writes make the replay a no-op or a retry — while a
-    // FAILED redelivery does not: its ERROR write is unconditional.
+    // once. CREATE_BOX terminal redeliveries dispatch again — both terminal
+    // handlers make their effect writes conditional, so the replay is a
+    // no-op or a retry of failed effects. Other job types stay
+    // transition-only: their FAILED write is unconditional.
     const terminal = newStatus === JobStatus.COMPLETED || newStatus === JobStatus.FAILED
-    const dispatches = terminal && (currentStatus !== newStatus || newStatus === JobStatus.COMPLETED)
+    const dispatches = terminal
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(dispatches ? 1 : 0)
   })
 
@@ -219,11 +220,11 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
   })
 
-  // A FAILED redelivery is not a transition. The FAILED handler's ERROR write
-  // is unconditional, so replaying it would overwrite a box that had since
-  // been recovered or re-created under another job; the first delivery
-  // already applied it.
-  it('does not re-dispatch completion handling on an idempotent FAILED redelivery', async () => {
+  // A FAILED redelivery on a CREATE_BOX job re-dispatches: the FAILED
+  // handler's ERROR write is conditional now, so the replay no-ops once the
+  // box has moved on, been recovered, or been re-created under another job;
+  // the first delivery already applied it.
+  it('re-dispatches completion handling on an idempotent CREATE_BOX FAILED redelivery', async () => {
     const job = await insertJob(JobStatus.IN_PROGRESS)
 
     await updateRunnerJobStatus(service, job.id, runnerId, JobStatus.FAILED)
@@ -231,7 +232,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     await updateRunnerJobStatus(service, job.id, runnerId, JobStatus.FAILED)
 
     expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.FAILED)
-    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
       expect.objectContaining({ id: job.id, status: JobStatus.FAILED }),
     )
@@ -264,8 +265,10 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
   })
 
   // The sibling race, on a non-CREATE_BOX job: the coalesced pair still takes
-  // exactly one IN_PROGRESS→FAILED transition, and FAILED stays behind the
-  // dispatch gate whatever the type — no re-dispatch for the racing retry.
+  // exactly one IN_PROGRESS→FAILED transition and dispatches once. A
+  // non-CREATE_BOX FAILED redelivery stays behind the dispatch gate — its
+  // ERROR write is unconditional — unlike CREATE_BOX, whose terminal
+  // redeliveries re-dispatch.
   it('lets both racing FAILED callbacks on a sibling job land one transition and one dispatch', async () => {
     const job = await insertJob(
       JobStatus.IN_PROGRESS,
