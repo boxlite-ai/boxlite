@@ -56,6 +56,7 @@ for (const [name, job, linuxRunner] of [
 for (const [name, job, runner] of [
   ['start-product-release.yml', 'classify', 'boxlite'],
   ['start-product-release.yml', 'start', 'boxlite'],
+  ['config.yml', 'config', 'boxlite'],
   ['build-go.yml', 'config', 'boxlite'],
   ['build-plugins.yml', 'build', 'boxlite'],
   ['api-client-drift.yml', 'check-generated-clients', 'boxlite-2vcpu-8gbmem-30gbdisk'],
@@ -81,7 +82,7 @@ for (const job of ['resolve', 'request-e2e-override', 'e2e-override', 'report'])
   })
 }
 
-for (const [file, job] of [['config.yml', 'config'], ['build-c.yml', 'resolve-ref'], ['build-runner-binary.yml', 'resolve-ref']]) {
+for (const [file, job] of [['build-c.yml', 'resolve-ref'], ['build-runner-binary.yml', 'resolve-ref']]) {
   test(`shared release preparation ${file}/${job} selects BoxLite only for the main publisher`, () => {
     const repository = 'boxlite-ai/boxlite'
     const selection = workflow(file).jobs[job]['runs-on']

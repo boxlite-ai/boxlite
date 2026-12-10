@@ -28,7 +28,8 @@ The connection needs permission to register workers and quota for the requested
 | GitHub-hosted Ubuntu | API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 In `mbuild-release`, release planning, E2E waiver reviews and failure reporting use `boxlite`. The two draft transfer jobs each use `boxlite-2vcpu-4gbmem-30gbdisk`.
-The shared platform matrix and C SDK and Runner ref lookups also use BoxLite when the release workflow on `main` calls them.
+Runtime, wheel and Node builds and Runtime packaging always load the shared platform matrix on `boxlite`, including scheduled Runtime builds.
+C SDK and Runner ref lookups use BoxLite when the release workflow on `main` calls them.
 After `resolve` reads the inventory, `reuse` stages Linux x64 and Runner while `reuse-other` stages Linux arm64 and macOS. The ordinary GHCR matrix starts directly from `resolve`. Only missing component platforms enter the native build matrices.
 
 Each Node build packs its platform archive. The Node packaging job collects those archives, and `mbuild-release` attaches the verified release files on GitHub-hosted Ubuntu.

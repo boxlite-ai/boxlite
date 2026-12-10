@@ -46,9 +46,7 @@ on:
 jobs:
   config:
     name: Load configuration
-    runs-on: >-
-      ${{ github.workflow_ref == format('{0}/.github/workflows/mbuild-release.yml@refs/heads/main', github.repository)
-      && 'boxlite' || 'ubuntu-latest' }}
+    runs-on: boxlite
     outputs:
       platforms: ${{ steps.config.outputs.platforms }}
       build-platforms: ${{ steps.config.outputs.build-platforms }}
