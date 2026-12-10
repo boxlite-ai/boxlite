@@ -770,15 +770,20 @@ connections close; the deadline ends as soon as the runner answers.
 
 ## Box startup timeouts
 
-REST creation persists the Box before waiting up to 30 seconds for `STARTED`.
-If the wait expires, HTTP 408 includes the existing Box's public `boxId` in the
-flat error body. The Box continues starting; clients can read its state with
-their existing organization-scoped credentials instead of repeating creation.
-The same identity accompanies other Box state-wait timeouts.
+REST creation persists the Box before starting its 30-second wait for `STARTED`.
+At the notification deadline, the shared waiter stops listening for that request
+and uses the existing organization-scoped Box lookup. It returns success if the
+lookup reports the target state. The lookup uses the normal query cache and
+shared PostgreSQL pool.
 
-Image-preparation timeouts retain `progress` and `Retry-After`. The ID remains
-available even if the best-effort progress lookup fails. HTTP status, message,
-and synchronous SDK behavior are unchanged; a timeout is not a running Box.
+HTTP 408 includes the existing public `boxId` when the Box is still transitioning
+or the lookup fails. Clients can read that Box's state as startup continues.
+Image-preparation timeouts include `progress` and `Retry-After` when available.
+Dashboard recovery returns the current Box when it is still transitioning.
+
+The shared Box state subscriber probes Redis every 5 seconds. A probe with no
+reply within 1 second closes that connection. The client then reconnects and
+subscribes again so new Box notifications reach active waiters.
 
 ## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
 
@@ -2209,14 +2214,14 @@ The jsonb guard is `pg_input_is_valid`, the reason for the PostgreSQL 16 floor a
 
 ## Box creation and readiness
 
-`POST /v1/{prefix}/boxes` returns the persisted Box identity with HTTP 201 without
-waiting for runner startup. A new Box can report `configured`; an already running
-warm Box reports `running`. Cloud startup continues in the background.
+`POST /v1/{prefix}/boxes` returns HTTP 201 once the Box reaches `running`.
+A request that reaches the [Box startup timeout](#box-startup-timeouts) can use
+the returned `boxId` to observe that same Box. The explicit start endpoint also
+waits for readiness. The Listener retains the original ID and registers a JIT
+runner after it observes `running`.
 
-Callers retain `box_id` and observe that same Box until it is ready. The explicit
-start endpoint retains its existing startup wait; the Listener observes the original
-ID and registers a JIT runner only after `running`. A lost creation response remains
-an uncertain outcome and must not trigger a blind retry or adoption by name.
+A lost creation response leaves the outcome uncertain. Verify the original request
+before retrying creation or adopting a Box by name.
 
 ### Creation quota index
 

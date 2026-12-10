@@ -16,7 +16,6 @@ import {
   Body,
   Param,
   Query,
-  Logger,
   UseGuards,
   HttpCode,
   UseInterceptors,
@@ -42,7 +41,6 @@ import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
 import { RunnerContextDecorator } from '../../common/decorators/runner-context.decorator'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { BoxState } from '../enums/box-state.enum'
-import { Box } from '../entities/box.entity'
 import { ContentTypeInterceptor } from '../../common/interceptors/content-type.interceptors'
 import { ACTIVITY_BOX, type ActivityRequest, BoxAccessGuard } from '../guards/box-access.guard'
 import { BillingAdmissionGuard } from '../guards/billing-admission.guard'
@@ -56,7 +54,6 @@ import { RequiredOrganizationResourcePermissions } from '../../organization/deco
 import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
-import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { Audit, AUDIT_TARGET_ID } from '../../audit/decorators/audit.decorator'
 import { AuditAction } from '../../audit/enums/audit-action.enum'
 import { AuditTarget } from '../../audit/enums/audit-target.enum'
@@ -69,10 +66,8 @@ import { SkipThrottle } from '@nestjs/throttler'
 import { ThrottlerScope } from '../../common/decorators/throttler-scope.decorator'
 import { AttachTicketDto, CreateAttachTicketDto } from '../dto/attach-ticket.dto'
 import { ATTACH_TICKET_TTL_SECONDS, AttachTicketService } from '../services/attach-ticket.service'
-import { InjectRedis } from '@nestjs-modules/ioredis'
-import { Redis } from 'ioredis'
-import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { RegionBoxAccessGuard } from '../guards/region-box-access.guard'
+import { BoxStateWaiterService } from '../services/box-state-waiter.service'
 
 @ApiTags('box')
 @Controller('box')
@@ -81,31 +76,12 @@ import { RegionBoxAccessGuard } from '../guards/region-box-access.guard'
 @ApiOAuth2(['openid', 'profile', 'email'])
 @ApiBearerAuth()
 export class BoxController {
-  private readonly logger = new Logger(BoxController.name)
-  private readonly boxCallbacks: Map<string, (event: BoxStateUpdatedEvent) => void> = new Map()
-  private readonly redisSubscriber: Redis
   constructor(
     private readonly runnerService: RunnerService,
     private readonly boxService: BoxService,
-    @InjectRedis() private readonly redis: Redis,
+    private readonly boxStateWaiter: BoxStateWaiterService,
     private readonly attachTickets: AttachTicketService,
-  ) {
-    this.redisSubscriber = this.redis.duplicate()
-    this.redisSubscriber.subscribe(BOX_EVENT_CHANNEL)
-    this.redisSubscriber.on('message', (channel, message) => {
-      if (channel !== BOX_EVENT_CHANNEL) {
-        return
-      }
-
-      try {
-        const event = JSON.parse(message) as BoxStateUpdatedEvent
-        this.handleBoxStateUpdated(event)
-      } catch (error) {
-        this.logger.error('Failed to parse box state updated event:', error)
-        return
-      }
-    })
-  }
+  ) {}
 
   @Get('paginated')
   @ApiOperation({
@@ -286,13 +262,10 @@ export class BoxController {
   ): Promise<BoxDto> {
     const recoveredBox = await this.boxService.recover(boxIdOrName, authContext.organization, ctx)
     if (request) request[AUDIT_TARGET_ID] = recoveredBox.id
-    let boxDto = await this.boxService.toBoxDto(recoveredBox)
+    const box = await this.boxService.toBoxDto(recoveredBox)
+    if (box.state === BoxState.STARTED) return box
 
-    if (boxDto.state !== BoxState.STARTED) {
-      boxDto = await this.waitForBoxStarted(boxDto, 30)
-    }
-
-    return boxDto
+    return this.boxStateWaiter.waitForStartedOrCurrent(box, authContext.organizationId, 30)
   }
 
   @Put(':boxId/state')
@@ -460,49 +433,5 @@ export class BoxController {
       ? { code: INSUFFICIENT_BALANCE_CODE, message: INSUFFICIENT_BALANCE_MESSAGE }
       : undefined
     return { ticket, expiresIn: ATTACH_TICKET_TTL_SECONDS, ...(attachError && { attachError }) }
-  }
-
-  // wait up to `timeoutSeconds` for the box to start; if it doesn’t, return current box
-  private async waitForBoxStarted(box: BoxDto, timeoutSeconds: number): Promise<BoxDto> {
-    let latestBox: Box
-    const waitForStarted = new Promise<BoxDto>((resolve, reject) => {
-      let timeout: NodeJS.Timeout
-      const handleStateUpdated = (event: BoxStateUpdatedEvent) => {
-        if (event.box.id !== box.id) {
-          return
-        }
-        latestBox = event.box
-        if (event.box.state === BoxState.STARTED) {
-          this.boxCallbacks.delete(box.id)
-          clearTimeout(timeout)
-          resolve(this.boxService.toBoxDto(event.box))
-        }
-        if (event.box.state === BoxState.ERROR) {
-          this.boxCallbacks.delete(box.id)
-          clearTimeout(timeout)
-          reject(new BadRequestError(`Box failed to start: ${event.box.errorReason}`))
-        }
-      }
-
-      this.boxCallbacks.set(box.id, handleStateUpdated)
-
-      timeout = setTimeout(() => {
-        this.boxCallbacks.delete(box.id)
-        if (latestBox) {
-          resolve(this.boxService.toBoxDto(latestBox))
-        } else {
-          resolve(box)
-        }
-      }, timeoutSeconds * 1000)
-    })
-
-    return waitForStarted
-  }
-
-  private handleBoxStateUpdated(event: BoxStateUpdatedEvent) {
-    const callback = this.boxCallbacks.get(event.box.id)
-    if (callback) {
-      callback(event)
-    }
   }
 }

@@ -27,10 +27,8 @@ function fakeRedis() {
 
 function makeController() {
   const boxService = { findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid', organizationId: 'org-1' }) }
-  // The constructor subscribes to box events on a duplicate connection.
-  const redis = { duplicate: () => ({ subscribe: jest.fn(), on: jest.fn() }) }
   const attachTickets = new AttachTicketService(fakeRedis() as never)
-  const controller = new BoxController({} as never, boxService as never, redis as never, attachTickets)
+  const controller = new BoxController({} as never, boxService as never, {} as never, attachTickets)
   return { controller, boxService, attachTickets }
 }
 
