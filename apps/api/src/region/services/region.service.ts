@@ -95,6 +95,10 @@ export class RegionService {
         await em.save(region)
         await this.eventEmitter.emitAsync(RegionEvents.CREATED, new RegionCreatedEvent(em, region, organizationId))
       })
+      // A miss for the new id may sit in the shared query cache (findOne caches
+      // empty results too); retire it so the first read after create sees the
+      // row immediately.
+      await this.invalidateRegionQueryCache(region.id)
 
       return new CreateRegionResponseDto({
         id: region.id,
@@ -255,7 +259,9 @@ export class RegionService {
   }
 
   async update(regionId: string, updateRegion: UpdateRegionDto): Promise<void> {
-    const region = await this.findOne(regionId)
+    // Cache-off load: a 60s-stale copy (say, one carrying a proxyApiKeyHash a
+    // replica already rotated) must not be saved back over the fresh row.
+    const region = await this.findOne(regionId, false)
 
     if (!region) {
       throw new NotFoundException('Region not found')
@@ -279,7 +285,9 @@ export class RegionService {
    * @returns The newly generated proxy API key.
    */
   async regenerateProxyApiKey(regionId: string): Promise<string> {
-    const region = await this.findOne(regionId)
+    // Cache-off load: a stale copy's old proxyApiKeyHash would be saved back
+    // over the rotated one, resurrecting a key a replica already replaced.
+    const region = await this.findOne(regionId, false)
 
     if (!region) {
       throw new NotFoundException('Region not found')
