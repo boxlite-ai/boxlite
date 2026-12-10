@@ -2092,8 +2092,11 @@ initializes from PostgreSQL instead of the stored count.
 
 Run `make test:apps:api TEST_FILES='speculative-create-admission|box-creation|creation-admission|create-exec-defaults|box.service|boxlite-proxy.controller|boxlite-ws-proxy.service|notification.service|webhook-event-handler'`.
 Set loopback `DB_*` and `REDIS_*` for the real PostgreSQL/Redis quota and migration
-suites. The quota suite takes Redis logical database 15 and flushes it, because the
-scheduled reconciliation repairs every ready organization in the database it sees.
+suites. The quota suite takes Redis logical database `1 + (process.pid % 15)` and flushes
+it; a pid-stamped run lock on database 0 keyed by that database turns a parallel run's
+pid collision into an explicit failure instead of one run flushing the other's quota
+state, because the scheduled reconciliation repairs every ready organization in the
+database it sees.
 
 ## Mutation auditing
 
