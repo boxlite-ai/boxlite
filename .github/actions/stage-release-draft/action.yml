@@ -4,6 +4,9 @@ inputs:
   plan:
     description: Planned draft files and build cache sources.
     required: true
+  drafts:
+    description: Draft groups assigned to this platform lane.
+    required: true
 outputs:
   plan:
     description: Build plan with the units successfully staged in this run.
@@ -18,8 +21,10 @@ runs:
       uses: actions/github-script@v8
       env:
         ACTION_DIR: ${{ github.action_path }}
+        DRAFT_FILES: ${{ inputs.drafts }}
         RELEASE_PLAN: ${{ inputs.plan }}
       with:
         script: |
           const { stageRelease } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/stage.mjs').href)
-          core.setOutput('plan', await stageRelease(JSON.parse(process.env.RELEASE_PLAN)))
+          const plan = await stageRelease({ ...JSON.parse(process.env.RELEASE_PLAN), drafts: JSON.parse(process.env.DRAFT_FILES) })
+          if (plan) core.setOutput('plan', plan)

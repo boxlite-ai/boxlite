@@ -36,7 +36,7 @@ test('each component can reach the draft before dev acceptance; the manifest wai
     const id = 'draft-' + component
     const job = release.jobs[id]
     assert.ok(job, 'Missing early draft upload for ' + component)
-    assert.deepEqual(job.needs, ['resolve', ...producer])
+    assert.deepEqual(job.needs, ['resolve', 'reuse', ...producer])
     assert.ok(release.jobs.distribution.needs.includes(id))
     assert.ok(!release.jobs.dev.needs.includes(id))
   }
@@ -128,7 +128,7 @@ test('mbuild selectable-source builds receive read-only Actions cache access', (
   assert.equal(caller.with.ref, '${{ needs.resolve.outputs.source_sha }}')
   assert.equal(release.jobs.resolve.outputs.source_sha, '${{ steps.source.outputs.sha }}')
   for (const [id, job] of Object.entries(release.jobs)) {
-    if (job.with?.build_plan !== '${{ needs.resolve.outputs.build_plan }}') continue
+    if (!job.with?.build_plan || !job.uses?.startsWith('./.github/workflows/build-')) continue
     assert.equal(job.with.ref, '${{ needs.resolve.outputs.sha }}', id)
     assert.equal(job['cache-mode'] ?? release['cache-mode'] ?? 'write', 'write', id)
   }
@@ -800,7 +800,7 @@ test('single components select their producers and bypass rollout, including wit
         const evaluate = new Function('needs','results','inputs','github','contains','fromJSON','cancelled','return ' + condition)
         return Boolean(evaluate(state, statuses, inputs, { ref: 'refs/heads/main' }, (a,b) => a.includes(b), JSON.parse, () => false))
       }
-      for (const id of Object.keys(release.jobs).filter(id => id.startsWith('prepare-'))) {
+      for (const id of ['reuse', 'reuse-other']) {
         assert.equal(allows(id), false, command + ' scheduled ' + id)
       }
       const enabled = []
@@ -868,18 +868,31 @@ test('the installer and its smoke test use the release source checkout', () => {
   assert.equal(checkout.with.ref, steps.find(step => step.uses?.startsWith('actions/checkout@')).with.ref)
 })
 
-test('resolve supplies draft artifacts before builds; empty and component runs skip transfer', () => {
+test('Linux, other platforms and image lookup start from independent release lanes', () => {
   const jobs = release.jobs
-  assert.deepEqual(Object.keys(jobs).filter(name => name.startsWith('prepare-')), [])
-  assert.equal(jobs.resolve['runs-on'], 'boxlite-2vcpu-4gbmem-30gbdisk')
-  const stage = jobs.resolve.steps.find(step => step.uses === './.github/actions/stage-release-draft')
-  assert.ok(stage)
-  assert.equal(stage['continue-on-error'], true)
-  for (const [has_drafts, expected] of [['true', true], ['', false]]) {
-    const steps = { retry: { outputs: { has_drafts, plan: 'planned' } }, staged: { outputs: { plan: expected ? 'supplied' : '' } } }
-    assert.equal(evaluate(stage.if, { steps }), expected)
-    assert.equal(evaluate(jobs.resolve.outputs.build_plan, { steps }), expected ? 'supplied' : 'planned')
+  const ancestors = id => new Set([].concat(jobs[id].needs || []).flatMap(dep => [dep, ...ancestors(dep)]))
+  assert.equal(jobs.resolve.steps.some(step => step.uses === './.github/actions/stage-release-draft'), false,
+    'draft downloads in resolve block every build lane')
+  assert.equal(jobs.resolve.permissions.contents, 'read')
+  for (const [id, inventory] of [['reuse', 'linux_drafts'], ['reuse-other', 'other_drafts']]) {
+    const job = jobs[id]
+    assert.deepEqual([...ancestors(id)], ['resolve'])
+    assert.equal(job['runs-on'], 'boxlite-2vcpu-4gbmem-30gbdisk')
+    assert.equal(job.concurrency, undefined, 'the two draft readers must run in parallel')
+    const stage = job.steps.find(step => step.uses === './.github/actions/stage-release-draft')
+    assert.equal(stage['continue-on-error'], true)
+    assert.equal(job.env.DRAFT_FILES, '${{ needs.resolve.outputs.' + inventory + ' }}')
+    for (const files of ['', '{"runner":{}}'])
+      assert.equal(evaluate(stage.if, { env: { DRAFT_FILES: files } }), Boolean(files))
   }
+  for (const component of ['c', 'runtime', 'wheels', 'node', 'go']) {
+    assert.ok(ancestors('build-' + component).has('reuse'))
+    assert.ok(!ancestors('build-' + component).has('reuse-other'))
+    assert.ok(ancestors('build-' + component + '-other').has('reuse-other'))
+    assert.ok(!ancestors('build-' + component + '-other').has('reuse'))
+  }
+  assert.deepEqual([...ancestors('publish')], ['resolve'])
+  assert.ok(!ancestors('dev').has('reuse-other'))
   const testJob = readWorkflow('build-node').jobs.test
   assert.equal(evaluate(testJob.if.replace('!cancelled()', 'true'), { needs: { config: { result: 'success', outputs: { 'build-platforms': '[]' } },
     build: { result: 'skipped' } } }), true)

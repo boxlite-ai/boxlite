@@ -98,9 +98,11 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. A component and platform group is eligible when the draft has every expected filename in the uploaded state. Missing groups try this run’s Actions Cache when available, then build.
 
-The planner reads the draft inventory directly, including on attempt one. It downloads selected files by asset ID. Draft reuse works before the release candidate manifest is written.
+The planner reads the draft inventory directly, including on attempt one. Draft reuse works before the release candidate manifest is written.
 
-The `resolve` job downloads reusable groups by asset ID on one BoxLite worker and stages their standard Actions artifacts. It marks a platform ready only after all its uploads succeed. A failed transfer schedules that platform for build.
+After `resolve` reads the inventory, `reuse` downloads Linux x64 and Runner groups by asset ID while `reuse-other` handles Linux arm64 and macOS. A transfer marks its platform ready after uploading all its standard Actions artifacts. Failed transfers schedule the affected producer.
+
+The ordinary GHCR matrix can start as soon as `resolve` finishes. Linux x64 builds and dev acceptance can proceed while `reuse-other` is still downloading. For a manual full release started with a tag alone, `reuse` opens the draft before the component upload jobs use it.
 
 A first release with no draft files and a single-component publication skip transfer. Native builds run for missing units, while Node smoke tests, Go tests and dev E2E still run for reused artifacts. A targeted rerun executes the selected build with a fresh attempt.
 

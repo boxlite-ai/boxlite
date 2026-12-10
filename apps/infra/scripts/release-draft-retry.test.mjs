@@ -104,11 +104,17 @@ esac
   async function plan(run, origin = sha) {
     await writeFile(env.GITHUB_OUTPUT, '')
     execFileSync(process.execPath, [planner], { cwd: repo, env: { ...env, GITHUB_RUN_ID: run, ORIGIN: origin } })
-    return JSON.parse((await readFile(env.GITHUB_OUTPUT, 'utf8')).split('\n')[0].slice('plan='.length))
+    const outputs = Object.fromEntries((await readFile(env.GITHUB_OUTPUT, 'utf8')).trim().split('\n').map(row => {
+      const end = row.indexOf('=')
+      return [row.slice(0, end), JSON.parse(row.slice(end + 1))]
+    }))
+    return { ...outputs.plan, drafts: { ...outputs.linux_drafts }, other: { ...outputs.other_drafts } }
   }
   const before = await plan(oldRun)
   const after = await plan(newRun)
   assert.ok(after.drafts[unit], 'a new run must see the existing C archive')
+  assert.deepEqual(Object.keys(after.other), ['wheels-darwin-arm64'])
+  assert.deepEqual(Object.keys(after.drafts), [unit])
   assert.notEqual(before.key, after.key)
   assert.equal(after.attempt, 1)
   assert.deepEqual(after.sources, {})
@@ -124,7 +130,7 @@ esac
   await writeFile(join(root, 'assets'), JSON.stringify([[inventory[1]]]))
   const missing = await plan(newRun)
   assert.equal(missing.drafts[unit], undefined)
-  assert.deepEqual(missing.drafts['wheels-darwin-arm64'], after.drafts['wheels-darwin-arm64'])
+  assert.deepEqual(missing.other['wheels-darwin-arm64'], after.other['wheels-darwin-arm64'])
   assert.deepEqual((await plan(newRun, 'b'.repeat(40))).drafts, {})
   assert.ok(!(await readdir(root)).includes('requests'), 'a new run should not read old jobs, caches or the candidate manifest')
 })

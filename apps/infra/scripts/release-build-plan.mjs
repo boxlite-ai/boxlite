@@ -56,6 +56,15 @@ export function planBuilds({ key, attempt, jobs }) {
   return { key, attempt, sources }
 }
 
+export function draftGroups(drafts) {
+  const linux_drafts = {}, other_drafts = {}
+  for (const [unit, entry] of Object.entries(drafts)) {
+    const group = unit === 'runner' || unit.endsWith('-linux-x64-gnu') ? linux_drafts : other_drafts
+    group[unit] = entry
+  }
+  return { linux_drafts, other_drafts }
+}
+
 function pages(path, field) {
   const data = execFileSync('gh', ['api', '--paginate', '--slurp', 'repos/' + process.env.GITHUB_REPOSITORY + '/actions/' + path],
     { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
@@ -86,6 +95,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       drafts = await readDraftUnits({ tag: TAG, sha: SHA, id: process.env.RELEASE_ID, wheels, platforms })
     } catch (error) { console.warn('Draft lookup unavailable: ' + error.message) }
   }
-  appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources, drafts, wheels, sha: SHA, tag: TAG }) + '\n')
-  if (Object.keys(drafts).length) appendFileSync(GITHUB_OUTPUT, 'has_drafts=true\n')
+  appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources, wheels, sha: SHA, tag: TAG }) + '\n')
+  for (const [name, group] of Object.entries(draftGroups(drafts))) {
+    if (Object.keys(group).length) appendFileSync(GITHUB_OUTPUT, name + '=' + JSON.stringify(group) + '\n')
+  }
 }

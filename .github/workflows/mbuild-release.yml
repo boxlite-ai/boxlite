@@ -41,14 +41,16 @@ jobs:
       queue: max
     name: resolve ${{ inputs.tag }}
     if: ${{ github.ref == 'refs/heads/main' }}
-    runs-on: boxlite-2vcpu-4gbmem-30gbdisk
+    runs-on: boxlite
     permissions:
-      contents: write
+      contents: read
       actions: read
     outputs:
       verified_tag: ${{ steps.workspace_version.outputs.tag }}
       version_failed: ${{ steps.version.outcome == 'failure' || steps.ref.outcome == 'failure' || steps.workspace_version.outcome == 'failure' }}
-      build_plan: ${{ steps.staged.outputs.plan || steps.retry.outputs.plan }}
+      build_plan: ${{ steps.retry.outputs.plan }}
+      linux_drafts: ${{ steps.retry.outputs.linux_drafts }}
+      other_drafts: ${{ steps.retry.outputs.other_drafts }}
       sha: ${{ steps.ref.outputs.sha }}
       source_sha: ${{ steps.source.outputs.sha }}
       mode: ${{ steps.selection.outputs.mode }}
@@ -159,13 +161,12 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: node apps/infra/scripts/release-pipeline.mjs started
 
-      - name: Create or select the release draft
+      - name: Read the target release
         id: draft
         if: ${{ !inputs['build-only'] }}
         env:
           TAG: ${{ inputs.tag }}
           COMMAND: ${{ inputs.command }}
-          SHA: ${{ steps.ref.outputs.sha }}
         run: |
           set -euo pipefail
           if [[ "$COMMAND" != publish ]]; then
@@ -176,10 +177,9 @@ jobs:
             jq -r '"id=\(.databaseId)\npublic=\(.isDraft | not)"' <<< "$release" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! gh release view "$TAG" --json databaseId >/dev/null; then
-            gh release create "$TAG" --draft --verify-tag --target "$SHA" --generate-notes
-          fi
-          release=$(gh release view "$TAG" --json databaseId,isDraft,tagName)
+          # A full release can start with a tag alone. The Linux reuse job
+          # opens its draft before the component upload jobs need the ID.
+          if ! release=$(gh release view "$TAG" --json databaseId,isDraft,tagName); then exit 0; fi
           id=$(jq -er --arg tag "$TAG" 'select(.isDraft and .tagName == $tag) | .databaseId' <<< "$release")
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
@@ -226,13 +226,66 @@ jobs:
           WHEEL_IDENTIFIERS: ${{ runner.temp }}/wheel-ids
         run: node apps/infra/scripts/release-build-plan.mjs
 
-      - name: Supply reusable artifacts to this run
+  reuse:
+    name: Restore Linux x64 and Runner
+    needs: resolve
+    if: github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release'
+    runs-on: boxlite-2vcpu-4gbmem-30gbdisk
+    permissions: { contents: write, actions: read }
+    env:
+      DRAFT_FILES: ${{ needs.resolve.outputs.linux_drafts }}
+    outputs:
+      build_plan: ${{ steps.staged.outputs.plan }}
+      release_id: ${{ needs.resolve.outputs.release_id || steps.draft.outputs.id }}
+    steps:
+      - name: Open the draft for a tag-only manual release
+        id: draft
+        if: needs.resolve.outputs.release_id == ''
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --json databaseId >/dev/null; then
+            gh release create "$TAG" --draft --verify-tag --target "$SHA" --generate-notes
+          fi
+          id=$(gh release view "$TAG" --json databaseId,isDraft,tagName,targetCommitish |
+            jq -er --arg tag "$TAG" --arg sha "$SHA" 'select(.isDraft and .tagName == $tag and .targetCommitish == $sha) | .databaseId')
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - &reuse-checkout
+        if: env.DRAFT_FILES != ''
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - &reuse-node
+        if: env.DRAFT_FILES != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - &reuse-draft
+        name: Stage the reusable draft groups
         id: staged
-        if: steps.retry.outputs.has_drafts == 'true'
+        if: env.DRAFT_FILES != ''
         continue-on-error: true
         uses: ./.github/actions/stage-release-draft
         with:
-          plan: ${{ steps.retry.outputs.plan }}
+          plan: ${{ needs.resolve.outputs.build_plan }}
+          drafts: ${{ env.DRAFT_FILES }}
+
+  reuse-other:
+    name: Restore Linux arm64 and macOS
+    needs: resolve
+    if: github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release'
+    runs-on: boxlite-2vcpu-4gbmem-30gbdisk
+    permissions: { contents: read, actions: read }
+    env:
+      DRAFT_FILES: ${{ needs.resolve.outputs.other_drafts }}
+    outputs:
+      build_plan: ${{ steps.staged.outputs.plan }}
+    steps:
+      - *reuse-checkout
+      - *reuse-node
+      - *reuse-draft
 
   standalone-build:
     needs: resolve
@@ -250,9 +303,9 @@ jobs:
       linux_x64_only: ${{ inputs.command == 'publish-runner' }}
 
   build-runtime:
-    needs: resolve
+    needs: [resolve, reuse]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && needs.reuse.result != 'failure' &&
       needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
     uses: ./.github/workflows/build-runtime.yml
@@ -262,44 +315,44 @@ jobs:
       attestations: write
     with:
       spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       tag: ${{ needs.resolve.outputs.verified_tag }}
 
   build-wheels:
-    needs: resolve
+    needs: [resolve, reuse]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && needs.reuse.result != 'failure' &&
       needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
     uses: ./.github/workflows/build-wheels.yml
     with:
       spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node:
-    needs: resolve
+    needs: [resolve, reuse]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && needs.reuse.result != 'failure' &&
       needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
     uses: ./.github/workflows/build-node.yml
     with:
       spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c:
-    needs: resolve
+    needs: [resolve, reuse]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && needs.reuse.result != 'failure' &&
       needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
     uses: ./.github/workflows/build-c.yml
     with:
       spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       full_release: ${{ needs.resolve.outputs.mode == 'release' }}
       release_tag: ${{ needs.resolve.outputs.verified_tag }}
@@ -319,7 +372,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-runtime-other:
-    needs: resolve
+    needs: [resolve, reuse-other]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-runtime.yml
     permissions:
@@ -328,35 +381,35 @@ jobs:
       attestations: write
     with:
       spec_platform: except-linux-x64
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse-other.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       tag: ${{ needs.resolve.outputs.verified_tag }}
 
   build-wheels-other:
-    needs: resolve
+    needs: [resolve, reuse-other]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-wheels.yml
     with:
       spec_platform: except-linux-x64
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse-other.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node-other:
-    needs: resolve
+    needs: [resolve, reuse-other]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-node.yml
     with:
       spec_platform: except-linux-x64
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse-other.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c-other:
-    needs: resolve
+    needs: [resolve, reuse-other]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-c.yml
     with:
       spec_platform: except-linux-x64
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse-other.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       full_release: ${{ needs.resolve.outputs.mode == 'release' }}
       release_tag: ${{ needs.resolve.outputs.verified_tag }}
@@ -392,14 +445,14 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-runner-binary:
-    needs: [resolve, build-c]
+    needs: [resolve, reuse, build-c]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && needs.reuse.result != 'failure' &&
       needs.build-c.result == 'success' && needs.resolve.outputs.mode != 'build' && needs.resolve.outputs.mode != 'repair' &&
       contains(fromJSON(needs.resolve.outputs.builds), 'runner') }}
     uses: ./.github/workflows/build-runner-binary.yml
     with:
-      build_plan: ${{ needs.resolve.outputs.build_plan }}
+      build_plan: ${{ needs.reuse.outputs.build_plan || needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       libboxlite_source: artifact
       release_tag: ${{ needs.resolve.outputs.verified_tag }}
@@ -603,58 +656,58 @@ jobs:
             producer.json
 
   draft-runtime:
-    needs: [resolve, package-runtime]
+    needs: [resolve, reuse, package-runtime]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
     with:
       tag: ${{ inputs.tag }}
       sha: ${{ needs.resolve.outputs.sha }}
-      release_id: ${{ needs.resolve.outputs.release_id }}
+      release_id: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
       group: runtime-distribution
 
   draft-wheels:
-    needs: [resolve, build-wheels, build-wheels-other]
+    needs: [resolve, reuse, build-wheels, build-wheels-other]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
     with:
       tag: ${{ inputs.tag }}
       sha: ${{ needs.resolve.outputs.sha }}
-      release_id: ${{ needs.resolve.outputs.release_id }}
+      release_id: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
       group: wheels-
 
   draft-node:
-    needs: [resolve, package-node]
+    needs: [resolve, reuse, package-node]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
     with:
       tag: ${{ inputs.tag }}
       sha: ${{ needs.resolve.outputs.sha }}
-      release_id: ${{ needs.resolve.outputs.release_id }}
+      release_id: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
       group: node-packages
 
   draft-c:
-    needs: [resolve, build-c, build-c-other]
+    needs: [resolve, reuse, build-c, build-c-other]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
     with:
       tag: ${{ inputs.tag }}
       sha: ${{ needs.resolve.outputs.sha }}
-      release_id: ${{ needs.resolve.outputs.release_id }}
+      release_id: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
       group: c-sdk-
 
   draft-runner:
-    needs: [resolve, build-runner-binary]
+    needs: [resolve, reuse, build-runner-binary]
     if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release-draft-component.yml
     permissions: { contents: write, actions: read }
     with:
       tag: ${{ inputs.tag }}
       sha: ${{ needs.resolve.outputs.sha }}
-      release_id: ${{ needs.resolve.outputs.release_id }}
+      release_id: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
       group: runner-linux-amd64
 
   distribution:
@@ -668,7 +721,7 @@ jobs:
       group: mbuild-release-assets-${{ inputs.tag }}
       queue: max
     name: Verify release files
-    needs: [resolve, publish, publish-runner, build-runtime, build-wheels, build-node, build-c, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner]
+    needs: [resolve, reuse, publish, publish-runner, build-runtime, build-wheels, build-node, build-c, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -707,7 +760,7 @@ jobs:
       - name: Complete the draft with its verified manifest
         if: needs.resolve.outputs.mode == 'release'
         env:
-          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          RELEASE_ID: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
           CANDIDATE_DIGEST: ${{ steps.stage.outputs.digest }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
@@ -868,7 +921,7 @@ jobs:
       group: mbuild-release-assets-${{ inputs.tag }}
       queue: max
     name: Attach verified release files
-    needs: [resolve, distribution, build-go, build-go-other, dev, e2e-override, accepted-candidate]
+    needs: [resolve, reuse, distribution, build-go, build-go-other, dev, e2e-override, accepted-candidate]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' || (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) && needs.distribution.result == 'success' && needs.build-go.result == 'success' && needs.build-go-other.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
     outputs:
       candidate: ${{ needs.distribution.outputs.candidate_id || needs.accepted-candidate.outputs.id }}
@@ -931,7 +984,7 @@ jobs:
           SHA: ${{ needs.resolve.outputs.sha }}
           REPAIR_GROUP: ${{ needs.resolve.outputs.group }}
           CANDIDATE_DIGEST: ${{ needs.distribution.outputs.digest || needs.accepted-candidate.outputs.digest }}
-          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          RELEASE_ID: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
         run: node apps/infra/scripts/release-candidate.mjs attach
 
   npm:
@@ -1038,7 +1091,7 @@ jobs:
       (inputs.command == 'publish-go' && !inputs['build-only'] && needs.build-go.result == 'success') ||
       (inputs.command == 'repair-go' && needs.resolve.outputs.public_release == 'true')) }}
     name: Tag Go Module
-    needs: [resolve, finalize, build-go]
+    needs: [resolve, reuse, finalize, build-go]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1051,7 +1104,7 @@ jobs:
       - name: Create Go module tag
         shell: bash
         env:
-          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          RELEASE_ID: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
           C_SHA: ${{ needs.resolve.outputs.sha }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
@@ -1171,7 +1224,7 @@ jobs:
       !cancelled() && needs.npm.result == 'success' &&
       needs.pypi.result == 'success' && needs.attach.result == 'success' }}
     name: Publish the verified GitHub Release
-    needs: [resolve, distribution, attach, pypi, npm]
+    needs: [resolve, reuse, distribution, attach, pypi, npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1191,7 +1244,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
           CANDIDATE_DIGEST: ${{ needs.distribution.outputs.digest }}
-          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          RELEASE_ID: ${{ needs.reuse.outputs.release_id || needs.resolve.outputs.release_id }}
         run: node apps/infra/scripts/release-candidate.mjs finalize
 
   prod:
@@ -1220,7 +1273,7 @@ jobs:
 
   report:
     name: Report release failure
-    needs: [resolve, build-runtime, build-runtime-other, build-wheels, build-wheels-other, build-node, build-node-other, build-c, build-c-other, build-go, build-go-other, build-runner-binary, package-runtime, package-node, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
+    needs: [resolve, reuse, reuse-other, build-runtime, build-runtime-other, build-wheels, build-wheels-other, build-node, build-node-other, build-c, build-c-other, build-go, build-go-other, build-runner-binary, package-runtime, package-node, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
     if: ${{ always() && (!inputs['build-only'] || needs.resolve.outputs.version_failed == 'true') && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       contents: read

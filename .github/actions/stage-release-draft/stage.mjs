@@ -75,6 +75,7 @@ export async function stageUnits({ plan, platforms, run, client, download = down
 }
 
 export async function stageRelease(plan) {
+  if (plan.attempt !== Number(process.env.GITHUB_RUN_ATTEMPT)) return
   const { DefaultArtifactClient } = await import('@actions/artifact')
   const config = new URL('../../ci-config.json', import.meta.url)
   const { platforms } = JSON.parse(await readFile(config, 'utf8'))

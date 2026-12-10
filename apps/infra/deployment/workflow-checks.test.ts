@@ -73,7 +73,7 @@ for (const [name, job, runner] of [
 for (const job of ['resolve', 'request-e2e-override', 'e2e-override', 'report']) {
   test(`release metadata job ${job} runs its scripts with Node 22 on BoxLite`, () => {
     const definition = workflow('mbuild-release.yml').jobs[job]
-    assert.equal(definition['runs-on'], job === 'resolve' ? 'boxlite-2vcpu-4gbmem-30gbdisk' : 'boxlite')
+    assert.equal(definition['runs-on'], 'boxlite')
     const setup = definition.steps.findIndex((step: any) =>
       step.uses?.startsWith('actions/setup-node@') && step.with['node-version'] === '22')
     const script = definition.steps.findIndex((step: any) => /\bnode\s/.test(step.run ?? ''))
