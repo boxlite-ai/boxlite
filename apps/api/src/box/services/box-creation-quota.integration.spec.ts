@@ -37,6 +37,11 @@ const otherOrganizationId = randomUUID()
 const redisDatabase = 1 + (process.pid % 15)
 const runLockKey = `box:quota:integration-run-lock:db${redisDatabase}`
 
+// Captured before any test spies on Date.now, so the count polling below
+// keeps a real clock while a test drives the service's observation stamps
+// through a mocked one.
+const realNow = Date.now.bind(Date)
+
 function keys(organizationId: string) {
   const prefix = `box:quota:{${encodeURIComponent(organizationId)}}`
   return { count: `${prefix}:count`, boxes: `${prefix}:boxes`, ready: `${prefix}:ready` }
@@ -155,6 +160,14 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     await dataSource.query(`DELETE FROM "${schemaName}"."box"`)
     const orgKeys = [organizationId, otherOrganizationId].flatMap((id) => Object.values(keys(id)))
     await redis.del(...orgKeys)
+    // Release tombstones outlive the row cleanup and must not fence a later
+    // test's tracks: sweep them by pattern (same logical database, same slot).
+    let cursor = '0'
+    do {
+      const [next, found] = await redis.scan(cursor, 'MATCH', 'box:quota:{*}:released:*', 'COUNT', 100)
+      cursor = next
+      if (found.length > 0) await redis.del(...found)
+    } while (cursor !== '0')
   })
 
   afterAll(async () => {
@@ -178,8 +191,8 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
 
   async function expectRedisCount(owner: string, expected: number): Promise<void> {
     let actual: string | null = null
-    const deadline = Date.now() + 2_000
-    while (Date.now() < deadline) {
+    const deadline = realNow() + 2_000
+    while (realNow() < deadline) {
       actual = await redis.get(keys(owner).count)
       if (actual === String(expected)) return
       await delay(10)
@@ -294,6 +307,85 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
 
     await expect(repository.insert(newBox('third'), 1)).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
     expect(await postgresBoxCount()).toBe(2)
+  }, 20_000)
+
+  // RELEASE fences the resurrection race: a track whose observation predates
+  // the release but whose eval lands after it must not re-add the entry the
+  // release removed (a destroyed Box would keep its slot until reconciliation).
+  // A track observed after the release — the ERROR -> STARTED recovery of the
+  // same Box — still counts.
+  it('fences a stale track behind a concurrent release and counts a track observed after it', async () => {
+    const box = newBox('fenced-track')
+    box.state = BoxState.STARTED
+    await boxes.insert(box)
+    await quota.reconcileOrganization(organizationId)
+    await expectRedisCount(organizationId, 1)
+
+    const clock = jest.spyOn(Date, 'now')
+    try {
+      // The release commits at t1 and leaves its tombstone.
+      clock.mockReturnValue(2_000)
+      await quota.handleBoxStateUpdated(
+        new BoxStateUpdatedEvent({ ...box, state: BoxState.ERROR } as Box, BoxState.STARTED, BoxState.ERROR),
+      )
+      await expectRedisCount(organizationId, 0)
+
+      // A stale track observed before the release (t0 < t1) is fenced: no
+      // resurrection, and the undercount is marked dirty for reconciliation.
+      clock.mockReturnValue(1_000)
+      await quota.trackCommitted(organizationId, box.id)
+      await expectRedisCount(organizationId, 0)
+      expect(await redis.hexists(keys(organizationId).boxes, box.id)).toBe(0)
+      expect((quota as any).dirtyOrganizations.has(organizationId)).toBe(true)
+      ;(quota as any).dirtyOrganizations.delete(organizationId)
+
+      // A track observed after the release is the recovery path and counts.
+      clock.mockReturnValue(3_000)
+      await quota.trackCommitted(organizationId, box.id)
+      await expectRedisCount(organizationId, 1)
+      expect(await redis.hexists(keys(organizationId).boxes, box.id)).toBe(1)
+    } finally {
+      clock.mockRestore()
+    }
+  }, 20_000)
+
+  // The reconciliation pass reads its PG snapshot at t0; a release committing
+  // after that read (t1 > t0) must not be undone by ENSURE_ACTIVE re-adding
+  // the Box the snapshot still contained.
+  it('does not resurrect a Box released after the reconciliation snapshot was read', async () => {
+    const box = newBox('released-after-snapshot')
+    box.state = BoxState.STARTED
+    await boxes.insert(box)
+    await quota.reconcileOrganization(organizationId)
+    await expectRedisCount(organizationId, 1)
+
+    const clock = jest.spyOn(Date, 'now')
+    const findSpy = jest.spyOn(Repository.prototype, 'find')
+    try {
+      // The pass captures startedAt at t0, then reaches its PG snapshot read;
+      // the release commits while that read is in flight.
+      clock.mockReturnValue(1_000)
+      const reconciling = quota.reconcileOrganization(organizationId)
+      findSpy.mockImplementationOnce(async function (this: Repository<Box>, ...args: any[]) {
+        clock.mockReturnValue(2_000)
+        await quota.handleBoxStateUpdated(
+          new BoxStateUpdatedEvent({ ...box, state: BoxState.ERROR } as Box, BoxState.STARTED, BoxState.ERROR),
+        )
+        // The once-implementation is consumed, so this re-entrant call runs
+        // the spied-over original snapshot read.
+        return (Repository.prototype.find as unknown as (...a: unknown[]) => Promise<unknown>).apply(this, args)
+      })
+
+      await reconciling
+
+      // The release answered before ENSURE_ACTIVE ran, and the fence keeps
+      // ENSURE_ACTIVE from resurrecting the entry the release removed.
+      await expectRedisCount(organizationId, 0)
+      expect(await redis.hexists(keys(organizationId).boxes, box.id)).toBe(0)
+    } finally {
+      findSpy.mockRestore()
+      clock.mockRestore()
+    }
   }, 20_000)
 
   it('reconciles missing active records, stale reservations, and counter/hash drift', async () => {

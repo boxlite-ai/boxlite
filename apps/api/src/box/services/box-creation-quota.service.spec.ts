@@ -96,13 +96,60 @@ describe('BoxCreationQuotaService', () => {
   })
 
   it('retains initialization work when another replica owns the lease', async () => {
-    const { service, redis, locks } = makeService()
-    redis.eval.mockResolvedValue([-1, 0])
-    locks.acquireLease.mockResolvedValue(null)
+    jest.useFakeTimers()
+    try {
+      const { service, redis, locks } = makeService()
+      redis.eval.mockResolvedValue([-1, 0])
+      locks.acquireLease.mockResolvedValue(null)
+      const running = service.reserveExisting(organizationId, 'box-1', 10)
+      const assertion = expect(running).rejects.toBeInstanceOf(BoxCreationAdmissionUnavailableError)
+      // The declined repair polls the bounded acquire (3 attempts, 250ms
+      // apart) before answering the retryable unavailable error.
+      await jest.advanceTimersByTimeAsync(600)
 
-    await expect(service.reserveExisting(organizationId, 'box-1', 10)).rejects.toBeInstanceOf(
-      BoxCreationAdmissionUnavailableError,
-    )
+      await assertion
+      expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  // A sibling replica holds the 60s repair lease when this replica's repair
+  // attempt declines; the ready marker lands only when that repair commits.
+  // The create polls the bounded acquire while it lands instead of 503ing
+  // creates that a 250ms later acquire would admit — bounded, so a stuck
+  // sibling still answers with the retryable unavailable error.
+  it('retries admission while another replica finishes the cold-organization repair', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis, locks } = makeService()
+      locks.acquireLease.mockResolvedValue(null)
+      redis.eval
+        .mockResolvedValueOnce([-1, 0]) // initial acquire, quota not ready
+        .mockResolvedValueOnce([-1, 0]) // poll 1, sibling repair still in flight
+        .mockResolvedValueOnce([1, 1]) // poll 2, the sibling's repair committed
+      const persist = jest.fn().mockResolvedValue(undefined)
+
+      const running = service.reserveExisting(organizationId, 'box-1', 10)
+      await jest.advanceTimersByTimeAsync(600)
+      await running
+
+      expect(redis.eval).toHaveBeenCalledTimes(3) // 1 initial + 2 polls (the second poll's acquire is admitted)
+      expect((service as any).dirtyOrganizations.has(organizationId)).toBe(false)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  // TRACK_ACTIVE returns -3 when a release committed after the track's
+  // observation: the count may now under-count the box until reconciliation,
+  // so the organization is marked dirty for the next pass. The caller's
+  // committed write stays alive exactly as with a failed eval.
+  it('marks the organization dirty when the track was fenced by a concurrent release', async () => {
+    const { service, redis } = makeService()
+    redis.eval.mockResolvedValue(-3)
+
+    await service.trackCommitted(organizationId, 'box-1')
 
     expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
   })
@@ -173,8 +220,9 @@ describe('BoxCreationQuotaService', () => {
           return new Promise(() => undefined)
         }
         if (source.includes("'HGET'") && source.includes('~= ARGV[2]')) {
-          if (hash.get(args[2]) !== args[3]) return 0
-          hash.delete(args[2])
+          // KEYS: count, boxes, tombstone — ARGV: boxId, owned value, ts, ttl.
+          if (hash.get(args[3]) !== args[4]) return 0
+          hash.delete(args[3])
           count -= 1
           return count
         }
@@ -193,10 +241,10 @@ describe('BoxCreationQuotaService', () => {
 
       const release = redis.eval.mock.calls.find(([script]) => String(script).includes("'HGET'"))
       expect(release).toBeDefined()
-      expect(release![4]).toBe('box-1')
+      expect(release![5]).toBe('box-1')
       // The conditional release targets exactly the value this attempt's
       // ACQUIRE stored — never a bare box id.
-      expect(release![5]).toBe(storedValue)
+      expect(release![6]).toBe(storedValue)
       expect(hash.has('box-1')).toBe(false)
       expect(count).toBe(0)
       expect(persist).not.toHaveBeenCalled()
@@ -219,8 +267,9 @@ describe('BoxCreationQuotaService', () => {
           return new Promise(() => undefined)
         }
         if (source.includes("'HGET'") && source.includes('~= ARGV[2]')) {
-          if (hash.get(args[2]) !== args[3]) return 0
-          hash.delete(args[2])
+          // KEYS: count, boxes, tombstone — ARGV: boxId, owned value, ts, ttl.
+          if (hash.get(args[3]) !== args[4]) return 0
+          hash.delete(args[3])
           count -= 1
           return count
         }

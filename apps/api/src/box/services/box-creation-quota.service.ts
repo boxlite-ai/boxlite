@@ -46,9 +46,11 @@ return {1, current}`
 
 const RELEASE = `
 local removed = redis.call('HDEL', KEYS[2], ARGV[1])
-if removed == 1 and redis.call('EXISTS', KEYS[1]) == 1 then
-  return redis.call('DECR', KEYS[1])
+if removed == 0 then return 0 end
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  redis.call('DECR', KEYS[1])
 end
+redis.call('SET', KEYS[3], ARGV[2], 'PX', ARGV[3])
 return 0`
 
 // A timed-out ACQUIRE may still have committed its reservation server-side
@@ -63,8 +65,9 @@ const RELEASE_OWNED_RESERVATION = `
 if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end
 redis.call('HDEL', KEYS[2], ARGV[1])
 if redis.call('EXISTS', KEYS[1]) == 1 then
-  return redis.call('DECR', KEYS[1])
+  redis.call('DECR', KEYS[1])
 end
+redis.call('SET', KEYS[3], ARGV[3], 'PX', ARGV[4])
 return 0`
 
 const RELEASE_OBSERVED = `
@@ -77,6 +80,10 @@ end
 return 0`
 
 const TRACK_ACTIVE = `
+local tombstone = redis.call('GET', KEYS[4])
+if tombstone and tonumber(tombstone) > tonumber(ARGV[2]) then
+  return -3
+end
 if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[3]) == 0 then
   redis.call('DEL', KEYS[3])
   return -1
@@ -99,15 +106,23 @@ if ARGV[2] ~= '' and redis.call('GET', KEYS[3]) ~= ARGV[2] then return -2 end
 local observedAt = tonumber(ARGV[1])
 for index = 3, #ARGV do
   local boxId = ARGV[index]
-  local existing = redis.call('HGET', KEYS[2], boxId)
-  if existing then
-    local existingAt = tonumber(string.match(existing, '^active:(%d+)$') or '0')
-    if existingAt < observedAt then
-      redis.call('HSET', KEYS[2], boxId, 'active:' .. ARGV[1])
-    end
+  local tombstone = redis.call('GET', KEYS[index + 1])
+  if tombstone and tonumber(tombstone) > observedAt then
+    -- A release committed after this reconciliation's PG snapshot: the box is
+    -- mid-transition, so counting it here would resurrect the entry the
+    -- release just removed. The next pass (or the release caller's dirty
+    -- mark) repairs the count.
   else
-    redis.call('HSET', KEYS[2], boxId, 'active:' .. ARGV[1])
-    redis.call('INCR', KEYS[1])
+    local existing = redis.call('HGET', KEYS[2], boxId)
+    if existing then
+      local existingAt = tonumber(string.match(existing, '^active:(%d+)$') or '0')
+      if existingAt < observedAt then
+        redis.call('HSET', KEYS[2], boxId, 'active:' .. ARGV[1])
+      end
+    else
+      redis.call('HSET', KEYS[2], boxId, 'active:' .. ARGV[1])
+      redis.call('INCR', KEYS[1])
+    end
   end
 end
 return 0`
@@ -138,6 +153,19 @@ return size`
 
 const RESERVATION_GRACE_MS = 5 * 60 * 1000
 const RECONCILE_BATCH_SIZE = 200
+// A release that actually removed a hash entry leaves a tombstone behind: a
+// TRACK_ACTIVE or ENSURE_ACTIVE whose observation predates the release must
+// not resurrect the entry (a destroyed Box would keep a slot until
+// reconciliation). Timestamped so a track observed after the release — the
+// ERROR -> STARTED recovery of the same Box — still counts, and short-lived
+// so a fenced track's undercount is repaired by the next reconciliation pass.
+const RELEASE_TOMBSTONE_TTL_MS = 10_000
+// When a cold-organization repair attempt declines (another replica holds the
+// 60s lease), the create polls the bounded acquire while that repair lands
+// instead of failing outright. Bounded so a stuck sibling still answers with
+// the retryable unavailable error instead of holding creates forever.
+const REINITIALIZE_ATTEMPTS = 3
+const REINITIALIZE_POLL_MS = 250
 // The request-path evals (acquire, trackCommitted, release) and the
 // cold-organization repair they trigger must outlive no longer than this: a
 // connected-but-silent Redis never rejects its commands, and acquire sits on
@@ -169,15 +197,18 @@ export class BoxCreationQuotaService {
   async reserveExisting(organizationId: string, boxId: string, limit: number): Promise<void> {
     let admission = await this.acquire(organizationId, boxId, limit)
     if (admission[0] === -1) {
+      let repairedHere = true
       try {
-        await this.initializeBounded(organizationId)
+        repairedHere = await this.initializeBounded(organizationId)
       } catch (error) {
         this.dirtyOrganizations.add(organizationId)
         if (error instanceof BoxCreationAdmissionUnavailableError) throw error
         this.logger.warn(`Box creation quota initialization failed for ${organizationId}: ${this.errorMessage(error)}`)
         throw new BoxCreationAdmissionUnavailableError('Box creation quota initialization failed', 5)
       }
-      admission = await this.acquire(organizationId, boxId, limit)
+      admission = repairedHere
+        ? await this.acquire(organizationId, boxId, limit)
+        : await this.acquireAfterDeclinedRepair(organizationId, boxId, limit)
     }
     if (admission[0] === -1) {
       this.dirtyOrganizations.add(organizationId)
@@ -225,14 +256,15 @@ export class BoxCreationQuotaService {
     try {
       const tracked = (await this.evalBounded<number>(
         TRACK_ACTIVE,
-        3,
+        4,
         keys.count,
         keys.boxes,
         keys.ready,
+        this.releaseTombstoneKey(organizationId, boxId),
         boxId,
         String(Date.now()),
       )) as number
-      if (tracked === -1) this.dirtyOrganizations.add(organizationId)
+      if (tracked === -1 || tracked === -3) this.dirtyOrganizations.add(organizationId)
     } catch (error) {
       this.dirtyOrganizations.add(organizationId)
       this.logger.warn(`Failed to track committed Box ${boxId} in Redis quota: ${this.errorMessage(error)}`)
@@ -330,10 +362,11 @@ export class BoxCreationQuotaService {
       const ensured = (await this.bounded(
         this.redis.eval(
           ENSURE_ACTIVE,
-          3,
+          3 + batch.length,
           keys.count,
           keys.boxes,
           this.leaseKey(organizationId),
+          ...batch.map((boxId) => this.releaseTombstoneKey(organizationId, boxId)),
           String(startedAt),
           fencingToken ?? '',
           ...batch,
@@ -423,11 +456,14 @@ export class BoxCreationQuotaService {
     const keys = this.keys(organizationId)
     void this.evalBounded<number>(
       RELEASE_OWNED_RESERVATION,
-      2,
+      3,
       keys.count,
       keys.boxes,
+      this.releaseTombstoneKey(organizationId, boxId),
       boxId,
       `reserved:${reservedAt}:${token}`,
+      String(Date.now()),
+      String(RELEASE_TOMBSTONE_TTL_MS),
     ).catch((error) => {
       this.dirtyOrganizations.add(organizationId)
       this.logger.warn(`Failed to release the timed-out reservation of Box ${boxId}: ${this.errorMessage(error)}`)
@@ -436,7 +472,16 @@ export class BoxCreationQuotaService {
 
   private async release(organizationId: string, boxId: string): Promise<void> {
     const keys = this.keys(organizationId)
-    await this.evalBounded<number>(RELEASE, 2, keys.count, keys.boxes, boxId)
+    await this.evalBounded<number>(
+      RELEASE,
+      3,
+      keys.count,
+      keys.boxes,
+      this.releaseTombstoneKey(organizationId, boxId),
+      boxId,
+      String(Date.now()),
+      String(RELEASE_TOMBSTONE_TTL_MS),
+    )
   }
 
   /** Bound a request-path eval with a deadline. A connected-but-silent Redis
@@ -514,6 +559,25 @@ export class BoxCreationQuotaService {
     return running
   }
 
+  /** The repair attempt declined because another replica holds the 60s lease,
+   * and the ready marker lands only when that sibling's repair commits. Poll
+   * the bounded acquire briefly so a create that would be admitted 250ms later
+   * is not failed outright — bounded, so a stuck sibling still answers with
+   * the retryable unavailable error instead of holding the request forever. */
+  private async acquireAfterDeclinedRepair(
+    organizationId: string,
+    boxId: string,
+    limit: number,
+  ): Promise<AdmissionResult> {
+    let admission: AdmissionResult = [-1, 0]
+    for (let attempt = 0; attempt < REINITIALIZE_ATTEMPTS; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, REINITIALIZE_POLL_MS))
+      admission = await this.acquire(organizationId, boxId, limit)
+      if (admission[0] !== -1) return admission
+    }
+    return admission
+  }
+
   /**
    * Bound the cold-organization repair wait. The repair's raw Redis commands
    * (BEGIN, hgetall, ENSURE_ACTIVE, FINISH) run outside the per-eval deadline,
@@ -527,12 +591,12 @@ export class BoxCreationQuotaService {
    * clears (BEGIN/ACQUIRE both DEL it when state is inconsistent) makes the
    * next ACQUIRE re-enter this path, so the state cannot stick half-written.
    */
-  private async initializeBounded(organizationId: string): Promise<void> {
+  private async initializeBounded(organizationId: string): Promise<boolean> {
     const abort = new AbortController()
     const repair = this.reconcileShared(organizationId, abort.signal)
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      await Promise.race([
+      return (await Promise.race([
         repair,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
@@ -540,8 +604,7 @@ export class BoxCreationQuotaService {
             QUOTA_EVAL_TIMEOUT_MS,
           )
         }),
-      ])
-      return
+      ])) as boolean
     } catch (error) {
       if (!(error instanceof BoxCreationAdmissionUnavailableError)) throw error
       abort.abort(error)
@@ -589,6 +652,10 @@ export class BoxCreationQuotaService {
   private keys(organizationId: string): QuotaKeys {
     const prefix = `box:quota:{${encodeURIComponent(organizationId)}}`
     return { count: `${prefix}:count`, boxes: `${prefix}:boxes`, ready: `${prefix}:ready` }
+  }
+
+  private releaseTombstoneKey(organizationId: string, boxId: string): string {
+    return `box:quota:{${encodeURIComponent(organizationId)}}:released:${boxId}`
   }
 
   private leaseKey(organizationId: string): string {
