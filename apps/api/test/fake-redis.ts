@@ -43,7 +43,7 @@ export class FakeRedis {
 
   async eval(
     script: string,
-    _numKeys: number,
+    numKeys: number,
     generationKey: string,
     valueKey: string,
     ...args: string[]
@@ -53,6 +53,15 @@ export class FakeRedis {
       this.generations.set(generationKey, generation)
       this.values.delete(valueKey)
       return generation
+    }
+    if (numKeys === 3) {
+      // SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE: KEYS [validation,
+      // orgBlocked, revoked], ARGV [payload, ttlMs]. The fill is refused while
+      // either tombstone exists, mirroring the production Lua.
+      const [revokedKey, payload] = args
+      if (this.values.has(valueKey) || this.values.has(revokedKey)) return 0
+      this.values.set(generationKey, payload)
+      return 1
     }
     const [expected, value] = args
     if ((this.generations.get(generationKey) ?? 0).toString() !== expected) return 0

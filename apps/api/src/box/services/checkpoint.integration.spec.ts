@@ -1096,7 +1096,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         })
       }),
     ).toBe(true)
-    expect(destroy.run).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), expect.anything())
+    expect(destroy.run).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), expect.anything(), false)
   })
 
   it('retains cancelled checkpoint targets until native destruction is confirmed', async () => {
