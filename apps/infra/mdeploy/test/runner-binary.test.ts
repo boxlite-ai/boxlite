@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -79,6 +79,37 @@ test('the workspace version is read from the Cargo.toml above the config', () =>
   writeFileSync(join(root, 'Cargo.toml'), '[workspace.package]\nversion = "1.2.3"\nedition = "2021"\n')
   assert.equal(readWorkspaceVersion({ from: root }), '1.2.3')
   assert.equal(readWorkspaceVersion({ from: join(root, 'apps', 'infra') }), '1.2.3', 'walks up')
+})
+
+test('dev resolves an explicit Runner release before reading the checkout', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mdeploy-release-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  writeFileSync(join(root, 'Cargo.toml'), "[workspace.package]\nversion = '0.16.3'\n")
+  const runner = { manifest: 'sha256:' + '1'.repeat(64), archive: 'sha256:' + '2'.repeat(64) }
+  const environment = {
+    VERSION: 'v0.16.3',
+    BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v0.16.3', sha: REF, runner }),
+  }
+  const resolveRelease = () => resolveRunnerBinary({ configRoot: root, environment })
+  assert.deepEqual(resolveRelease().release, { tag: 'v0.16.3', pins: { sha: REF, ...runner } })
+  rmSync(join(root, 'Cargo.toml'))
+  assert.equal(resolveRelease().identity, '0.16.3')
+  assert.throws(() => resolveRunnerBinary({ configRoot: root, environment: { VERSION: 'latest' } }), /VERSION must be a stable/)
+})
+
+test('Runner defaults to the TOML workspace package version', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mdeploy-workspace-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const manifest = join(root, 'Cargo.toml')
+  const resolveDefault = () => resolveRunnerBinary({ configRoot: root, environment: {} })
+  for (const entry of ["version = '0.16.3'", 'version="0.16.3"']) {
+    writeFileSync(manifest, `[workspace.metadata.tool]\nversion = "9.9.9"\n[workspace.package]\n${entry}\n`)
+    assert.equal(resolveDefault().identity, '0.16.3')
+  }
+  for (const entry of ['[workspace.metadata]\nversion = "9.9.9"', '[workspace.package]\nversion = 1', '[workspace.package']) {
+    writeFileSync(manifest, entry)
+    assert.throws(resolveDefault, RunnerBinaryError)
+  }
 })
 
 test('a checkout with no workspace version says so, and says what to set instead', () => {

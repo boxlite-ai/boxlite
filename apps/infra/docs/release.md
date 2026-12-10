@@ -22,6 +22,10 @@ Inspect **Start publication on main** in each attempt and check the [release run
 
 A manual dispatch can create a missing draft or reuse an existing one. Both entry points parse `workspace.package.version` as TOML at the pinned commit. Runtime, CLI, C SDK and Runner use the verified value for their archive names.
 
+Standalone Runtime packaging gets the CLI version from Cargo.
+
+For dev deployment, the explicit release version selects the Runner and its candidate digests. Source-only deployments read `workspace.package.version` from the infrastructure checkout.
+
 ```bash
 TAG=v0.15.0
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"

@@ -14,7 +14,10 @@ cd "$project_root"
 if [[ $# -eq 3 ]]; then
     version=$3
 else
-    version=$(python3 "$script_dir/../../apps/infra/scripts/check-release-version.py" < Cargo.toml)
+    package_id=$(cargo pkgid -p boxlite-cli)
+    # Cargo qualifies the version as #name@version when the directory and crate names differ.
+    version=${package_id##*#}
+    version=${version##*@}
 fi
 if [[ ! "$version" =~ ^[0-9][a-zA-Z0-9.+-]*$ ]]; then
     printf 'Invalid runtime archive version: %s\n' "$version" >&2
