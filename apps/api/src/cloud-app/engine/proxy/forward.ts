@@ -1,3 +1,5 @@
+import { billingAdmission } from '../../../box/services/billing-admission'
+import { balanceError } from '../billing'
 /** Forwarding to the env's supervisor gateway: waking a stopped Box, header and cookie filtering both ways, Location rewriting. */
 import type { AppRow, EnvRow } from '../db'
 import type { Ctx } from '../ctx'
@@ -85,6 +87,14 @@ export function appCookies(header: string): string | null {
 
 // ---- forwarding ----------------------------------------------------------------------
 
+function insufficientBalanceResponse(): Response {
+  const error = balanceError()
+  return Response.json(error.toBody(), {
+    status: error.status,
+    headers: { 'X-BoxLite-Error-Code': error.code },
+  })
+}
+
 export interface ForwardRequest {
   method: string
   /** Request path with query string, always starting with `/`, exactly as the app sees it. */
@@ -115,6 +125,7 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
   if (!env.public_url || !env.active_box_id || !env.box_url || !env.live_deployment) {
     return notDeployedPage(ctx, app, env, req.headers)
   }
+  if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
   let status = 'unknown'
   try {
     status = await ctx.resources.boxStatus(env.active_box_id)
@@ -125,7 +136,8 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
   if (status === 'missing') return notRunningPage(ctx, app, env, 'box_missing', req.headers)
   if (status === 'stopped') {
     if (ctx.resources.wakeFailure(env.active_box_id)) return notRunningPage(ctx, app, env, 'wake_failed', req.headers)
-    void (await ctx.resources.wake(env.active_box_id))
+    if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
+    if (await ctx.resources.wake(env.active_box_id)) return insufficientBalanceResponse()
     return startingPage(app, env, req.headers)
   }
 
@@ -157,6 +169,7 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
   const timeoutMs = req.timeoutMs ?? RESPONSE_TIMEOUT_MS
   const timer = setTimeout(() => deadline.abort(), timeoutMs)
   try {
+    if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
     res = await fetch(env.box_url + req.path, {
       method: req.method,
       headers,
@@ -187,7 +200,13 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
       ctx.resources.recentlyWoken(env.active_box_id) ||
       status !== 'running'
     if (starting) {
-      if (/BOX_STOPPED/.test(text)) void (await ctx.resources.wake(env.active_box_id))
+      if (/BOX_STOPPED/.test(text)) {
+        if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
+        if (await ctx.resources.wake(env.active_box_id)) {
+          await res.body?.cancel().catch(() => undefined)
+          return insufficientBalanceResponse()
+        }
+      }
       await res.body?.cancel().catch(() => undefined)
       return startingPage(app, env, req.headers)
     }

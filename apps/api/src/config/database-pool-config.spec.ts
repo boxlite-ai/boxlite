@@ -27,7 +27,7 @@ describe('database connection acquisition budget', () => {
 })
 
 describe('database pool sizing', () => {
-  const names = ['DB_POOL_MAX', 'DB_POOL_MIN', 'DB_POOL_IDLE_TIMEOUT_MS'] as const
+  const names = ['DB_POOL_MAX', 'DB_POOL_MIN', 'DB_POOL_IDLE_TIMEOUT_MS', 'DB_POOL_AGGRESSIVE_WARMUP_ENABLED'] as const
   const original = Object.fromEntries(names.map((name) => [name, process.env[name]]))
   afterEach(() => {
     for (const name of names) {
@@ -37,7 +37,12 @@ describe('database pool sizing', () => {
     jest.resetModules()
   })
 
-  function pool(values: Record<string, string | undefined>): { max: number; min: number; idleTimeoutMillis: number } {
+  function pool(values: Record<string, string | undefined>): {
+    max: number
+    min: number
+    idleTimeoutMillis: number
+    warmup: { enabled: boolean }
+  } {
     for (const name of names) {
       const value = values[name]
       if (value === undefined) delete process.env[name]
@@ -72,6 +77,39 @@ describe('database pool sizing', () => {
       max: 10,
       min: 0,
       idleTimeoutMillis: 0,
+    })
+  })
+
+  it('keeps only the configured floor while the aggressive warmup is off', () => {
+    expect(pool({ DB_POOL_MAX: '25', DB_POOL_MIN: '20' })).toMatchObject({
+      max: 25,
+      min: 20,
+      warmup: { enabled: false },
+    })
+  })
+
+  it.each(['', 'false', 'TRUE', '1', 'yes'])(
+    'reads the aggressive warmup switch strictly: %s leaves it off',
+    (value) => {
+      expect(pool({ DB_POOL_AGGRESSIVE_WARMUP_ENABLED: value }).warmup.enabled).toBe(false)
+    },
+  )
+
+  it('raises the floor to the ceiling under the aggressive warmup', () => {
+    expect(pool({ DB_POOL_MAX: '25', DB_POOL_MIN: '20', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true' })).toMatchObject({
+      max: 25,
+      min: 25,
+      warmup: { enabled: true },
+    })
+  })
+
+  it.each([
+    [{}, 10],
+    [{ DB_POOL_MIN: '30' }, 30],
+  ])('holds the resolved ceiling when the warmup has no explicit one: %p', (values, ceiling) => {
+    expect(pool({ ...values, DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true' })).toMatchObject({
+      max: ceiling,
+      min: ceiling,
     })
   })
 

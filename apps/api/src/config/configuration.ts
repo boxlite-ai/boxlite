@@ -64,7 +64,12 @@ function optionalCount(value: string | undefined, name: string, minimum: number)
   return parsed
 }
 
-function databasePool(): { max: number; min: number; idleTimeoutMillis: number } {
+function databasePool(): {
+  max: number
+  min: number
+  idleTimeoutMillis: number
+  warmup: { enabled: boolean }
+} {
   const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
   // The floor stays 0 unless a deployment opts in: stages on small tiers
   // (a 25-50 connection default) cannot afford an accidental 20-connection
@@ -80,12 +85,18 @@ function databasePool(): { max: number; min: number; idleTimeoutMillis: number }
   if (idleTimeoutMillis > 2_147_483_647) {
     throw new Error('DB_POOL_IDLE_TIMEOUT_MS exceeds the Node.js timer limit')
   }
+  const enabled = process.env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED === 'true'
   return {
     max: effectiveMax,
-    min: Math.min(min, effectiveMax),
+    // pg-pool evicts an idle client only while the pool holds more than the
+    // floor, so a floor at the ceiling is what keeps every connection open.
+    min: enabled ? effectiveMax : Math.min(min, effectiveMax),
     idleTimeoutMillis,
+    warmup: { enabled },
   }
 }
+
+export type DatabasePoolSettings = ReturnType<typeof databasePool>
 
 function organizationInvitationTtlSeconds(): number {
   const name = 'ORGANIZATION_INVITATION_TTL_SECONDS'
@@ -442,6 +453,37 @@ export function boxMigrationConfig(env: NodeJS.ProcessEnv = process.env) {
   }
 
   return { archivePrefix: `${scheme}${segments.join('/')}/` }
+}
+
+/**
+ * Batched flush of runner job-status updates. Batching defaults to true; only an
+ * explicit `JOB_STATUS_BATCH_FLUSH_ENABLED=false` disables it: each update then
+ * runs its own single-row statement outside the shared queue and single-flight
+ * gate, restoring per-request concurrency and failure isolation.
+ *
+ * Exported so its rule can be tested directly rather than through an import
+ * whose side effect is reading the process environment.
+ */
+export function jobStatusFlushConfig(env: NodeJS.ProcessEnv = process.env) {
+  return {
+    batchEnabled: env.JOB_STATUS_BATCH_FLUSH_ENABLED?.trim().toLowerCase() !== 'false',
+  }
+}
+
+/**
+ * Read-side toggle for the exec admission snapshots. Reads default to on; only
+ * an explicit `BOX_EXEC_SNAPSHOT_READ_ENABLED=false` disables them, which sends
+ * every exec admission back through the full lookup path (`findOneByIdOrName`,
+ * served by the query-result cache and PostgreSQL). Useful to keep admission
+ * accurate while a write-through rollout is incomplete.
+ *
+ * Exported so its rule can be tested directly rather than through an import
+ * whose side effect is reading the process environment.
+ */
+export function boxExecSnapshotConfig(env: NodeJS.ProcessEnv = process.env) {
+  return {
+    readEnabled: env.BOX_EXEC_SNAPSHOT_READ_ENABLED?.trim().toLowerCase() !== 'false',
+  }
 }
 
 export const DEFAULT_PLATFORM_SUBDOMAIN_MIN_LENGTH = 5
@@ -802,6 +844,9 @@ const configuration = {
   },
   domain: domainConfig(),
   audit: {
+    asyncWritesEnabled: process.env.AUDIT_ASYNC_WRITES_ENABLED !== 'false',
+    writeBatchingEnabled: process.env.AUDIT_WRITE_BATCHING_ENABLED !== 'false',
+    consumerThreadEnabled: process.env.BOXLITE_AUDIT_CONSUMER_THREAD_ENABLED !== 'false',
     retentionDays: process.env.AUDIT_LOG_RETENTION_DAYS
       ? parseInt(process.env.AUDIT_LOG_RETENTION_DAYS, 10)
       : undefined,

@@ -184,16 +184,11 @@ fn requires_safe_volume_sub_path(mounts: &[crate::volumes::ContainerMount]) -> b
     })
 }
 
-/// Deliver each declared directory as the plain bind it was created as: the
-/// guest cannot record it, so an online removal cannot select it.
+/// Deliver each declared mount as the plain bind it was created as: the guest
+/// cannot record it, so an online removal cannot select it.
 fn unrecord(mounts: &mut [crate::volumes::ContainerMount]) {
     for mount in mounts {
-        if matches!(
-            mount.payload,
-            crate::volumes::ContainerMountPayload::RecordedDirectory { .. }
-        ) {
-            mount.payload = crate::volumes::ContainerMountPayload::WholeDirectory;
-        }
+        mount.record = None;
     }
 }
 
@@ -252,17 +247,12 @@ async fn run_guest_init_with_interface(
     }
     let needs_safe_subpaths = requires_safe_volume_sub_path(&bootstrap.container.mounts);
 
-    // The guest records the mounts of declared directories while it creates
-    // the container, which is what lets an online removal select them.
+    // The guest records the mounts the box declares while it creates the
+    // container, which is what lets an online removal select them.
     // Probe before Bootstrap so an unsupported runtime-added directory fails
-    // before initialization and creation-time directories are downgraded to
+    // before initialization and creation-time mounts are downgraded to
     // plain binds before encoding ContainerInitRequest.
-    let recorded = |mount: &crate::volumes::ContainerMount| {
-        matches!(
-            mount.payload,
-            crate::volumes::ContainerMountPayload::RecordedDirectory { .. }
-        )
-    };
+    let recorded = |mount: &crate::volumes::ContainerMount| mount.record.is_some();
     let records_boot_mounts = if !bootstrap.container.mounts.iter().any(recorded) {
         true
     } else {
@@ -274,13 +264,7 @@ async fn run_guest_init_with_interface(
             Err(error) => {
                 // A directory added at runtime needs its record.
                 let added = |mount: &crate::volumes::ContainerMount| {
-                    matches!(
-                        mount.payload,
-                        crate::volumes::ContainerMountPayload::RecordedDirectory {
-                            added: true,
-                            ..
-                        }
-                    )
+                    mount.record.as_ref().is_some_and(|record| record.added)
                 };
                 if bootstrap.container.mounts.iter().any(added) {
                     return Err(error);
@@ -433,6 +417,7 @@ mod tests {
             owner_uid: 0,
             owner_gid: 0,
             payload,
+            record: None,
         };
         let managed = mount(crate::volumes::ContainerMountPayload::ManagedSubDirectory {
             sub_path: "team/backend".to_string(),
@@ -629,6 +614,7 @@ mod tests {
                         sub_path: "team/backend".to_string(),
                         create_missing: false,
                     },
+                    record: None,
                 }],
                 ca_certs: vec![],
                 tty: false,
@@ -879,19 +865,24 @@ mod tests {
             read_only: true,
             owner_uid: 0,
             owner_gid: 0,
-            payload: crate::volumes::ContainerMountPayload::RecordedDirectory {
+            payload: crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+                sub_path: "team/backend".to_string(),
+                create_missing: false,
+            },
+            record: Some(crate::volumes::MountRecord {
                 key: "delivery-1".to_string(),
                 added,
-            },
+            }),
         };
         let mut creation = bootstrap_for_version_gate();
         creation.container.mounts = vec![recorded(false)];
         let mut added = bootstrap_for_version_gate();
         added.container.mounts = vec![recorded(true)];
 
-        // A directory created with the box is delivered as the plain bind it is.
+        // A mount created with the box is delivered without its record, and
+        // a pinned subdirectory stays a pinned subdirectory.
         let silent = || {
-            let mut guest = guest_that("0.15.0", false);
+            let mut guest = guest_that("0.15.0", true);
             guest.records_boot_mounts = false;
             guest
         };
@@ -913,6 +904,10 @@ mod tests {
                 .iter()
                 .all(|mount| mount.record_key.is_empty()),
             "a directory created with the box reached the guest as a recorded mount"
+        );
+        assert_eq!(
+            served.container_mounts.lock().unwrap()[0].kind,
+            boxlite_shared::BindMountKind::ManagedSubDirectory as i32
         );
 
         // One added at runtime has no identity without its record.

@@ -147,3 +147,15 @@ boxlite app request /admin --env qa --as test-user@example.com --expect 403
 App commands with `--json` write documents to stdout and errors to stderr.
 `logs --follow --json` emits newline-delimited JSON. Workload checks using `request --json` include the HTTP status and response body.
 App output masks organization keys, Box tokens and passwords in PostgreSQL URLs, including when they appear in logs or API errors. The raw API command streams successful response bodies byte for byte.
+
+## Organization balance
+
+Hosted operations that would deploy, wake, or send traffic to an App can fail
+with `insufficient_balance: Insufficient balance. Top up your organization to
+continue.` In JSON mode, read `error.code`, `error.message` and `error.next`. A live probe in `app status --diagnostics` reports the refusal
+under its reachability finding. Top up the App's organization and retry after
+the balance synchronizes. You can still inspect or delete the environment.
+
+If an accepted `app deploy` replaces the environment's Box, it can finish
+even if the organization turns negative while the deployment is queued.
+The replacement Box is subject to the usual billing stop policy.

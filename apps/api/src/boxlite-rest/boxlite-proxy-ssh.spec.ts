@@ -45,6 +45,7 @@ function makeHarness(box: Record<string, unknown>) {
     autoResume as never,
     {} as never,
     { forTarget: () => ({}), forTransfer: () => ({}) } as never,
+    { assertOrganizationIsNotSuspended: () => undefined } as never,
   )
   const call = (route: 'configureSsh' | 'enableSsh' | 'getSshStatus' | 'disableSsh') =>
     controller[route](auth, 'my-box', { url: '/ssh' } as never, {} as never, jest.fn())

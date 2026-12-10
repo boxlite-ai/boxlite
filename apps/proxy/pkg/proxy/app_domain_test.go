@@ -33,7 +33,7 @@ func newAppDomainProxy(t *testing.T, lookupStatus int) (*Proxy, *[]string) {
 			asked = append(asked, hostname)
 			writer.WriteHeader(lookupStatus)
 			if lookupStatus == http.StatusOK {
-				_ = json.NewEncoder(writer).Encode(map[string]any{"boxId": "AbCdEf123456", "port": 3000})
+				_ = json.NewEncoder(writer).Encode(map[string]any{"boxId": "AbCdEf123456", "port": 3000, "organizationId": "org-1"})
 			}
 			return
 		}
@@ -264,7 +264,7 @@ func TestAppDomainLookupIsNotCached(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(int(status.Load()))
 		if status.Load() == http.StatusOK {
-			_ = json.NewEncoder(writer).Encode(map[string]any{"boxId": "AbCdEf123456", "port": 3000})
+			_ = json.NewEncoder(writer).Encode(map[string]any{"boxId": "AbCdEf123456", "port": 3000, "organizationId": "org-1"})
 		}
 	}))
 	t.Cleanup(api.Close)

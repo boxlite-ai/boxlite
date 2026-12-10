@@ -6,6 +6,8 @@
 //! imago backend on raw and qcow2 images, and the deferred path through a
 //! fake backend that keeps every request.
 
+mod snapshot;
+
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -311,7 +313,7 @@ impl Fixture {
         fake: Option<Arc<Mutex<FakeState>>>,
     ) -> Self {
         let (handle, controls) = control::channel().unwrap();
-        let mut blk = VirtioBlk::new(backend, controls);
+        let mut blk = VirtioBlk::new("test-disk".into(), backend, controls);
         let features = blk.spec().features;
         blk.set_features(features).unwrap();
         let leaked: &'static GuestMemoryMmap = Box::leak(Box::new(
@@ -559,7 +561,7 @@ fn the_spec_offers_the_features_of_a_writable_or_read_only_disk() {
     assert_eq!(spec.name, "block");
     assert_eq!(spec.queue_max, QUEUE_MAXIMUM);
     assert_eq!(spec.config_len, CONFIG_LEN);
-    assert_eq!(spec.snapshot, SnapshotSupport::Unsupported);
+    assert_eq!(spec.snapshot, SnapshotSupport::Stopped);
     assert_eq!(
         spec.features,
         VIRTIO_F_VERSION_1

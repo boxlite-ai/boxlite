@@ -333,9 +333,10 @@ test('asset preflight rejects an invalid webhook before reading GitHub and works
 
 test('release webhook links the failed attempt and its approval with a candidate-specific instruction', t => {
   const cli = cliHarness(t)
-  const request = cli('override-request', { EVIDENCE_ID: '809', DEPLOYMENT_ATTEMPT: '2', FAILURE_JOB_ID: '91' })
+  const request = cli('override-request', { EVIDENCE_ID: '809', DEPLOYMENT_ATTEMPT: '1', E2E_ATTEMPT: '2', FAILURE_JOB_ID: '91' })
   assert.equal(request.status, 0, request.stderr)
   const notice = request.requests.find(r => r.url === webhook).body
+  assert.match(JSON.stringify(notice), /attempt 2/)
   assert.match(JSON.stringify(notice), /artifacts\/809/)
   assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.text.text), ['View failed E2E logs', 'Review E2E waiver'])
   const run = 'https://github.com/' + repo + '/actions/runs/10'

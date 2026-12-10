@@ -168,7 +168,8 @@ describe('audit targets at HTTP boundaries', () => {
     })
     expect(res.status).toBe(408)
     expect(await res.json()).toMatchObject({ boxId: box.id })
-    expect(createFromCheckpoint).toHaveBeenCalledWith({ id: 'org' }, 'base', 'worker', 10)
+    expect(createFromCheckpoint).toHaveBeenCalledWith({ id: 'org' }, 'base', 'worker', expect.any(Function))
+    await expect(createFromCheckpoint.mock.calls[0][3]()).resolves.toBe(10)
     expect(boxes.create).not.toHaveBeenCalled()
     expect(audit.createLog.mock.calls[0][0].metadata.body).toMatchObject({ checkpoint_id: 'base', name: 'worker' })
     expect(audit.updateLog).toHaveBeenCalledWith(

@@ -287,7 +287,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         },
       })
     } else if (process.argv[2] === 'override-request') {
-      const { TAG, SHA, EVIDENCE_ID, DEPLOYMENT_ATTEMPT, FAILURE_JOB_ID, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env
+      const { TAG, SHA, EVIDENCE_ID, E2E_ATTEMPT, FAILURE_JOB_ID, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env
       const title = TAG + ': dev E2E failed · release review required'
       const actions = runButton(GITHUB_REPOSITORY, GITHUB_RUN_ID, 'Review E2E waiver')
       const review = actions.elements[0]
@@ -296,7 +296,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         url: review.url + '/job/' + id(Number(FAILURE_JOB_ID)),
       })
       const instruction = [
-        TAG + ' at ' + SHA + ' · attempt ' + DEPLOYMENT_ATTEMPT,
+        TAG + ' at ' + SHA + ' · attempt ' + E2E_ATTEMPT,
         'Failure evidence: ' + review.url + '/artifacts/' + id(Number(EVIDENCE_ID)),
         'E2E logs: ' + actions.elements[0].url,
         'Open Review deployments → release-e2e-override, enter your reason and approve.',

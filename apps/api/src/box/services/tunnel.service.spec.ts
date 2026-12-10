@@ -9,6 +9,7 @@ import { TunnelService } from './tunnel.service'
 
 function makeService() {
   const builder = {
+    addSelect: jest.fn().mockReturnThis(),
     innerJoin: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
     andWhere: jest.fn().mockReturnThis(),
@@ -83,8 +84,20 @@ describe('TunnelService', () => {
   it('admits only an active public tunnel of a box with inbound enabled', async () => {
     const { service, builder } = makeService()
     builder.getOne
-      .mockResolvedValueOnce({ id: 'tunnel-1', accessMode: 'public', tokenHash: null, authGeneration: 1 })
-      .mockResolvedValueOnce({ id: 'tunnel-2', accessMode: 'private', tokenHash: 'hash', authGeneration: 1 })
+      .mockResolvedValueOnce({
+        id: 'tunnel-1',
+        box: { organizationId: 'org-1' },
+        accessMode: 'public',
+        tokenHash: null,
+        authGeneration: 1,
+      })
+      .mockResolvedValueOnce({
+        id: 'tunnel-2',
+        box: { organizationId: 'org-2' },
+        accessMode: 'private',
+        tokenHash: 'hash',
+        authGeneration: 1,
+      })
 
     await expect(service.isPublicAccessAllowed('AbCdEf123456', 3000)).resolves.toBe(true)
     await expect(service.isPublicAccessAllowed('AbCdEf123456', 4000)).resolves.toBe(false)
@@ -99,7 +112,9 @@ describe('TunnelService', () => {
   it('caches both lookups briefly and answers from the cache', async () => {
     const { service, repository, redis } = makeService()
     const { service: cachedService, repository: cachedRepository, redis: cachedRedis } = makeService()
-    cachedRedis.get.mockResolvedValueOnce(JSON.stringify({ accessMode: 'public' })).mockResolvedValueOnce('null')
+    cachedRedis.get
+      .mockResolvedValueOnce(JSON.stringify({ organizationId: 'org-1', accessMode: 'public' }))
+      .mockResolvedValueOnce('null')
 
     await expect(service.isPublicAccessAllowed('AbCdEf123456', 3000)).resolves.toBe(false)
     await expect(cachedService.isPublicAccessAllowed('AbCdEf123456', 3000)).resolves.toBe(true)
@@ -123,7 +138,13 @@ describe('TunnelService', () => {
 
   it('ignores any access token on a public tunnel', async () => {
     const { service, builder } = makeService()
-    builder.getOne.mockResolvedValue({ id: 'tunnel-1', accessMode: 'public', tokenHash: null, authGeneration: 1 })
+    builder.getOne.mockResolvedValue({
+      id: 'tunnel-1',
+      box: { organizationId: 'org-1' },
+      accessMode: 'public',
+      tokenHash: null,
+      authGeneration: 1,
+    })
 
     await expect(service.access('AbCdEf123456', 3000, 'not-a-tunnel-token')).resolves.toMatchObject({ isPublic: true })
   })
@@ -136,7 +157,13 @@ describe('TunnelService', () => {
     redis.del.mockImplementation(async (...keys: string[]) => keys.filter((key) => values.delete(key)).length)
     const token = `blt_${'a'.repeat(43)}`
     const tokenHash = createHash('sha256').update(token).digest('hex')
-    builder.getOne.mockResolvedValue({ id: 'tunnel-1', accessMode: 'private', tokenHash, authGeneration: 1 })
+    builder.getOne.mockResolvedValue({
+      id: 'tunnel-1',
+      box: { organizationId: 'org-1' },
+      accessMode: 'private',
+      tokenHash,
+      authGeneration: 1,
+    })
 
     await service.access('AbCdEf123456', 3000, token)
     await service.access('AbCdEf123456', 3000, token)

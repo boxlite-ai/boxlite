@@ -20,7 +20,7 @@ The run creates the draft or selects the existing draft for that tag. Configure 
 | Build | Runtime and CLI, wheels, npm packages and C SDK archives build in parallel and enter Actions Artifacts. Go tests and the Linux Runner build link the C archives from this run. |
 | Fill the draft | Each completed Runtime, wheels, Node, C or Runner component uploads its verified assets to the draft. The complete distribution job checks all asset digests and writes `release-candidate.json` last. |
 | Prepare dev | `mbuild publish` pushes the declared images to GHCR. The Runner job uploads the original tarball as an OCI layer. Once the GHCR producers and Linux x64 Runtime, C, wheel and Node jobs finish, dev preparation verifies the image and Runner digests, saves the deployment candidate and requests approval. A failed prerequisite stops dev before it acquires the stage lock. |
-| Dev approval and E2E | Approve the dev Environment in the run. The cloud suite starts once the release plan succeeds and records a successful dev apply for the current attempt. It reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
+| Dev approval and E2E | Approve the dev Environment in the run. The cloud suite starts once the release plan succeeds and records a successful dev apply in this run. It reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
 | Publish | A passing dev E2E or a recorded [waiver](#review-a-failed-dev-e2e) opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
@@ -60,7 +60,11 @@ During a full release on `main`, all three dev test lanes must produce JUnit res
 
 Before the protected job becomes eligible, its prerequisite binds the run and attempt to the candidate and immutable evidence artifact. It records every existing waiver review ID. After approval the job verifies the same binding and requires exactly one new approved review by a user configured as a required reviewer, with a nonblank reason. Rejection, ambiguity or incomplete GitHub history blocks the release.
 
-Use **Re-run all jobs** to retest. Each attempt requires fresh deployment, evidence and approval even when the tag, SHA and reason are identical. The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
+To retry dev cloud E2E, confirm that shared dev still serves the candidate from the successful apply and stays on it throughout the test. If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
+
+Re-run the dev E2E job in the same release run. The new test receipt carries its own attempt, and an eligible failure requires a fresh protected review for that evidence.
+
+The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
 
 ### Release workflow verification
 
@@ -70,7 +74,29 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 ### Retries
 
-**Re-run all jobs** checks the original producer's successful job record for this run, tag and source commit. Each platform restores its files from Actions Cache, verifies the recorded file set and SHA-256 digests, and uploads fresh Actions Artifacts for this attempt. A missing cache, changed file or failed producer rebuilds that platform.
+**Re-run all jobs** checks the original producer's successful job record for this run, tag and source commit. It first checks the release draft for each platform’s complete set of files. Missing or invalid draft files fall through to the verified Actions Cache, then to a fresh build for that unit.
+
+Draft filenames and SHA-256 digests must match the latest successful producer in the run. Downloads verify the asset ID, size and bytes.
+
+After the retry planner finishes, draft transfers can run in parallel. A full release with no reusable files still schedules six staging jobs, each of which skips the transfer. Single-component publications skip staging and build the selected component and its prerequisites directly.
+
+| Producer | Can start after | Required for dev |
+| --- | --- | --- |
+| GHCR images | Retry plan | Yes |
+| Linux x64 runtime, wheels, Node or C SDK | That component’s Linux x64 draft staging | Yes |
+| Runner binary | Runner draft staging and the Linux x64 C SDK | Yes, via GHCR Runner |
+| GHCR Runner | Runner binary | Yes |
+| macOS and Linux ARM64 builds | Other-platform draft staging and required build inputs | No |
+
+A failed targeted rebuild invalidates its prior receipt. A successful replacement whose draft upload is still pending can use its verified Actions Cache.
+
+Platform archives can be reused before the full draft manifest exists. Both restore paths check the declared wheel ABIs and the exact Linux x64 acceptance wheel.
+
+Draft image pins must match the live tag. Without a draft pin, an evicted Actions Cache entry goes straight to rebuild.
+
+If ORAS setup, login or tag resolution fails during cache verification, the publisher rebuilds the image and reports the publication result. Runner reuse also verifies its input digest.
+
+Each recovered unit uploads fresh Actions Artifacts and records the original producer attempt.
 
 Each successful producer records its release scope, platform, attempt, check ID and digests as JSON. Retry selection matches the unit name case-sensitively and uses the SHA-256 of that record as its cache key. The ARM64 wheel uses the cache unit `wheels-linux-arm64-gnu` and uploads the Actions Artifact `wheels-ubuntu-24.04-arm`.
 

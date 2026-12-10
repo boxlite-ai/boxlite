@@ -13,6 +13,7 @@ import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxEvents } from '../constants/box-events.constants'
 import Redis from 'ioredis'
+import { Box } from '../entities/box.entity'
 import { Repository } from 'typeorm'
 import { Image } from '../../image/entities/image.entity'
 import { ImageVersion } from '../../image/entities/image-version.entity'
@@ -27,6 +28,8 @@ import { Singleflight } from '../../common/utils/singleflight.util'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { Organization } from '../../organization/entities/organization.entity'
 import { SecretServerClient } from './secret-server-client'
+import { billingAdmission } from './billing-admission'
+import { InsufficientBalanceError } from '../errors/insufficient-balance.error'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { Volume } from '../entities/volume.entity'
@@ -806,6 +809,30 @@ describe('BoxService inbound defaults', () => {
         )
         expect(f.events.emitAsync).not.toHaveBeenCalled()
       } finally {
+        await f.close()
+      }
+    })
+
+    it.each([
+      ['with', true],
+      ['without', false],
+    ])('refuses %s a secret transfer when the balance turns negative during runner selection', async (_, enabled) => {
+      const f = await fixture(201, enabled)
+      const runnerService = (f.service as any).runnerService
+      const runner = await runnerService.getRandomAvailableRunner()
+      runnerService.getRandomAvailableRunner.mockImplementation(async () => {
+        billingAdmission.replace([activeOrg.id])
+        return runner
+      })
+      try {
+        await expect(
+          f.service.create({ name: 'late-block', secrets }, activeOrg, Context.user(), { createdBy: 'user' }),
+        ).rejects.toBeInstanceOf(InsufficientBalanceError)
+        expect(f.transfer()).toBeUndefined()
+        expect(f.persist).not.toHaveBeenCalled()
+        expect(f.events.emitAsync).not.toHaveBeenCalled()
+      } finally {
+        billingAdmission.replace([])
         await f.close()
       }
     })
@@ -2031,5 +2058,68 @@ describe('BoxService volume reference resolution', () => {
         volumes: [{ volumeId: 'vol-uuid-2', mountPath: '/data' }],
       }),
     )
+  })
+})
+
+describe('BoxService started exec admission snapshot', () => {
+  it('materializes only a snapshot returned by the cache boundary', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const snapshot = {
+      id: 'box-1',
+      organizationId: 'org-1',
+      name: 'my-box',
+      runnerId: 'runner-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      autoResume: true,
+      autoStop: 0,
+      updatedAt: Date.parse('2026-12-05T00:00:00Z'),
+    }
+    const create = jest.fn((_entity, raw) => raw)
+    Object.assign(service as any, {
+      boxLookupCacheInvalidationService: { getStartedExecSnapshot: jest.fn().mockResolvedValue(snapshot) },
+      boxRepository: { manager: { create } },
+    })
+
+    const box = await service.findStartedExecAdmissionById('box-1', 'org-1')
+
+    expect(create).toHaveBeenCalledWith(
+      Box,
+      expect.objectContaining({ id: 'box-1', runnerId: 'runner-1', updatedAt: new Date(snapshot.updatedAt) }),
+    )
+    expect(box).toMatchObject({ id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
+  })
+
+  it('skips snapshot reads when BOX_EXEC_SNAPSHOT_READ_ENABLED is false', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const getStartedExecSnapshot = jest.fn()
+    const create = jest.fn()
+    Object.assign(service as any, {
+      boxLookupCacheInvalidationService: { getStartedExecSnapshot },
+      boxRepository: { manager: { create } },
+    })
+
+    process.env.BOX_EXEC_SNAPSHOT_READ_ENABLED = 'false'
+    try {
+      await expect(service.findStartedExecAdmissionById('box-1', 'org-1')).resolves.toBeNull()
+    } finally {
+      delete process.env.BOX_EXEC_SNAPSHOT_READ_ENABLED
+    }
+
+    expect(getStartedExecSnapshot).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('returns null for a cache miss without touching TypeORM', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const create = jest.fn()
+    Object.assign(service as any, {
+      boxLookupCacheInvalidationService: { getStartedExecSnapshot: jest.fn().mockResolvedValue(null) },
+      boxRepository: { manager: { create } },
+    })
+
+    await expect(service.findStartedExecAdmissionById('box-1', 'org-1')).resolves.toBeNull()
+    expect(create).not.toHaveBeenCalled()
   })
 })

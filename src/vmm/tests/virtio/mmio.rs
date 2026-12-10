@@ -2072,3 +2072,117 @@ fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
     workers1.shutdown().unwrap();
     workers2.shutdown().unwrap();
 }
+
+#[test]
+fn bus_device_snapshot_contract_roundtrips_vmmi_and_rejects_bad_envelopes() {
+    let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap());
+    let events = EventLoop::new().unwrap();
+    let workers = Arc::new(VirtioWorkers::new(events.sender()).unwrap());
+
+    let mut unsupported_spec = spec(0);
+    unsupported_spec.snapshot = SnapshotSupport::Unsupported;
+    let (unsupported_dev, _) = device(unsupported_spec, Arc::default());
+    let unsupported_irq = Arc::new(MmioInterrupt::new(IrqLine::new(
+        Arc::new(MockVm::new()),
+        LINE,
+    )));
+    let unsupported_worker = workers.add(
+        Arc::clone(&unsupported_dev),
+        Arc::clone(&unsupported_irq) as Arc<dyn VirtioInterrupt>,
+    );
+    let unsupported_transport = MmioTransport::new(
+        unsupported_dev,
+        unsupported_irq,
+        MmioResources {
+            memory: Arc::clone(&memory).into(),
+            sender: events.sender(),
+            worker: unsupported_worker,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        BusDevice::snapshot_support(&unsupported_transport),
+        SnapshotSupport::Unsupported
+    );
+    let err = BusDevice::save_state(&unsupported_transport).unwrap_err();
+    assert!(matches!(
+        err,
+        crate::error::Error::Snapshot(ref io_err) if io_err.kind() == std::io::ErrorKind::Unsupported
+    ));
+
+    let (supported_dev, _) = device(spec(0), Arc::default());
+    let supported_irq = Arc::new(MmioInterrupt::new(IrqLine::new(
+        Arc::new(MockVm::new()),
+        LINE,
+    )));
+    let supported_worker = workers.add(
+        Arc::clone(&supported_dev),
+        Arc::clone(&supported_irq) as Arc<dyn VirtioInterrupt>,
+    );
+    let mut transport1 = MmioTransport::new(
+        supported_dev,
+        supported_irq,
+        MmioResources {
+            memory: Arc::clone(&memory).into(),
+            sender: events.sender(),
+            worker: supported_worker,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        BusDevice::snapshot_support(&transport1),
+        SnapshotSupport::Stopped
+    );
+    transport1.write(0x070, &u32::from(ACKNOWLEDGE).to_le_bytes());
+    let snap = BusDevice::save_state(&transport1).unwrap();
+    assert_eq!(snap.format, u32::from_le_bytes(*b"VMMI"));
+    assert_eq!(snap.version, 1);
+
+    let (target_dev, _) = device(spec(0), Arc::default());
+    let target_irq = Arc::new(MmioInterrupt::new(IrqLine::new(
+        Arc::new(MockVm::new()),
+        LINE,
+    )));
+    let target_worker = workers.add(
+        Arc::clone(&target_dev),
+        Arc::clone(&target_irq) as Arc<dyn VirtioInterrupt>,
+    );
+    let mut transport2 = MmioTransport::new(
+        target_dev,
+        target_irq,
+        MmioResources {
+            memory: Arc::clone(&memory).into(),
+            sender: events.sender(),
+            worker: target_worker,
+        },
+    )
+    .unwrap();
+
+    for bad in [
+        DeviceSnapshot {
+            format: u32::from_le_bytes(*b"BAD!"),
+            ..snap.clone()
+        },
+        DeviceSnapshot {
+            version: 2,
+            ..snap.clone()
+        },
+        DeviceSnapshot {
+            payload: vec![0; 4097],
+            ..snap.clone()
+        },
+        DeviceSnapshot {
+            payload: [snap.payload.clone(), vec![0xAA]].concat(),
+            ..snap.clone()
+        },
+    ] {
+        assert!(matches!(
+            BusDevice::restore_state(&mut transport2, bad),
+            Err(crate::error::Error::Snapshot(_))
+        ));
+    }
+
+    BusDevice::restore_state(&mut transport2, snap).unwrap();
+    assert_eq!(transport2.read_control(0x070), u32::from(ACKNOWLEDGE));
+    workers.shutdown().unwrap();
+}

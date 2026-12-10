@@ -21,12 +21,16 @@ Image Layers          Rootfs Builder              Box Rootfs
 - DNS configuration injection
 - Copy-on-write snapshot creation
 
+For disk-based rootfs, BoxLite offloads QCOW2 COW child creation to a blocking worker thread. It sizes a sparse temporary file (`.tmp.*`), writes only the QCOW2 v3 header, backing-path prefix, refcount table entry, and refcount block, and atomically renames it into the box directory; unwritten L1 regions read as zeros so all initial reads fall through to the canonical base ext4 image.
+
 The minimal guest rootfs is cached separately from the container rootfs. BoxLite checks
 artifact metadata (size, modification time, and inode, plus device and change time) to
 reuse an unchanged guest rootfs without rereading and validating the binaries or
 rebuilding the ext4 image. A cache miss triggers full artifact validation and a rebuild.
 
 ### ext4 image disk cache
+
+`ImageDiskManager` maintains an in-process `ImageDiskInfo` cache keyed by image digest. On a cache hit, it validates the cached file with a single `stat` (`is_file`, `dev`, `ino`, `ctime`, `mtime`, and `len`) outside any lock and returns the cached canonical path and byte length directly, avoiding repeated `canonicalize()` and metadata syscalls during COW child creation. On a miss or metadata change, it reads metadata and resolves the canonical path outside any lock, then removes or updates the cache entry under a brief write lock.
 
 On a cache miss, concurrent requests in the same process for the same image
 digest and reserved disk space share one in-flight ext4 build. Once the build
