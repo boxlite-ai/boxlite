@@ -220,7 +220,7 @@ describe('OrganizationBoxLimitsService cache', () => {
     expect(get).not.toHaveBeenCalled()
   })
 
-  it('promotes a shared hit into a fresh 30-second local window', async () => {
+  it('promotes a shared hit into a local window that dies with the record', async () => {
     jest.useFakeTimers()
     const startedAt = Date.now()
     redis.get.mockResolvedValue(JSON.stringify({ limits: subscribed, expiresAt: startedAt + 29_000 }))
@@ -228,15 +228,24 @@ describe('OrganizationBoxLimitsService cache', () => {
     expect(await service.resolve(organization)).toEqual(subscribed)
     expect(get).not.toHaveBeenCalled()
 
-    // Inside the promoted window the local entry answers.
+    // Inside the record's remaining window the local promotion answers, and
+    // the shared record is not read again.
     jest.setSystemTime(startedAt + 28_999)
     expect(await service.resolve(organization)).toEqual(subscribed)
-    expect(get).not.toHaveBeenCalled()
+    expect(redis.get).toHaveBeenCalledTimes(1)
 
-    // The promotion opened a full 30-second window of its own: the entry
-    // outlives the record it came from, which expired at +29s, and only at
-    // +30s does the next resolve reach the expired record and Commerce.
+    // The promotion inherited the record's remaining window instead of
+    // opening a fresh 30-second one: when the record expires at +29s the
+    // local entry dies with it, and the next resolve reads the expired
+    // record (a miss) and asks Commerce again.
     get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
+    jest.setSystemTime(startedAt + 29_000)
+    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(redis.get).toHaveBeenCalledTimes(2)
+    expect(get).toHaveBeenCalledTimes(1)
+
+    // The Commerce answer opened a window of its own and serves the reads
+    // inside it without another Commerce call.
     jest.setSystemTime(startedAt + 30_000)
     expect(await service.resolve(organization)).toEqual(subscribed)
     expect(get).toHaveBeenCalledTimes(1)
