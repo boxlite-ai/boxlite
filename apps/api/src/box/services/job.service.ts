@@ -4,7 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common'
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
@@ -723,6 +730,12 @@ export class JobService implements OnModuleDestroy {
     // guard — so a redelivery would overwrite a box that had since been
     // recovered or re-created under another job. The cost is that a FAILED
     // delivery whose handler threw is not retried, as for any gated type.
+    // Known pre-existing window inside that cost: if the handler's ERROR
+    // write itself failed (the dispatch is fire-and-forget, so a lost write
+    // is not retried here), the box stays CREATING until the fifteen-minute
+    // activity timeout lands the generic timeout ERROR — the runner's own
+    // failure semantics are lost. That durability gap is the #3319 review
+    // consensus and is tracked separately.
     //
     // Design history: an earlier revision gated every type to stop two
     // CONCURRENT callbacks from double-dispatching. That concurrency concern
