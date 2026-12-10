@@ -476,6 +476,52 @@ describe('ImageResolverService', () => {
     })
 
     /**
+     * The per-organization generation map is lazily pruned: an entry an
+     * organization has not touched for an hour is dropped on the next access.
+     * Losing a generation is safe — every catalog entry minted under it
+     * expired after ten seconds, and the next resolution re-validates against
+     * the shared Redis epoch and re-fills.
+     */
+    it('drops an organization generation that has been idle past its window', async () => {
+      jest.useFakeTimers()
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const service = new ImageResolverService(repository, noLogins, makeRedis())
+
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        service.invalidateOrganization('org-1')
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect((service as any).orgCatalogGenerations.get('org-1')).toMatchObject({ generation: 1 })
+
+        await jest.advanceTimersByTimeAsync(60 * 60 * 1000 + 1)
+
+        // The prune is lazy: the access below drops the idle entry and then
+        // opens a fresh query instead of serving the entry minted under the
+        // retired generation.
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect((service as any).orgCatalogGenerations.has('org-1')).toBe(false)
+        expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    it('caps the organization generation map at its bound', async () => {
+      const { repository } = makeRepository(undefined)
+      const service = new ImageResolverService(repository, noLogins, makeRedis())
+      const cap = (ImageResolverService as any).ORG_GENERATION_MAX_ENTRIES
+      const generations: Map<string, unknown> = (service as any).orgCatalogGenerations
+      for (let index = 0; index < cap; index++) {
+        generations.set(`org-${index}`, { generation: 1, touchedAt: Date.now() - 1 })
+      }
+
+      service.invalidateOrganization('org-new')
+
+      expect(generations.size).toBe(cap)
+      expect(generations.has('org-new')).toBe(true)
+    })
+
+    /**
      * The INCR that carries invalidation to the other replicas is
      * fire-and-forget: when it fails, the shared epoch token stands while this
      * instance's generation has already moved. An entry minted before the

@@ -101,7 +101,18 @@ export class ImageResolverService {
   // so one organization's invalidation retires only that organization's warm
   // tag answers instead of every organization's.
   private catalogGeneration = 0
-  private readonly orgCatalogGenerations = new Map<string, number>()
+  // Local generation state is lazily pruned: an organization's entry expires
+  // after an hour untouched and the map never holds more than the cap. Losing
+  // a generation is safe — every catalog entry it stamped was minted under a
+  // token that then stops matching, so the next resolution re-validates against
+  // the shared Redis epoch and re-fills; nothing can still carry the retired
+  // number because catalog entries expire after ten seconds. The catalogCache
+  // is already TTL- and LRU-bounded, so only this map needs the extra care;
+  // the shared epoch keys and their organization-deletion cleanup are a
+  // separate concern.
+  private static readonly ORG_GENERATION_IDLE_MS = 60 * 60 * 1000
+  private static readonly ORG_GENERATION_MAX_ENTRIES = 1000
+  private readonly orgCatalogGenerations = new Map<string, { generation: number; touchedAt: number }>()
 
   constructor(
     @InjectRepository(ImageVersion)
@@ -113,14 +124,43 @@ export class ImageResolverService {
   ) {}
 
   // The organization's local tag generation on this instance; an entry stamped
-  // under a smaller number is gone.
+  // under a smaller number is gone. Reading an entry refreshes its touch time
+  // and drops it once it has been idle past the window, so an actively used
+  // organization never loses its generation.
   private orgGeneration(organizationId: string): number {
-    return this.orgCatalogGenerations.get(organizationId) ?? 0
+    const entry = this.orgCatalogGenerations.get(organizationId)
+    if (!entry) return 0
+    const now = Date.now()
+    if (now - entry.touchedAt > ImageResolverService.ORG_GENERATION_IDLE_MS) {
+      this.orgCatalogGenerations.delete(organizationId)
+      return 0
+    }
+    entry.touchedAt = now
+    return entry.generation
+  }
+
+  // Write path of the generation map, and where the cap holds: while the idle
+  // window bounds how long an unused entry lives, organizations that keep
+  // invalidating need the size bound too.
+  private setOrgGeneration(organizationId: string, generation: number): void {
+    this.orgCatalogGenerations.set(organizationId, { generation, touchedAt: Date.now() })
+    while (this.orgCatalogGenerations.size > ImageResolverService.ORG_GENERATION_MAX_ENTRIES) {
+      let oldestKey: string | undefined
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [key, entry] of this.orgCatalogGenerations) {
+        if (entry.touchedAt < oldestAt) {
+          oldestKey = key
+          oldestAt = entry.touchedAt
+        }
+      }
+      if (oldestKey === undefined) break
+      this.orgCatalogGenerations.delete(oldestKey)
+    }
   }
 
   invalidateOrganization(organizationId: string): void {
     this.catalogGeneration += 1
-    this.orgCatalogGenerations.set(organizationId, this.orgGeneration(organizationId) + 1)
+    this.setOrgGeneration(organizationId, this.orgGeneration(organizationId) + 1)
     this.catalogCache.deleteWhere((key) => key.startsWith(`${organizationId}\n`))
     // Cross-replica invalidation is an INCR, not a delete: other replicas read
     // the epoch per tag resolution and drop entries minted under an older one.
