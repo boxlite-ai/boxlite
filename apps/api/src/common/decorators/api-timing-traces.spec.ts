@@ -301,6 +301,7 @@ describe('API timing trace relationships', () => {
     const autoResume = Object.assign(Object.create(BoxAutoResumeService.prototype), {
       boxService,
       boxStateWaiter: {},
+      organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
       redisLockProvider: { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) },
     })
     const runnerService = Object.assign(Object.create(RunnerService.prototype), {

@@ -560,7 +560,9 @@ export class RunnerService {
       })
     }
 
-    if (!(await this.updateRunnerUnlessDecommissioned(runnerId, updateData))) {
+    // The row as it was read tells the cache whether this heartbeat changed
+    // anything the candidate selection reads (see changesRunnerSelection).
+    if (!(await this.updateRunnerUnlessDecommissioned(runnerId, updateData, runner))) {
       return
     }
     this.logger.debug(
@@ -967,25 +969,53 @@ export class RunnerService {
   private async updateRunner(
     id: string,
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
+    previous?: Runner,
   ): Promise<UpdateResult> {
     const result = await this.runnerRepository.update(id, data)
-    this.invalidateRunnerCache(id, 'apiVersion' in data, this.changesRunnerSelection(data))
+    this.invalidateRunnerCache(id, 'apiVersion' in data, this.changesRunnerSelection(data, previous))
     return result
   }
 
   private async updateRunnerUnlessDecommissioned(
     id: string,
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
+    previous?: Runner,
   ): Promise<boolean> {
     const result = await this.runnerRepository.update({ id, state: Not(RunnerState.DECOMMISSIONED) }, data)
-    this.invalidateRunnerCache(id, 'apiVersion' in data, this.changesRunnerSelection(data))
+    this.invalidateRunnerCache(id, 'apiVersion' in data, this.changesRunnerSelection(data, previous))
     return (result.affected ?? 0) > 0
   }
 
-  private changesRunnerSelection(data: Partial<Runner>): boolean {
-    return ['state', 'unschedulable', 'draining', 'class', 'region', 'supportsPrivileged', 'capabilities'].some(
-      (field) => field in data,
+  /**
+   * Whether the write moves a field the candidate selection reads. Without the
+   * row as it was read, a selection field's presence in the payload is the
+   * signal. With it — the heartbeat path — a write that rewrites the same
+   * values (every healthy heartbeat carries `state: READY`) is not a change:
+   * clearing the candidate cache and bumping its generation would throw away
+   * the 1s cache the selection exists to use.
+   */
+  private changesRunnerSelection(data: Partial<Runner>, previous?: Runner): boolean {
+    const changed = (field: keyof Runner): boolean => {
+      if (!(field in data)) return false
+      if (!previous) return true
+      return !this.selectionValueEquals(data[field], previous[field])
+    }
+    return (
+      changed('state') ||
+      changed('unschedulable') ||
+      changed('draining') ||
+      changed('class') ||
+      changed('region') ||
+      changed('supportsPrivileged') ||
+      changed('capabilities')
     )
+  }
+
+  // `capabilities` is an array: a structural compare via JSON, with null and
+  // undefined treated as the same empty value. An ordering difference still
+  // counts as a change, which only over-invalidates — the safe direction.
+  private selectionValueEquals(next: unknown, previous: unknown): boolean {
+    return JSON.stringify(next ?? null) === JSON.stringify(previous ?? null)
   }
 
   // Public so controllers that write runners outside the entity subscriber

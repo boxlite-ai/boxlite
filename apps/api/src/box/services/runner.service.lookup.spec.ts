@@ -4,6 +4,7 @@
  */
 
 import { RunnerService } from './runner.service'
+import { RunnerState } from '../enums/runner-state.enum'
 
 describe('RunnerService lookup caching', () => {
   function makeService() {
@@ -402,5 +403,64 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
       status: 428,
     })
     expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+  })
+})
+
+// Every healthy heartbeat writes `state: READY` over the same value; treating
+// the field's presence as a change would clear the 1s candidate cache (and
+// bump its generation) once per heartbeat per instance, which is the cache the
+// selection exists to use.
+describe('RunnerService heartbeat candidate-cache invalidation', () => {
+  function makeHeartbeatService() {
+    const runner = {
+      id: 'runner-1',
+      state: RunnerState.READY,
+      supportsPrivileged: false,
+      nestedVirtualizationEnabled: false,
+      capabilities: null,
+    }
+    const runnerRepository = {
+      findOne: jest.fn().mockResolvedValue(runner),
+      findOneOrFail: jest.fn().mockResolvedValue(runner),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      find: jest.fn().mockResolvedValue([{ ...runner }]),
+    }
+    const service = new RunnerService(
+      runnerRepository as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { getOrThrow: jest.fn().mockReturnValue(1) } as any,
+      {} as any,
+      { emit: jest.fn() } as any,
+      { queryResultCache: undefined } as any,
+      {} as any,
+    )
+    return { service, runnerRepository }
+  }
+
+  it('keeps the candidate cache across consecutive identical healthy heartbeats', async () => {
+    const { service, runnerRepository } = makeHeartbeatService()
+
+    await service.findAvailableRunners({})
+    await service.updateRunnerHealth('runner-1')
+    await service.updateRunnerHealth('runner-1')
+    await service.findAvailableRunners({})
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(1)
+    // Each heartbeat still refreshes the per-runner lookup layer.
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears the candidates when a heartbeat changes a selection field', async () => {
+    const { service, runnerRepository } = makeHeartbeatService()
+
+    await service.findAvailableRunners({})
+    await service.updateRunnerHealth('runner-1', undefined, undefined, undefined, [
+      { serviceName: 'redis', healthy: false },
+    ])
+    await service.findAvailableRunners({})
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
   })
 })

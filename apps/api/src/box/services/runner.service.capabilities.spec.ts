@@ -83,6 +83,7 @@ describe('Runner capability declarations', () => {
         expect.objectContaining({
           capabilities: capabilities ?? null,
         }),
+        expect.anything(),
       )
     },
   )
