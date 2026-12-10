@@ -992,7 +992,7 @@ describe('BoxService inbound defaults', () => {
             committedState: { checkpointState: null },
           }),
         )
-        expect(f.events.emitAsync.mock.calls[0][1].box).not.toBe(onPersist.mock.calls[0][0])
+        expect(f.events.emitAsync.mock.calls[0][1].box).not.toBe(onPersist.mock.calls[0][1])
         expect(JSON.stringify(f.events.emitAsync.mock.calls)).not.toMatch(/private-first|private-second|"value"/)
         expect(f.warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
       } finally {
