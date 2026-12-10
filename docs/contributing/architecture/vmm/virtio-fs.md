@@ -502,6 +502,9 @@ A new aggregate is then built beside the old one:
 4. Restore every allocator to its saved value and install the handshake result.
    A device saved before `FUSE_INIT` waits for the guest's handshake.
 
+If mount IDs change, each reopened node keeps its visible inode number under
+its current mount ID.
+
 The device publishes the new aggregate only after decoding succeeds and every
 export and root passes validation. A failure at that level leaves the device
 and its publication untouched. Several devices can restore the same state.
@@ -516,9 +519,15 @@ or returns `ENOENT` if the name was deleted.
 
 A later save records a stale node as `Invalid` without a file-system handle. It
 keeps the guest inode number and the lookup count so open guest handles still
-refer to it. For a stale handle on a live node, the next save preserves its
-open flags and the next restore retries the open, making the same handle number
-usable again on success.
+refer to it.
+
+Looking up the same host file again can create a live node with the same
+visible inode number. A later save preserves both nodes and their separate
+guest references.
+
+For a stale handle on a live node, the next save preserves its open flags and
+the next restore retries the open, making the same handle number usable again
+on success.
 
 Two test-only interposers in test binaries keep the suite free of mount
 privileges and host file system quirks:

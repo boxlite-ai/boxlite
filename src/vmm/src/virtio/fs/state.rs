@@ -11,7 +11,7 @@
 //! would refuse. Directory contents, host descriptors and host paths are
 //! never part of the state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
@@ -401,8 +401,8 @@ fn check_session(state: &FsState, tag: &str) -> Result<(), SnapshotError> {
         );
     }
     let exports = check_exports(state)?;
-    let (nodes, inodes) = check_nodes(state, &exports)?;
-    check_identities(state, &exports, &nodes)?;
+    let (nodes, carriers, inodes) = check_nodes(state, &exports)?;
+    check_identities(state, &exports, carriers)?;
     let handles = check_handles(state, &nodes)?;
     check_allocators(state, &nodes, &inodes, &handles)
 }
@@ -454,13 +454,13 @@ fn check_exports(state: &FsState) -> Result<BTreeMap<u64, u64>, SnapshotError> {
     Ok(by_root)
 }
 
-/// Checks that every identity belongs to an export, keeps the aggregate root's
-/// number free, and maps each mount-specific host inode to one visible number
+/// Checks that every identity belongs to an export, keeps root identities
+/// reserved, and maps each mount-specific host inode to one visible number
 /// and back. A row that carries a saved node's number must match that node.
 fn check_identities(
     state: &FsState,
     exports: &BTreeMap<u64, u64>,
-    nodes: &Nodes,
+    mut carriers: Nodes<'_>,
 ) -> Result<(), SnapshotError> {
     bound(state.identities.len(), MAX_IDENTITIES, "identity")?;
     if state.identities.is_empty() {
@@ -469,10 +469,8 @@ fn check_identities(
     if !state.fuse_initialized {
         refuse!("uninitialized session cannot contain identities");
     }
-    let mut carriers: BTreeMap<u64, &NodeState> =
-        nodes.values().map(|&node| (node.identity, node)).collect();
     let mut keys = BTreeSet::new();
-    let mut numbers = BTreeSet::new();
+    let mut numbers: BTreeSet<_> = exports.values().copied().collect();
     for identity in &state.identities {
         let (root, dev, ino) = (identity.export_root, identity.dev, identity.ino);
         if !exports.contains_key(&root) {
@@ -496,7 +494,7 @@ fn check_identities(
         // A matching identity row supplies the node's mount ID. Another mount
         // can have the same device and inode under a different visible number.
         if let Some(node) = carriers.remove(&identity.identity)
-            && (node.export_root, node.dev, node.ino) != (root, dev, ino)
+            && host_inode(node) != (root, dev, ino)
         {
             refuse!(
                 "identity {} disagrees with a node about its host inode",
@@ -507,7 +505,7 @@ fn check_identities(
     for node in carriers.into_values().filter(|node| {
         node.node != node.export_root && matches!(node.location, NodeLocation::Path(_))
     }) {
-        let (root, dev, ino) = (node.export_root, node.dev, node.ino);
+        let (root, dev, ino) = host_inode(node);
         // Without a mount ID, a reopenable child could replace an identity
         // already recorded for the same host file on restore.
         if keys
@@ -524,20 +522,20 @@ fn check_identities(
     Ok(())
 }
 
-/// The nodes of a state, by number.
+/// The nodes of a state, indexed by node or visible inode number.
 type Nodes<'a> = BTreeMap<u64, &'a NodeState>;
 /// The highest backend number each export uses.
 type Highest = BTreeMap<u64, u64>;
 
-/// Returns each node by number and the highest backend inode number of each
-/// export, after checking the rows against the exports and each other.
+/// Indexes nodes by node number and visible inode number, preferring the
+/// reopenable node for each identity. Tracks the highest backend inode per export.
 fn check_nodes<'a>(
     state: &'a FsState,
     exports: &BTreeMap<u64, u64>,
-) -> Result<(Nodes<'a>, Highest), SnapshotError> {
+) -> Result<(Nodes<'a>, Nodes<'a>, Highest), SnapshotError> {
     bound(state.nodes.len(), MAX_NODES, "node")?;
     let mut nodes = BTreeMap::new();
-    let mut identities = BTreeSet::new();
+    let mut carriers = BTreeMap::new();
     let mut locals = BTreeSet::new();
     let mut inodes = BTreeMap::new();
     for node in &state.nodes {
@@ -553,9 +551,6 @@ fn check_nodes<'a>(
                 node.node,
                 node.identity
             );
-        }
-        if !identities.insert(node.identity) {
-            refuse!("two nodes share the visible inode number {}", node.identity);
         }
         if !exports.contains_key(&node.export_root) {
             refuse!("node {} belongs to no export", node.node);
@@ -613,6 +608,27 @@ fn check_nodes<'a>(
                 NodeLocation::Invalid => {}
             }
         }
+        // A fresh lookup can reuse a stale node's visible inode number for the
+        // same host file. Only the reopenable node can claim its mount key.
+        match carriers.entry(node.identity) {
+            Entry::Vacant(entry) => {
+                entry.insert(node);
+            }
+            Entry::Occupied(mut entry) => {
+                let other = *entry.get();
+                let reopenable = matches!(node.location, NodeLocation::Path(_));
+                if node.node == node.export_root
+                    || other.node == other.export_root
+                    || host_inode(node) != host_inode(other)
+                    || (reopenable && matches!(other.location, NodeLocation::Path(_)))
+                {
+                    refuse!("two nodes share the visible inode number {}", node.identity);
+                }
+                if reopenable {
+                    entry.insert(node);
+                }
+            }
+        }
         raise(&mut inodes, node.export_root, node.local);
         if nodes.insert(node.node, node).is_some() {
             refuse!("two nodes share the number {}", node.node);
@@ -629,7 +645,11 @@ fn check_nodes<'a>(
     if let Some(root) = exports.keys().find(|root| !nodes.contains_key(root)) {
         refuse!("export {root} has no root node at its own number");
     }
-    Ok((nodes, inodes))
+    Ok((nodes, carriers, inodes))
+}
+
+fn host_inode(node: &NodeState) -> (u64, u64, u64) {
+    (node.export_root, node.dev, node.ino)
 }
 
 /// Whether `node` sits at the top of its export, which only an export root may.

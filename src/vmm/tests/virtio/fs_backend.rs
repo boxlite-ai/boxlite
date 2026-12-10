@@ -2273,6 +2273,90 @@ fn snapshot_accepts_a_new_mount_identity_after_cold_restore() {
 }
 
 #[test]
+fn second_snapshot_preserves_stale_and_live_nodes_for_a_renamed_file() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("old"), b"data").unwrap();
+    let fs = AggregateFs::new(teardown_share(&dir.0)).unwrap();
+    let root = lookup(&fs, 1, c"seed");
+    let old = fs.lookup(ctx(), root, c"old").unwrap();
+    let handle = open(&fs, old.inode, libc::O_RDONLY);
+    fs.freeze();
+    let first = state::encode(&state::FsSnapshot {
+        session: fs.export_state("snapshot", (true, 0)).unwrap(),
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+
+    fs::rename(dir.0.join("old"), dir.0.join("new")).unwrap();
+    let saved = state::decode(&first, "snapshot").unwrap();
+    let restored = AggregateFs::restore(
+        &saved.session,
+        vec![RestoreExport {
+            name: "seed".into(),
+            directory: File::open(&dir.0).unwrap(),
+            read_only: false,
+        }],
+    )
+    .unwrap();
+    error(read(&restored, old.inode, handle), libc::ESTALE);
+    let new = restored.lookup(ctx(), root, c"new").unwrap();
+    assert_ne!(new.inode, old.inode);
+    assert_eq!(new.attr.st_ino, old.attr.st_ino);
+
+    restored.freeze();
+    let session = restored.export_state("snapshot", (true, 0)).unwrap();
+    state::encode(&state::FsSnapshot { session, ..saved }).unwrap();
+}
+
+#[test]
+fn second_snapshot_preserves_live_aliases_after_mount_ids_change() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("mount-a"), b"data").unwrap();
+    fs::hard_link(dir.0.join("mount-a"), dir.0.join("mount-b")).unwrap();
+    super::linux_tests::set_mount_ids([("mount-a", 100), ("mount-b", 101)]);
+    let fs = AggregateFs::new(teardown_share(&dir.0)).unwrap();
+    let root = lookup(&fs, 1, c"seed");
+    let a = fs.lookup(ctx(), root, c"mount-a").unwrap();
+    let b = fs.lookup(ctx(), root, c"mount-b").unwrap();
+    assert_ne!(a.attr.st_ino, b.attr.st_ino);
+    fs.freeze();
+    let first = state::encode(&state::FsSnapshot {
+        session: fs.export_state("snapshot", (true, 0)).unwrap(),
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+    let saved = state::decode(&first, "snapshot").unwrap();
+
+    for mount_b in [102, 100] {
+        super::linux_tests::set_mount_ids([("mount-a", 101), ("mount-b", mount_b)]);
+        let restored = AggregateFs::restore(
+            &saved.session,
+            vec![RestoreExport {
+                name: "seed".into(),
+                directory: File::open(&dir.0).unwrap(),
+                read_only: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            restored.getattr(ctx(), a.inode, None).unwrap().0.st_ino,
+            a.attr.st_ino
+        );
+        assert_eq!(
+            restored.getattr(ctx(), b.inode, None).unwrap().0.st_ino,
+            b.attr.st_ino
+        );
+        restored.freeze();
+        let session = restored.export_state("snapshot", (true, 0)).unwrap();
+        state::encode(&state::FsSnapshot {
+            session,
+            queues: saved.queues.clone(),
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn snapshot_rejects_duplicate_visible_inodes_without_identity_rows() {
     let dir = Directory::new();
     fs::write(dir.0.join("first"), b"first").unwrap();

@@ -6,7 +6,7 @@
 //! Keeps snapshot capture and rebuild separate from live FUSE request routing
 //! while sharing the aggregate's private tables without widening visibility.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::CString;
 use std::io;
 use std::sync::Arc;
@@ -366,11 +366,14 @@ impl AggregateFs {
                 Ok(key) => {
                     state.local_ids.insert((export.root, node.local), node.node);
                     let saved_key = saved_keys.remove(&node.identity);
-                    // The reader refuses two host inodes with one visible inode number.
+                    // Another reopened alias may already own this old key.
                     if let Some(saved_key) = saved_key
                         && saved_key != key
+                        && let Entry::Occupied(old) =
+                            state.identities.entry((export.root, saved_key))
+                        && *old.get() == node.identity
                     {
-                        state.identities.remove(&(export.root, saved_key));
+                        old.remove();
                     }
                     // Record the reopened object's actual `(dev, ino, mnt_id)` so
                     // aggregate and backend identity lookups always agree.
