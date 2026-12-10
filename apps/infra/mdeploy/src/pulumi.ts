@@ -19,13 +19,15 @@
 
 import { gcpProgram, type ProgramOutputs } from '../pulumi/program.ts'
 import { publicHostsFor } from '../stack/api.ts'
-import { userDomainFrom } from './stack-env.ts'
+import { runnerFleetFrom, userDomainFrom } from './stack-env.ts'
 import {
   assertAuthorizationsConverge,
   authorizationsThroughGcloud,
   type LookupAuthorizations,
 } from './dns-authorization.ts'
 import { spawnWith } from './upgrade-runners.ts'
+import { randomUUID } from 'node:crypto'
+import { runnerInstances, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -33,7 +35,7 @@ import type { Scope } from 'mstage/scope'
 import { windowFor } from './credential-window.ts'
 import { PULUMI_GROUP, TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
 import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
-import { componentTargets, deploymentComponents, installedRunnerSelector, type Components, type DeployedResource } from './components.ts'
+import { componentTargets, deploymentComponents, installedRunnerSelector, runnerStartupTargets, type Components, type DeployedResource } from './components.ts'
 
 /** What each intent is called while it runs, and which engine call performs it. */
 const NARRATION: Record<Intent, string> = {
@@ -42,7 +44,7 @@ const NARRATION: Record<Intent, string> = {
   remove: 'removing',
   refresh: 'reconciling the state of',
 }
-type OperationOptions = { onOutput?: (output: string) => void; target?: string[]; targetDependents?: boolean }
+type OperationOptions = { message?: string; onOutput?: (output: string) => void; target?: string[]; targetDependents?: boolean }
 const ACT: Record<Intent, (stack: PulumiStack, options: OperationOptions) => Promise<unknown>> = {
   deploy: (stack, options) => stack.up(options),
   diff: (stack, options) => stack.preview(options),
@@ -100,6 +102,7 @@ const AUTOMATION = '@pulumi/pulumi/automation'
 
 /** The part of the Automation API this uses, in the shape it already has. */
 export type PulumiStack = {
+  info: (showSecrets: boolean) => Promise<{ message?: string; result?: string } | undefined>
   setAllConfig: (config: Record<string, { value: string; secret?: boolean }>) => Promise<void>
   up: (options: OperationOptions) => Promise<unknown>
   preview: (options: OperationOptions) => Promise<unknown>
@@ -274,30 +277,58 @@ export const pulumiDeploy = async ({
     app, stage, project, components, environment, readResources,
     region: scope.region, zone: scope.zone, cwd: config.root,
   }
+  type Step = { phase: RunnerPhase; targets?: string[] }
+  function steps(resources: DeployedResource[]): Step[] {
+    const current = { app, stage, environment, resources }
+    if (components === 'api') return [{ phase: 'api', targets: componentTargets({ ...current, components }) }]
+    const vms = runnerInstances(app, stage, resources)
+    const desiredNames = new Set(runnerFleetFrom({ app, stage, environment }).map(slot => slot.resourceName))
+    const legacy = vms.filter(vm => desiredNames.has(vm.urn.split('::').at(-1)!) && vm.inputs?.metadataStartupScript !== undefined)
+      .map(vm => vm.urn).sort()
+    if (components === 'runner') return [
+      { phase: 'policy', targets: [...componentTargets({ ...current, components }), ...legacy] },
+      { phase: 'boot', targets: runnerStartupTargets(current) },
+    ]
+    return [...(legacy.length ? [{ phase: 'adopt' as const, targets: legacy }] : []), { phase: 'full' }]
+  }
+  let step: Step = { phase: 'full' }
+  let precedingUpdate: string | undefined
+  const publishing = intent === 'deploy' || intent === 'diff'
   const stack: PulumiStack = await createStackWith({
     projectName: app,
     stackName: stage,
     program: async () => {
-      if (components === 'api+runner') return programWith(programInput)()
-      // Read once under the update lock for target validation, artifact selection and zone placement.
+      if (!publishing) return programWith({ ...programInput, phase: 'adopt' })()
+      if (precedingUpdate) {
+        const last = await stack.info(false)
+        if (last?.message !== precedingUpdate || last.result !== 'succeeded') {
+          throw new Error('Another stack update intervened before Runner boot publication; retry the deployment')
+        }
+      }
       const resources = await readResources()
-      const current = { app, stage, environment, resources }
-      const currentTargets = componentTargets({ ...current, components })
-      if (!targets || currentTargets.length !== targets.length || currentTargets.some((urn, i) => targets[i] !== urn)) {
+      const currentPlan = steps(resources)
+      const current = currentPlan.find(s => s.phase === step.phase)
+      if (!current || JSON.stringify(current.targets) !== JSON.stringify(step.targets)) {
         throw new Error('Scoped targets changed before execution; review the stage with --components api+runner')
       }
-      const installedRunner = components === 'api' ? installedRunnerSelector(current) : undefined
-      return programWith({ ...programInput, installedRunner, readResources: async () => resources })()
+      const legacy = components === 'runner'
+        ? runnerInstances(app, stage, resources).filter(vm => vm.inputs?.metadataStartupScript !== undefined).map(vm => vm.urn)
+        : currentPlan.find(s => s.phase === 'adopt')?.targets ?? []
+      if (legacy.length && (step.phase === 'full' || step.phase === 'boot')) {
+        if (intent === 'deploy') throw new Error('Runner startup field still needs adoption; retry the deployment')
+        log(`After adoption, publish the candidate startup script to: ${legacy.join(', ')}`)
+      }
+      const installedRunner = components === 'api' ? installedRunnerSelector({ app, stage, environment, resources }) : undefined
+      return programWith({ ...programInput, installedRunner, phase: step.phase, preview: intent === 'diff',
+        readResources: async () => resources })()
     },
     envVars: environment,
     backendUrl: `gs://${state.bucket}`,
     ...(components === 'api+runner' ? {} : { selectOnly: true }),
   })
 
-  const targets: string[] | undefined = components === 'api+runner'
-    ? undefined
-    : componentTargets({ app, stage, environment, components, resources: (await stack.exportStack()).deployment?.resources ?? [] })
-  if (targets) log(`pulumi targets: ${targets.join(', ')}`)
+  // Scoped requests must establish their target workload before writing stack configuration.
+  const plan = publishing ? steps((await stack.exportStack()).deployment?.resources ?? []) : [step]
 
   // The provider's coordinates as stack configuration rather than as
   // environment: an inline program is not a subprocess, so what the engine is
@@ -317,7 +348,14 @@ export const pulumiDeploy = async ({
     }
   }
   try {
-    await ACT[intent](stack, { onOutput, ...(targets ? { target: targets, targetDependents: false } : {}) })
+    const message = plan.length > 1 && intent === 'deploy' ? `mdeploy Runner rollout ${randomUUID()}` : undefined
+    for (const planned of plan) {
+      step = planned
+      if (step.targets) log(`pulumi ${step.phase} targets: ${step.targets.join(', ')}`)
+      await ACT[intent](stack, { onOutput, ...(message ? { message: `${message} (${step.phase})` } : {}),
+        ...(step.targets ? { target: step.targets, targetDependents: false } : {}) })
+      if (message) precedingUpdate = `${message} (${step.phase})`
+    }
     return 0
   } catch (error) {
     // The engine already printed what failed; this says which stage it was, so

@@ -122,8 +122,9 @@ To test this PR's deployment program, dispatch the workflow with
 
 ## Runner convergence
 
-Runner hosts retain local box state and are protected against replacement. Boot-image, startup and
-attached-disk changes are ignored for existing hosts; binary and unit-environment updates have a separate path.
+Runner hosts retain local box state and are protected against replacement. Existing GCP hosts keep their boot disk and disk attachments. Runner deployments update their startup script in place for the next boot.
+
+OS Config applies binary and unit-environment updates to running GCP hosts. AWS uses its own [Runner update procedure](../docs/aws/runners.md).
 
 For a staged Runner, first boot and upgrades match the literal archive name in its sidecar and verify the SHA-256 before extraction.
 Updates also verify readiness. Already-converged hosts need no restart;
@@ -210,7 +211,7 @@ The workflow uses the CLI default for a full preview or apply and passes an expl
 | Selection | GCP deployment scope |
 | --- | --- |
 | `api` | Existing Cloud Run `Api` and `CloudAppWorker` services and API Secret Manager read grants; image/env changes create new revisions |
-| `runner` | Existing Runner OS Policy assignments and artifact-read grant; retains canary-before-fleet rollout and waits |
+| `runner` | Existing Runner OS Policy assignments, VM startup metadata and artifact-read grant |
 | `api+runner` (default) | Full infrastructure graph, including shared resources and topology changes |
 
 AWS/SST supports only `api+runner`; individual API/Runner selection fails before artifact preparation.
@@ -221,7 +222,7 @@ Runner selection refuses changed host counts, labels or policy membership; recon
 
 Component routing handles each selection explicitly and checks exhaustiveness at compile time.
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.
-VMs, disks, proxy, database and other shared resources are outside the individual component targets.
+Runner-only VM writes are limited to the startup script. Disks, proxy, database and other shared resources require a combined deployment.
 
 On GCP, API-only updates use the recorded VM zones to match each Runner policy and skip disk placement checks. Runner-only and full updates require any pending runner VM or disk operations to be reconciled.
 
@@ -234,14 +235,20 @@ For API-only updates, mdeploy reads the installed Runner identity from the stage
 The API image follows the requested ref. A Runner build keeps its recorded GCS commit and bucket read grant.
 A Runner release keeps its recorded version.
 
-If fleet membership, policy identities, or the grant disagree, review and select `api+runner` explicitly.
-The workflow also requires `api+runner` when the selected infrastructure revision predates state-aware Runner selection.
+If fleet membership or policy identities disagree, or a build is missing its grant, review and select `api+runner` explicitly.
+For API-only deploys, an infrastructure revision predating state-aware Runner selection requires `api+runner`. For Runner-only deploys, select an infrastructure revision that supports publishing startup metadata.
 
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
 
-On GCP, a Runner-only release plan validates the Runner manifest and archive digests and targets the Runner OS policies and artifact access grant.
-It can use a release that predates the Secret Server image.
+On GCP, a Runner-only release validates the Runner manifest and archive digests. It publishes the existing canary and fleet assignments, then writes the same artifact into each VM's `metadata["startup-script"]`. The guest agent applies the running-service upgrade asynchronously.
+
+A VM with the creation-time `metadataStartupScript` field is adopted automatically using its exact recorded script. The next update publishes the candidate script in place. A new VM receives the mutable key at creation, including its own registration token and disk settings.
+
+During a build-to-release transition, API-only preserves the recorded grant and VM dependencies until boot metadata catches up. A failed policy update stops boot publication. Retry a failed or interrupted deployment from the checkpoint.
+
+A preview with existing legacy fields shows the field adoption and identifies VMs awaiting candidate scripts. A combined deployment adopts existing scripts first, then reconciles the full graph. An intervening stack update stops a stale second step.
+A Runner-only deployment can use a release that predates the Secret Server image when the selected infrastructure revision supports boot updates.
 
 API-only checks the API digest. A full deployment checks all images selected for its stage and cloud before the mstage callback.
 
@@ -363,7 +370,7 @@ This can run before first boot finishes and survives the boot script rewriting `
 The startup wrapper checks the ID against GCE metadata before launching the Runner. API registration
 can complete while the host waits. OS Config applies the environment before checking the binary. Release updates
 wait for the restarted Runner to report its current version before deciding whether to replace it.
-Existing VMs keep their original boot scripts and receive the settings during the full rollout.
+Existing VMs receive running-service settings through OS Config and use their published startup metadata on the next boot.
 When only the enrollment ID needs installing, OS Config leaves a running Runner and its Boxes in place after
 verifying the process already uses the correct fetch URL. A waiting startup wrapper or changed runtime settings
 still require service activation.

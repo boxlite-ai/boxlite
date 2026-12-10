@@ -22,6 +22,7 @@
  * credentials to deploy at all.
  */
 
+import type { RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import type { Components } from '../src/components.ts'
 import { readStackEnvironment } from '../src/stack-env.ts'
 import { gcpRunnerArtifactsBucket, resolveRunnerBinary, type RunnerBinarySelector } from '../stack/runner-binary.ts'
@@ -154,6 +155,8 @@ export const installGlobals = ({
 }
 
 export type ProgramInput = {
+  phase?: RunnerPhase
+  preview?: boolean
   installedRunner?: RunnerBinarySelector
   components: Components
   /** The app and stage this deploy is for. Both name the state it adopts. */
@@ -210,6 +213,8 @@ export const gcpProgram =
     loadModules: load = loadModules,
     deployStackWith,
     installedRunner,
+    phase = components === 'api' ? 'api' : 'full',
+    preview = false,
   }: ProgramInput) =>
   async (): Promise<ProgramOutputs> => {
     const modules = await load()
@@ -267,6 +272,12 @@ export const gcpProgram =
 
     const { legacyFleetZoneFromState, runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
     const resources = await readResources()
+    if (phase === 'boot' && !preview) {
+      const { installedRunnerSelector } = await import('../src/components.ts')
+      const published = installedRunnerSelector({ app, stage, resources, environment })
+      const identity = published.kind === 'build' ? `${published.version}+${published.ref}` : published.version
+      if (identity !== runnerBinary.identity) throw new Error('Runner policy and boot artifact differ; retry the deployment')
+    }
     // The installed VMs identify the API-only policy graph even while a disk operation is pending.
     const placementResources = components === 'api' ? resources.filter(r => r.type === 'gcp:compute/instance:Instance') : resources
     const runnerZones = runnerZonesFromState({
@@ -286,6 +297,7 @@ export const gcpProgram =
         // 30 characters and `mstage.env.json` is where that abbreviation lives.
         appShort: stageConfig.appShort,
         runnerZones,
+        startup: { phase, resources, preview },
         legacyFleetZone: legacyFleetZoneFromState(app, stage, resources),
         zone,
         domain: stackEnvironment.domain,

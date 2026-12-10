@@ -33,6 +33,7 @@ import { gcpMailProvider } from './mail.ts'
 import { CLOUDRUN_EGRESS_CIDR, gcpNetworkProvider } from './network.ts'
 import { gcpRegistryCredentialStoreProvider } from './registry-credentials.ts'
 import { gcpRegistryProxyProvider } from './registry-proxy.ts'
+import type { StartupContext } from './runner-startup.ts'
 import { gcpRunnerProvider } from './runners.ts'
 import { gcpStorageProvider } from './storage.ts'
 import { deploySecretServer, type SecretServerSettings } from './secret-server.ts'
@@ -62,6 +63,7 @@ export const gcpStackProviders = ({
   zone: declaredZone = null,
   runnerZones = new Map<string, string>(),
   legacyFleetZone,
+  startup,
   domain,
   dashboardDomain = null,
   zoneId,
@@ -89,6 +91,7 @@ export const gcpStackProviders = ({
   zone?: string | null
   runnerZones?: Map<string, string>
   legacyFleetZone?: string
+  startup?: StartupContext
   /** The stage's own domain. `api.<domain>` is where the control plane answers. */
   domain: string
   /** Where the dashboard is served, or null for the stage domain itself. */
@@ -253,6 +256,7 @@ export const gcpStackProviders = ({
       gcpRunnerProvider({
         runnerZones,
         legacyFleetZone,
+        startup,
         project,
         zone,
         placement: placement(network, 'runner'),

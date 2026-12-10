@@ -13,7 +13,7 @@ const frontendLock = 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is h
 test('Runner boot handles APT failures at the individual package step', async (t) => {
   const { provider, resources, requestFor } = mockRunnerStack(t)
   provider(requestFor(1))
-  const boot: string = resources.get('Runner')!.args.metadataStartupScript.value
+  const boot: string = resources.get('Runner')!.args.metadata['startup-script'].value
   const start = boot.indexOf('set -euo pipefail')
   const end = boot.indexOf('\ngroupadd -f kvm')
   assert.ok(start >= 0 && end > start)

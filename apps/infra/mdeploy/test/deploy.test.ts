@@ -226,6 +226,7 @@ test("the engine's progress spinner does not reach the log", async () => {
     lookupAuthorizations: (() => ({ ok: true, held: [] })) as any,
     createStackWith: (async () => ({
       setAllConfig: async () => {},
+      exportStack: async () => ({ deployment: { manifest: {} } }),
       preview: async (options: any) => {
         emit = options.onOutput
         return {}

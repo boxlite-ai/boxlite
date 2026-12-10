@@ -576,19 +576,8 @@ exit 101
 /**
  * The unit environment a host must converge on, for the keys a deploy moves.
  *
- * `BOXLITE_API_URL` and `OTEL_EXPORTER_OTLP_ENDPOINT` are written by the boot
- * script from `api.address` and the collector's own URL, and nothing changes
- * them afterwards: the script that wrote them is in `ignoreChanges` on
- * both clouds — `userDataBase64` on AWS, `metadataStartupScript` on GCP — and a
- * `protect: true` instance is never replaced. So a stage that changes its
- * domain leaves every existing host calling a name that no longer resolves, and
- * a stage whose hosts were created before it had a collector leaves them with
- * an empty endpoint, which the runner reads as "do not export" and which no
- * redeploy can reach.
- *
- * `REGISTRY_PROXY_HOST` is here for the same reason: a host booted before the
- * stage ran a registry proxy has no key for it, and nothing else would give it
- * one.
+ * Boot writes the initial API, collector and registry addresses. The policy
+ * converges the running unit when those addresses change between boots.
  *
  * The work is here, once, because two transports and one desired-state engine
  * all need it and none of them may disagree about what "converged" means. The

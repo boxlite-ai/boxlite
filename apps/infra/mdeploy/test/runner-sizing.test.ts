@@ -59,7 +59,7 @@ const captureResources = (t: TestContext) => {
     command: { local: constructors },
     $jsonStringify: (input: unknown) => output(JSON.stringify(input, (_, v) => unwrap(v))),
     $app: { name: 'boxlite-app', stage: 'dev' },
-    $util: { output, secret: output },
+    $util: { output, secret: (value: any) => value?.apply ? value : output(value) },
     $resolve: (values: any[]) =>
       values.some(isDeferred) ? asyncOutput(Promise.all(values.map(resolveInput))) : output(values.map(unwrap)),
   }
@@ -140,7 +140,7 @@ test('GCP keeps existing machine types while supplying the requested size for ne
     provider(requestFor(size))
     const host = resources.get('Runner')!
     assert.equal(host.args.machineType, machineType)
-    assert.deepEqual(host.options.ignoreChanges, ['machineType', 'bootDisk', 'metadataStartupScript', 'attachedDisks'])
+    assert.deepEqual(host.options.ignoreChanges, ['machineType', 'bootDisk', 'attachedDisks'])
     assert.equal(host.args.deletionProtection, true)
     assert.equal(host.options.protect, true)
   }
@@ -275,7 +275,7 @@ test('GCP boot installs THP before starting the runner while AWS boot omits THP 
   gcp(requestFor())
   const gcpHost = resources.get('Runner')
   assert.ok(gcpHost)
-  const gcpScript: string = gcpHost.args.metadataStartupScript.value
+  const gcpScript: string = gcpHost.args.metadata['startup-script'].value
   const installThp = gcpScript.indexOf('\ninstall_runner_thp\n')
   assert.ok(installThp >= 0, 'GCP boot script did not install host THP policy')
   assert.ok(installThp < gcpScript.indexOf('systemctl start boxlite-runner'))
