@@ -76,7 +76,15 @@ if removed == 1 and redis.call('EXISTS', KEYS[1]) == 1 then
 end
 return 0`
 
+// The active stamp is written from the Redis clock, not the caller's local
+// clock: reconciliation compares these stamps against a startedAt that the
+// BEGIN_RECONCILIATION script returns from the same redis.call('TIME') (a
+// read-only command, allowed inside scripts). A replica whose local clock
+// skews against the tracking writer's must not read a Box committed after
+// the reconciliation began as stale.
 const TRACK_ACTIVE = `
+local t = redis.call('TIME')
+local now = math.floor(t[1] * 1000 + t[2] / 1000)
 if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[3]) == 0 then
   redis.call('DEL', KEYS[3])
   return -1
@@ -87,10 +95,10 @@ if current > 0 and redis.call('EXISTS', KEYS[2]) == 0 then
   return -1
 end
 if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
-  redis.call('HSET', KEYS[2], ARGV[1], 'active:' .. ARGV[2])
+  redis.call('HSET', KEYS[2], ARGV[1], 'active:' .. now)
   return 0
 end
-redis.call('HSET', KEYS[2], ARGV[1], 'active:' .. ARGV[2])
+redis.call('HSET', KEYS[2], ARGV[1], 'active:' .. now)
 redis.call('INCR', KEYS[1])
 return 1`
 
@@ -113,7 +121,7 @@ end
 return 0`
 
 const BEGIN_RECONCILIATION = `
-if ARGV[1] ~= '' and redis.call('GET', KEYS[4]) ~= ARGV[1] then return -2 end
+if ARGV[1] ~= '' and redis.call('GET', KEYS[4]) ~= ARGV[1] then return {-2} end
 if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[3]) == 0 then
   redis.call('DEL', KEYS[3])
 else
@@ -123,7 +131,8 @@ else
   end
 end
 redis.call('SET', KEYS[1], '0', 'NX')
-return 0`
+local t = redis.call('TIME')
+return {0, math.floor(t[1] * 1000 + t[2] / 1000)}`
 
 const FINISH_RECONCILIATION = `
 if ARGV[1] ~= '' and redis.call('GET', KEYS[4]) ~= ARGV[1] then return -2 end
@@ -239,7 +248,6 @@ export class BoxCreationQuotaService {
         keys.boxes,
         keys.ready,
         boxId,
-        String(Date.now()),
       )) as number
       if (tracked === -1) this.dirtyOrganizations.add(organizationId)
     } catch (error) {
@@ -313,10 +321,15 @@ export class BoxCreationQuotaService {
         this.leaseKey(organizationId),
         fencingToken ?? '',
       ),
-    )) as number
-    this.assertLeaseOwned(begun)
+    )) as number[]
+    this.assertLeaseOwned(begun[0])
+    // The reconciliation clock is Redis's, not this replica's: TRACK_ACTIVE
+    // stamps committed Boxes from redis.call('TIME') and the observed-value
+    // comparison below reads those stamps, so anchoring startedAt to the
+    // local Date.now() of a replica whose clock skews against the tracking
+    // writer's would release a Box that finalized after this pass began.
+    const startedAt = Number(begun[1])
     signal?.throwIfAborted()
-    const startedAt = Date.now()
     const boxRepository = this.dataSource.getRepository(Box)
     // Keyset pagination keeps a huge organization from materializing its
     // whole active-box id list in one unbounded query.
@@ -624,7 +637,6 @@ export class BoxCreationQuotaService {
     const prefix = `box:quota:{${encodeURIComponent(organizationId)}}`
     return { count: `${prefix}:count`, boxes: `${prefix}:boxes`, ready: `${prefix}:ready` }
   }
-
 
   private leaseKey(organizationId: string): string {
     return `box:quota:{${encodeURIComponent(organizationId)}}:reconcile`

@@ -298,6 +298,55 @@ describe('BoxCreationQuotaService', () => {
     }
   })
 
+  it('hands the tracking stamp to the Redis clock instead of the local clock', async () => {
+    const { service, redis } = makeService()
+
+    await service.trackCommitted(organizationId, 'box-1')
+
+    const track = redis.eval.mock.calls.find(([script]) => String(script).includes("redis.call('TIME')"))
+    expect(track).toBeDefined()
+    // The Lua stamps the entry from redis.call('TIME'); the caller supplies
+    // only the keys and the box id — a local Date.now() stamp would anchor
+    // the reconcile comparison to a clock that can skew against the writing
+    // replica's.
+    expect(track).toHaveLength(6)
+    expect(track?.[5]).toBe('box-1')
+  })
+
+  it('keeps a Box tracked after reconciliation began when the replica clock skews', async () => {
+    const { service, redis, dataSource } = makeService()
+    // The Redis clock the entry is stamped with reads 5,000,000 ms while
+    // this replica's local clock runs ahead of it: only a shared clock
+    // source keeps the observed-value comparison honest.
+    const redisNowMs = 5_000_000
+    const hash = new Map<string, string>()
+    redis.eval.mockImplementation(async (script: string, _numKeys: number, ...args: string[]) => {
+      const source = String(script)
+      if (source.includes("'0', 'NX'")) return [0, redisNowMs] // BEGIN_RECONCILIATION
+      if (source.includes('HLEN')) return 0 // FINISH_RECONCILIATION
+      if (source.includes("redis.call('TIME')")) {
+        // TRACK_ACTIVE stamps the entry from the Redis clock.
+        hash.set(args[3], `active:${redisNowMs}`)
+        return 1
+      }
+      return 0
+    })
+    redis.hgetall.mockImplementation(async () => Object.fromEntries(hash))
+    dataSource.getRepository.mockReturnValue({ find: jest.fn().mockResolvedValue([]) })
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(5_100_000)
+
+    await service.trackCommitted(organizationId, 'late-box')
+    // Reconciliation runs later still, with the local clock 200s ahead of
+    // the Redis-stamped entry: a local-clock startedAt would read the
+    // freshly tracked entry as stale and release it, undercounting the
+    // quota and over-admitting.
+    clock.mockReturnValue(5_200_000)
+    await service.reconcileOrganization(organizationId)
+
+    expect(redis.eval.mock.calls.some(([script]) => String(script).includes("redis.call('HDEL'"))).toBe(false)
+    jest.restoreAllMocks()
+  })
+
   /**
    * The cold-organization repair runs raw Redis commands (BEGIN, hgetall,
    * ENSURE_ACTIVE, FINISH) outside the per-eval deadline, and every later
