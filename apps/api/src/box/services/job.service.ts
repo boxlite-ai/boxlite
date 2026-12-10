@@ -404,6 +404,12 @@ export class JobService implements OnModuleDestroy {
     // Handle job completion for v2 runners - update box, artifact, or backup state.
     // A callback repeating the status the job already carries is a redelivery,
     // not a transition: its completion was handled when the job first reached it.
+    // Unlike the runner batch path, no CREATE_BOX at-least-once exception is
+    // carved out here: that path answers a runner callback that already
+    // returned success, so a repeated callback is the only retry a lost
+    // handler write can get, while this path only fires on a transition the
+    // calling flow owns and awaited — nothing here depends on a repeated call
+    // to retry a handler, so the narrower gate just keeps duplicate runs out.
     if ((status === JobStatus.COMPLETED || status === JobStatus.FAILED) && previousStatus !== status) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
@@ -714,41 +720,33 @@ export class JobService implements OnModuleDestroy {
       }
     }
 
-    // A terminal callback dispatches once per transition. The one exception
-    // is a CREATE_BOX COMPLETED callback, which is delivered at-least-once:
-    // its Box effects (the recovery/STARTED write) are conditional writes, so
-    // a redelivery after they landed is a harmless no-op (the CTE whitelist
-    // rejects the already-STARTED row), while a redelivery after a failed
-    // effect write is the retry that un-sticks the box — swallowing it turned
-    // a transient recovery-write failure permanent (the job row was already
-    // COMPLETED, the box stayed ERROR with STARTED intent, sync skips ERROR
-    // rows, and stalled-job recovery only sees IN_PROGRESS jobs, so nothing
-    // ever retried the write).
-    //
-    // CREATE_BOX FAILED stays behind the gate like every other type: its
-    // handler's ERROR write is unconditional — desired state is its only
-    // guard — so a redelivery would overwrite a box that had since been
-    // recovered or re-created under another job. The cost is that a FAILED
-    // delivery whose handler threw is not retried, as for any gated type.
-    // Known pre-existing window inside that cost: if the handler's ERROR
-    // write itself failed (the dispatch is fire-and-forget, so a lost write
-    // is not retried here), the box stays CREATING until the fifteen-minute
-    // activity timeout lands the generic timeout ERROR — the runner's own
-    // failure semantics are lost. That durability gap is the #3319 review
-    // consensus and is tracked separately.
+    // A terminal callback dispatches once per transition. The exception is a
+    // CREATE_BOX terminal callback, COMPLETED or FAILED, which is delivered
+    // at-least-once: both handlers write their Box effects through conditional
+    // statements — completeCreateBox for the STARTED/recovery write,
+    // failCreateBox for the ERROR write — so a redelivery after they landed is
+    // a harmless no-op (the CTE guards reject a row that already moved to its
+    // terminal state, was recovered, was destroyed, or left the job's runner),
+    // while a redelivery after a failed effect write is the retry that
+    // un-sticks the box — swallowing it turned a transient write failure
+    // permanent (the job row was already terminal, the box stayed mid-create,
+    // and nothing retried the write until the fifteen-minute activity timeout
+    // landed a generic timeout ERROR that buried the runner's real failure
+    // reason).
     //
     // Design history: an earlier revision gated every type to stop two
     // CONCURRENT callbacks from double-dispatching. That concurrency concern
     // is covered by `previous`'s FOR UPDATE — racing callbacks serialize and
     // the loser re-reads the committed status — but the gate also swallowed
-    // the CREATE_BOX COMPLETED retry, so it was lifted for that case alone.
-    // Widen the at-least-once case only to a handler whose writes are
-    // conditional, and do not gate CREATE_BOX COMPLETED again.
+    // the CREATE_BOX retries, so it was lifted for that type once both of its
+    // terminal handlers became conditional writes. Widen the at-least-once
+    // case only to a handler whose writes are conditional, and do not gate
+    // CREATE_BOX terminal callbacks again.
     for (const [jobId, updatedJob] of updatedById) {
       const status = leadStatusById.get(jobId)
       if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
       const previousStatus = previousStatusById.get(jobId)
-      if (previousStatus === status && !(updatedJob.type === JobType.CREATE_BOX && status === JobStatus.COMPLETED)) {
+      if (previousStatus === status && updatedJob.type !== JobType.CREATE_BOX) {
         continue
       }
       const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})

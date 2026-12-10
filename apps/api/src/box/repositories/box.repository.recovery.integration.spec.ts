@@ -211,4 +211,81 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     await expect(repository.recoverFromReconciliationError(box.id)).resolves.toBeNull()
     expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
   })
+
+  describe('failCreateBox', () => {
+    function creatingBox(name: string, overrides: Partial<Box> = {}): Box {
+      const box = new Box('us', name)
+      box.organizationId = organizationId
+      box.osUser = 'boxlite'
+      box.state = BoxState.CREATING
+      box.desiredState = BoxDesiredState.STARTED
+      box.pending = true
+      box.runnerId = '00000000-0000-4000-8000-000000000001'
+      Object.assign(box, overrides)
+      return box
+    }
+
+    const failUpdate = {
+      state: BoxState.ERROR,
+      errorReason: 'image pull failed',
+      recoverable: true,
+      runnerReported: true,
+    }
+
+    it('fails a still-creating box of the job runner and reports the previous state', async () => {
+      const box = creatingBox('fail-hit')
+      await boxes.insert(box)
+
+      const failed = await repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000001', failUpdate)
+
+      expect(failed).toMatchObject({
+        id: box.id,
+        state: BoxState.ERROR,
+        pending: false,
+        errorReason: 'image pull failed',
+        recoverable: true,
+        runnerReported: true,
+      })
+      // The ERROR write stamps the box's last activity exactly as the
+      // optimistic update it replaced did.
+      expect(await dataSource.getRepository(BoxLastActivity).findOneBy({ boxId: box.id })).not.toBeNull()
+    })
+
+    // The guard pins the intended outcome: a row another writer already
+    // recovered to STARTED matches nothing and keeps its state, whatever the
+    // late FAILED delivery carries.
+    it('answers null without overwriting a box recovered to STARTED', async () => {
+      const box = creatingBox('fail-after-recovery', { state: BoxState.STARTED, pending: false, errorReason: null })
+      await boxes.insert(box)
+
+      await expect(
+        repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000001', failUpdate),
+      ).resolves.toBeNull()
+
+      const persisted = await boxes.findOneByOrFail({ id: box.id })
+      expect(persisted).toMatchObject({ state: BoxState.STARTED, pending: false, errorReason: null })
+    })
+
+    it('answers null and leaves the row creating when the job runner no longer owns the box', async () => {
+      const box = creatingBox('fail-runner-moved')
+      await boxes.insert(box)
+
+      await expect(
+        repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000002', failUpdate),
+      ).resolves.toBeNull()
+
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.CREATING, pending: true })
+    })
+
+    it('answers null when the desired state already moved off STARTED', async () => {
+      const box = creatingBox('fail-destroy-intent', { desiredState: BoxDesiredState.DESTROYED })
+      await boxes.insert(box)
+
+      await expect(
+        repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000001', failUpdate),
+      ).resolves.toBeNull()
+
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.CREATING, pending: true })
+    })
+  })
 })

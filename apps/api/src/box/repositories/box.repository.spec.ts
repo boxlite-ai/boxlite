@@ -12,6 +12,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { memoryMibOf } from '../utils/memory-allocation'
 
 // A chainable UPDATE query-builder stub whose terminal execute() is supplied
@@ -377,14 +378,7 @@ describe('BoxRepository.requestDestroy', () => {
     expect(sql).toContain('box_id IN (SELECT id FROM destroyed)')
     expect(sql).toContain('GREATEST(clock_timestamp()')
     expect(sql).toContain('RETURNING id, "runnerId", "updatedAt"')
-    expect(parameters).toEqual([
-      box.id,
-      updated.name,
-      BoxDesiredState.DESTROYED,
-      BoxState.STOPPED,
-      false,
-      true,
-    ])
+    expect(parameters).toEqual([box.id, updated.name, BoxDesiredState.DESTROYED, BoxState.STOPPED, false, true])
     expect(updated).toMatchObject({
       desiredState: BoxDesiredState.DESTROYED,
       pending: true,
@@ -598,6 +592,103 @@ describe('BoxRepository.completeCreateBox', () => {
         pending: true,
       }),
     )
+  })
+})
+
+describe('BoxRepository.failCreateBox', () => {
+  const failUpdateData = {
+    state: BoxState.ERROR,
+    errorReason: 'image pull failed',
+    recoverable: false,
+    runnerReported: true,
+  }
+
+  it('writes the FAILED verdict in one conditional statement and reports the previous state', async () => {
+    const { repo, query, manager, create, invalidate } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        createdAt: new Date('2026-12-04T00:00:00Z'),
+        updatedAt,
+        previousState: BoxState.CREATING,
+      },
+    ])
+
+    const box = await repo.failCreateBox('box123456789', 'runner-1', failUpdateData)
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH previous_box AS')
+    expect(query.mock.calls[0][0]).toContain('FOR UPDATE')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box).toMatchObject({ id: 'box123456789', state: BoxState.ERROR, pending: false, updatedAt })
+    expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.CREATING, pending: true }))
+    expect(invalidate).toHaveBeenCalledTimes(1)
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(
+      box,
+      expect.objectContaining({ state: BoxState.CREATING }),
+    )
+  })
+
+  // A row that already moved to its terminal state — completed, recovered,
+  // destroyed, or failed by another delivery — matches nothing and answers
+  // null instead of being overwritten: that null is what makes a redelivered
+  // FAILED callback a harmless no-op.
+  it('answers null and touches nothing when the guard matches no row', async () => {
+    const { repo, query, create, invalidate, emit } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+
+    await expect(repo.failCreateBox('box123456789', 'runner-1', failUpdateData)).resolves.toBeNull()
+
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(create).not.toHaveBeenCalled()
+    expect(invalidate).not.toHaveBeenCalled()
+    expect(emit).not.toHaveBeenCalled()
+  })
+
+  // The guard pins the intended outcome, not the state the caller read: the
+  // job's own runner, the still-creating whitelist, the desired state, and the
+  // pending flag are what keep a box that moved on — to another runner or
+  // another state — out of the statement's reach.
+  it('guards the statement on the job runner, the create whitelist, and the desired state', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+
+    await repo.failCreateBox('box123456789', 'runner-1', failUpdateData)
+
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.where).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'box123456789',
+        runnerId: 'runner-1',
+        desiredState: BoxDesiredState.STARTED,
+        pending: true,
+      }),
+    )
+    expect(qb.andWhere).toHaveBeenCalledWith('state IN (:...states)', {
+      states: [BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING],
+    })
+  })
+
+  // Every Box write rides the DB-monotonic clock: an unstamped ERROR write
+  // would regress updatedAt below the last committed stamp, and the
+  // exec-snapshot guard would then reject the next legitimate write-through.
+  it('stamps the write with the DB-monotonic clock and settles the pending flag', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+
+    await repo.failCreateBox('box123456789', 'runner-1', failUpdateData)
+
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    const set = qb.set.mock.calls[0][0] as Record<string, unknown>
+    expect(set).toMatchObject({ ...failUpdateData, pending: false })
+    expect(typeof set.updatedAt).toBe('function')
+    expect((set.updatedAt as () => string)()).toBe(BOX_MONOTONIC_UPDATED_AT_SQL)
   })
 })
 

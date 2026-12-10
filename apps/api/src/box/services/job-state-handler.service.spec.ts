@@ -112,6 +112,7 @@ describe('JobStateHandlerService failed pulls', () => {
     const boxRepository = {
       findOne: jest.fn().mockResolvedValue({ ...BOX }),
       update: jest.fn().mockResolvedValue(undefined),
+      failCreateBox: jest.fn().mockResolvedValue({ ...BOX }),
     } as any
     const imagePullFailureService = {
       reasonFor: jest.fn(async (_box: unknown, reason: string) => `explained: ${reason}`),
@@ -151,6 +152,35 @@ describe('JobStateHandlerService failed pulls', () => {
       expect.objectContaining({ id: BOX.id, image: BOX.image }),
       'failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown',
     )
+  })
+
+  // The cold read above only feeds reasonFor; the CREATE_BOX failure lands
+  // through the conditional-atomic failCreateBox, so a box that moved on
+  // between the read and the write answers null and is left alone instead of
+  // raising a conflict no redelivery can retry past.
+  it('writes a failed CREATE_BOX through the conditional-atomic failCreateBox', async () => {
+    const h = makeService()
+
+    await h.service.handleJobCompletion(failed(JobType.CREATE_BOX))
+
+    expect(h.boxRepository.failCreateBox).toHaveBeenCalledWith(
+      BOX.id,
+      'runner-1',
+      expect.objectContaining({
+        state: BoxState.ERROR,
+        errorReason: 'explained: failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown',
+        recoverable: expect.any(Boolean),
+        runnerReported: expect.any(Boolean),
+      }),
+    )
+    expect(h.boxRepository.update).not.toHaveBeenCalled()
+  })
+
+  it('writes a failed START_BOX through the optimistic update', async () => {
+    const h = makeService()
+
+    await h.service.handleJobCompletion(failed(JobType.START_BOX))
+
     expect(h.boxRepository.update).toHaveBeenCalledWith(
       BOX.id,
       expect.objectContaining({
@@ -159,6 +189,7 @@ describe('JobStateHandlerService failed pulls', () => {
         }),
       }),
     )
+    expect(h.boxRepository.failCreateBox).not.toHaveBeenCalled()
   })
 
   it('invalidates the organization catalog for an image-related CREATE_BOX failure', async () => {
@@ -216,6 +247,7 @@ describe('JobStateHandlerService CREATE_BOX state-change lock', () => {
     const boxRepository = {
       findOne: jest.fn().mockResolvedValue(box),
       update: jest.fn().mockResolvedValue(undefined),
+      failCreateBox: jest.fn().mockResolvedValue({ id: 'box-1', organizationId: 'org-1' }),
       completeCreateBox,
     } as any
     const redisLockProvider = { unlock: jest.fn().mockResolvedValue(undefined) } as any
@@ -257,7 +289,7 @@ describe('JobStateHandlerService CREATE_BOX state-change lock', () => {
 
     await h.service.handleJobCompletion(create(JobStatus.FAILED, 'create failed'))
 
-    expect(h.boxRepository.update).toHaveBeenCalledTimes(1)
+    expect(h.boxRepository.failCreateBox).toHaveBeenCalledTimes(1)
     expect(h.redisLockProvider.unlock).toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
   })
 
@@ -303,6 +335,7 @@ describe('JobStateHandlerService CREATE_BOX state-change lock', () => {
     await h.service.handleJobCompletion(create(JobStatus.FAILED, 'create failed'))
 
     expect(h.boxRepository.update).not.toHaveBeenCalled()
+    expect(h.boxRepository.failCreateBox).not.toHaveBeenCalled()
     expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
   })
 
@@ -324,7 +357,7 @@ describe('JobStateHandlerService CREATE_BOX state-change lock', () => {
 
     await h.service.handleJobCompletion(create(JobStatus.FAILED, 'create failed'))
 
-    expect(h.boxRepository.update).toHaveBeenCalledTimes(1)
+    expect(h.boxRepository.failCreateBox).toHaveBeenCalledTimes(1)
     expect(h.redisLockProvider.unlock).toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
   })
 })

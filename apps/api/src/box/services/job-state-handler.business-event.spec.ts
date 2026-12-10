@@ -24,14 +24,15 @@ describe('JobStateHandlerService business events', () => {
   }
   function makeService(
     desiredState: BoxDesiredState,
-    update = jest.fn().mockResolvedValue(undefined),
+    failCreateBox?: jest.Mock,
     organizationId = 'org-1',
     completeCreateBox?: jest.Mock,
   ) {
     const box = { id: 'box-1', organizationId, desiredState }
     const boxRepository = {
       findOne: jest.fn().mockResolvedValue(box),
-      update,
+      update: jest.fn().mockResolvedValue(undefined),
+      failCreateBox: failCreateBox ?? jest.fn().mockResolvedValue(box),
       completeCreateBox: completeCreateBox ?? jest.fn().mockResolvedValue(box),
     } as any
     const redisLockProvider = { unlock: jest.fn().mockResolvedValue(undefined) } as any
@@ -80,8 +81,8 @@ describe('JobStateHandlerService business events', () => {
   // The failure copy persists whose words the reason carries: the runner's
   // own claim travels verbatim, marker included, for the cold path to gate on.
   it('records the runner claim and marker when a failed CREATE_BOX job is copied to the row', async () => {
-    const update = jest.fn().mockResolvedValue(undefined)
-    const service = makeService(BoxDesiredState.STARTED, update)
+    const failCreateBox = jest.fn()
+    const service = makeService(BoxDesiredState.STARTED, failCreateBox)
 
     await service.handleJobCompletion(
       job(
@@ -91,11 +92,10 @@ describe('JobStateHandlerService business events', () => {
       ),
     )
 
-    expect(update).toHaveBeenCalledWith(
+    expect(failCreateBox).toHaveBeenCalledWith(
       'box-1',
-      expect.objectContaining({
-        updateData: expect.objectContaining({ state: BoxState.ERROR, recoverable: true, runnerReported: true }),
-      }),
+      'runner-1',
+      expect.objectContaining({ state: BoxState.ERROR, recoverable: true, runnerReported: true }),
     )
   })
 

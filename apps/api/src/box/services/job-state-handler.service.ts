@@ -182,7 +182,18 @@ export class JobStateHandlerService {
         // plane — only the latter ever recovers.
         runnerReported,
       }
-      await this.updateCreateBoxJob(boxId, updateData, box)
+      // The findOne above only feeds reasonFor; the write itself is the
+      // conditional-atomic failCreateBox, so a box that moved on (recovered,
+      // destroyed, transferred, or already failed by another delivery) answers
+      // null and is left untouched instead of raising a conflict a redelivery
+      // could never retry past.
+      const failedBox = await this.failCreateBoxJob(boxId, job.runnerId, updateData)
+      if (!failedBox) {
+        this.logger.warn(
+          `CREATE_BOX job ${job.id} failure write matched no creating box row for ${boxId} — the box already moved on`,
+        )
+        return false
+      }
       applied = true
       if (this.imagePullFailureService.isImageRelatedFailure(box, job.errorMessage)) {
         this.imageResolver?.invalidateOrganization(box.organizationId)
@@ -206,8 +217,8 @@ export class JobStateHandlerService {
   }
 
   @WithInstrumentation('box.create_job_completion_update')
-  private async updateCreateBoxJob(boxId: string, updateData: Partial<Box>, box: Box): Promise<void> {
-    await this.boxRepository.update(boxId, { updateData, entity: box })
+  private async failCreateBoxJob(boxId: string, runnerId: string, updateData: Partial<Box>): Promise<Box | null> {
+    return this.boxRepository.failCreateBox(boxId, runnerId, updateData)
   }
 
   @WithInstrumentation('box.create_job_completion_update')

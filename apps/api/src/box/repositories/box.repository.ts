@@ -1129,6 +1129,68 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const box = this.manager.create(Box, returned)
     const previousBox = this.manager.create(Box, { ...returned, state: previousState, pending: true })
     this.emitUpdateEvents(box, previousBox)
+    // Fire-and-forget: the terminal write must not wait on the Redis sweep — a stale lookup entry self-heals within the cache's 10s TTL, and callers needing strict ordering use invalidateAndWait.
+    this.invalidateLookupCacheOnUpdate(box, previousBox)
+    await this.afterBoxWrite(box, previousBox)
+    return box
+  }
+
+  /**
+   * Writes a CREATE_BOX job's FAILED verdict onto its box in one guarded,
+   * atomic statement — the failure-side twin of completeCreateBox.
+   *
+   * The guard pins the intended outcome, not the state the caller last read:
+   * only a row still creating (UNKNOWN, CREATING or STARTING, pending, desired
+   * STARTED) on the failing job's own runner matches. A box an earlier or
+   * racing delivery already completed or failed, recovered, destroyed, or
+   * moved to another runner matches nothing and answers null instead of being
+   * overwritten, so redeliveries are idempotent no-ops. Callers must treat
+   * null as "the row moved on" and drop the delivery, like completeCreateBox's.
+   *
+   * The previous_box CTE is also the concurrency gate: two deliveries targeting
+   * the same row serialize on its FOR UPDATE, and the loser re-evaluates the
+   * guard against the committed row.
+   */
+  async failCreateBox(boxId: string, runnerId: string, updateData: Partial<Box>): Promise<Box | null> {
+    const update = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      // Stamp the write with the same DB-monotonic clock as every other Box
+      // write (see completeCreateBox): the ERROR transition must not regress
+      // the row's updatedAt below the last committed stamp, or the
+      // exec-snapshot guard would reject the next legitimate write-through.
+      // pending:false matches the entity invariant the old optimistic write
+      // applied for an ERROR row (enforceInvariants).
+      .set({ ...updateData, pending: false, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+      .where({ id: boxId, runnerId, desiredState: BoxDesiredState.STARTED, pending: true })
+      .andWhere('state IN (:...states)', {
+        states: [BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING],
+      })
+      .andWhere('EXISTS (SELECT 1 FROM previous_box WHERE previous_box.id = "box"."id")')
+      .returning('*')
+    const [updateStatement, parameters] = update.getQueryAndParameters()
+    const previousIdParameter = parameters.length + 1
+    const rows: Array<Partial<Box> & { previousState: BoxState }> = await this.manager.query(
+      `WITH previous_box AS (
+         SELECT id, state FROM box WHERE id = $${previousIdParameter} FOR UPDATE
+       ), updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT updated_box.*, previous_box.state AS "previousState"
+       FROM updated_box JOIN previous_box ON previous_box.id = updated_box.id`,
+      [...parameters, boxId],
+    )
+    if (rows.length === 0) return null
+
+    const { previousState, ...row } = rows[0]
+    const returned = this.mapRenamedReturningColumns(row)
+    const box = this.manager.create(Box, returned)
+    const previousBox = this.manager.create(Box, { ...returned, state: previousState, pending: true })
+    this.emitUpdateEvents(box, previousBox)
+    // Fire-and-forget: the terminal write must not wait on the Redis sweep — a stale lookup entry self-heals within the cache's 10s TTL, and callers needing strict ordering use invalidateAndWait.
     this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)
     return box
