@@ -197,7 +197,7 @@ export class BoxCreationQuotaService {
   async reserveExisting(organizationId: string, boxId: string, limit: number): Promise<void> {
     let admission = await this.acquire(organizationId, boxId, limit)
     if (admission[0] === -1) {
-      let repairedHere = true
+      let repairedHere: boolean
       try {
         repairedHere = await this.initializeBounded(organizationId)
       } catch (error) {

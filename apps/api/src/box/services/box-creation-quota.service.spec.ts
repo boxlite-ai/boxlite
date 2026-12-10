@@ -128,7 +128,6 @@ describe('BoxCreationQuotaService', () => {
         .mockResolvedValueOnce([-1, 0]) // initial acquire, quota not ready
         .mockResolvedValueOnce([-1, 0]) // poll 1, sibling repair still in flight
         .mockResolvedValueOnce([1, 1]) // poll 2, the sibling's repair committed
-      const persist = jest.fn().mockResolvedValue(undefined)
 
       const running = service.reserveExisting(organizationId, 'box-1', 10)
       await jest.advanceTimersByTimeAsync(600)

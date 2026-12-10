@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { DataSource, QueryRunner } from 'typeorm'
+import { DataSource } from 'typeorm'
 import { AddJobDirectDispatching1796750000000 } from './1796750000000-add-job-direct-dispatching-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
