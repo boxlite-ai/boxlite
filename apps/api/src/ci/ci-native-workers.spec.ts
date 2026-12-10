@@ -956,6 +956,9 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       await expect(workers.job(randomUUID(), 'Owner/repo', 1100)).rejects.toBeInstanceOf(NotFoundException)
       await expect(workers.job(org, 'owner/repo', 909090)).rejects.toBeInstanceOf(NotFoundException)
       expect((await workers.list(randomUUID(), 1, 25)).items).toEqual([])
+      // Another job in the same run is still queued after its sibling has established the repository name.
+      await host.accept(deliver('queued', '', 0, 1000, 'repo', 2200))
+      expect(await workers.job(org, 'owner/repo', 2200)).toMatchObject({ status: 'queued', runId: 1000, boxId: null })
       await host.accept(deliver('completed', second.config.name, 72, 1000, 'repo', 2101))
       expect((await workers.list(org, 1, 25)).items.find((item) => item.id === second.box.box_id)?.jobId).toBeNull()
     },
