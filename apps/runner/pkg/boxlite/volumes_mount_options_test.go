@@ -671,6 +671,62 @@ func TestRecoveryPreflightObjectStorageVolumes(t *testing.T) {
 	})
 }
 
+// The recovery preflight validates every volume through the shared shape pass
+// before any mount work: a bad trailing volume must not cost earlier volumes
+// backend mounts, matching getVolumeMounts' validate-then-mount posture and
+// keeping a rejected recovery from costing the old Box anything.
+func TestRecoveryPreflightRejectsABadVolumeBeforeAnyMounting(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	useVolumeMountBasePath(t, base)
+
+	t.Run("object storage backend", func(t *testing.T) {
+		c := filestoreTestClient(t)
+		installFakeMountpoint(t, 1 /* not mounted */)
+		mountCommands := 0
+		c.testMountRunner = func(*exec.Cmd) error {
+			mountCommands++
+			return nil
+		}
+		c.testProbeRunner = func(context.Context, string) (bool, error) { return true, nil }
+		if err := os.MkdirAll(filepath.Join(base, volumeMountPrefix+"vol-1"), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		err := c.preflightRecoveryVolumes(ctx, []dto.VolumeDTO{
+			{VolumeId: "vol-1", MountPath: "/data"},
+			{VolumeId: "../escape", MountPath: "/data"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid volume id") {
+			t.Fatalf("preflight error = %v, want an invalid volume id error", err)
+		}
+		if mountCommands != 0 {
+			t.Fatalf("fuse mount commands ran %d times; a bad trailing volume must not mount earlier volumes", mountCommands)
+		}
+	})
+
+	t.Run("filestore backend", func(t *testing.T) {
+		c := filestoreTestClient(t)
+		fake := installFakeFilestoreMounts(t, c)
+		ref := &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}
+		invalidSubpath := "/absolute"
+
+		err := c.preflightRecoveryVolumes(ctx, []dto.VolumeDTO{
+			{VolumeId: "vol-1", MountPath: "/data", Filestore: ref},
+			{VolumeId: "vol-2", MountPath: "/data", Subpath: &invalidSubpath, Filestore: ref},
+		})
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_INVALID") {
+			t.Fatalf("preflight error = %v, want VOLUME_SUBPATH_INVALID", err)
+		}
+		if fake.mounts.Load() != 0 {
+			t.Fatalf("filestore mount command ran %d times; a bad trailing volume must not mount earlier volumes", fake.mounts.Load())
+		}
+		if _, err := os.Stat(filepath.Join(base, filestoreMountPrefix+"ml-scratch")); !os.IsNotExist(err) {
+			t.Fatalf("backend root existed after the rejection (stat err: %v)", err)
+		}
+	})
+}
+
 // An identifier that Create refuses at mount time (SafePathElement) must be
 // refused by the shared shape pass before recovery destroys the old Box. The
 // client here has no runtime: a request that got past the preflight would

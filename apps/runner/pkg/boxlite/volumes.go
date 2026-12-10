@@ -412,15 +412,25 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 }
 
 // preflightRecoveryVolumes checks deterministic mount failures before a
-// recovery destroys the old Box. It may establish shared backend mounts, which
-// live outside the mounted volume, but it never writes volume data or records.
+// recovery destroys the old Box. Every volume passes the shared shape
+// validation — getVolumeMounts' side-effect-free pass — before any mount work
+// begins, so a malformed trailing volume leaves no backend mounts at all. The
+// mount pass may establish shared backend mounts, which live outside the
+// mounted volume, but it never writes volume data or records.
 func (c *Client) preflightRecoveryVolumes(ctx context.Context, volumes []dto.VolumeDTO) error {
+	// Validate syntax for every volume before mounting any backend: a bad
+	// trailing volume must not leave backend mounts from earlier volumes in
+	// the same recovery. Normalize first because one trailing slash was
+	// accepted by the original join and must keep restarting.
 	for i, vol := range volumes {
 		vol.Subpath = normalizeLegacySubPath(vol.Subpath)
 		volumes[i] = vol
 		if err := validateVolumeDTOShape(vol); err != nil {
 			return err
 		}
+	}
+
+	for _, vol := range volumes {
 		// The validated copy is what reaches every path below — the same
 		// posture the create-path sinks enforce: recovery derives mount paths
 		// from the id only after SafePathElement accepted it.
