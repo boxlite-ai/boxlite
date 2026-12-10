@@ -541,7 +541,7 @@ describe('BoxRepository.completeCreateBox', () => {
       },
     ])
 
-    const box = await repo.completeCreateBox('box123456789', { state: BoxState.STARTED, errorReason: null })
+    const box = await repo.completeCreateBox('box123456789', 'runner-1', { state: BoxState.STARTED, errorReason: null })
 
     expect(manager.transaction).not.toHaveBeenCalled()
     expect(query).toHaveBeenCalledTimes(1)
@@ -576,7 +576,7 @@ describe('BoxRepository.completeCreateBox', () => {
       },
     ])
 
-    const box = await repo.completeCreateBox('box123456789', { state: BoxState.STARTED, errorReason: null })
+    const box = await repo.completeCreateBox('box123456789', 'runner-1', { state: BoxState.STARTED, errorReason: null })
 
     expect(box).toMatchObject({ appId: 'app-1', environmentId: 'env-1', memoryMib: 1536 })
     // A 1.5 GiB box must not read as its rounded mem GiB through the DTOs.
@@ -591,6 +591,33 @@ describe('BoxRepository.completeCreateBox', () => {
         state: BoxState.CREATING,
         pending: true,
       }),
+    )
+  })
+
+  // CREATE_BOX never writes STARTING — only START_BOX does — so the completion
+  // whitelist must not reach a STARTING row, and the verdict belongs to the
+  // job's own runner. An unfinished job on that runner means another lifecycle
+  // operation owns the row and its effects must not be overwritten.
+  it('guards completion on the job runner, the narrowed create whitelist, and no incomplete job', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+
+    await repo.completeCreateBox('box123456789', 'runner-1', { state: BoxState.STARTED, errorReason: null })
+
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.where).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'box123456789',
+        runnerId: 'runner-1',
+        desiredState: BoxDesiredState.STARTED,
+        pending: true,
+      }),
+    )
+    expect(qb.andWhere).toHaveBeenCalledWith('state IN (:...states)', {
+      states: [BoxState.UNKNOWN, BoxState.CREATING],
+    })
+    expect(qb.andWhere).toHaveBeenCalledWith(
+      `NOT EXISTS (SELECT 1 FROM job active WHERE active."resourceType" = 'BOX' AND active."resourceId" = "box"."id"::text AND active."runnerId" = "box"."runnerId"::text AND active."completedAt" IS NULL)`,
     )
   })
 })
@@ -652,9 +679,10 @@ describe('BoxRepository.failCreateBox', () => {
   })
 
   // The guard pins the intended outcome, not the state the caller read: the
-  // job's own runner, the still-creating whitelist, the desired state, and the
-  // pending flag are what keep a box that moved on — to another runner or
-  // another state — out of the statement's reach.
+  // job's own runner, the still-creating whitelist (CREATE_BOX never writes
+  // STARTING — only START_BOX does), the desired state, and the pending flag
+  // are what keep a box that moved on — to another runner or another state —
+  // out of the statement's reach.
   it('guards the statement on the job runner, the create whitelist, and the desired state', async () => {
     const { repo, entityManager, query } = makeRepository(jest.fn())
     query.mockResolvedValue([])
@@ -671,8 +699,23 @@ describe('BoxRepository.failCreateBox', () => {
       }),
     )
     expect(qb.andWhere).toHaveBeenCalledWith('state IN (:...states)', {
-      states: [BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING],
+      states: [BoxState.UNKNOWN, BoxState.CREATING],
     })
+  })
+
+  // An unfinished job on the box's runner means another lifecycle operation
+  // owns the row: the FAILED verdict must not overwrite its effects, so the
+  // fence is what turns this delivery into a no-op instead of a clobber.
+  it('refuses the verdict while an incomplete job remains on the box runner', async () => {
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+
+    await repo.failCreateBox('box123456789', 'runner-1', failUpdateData)
+
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    expect(qb.andWhere).toHaveBeenCalledWith(
+      `NOT EXISTS (SELECT 1 FROM job active WHERE active."resourceType" = 'BOX' AND active."resourceId" = "box"."id"::text AND active."runnerId" = "box"."runnerId"::text AND active."completedAt" IS NULL)`,
+    )
   })
 
   // Every Box write rides the DB-monotonic clock: an unstamped ERROR write

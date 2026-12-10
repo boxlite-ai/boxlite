@@ -9,6 +9,7 @@ import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
+import { Job } from '../entities/job.entity'
 import { BoxActivityService } from './box-activity.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxState } from '../enums/box-state.enum'
@@ -48,7 +49,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema: schemaName,
-      entities: [Box, BoxLastActivity, BoxMigration],
+      entities: [Box, BoxLastActivity, BoxMigration, Job],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,
@@ -154,7 +155,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     const repository = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
       { get: () => true } as any,
     )
 
@@ -171,16 +172,20 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
   it('completes CREATE with the previous state and no separate repository read', async () => {
     const target = box('complete-create')
     target.pending = true
+    target.runnerId = '00000000-0000-4000-8000-000000000001'
     await boxes.insert(target)
     const eventEmitter = { emit: jest.fn() }
     const repository = new BoxRepository(
       dataSource,
       eventEmitter as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
       { get: () => true } as any,
     )
 
-    const updated = await repository.completeCreateBox(target.id, { state: BoxState.STARTED, errorReason: null })
+    const updated = await repository.completeCreateBox(target.id, '00000000-0000-4000-8000-000000000001', {
+      state: BoxState.STARTED,
+      errorReason: null,
+    })
 
     expect(updated).toMatchObject({ state: BoxState.STARTED, pending: false })
     expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STARTED)
@@ -197,6 +202,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
   it('maps the renamed columns of the completed CREATE row onto the returned entity', async () => {
     const target = box('complete-create-columns')
     target.pending = true
+    target.runnerId = '00000000-0000-4000-8000-000000000001'
     target.mem = 2
     target.memoryMib = 1536
     target.appId = 'app-1'
@@ -205,11 +211,14 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     const repository = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
       { get: () => true } as any,
     )
 
-    const updated = await repository.completeCreateBox(target.id, { state: BoxState.STARTED, errorReason: null })
+    const updated = await repository.completeCreateBox(target.id, '00000000-0000-4000-8000-000000000001', {
+      state: BoxState.STARTED,
+      errorReason: null,
+    })
 
     expect(updated).toMatchObject({ appId: 'app-1', environmentId: 'env-1', memoryMib: 1536 })
     expect((await boxes.findOneByOrFail({ id: target.id })).memoryMib).toBe(1536)
@@ -224,18 +233,19 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
   ])('returns null without touching the row or its activity for %s', async (_label, bend) => {
     const target = box('ineligible-create')
     target.pending = true
+    target.runnerId = '00000000-0000-4000-8000-000000000001'
     bend(target)
     await boxes.insert(target)
     const eventEmitter = { emit: jest.fn() }
     const repository = new BoxRepository(
       dataSource,
       eventEmitter as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
       { get: () => true } as any,
     )
 
     await expect(
-      repository.completeCreateBox(target.id, { state: BoxState.STARTED, errorReason: null }),
+      repository.completeCreateBox(target.id, '00000000-0000-4000-8000-000000000001', { state: BoxState.STARTED, errorReason: null }),
     ).resolves.toBeNull()
 
     const row = await boxes.findOneByOrFail({ id: target.id })
@@ -254,7 +264,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     const repository = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
       { get: () => true } as any,
     )
     // The concurrent write moved the row after the entity was read; its
@@ -285,7 +295,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     const repository = new BoxRepository(
       dataSource,
       eventEmitter as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
       { get: () => true } as any,
     )
 
@@ -323,7 +333,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     const repository = new BoxRepository(
       dataSource,
       eventEmitter as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
       { get: () => true } as any,
     )
 

@@ -185,6 +185,7 @@ describe('JobStateHandlerService business events', () => {
     const boxRepository = (service as any).boxRepository
     expect(boxRepository.completeCreateBox).toHaveBeenCalledWith(
       'box-1',
+      'runner-1',
       expect.objectContaining({ state: 'started', errorReason: null }),
     )
     expect(boxRepository.findOne).not.toHaveBeenCalled()
@@ -202,6 +203,7 @@ describe('JobStateHandlerService business events', () => {
 
     expect(completeCreateBox).toHaveBeenCalledWith(
       'box-1',
+      'runner-1',
       expect.objectContaining({ state: 'started', errorReason: null, daemonVersion: '2.4.1' }),
     )
   })

@@ -9,9 +9,12 @@ import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
+import { Job } from '../entities/job.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { JobType } from '../enums/job-type.enum'
+import { ResourceType } from '../enums/resource-type.enum'
 import { BoxRepository } from './box.repository'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -32,6 +35,7 @@ function erroredBox(name: string, overrides: Partial<Box> = {}): Box {
 describeIfDatabase('BoxRepository create recovery (integration, real Postgres)', () => {
   let dataSource: DataSource
   let boxes: Repository<Box>
+  let jobs: Repository<Job>
   let repository: BoxRepository
   let ownsSchema = false
 
@@ -44,7 +48,7 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema: schemaName,
-      entities: [Box, BoxLastActivity],
+      entities: [Box, BoxLastActivity, Job],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,
@@ -60,6 +64,7 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     ownsSchema = true
     await dataSource.synchronize()
     boxes = dataSource.getRepository(Box)
+    jobs = dataSource.getRepository(Job)
     repository = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as any,
@@ -86,8 +91,25 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
 
   beforeEach(async () => {
     await dataSource.query(`DELETE FROM "${schemaName}"."box_last_activity"`)
+    await dataSource.query(`DELETE FROM "${schemaName}"."job"`)
     await dataSource.query(`DELETE FROM "${schemaName}"."box"`)
   })
+
+  function creatingBox(name: string, overrides: Partial<Box> = {}): Box {
+    const box = new Box('us', name)
+    box.organizationId = organizationId
+    box.osUser = 'boxlite'
+    box.state = BoxState.CREATING
+    box.desiredState = BoxDesiredState.STARTED
+    box.pending = true
+    box.runnerId = '00000000-0000-4000-8000-000000000001'
+    Object.assign(box, overrides)
+    return box
+  }
+
+  function openCreateBoxJob(boxId: string, runnerId: string): Job {
+    return new Job({ type: JobType.CREATE_BOX, runnerId, resourceType: ResourceType.BOX, resourceId: boxId })
+  }
 
   it('recovers a create-timeout ERROR box in the guarded statement and opens its activity', async () => {
     const box = erroredBox('timeout', {
@@ -213,18 +235,6 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
   })
 
   describe('failCreateBox', () => {
-    function creatingBox(name: string, overrides: Partial<Box> = {}): Box {
-      const box = new Box('us', name)
-      box.organizationId = organizationId
-      box.osUser = 'boxlite'
-      box.state = BoxState.CREATING
-      box.desiredState = BoxDesiredState.STARTED
-      box.pending = true
-      box.runnerId = '00000000-0000-4000-8000-000000000001'
-      Object.assign(box, overrides)
-      return box
-    }
-
     const failUpdate = {
       state: BoxState.ERROR,
       errorReason: 'image pull failed',
@@ -283,6 +293,102 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
 
       await expect(
         repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000001', failUpdate),
+      ).resolves.toBeNull()
+
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.CREATING, pending: true })
+    })
+
+    // STARTING belongs to START_BOX, never to a CREATE_BOX verdict: a row a
+    // start operation moved to STARTING matches nothing and stays untouched.
+    it('answers null for a row already moved to STARTING by a start operation', async () => {
+      const box = creatingBox('fail-starting', { state: BoxState.STARTING })
+      await boxes.insert(box)
+
+      await expect(
+        repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000001', failUpdate),
+      ).resolves.toBeNull()
+
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.STARTING, pending: true })
+    })
+
+    // An unfinished job on the box's runner means another lifecycle operation
+    // owns the row: the fence turns this delivery into a no-op instead of a
+    // clobber.
+    it('answers null while an incomplete job remains on the box runner', async () => {
+      const box = creatingBox('fail-open-job')
+      await boxes.insert(box)
+      await jobs.insert(openCreateBoxJob(box.id, '00000000-0000-4000-8000-000000000001'))
+
+      await expect(
+        repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000001', failUpdate),
+      ).resolves.toBeNull()
+
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.CREATING, pending: true })
+    })
+
+    // The fence is scoped to the box's own runner: unfinished work on another
+    // runner does not hold the row.
+    it('fails the box when the only incomplete job belongs to another runner', async () => {
+      const box = creatingBox('fail-other-runner-job')
+      await boxes.insert(box)
+      await jobs.insert(openCreateBoxJob(box.id, '00000000-0000-4000-8000-000000000002'))
+
+      const failed = await repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000001', failUpdate)
+
+      expect(failed).toMatchObject({ id: box.id, state: BoxState.ERROR, pending: false })
+    })
+
+    // Once the blocking job reached its terminal state, the same verdict goes
+    // through: the fence only holds while the row's runner still has
+    // unfinished work.
+    it('answers once the blocking job reached its terminal state', async () => {
+      const box = creatingBox('fail-settled-job')
+      await boxes.insert(box)
+      const job = openCreateBoxJob(box.id, '00000000-0000-4000-8000-000000000001')
+      await jobs.insert(job)
+      await jobs.update({ id: job.id }, { completedAt: new Date() })
+
+      const failed = await repository.failCreateBox(box.id, '00000000-0000-4000-8000-000000000001', failUpdate)
+
+      expect(failed).toMatchObject({ id: box.id, state: BoxState.ERROR, pending: false })
+    })
+  })
+
+  describe('completeCreateBox', () => {
+    const completeUpdate = { state: BoxState.STARTED, errorReason: null }
+
+    it('completes a still-creating box of the job runner and opens its activity', async () => {
+      const box = creatingBox('complete-hit')
+      await boxes.insert(box)
+
+      const completed = await repository.completeCreateBox(
+        box.id,
+        '00000000-0000-4000-8000-000000000001',
+        completeUpdate,
+      )
+
+      expect(completed).toMatchObject({ id: box.id, state: BoxState.STARTED, pending: false })
+      expect(await dataSource.getRepository(BoxLastActivity).findOneBy({ boxId: box.id })).not.toBeNull()
+    })
+
+    it('answers null for a row already moved to STARTING by a start operation', async () => {
+      const box = creatingBox('complete-starting', { state: BoxState.STARTING })
+      await boxes.insert(box)
+
+      await expect(
+        repository.completeCreateBox(box.id, '00000000-0000-4000-8000-000000000001', completeUpdate),
+      ).resolves.toBeNull()
+
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.STARTING, pending: true })
+    })
+
+    it('answers null while an incomplete job remains on the box runner', async () => {
+      const box = creatingBox('complete-open-job')
+      await boxes.insert(box)
+      await jobs.insert(openCreateBoxJob(box.id, '00000000-0000-4000-8000-000000000001'))
+
+      await expect(
+        repository.completeCreateBox(box.id, '00000000-0000-4000-8000-000000000001', completeUpdate),
       ).resolves.toBeNull()
 
       expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.CREATING, pending: true })

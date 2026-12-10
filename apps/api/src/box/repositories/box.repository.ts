@@ -1087,7 +1087,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     return (claimed.raw as Array<{ boxId: string }>).length
   }
 
-  async completeCreateBox(boxId: string, updateData: Partial<Box>): Promise<Box | null> {
+  async completeCreateBox(boxId: string, runnerId: string, updateData: Partial<Box>): Promise<Box | null> {
     const update = this.manager
       .createQueryBuilder()
       .update(Box)
@@ -1096,10 +1096,20 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       // the last committed stamp, or the exec-snapshot guard would reject the
       // next legitimate write-through. The activity CTE inherits this value.
       .set({ ...updateData, pending: false, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
-      .where({ id: boxId, desiredState: BoxDesiredState.STARTED, pending: true })
+      .where({ id: boxId, runnerId, desiredState: BoxDesiredState.STARTED, pending: true })
+      // CREATE_BOX never writes STARTING — only START_BOX does — so STARTING
+      // is a state some other operation owns and must stay out of the
+      // completion whitelist.
       .andWhere('state IN (:...states)', {
-        states: [BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING],
+        states: [BoxState.UNKNOWN, BoxState.CREATING],
       })
+      // A still-incomplete job on this box's runner means another lifecycle
+      // operation owns the row; the verdict must not overwrite its effects.
+      // IDX_UNIQUE_INCOMPLETE_JOB indexes exactly this (resourceType,
+      // resourceId, runnerId) WHERE "completedAt" IS NULL predicate.
+      .andWhere(
+        `NOT EXISTS (SELECT 1 FROM job active WHERE active."resourceType" = 'BOX' AND active."resourceId" = "box"."id"::text AND active."runnerId" = "box"."runnerId"::text AND active."completedAt" IS NULL)`,
+      )
       .andWhere('EXISTS (SELECT 1 FROM previous_box WHERE previous_box.id = "box"."id")')
       .returning('*')
     const [updateStatement, parameters] = update.getQueryAndParameters()
@@ -1140,12 +1150,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * atomic statement — the failure-side twin of completeCreateBox.
    *
    * The guard pins the intended outcome, not the state the caller last read:
-   * only a row still creating (UNKNOWN, CREATING or STARTING, pending, desired
-   * STARTED) on the failing job's own runner matches. A box an earlier or
-   * racing delivery already completed or failed, recovered, destroyed, or
-   * moved to another runner matches nothing and answers null instead of being
-   * overwritten, so redeliveries are idempotent no-ops. Callers must treat
-   * null as "the row moved on" and drop the delivery, like completeCreateBox's.
+   * only a row still creating (UNKNOWN or CREATING — CREATE_BOX never writes
+   * STARTING — pending, desired STARTED) on the failing job's own runner, and
+   * with no still-incomplete job left on that runner, matches. A box an
+   * earlier or racing delivery already completed or failed, recovered,
+   * destroyed, or moved to another runner matches nothing and answers null
+   * instead of being overwritten, so redeliveries are idempotent no-ops.
+   * Callers must treat null as "the row moved on" and drop the delivery, like
+   * completeCreateBox's.
    *
    * The previous_box CTE is also the concurrency gate: two deliveries targeting
    * the same row serialize on its FOR UPDATE, and the loser re-evaluates the
@@ -1164,8 +1176,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .set({ ...updateData, pending: false, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
       .where({ id: boxId, runnerId, desiredState: BoxDesiredState.STARTED, pending: true })
       .andWhere('state IN (:...states)', {
-        states: [BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING],
+        states: [BoxState.UNKNOWN, BoxState.CREATING],
       })
+      // Same fence as completeCreateBox: an unfinished job on this box's
+      // runner means another lifecycle operation owns the row, and the verdict
+      // must not overwrite its effects. IDX_UNIQUE_INCOMPLETE_JOB indexes
+      // exactly this (resourceType, resourceId, runnerId) WHERE "completedAt"
+      // IS NULL predicate.
+      .andWhere(
+        `NOT EXISTS (SELECT 1 FROM job active WHERE active."resourceType" = 'BOX' AND active."resourceId" = "box"."id"::text AND active."runnerId" = "box"."runnerId"::text AND active."completedAt" IS NULL)`,
+      )
       .andWhere('EXISTS (SELECT 1 FROM previous_box WHERE previous_box.id = "box"."id")')
       .returning('*')
     const [updateStatement, parameters] = update.getQueryAndParameters()

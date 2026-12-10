@@ -131,7 +131,7 @@ export class JobStateHandlerService {
         }
 
         this.logger.debug(`CREATE_BOX job ${job.id} completed successfully, marking box ${boxId} as STARTED`)
-        const box = await this.completeCreateBoxJob(boxId, updateData)
+        const box = await this.completeCreateBoxJob(boxId, job.runnerId, updateData)
         if (!box) {
           // The cold path read the box (or not) without writing it; the
           // compensation's REJECTED gate filters boxes that were never
@@ -222,8 +222,8 @@ export class JobStateHandlerService {
   }
 
   @WithInstrumentation('box.create_job_completion_update')
-  private async completeCreateBoxJob(boxId: string, updateData: Partial<Box>): Promise<Box | null> {
-    return this.boxRepository.completeCreateBox(boxId, updateData)
+  private async completeCreateBoxJob(boxId: string, runnerId: string, updateData: Partial<Box>): Promise<Box | null> {
+    return this.boxRepository.completeCreateBox(boxId, runnerId, updateData)
   }
 
   /**
