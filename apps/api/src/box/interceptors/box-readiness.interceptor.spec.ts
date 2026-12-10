@@ -176,6 +176,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         return box
       })
       let subscriber: EventEmitter | undefined
+      let service: BoxStateWaiterService | undefined
       if (path === 'waiter') {
         boxService.create.mockImplementation(async () => {
           now += 25
@@ -184,10 +185,13 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         // The controller hands the CREATING snapshot to the waiter, so the real
         // service goes through its subscription path; deliver the started event.
         const stub = new EventEmitter() as any
+        stub.status = 'ready'
+        stub.connect = jest.fn().mockResolvedValue(undefined)
         stub.subscribe = jest.fn().mockResolvedValue(1)
-        stub.quit = jest.fn().mockResolvedValue(undefined)
+        stub.ping = jest.fn().mockResolvedValue('PONG')
+        stub.disconnect = jest.fn()
         subscriber = stub
-        const service = new BoxStateWaiterService(boxService as never, { duplicate: () => stub } as never)
+        service = new BoxStateWaiterService(boxService as never, { duplicate: () => stub } as never)
         waiter.waitForStarted.mockImplementation(service.waitForStarted.bind(service))
       }
       const pending = post(path === 'waiter' ? '/api/v1/boxes' : '/api/v1/boxes/box-1/start')
@@ -200,6 +204,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         )
       }
       const response = await pending
+      service?.onModuleDestroy()
       expect(response.status).toBe(201)
       expect((await response.json()).status).toBe('running')
       expect(Number(observed[1]['operation.duration_ms'])).toBe(25)

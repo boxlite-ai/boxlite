@@ -4,6 +4,7 @@ import { firstValueFrom, defer } from 'rxjs'
 import { SignJWT } from 'jose'
 import { AuditInterceptor } from './interceptors/audit.interceptor'
 import { BoxController } from '../box/controllers/box.controller'
+import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
 import { CreateAttachTicketDto } from '../box/dto/attach-ticket.dto'
 import { OrganizationController } from '../organization/controllers/organization.controller'
@@ -45,7 +46,7 @@ it('audits real attach ticket issuance without leaking its ticket or key hash', 
   const controller = new BoxController(
     {} as never,
     { findOneByIdOrName: async () => ({ id: 'box-id' }) } as never,
-    { duplicate: () => ({ subscribe: () => undefined, on: () => undefined }) } as never,
+    {} as never,
     tickets,
   )
   const request = { user, body: { executionId: 'exec-id' }, params: { boxIdOrName: 'mybox' }, get: () => undefined }
@@ -97,7 +98,7 @@ it('retains the resolved box ID when attach ticket persistence fails', async () 
   const controller = new BoxController(
     {} as never,
     { findOneByIdOrName: async () => ({ id: 'box-id' }) } as never,
-    { duplicate: () => ({ subscribe: () => undefined, on: () => undefined }) } as never,
+    {} as never,
     tickets,
   )
   const request = { user, body: { executionId: 'exec-id' }, params: { boxIdOrName: 'mybox' }, get: () => undefined }
@@ -264,35 +265,69 @@ describe('account link audit targets', () => {
   })
 })
 
+it('returns the Box found at the Dashboard recovery deadline when no notification arrived', async () => {
+  jest.useFakeTimers()
+  try {
+    const box = { id: 'box-id', state: BoxState.STARTING }
+    const afterRecovery = { ...box, state: BoxState.STARTED }
+    const boxService = {
+      recover: jest.fn().mockResolvedValue(box),
+      toBoxDto: async (value: unknown) => value,
+      findOneByIdOrName: jest.fn().mockResolvedValue(afterRecovery),
+    }
+    const subscriber = Object.assign(new EventEmitter(), {
+      status: 'ready',
+      connect: jest.fn().mockResolvedValue(undefined),
+      subscribe: jest.fn().mockResolvedValue(1),
+      ping: jest.fn().mockResolvedValue('PONG'),
+      disconnect: jest.fn(),
+    })
+    const redis = { duplicate: jest.fn(() => subscriber) }
+    const waiter = new BoxStateWaiterService(boxService as never, redis as never)
+    const controller = new BoxController({} as never, boxService as never, waiter, {} as never)
+    const auth = { ...user, organization: { id: user.organizationId } }
+    const result = controller.recoverBox(auth as never, box.id, Context.user()).catch((error: unknown) => error)
+    await jest.advanceTimersByTimeAsync(30_000)
+
+    await expect(result).resolves.toEqual(afterRecovery)
+    waiter.onModuleDestroy()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
 it.each(['event', 'dto'])('keeps the recovered Box ID after a subsequent %s failure', async (failure) => {
   const box = new Box('us', 'friendly-name')
   box.state = BoxState.STARTING
-  const subscriber = new EventEmitter()
-  const controller = new BoxController(
-    {} as never,
-    {
-      recover: async () => box,
-      toBoxDto: async () => {
-        if (failure === 'dto') throw new Error('DTO conversion failed')
-        setImmediate(() =>
-          subscriber.emit(
-            'message',
-            BOX_EVENT_CHANNEL,
-            JSON.stringify({ box: { ...box, state: BoxState.ERROR, errorReason: 'startup failed' } }),
-          ),
-        )
-        return box
-      },
-    } as never,
-    { duplicate: () => ({ subscribe: () => undefined, on: subscriber.on.bind(subscriber) }) } as never,
-    {} as never,
-  )
+  const subscriber = Object.assign(new EventEmitter(), {
+    status: 'ready',
+    connect: jest.fn().mockResolvedValue(undefined),
+    subscribe: jest.fn().mockResolvedValue(1),
+    disconnect: jest.fn(),
+  })
+  const boxService = {
+    recover: async () => box,
+    toBoxDto: async () => {
+      if (failure === 'dto') throw new Error('DTO conversion failed')
+      setImmediate(() =>
+        subscriber.emit(
+          'message',
+          BOX_EVENT_CHANNEL,
+          JSON.stringify({ box: { ...box, state: BoxState.ERROR, errorReason: 'startup failed' } }),
+        ),
+      )
+      return box
+    },
+  }
+  const waiter = new BoxStateWaiterService(boxService as never, { duplicate: () => subscriber } as never)
+  const controller = new BoxController({} as never, boxService as never, waiter, {} as never)
   const request = { user, params: { boxIdOrName: 'friendly-name' }, get: () => undefined }
   const ctx = Context.user({ userId: user.userId, authMethod: 'api_key' })
   const { audit, result } = auditCall(BoxController.prototype.recoverBox, request, () =>
     controller.recoverBox(user as never, 'friendly-name', ctx, request as never),
   )
   await expect(result).rejects.toThrow(failure === 'dto' ? 'DTO conversion failed' : 'startup failed')
+  waiter.onModuleDestroy()
   expect(audit.updateLog).toHaveBeenCalledWith(
     'audit',
     expect.objectContaining({ targetId: box.id, statusCode: failure === 'dto' ? 500 : 400 }),

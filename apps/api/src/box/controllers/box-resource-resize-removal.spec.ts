@@ -3,10 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { EventEmitter } from 'events'
 import type { ExecutionContext, INestApplication } from '@nestjs/common'
 import { PATH_METADATA } from '@nestjs/common/constants'
-import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { OpenFeature, TypedInMemoryProvider } from '@openfeature/server-sdk'
 import { Test } from '@nestjs/testing'
 import type { AddressInfo } from 'net'
@@ -17,6 +15,7 @@ import { BoxAccessGuard } from '../guards/box-access.guard'
 import { RunnerService } from '../services/runner.service'
 import { BoxService } from '../services/box.service'
 import { AttachTicketService } from '../services/attach-ticket.service'
+import { BoxStateWaiterService } from '../services/box-state-waiter.service'
 import { BoxController } from './box.controller'
 
 function productBoxControllerPaths(): unknown[] {
@@ -52,12 +51,6 @@ describe('Box resource resize removal', () => {
       }),
     )
 
-    const subscriber = Object.assign(new EventEmitter(), {
-      subscribe: jest.fn().mockResolvedValue(1),
-    })
-    const redis = {
-      duplicate: jest.fn(() => subscriber),
-    }
     const boxService = {
       resize: jest.fn().mockResolvedValue({ id: 'box-1' }),
       toBoxDto: jest.fn().mockResolvedValue({ id: 'box-1' }),
@@ -69,7 +62,7 @@ describe('Box resource resize removal', () => {
         { provide: RunnerService, useValue: {} },
         { provide: AttachTicketService, useValue: {} },
         { provide: BoxService, useValue: boxService },
-        { provide: getRedisConnectionToken(), useValue: redis },
+        { provide: BoxStateWaiterService, useValue: {} },
       ],
     })
       .overrideGuard(CombinedAuthGuard)
