@@ -109,11 +109,13 @@ for (const checkpointAccess of [false, true]) {
       capabilities.push({ kind: 'manage-checkpoint-archives', checkpoints: storage.checkpoints })
     }
     capabilities.push({ kind: 'read-filestore-instances', projects: ['other-project', 'test-project'] })
+    capabilities.push({ kind: 'resize-runner-disks' })
     const api = gcpApiProvider({
       dependencies,
       project: 'test-project',
       region: 'us-west1',
       zone: 'us-west1-a',
+      diskZones: ['us-west1-a', 'us-west1-b'],
       domain: 'example.invalid',
       dashboardDomain: null,
       callers: [],
@@ -128,6 +130,10 @@ for (const checkpointAccess of [false, true]) {
       secrets: {},
       capabilities,
     })
+    const diskGrant = resources.find(resource => resource.args.condition?.title === 'runner-data-disks-only')
+    const expectedMatches = ['a', 'b'].map(letter =>
+      `resource.name.startsWith("projects/test-project/zones/us-west1-${letter}/disks/boxlite-dev-runner-data")`)
+    assert.equal(diskGrant?.args.condition.expression, `resource.type == "compute.googleapis.com/Disk" && (${expectedMatches.join(' || ')})`)
     const grants = resources.filter((resource) => resource.kind === 'storage.BucketIAMMember')
     const control = grants.find(({ args }) => args.bucket.value === 'control-plane-storage')!
     assert.equal(control.args.role, 'roles/storage.legacyBucketReader')

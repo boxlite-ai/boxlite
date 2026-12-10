@@ -621,9 +621,9 @@ vCPUs but not KVM's in-kernel timers, so platform capture is non-atomic; PIT
 restore loses sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
 
 The state file has a 32-byte little-endian header containing the eight-byte
-magic `BXLVMST1`, `u32` version `1`, `u32` vCPU count, `u64` RAM length, and
-`u64` machine-state length. Postcard encodes the following vCPU and platform
-state. The memory file contains raw RAM from offset zero in `ram.ranges()`
+magic `BXLVMST1`, `u32` version `2`, `u32` vCPU count, `u64` RAM length, and
+`u64` machine-state length. Postcard encodes the following vCPU, platform, and
+named device state. The memory file contains raw RAM from offset zero in `ram.ranges()`
 order, skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
 
 The driver creates both files exclusively with `create_new` and mode `0600`
@@ -647,7 +647,7 @@ by exporting into a temporary directory and atomically renaming it on success.
 ### Snapshot restore
 
 On Linux x86_64, `Vm::from_state(state_path, memory_path)` opens the two files
-produced by `VmControl::export`. It validates the v1 header, vCPU and IRQ chip
+produced by `VmControl::export`. It validates the v2 header, vCPU and IRQ chip
 order, RAM layout, and KVM GPA limit. Each file must end at its declared
 payload boundary. The constructor streams the RAM image into anonymous
 mappings, creates the host VM, and registers the mappings. A successful
@@ -693,8 +693,25 @@ exercise the same restore paths under coverage.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
-  control thread. `POST /v1/resize-disk` routes a target size by `block_id`
-  through [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
+  control thread (`src/boxlite/src/vmm/vmm_socket.rs`, exported across Unix hosts
+  from `src/boxlite/src/vmm/mod.rs`). Server-side listener binding (`0o600`
+  owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
+  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`, `answer`,
+  `check_request`, `handle_http`) validate each request before invoking the shim
+  handler; the macOS production shim does not yet wire `serve` (deferred to a
+  follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs` provides the
+  cross-platform Unix-domain transport: both Linux and macOS share the
+  `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path after
+  connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
+  `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`, and `SO_PEERCRED` (`same_user`), and macOS
+  uses `SO_NOSIGPIPE` on the listener and client streams, `FD_CLOEXEC` via
+  `fcntl` on received descriptors, and `getpeereid` (`same_user`). Both
+  platforms can read the peer UID at the transport layer; at the route layer,
+  currently only Linux x86_64 `native` mount routes enforce same-UID peer
+  authorization (while `/v1/resize-disk` preserves its existing behavior of
+  ignoring peer UID). `POST /v1/resize-disk` routes a
+  target size by `block_id` through
+  [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
   `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
   operations, with a directory descriptor attached when registering a mount.
 

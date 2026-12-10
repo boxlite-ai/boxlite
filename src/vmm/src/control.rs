@@ -42,8 +42,8 @@ impl VmControl {
     }
 
     /// Reserves an initial pause in `Created`, or posts a pause request for a
-    /// running device-less VM and wakes the run driver without waiting. Callers
-    /// can observe completion with [`Self::wait_paused`].
+    /// running snapshot-capable VM and wakes the run driver without waiting.
+    /// Callers can observe completion with [`Self::wait_paused`].
     pub fn request_pause(&self) -> Result<()> {
         self.lifecycle.request_pause()
     }
@@ -53,10 +53,10 @@ impl VmControl {
         self.lifecycle.resume()
     }
 
-    /// Exports a paused device-less VM on Linux x86_64 to new state and raw RAM files.
-    /// Pausing stops vCPUs but not KVM's in-kernel timers, so platform capture is
-    /// non-atomic; PIT restore loses sub-tick phase and can re-arm one-shot modes
-    /// (0, 1, and 4).
+    /// Exports a paused snapshot-capable VM on Linux x86_64 to new state and
+    /// raw RAM files. Pausing stops vCPUs and quiesces devices, but not KVM's
+    /// in-kernel timers, so platform capture is non-atomic; PIT restore loses
+    /// sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
     ///
     /// While export is pending or active, `request_pause`, `resume`, and another
     /// `export` are rejected. File writeout is synchronous and is not interrupted
@@ -69,9 +69,10 @@ impl VmControl {
     /// Export skips `fsync`, and dropping the files ignores delayed `close(2)` errors.
     /// `Ok(())` provides no guarantee of power-loss durability.
     ///
-    /// `Vm` currently has no public device-less constructor, so `export()` only
-    /// applies to device-less VMs. Callers must have exclusive use of both
-    /// target paths during export. If export fails after creating a file,
+    /// Callers must snapshot or copy any attached disk images (including qcow2
+    /// overlays) while the VM remains paused, before resuming it, so the disk
+    /// contents match the exported machine state. Callers must have exclusive use
+    /// of both target paths during export. If export fails after creating a file,
     /// `boxlite-vmm` leaves it in place, even if partially written. The caller
     /// (runtime or runner) is responsible for cleanup, for example by exporting
     /// into a temporary directory and atomically renaming it on success.

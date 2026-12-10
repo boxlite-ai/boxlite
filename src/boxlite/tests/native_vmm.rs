@@ -954,6 +954,8 @@ async fn memory_resize_preserves_runtime_mounts_across_restart() {
                 source: source.path().to_owned(),
                 target: "/resize-mount".into(),
                 read_only: true,
+                managed_volume: None,
+                sub_path: None,
             })
             .await
             .unwrap();

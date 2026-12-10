@@ -15,10 +15,12 @@ use std::{
     time::Duration,
 };
 
-use super::{AlarmFields, CmosRtc};
+use super::{
+    AlarmFields, Armed, CmosRtc, CmosSnapshot, SECONDS_PER_DAY, SNAPSHOT_FORMAT, SNAPSHOT_VERSION,
+};
 use crate::{
-    bus::{BusDevice, UNCLAIMED_READ},
-    error::Result,
+    bus::{BusDevice, DeviceSnapshot, SnapshotSupport, UNCLAIMED_READ},
+    error::{Error, Result},
     events::EventLoop,
     irq::{IrqChip, IrqLine},
 };
@@ -576,4 +578,326 @@ fn a_failed_alarm_irq_stops_the_vm_and_the_worker() {
     rtc.worker.take().unwrap().join().unwrap();
     assert_eq!(chip.0.load(Ordering::SeqCst), 1);
     assert!(events.wait(Some(Duration::ZERO)).unwrap().is_none());
+}
+
+#[test]
+fn snapshot_round_trips_selected_nvram_offset_and_alarm_state() {
+    let (mut rtc, _) = rtc_at(946_684_799);
+    assert_eq!(rtc.snapshot_support(), SnapshotSupport::Stopped);
+
+    set_time_intel(&mut rtc, [0x30, 0x05, 0x06, 0x07, 0x08, 0x09]);
+    write(&mut rtc, 0x20, 0xde);
+    write(&mut rtc, 0x01, 0x15);
+    rtc.write(0, &[0x20]); // leave selected = 0x20
+
+    let snap = rtc.save_state().unwrap();
+    let expected_offset = rtc.alarm.state().offset_from_clock;
+    let expected_armed = rtc
+        .alarm
+        .state()
+        .armed
+        .as_ref()
+        .map(|a| (a.target_second, a.observed_second));
+
+    let (mut restored, _) = rtc_at(946_684_799);
+    restored.restore_state(snap).unwrap();
+
+    // Immediate data-port read uses restored `selected` (0x20).
+    let mut nvram = [0u8];
+    restored.read(1, &mut nvram);
+    assert_eq!(nvram[0], 0xde);
+    assert_eq!(
+        time(&mut restored),
+        [0x09, 0x08, 0x07, 0x02, 0x06, 0x05, 0x30, 0x20]
+    );
+    assert_eq!(read(&mut restored, 0x01), 0x15);
+    assert_eq!(restored.alarm.state().offset_from_clock, expected_offset);
+    let restored_armed = restored
+        .alarm
+        .state()
+        .armed
+        .as_ref()
+        .map(|a| (a.target_second, a.observed_second));
+    assert_eq!(restored_armed, expected_armed);
+
+    // Stopped clock (SET_MODE) saves and restores with armed = None.
+    write(&mut restored, 0x0b, 0x82);
+    assert!(restored.alarm.state().armed.is_none());
+    let stopped_snap = restored.save_state().unwrap();
+    let (mut restored_stopped, _) = rtc_at(0);
+    restored_stopped.restore_state(stopped_snap).unwrap();
+    assert!(restored_stopped.alarm.state().armed.is_none());
+    assert_eq!(read(&mut restored_stopped, 0x0b), 0x82);
+}
+
+#[test]
+fn pause_blocks_alarm_worker_until_resume() {
+    let (mut rtc, clock, changes) = rtc_with_line(0);
+    write(&mut rtc, 0x01, 1); // alarm at 00:00:01
+    write(&mut rtc, 0x0b, 0x22); // AIE + 24h
+    assert!(rtc.worker.is_some());
+
+    rtc.pause().unwrap();
+    advance(&clock, 2 * NANOS);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(changes.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(!rtc.alarm.state().matched);
+
+    rtc.resume().unwrap();
+    assert_eq!(changes.recv_timeout(Duration::from_secs(5)), Ok((8, true)));
+    assert!(rtc.alarm.state().matched);
+}
+
+#[test]
+fn cold_restore_with_matched_aie_synchronizes_irq_level_without_host_call() {
+    let (mut src, clock, src_changes) = rtc_with_line(946_684_799);
+    for index in [0x01, 0x03, 0x05] {
+        write(&mut src, index, 0x00);
+    }
+    write(&mut src, 0x0b, 0x22);
+    advance(&clock, NANOS);
+    assert_eq!(
+        src_changes.recv_timeout(Duration::from_secs(5)),
+        Ok((8, true))
+    );
+    src.pause().unwrap();
+    let snap = src.save_state().unwrap();
+
+    // Cold restore into a fresh RTC: zero host set_line calls and no worker spawned.
+    let (mut dst, _, dst_changes) = rtc_with_line(946_684_800);
+    dst.restore_state(snap).unwrap();
+    assert_eq!(dst_changes.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(dst.worker.is_none());
+
+    // Guest reading STATUS_C sees IRQF|AF and actually lowers GSI 8 on the host.
+    assert_eq!(read(&mut dst, 0x0c), 0xa0);
+    assert_eq!(
+        dst_changes.recv_timeout(Duration::from_secs(5)),
+        Ok((8, false))
+    );
+
+    // Resuming starts the worker when an alarm is armed.
+    dst.resume().unwrap();
+    assert!(dst.worker.is_some());
+}
+
+#[test]
+fn restore_rejects_invalid_snapshots_with_zero_side_effects() {
+    let (mut rtc, _, changes) = rtc_with_line(0);
+    write(&mut rtc, 0x22, 0xab);
+    rtc.write(0, &[0x22]);
+    let valid = rtc.save_state().unwrap();
+    let (mut base_snap, _) = postcard::take_from_bytes::<CmosSnapshot>(&valid.payload).unwrap();
+    base_snap.selected = 0x33;
+    base_snap.registers[1][2] = 0xcd;
+
+    let encode = |snap: &CmosSnapshot| DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: postcard::to_allocvec(snap).unwrap(),
+    };
+
+    let mut bad_format = valid.clone();
+    bad_format.format = u32::from_le_bytes(*b"BAD!");
+    assert!(matches!(
+        rtc.restore_state(bad_format),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut bad_version = valid.clone();
+    bad_version.version = 2;
+    assert!(matches!(
+        rtc.restore_state(bad_version),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut oversized = valid.clone();
+    oversized.payload = vec![0u8; 257];
+    assert!(matches!(
+        rtc.restore_state(oversized),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut trailing = valid;
+    trailing.payload.push(0xff);
+    assert!(matches!(
+        rtc.restore_state(trailing),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut bad_selected = base_snap.clone();
+    bad_selected.selected = 128;
+    assert!(matches!(
+        rtc.restore_state(encode(&bad_selected)),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut uip_set = base_snap.clone();
+    uip_set.registers[0][0x0a] |= 0x80;
+    assert!(matches!(
+        rtc.restore_state(encode(&uip_set)),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut no_24h = base_snap.clone();
+    no_24h.registers[0][0x0b] &= !0x02;
+    assert!(matches!(
+        rtc.restore_state(encode(&no_24h)),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut bad_status_d = base_snap.clone();
+    bad_status_d.registers[0][0x0d] = 0x00;
+    assert!(matches!(
+        rtc.restore_state(encode(&bad_status_d)),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut half_armed = base_snap.clone();
+    half_armed.armed_observed_second = None;
+    assert!(matches!(
+        rtc.restore_state(encode(&half_armed)),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut armed_when_stopped = base_snap.clone();
+    armed_when_stopped.registers[0][0x0b] |= 0x80;
+    assert!(matches!(
+        rtc.restore_state(encode(&armed_when_stopped)),
+        Err(Error::Snapshot(_))
+    ));
+
+    let mut unarmed_when_running = base_snap;
+    unarmed_when_running.armed_target_second = None;
+    unarmed_when_running.armed_observed_second = None;
+    assert!(matches!(
+        rtc.restore_state(encode(&unarmed_when_running)),
+        Err(Error::Snapshot(_))
+    ));
+
+    // Zero side effects: selected is still 0x22, NVRAM 0x22 is still 0xab, no IRQ calls.
+    let mut val = [0u8];
+    rtc.read(1, &mut val);
+    assert_eq!(val[0], 0xab);
+    assert_eq!(changes.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn restore_rejects_out_of_bounds_or_inconsistent_armed_seconds() {
+    let (mut rtc, _, changes) = rtc_with_line(0);
+    write(&mut rtc, 0x22, 0xab);
+    rtc.write(0, &[0x22]);
+    let valid = rtc.save_state().unwrap();
+    let (base_snap, _) = postcard::take_from_bytes::<CmosSnapshot>(&valid.payload).unwrap();
+    let encode = |snap: &CmosSnapshot| DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: postcard::to_allocvec(snap).unwrap(),
+    };
+
+    let min_guest_second = i64::MIN.div_euclid(NANOS);
+    let max_guest_second = i64::MAX.div_euclid(NANOS);
+    let cases: &[(&str, i64, i64, bool)] = &[
+        ("extreme overflow pair", i64::MAX, i64::MIN, false),
+        ("observed below guest range", 1, min_guest_second - 1, false),
+        (
+            "observed above guest range",
+            max_guest_second + 2,
+            max_guest_second + 1,
+            false,
+        ),
+        (
+            "target below guest range",
+            min_guest_second,
+            min_guest_second,
+            true,
+        ),
+        (
+            "target above max armed range",
+            max_guest_second + SECONDS_PER_DAY + 1,
+            max_guest_second,
+            false,
+        ),
+        (
+            "target more than one day ahead",
+            SECONDS_PER_DAY + 1,
+            0,
+            false,
+        ),
+        ("unmatched target equal to observed", 100, 100, false),
+        ("unmatched target behind observed", 99, 100, false),
+    ];
+
+    for &(label, target, observed, matched) in cases {
+        let mut bad = base_snap.clone();
+        bad.offset_from_clock = i64::MIN;
+        bad.matched = matched;
+        bad.armed_target_second = Some(target);
+        bad.armed_observed_second = Some(observed);
+        assert!(
+            matches!(rtc.restore_state(encode(&bad)), Err(Error::Snapshot(_))),
+            "expected restore_state to reject {label}"
+        );
+    }
+
+    // Zero side effects from rejected snapshots.
+    let mut val = [0u8];
+    rtc.read(1, &mut val);
+    assert_eq!(val[0], 0xab);
+    assert_eq!(changes.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    // Matched snapshots may have observed >= target (already fired) or
+    // 1 <= target - observed <= SECONDS_PER_DAY (rescheduled while AF latched).
+    let mut matched_past = base_snap.clone();
+    matched_past.matched = true;
+    matched_past.armed_target_second = Some(100);
+    matched_past.armed_observed_second = Some(150);
+    rtc.restore_state(encode(&matched_past)).unwrap();
+
+    let mut matched_rescheduled = base_snap;
+    matched_rescheduled.matched = true;
+    matched_rescheduled.armed_target_second = Some(200);
+    matched_rescheduled.armed_observed_second = Some(150);
+    rtc.restore_state(encode(&matched_rescheduled)).unwrap();
+}
+
+#[test]
+fn armed_after_saturates_near_i64_max() {
+    let fields = AlarmFields {
+        second: Some(0),
+        minute: Some(0),
+        hour: Some(0),
+    };
+    let armed = Armed::after(fields, i64::MAX);
+    assert_eq!(armed.target_second, i64::MAX);
+    assert_eq!(armed.observed_second, i64::MAX);
+}
+
+#[test]
+fn alarm_worker_does_not_panic_on_extreme_target_and_offset() {
+    let fields = AlarmFields {
+        second: Some(0),
+        minute: Some(0),
+        hour: Some(0),
+    };
+    let (mut rtc, _, _) = rtc_with_line(0);
+    rtc.pause().unwrap();
+    {
+        let mut state = rtc.alarm.state();
+        state.offset_from_clock = i64::MIN;
+        state.matched = false;
+        state.armed = Some(Armed {
+            target_second: i64::MAX,
+            observed_second: i64::MIN,
+            fields,
+        });
+    }
+    rtc.resume().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    rtc.alarm.state().stopping = true;
+    rtc.alarm.changed.notify_all();
+    let worker = rtc.worker.take().expect("alarm worker started on resume");
+    worker
+        .join()
+        .expect("cmos-alarm thread must not panic on extreme target/offset values");
 }
