@@ -171,8 +171,11 @@ Kernel and cgroup behavior by case:
   contract and its `pre_exec` hook remain unchanged for direct callers.
 - **Restart after `cgroup.kill` and stdin failure diagnostics**: `reap_box`
   terminates the box process tree via `cgroup.kill`, which increments the
-  cgroup's kernel `kill_seq`; on Linux 6.14+, `clone3(CLONE_INTO_CGROUP)`
-  into a cgroup with a bumped `kill_seq` delivers `SIGKILL` to the new child.
+  cgroup's kernel `kill_seq`; on affected Linux kernels lacking upstream commit
+  [`8e3599202166`](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=8e359920216689b3b79e0fe8961a77fe312a511f)
+  (unpatched 6.14+ and stable backports carrying the `kill_seq` race fix),
+  `clone3(CLONE_INTO_CGROUP)` delivers a spurious `SIGKILL` to the new child
+  whenever the parent and target cgroups have different `kill_seq` values.
   To obtain a fresh cgroup inode with `kill_seq == 0`, `setup_cgroup` removes
   and recreates any existing per-box cgroup directory before spawn (briefly
   retrying `EBUSY` while exiting tasks drain; if replacing an existing per-box
