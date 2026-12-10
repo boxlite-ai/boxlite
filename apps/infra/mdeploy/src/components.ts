@@ -3,6 +3,7 @@ import type { Intent } from './deploy.ts'
 import { runnerFleetFrom } from './stack-env.ts'
 import { runnerSelectorFromIdentity, type RunnerBinarySelector } from '../stack/runner-binary.ts'
 import { runnerPolicyBatches } from '../stack/runners.ts'
+import { grantUrn, runnerInstances } from '../stack/providers/gcp/runner-startup.ts'
 import { runnerLabelValue } from '../stack/providers/gcp/runners.ts'
 
 export type Components = 'api+runner' | 'api' | 'runner'
@@ -32,7 +33,10 @@ export type DeployedResource = {
   urn: string
   type: string
   delete?: boolean
+  dependencies?: string[]
   inputs?: {
+    metadata?: unknown
+    metadataStartupScript?: unknown
     zone?: string
     location?: string
     description?: string
@@ -57,6 +61,11 @@ const API = 'gcp:cloudrunv2/service:Service'
 const POLICY = 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment'
 const INSTANCE = 'gcp:compute/instance:Instance'
 const labelsKey = (labels: Record<string, string> = {}) => JSON.stringify(Object.entries(labels).sort())
+
+export function runnerStartupTargets({ app, stage, resources }: ScopedStage): string[] {
+  const vms = runnerInstances(app, stage, resources).map(vm => vm.urn).sort()
+  return [...vms, grantUrn(app, stage) + '*']
+}
 
 /** Require an existing workload; permission patterns also cover grants first declared by this update. */
 export const componentTargets = ({
@@ -84,13 +93,7 @@ export const componentTargets = ({
     }
     case 'runner': {
       const fleet = runnerFleetFrom({ environment, app, stage })
-      const instances = resources.filter(
-        (resource) =>
-          !resource.delete &&
-          resource.type === INSTANCE &&
-          resource.urn.startsWith(`${prefix}${INSTANCE}::`) &&
-          /^Runner(?:-runner-[0-9]+)?$/.test(resource.urn.split('::').at(-1)!),
-      )
+      const instances = runnerInstances(app, stage, resources)
       if (instances.length !== fleet.length) throw fullDeployment()
       for (const slot of fleet) {
         const instance = existing(INSTANCE, slot.resourceName)
@@ -148,9 +151,9 @@ export function installedRunnerSelector(input: ScopedStage): RunnerBinarySelecto
   const [description] = descriptions
   const identity = typeof description === 'string' && /^BoxLite runner binary (\S+)$/.exec(description)?.[1]
   const selector = identity && runnerSelectorFromIdentity(identity)
-  const grantUrn = `${prefix}gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead`
-  const hasGrant = resources.some(resource => !resource.delete && resource.urn === grantUrn)
-  if (!consistentPolicies || descriptions.size !== 1 || !selector || hasGrant !== (selector.kind === 'build')) {
+  const artifactGrant = grantUrn(app, stage)
+  const hasGrant = resources.some(resource => !resource.delete && resource.urn === artifactGrant)
+  if (!consistentPolicies || descriptions.size !== 1 || !selector || (selector.kind === 'build' && !hasGrant)) {
     throw new Error('Cannot establish the installed Runner artifact and its read grant; use --components api+runner')
   }
   return selector

@@ -45,10 +45,8 @@ import { renderRunnerEnvironment } from './runner-environment.ts'
 /**
  * Where the unit environment lives on a host.
  *
- * Named because two things write it: the boot script here, and the OS policy
- * in `runner-upgrade.ts` that converges it afterwards. A host created before its
- * stage changed domain has no other way to be told — it only ever has the boot
- * script it was created with: `metadataStartupScript` is in `ignoreChanges`.
+ * Boot writes the initial environment. The OS policy in runner-upgrade.ts
+ * updates a running service when its configuration changes.
  */
 export const RUNNER_ENV_FILE = '/etc/boxlite/runner.env'
 

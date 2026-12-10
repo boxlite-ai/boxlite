@@ -88,7 +88,7 @@ test('the public workflow forwards every component selection through preview and
   }
 })
 
-test('API-only rollback requires a candidate that reads the installed Runner', (t) => {
+test('scoped rollbacks require a candidate that preserves the installed Runner or publishes its boot script', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'mdeploy-rollback-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const infra = fileURLToPath(new URL('../../', import.meta.url))
@@ -112,10 +112,13 @@ test('API-only rollback requires a candidate that reads the installed Runner', (
   assert.notEqual(rollback.status, 0, 'pre-fix candidate accepted for API-only deployment')
   assert.match(rollback.stderr, /use --components api\+runner/)
   const runner = preflight('runner')
-  assert.equal(runner.status, 0, runner.stderr)
+  assert.notEqual(runner.status, 0, 'candidate with frozen boot scripts accepted for Runner-only deployment')
+  assert.match(runner.stderr, /startup metadata/)
   writeFileSync(exports, `export * from ${JSON.stringify(module)}`)
-  const current = preflight('api')
-  assert.equal(current.status, 0, current.stderr)
+  for (const component of ['api', 'runner']) {
+    const current = preflight(component)
+    assert.equal(current.status, 0, current.stderr)
+  }
 })
 
 test('component-specific artifact and cloud checks stay aligned with the public selection', () => {
