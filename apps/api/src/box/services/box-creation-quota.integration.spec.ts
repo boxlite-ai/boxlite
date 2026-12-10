@@ -30,9 +30,12 @@ const otherOrganizationId = randomUUID()
 // The scheduled reconciliation scans `box:quota:{*}:ready` across the whole
 // logical database it is connected to, and repairs every ready organization it
 // finds against this schema: a key prefix cannot isolate the suite, because the
-// pattern is not prefixed. A dedicated database keeps a local API on database 0
-// and its quota entries out of that scan.
-const redisDatabase = 15
+// pattern is not prefixed. A dedicated logical database keeps a local API on
+// database 0 and its quota entries out of that scan. Each run picks its own
+// database (1..15) from its pid, and the run lock below turns a pid collision
+// into an explicit failure instead of one run flushing the other's quota state.
+const redisDatabase = 1 + (process.pid % 15)
+const runLockKey = `box:quota:integration-run-lock:db${redisDatabase}`
 
 function keys(organizationId: string) {
   const prefix = `box:quota:{${encodeURIComponent(organizationId)}}`
@@ -54,6 +57,7 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
   let repository: BoxRepository
   let quota: BoxCreationQuotaService
   let redis: Redis
+  let lockRedis: Redis
   let events: EventEmitter2
   let ownsSchema = false
 
@@ -94,6 +98,33 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
       retryStrategy: null,
     })
     await redis.connect()
+    // Two parallel runs can still land on the same logical database (pid % 15
+    // collides): a run lock on database 0, keyed by that database, turns the
+    // collision into an explicit failure instead of one run's flushdb deleting
+    // the other's quota state mid-suite.
+    lockRedis = new Redis({
+      host: process.env.REDIS_HOST,
+      port: Number(process.env.REDIS_PORT || 6379),
+      username: process.env.REDIS_USERNAME || undefined,
+      password: process.env.REDIS_PASSWORD || undefined,
+      db: 0,
+      lazyConnect: true,
+      connectTimeout: 2_000,
+      maxRetriesPerRequest: 1,
+      retryStrategy: null,
+    })
+    await lockRedis.connect()
+    let locked = false
+    const lockDeadline = Date.now() + 10_000
+    while (!locked) {
+      locked = (await lockRedis.set(runLockKey, String(process.pid), 'EX', 30, 'NX')) === 'OK'
+      if (!locked && Date.now() > lockDeadline) {
+        throw new Error(
+          `Redis quota integration run lock ${runLockKey} is still held: another run owns logical database ${redisDatabase}`,
+        )
+      }
+      if (!locked) await delay(500)
+    }
     // A run that died mid-suite leaves ready markers behind, and each one is
     // repaired by the scheduled pass.
     await redis.flushdb()
@@ -131,6 +162,10 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
       const orgKeys = [organizationId, otherOrganizationId].flatMap((id) => Object.values(keys(id)))
       if (redis.status === 'ready') await redis.del(...orgKeys)
       redis.disconnect()
+    }
+    if (lockRedis) {
+      await lockRedis.del(runLockKey).catch(() => undefined)
+      lockRedis.disconnect()
     }
     if (dataSource?.isInitialized) {
       try {

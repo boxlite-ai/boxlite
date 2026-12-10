@@ -725,8 +725,11 @@ describe('BoxService inbound defaults', () => {
         },
       }),
     ).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
-    // The claim never reached the pool box's reassignment write.
+    // The claim never reached the pool box's reassignment write. The
+    // generated-name claim persists through boxRepository.update, not
+    // updateWhere — quota refusal must not reach that write either.
     expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+    expect(boxRepository.update).not.toHaveBeenCalled()
   })
 
   it('persists a speculative warm-pool claim as admitted without a deferred finalize', async () => {
