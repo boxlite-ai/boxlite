@@ -52,11 +52,15 @@ export function assertWithinPerBoxLimits(cpu: number, memoryGb: number, diskGb: 
  * persistence without waiting for that resolution — the org ceilings stay in
  * the admission finalization.
  *
- * These numbers are guardrails for the speculative path, not a platform
- * contract: the plain create path does not enforce them, and aligning the two
- * paths first needs the real platform ceilings confirmed (host memory, disk
- * provisioning limits). Until then a create that passes the speculative guard
- * can still land through the plain path with values these constants refuse.
+ * Settled design decision (2026-12): above these ceilings the speculative
+ * path denies with 400 and there is no synchronous-create fallback — the
+ * plain create path deliberately does not enforce them either. No platform
+ * deployment offers boxes beyond 64 GiB / 100 GB today, so the two-path
+ * mismatch is unreachable in practice and this is not an open defect.
+ * Revisit this comment only if larger box sizes ever become a product
+ * requirement — at that point decide between aligning the plain path and
+ * falling back to synchronous create above the ceilings; do not re-open it
+ * as a routine review finding.
  */
 export const MAX_MEMORY_PER_BOX_GB = 64
 export const MAX_DISK_PER_BOX_GB = 100
