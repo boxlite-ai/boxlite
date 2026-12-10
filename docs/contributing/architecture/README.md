@@ -407,7 +407,7 @@ Runs inside the Box, receives commands from host via gRPC.
 **Services:**
 
 - `Guest`: Environment initialization (mounts, rootfs, network)
-- `Container`: OCI container lifecycle management (via libcontainer). `Mount`
+- `Container`: OCI container lifecycle management through BoxLite's lightweight guest runner. `Mount`
   binds a folder of the container's share (`source`, a folder name, never a path)
   read-only at `destination` in the running container: the agent clones a child
   with exit signal 0 and a pidfd, which closes every other descriptor, joins the
@@ -428,7 +428,8 @@ Runs inside the Box, receives commands from host via gRPC.
 
 **Guest-side modules:**
 
-- `container/`: OCI container lifecycle using libcontainer
+- `container/`: Builds launch plans and connects process I/O and exit status to guest services.
+- `container/runner/`: Runs inside the single-threaded zygote. Each init or exec takes one successful `clone3` on supported kernels, without an intermediate process. The runner tracks init handles, namespaces, and lifecycle state in memory and manages cgroup v2 placement, resource limits, and teardown. Exec joins init's existing mount namespace without rebuilding its mounts. The guest reaper collects exit status.
 - `storage/`: Filesystem mounts and overlayfs management
 - `network.rs`: Brings up loopback and the virtual NIC and applies the configured
   IPv4 address, netmask, and default route using Linux socket ioctls. It leaves
@@ -439,6 +440,8 @@ uses same-filesystem atomic replacements for CA trust and SSH state files.
 `procfs` and `tempfile` are development dependencies only, for the boot probe
 and tests respectively. The unused parallel layer-copy code was removed along
 with the guest's direct dependency on `rayon`.
+
+See [Container init creation via the zygote](../investigations/init-build-via-zygote.md) for the launch and reaping contracts.
 
 ## Image store
 
