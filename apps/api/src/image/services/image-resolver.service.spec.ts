@@ -6,12 +6,14 @@
 import { InternalServerErrorException } from '@nestjs/common'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Repository } from 'typeorm'
+import type { Redis } from 'ioredis'
 import { Organization } from '../../organization/entities/organization.entity'
 import { RegistryCredentialService } from '../../registry/services/registry-credential.service'
 import { ImageVersion } from '../entities/image-version.entity'
 import { assertPinnedOnCatalogHit, ImageResolverService } from './image-resolver.service'
 
 const DIGEST = `sha256:${'a'.repeat(64)}`
+const NEW_DIGEST = `sha256:${'b'.repeat(64)}`
 
 describe('ImageResolverService', () => {
   const organization = { id: 'org-1' } as Organization
@@ -336,6 +338,175 @@ describe('ImageResolverService', () => {
 
       await service.resolve(organization, 'quay.io/acme/app:v1')
       expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+  })
+
+  /**
+   * The shared epoch is the cross-replica part of the contract: a write on
+   * another replica bumps `image:catalog-epoch:<org>` without telling this
+   * one, so this one's cached answers are only retired when its throttled
+   * check reads that epoch and finds it moved. The client mocks here are
+   * stateful — INCR moves the epoch, GET reports it — which is exactly what
+   * two replicas see through one Redis.
+   */
+  describe('cross-replica epoch guard', () => {
+    function makeSharedRedis() {
+      let epoch = 0
+      return {
+        redis: {
+          incr: jest.fn(async () => ++epoch),
+          get: jest.fn(async () => String(epoch)),
+        } as unknown as Redis,
+      }
+    }
+
+    it('retires a cached tag answer when another replica moves the shared epoch', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const builder = repository.createQueryBuilder('version')
+        const { redis } = makeSharedRedis()
+        const other = new ImageResolverService(repository, noLogins, redis)
+        const service = new ImageResolverService(repository, noLogins, redis)
+        const first = await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(first.ref).toBe(`quay.io/acme/app@${DIGEST}`)
+
+        // Another replica registers a pull under the same tag: its
+        // invalidation bumps the shared epoch, and the catalog row moves to
+        // the build that pull recorded.
+        other.invalidateOrganization(organization.id)
+        jest.mocked(builder.getRawOne).mockResolvedValue({ digest: NEW_DIGEST, imageId: 'img-1' })
+        now.mockReturnValue(3_000)
+        const second = await service.resolve(organization, 'quay.io/acme/app:v1')
+
+        expect(second.ref).toBe(`quay.io/acme/app@${NEW_DIGEST}`)
+        expect(redis.get).toHaveBeenCalledTimes(2) // this replica's two windows
+        expect(redis.incr).toHaveBeenCalledTimes(1) // the other replica's bump
+        // One catalog read per window; the first call is the test's own
+        // builder grab, the way this file's counts have always read.
+        expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    it('reads the shared epoch at most once per organization per interval', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const { redis } = makeSharedRedis()
+        const service = new ImageResolverService(repository, noLogins, redis)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(redis.get).toHaveBeenCalledTimes(1) // one read for the whole window
+
+        now.mockReturnValue(2_500)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+
+        expect(redis.get).toHaveBeenCalledTimes(2) // the window elapsed, one more
+        expect(createQueryBuilder).toHaveBeenCalledTimes(1) // an unchanged epoch left the cache alone
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    it('shares one epoch read across concurrent resolves of the same organization', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        let releaseEpoch!: (value: string) => void
+        const redis = {
+          incr: jest.fn(async () => 1),
+          get: jest.fn(() => new Promise<string>((resolve) => (releaseEpoch = resolve))),
+        }
+        const service = new ImageResolverService(repository, noLogins, redis as unknown as Redis)
+
+        const resolving = Promise.all(
+          Array.from({ length: 5 }, () => service.resolve(organization, 'quay.io/acme/app:v1')),
+        )
+        await Promise.resolve()
+        releaseEpoch('0')
+        await resolving
+
+        // The leader read the epoch once; the four joiners waited on it, and
+        // the catalog JOIN coalesced behind the same lane.
+        expect(redis.get).toHaveBeenCalledTimes(1)
+        expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    it('fails open on a failed epoch read and keeps the cached answer', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const builder = repository.createQueryBuilder('version')
+        const redis = {
+          incr: jest.fn(async () => 1),
+          get: jest.fn(async () => '0'),
+        }
+        const service = new ImageResolverService(repository, noLogins, redis as unknown as Redis)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(createQueryBuilder).toHaveBeenCalledTimes(2) // the test's builder grab, plus the cached read
+
+        // The shared epoch moved elsewhere, but this replica's read failed:
+        // the answer stands, the failure is logged with the organization, and
+        // nothing is re-read.
+        jest.mocked(redis.get).mockRejectedValueOnce(new Error('redis unavailable'))
+        const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+        now.mockReturnValue(3_000)
+        const stale = await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('org-1'))
+        expect(stale.ref).toBe(`quay.io/acme/app@${DIGEST}`)
+        expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+
+        // The next window reads successfully and retires the stale entry.
+        jest.mocked(redis.get).mockResolvedValueOnce('5')
+        jest.mocked(builder.getRawOne).mockResolvedValue({ digest: NEW_DIGEST, imageId: 'img-1' })
+        now.mockReturnValue(5_000)
+        const fresh = await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(fresh.ref).toBe(`quay.io/acme/app@${NEW_DIGEST}`)
+        expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    it('does not fail invalidateOrganization when its own epoch bump fails', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const builder = repository.createQueryBuilder('version')
+        const redis = {
+          incr: jest.fn(async () => {
+            throw new Error('redis unavailable')
+          }),
+          get: jest.fn(async () => '0'),
+        }
+        const service = new ImageResolverService(repository, noLogins, redis as unknown as Redis)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+        const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+        // The local entries are dropped either way; the failed bump is only a
+        // logged warning, never a throw or an unhandled rejection.
+        expect(() => service.invalidateOrganization(organization.id)).not.toThrow()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('org-1'))
+
+        // The shared epoch can still have moved (the bump that failed here
+        // succeeded elsewhere): the next check reads it and takes the fresh
+        // answer.
+        jest.mocked(redis.get).mockResolvedValueOnce('4')
+        jest.mocked(builder.getRawOne).mockResolvedValue({ digest: NEW_DIGEST, imageId: 'img-1' })
+        now.mockReturnValue(3_000)
+        const resolved = await service.resolve(organization, 'quay.io/acme/app:v1')
+        expect(resolved.ref).toBe(`quay.io/acme/app@${NEW_DIGEST}`)
+        expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+      } finally {
+        now.mockRestore()
+      }
     })
   })
 

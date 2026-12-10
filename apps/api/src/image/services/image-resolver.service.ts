@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, InternalServerErrorException } from '@nestjs/common'
+import { Injectable, InternalServerErrorException, Logger, Optional } from '@nestjs/common'
+import { InjectRedis } from '@nestjs-modules/ioredis'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository } from 'typeorm'
+import { Redis } from 'ioredis'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { assertSupportedImage } from '../../box/constants/curated-images.constant'
@@ -38,6 +40,9 @@ export type ResolvedImage = {
   /** The catalog row this resolved through, absent when nothing matched. */
   imageId?: string
 }
+
+/** How long a silent Redis may hold the epoch read before the check fails open. */
+const CATALOG_EPOCH_READ_TIMEOUT_MS = 1_000
 
 /**
  * Turns what a caller asked for into the ref a runner is given.
@@ -72,11 +77,26 @@ export class ImageResolverService {
   // window, and the failure-driven refresh fallback above still covers the
   // storm case.
   private static readonly CATALOG_MISS_TTL_MS = 60_000
+  // The cross-replica staleness cost ceiling: one shared-epoch read per
+  // organization per replica per interval, however many resolves land in the
+  // window. Inside it a rebinding tag can still serve its old digest here for
+  // at most the interval; that is the approved trade for not reading Redis on
+  // every resolve.
+  private static readonly IMAGE_CATALOG_EPOCH_CHECK_INTERVAL_MS = 1_000
+  // Sentinel for an organization this replica has never recorded an epoch
+  // for: every real epoch (a Redis INCR result, so >= 1) differs from it,
+  // which is what makes the first check record instead of skip.
+  private static readonly CATALOG_EPOCH_UNSEEN = -1
+
+  private readonly logger = new Logger(ImageResolverService.name)
   // Catalog hits expire through LRU eviction or local org invalidation;
-  // misses additionally expire on their own short TTL (see the loader). Other
-  // instances may retain an old value until a local write or image failure;
-  // that failure-driven refresh fallback is intentional. Singleflight
-  // coalesces the expensive catalog JOINs.
+  // misses additionally expire on their own short TTL (see the loader). A
+  // write on another replica bumps the shared epoch instead, and this
+  // replica's throttled check (one read per organization per interval) drops
+  // the entries minted under an older epoch when it sees the bump; a failed
+  // epoch read leaves the stale value standing until the next window, with
+  // the failure-driven refresh fallback beneath it. Singleflight coalesces
+  // the expensive catalog JOINs and the epoch reads.
   private readonly catalogCache = new TtlLruCache<string, ResolvedImage>(10_000, Number.MAX_SAFE_INTEGER)
   // Credential additions/removals can take 60s to affect proxy routing. Only
   // the boolean route is cached, never credentials themselves; cold PG reads
@@ -87,11 +107,28 @@ export class ImageResolverService {
   // accepted consistency tradeoff that a request joining the old in-flight
   // load may receive that result once; later requests must reload.
   private readonly catalogGenerations = new Map<string, number>()
+  // The one allocator every stored organization generation is drawn from.
+  // Monotonic and process-global, so a value once minted never comes back:
+  // any invalidation — this replica's own or the epoch check's — retires
+  // every loader that read a smaller generation, and a loader whose fill was
+  // skipped by a bump that landed after it merely loses one fill.
+  private nextOrgGeneration = 0
+  // The shared epoch this replica has last accounted for, per organization.
+  // Its own invalidations record the INCR reply; the throttled check records
+  // what the shared epoch reads when it retires local entries. A missing
+  // record reads as CATALOG_EPOCH_UNSEEN, so the first check always compares.
+  private readonly lastSeenEpoch = new Map<string, number>()
+  // When this replica last ran or joined the throttled epoch read, per
+  // organization: the gate that keeps the shared read to one per interval.
+  private readonly lastEpochCheckAt = new Map<string, number>()
 
   constructor(
     @InjectRepository(ImageVersion)
     private readonly versionRepository: Repository<ImageVersion>,
     private readonly registryCredentials: RegistryCredentialService,
+    // Optional so a directly constructed instance (tests, tooling) degrades
+    // to local-only invalidation; every deployment provides the shared client.
+    @Optional() @InjectRedis() private readonly redis?: Redis,
   ) {}
 
   // Org-wide invalidation deliberately favors a simple, reliable fallback over
@@ -99,8 +136,101 @@ export class ImageResolverService {
   // can repeatedly flush every ref and amplify PG/Redis traffic; keeping the
   // optimistic create path cheap is preferred over optimizing that rare storm.
   invalidateOrganization(organizationId: string): void {
-    this.catalogGenerations.set(organizationId, (this.catalogGenerations.get(organizationId) ?? 0) + 1)
+    // Cross-replica invalidation is an INCR, not a delete: other replicas read
+    // the epoch on their throttled checks and drop the entries minted under an
+    // older one. Fire-and-forget — the local entries are already dropped below,
+    // and a failed bump leaves the shared epoch standing until the next write.
+    // The reply records what this replica already knows, so its own next check
+    // does not clear again; a failed bump leaves the record untouched, and the
+    // next check then sees a remote value it has not accounted for and clears
+    // once redundantly — harmless, bounded by the check interval.
+    void this.redis
+      ?.incr(this.catalogEpochKey(organizationId))
+      .then((epoch) => this.lastSeenEpoch.set(organizationId, epoch))
+      .catch((error) =>
+        this.logger.warn(`Failed to bump the image catalog epoch for ${organizationId}: ${this.errorMessage(error)}`),
+      )
+    this.invalidateLocalCatalogEntries(organizationId)
+  }
+
+  // The organization's shared catalog epoch, bumped by every replica's
+  // invalidateOrganization and read by this one's throttled check.
+  private catalogEpochKey(organizationId: string): string {
+    return `image:catalog-epoch:${organizationId}`
+  }
+
+  // Retire the organization's local catalog answers: the generation bump makes
+  // any loader that read the smaller one drop its fill, and the delete drops
+  // the served entries themselves. Deliberately Redis-free — the public
+  // invalidation owns the shared epoch, and the throttled check reuses this
+  // for the remote-detection path, which has no bump of its own to write.
+  private invalidateLocalCatalogEntries(organizationId: string): void {
+    this.setOrgGeneration(organizationId)
     this.catalogCache.deleteWhere((key) => key.startsWith(`${organizationId}\n`))
+  }
+
+  private setOrgGeneration(organizationId: string): void {
+    this.catalogGenerations.set(organizationId, ++this.nextOrgGeneration)
+  }
+
+  // The stale-hit guard: a tag that rebound (or an image that was deleted) on
+  // another replica only retires this replica's cached answers when this check
+  // notices the shared epoch moved. At most one shared read per organization
+  // per interval — the approved hot-path IO ceiling — and resolves landing
+  // inside the window skip it entirely, while concurrent first checks share
+  // one read through the singleflight. The gate and the singleflight entry are
+  // decided back-to-back with no await between, so a resolve either joins the
+  // read in flight or finds the window's timestamp already recorded: never a
+  // second read for the same window. Returns undefined when no read is due, so
+  // the caller skips the await boundary and a gated resolve costs no microtask
+  // on top of the pre-epoch flow.
+  private checkCatalogEpoch(organizationId: string): Promise<void> | undefined {
+    if (!this.redis) return undefined
+    const lastCheckedAt = this.lastEpochCheckAt.get(organizationId)
+    if (
+      lastCheckedAt !== undefined &&
+      Date.now() - lastCheckedAt < ImageResolverService.IMAGE_CATALOG_EPOCH_CHECK_INTERVAL_MS
+    ) {
+      return undefined
+    }
+    return this.singleflight.run(`catalog-epoch:${organizationId}`, async () => {
+      try {
+        const raw = await this.boundedCatalogEpochRead(this.redis as Redis, this.catalogEpochKey(organizationId))
+        const remote = raw === null ? 0 : Number(raw)
+        const lastSeen = this.lastSeenEpoch.get(organizationId) ?? ImageResolverService.CATALOG_EPOCH_UNSEEN
+        if (Number.isFinite(remote) && remote !== lastSeen) {
+          // The shared epoch moved under us: everything cached for this
+          // organization answered an epoch that no longer stands.
+          this.invalidateLocalCatalogEntries(organizationId)
+          this.lastSeenEpoch.set(organizationId, remote)
+        }
+      } catch (error) {
+        // Fail open: the local entries stand until the next window, where the
+        // next check and the pull-failure fallback remain the repair paths.
+        this.logger.warn(`Failed to read the image catalog epoch for ${organizationId}: ${this.errorMessage(error)}`)
+      } finally {
+        this.lastEpochCheckAt.set(organizationId, Date.now())
+      }
+    })
+  }
+
+  // A connected-but-silent Redis never rejects its GET, and this read sits on
+  // the resolve path: bound it with the same deadline the request-path quota
+  // evals use (box-creation-quota.service.ts aligns its constant with this
+  // one). The deadline rejects the wait, not the GET, so a rejection that
+  // lands after the deadline won must not surface as an unhandled one.
+  private boundedCatalogEpochRead(redis: Redis, key: string): Promise<string | null> {
+    const read = redis.get(key)
+    read.catch(() => undefined)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('image catalog epoch read timed out')), CATALOG_EPOCH_READ_TIMEOUT_MS)
+    })
+    return Promise.race([read, deadline]).finally(() => clearTimeout(timer))
+  }
+
+  private errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error)
   }
 
   @WithInstrumentation('image.resolve')
@@ -108,6 +238,13 @@ export class ImageResolverService {
     if (isCuratedSelector(image)) {
       return { ref: assertSupportedImage(image), isOrgOwned: false }
     }
+
+    // Before the catalog and credential reads: the answer below must not be
+    // served from a cache the check is about to retire. The curated path above
+    // stays free of the shared read — it never consults the catalog cache.
+    // Gated windows answer undefined, so a throttled resolve pays no await.
+    const epochCheck = this.checkCatalogEpoch(organization.id)
+    if (epochCheck) await epochCheck
 
     const ref = image as string
     const { host, repository, tag, digest } = parseImageRef(ref)
