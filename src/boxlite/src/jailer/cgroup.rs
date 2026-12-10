@@ -206,6 +206,16 @@ pub fn setup_cgroup(box_id: &str, config: &CgroupConfig) -> Result<PathBuf, Jail
     })
 }
 
+fn ensure_delegation_for_setup(
+    cache: &DelegationCache,
+    boxlite_cgroup: &Path,
+    box_cgroup: &Path,
+) -> Result<u64, CgroupSetupError> {
+    cache
+        .ensure(boxlite_cgroup, None)
+        .map_err(|e| delegation_setup_error(box_cgroup, box_cgroup.is_dir(), e))
+}
+
 /// Crate-internal entry point for sandbox setup that distinguishes replacement
 /// failures from best-effort host cgroup unavailability.
 pub(crate) fn setup_cgroup_for_sandbox(
@@ -213,11 +223,11 @@ pub(crate) fn setup_cgroup_for_sandbox(
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
-    let mut generation = Some(
-        DELEGATION
-            .ensure(&boxlite_cgroup, None)
-            .map_err(CgroupSetupError::Unavailable)?,
-    );
+    let mut generation = Some(ensure_delegation_for_setup(
+        &DELEGATION,
+        &boxlite_cgroup,
+        &box_cgroup,
+    )?);
     recreate_box_cgroup_sync(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation)?;
     finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
 }
@@ -230,11 +240,11 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
-    let mut generation = Some(
-        DELEGATION
-            .ensure(&boxlite_cgroup, None)
-            .map_err(CgroupSetupError::Unavailable)?,
-    );
+    let mut generation = Some(ensure_delegation_for_setup(
+        &DELEGATION,
+        &boxlite_cgroup,
+        &box_cgroup,
+    )?);
     recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation).await?;
     finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
 }
@@ -1749,5 +1759,26 @@ mod tests {
         assert_eq!(create_calls, 3);
         assert_eq!(generation, Some(old + 1));
         assert!(matches!(err, CgroupSetupError::ReplaceFailed(_)));
+    }
+
+    #[test]
+    fn ensure_delegation_for_setup_classifies_existing_vs_missing_box_cgroup() {
+        let parent = tempfile::tempdir().unwrap();
+        let cache = DelegationCache::default();
+
+        // Parent lacks `cgroup.controllers`, so `cache.ensure` fails.
+        // When `box_cgroup` already exists, fail closed with ReplaceFailed.
+        let existing_box = parent.path().join("box-existing");
+        fs::create_dir(&existing_box).unwrap();
+        let err = ensure_delegation_for_setup(&cache, parent.path(), &existing_box).unwrap_err();
+        assert!(matches!(err, CgroupSetupError::ReplaceFailed(_)));
+
+        // When `box_cgroup` does not exist, preserve best-effort Unavailable.
+        let missing_box = parent.path().join("box-missing");
+        let err = ensure_delegation_for_setup(&cache, parent.path(), &missing_box).unwrap_err();
+        assert!(matches!(
+            err,
+            CgroupSetupError::Unavailable(JailerError::Cgroup(_))
+        ));
     }
 }

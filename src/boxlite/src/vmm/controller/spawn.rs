@@ -21,6 +21,8 @@ const NESTED_VIRT_PROBE_PATHS: [&str; 2] = [
     "/sys/module/kvm_amd/parameters/nested",
 ];
 
+const STDIN_FAILURE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Handle to a spawned shim process, either via `std::process::Command` or
 /// Linux's no-fork `clone3` fast path.
 pub(crate) enum SpawnedChild {
@@ -152,6 +154,28 @@ impl ChildGuard {
         }
     }
 
+    async fn try_wait_briefly_async(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let child = self.0.as_mut()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5).min(deadline - now))
+                        .await;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     fn disarm(mut self) -> SpawnedChild {
         self.0.take().expect("ChildGuard already disarmed")
     }
@@ -162,6 +186,30 @@ impl Drop for ChildGuard {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+}
+
+enum ChildStdinHandle {
+    Std(std::process::ChildStdin),
+    #[cfg(target_os = "linux")]
+    File(std::fs::File),
+}
+
+impl std::io::Write for ChildStdinHandle {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Std(stdin) => stdin.write(buf),
+            #[cfg(target_os = "linux")]
+            Self::File(file) => file.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Std(stdin) => stdin.flush(),
+            #[cfg(target_os = "linux")]
+            Self::File(file) => file.flush(),
         }
     }
 }
@@ -355,13 +403,10 @@ impl<'a> ShimSpawner<'a> {
         Ok((jail, keepalive, child_setup))
     }
 
-    fn finish_spawn(
+    fn spawn_child(
         &self,
         jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
-        keepalive: Option<watchdog::Keepalive>,
-        child_setup: Option<watchdog::ChildSetup>,
-        config_json: &str,
-    ) -> BoxliteResult<SpawnedShim> {
+    ) -> BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)> {
         #[cfg(target_os = "linux")]
         self.apply_cpu_quota()?;
 
@@ -370,18 +415,46 @@ impl<'a> ShimSpawner<'a> {
         let stderr_file = self.create_stderr_file()?;
 
         #[cfg(target_os = "linux")]
-        let no_fork_guard = self.try_spawn_no_fork(jail, no_args, &stderr_file, config_json)?;
-        #[cfg(not(target_os = "linux"))]
-        let no_fork_guard: Option<ChildGuard> = None;
+        if let Some(spawned) = self.try_spawn_no_fork_child(jail, no_args, &stderr_file)? {
+            return Ok(spawned);
+        }
 
-        let guard = match no_fork_guard {
-            Some(guard) => guard,
-            None => self.spawn_via_command(
-                jail.command(self.binary_path, no_args),
-                stderr_file,
-                config_json,
-            )?,
-        };
+        self.spawn_command_child(jail.command(self.binary_path, no_args), stderr_file)
+    }
+
+    fn finish_spawn(
+        &self,
+        jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        keepalive: Option<watchdog::Keepalive>,
+        child_setup: Option<watchdog::ChildSetup>,
+        config_json: &str,
+    ) -> BoxliteResult<SpawnedShim> {
+        let (mut guard, stdin) = self.spawn_child(jail)?;
+        if let Some(stdin) = stdin {
+            self.write_config_stdin(&mut guard, stdin, config_json)?;
+        }
+
+        // 9. Close read end in parent (child inherited it via fork/clone)
+        drop(child_setup);
+
+        Ok(SpawnedShim {
+            child: guard.disarm(),
+            keepalive,
+        })
+    }
+
+    async fn finish_spawn_async(
+        &self,
+        jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        keepalive: Option<watchdog::Keepalive>,
+        child_setup: Option<watchdog::ChildSetup>,
+        config_json: &str,
+    ) -> BoxliteResult<SpawnedShim> {
+        let (mut guard, stdin) = self.spawn_child(jail)?;
+        if let Some(stdin) = stdin {
+            self.write_config_stdin_async(&mut guard, stdin, config_json)
+                .await?;
+        }
 
         // 9. Close read end in parent (child inherited it via fork/clone)
         drop(child_setup);
@@ -410,10 +483,11 @@ impl<'a> ShimSpawner<'a> {
     }
 
     /// Async counterpart to [`spawn`](Self::spawn) that awaits `jail.prepare_async()`
-    /// (using `tokio::time::sleep` for cgroup drain retries so async worker threads
-    /// are never blocked and cancellation stops immediately without leaving a
-    /// background thread running) while keeping `clone3` / `cmd.spawn()` on the
-    /// caller thread to preserve `--die-with-parent` and cancellation semantics.
+    /// and uses `tokio::time::sleep` for cgroup drain retries and stdin-failure
+    /// diagnostics so async worker threads are never blocked and cancellation stops
+    /// immediately without leaving a background thread running, while keeping
+    /// `clone3` / `cmd.spawn()` on the caller thread to preserve `--die-with-parent`
+    /// and cancellation semantics.
     pub(crate) async fn spawn_async(
         &self,
         config_json: &str,
@@ -423,31 +497,34 @@ impl<'a> ShimSpawner<'a> {
 
         jail.prepare_async().await?;
 
-        self.finish_spawn(&jail, keepalive, child_setup, config_json)
+        self.finish_spawn_async(&jail, keepalive, child_setup, config_json)
+            .await
     }
 
     #[cfg(target_os = "linux")]
-    fn try_spawn_no_fork(
+    fn try_spawn_no_fork_child(
         &self,
         jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
         args: &[String],
         stderr_file: &std::fs::File,
-        config_json: &str,
-    ) -> BoxliteResult<Option<ChildGuard>> {
+    ) -> BoxliteResult<Option<(ChildGuard, Option<ChildStdinHandle>)>> {
         let Some(mut plan) = jail.build_linux_spawn_plan(self.binary_path, args) else {
             return Ok(None);
         };
         self.configure_env(&mut plan.cmd);
         match super::linux_spawn::spawn_no_fork(&plan, stderr_file)? {
-            super::linux_spawn::NoForkOutcome::Spawned { pid, stdin_write } => {
-                let mut guard = ChildGuard::new(SpawnedChild::from_pid(pid));
-                self.write_config_stdin(&mut guard, stdin_write, config_json)?;
-                Ok(Some(guard))
-            }
+            super::linux_spawn::NoForkOutcome::Spawned { pid, stdin_write } => Ok(Some((
+                ChildGuard::new(SpawnedChild::from_pid(pid)),
+                Some(ChildStdinHandle::File(stdin_write)),
+            ))),
             super::linux_spawn::NoForkOutcome::FallbackToCommand => Ok(None),
         }
     }
 
+    // Write config to stdin, then close (shim reads until EOF).
+    // For typical configs (~2-5KB), write_all completes immediately. For large
+    // configs (>16KB on macOS, >64KB on Linux), write_all blocks until the
+    // child drains the buffer — which it does as its first action in main().
     fn write_config_stdin(
         &self,
         guard: &mut ChildGuard,
@@ -457,10 +534,35 @@ impl<'a> ShimSpawner<'a> {
         if let Err(e) = stdin.write_all(config_json.as_bytes()) {
             drop(stdin);
             let diagnostic = self.diagnose_stdin_failure(guard, &e);
-            tracing::error!("{}", diagnostic.operator());
-            return Err(BoxliteError::Engine(diagnostic.into_client()));
+            return Err(self.log_and_wrap_stdin_error(diagnostic, &e));
         }
         Ok(())
+    }
+
+    async fn write_config_stdin_async(
+        &self,
+        guard: &mut ChildGuard,
+        mut stdin: impl std::io::Write,
+        config_json: &str,
+    ) -> BoxliteResult<()> {
+        if let Err(e) = stdin.write_all(config_json.as_bytes()) {
+            drop(stdin);
+            let status = guard
+                .try_wait_briefly_async(STDIN_FAILURE_WAIT_TIMEOUT)
+                .await;
+            let diagnostic = self.build_stdin_failure_diagnostic(status, &e);
+            return Err(self.log_and_wrap_stdin_error(diagnostic, &e));
+        }
+        Ok(())
+    }
+
+    fn log_and_wrap_stdin_error(
+        &self,
+        diagnostic: HostDiagnostic,
+        e: &std::io::Error,
+    ) -> BoxliteError {
+        tracing::error!(box_id = %self.box_id, error = %e, "{}", diagnostic.operator());
+        BoxliteError::Engine(diagnostic.into_client())
     }
 
     fn diagnose_stdin_failure(
@@ -468,14 +570,27 @@ impl<'a> ShimSpawner<'a> {
         guard: &mut ChildGuard,
         err: &std::io::Error,
     ) -> HostDiagnostic {
+        let status = guard.try_wait_briefly(STDIN_FAILURE_WAIT_TIMEOUT);
+        self.build_stdin_failure_diagnostic(status, err)
+    }
+
+    fn build_stdin_failure_diagnostic(
+        &self,
+        status: Option<std::process::ExitStatus>,
+        err: &std::io::Error,
+    ) -> HostDiagnostic {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::process::ExitStatusExt;
 
         const STDERR_TAIL_BYTES: u64 = 2048;
 
-        let client = "Failed to start box: startup process exited while receiving configuration";
+        let client = if status.is_some() {
+            "Failed to start box: startup process exited while receiving configuration"
+        } else {
+            "Failed to start box: could not deliver startup configuration"
+        };
         let mut details = Vec::new();
-        if let Some(status) = guard.try_wait_briefly(std::time::Duration::from_millis(50)) {
+        if let Some(status) = status {
             if let Some(sig) = status.signal() {
                 details.push(format!("child killed by signal {sig}"));
             } else if let Some(code) = status.code() {
@@ -516,12 +631,11 @@ impl<'a> ShimSpawner<'a> {
         HostDiagnostic::new(client, operator)
     }
 
-    fn spawn_via_command(
+    fn spawn_command_child(
         &self,
         mut cmd: std::process::Command,
         stderr_file: std::fs::File,
-        config_json: &str,
-    ) -> BoxliteResult<ChildGuard> {
+    ) -> BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)> {
         self.configure_env(&mut cmd);
 
         // stdin=piped: config JSON is sent via stdin to avoid /proc/cmdline exposure
@@ -540,16 +654,8 @@ impl<'a> ShimSpawner<'a> {
             BoxliteError::Engine(err_msg)
         })?;
 
-        // Write config to stdin, then close (shim reads until EOF).
-        // For typical configs (~2-5KB), write_all completes immediately. For large
-        // configs (>16KB on macOS, >64KB on Linux), write_all blocks until the
-        // child drains the buffer — which it does as its first action in main().
-        let stdin = child.stdin.take();
-        let mut guard = ChildGuard::new(SpawnedChild::Std(child));
-        if let Some(stdin) = stdin {
-            self.write_config_stdin(&mut guard, stdin, config_json)?;
-        }
-        Ok(guard)
+        let stdin = child.stdin.take().map(ChildStdinHandle::Std);
+        Ok((ChildGuard::new(SpawnedChild::Std(child)), stdin))
     }
 
     fn configure_env(&self, cmd: &mut std::process::Command) {
@@ -977,5 +1083,129 @@ mod tests {
             child_pgid, parent_pgid,
             "shim's pgid must differ from parent's"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_stdin_async_live_child_does_not_block_tokio_and_uses_neutral_client_error() {
+        use std::os::fd::FromRawFd;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let box_id = "test-live-box";
+        let box_dir = tmp.path().join(box_id);
+        std::fs::create_dir_all(&box_dir).expect("mkdir box");
+        let layout = BoxFilesystemLayout::new(box_dir, FsLayoutConfig::without_bind_mount(), false);
+        let options = BoxOptions::default();
+        let spawner = ShimSpawner::new(Path::new("/bin/sleep"), &layout, box_id, &options);
+
+        let child = std::process::Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn live child");
+        let child_pid = child.id();
+        let mut guard = ChildGuard::new(SpawnedChild::Std(child));
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(fds[0]) };
+        let broken_pipe = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current_thread runtime");
+
+        let err = rt.block_on(async {
+            let start = Instant::now();
+            let timer = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                start.elapsed()
+            };
+            let write =
+                spawner.write_config_stdin_async(&mut guard, broken_pipe, "{\"test\":true}");
+            let (write_result, timer_elapsed) = tokio::join!(write, timer);
+            assert!(
+                timer_elapsed < Duration::from_millis(35),
+                "10ms timer took {timer_elapsed:?}; write_config_stdin_async blocked the Tokio worker"
+            );
+            write_result.expect_err("write to broken pipe must fail")
+        });
+
+        match err {
+            BoxliteError::Engine(msg) => {
+                assert_eq!(
+                    msg,
+                    "Failed to start box: could not deliver startup configuration"
+                );
+                crate::util::assert_client_safe(&msg, box_id);
+            }
+            other => panic!("expected BoxliteError::Engine, got {other:?}"),
+        }
+
+        drop(guard);
+        let mut raw_status: libc::c_int = 0;
+        let ret =
+            unsafe { libc::waitpid(child_pid as libc::pid_t, &mut raw_status, libc::WNOHANG) };
+        assert_eq!(
+            ret, -1,
+            "ChildGuard drop must have killed and reaped child {child_pid}"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD),
+            "expected ECHILD proving no zombie child remains"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_stdin_async_exited_child_reports_exit_client_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let box_id = "test-exited-box";
+        let box_dir = tmp.path().join(box_id);
+        std::fs::create_dir_all(&box_dir).expect("mkdir box");
+        let layout = BoxFilesystemLayout::new(box_dir, FsLayoutConfig::without_bind_mount(), false);
+        let options = BoxOptions::default();
+        let spawner = ShimSpawner::new(Path::new("/bin/sh"), &layout, box_id, &options);
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 42")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn exiting child");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let status = child.wait().expect("wait exiting child");
+        assert_eq!(status.code(), Some(42));
+        let mut guard = ChildGuard::new(SpawnedChild::Std(child));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current_thread runtime");
+
+        let err = rt.block_on(async {
+            spawner
+                .write_config_stdin_async(&mut guard, stdin, "{\"test\":true}")
+                .await
+                .expect_err("write to exited child stdin must fail")
+        });
+
+        match err {
+            BoxliteError::Engine(msg) => {
+                assert_eq!(
+                    msg,
+                    "Failed to start box: startup process exited while receiving configuration"
+                );
+                crate::util::assert_client_safe(&msg, box_id);
+            }
+            other => panic!("expected BoxliteError::Engine, got {other:?}"),
+        }
     }
 }

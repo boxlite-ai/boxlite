@@ -9,7 +9,7 @@ use crate::vmm::controller::linux_spawn::{NoForkOutcome, spawn_no_fork};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1013,6 +1013,47 @@ fn cgroup_pids_max_not_bypassed_on_eagain() {
     );
 }
 
+struct OccupantGuard {
+    child: Option<std::process::Child>,
+    cgroup_dir: PathBuf,
+}
+
+impl OccupantGuard {
+    fn spawn(cgroup_dir: PathBuf) -> Self {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard = Self {
+            child: Some(child),
+            cgroup_dir,
+        };
+        fs::write(
+            guard.cgroup_dir.join("cgroup.procs"),
+            guard.child.as_ref().unwrap().id().to_string(),
+        )
+        .unwrap();
+        guard
+    }
+
+    fn release_occupant(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for OccupantGuard {
+    fn drop(&mut self) {
+        self.release_occupant();
+        let _ = fs::remove_dir(&self.cgroup_dir);
+    }
+}
+
 #[test]
 #[ignore = "requires Linux writable cgroup v2 and bubblewrap"]
 fn cgroup_persistent_ebusy_prevents_spawn() {
@@ -1022,31 +1063,7 @@ fn cgroup_persistent_ebusy_prevents_spawn() {
     );
     let box_id = BoxIDMint::mint();
     let cgroup_dir = require_writable_cgroup_dir(box_id.as_str());
-
-    struct OccupantGuard {
-        child: std::process::Child,
-        cgroup_dir: PathBuf,
-    }
-    impl Drop for OccupantGuard {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = fs::remove_dir(&self.cgroup_dir);
-        }
-    }
-
-    let occupant = Command::new("sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    fs::write(cgroup_dir.join("cgroup.procs"), occupant.id().to_string()).unwrap();
-    let _guard = OccupantGuard {
-        child: occupant,
-        cgroup_dir: cgroup_dir.clone(),
-    };
+    let _guard = OccupantGuard::spawn(cgroup_dir);
 
     let env = TestEnv::new(box_id.as_str());
     let script_dir = tempfile::tempdir().unwrap();
@@ -1105,31 +1122,8 @@ fn cgroup_cancelled_spawn_async_stops_before_removal() {
     );
     let box_id = BoxIDMint::mint();
     let cgroup_dir = require_writable_cgroup_dir(box_id.as_str());
-
-    struct OccupantGuard {
-        child: std::process::Child,
-        cgroup_dir: PathBuf,
-    }
-    impl Drop for OccupantGuard {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = fs::remove_dir(&self.cgroup_dir);
-        }
-    }
-
-    let occupant = Command::new("sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    fs::write(cgroup_dir.join("cgroup.procs"), occupant.id().to_string()).unwrap();
-    let _guard = OccupantGuard {
-        child: occupant,
-        cgroup_dir,
-    };
+    let mut guard = OccupantGuard::spawn(cgroup_dir.clone());
+    let ino_before = fs::metadata(&cgroup_dir).unwrap().ino();
 
     let env = TestEnv::new(box_id.as_str());
     let script_dir = tempfile::tempdir().unwrap();
@@ -1149,8 +1143,17 @@ fn cgroup_cancelled_spawn_async_stops_before_removal() {
             "spawn_async must time out while cgroup is EBUSY"
         );
 
+        // Release the occupant so the cgroup becomes removable; if a background
+        // retry were still running after cancellation, it would remove/recreate
+        // the cgroup with a new inode and recreate box directories.
+        guard.release_occupant();
         fs::remove_dir_all(env.layout.root()).unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            fs::metadata(&cgroup_dir).unwrap().ino(),
+            ino_before,
+            "cancelled spawn_async must not replace cgroup after occupant exits"
+        );
         assert!(
             !env.layout.root().exists(),
             "cancelled spawn_async must not recreate box root after removal"

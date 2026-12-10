@@ -90,7 +90,7 @@ impl BwrapSandbox {
                     "Failed to prepare box cgroup: previous box environment could not be reset",
                     format!("box_id={box_id}: {detail}"),
                 );
-                tracing::error!("{}", diagnostic.operator());
+                tracing::error!(id = %box_id, error = %detail, "{}", diagnostic.operator());
                 return Err(BoxliteError::Engine(diagnostic.into_client()));
             }
             Err(cgroup::CgroupSetupError::Unavailable(e)) => {
