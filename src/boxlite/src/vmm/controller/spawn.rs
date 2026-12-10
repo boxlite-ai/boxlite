@@ -409,10 +409,11 @@ impl<'a> ShimSpawner<'a> {
         self.finish_spawn(&jail, keepalive, child_setup, config_json)
     }
 
-    /// Async counterpart to [`spawn`](Self::spawn) that offloads `jail.prepare()`
-    /// to Tokio's blocking pool (so cgroup drain retries never block async
-    /// worker threads) while keeping `clone3` / `cmd.spawn()` on the caller
-    /// thread to preserve `--die-with-parent` and cancellation semantics.
+    /// Async counterpart to [`spawn`](Self::spawn) that awaits `jail.prepare_async()`
+    /// (using `tokio::time::sleep` for cgroup drain retries so async worker threads
+    /// are never blocked and cancellation stops immediately without leaving a
+    /// background thread running) while keeping `clone3` / `cmd.spawn()` on the
+    /// caller thread to preserve `--die-with-parent` and cancellation semantics.
     pub(crate) async fn spawn_async(
         &self,
         config_json: &str,
@@ -420,12 +421,7 @@ impl<'a> ShimSpawner<'a> {
     ) -> BoxliteResult<SpawnedShim> {
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
 
-        let jail = tokio::task::spawn_blocking(move || {
-            jail.prepare()?;
-            Ok::<_, BoxliteError>(jail)
-        })
-        .await
-        .map_err(|e| BoxliteError::Internal(format!("jailer prepare task failed: {e}")))??;
+        jail.prepare_async().await?;
 
         self.finish_spawn(&jail, keepalive, child_setup, config_json)
     }

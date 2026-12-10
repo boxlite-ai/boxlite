@@ -181,8 +181,9 @@ Kernel and cgroup behavior by case:
   retrying `EBUSY` while exiting tasks drain; if replacing an existing per-box
   cgroup fails — such as persistent `EBUSY` after the timeout or `EACCES` —
   `prepare()` fails and aborts spawn rather than reusing the old cgroup).
-  `ShimController::start` offloads `jail.prepare()` to `spawn_blocking` so
-  cgroup drain retries do not block Tokio worker threads, while keeping
+  `ShimController::start` uses `jail.prepare_async()` (`tokio::time::sleep`
+  async backoff), which neither blocks Tokio worker threads nor continues
+  running in a background thread when cancelled, while keeping
   `clone3`/`cmd.spawn()` on the caller thread. When writing the JSON config to
   the shim's stdin pipe fails, `ShimSpawner` logs the child's exit status or
   signal and the tail of `shim.stderr` to the host log (`tracing::error!`)

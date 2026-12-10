@@ -31,41 +31,12 @@ impl Sandbox for BwrapSandbox {
     }
 
     fn setup(&self, ctx: &SandboxContext) -> BoxliteResult<()> {
-        // Preflight: verify bwrap can create user namespaces before proceeding.
-        if bwrap::is_available()
-            && let Err(diagnostic) = bwrap::can_create_user_namespace()
-        {
-            // The fix commands and the `SecurityOptions::disabled()` escape hatch
-            // need a host shell — operator-only. The tenant gets one sentence.
-            tracing::error!(
-                "Sandbox preflight failed: bwrap cannot create user namespaces.\n{}\n\
-                 To skip the sandbox (development only): SecurityOptions::disabled()",
-                diagnostic.operator()
-            );
-            return Err(BoxliteError::Config(diagnostic.into_client()));
-        }
-
+        self.preflight_userns()?;
         let cgroup_config = cgroup::CgroupConfig::from(ctx.resource_limits);
-
-        match cgroup::setup_cgroup_for_sandbox(ctx.id, &cgroup_config) {
-            Ok(path) => {
-                tracing::info!(id = %ctx.id, path = %path.display(), "Cgroup created");
-            }
-            Err(cgroup::CgroupSetupError::ReplaceFailed(detail)) => {
-                let diagnostic = crate::util::HostDiagnostic::new(
-                    "Failed to prepare box cgroup: previous box environment could not be reset",
-                    format!("box_id={}: {detail}", ctx.id),
-                );
-                tracing::error!("{}", diagnostic.operator());
-                return Err(BoxliteError::Engine(diagnostic.into_client()));
-            }
-            Err(cgroup::CgroupSetupError::Unavailable(e)) => {
-                tracing::warn!(id = %ctx.id, error = %e,
-                    "Cgroup setup failed (continuing without cgroup limits)");
-            }
-        }
-
-        Ok(())
+        Self::handle_cgroup_setup_result(
+            ctx.id,
+            cgroup::setup_cgroup_for_sandbox(ctx.id, &cgroup_config),
+        )
     }
 
     fn name(&self) -> &'static str {
@@ -89,6 +60,56 @@ impl Sandbox for BwrapSandbox {
 }
 
 impl BwrapSandbox {
+    fn preflight_userns(&self) -> BoxliteResult<()> {
+        // Preflight: verify bwrap can create user namespaces before proceeding.
+        if bwrap::is_available()
+            && let Err(diagnostic) = bwrap::can_create_user_namespace()
+        {
+            // The fix commands and the `SecurityOptions::disabled()` escape hatch
+            // need a host shell — operator-only. The tenant gets one sentence.
+            tracing::error!(
+                "Sandbox preflight failed: bwrap cannot create user namespaces.\n{}\n\
+                 To skip the sandbox (development only): SecurityOptions::disabled()",
+                diagnostic.operator()
+            );
+            return Err(BoxliteError::Config(diagnostic.into_client()));
+        }
+        Ok(())
+    }
+
+    fn handle_cgroup_setup_result(
+        box_id: &str,
+        result: Result<PathBuf, cgroup::CgroupSetupError>,
+    ) -> BoxliteResult<()> {
+        match result {
+            Ok(path) => {
+                tracing::info!(id = %box_id, path = %path.display(), "Cgroup created");
+            }
+            Err(cgroup::CgroupSetupError::ReplaceFailed(detail)) => {
+                let diagnostic = crate::util::HostDiagnostic::new(
+                    "Failed to prepare box cgroup: previous box environment could not be reset",
+                    format!("box_id={box_id}: {detail}"),
+                );
+                tracing::error!("{}", diagnostic.operator());
+                return Err(BoxliteError::Engine(diagnostic.into_client()));
+            }
+            Err(cgroup::CgroupSetupError::Unavailable(e)) => {
+                tracing::warn!(id = %box_id, error = %e,
+                    "Cgroup setup failed (continuing without cgroup limits)");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn setup_async(&self, ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
+        self.preflight_userns()?;
+        let cgroup_config = cgroup::CgroupConfig::from(ctx.resource_limits);
+        Self::handle_cgroup_setup_result(
+            ctx.id,
+            cgroup::setup_cgroup_for_sandbox_async(ctx.id, &cgroup_config).await,
+        )
+    }
+
     pub(crate) fn wrap_command(&self, ctx: &SandboxContext, cmd: &mut Command) {
         let args: Vec<String> = cmd
             .get_args()

@@ -212,6 +212,34 @@ pub(crate) fn setup_cgroup_for_sandbox(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
+    let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
+    let mut generation = Some(
+        DELEGATION
+            .ensure(&boxlite_cgroup, None)
+            .map_err(CgroupSetupError::Unavailable)?,
+    );
+    recreate_box_cgroup_sync(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation)?;
+    finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
+}
+
+/// Async counterpart to [`setup_cgroup_for_sandbox`] that uses
+/// `tokio::time::sleep` for `EBUSY` backoff so cancellation stops immediately
+/// without blocking Tokio workers or leaving a background thread running.
+pub(crate) async fn setup_cgroup_for_sandbox_async(
+    box_id: &str,
+    config: &CgroupConfig,
+) -> Result<PathBuf, CgroupSetupError> {
+    let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
+    let mut generation = Some(
+        DELEGATION
+            .ensure(&boxlite_cgroup, None)
+            .map_err(CgroupSetupError::Unavailable)?,
+    );
+    recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation).await?;
+    finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
+}
+
+fn prepare_cgroup_setup(box_id: &str) -> Result<(PathBuf, PathBuf), CgroupSetupError> {
     if !BoxID::is_valid(box_id) {
         return Err(CgroupSetupError::Unavailable(JailerError::Cgroup(format!(
             "Invalid box_id for cgroup: {box_id:?}"
@@ -235,22 +263,19 @@ pub(crate) fn setup_cgroup_for_sandbox(
         "Using cgroup base path"
     );
 
-    let mut generation = Some(
-        DELEGATION
-            .ensure(&boxlite_cgroup, None)
-            .map_err(CgroupSetupError::Unavailable)?,
-    );
-    DELEGATION.retry_missing_with(
-        &boxlite_cgroup,
-        &mut generation,
-        || recreate_cgroup_dir(&box_cgroup),
-        CgroupDirError::is_not_found,
-        |e| recreate_error(&box_cgroup, e),
-        CgroupSetupError::Unavailable,
-    )?;
-    generation = DELEGATION.generation(&boxlite_cgroup).or(generation);
+    Ok((boxlite_cgroup, box_cgroup))
+}
+
+fn finish_cgroup_setup(
+    box_id: &str,
+    boxlite_cgroup: &Path,
+    box_cgroup: &Path,
+    mut generation: Option<u64>,
+    config: &CgroupConfig,
+) -> Result<PathBuf, CgroupSetupError> {
+    generation = DELEGATION.generation(boxlite_cgroup).or(generation);
     DELEGATION
-        .apply_limits(&boxlite_cgroup, &mut generation, &box_cgroup, config)
+        .apply_limits(boxlite_cgroup, &mut generation, box_cgroup, config)
         .map_err(CgroupSetupError::Unavailable)?;
 
     tracing::debug!(
@@ -259,7 +284,7 @@ pub(crate) fn setup_cgroup_for_sandbox(
         "Cgroup created"
     );
 
-    Ok(box_cgroup)
+    Ok(box_cgroup.to_path_buf())
 }
 
 static DELEGATION: LazyLock<DelegationCache> = LazyLock::new(DelegationCache::default);
@@ -369,58 +394,33 @@ impl DelegationCache {
         }
     }
 
-    fn retry_missing_with<E, OutErr>(
+    fn retry_missing(
         &self,
         parent: &Path,
         generation: &mut Option<u64>,
-        mut operation: impl FnMut() -> Result<(), E>,
-        is_not_found: impl Fn(&E) -> bool,
-        map_error: impl FnOnce(E) -> OutErr,
-        map_ensure_error: impl FnOnce(JailerError) -> OutErr,
-    ) -> Result<(), OutErr> {
+        mut operation: impl FnMut() -> io::Result<()>,
+        map_error: impl FnOnce(io::Error) -> JailerError,
+    ) -> Result<(), JailerError> {
         match operation() {
-            Err(ref e) if is_not_found(e) => {
-                *generation = Some(self.ensure(parent, *generation).map_err(map_ensure_error)?);
+            Err(ref e) if e.kind() == io::ErrorKind::NotFound => {
+                *generation = Some(self.ensure(parent, *generation)?);
                 operation()
             }
             result => result,
         }
         .map_err(map_error)
     }
-
-    fn retry_missing(
-        &self,
-        parent: &Path,
-        generation: &mut Option<u64>,
-        operation: impl FnMut() -> io::Result<()>,
-        map_error: impl FnOnce(io::Error) -> JailerError,
-    ) -> Result<(), JailerError> {
-        self.retry_missing_with(
-            parent,
-            generation,
-            operation,
-            |e| e.kind() == io::ErrorKind::NotFound,
-            map_error,
-            std::convert::identity,
-        )
-    }
 }
 
-#[derive(Debug)]
-enum CgroupDirError {
-    /// An existing per-box cgroup directory could not be removed or recreated.
-    Replace(io::Error),
-    /// Initial creation of the per-box cgroup directory failed.
-    Create(io::Error),
+enum CreateStep {
+    Done,
+    NeedRemove,
+    Error(io::Error),
 }
 
-impl CgroupDirError {
-    fn is_not_found(&self) -> bool {
-        let err = match self {
-            Self::Replace(e) | Self::Create(e) => e,
-        };
-        err.kind() == io::ErrorKind::NotFound
-    }
+enum CreateRetryAction {
+    Retry,
+    Fail(CgroupSetupError),
 }
 
 fn create_cgroup_dir(path: &Path) -> io::Result<bool> {
@@ -431,36 +431,183 @@ fn create_cgroup_dir(path: &Path) -> io::Result<bool> {
     }
 }
 
+fn try_create_box_cgroup(
+    path: &Path,
+    mut create_dir: impl FnMut(&Path) -> io::Result<()>,
+    is_dir: impl FnOnce(&Path) -> bool,
+) -> CreateStep {
+    match create_dir(path) {
+        Ok(()) => CreateStep::Done,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_dir(path) => {
+            CreateStep::NeedRemove
+        }
+        Err(e) => CreateStep::Error(e),
+    }
+}
+
+fn classify_create_failure(
+    cache: &DelegationCache,
+    parent: &Path,
+    box_cgroup: &Path,
+    generation: &mut Option<u64>,
+    replacing: bool,
+    refreshed: &mut bool,
+    err: io::Error,
+) -> CreateRetryAction {
+    if err.kind() == io::ErrorKind::NotFound && !*refreshed {
+        *refreshed = true;
+        match cache.ensure(parent, *generation) {
+            Ok(new_gen) => {
+                *generation = Some(new_gen);
+                CreateRetryAction::Retry
+            }
+            Err(ensure_err) => {
+                CreateRetryAction::Fail(delegation_setup_error(box_cgroup, replacing, ensure_err))
+            }
+        }
+    } else {
+        CreateRetryAction::Fail(dir_setup_error(box_cgroup, replacing, err))
+    }
+}
+
 /// Create a fresh per-box cgroup directory, replacing any leftover directory from
 /// a previous run so the kernel assigns a new cgroup inode with `kill_seq == 0`.
-fn recreate_cgroup_dir(path: &Path) -> Result<(), CgroupDirError> {
-    recreate_cgroup_dir_with(
-        path,
+/// Preserves `replacing` across `ENOENT` parent-delegation refreshes so any
+/// subsequent failure during replacement stays `ReplaceFailed`.
+fn recreate_box_cgroup_sync(
+    cache: &DelegationCache,
+    parent: &Path,
+    box_cgroup: &Path,
+    generation: &mut Option<u64>,
+) -> Result<(), CgroupSetupError> {
+    recreate_box_cgroup_with(
+        cache,
+        parent,
+        box_cgroup,
+        generation,
         |p| fs::create_dir(p),
         Path::is_dir,
         remove_dir_retrying_busy,
     )
 }
 
-fn recreate_cgroup_dir_with(
-    path: &Path,
+fn recreate_box_cgroup_with(
+    cache: &DelegationCache,
+    parent: &Path,
+    box_cgroup: &Path,
+    generation: &mut Option<u64>,
     mut create_dir: impl FnMut(&Path) -> io::Result<()>,
-    is_dir: impl FnOnce(&Path) -> bool,
-    remove_dir: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<(), CgroupDirError> {
-    match create_dir(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_dir(path) => {
-            remove_dir(path).map_err(CgroupDirError::Replace)?;
-            create_dir(path).map_err(CgroupDirError::Replace)
+    mut is_dir: impl FnMut(&Path) -> bool,
+    mut remove_dir: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), CgroupSetupError> {
+    let mut replacing = false;
+    let mut refreshed = false;
+    loop {
+        let err = match try_create_box_cgroup(box_cgroup, &mut create_dir, &mut is_dir) {
+            CreateStep::Done => return Ok(()),
+            CreateStep::NeedRemove => {
+                replacing = true;
+                if let Err(e) = remove_dir(box_cgroup) {
+                    return Err(dir_setup_error(box_cgroup, replacing, e));
+                }
+                match create_dir(box_cgroup) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                }
+            }
+            CreateStep::Error(e) => e,
+        };
+        match classify_create_failure(
+            cache,
+            parent,
+            box_cgroup,
+            generation,
+            replacing,
+            &mut refreshed,
+            err,
+        ) {
+            CreateRetryAction::Retry => continue,
+            CreateRetryAction::Fail(setup_err) => return Err(setup_err),
         }
-        Err(e) => Err(CgroupDirError::Create(e)),
+    }
+}
+
+async fn recreate_box_cgroup_async(
+    cache: &DelegationCache,
+    parent: &Path,
+    box_cgroup: &Path,
+    generation: &mut Option<u64>,
+) -> Result<(), CgroupSetupError> {
+    let mut replacing = false;
+    let mut refreshed = false;
+    loop {
+        let err = match try_create_box_cgroup(box_cgroup, |p| fs::create_dir(p), Path::is_dir) {
+            CreateStep::Done => return Ok(()),
+            CreateStep::NeedRemove => {
+                replacing = true;
+                if let Err(e) = remove_dir_retrying_busy_async(box_cgroup).await {
+                    return Err(dir_setup_error(box_cgroup, replacing, e));
+                }
+                match fs::create_dir(box_cgroup) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                }
+            }
+            CreateStep::Error(e) => e,
+        };
+        match classify_create_failure(
+            cache,
+            parent,
+            box_cgroup,
+            generation,
+            replacing,
+            &mut refreshed,
+            err,
+        ) {
+            CreateRetryAction::Retry => continue,
+            CreateRetryAction::Fail(setup_err) => return Err(setup_err),
+        }
+    }
+}
+
+const CGROUP_REMOVE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+struct BusyBackoff {
+    start: std::time::Instant,
+    max_wait: std::time::Duration,
+    delay: std::time::Duration,
+}
+
+impl BusyBackoff {
+    fn new(max_wait: std::time::Duration) -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            max_wait,
+            delay: std::time::Duration::from_millis(5),
+        }
+    }
+
+    fn next_wait(&mut self, err: io::Error) -> Result<std::time::Duration, io::Error> {
+        if err.raw_os_error() != Some(libc::EBUSY) {
+            return Err(err);
+        }
+        let elapsed = self.start.elapsed();
+        if elapsed >= self.max_wait {
+            return Err(err);
+        }
+        let wait = self.delay.min(self.max_wait.saturating_sub(elapsed));
+        self.delay = (self.delay * 2).min(std::time::Duration::from_millis(20));
+        Ok(wait)
     }
 }
 
 fn remove_dir_retrying_busy(path: &Path) -> io::Result<()> {
-    const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-    remove_dir_retrying_busy_with(path, MAX_WAIT, |p| fs::remove_dir(p), std::thread::sleep)
+    remove_dir_retrying_busy_with(
+        path,
+        CGROUP_REMOVE_MAX_WAIT,
+        |p| fs::remove_dir(p),
+        std::thread::sleep,
+    )
 }
 
 fn remove_dir_retrying_busy_with(
@@ -469,22 +616,23 @@ fn remove_dir_retrying_busy_with(
     mut remove_dir: impl FnMut(&Path) -> io::Result<()>,
     mut sleep: impl FnMut(std::time::Duration),
 ) -> io::Result<()> {
-    let start = std::time::Instant::now();
-    let mut delay = std::time::Duration::from_millis(5);
+    let mut backoff = BusyBackoff::new(max_wait);
     loop {
         match remove_dir(path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
-                let elapsed = start.elapsed();
-                if elapsed >= max_wait {
-                    return Err(e);
-                }
-                let remaining = max_wait.saturating_sub(elapsed);
-                sleep(delay.min(remaining));
-                delay = (delay * 2).min(std::time::Duration::from_millis(20));
-            }
-            Err(e) => return Err(e),
+            Err(e) => sleep(backoff.next_wait(e)?),
+        }
+    }
+}
+
+async fn remove_dir_retrying_busy_async(path: &Path) -> io::Result<()> {
+    let mut backoff = BusyBackoff::new(CGROUP_REMOVE_MAX_WAIT);
+    loop {
+        match fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => tokio::time::sleep(backoff.next_wait(e)?).await,
         }
     }
 }
@@ -496,13 +644,25 @@ fn create_error(path: &Path, e: io::Error) -> JailerError {
     ))
 }
 
-fn recreate_error(path: &Path, err: CgroupDirError) -> CgroupSetupError {
-    match err {
-        CgroupDirError::Replace(e) => CgroupSetupError::ReplaceFailed(format!(
-            "Failed to replace cgroup at {}: {e}",
+fn dir_setup_error(path: &Path, replacing: bool, err: io::Error) -> CgroupSetupError {
+    if replacing {
+        CgroupSetupError::ReplaceFailed(format!(
+            "Failed to replace cgroup at {}: {err}",
             path.display()
-        )),
-        CgroupDirError::Create(e) => CgroupSetupError::Unavailable(create_error(path, e)),
+        ))
+    } else {
+        CgroupSetupError::Unavailable(create_error(path, err))
+    }
+}
+
+fn delegation_setup_error(path: &Path, replacing: bool, err: JailerError) -> CgroupSetupError {
+    if replacing {
+        CgroupSetupError::ReplaceFailed(format!(
+            "Failed to replace cgroup at {}: {err}",
+            path.display()
+        ))
+    } else {
+        CgroupSetupError::Unavailable(err)
     }
 }
 
@@ -1396,25 +1556,25 @@ mod tests {
 
     #[test]
     fn recreate_cgroup_dir_replaces_existing_empty_dir() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = delegation_fixture();
+        let cache = DelegationCache::default();
+        let mut generation = Some(cache.ensure(parent.path(), None).unwrap());
         let box_dir = parent.path().join("box-1");
 
         // First creation succeeds.
-        recreate_cgroup_dir(&box_dir).unwrap();
+        recreate_box_cgroup_sync(&cache, parent.path(), &box_dir, &mut generation).unwrap();
         assert!(box_dir.is_dir());
 
         // Recreating an existing empty directory removes and recreates it.
-        recreate_cgroup_dir(&box_dir).unwrap();
+        recreate_box_cgroup_sync(&cache, parent.path(), &box_dir, &mut generation).unwrap();
         assert!(box_dir.is_dir());
 
-        // Unlike create_cgroup_dir, recreate_cgroup_dir attempts remove_dir on an
+        // Unlike create_cgroup_dir, recreate_box_cgroup_sync attempts remove_dir on an
         // existing directory (observable on regular filesystems via ENOTEMPTY).
         fs::write(box_dir.join("sentinel"), b"x").unwrap();
-        let err = recreate_cgroup_dir(&box_dir).unwrap_err();
-        assert!(matches!(
-            err,
-            CgroupDirError::Replace(ref e) if e.raw_os_error() == Some(libc::ENOTEMPTY)
-        ));
+        let err =
+            recreate_box_cgroup_sync(&cache, parent.path(), &box_dir, &mut generation).unwrap_err();
+        assert!(matches!(err, CgroupSetupError::ReplaceFailed(_)));
     }
 
     #[test]
@@ -1430,40 +1590,44 @@ mod tests {
 
     #[test]
     fn recreate_cgroup_dir_classifies_replace_vs_initial_create_errors() {
+        let parent = delegation_fixture();
+        let cache = DelegationCache::default();
+        let mut generation = Some(cache.ensure(parent.path(), None).unwrap());
         let path = Path::new("/sys/fs/cgroup/boxlite/box-1");
 
         // Existing directory failing removal with EBUSY -> ReplaceFailed.
-        let ebusy = recreate_cgroup_dir_with(
+        let ebusy = recreate_box_cgroup_with(
+            &cache,
+            parent.path(),
             path,
+            &mut generation,
             |_| Err(io::Error::from_raw_os_error(libc::EEXIST)),
             |_| true,
             |_| Err(io::Error::from_raw_os_error(libc::EBUSY)),
         )
         .unwrap_err();
-        assert!(!ebusy.is_not_found());
-        assert!(matches!(
-            recreate_error(path, ebusy),
-            CgroupSetupError::ReplaceFailed(_)
-        ));
+        assert!(matches!(ebusy, CgroupSetupError::ReplaceFailed(_)));
 
         // Existing directory failing removal with EACCES -> ReplaceFailed.
-        let replace_eacces = recreate_cgroup_dir_with(
+        let replace_eacces = recreate_box_cgroup_with(
+            &cache,
+            parent.path(),
             path,
+            &mut generation,
             |_| Err(io::Error::from_raw_os_error(libc::EEXIST)),
             |_| true,
             |_| Err(io::Error::from_raw_os_error(libc::EACCES)),
         )
         .unwrap_err();
-        assert!(!replace_eacces.is_not_found());
-        assert!(matches!(
-            recreate_error(path, replace_eacces),
-            CgroupSetupError::ReplaceFailed(_)
-        ));
+        assert!(matches!(replace_eacces, CgroupSetupError::ReplaceFailed(_)));
 
         // Existing directory removed, then recreate failing with EACCES -> ReplaceFailed.
         let mut create_calls = 0;
-        let recreate_eacces = recreate_cgroup_dir_with(
+        let recreate_eacces = recreate_box_cgroup_with(
+            &cache,
+            parent.path(),
             path,
+            &mut generation,
             |_| {
                 create_calls += 1;
                 if create_calls == 1 {
@@ -1476,65 +1640,114 @@ mod tests {
             |_| Ok(()),
         )
         .unwrap_err();
-        assert!(!recreate_eacces.is_not_found());
         assert!(matches!(
-            recreate_error(path, recreate_eacces),
+            recreate_eacces,
             CgroupSetupError::ReplaceFailed(_)
         ));
 
         // Non-existing directory failing initial create with EACCES -> Unavailable.
-        let create_eacces = recreate_cgroup_dir_with(
+        let create_eacces = recreate_box_cgroup_with(
+            &cache,
+            parent.path(),
             path,
+            &mut generation,
             |_| Err(io::Error::from_raw_os_error(libc::EACCES)),
             |_| panic!("is_dir must not be called on non-EEXIST error"),
             |_| panic!("remove_dir must not be called when directory did not exist"),
         )
         .unwrap_err();
-        assert!(!create_eacces.is_not_found());
         assert!(matches!(
-            recreate_error(path, create_eacces),
+            create_eacces,
             CgroupSetupError::Unavailable(JailerError::Cgroup(_))
         ));
 
-        // Post-remove create_dir returning ENOENT triggers parent delegation refresh via retry_missing_with.
-        let parent = delegation_fixture();
+        // Post-remove create_dir returning ENOENT triggers parent delegation refresh and succeeds on retry.
         let control = parent.path().join("cgroup.subtree_control");
+        let old = generation.unwrap();
+        fs::write(&control, "").unwrap();
+        let mut attempts = 0;
+        recreate_box_cgroup_with(
+            &cache,
+            parent.path(),
+            path,
+            &mut generation,
+            |_| {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                    2 => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+                    _ => Ok(()),
+                }
+            },
+            |_| true,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(generation, Some(old + 1));
+    }
+
+    #[test]
+    fn recreate_cgroup_dir_preserves_replace_failed_when_enoent_refresh_fails() {
+        let parent = delegation_fixture();
         let cache = DelegationCache::default();
         let old = cache.ensure(parent.path(), None).unwrap();
-        fs::write(&control, "").unwrap();
+        // Remove cgroup.controllers so DELEGATION.ensure fails during ENOENT refresh.
+        fs::remove_file(parent.path().join("cgroup.controllers")).unwrap();
+
+        let path = Path::new("/sys/fs/cgroup/boxlite/box-1");
         let mut generation = Some(old);
-        let mut attempts = 0;
-        cache
-            .retry_missing_with(
-                parent.path(),
-                &mut generation,
-                || {
-                    attempts += 1;
-                    if attempts == 1 {
-                        let mut calls = 0;
-                        recreate_cgroup_dir_with(
-                            path,
-                            |_| {
-                                calls += 1;
-                                if calls == 1 {
-                                    Err(io::Error::from_raw_os_error(libc::EEXIST))
-                                } else {
-                                    Err(io::Error::from_raw_os_error(libc::ENOENT))
-                                }
-                            },
-                            |_| true,
-                            |_| Ok(()),
-                        )
-                    } else {
-                        Ok(())
-                    }
-                },
-                CgroupDirError::is_not_found,
-                |e| recreate_error(path, e),
-                CgroupSetupError::Unavailable,
-            )
-            .unwrap();
-        assert_eq!(attempts, 2);
+        let mut create_calls = 0;
+        let err = recreate_box_cgroup_with(
+            &cache,
+            parent.path(),
+            path,
+            &mut generation,
+            |_| {
+                create_calls += 1;
+                if create_calls == 1 {
+                    Err(io::Error::from_raw_os_error(libc::EEXIST))
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::ENOENT))
+                }
+            },
+            |_| true,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CgroupSetupError::ReplaceFailed(_)));
+    }
+
+    #[test]
+    fn recreate_cgroup_dir_preserves_replace_failed_when_retry_after_enoent_refresh_fails_with_eacces()
+     {
+        let parent = delegation_fixture();
+        let cache = DelegationCache::default();
+        let old = cache.ensure(parent.path(), None).unwrap();
+        fs::write(parent.path().join("cgroup.subtree_control"), "").unwrap();
+
+        let path = Path::new("/sys/fs/cgroup/boxlite/box-1");
+        let mut generation = Some(old);
+        let mut create_calls = 0;
+        let err = recreate_box_cgroup_with(
+            &cache,
+            parent.path(),
+            path,
+            &mut generation,
+            |_| {
+                create_calls += 1;
+                match create_calls {
+                    1 => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                    2 => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+                    _ => Err(io::Error::from_raw_os_error(libc::EACCES)),
+                }
+            },
+            |_| true,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(create_calls, 3);
         assert_eq!(generation, Some(old + 1));
+        assert!(matches!(err, CgroupSetupError::ReplaceFailed(_)));
     }
 }

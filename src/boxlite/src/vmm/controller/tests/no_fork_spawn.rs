@@ -881,11 +881,18 @@ fn cgroup_restart_after_reap_box_succeeds() {
     );
 
     let options = BoxOptions::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
 
     // First start: verify stdin is received and child runs inside the box cgroup.
-    let mut spawned1 = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
-        .spawn("{\"run\":1}", true)
-        .expect("initial spawn must succeed");
+    let mut spawned1 = rt
+        .block_on(
+            ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+                .spawn_async("{\"run\":1}", true),
+        )
+        .expect("initial spawn_async must succeed");
 
     let cg1 = wait_for_file(&cgroup_out, Duration::from_secs(5));
     assert!(
@@ -923,9 +930,12 @@ fn cgroup_restart_after_reap_box_succeeds() {
     let _ = fs::remove_file(&cgroup_out);
 
     // Second start with the same box_id must succeed without kernel kill_seq SIGKILL.
-    let mut spawned2 = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
-        .spawn("{\"run\":2}", true)
-        .expect("restart after reap_box must succeed");
+    let mut spawned2 = rt
+        .block_on(
+            ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+                .spawn_async("{\"run\":2}", true),
+        )
+        .expect("restart_async after reap_box must succeed");
 
     let ino2 = fs::metadata(&cgroup_dir).unwrap().ino();
     assert_ne!(
@@ -1084,4 +1094,70 @@ fn cgroup_persistent_ebusy_prevents_spawn() {
         !ran_marker.exists(),
         "shim script must not be spawned when cgroup replacement fails with EBUSY"
     );
+}
+
+#[test]
+#[ignore = "requires Linux writable cgroup v2 and bubblewrap"]
+fn cgroup_cancelled_spawn_async_stops_before_removal() {
+    assert!(
+        crate::jailer::bwrap::is_available(),
+        "test requires bubblewrap"
+    );
+    let box_id = BoxIDMint::mint();
+    let cgroup_dir = require_writable_cgroup_dir(box_id.as_str());
+
+    struct OccupantGuard {
+        child: std::process::Child,
+        cgroup_dir: PathBuf,
+    }
+    impl Drop for OccupantGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_dir(&self.cgroup_dir);
+        }
+    }
+
+    let occupant = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(cgroup_dir.join("cgroup.procs"), occupant.id().to_string()).unwrap();
+    let _guard = OccupantGuard {
+        child: occupant,
+        cgroup_dir,
+    };
+
+    let env = TestEnv::new(box_id.as_str());
+    let script_dir = tempfile::tempdir().unwrap();
+    let binary = write_script(script_dir.path(), "cancel_probe.sh", "exit 0");
+    let options = BoxOptions::default();
+
+    let spawner = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(25), spawner.spawn_async("{}", true)).await;
+        assert!(
+            timed_out.is_err(),
+            "spawn_async must time out while cgroup is EBUSY"
+        );
+
+        fs::remove_dir_all(env.layout.root()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !env.layout.root().exists(),
+            "cancelled spawn_async must not recreate box root after removal"
+        );
+        assert!(
+            !env.layout.sockets_dir().exists(),
+            "cancelled spawn_async must not recreate sockets dir after removal"
+        );
+    });
 }
