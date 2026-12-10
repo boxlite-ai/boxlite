@@ -8,6 +8,7 @@ import { BoxCreationAdmissionUnavailableError, BoxCreationLimitExceededError } f
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
 const organizationId = '11111111-1111-4111-8111-111111111111'
@@ -338,6 +339,23 @@ describe('BoxCreationQuotaService', () => {
     await service.handleBoxStateUpdated(new BoxStateUpdatedEvent(value, BoxState.ERROR, BoxState.STOPPED))
 
     expect(String(redis.eval.mock.calls[0][0])).toContain("redis.call('INCR'")
+  })
+
+  // A PENDING/REJECTED Box never held a quota slot: sliding between counted
+  // states on its way to a verdict — or recovering ERROR -> STARTED before
+  // admission committed — must not INCR a slot it never reserved (nor DECR on
+  // its way down, which would corrupt the count for admitted Boxes).
+  it('does not count an unadmitted Box moving between counted states', async () => {
+    const { service, redis } = makeService()
+    for (const creationAdmission of [BoxCreationAdmission.PENDING, BoxCreationAdmission.REJECTED]) {
+      const value = box()
+      value.state = BoxState.STOPPED
+      value.creationAdmission = creationAdmission
+
+      await service.handleBoxStateUpdated(new BoxStateUpdatedEvent(value, BoxState.ERROR, BoxState.STOPPED))
+    }
+
+    expect(redis.eval).not.toHaveBeenCalled()
   })
 
   it('does no Redis work when the POC is disabled', async () => {

@@ -13,6 +13,7 @@ import { DataSource, EntityManager, In, MoreThan, Not } from 'typeorm'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
@@ -244,6 +245,11 @@ export class BoxCreationQuotaService {
     const wasCounted = !excludedStates.has(event.oldState)
     const isCounted = !excludedStates.has(event.newState)
     if (wasCounted === isCounted) return
+    // Only commercially admitted Boxes participate in the quota count: a
+    // PENDING/REJECTED Box sliding between counted states on its way to a
+    // verdict (or recovering ERROR -> STARTED before admission committed)
+    // must not INCR a slot it never reserved.
+    if (!isBoxCommerciallyAdmitted(event.box)) return
 
     try {
       if (isCounted) {

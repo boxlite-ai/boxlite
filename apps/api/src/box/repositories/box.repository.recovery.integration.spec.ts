@@ -11,6 +11,7 @@ import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxRepository } from './box.repository'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -122,6 +123,25 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
 
     await expect(repository.recoverFromCreateTimeout(box.id)).resolves.toBeNull()
     expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
+  })
+
+  // A commercially rejected Box never held a quota slot, and starting it here
+  // would count one (HEXISTS on an absent reservation answers
+  // BoxConflictError); its rejection is final, so neither rescue may start it.
+  it('answers null for both rescues when the ERROR box was commercially rejected', async () => {
+    const box = erroredBox('rejected-rescue', {
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      creationAdmission: BoxCreationAdmission.REJECTED,
+      runnerId: '00000000-0000-4000-8000-000000000001',
+    })
+    await boxes.insert(box)
+
+    await expect(repository.recoverFromCreateTimeout(box.id)).resolves.toBeNull()
+    await expect(repository.recoverFromReconciliationError(box.id)).resolves.toBeNull()
+
+    const persisted = await boxes.findOneByOrFail({ id: box.id })
+    expect(persisted.state).toBe(BoxState.ERROR)
+    expect(persisted.creationAdmission).toBe(BoxCreationAdmission.REJECTED)
   })
 
   it('recovers a reconciliation-marked ERROR box whose CREATE_BOX job finished late', async () => {

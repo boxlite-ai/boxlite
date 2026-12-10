@@ -8,6 +8,7 @@ import { ConflictException, RequestTimeoutException } from '@nestjs/common'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.error'
+import { BoxConflictError } from '../box/errors/box-conflict.error'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxService } from '../box/services/box.service'
 import { Context } from '../common/context/context'
@@ -291,6 +292,76 @@ describe('BoxliteBoxController creation limit', () => {
     expect(admissionSignal?.aborted).toBe(true)
     // The token releases when the aborted finalize settles.
     expect(work.done).toHaveBeenCalledTimes(1)
+  })
+
+  // A fast runner failure moves the box out of PENDING before the admitted
+  // guard's UPDATE matches, so finalize rejects with the guard's 409 — the
+  // admission race's own artifact of that same failure. The waiter's already
+  // settled BoxReadinessError is the real cause and must win the report.
+  it('does not let the admitted guard 409 mask the captured startup failure', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn(async () => {
+        throw new BoxConflictError()
+      }),
+      reject: jest.fn(),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
+    boxStateWaiter.waitForStarted.mockRejectedValue(
+      new BoxReadinessError({
+        message: 'Box state transition failed',
+        code: 'BOX_STATE_TRANSITION_FAILED',
+        boxId: 'box-1',
+      }),
+    )
+
+    await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBeInstanceOf(
+      BoxReadinessError,
+    )
+    // The compensate path still records the admission-race artifact as the
+    // persisted rejection reason; only the reported error changes.
+    expect(speculativeAdmission.reject).toHaveBeenCalledWith(expect.anything(), expect.any(BoxConflictError))
+  })
+
+  // A commercial rejection (a real Commerce answer) is not an artifact: it
+  // still wins the report over the readiness error it raced.
+  it('keeps a commercial rejection winning the report over the captured startup failure', async () => {
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    const commercialRejection = new BoxCreationLimitExceededError(3, 3)
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn(() => work),
+      finalize: jest.fn(async () => {
+        throw commercialRejection
+      }),
+      reject: jest.fn(),
+    }
+    const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
+    boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
+    boxStateWaiter.waitForStarted.mockRejectedValue(
+      new BoxReadinessError({
+        message: 'Box state transition failed',
+        code: 'BOX_STATE_TRANSITION_FAILED',
+        boxId: 'box-1',
+      }),
+    )
+
+    await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBe(
+      commercialRejection,
+    )
   })
 
   it('does not wait for startup when the repository rejects at the limit', async () => {

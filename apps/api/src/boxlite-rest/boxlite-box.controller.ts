@@ -27,6 +27,7 @@ import {
   Optional,
   HttpException,
 } from '@nestjs/common'
+import { BoxConflictError } from '../box/errors/box-conflict.error'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
@@ -267,12 +268,20 @@ export class BoxliteBoxController {
             // aborting finalize (or of a cancel from the admission side): a
             // commercial rejection that raced it wins the report. A settled
             // startup failure (BoxReadinessError) is the real cause and wins
-            // over finalize's abort artifact.
+            // over finalize's abort artifact — including the admitted guard's
+            // BoxConflictError, which is the admission race's own artifact of
+            // that same runner failure and not a commercial rejection.
             const isAbortArtifact = (first.error as Error | undefined)?.name === 'AbortError'
-            if (isAbortArtifact || first.error instanceof BoxReadinessError) {
+            const readinessFailure = first.error instanceof BoxReadinessError
+            if (isAbortArtifact || readinessFailure) {
               const settled = await admissionOutcome
-              if (settled.kind === 'admission-failed' && (settled.error as Error | undefined)?.name !== 'AbortError') {
-                throw settled.error
+              if (settled.kind === 'admission-failed') {
+                const settledError = settled.error as Error | undefined
+                const settledArtifact =
+                  settledError?.name === 'AbortError' || (readinessFailure && settled.error instanceof BoxConflictError)
+                if (!settledArtifact) {
+                  throw settled.error
+                }
               }
             }
             throw first.error

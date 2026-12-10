@@ -1188,6 +1188,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         id: boxId,
         state: BoxState.ERROR,
         desiredState: BoxDesiredState.STARTED,
+        // A commercially rejected Box never held a quota slot, and starting it
+        // here would count one (HEXISTS on an absent reservation answers
+        // BoxConflictError); its rejection is final.
+        creationAdmission: Not(BoxCreationAdmission.REJECTED),
         ...errorGuard,
       })
       .returning('*')
