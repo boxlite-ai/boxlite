@@ -32,7 +32,7 @@ function createGuard() {
     findOne: jest.fn().mockResolvedValue(organization),
   }
   const organizationUserService = {
-    findOne: jest.fn().mockResolvedValue(organizationUser),
+    findOneCached: jest.fn().mockResolvedValue(organizationUser),
   }
 
   const guard = new OrganizationAccessGuard(organizationService as any, organizationUserService as any)
@@ -61,7 +61,7 @@ describe('OrganizationAccessGuard', () => {
     await expect(guard.canActivate(httpContext(request))).resolves.toBe(true)
 
     expect(mocks.organizationService.findOne).toHaveBeenCalledWith('org-123')
-    expect(mocks.organizationUserService.findOne).toHaveBeenCalledWith('org-123', 'user-1')
+    expect(mocks.organizationUserService.findOneCached).toHaveBeenCalledWith('org-123', 'user-1')
     expect(request.user).toMatchObject({
       organizationId: 'org-123',
       organization: { id: 'org-123' },
@@ -85,7 +85,7 @@ describe('OrganizationAccessGuard', () => {
     await expect(guard.canActivate(httpContext(request))).resolves.toBe(false)
 
     expect(mocks.organizationService.findOne).not.toHaveBeenCalled()
-    expect(mocks.organizationUserService.findOne).not.toHaveBeenCalled()
+    expect(mocks.organizationUserService.findOneCached).not.toHaveBeenCalled()
   })
 
   // The membership lookup answers for any user: TypeORM drops a where condition

@@ -493,7 +493,7 @@ mod tests {
         for (client, target) in [(&store, "/work"), (&other, "/second")] {
             client
                 .update_mounts(TEST_ID_1, |mounts| {
-                    mounts.declare(crate::MountRequest {
+                    mounts.declare(crate::MountOptions {
                         source: "/srv/data".into(),
                         target: target.into(),
                         read_only: true,
@@ -566,7 +566,7 @@ mod tests {
             reopened
                 .update_mounts(TEST_ID_1, |mounts| {
                     mounts.forget("/work");
-                    mounts.declare(crate::MountRequest {
+                    mounts.declare(crate::MountOptions {
                         source: "/srv/data".into(),
                         target: "/late".into(),
                         read_only: false,

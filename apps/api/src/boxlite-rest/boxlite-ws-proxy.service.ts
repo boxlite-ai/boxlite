@@ -23,13 +23,16 @@ import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { hasOrganizationResourcePermissions } from '../organization/guards/organization-resource-action.guard'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
+import { AttachHandshake, respondAndClose } from './attach-handshake'
 import { AuditService } from '../audit/services/audit.service'
 import { AttachAuditSession } from './attach-audit-session'
+import { requestTiming } from '../common/utils/request-timing.util'
 
 type RunnerUpgradeRequest = IncomingMessage & {
   __boxliteRunner?: Runner
   __boxliteRunnerBoxId?: string
   __boxliteAttachAudit?: AttachAuditSession
+  __boxliteAttachHandshake?: AttachHandshake
 }
 
 // Matches /api/v1/boxes/<id>/executions/<id>/attach and the
@@ -102,6 +105,7 @@ export class BoxliteWsProxyService {
             proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
           }
           ;(req as RunnerUpgradeRequest).__boxliteAttachAudit?.bind(proxyReq)
+          ;(req as RunnerUpgradeRequest).__boxliteAttachHandshake?.bind(proxyReq)
         },
       },
     })
@@ -121,9 +125,11 @@ export class BoxliteWsProxyService {
 
   /**
    * Resolve auth + box + runner, then hand the upgrade to the shared
-   * proxy middleware. Closes the socket cleanly on any failure.
+   * proxy middleware. Closes the socket cleanly on any failure, and stops
+   * once the client is gone.
    */
   async upgrade(req: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
+    const timing = requestTiming(req)
     const match = this.matchAttachPath(req.url)
     if (!match) {
       socket.destroy()
@@ -131,16 +137,20 @@ export class BoxliteWsProxyService {
     }
 
     if (req.headers['idempotency-key'] !== undefined) {
-      this.respondAndClose(socket, 400, 'Bad Request')
+      respondAndClose(socket, 400, 'Bad Request')
       return
     }
+    // Node removes the HTTP server's socket `error` listener before emitting `upgrade`,
+    // and the proxy installs its own only once the runner request starts.
+    const handshake = new AttachHandshake(socket)
     // Browsers cannot set `Authorization` on a WebSocket; they send a ticket.
     const auth = req.headers['authorization']
       ? await this.authenticate(req, match.tenant)
       : await this.authenticateTicket(req, match)
 
+    if (socket.destroyed) return
     if (!auth) {
-      this.respondAndClose(socket, 401, 'Unauthorized')
+      respondAndClose(socket, 401, 'Unauthorized')
       return
     }
     // The runner authenticates the proxy, not the ticket. Drop it before
@@ -149,17 +159,19 @@ export class BoxliteWsProxyService {
 
     try {
       const box = await this.boxService.findOneByIdOrName(match.boxId, auth.organization.id)
+      if (socket.destroyed) return
       if (!box?.runnerId) {
-        this.respondAndClose(socket, 404, 'Not Found')
+        respondAndClose(socket, 404, 'Not Found')
         return
       }
       // A ticket names the box it was issued for, by id; the URL may use a name.
       if (auth.ticketBoxId !== undefined && auth.ticketBoxId !== box.id) {
-        this.respondAndClose(socket, 401, 'Unauthorized')
+        respondAndClose(socket, 401, 'Unauthorized')
         return
       }
       if (box.autoResume) {
-        await this.autoResume.ensureReady(box.id, auth.organization)
+        await this.autoResume.ensureReady(box, auth.organization, undefined, timing)
+        if (socket.destroyed) return
       }
       // Opening a WS attach is user activity,
       // so the autostop cron does not reap a session that's still connected.
@@ -168,12 +180,14 @@ export class BoxliteWsProxyService {
         .updateLastActivityAt(box.id, new Date())
         .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
       const runner = await this.runnerService.findOne(box.runnerId)
+      if (socket.destroyed) return
       if (!runner) {
-        this.respondAndClose(socket, 404, 'Not Found')
+        respondAndClose(socket, 404, 'Not Found')
         return
       }
-      ;(req as RunnerUpgradeRequest).__boxliteRunner = runner
-      ;(req as RunnerUpgradeRequest).__boxliteRunnerBoxId = box.id
+      const upgradeReq = req as RunnerUpgradeRequest
+      upgradeReq.__boxliteRunner = runner
+      upgradeReq.__boxliteRunnerBoxId = box.id
       let session: AttachAuditSession | undefined
       try {
         session = await AttachAuditSession.start(
@@ -189,11 +203,12 @@ export class BoxliteWsProxyService {
         )
       } catch {
         this.logger.warn('Failed to create attach audit')
-        this.respondAndClose(socket, 500, 'Internal Server Error')
+        respondAndClose(socket, 500, 'Internal Server Error')
         return
       }
       if (!session) return
-      ;(req as RunnerUpgradeRequest).__boxliteAttachAudit = session
+      upgradeReq.__boxliteAttachAudit = session
+      upgradeReq.__boxliteAttachHandshake = handshake
       ;(
         this.proxy as unknown as {
           upgrade: (req: IncomingMessage, socket: Socket, head: Buffer) => void
@@ -201,7 +216,7 @@ export class BoxliteWsProxyService {
       ).upgrade(req, socket, head)
     } catch (err) {
       this.logger.warn(`upgrade failed for ${req.url}: ${(err as Error).message}`)
-      this.respondAndClose(socket, 404, 'Not Found')
+      respondAndClose(socket, 404, 'Not Found')
     }
   }
 
@@ -326,15 +341,6 @@ export class BoxliteWsProxyService {
     } catch {
       return null
     }
-  }
-
-  private respondAndClose(socket: Socket, status: number, reason: string): void {
-    try {
-      socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
-    } catch {
-      // Socket may already be torn down — ignore.
-    }
-    socket.destroy()
   }
 }
 

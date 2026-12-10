@@ -24,6 +24,21 @@ cargo build -p boxlite-cli --release
 
 The release binary is at `./target/release/boxlite`.
 
+### Hosted App commands
+
+The Rust handlers and Clap command definitions live in `src/cli/src/commands/app`.
+The same definitions supply offline help and shell completion. Build and exercise
+the executable from the repository root.
+
+```sh
+make cli
+make test:integration:cli CLI_INTEGRATION_TESTS=app_manage
+./target/debug/boxlite app deploy --help
+```
+
+The [App command reference](../../reference/cli/app.md) describes the local
+project files, hosted operations and organization-scoped REST requests.
+
 ## Testing
 
 ### `make test` vs `make test:integration:cli`

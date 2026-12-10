@@ -13,10 +13,9 @@ served, so the digest a client verifies still holds.
 
 - Place in the platform: [hosted platform](../../docs/contributing/architecture/platform/README.md)
 
-> **Private images.** An organization's login for ghcr.io, Docker Hub, quay.io
-> or one of Container Registry's gcr.io hosts is read from the credential store
-> when a pull needs it. The proxy can read those passwords and write none; the
-> API is the reverse.
+> **Private images.** The proxy reads the organization's matching login from
+> the credential store when a pull needs it. The proxy reads these passwords
+> and the API writes them.
 
 ## Endpoints
 
@@ -78,17 +77,16 @@ proxy", without its address.
 ## What a pull passes through
 
 ```
-GET /v2/acme/ghcr.io/acme/app/manifests/1.2   Authorization: Basic …
+GET /v2/<org-id>/registry.example.com/acme/app/manifests/1.2   Authorization: Basic …
  │
  ├─ route          <org>/<host>/<repo> split out            400 if it carries no route
  ├─ authenticate   runner API key → control plane, cached   401 · 503 if it cannot be asked
- ├─ authorize      is ghcr.io a host we pull from?          403
  ├─ meter          this runner's and organization's rate    429 + Retry-After
  │
- ├─ login?         current metadata from the control plane 403 if no hosted box · 503 if unavailable
- │                  └─ only negative lookups are cached; private lookups are fresh
+ ├─ lookup         scoped login from the control plane   403 if no hosted box · 503 if unavailable
+ ├─ authorize      matching login or anonymous host list  403 if neither applies
  ├─ token          reuse only when the secret version matches
- ├─ forward        GET https://ghcr.io/v2/acme/app/manifests/1.2
+ ├─ forward        GET https://registry.example.com/v2/acme/app/manifests/1.2
  │                  └─ 401 → read the challenge, fetch a token, retry once
  │                     the token is kept per (runner, org, endpoint, repository), with its secret version
  │                     ├─ secret  Secret Manager, only on a token miss
@@ -101,19 +99,19 @@ The caller's own credential stops at `authenticate`: it identifies a runner to
 this proxy and means nothing upstream, so it is never forwarded.
 
 A runner is given an organization's login only while it hosts a box of that
-organization. Lookups and cached tokens are scoped per runner, so one runner's token never serves another's pull.
-A runner key alone is not enough: an organization can run
-runners of its own, and one of those naming another organization in a pull
-path would otherwise be handed that organization's private images. A path
-whose organization is not an organization id is pulled anonymously without
-asking.
+organization. Lookups and cached tokens are scoped per runner.
+
+A path without a valid organization ID can use only the anonymous host list.
 
 The credential finder calls the internal control-plane route
 `GET /api/runners/me/images/registry-credentials` directly with the runner's bearer
 token. This operation and its secret-version response model are excluded from
 the customer OpenAPI document and generated SDKs. The proxy reuses its configured
-control-plane HTTP client and base URL; 404 means anonymous access, while 403
-refuses the pull and other failures report the credential as unavailable.
+control-plane HTTP client and base URL.
+
+A credential lookup returning 404 can continue anonymously for hosts on the
+anonymous list. A 403 refuses the pull. Other failures report the credential
+as unavailable.
 
 An organization's login travels to one place, the registry's token endpoint,
 and only when that endpoint is the registry's own host or one it is known to
@@ -122,14 +120,23 @@ login bought, never the login. A token bought with a login is kept five
 minutes at most, whatever the registry states — gcr.io states twelve hours —
 as an additional lifetime bound; credential versions are checked before private bearer reuse.
 
+A custom registry that requests Basic authentication for the image pull
+receives a denial that explains the same-host HTTPS Bearer token requirement.
+
 Credential rotation commits the new username/secret pointer before retiring the old secret.
-Every private pull reads current metadata before selecting a bearer; a version mismatch forces a new token exchange with the replacement login.
-This works across replicas and when old-secret retirement fails; secret payloads are read only on token misses.
+Every private pull reads current metadata before selecting a bearer. A version mismatch forces a new token exchange with the replacement login.
+
+This works across replicas and when old-secret retirement fails. Secret payloads are read only on token misses.
 Normally, each private manifest/blob request adds one API lookup and fails closed during control-plane lookup outages, even with a warm token.
-Anonymous/negative lookups retain their existing TTL; upstream-issued tokens themselves are not revoked.
+
+Upstreams on the anonymous list can cache negative lookups. Upstreams outside
+that list query the current credential on each request, including after a miss.
+Upstream-issued tokens themselves are not revoked.
+
 If a version is retired during an authentication challenge, the proxy refreshes authorized metadata and retries the secret read once.
-A failed refresh or second read fails the pull; in-flight requests may still need a caller retry.
-Upgrade all proxy replicas before relying on this behavior; older replicas retain the previous cache delay.
+A failed refresh or second read fails the pull. In-flight requests may still need a caller retry.
+
+Upgrade all proxy replicas before relying on this behavior. Older replicas retain the previous cache delay.
 
 Unmodified takes one deliberate act. Go's HTTP transport offers `gzip` on any
 request that did not ask for an encoding itself, then decodes the answer and
@@ -139,12 +146,14 @@ different bytes under a digest that no longer covers them. Compression is
 therefore disabled on the upstream transport, and what the caller asks for is
 forwarded so the answer is the caller's own to decode.
 
-Two things are refused rather than forwarded. An upstream host that is not on
-the list, because the host arrives in the request path and an authenticated
-caller would otherwise choose what this process connects to. And any connection
-to an address off the public internet — checked after DNS resolution, on the
-resolved address, for the first request and for every redirect a registry
-chooses, since a blob handed off with a `302` names an address we did not pick.
+The upstream list permits anonymous forwarding. To reach any other upstream,
+the authenticated Runner must have a matching organization credential for the
+requested repository. The proxy checks the resolved address before connecting,
+including on redirects and token requests.
+
+For upstreams outside the anonymous list, every hop uses HTTPS. A cross-origin
+blob redirect drops the Authorization header. A credentialed token exchange
+stays on its original origin.
 
 ## Layout
 
@@ -167,8 +176,8 @@ steps.
 | `REGISTRY_PROXY_PORT` | `4100` | Listen port. Not 5000, the registry convention, because macOS binds it for AirPlay. |
 | `SHUTDOWN_TIMEOUT_SEC` | `3600` | How long a drain may take. A blob is one long response, so this has to outlast the longest pull in flight or a deploy truncates an image mid-layer. |
 | `BOXLITE_API_URL` | — | **Required.** The control plane. A runner API key is an opaque column rather than a signed token, so a caller can only be checked by asking. |
-| `REGISTRY_PROXY_UPSTREAM_HOSTS` | `ghcr.io,docker.io,quay.io,gcr.io,us.gcr.io,eu.gcr.io,asia.gcr.io` | Registries this proxy will pull from, written as the names an operator knows — never `registry-1.docker.io`. |
-| `REGISTRY_SECRET_STORE` | — | Where organizations' registry passwords are read from: `gcp` (Secret Manager) or `file`. Unset, every pull is anonymous. The API writes them under the same name. |
+| `REGISTRY_PROXY_UPSTREAM_HOSTS` | `ghcr.io,docker.io,quay.io,gcr.io,us.gcr.io,eu.gcr.io,asia.gcr.io` | Registries eligible for anonymous forwarding. Use published registry names such as `docker.io`. |
+| `REGISTRY_SECRET_STORE` | — | Credential store, either `gcp` (Secret Manager) or `file`. When unset, only anonymous hosts are eligible. |
 | `REGISTRY_SECRET_DIR` | — | The directory the `file` store reads, on a local stack. |
 | `REGISTRY_PROXY_CREDENTIAL_TTL` | `60s` | How long a verified caller is taken on trust. Also the delay between revoking a runner and this proxy noticing. |
 | `REGISTRY_PROXY_REJECTION_TTL` | `30s` | How long a refused credential is remembered, so a caller with a bad key cannot turn this proxy into a load generator aimed at the control plane. |
@@ -237,11 +246,9 @@ nothing else in Secret Manager.
 - Nothing caps how many relays run at once. The meter bounds how fast pulls
   arrive, and a blob is a single long response, so concurrent streams are
   governed by the instance count and its memory rather than by this service.
-- The organization in the path is not yet bound to the caller. Nothing links a
-  runner to an organization — runners are shared and belong to none — so the
-  organization meter is a number the caller can choose, and only the runner
-  meter beside it actually bounds anyone. It becomes enforceable when the
-  control plane says whose pull this is.
+- The organization segment for an anonymous pull can be chosen by the runner,
+  so the per-runner rate limit bounds anonymous forwarding. A credentialed pull
+  checks that the runner hosts a box for the named organization.
 - Addresses in `198.18.0.0/15` are reachable, although that block is reserved
   for benchmarking. VPN and split-DNS resolvers hand it out for ordinary public
   hosts — on a machine running one, `ghcr.io` resolves into it — and refusing

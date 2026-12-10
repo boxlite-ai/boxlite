@@ -11,7 +11,7 @@ import { IsNull, Repository } from 'typeorm'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Organization } from '../../organization/entities/organization.entity'
 import { RegistryCredentialService } from '../../registry/services/registry-credential.service'
-import { credentialedRegistryHosts, registryProxyHost } from '../../registry/utils/registry-proxy.util'
+import { REGISTRY_HOSTNAME, registryProxyHost } from '../../registry/utils/registry-proxy.util'
 import { Image } from '../entities/image.entity'
 import { ImageColdPullRateLimitedError, ImageCountLimitReachedError } from '../errors/image-admission.error'
 import {
@@ -146,9 +146,8 @@ function positiveIntegerFromEnv(name: string, fallback: number): number {
  * A registered login is a second way in, beside the allowlist. A host off the
  * list is admitted when the organization registered a login that covers the
  * repository, because then the pull goes through the registry proxy with that
- * login rather than out from a runner. Only the hosts a login may be registered
- * for take that path, so a login cannot open the metadata endpoint or any other
- * address the allowlist keeps out.
+ * login rather than out from a runner. The proxy checks the resolved
+ * destination before connecting.
  *
  * Curated selectors skip all of it and touch neither Redis nor the database:
  * they are operator-chosen refs that were already allowed, and making the
@@ -192,10 +191,7 @@ export class ImageAdmissionService {
       !allowlist.includes(host) &&
       !(await this.registryCredentials.routesThroughProxy(organization.id, host, repository))
     ) {
-      // A host a login could open is told so, and both places to add one: the
-      // console and the SDK's runtime handle. Any other host gets the
-      // allowlist's own refusal.
-      if (registryProxyHost() && credentialedRegistryHosts().includes(host)) {
+      if (registryProxyHost() && REGISTRY_HOSTNAME.test(host)) {
         throw new BadRequestError(
           `Image registry '${host}' is reachable only with a registered credential for this repository; add one under Registries in the console, or with the SDK's runtime registries handle`,
         )

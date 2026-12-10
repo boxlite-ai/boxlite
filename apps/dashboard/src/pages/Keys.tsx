@@ -11,11 +11,11 @@ import {
   ResourceErrorState,
   ResourceErrorNotice,
 } from '@/components/ResourceLayout'
-import { CREATE_API_KEY_PERMISSIONS_GROUPS } from '@/constants/CreateApiKeyPermissionsGroups'
 import { useRevokeApiKeyMutation } from '@/hooks/mutations/useRevokeApiKeyMutation'
 import { useApiKeysQuery } from '@/hooks/queries/useApiKeysQuery'
 import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { SUPPORTED_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
 import { handleApiError } from '@/lib/error-handling'
 import { ApiKeyList, CreateApiKeyPermissionsEnum, OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { useCallback, useMemo, useState } from 'react'
@@ -23,8 +23,7 @@ import { toast } from 'sonner'
 import { useAuth } from 'react-oidc-context'
 import { ApiKeyTable } from '../components/ApiKeyTable'
 import { usePageTitle } from '@/hooks/usePageTitle'
-
-const DEFAULT_API_KEY_PERMISSIONS = CREATE_API_KEY_PERMISSIONS_GROUPS.flatMap((group) => group.permissions)
+import { organizationAllowsScope } from '@/lib/app-hosting-permissions'
 
 /** Lists the selected organization’s keys and limits creation options to the member’s assigned permissions. */
 const Keys: React.FC = () => {
@@ -38,7 +37,7 @@ const Keys: React.FC = () => {
     selectedOrganization,
     authenticatedUserOrganizationMember,
     organizationMembersStatus,
-    refreshOrganizationMembers,
+    refreshOrganizationPermissions,
   } = useSelectedOrganization()
   const revokeApiKeyMutation = useRevokeApiKeyMutation()
   const apiKeysQuery = useApiKeysQuery(selectedOrganization?.id)
@@ -49,16 +48,21 @@ const Keys: React.FC = () => {
     if (!authenticatedUserOrganizationMember) {
       return []
     }
+    const supported = SUPPORTED_API_KEY_PERMISSIONS.filter((scope) =>
+      organizationAllowsScope(scope, selectedOrganization?.appHostingPermissions),
+    )
     if (authenticatedUserOrganizationMember.role === OrganizationUserRoleEnum.OWNER) {
-      return DEFAULT_API_KEY_PERMISSIONS
+      return supported
     }
     const assignedPermissions = new Set(
       authenticatedUserOrganizationMember.assignedRoles.flatMap((role) => role.permissions),
     )
-    return DEFAULT_API_KEY_PERMISSIONS.filter(
-      (permission) => permission !== CreateApiKeyPermissionsEnum.WRITE_MEMBERS && assignedPermissions.has(permission),
+    return supported.filter(
+      (permission) =>
+        (permission.endsWith(':apps') && authenticatedUserOrganizationMember.isSystemAdmin) ||
+        (permission !== CreateApiKeyPermissionsEnum.WRITE_MEMBERS && assignedPermissions.has(permission)),
     )
-  }, [authenticatedUserOrganizationMember])
+  }, [authenticatedUserOrganizationMember, selectedOrganization])
 
   const handleRevoke = async (key: ApiKeyList) => {
     if (!selectedOrganization) {
@@ -117,7 +121,7 @@ const Keys: React.FC = () => {
           organizationName={selectedOrganization?.name}
           permissionsStatus={organizationMembersStatus ?? (authenticatedUserOrganizationMember ? 'ready' : 'loading')}
           onRetryPermissions={async () => {
-            await refreshOrganizationMembers()
+            if (selectedOrganization) await refreshOrganizationPermissions(selectedOrganization.id)
           }}
           availablePermissions={availablePermissions}
           apiUrl={apiUrl}
@@ -146,6 +150,7 @@ const Keys: React.FC = () => {
               />
             )}
             <ApiKeyTable
+              appHostingPermissions={selectedOrganization?.appHostingPermissions ?? []}
               data={filteredKeys}
               onClearFilter={needle ? () => setFilter('') : undefined}
               loading={false}

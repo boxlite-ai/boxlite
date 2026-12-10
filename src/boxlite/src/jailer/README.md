@@ -125,6 +125,11 @@ others continue to provide protection.
 | Privilege dropping | Run as unprivileged uid/gid |
 | cgroups v2 | Limit CPU, memory, PIDs |
 
+Linux seccomp profiles are allowlists, so any syscall used by the VMM must be
+listed explicitly. The x86_64 and ARM64 GNU/musl profiles allow `renameat2`
+because libkrun's virtio-fs passthrough uses it when a guest renames a file on
+a writable shared filesystem; trapping that syscall kills the VMM.
+
 #### macOS Implementation
 
 | Mechanism | Purpose |
@@ -164,6 +169,8 @@ during upgrades, and reduces macOS per-inode code-signature validation overhead.
 | Processes | RLIMIT_NPROC | Prevent fork bombs |
 | Memory | RLIMIT_AS | Prevent OOM |
 | CPU time | RLIMIT_CPU | Prevent CPU monopolization |
+
+At startup, the jailer sets both `RLIMIT_NOFILE` limits to `ResourceLimits.max_open_files` (default `65536` for virtio-fs inode FDs), clamped to the host process's inherited `rlim_max` when finite so constrained hosts and macOS do not fail with `EPERM`. Inside the guest, container `init` and `exec` processes (both TTY and non-TTY) set `RLIMIT_NOFILE` to `1048576` / `1048576`.
 
 At startup, the jailer sets both `RLIMIT_FSIZE` limits to the configured
 `ResourceLimits.max_file_size` in bytes. If the setting is absent, the shim

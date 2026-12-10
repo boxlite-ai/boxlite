@@ -36,9 +36,13 @@ concurrency:
   group: lint-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  PIP_RETRIES: '3'
+  npm_config_fetch_retries: '3'
+
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     permissions:
       contents: read
       pull-requests: read
@@ -95,16 +99,18 @@ jobs:
             install_script:
               - 'scripts/release/**'
               - '.github/workflows/build-runtime.yml'
+              - '.github/workflows/package-runtime.yml'
               - 'make/test.mk'
 
   rustfmt:
     name: Check Rust formatting
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.quality == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-boxlite-runner
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -117,7 +123,7 @@ jobs:
     name: Run Clippy on ${{ matrix.os }}
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.quality == 'true' }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: true
       matrix:
@@ -125,6 +131,12 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-boxlite-runner
+        if: runner.environment == 'self-hosted'
+      - name: Install native build dependencies
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends build-essential libssl-dev pkg-config
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -143,8 +155,8 @@ jobs:
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools protobuf-compiler
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y -o Acquire::Retries=3 musl-tools protobuf-compiler
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
@@ -173,10 +185,11 @@ jobs:
     name: Python lint and format checks
     needs: changes
     if: ${{ needs.changes.outputs.python == 'true' || needs.changes.outputs.quality == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-boxlite-runner
 
       - uses: ./.github/actions/setup-python
 
@@ -193,10 +206,11 @@ jobs:
     name: Node.js lint and format checks
     needs: changes
     if: ${{ needs.changes.outputs.node == 'true' || needs.changes.outputs.quality == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-boxlite-runner
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -219,15 +233,15 @@ jobs:
     name: C SDK lint and format checks
     needs: changes
     if: ${{ needs.changes.outputs.c == 'true' || needs.changes.outputs.quality == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
 
       - name: Install clang tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-format clang-tidy
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends clang-format clang-tidy libc6-dev make
 
       - name: Run C lint
         run: make lint:c
@@ -239,10 +253,11 @@ jobs:
     name: Go formatting
     needs: changes
     if: ${{ needs.changes.outputs.go == 'true' || needs.changes.outputs.quality == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-boxlite-runner
 
       - uses: ./.github/actions/setup-go
         with:
@@ -255,10 +270,11 @@ jobs:
     name: Installer script smoke test
     needs: changes
     if: ${{ needs.changes.outputs.install_script == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-boxlite-runner
 
       - name: Run installer script smoke test
         run: make test:install-script
@@ -272,7 +288,7 @@ jobs:
     name: Lint (conclusion)
     needs: [changes, rustfmt, clippy, python, node, c, go, install_script]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     permissions: {}
     steps:
       - name: All lint jobs passed or were skipped

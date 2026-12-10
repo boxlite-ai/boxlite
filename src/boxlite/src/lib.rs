@@ -60,9 +60,12 @@ pub use litebox::snapshot_mgr::SnapshotInfo;
 pub use litebox::{
     AttachOptions, BoxCommand, CopyOptions, ExecResult, ExecStderr, ExecStdin, ExecStdout,
     Execution, ExecutionId, ExecutionInfo, ExecutionsHandle, HealthState, HealthStatus,
-    MountHandle, MountInfo, MountRequest, MountState,
+    MountHandle, MountInfo, MountOptions, MountState, SyncExecResult, collect_sync_execution,
+    validate_sync_exec,
 };
-pub use litebox::{SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus};
+pub use litebox::{
+    SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus, SshUsageBatch, SshUsageEvent,
+};
 pub use metrics::{BoxMetrics, RuntimeMetrics};
 pub use runtime::advanced_options::{
     AdvancedBoxOptions, ContainerCapabilities, HealthCheckOptions, NetworkRateLimit,

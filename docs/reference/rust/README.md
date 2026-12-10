@@ -452,6 +452,27 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 | `mount` | `fn mount(&self) -> MountHandle` | Manage persistent host directory mounts on a local native box |
 | `attach` | `async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution>` | Attach to init or a named live session; only one output reader is allowed |
 
+#### Synchronous exec
+
+`LiteBox::exec_sync(command)` waits for the command to finish and returns its
+exit code and bounded stdout/stderr. Use `exec_sync_with_limit(command, bytes)`
+to change the capture limit per stream (default 1 MiB). The timeout defaults to
+30 seconds and must be between 0.1 and 300 seconds inclusive. The same deadline
+covers starting the command, waiting for exit, and collecting output. Each
+stream's `*_truncated` flag reports bytes lost to either the capture limit or
+the guest output buffer. Sync exec does not support TTY or stdin input: the
+command receives EOF on stdin. Over HTTP, an out-of-range timeout or non-null
+inline `stdin` returns `400`.
+
+For REST boxes, the SDK requires `capabilities.sync_exec_enabled: true` from
+`GET /v1/config` and caches that configuration per API client. If the flag or
+capabilities object is absent, or the flag is false, the SDK returns
+`BoxliteError::Unsupported` without sending the exec request. A command that
+specifies a `user` still checks `exec_user_enabled` against the live server.
+If the server unexpectedly returns `201 Created`, it started an asynchronous
+execution. The SDK reports its execution ID when available; do not blindly
+retry the command.
+
 #### Online disk growth
 
 `ResizeOptions::disk_size_gb` is an absolute capacity in binary GiB, from 1 through 1024.
@@ -549,15 +570,22 @@ conflict rather than silently returning no output.
 require the `native-vmm` experimental feature and the local Linux x86_64 native
 engine. Changes require a container configured without `CAP_SYS_ADMIN`.
 
+REST runtimes expose the same four methods against a local `boxlite serve`
+with `runtime_mounts_enabled`. `source` names a directory on the server host.
+See the [local REST contract](../../../src/cli/src/commands/serve/README.md#runtime-directory-mounts).
+JSON mount details use lowercase state names, while SQLite keeps its existing
+state representation.
+
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `add` | `async fn add(&self, request: MountRequest) -> BoxliteResult<MountInfo>` | Save a directory and deliver it immediately if the container is running |
+| `add` | `async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo>` | Save a directory and deliver it immediately if the container is running |
 | `remove` | `async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()>` | Remove a declaration and lazily detach its live mount |
 | `list` | `async fn list(&self) -> BoxliteResult<Vec<MountInfo>>` | Read saved directories and current delivery progress |
 | `get` | `async fn get(&self, target: impl AsRef<Path>) -> BoxliteResult<Option<MountInfo>>` | Read one entry by normalized container path, or `None` if absent |
 
-A `MountRequest` takes an absolute host directory, a UTF-8 target below `/`,
-and `read_only`. The target may omit intermediate directories and must exclude
+`MountOptions` configures an absolute host directory, a UTF-8 target below `/`,
+and `read_only`, using the same `Options` naming as snapshot, clone, and export.
+The target may omit intermediate directories and must exclude
 `..`. A directory added at runtime, and a saved one at its next start, lands
 on a target the guest creates when missing; a target with entries, or one
 reached through a symbolic link, is refused. Adding at an occupied target
@@ -619,7 +647,7 @@ configured with `auto_delete: Some(0)`, save a read-only workspace and start it.
 ```rust
 let mounts = litebox.mount();
 let info = mounts
-    .add(MountRequest {
+    .add(MountOptions {
         source: "/srv/project".into(),
         target: "/workspace".into(),
         read_only: true,
@@ -816,7 +844,7 @@ pub struct BoxState {
 | Tunnel | `async fn tunnel(&self, target: SocketAddr, options: TunnelOptions) -> BoxliteResult<BoxTunnel>` | Prepare a one-shot tunnel to a TCP service; `target` must be localhost (`127.0.0.1:3000`) or the guest IP for now. `TunnelOptions::default()` is public, `TunnelOptions { is_public: false }` requests a private cloud tunnel |
 | Token | `BoxTunnel::token(&self) -> Option<&str>` | Full on creation, masked on later preparations; `is_public()` reports the mode |
 | Revoke | `async fn revoke_tunnel(&self, port: u16) -> BoxliteResult<()>` | Withdraw the port's tunnel; a no-op on a local box |
-| Domains | `BoxliteRuntime::domains(&self) -> BoxliteResult<DomainHandle>` | `list().await -> DomainList` returns full `hostname` values, no short `name`, and quota fields (`limit`/`used`/`remaining`/`min_length`). `target` is `None` while unbound. `bind(domain, &DomainTarget::Box { box_ref, port }).await` requires an owned full hostname; request new names in Dashboard > Domains first; `unbind(hostname).await` requires the full hostname and retains ownership. `DomainTarget::App { app_ref }` is reserved; App binding is rejected. REST only; see [Domains](../../concepts/networking.md#domains). |
+| Domains | `BoxliteRuntime::domains(&self) -> BoxliteResult<DomainHandle>` | `list().await -> DomainList` returns full `hostname` values, no short `name`, and quota fields (`limit`/`used`/`remaining`/`min_length`). `target` is `None` while unbound. `bind(domain, &DomainTarget::Box { box_ref, port }).await` requires an owned full hostname; request new names in Dashboard > Domains first; `unbind(hostname).await` requires the full hostname and retains ownership. `DomainTarget::App { app_ref }` binds the App’s `main` environment; the REST target also accepts an explicit `environment`. REST only; see [Domains](../../concepts/networking.md#domains). |
 | Forward | `async fn BoxTunnel::forward(self, listen: SocketAddress) -> BoxliteResult<TunnelForwarder>` | Consume the tunnel into a TCP or Unix listener |
 | Inspect | `BoxTunnel::uri(&self) -> Option<&str>` | Read the prepared public URL; `None` for a local box |
 | Descriptor | `BoxConnection::raw_fd(&self) -> Option<RawFd>` | Borrowed fd; `None` for a remotely served connection |

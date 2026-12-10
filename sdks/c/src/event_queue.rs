@@ -107,6 +107,10 @@ pub(crate) type CBoxGetOrCreateBoxFn =
 
 /// Box export completion.
 pub type CBoxExportCb = Option<extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void)>;
+/// Owns the usage JSON on success; release it with `boxlite_free_string`.
+pub type CBoxSshUsageCb =
+    Option<extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void)>;
+pub(crate) type CBoxSshUsageFn = extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void);
 pub(crate) type CBoxExportFn = extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void);
 
 /// Runtime import completion.
@@ -400,6 +404,12 @@ impl<T> Drop for OwnedFfiPtr<T> {
 
 pub enum RuntimeEvent {
     AgentCompletion(Box<dyn FnOnce() + Send>),
+    AgentSubscription(Box<dyn FnOnce() + Send>),
+    Mounts {
+        cb: crate::mounts::MountsFn,
+        user_data: usize,
+        result: Result<CString, BoxliteError>,
+    },
     AgentCreate {
         callback: unsafe extern "C" fn(
             *mut crate::agents::CAgent,
@@ -439,6 +449,11 @@ pub enum RuntimeEvent {
     },
     BoxExport {
         cb: CBoxExportFn,
+        user_data: usize,
+        result: Result<CString, BoxliteError>,
+    },
+    SshUsage {
+        cb: CBoxSshUsageFn,
         user_data: usize,
         result: Result<CString, BoxliteError>,
     },

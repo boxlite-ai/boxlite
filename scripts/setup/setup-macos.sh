@@ -36,7 +36,9 @@ setup_homebrew() {
         print_error "Not found"
         echo ""
         print_section "Installing Homebrew..."
-        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+        local installer
+        installer=$(fetch_setup_text https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh) || return 1
+        /bin/bash -c "$installer"
 
         # Add Homebrew to PATH for Apple Silicon Macs
         if [[ -f "/opt/homebrew/bin/brew" ]]; then

@@ -1,0 +1,12 @@
+name = "local-hello"
+access = "public"
+
+[runtime]
+image = "node"
+size = "nano"
+
+[[service]]
+name = "api"
+command = "node server.mjs"
+port = 3000
+health = "/api/version"

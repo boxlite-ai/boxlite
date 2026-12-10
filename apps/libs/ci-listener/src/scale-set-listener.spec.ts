@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm'
 import { PostgresStateDatabase, postgresStateTable } from './state/postgres'
 import { CredentialSource } from './credentials'
 import { GitHubAppSource, GitHubInstallation } from './github-app'
+import { GitHubRequestError } from './github'
 import { createHmac, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -21,6 +22,8 @@ import { ExecutionLease, ListenerState, StateCheck } from './state/store'
 import { ListenerInbox, verifyWebhook } from './webhook'
 import { ConfirmedWorkerAbsent, ConfirmedWorkerCreationRejected, WorkerExecutor, WorkerState } from './worker'
 
+type FixtureScaleSet = { id: number; name: string; labels: unknown[]; runnerGroupId: number }
+
 /** Public wire shapes. No external runner or installation is needed by this fixture. */
 class ActionsFixture {
   readonly repository = { id: 21, name: 'repo', owner: { id: 7, login: 'owner' }, private: true }
@@ -37,7 +40,7 @@ class ActionsFixture {
   readonly requests: string[] = []
   readonly acquired: number[][] = []
   discoverCustom = false
-  defaultSet?: { id: number; name: string; labels: unknown[]; runnerGroupId: number }
+  defaultSet?: FixtureScaleSet
   labels = ['boxlite']
   rejectAcquisition = new Set<number>()
   loseRetirementReply = false
@@ -48,7 +51,10 @@ class ActionsFixture {
   readonly throttledSets = new Map<number, number>()
   rejectNextPoll = false
   target = 0
-  definition?: { id: number; name: string; labels: unknown[]; runnerGroupId: number }
+  private readonly sets = new Map<number, FixtureScaleSet>()
+  get definition() {
+    return this.sets.get(9)
+  }
   installation?: GitHubInstallation
   private messages: (object | null)[] = []
   idle() {
@@ -143,15 +149,19 @@ class ActionsFixture {
       if (method === 'POST') {
         if (this.discoverCustom && data.labels.some((label: { name: string }) => label.name === 'boxlite'))
           return Response.json((this.defaultSet = { ...data, id: 8 }))
-        return Response.json((this.definition = { ...data, id: 9 }))
+        const set = { ...data, id: 9 + this.sets.size }
+        this.sets.set(set.id, set)
+        return Response.json(set)
       }
-      const sets = [this.definition, this.defaultSet].filter(
+      const sets = [...this.sets.values(), this.defaultSet].filter(
         (value) => value && value.name === addr.searchParams.get('name'),
       )
       return Response.json({ count: sets.length, value: sets })
     }
-    const setId = Number(path.match(/\/runnerscalesets\/(\d+)$/)?.[1])
-    if (method === 'GET' && this.throttledSets.has(setId)) {
+    const setRoute = path.match(/\/runnerscalesets\/(\d+)(\/.*)?$/)
+    const setId = Number(setRoute?.[1])
+    const suffix = setRoute?.[2]
+    if (method === 'GET' && !suffix && this.throttledSets.has(setId)) {
       this.throttledSets.set(setId, this.throttledSets.get(setId)! + 1)
       return new Response(null, { status: 429, headers: { 'retry-after': '60' } })
     }
@@ -174,12 +184,13 @@ class ActionsFixture {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true })
       })
     }
-    if (path.endsWith('/runnerscalesets/9') && method === 'GET')
+    const set = this.sets.get(setId)
+    if (set && !suffix && method === 'GET')
       return Response.json({
-        ...this.definition,
+        ...set,
         statistics: { totalAssignedJobs: this.target, totalAcquiredJobs: this.acquiredCount },
       })
-    if (path.endsWith('/9/sessions') && method === 'POST') {
+    if (set && suffix === '/sessions' && method === 'POST') {
       const sessionId = randomUUID()
       this.sessions.push(sessionId)
       return Response.json({
@@ -189,7 +200,7 @@ class ActionsFixture {
         statistics: { totalAssignedJobs: this.target, totalAcquiredJobs: this.initialAcquired },
       })
     }
-    if (method === 'DELETE' && path.includes('/9/sessions/')) return new Response(null, { status: 204 })
+    if (set && method === 'DELETE' && suffix?.startsWith('/sessions/')) return new Response(null, { status: 204 })
     if (path === '/messages' && method === 'GET') {
       if (this.rejectNextPoll) {
         this.rejectNextPoll = false
@@ -233,7 +244,7 @@ class ActionsFixture {
       return Response.json({ count: accepted.length, value: accepted })
     }
     if (path.endsWith('/generatejitconfig')) {
-      const runner = { id: 100 + this.runners.size, name: data.name, runnerScaleSetId: 9 }
+      const runner = { id: 100 + this.runners.size, name: data.name, runnerScaleSetId: setId }
       this.runners.set(data.name, runner)
       return Response.json({ runner, encodedJITConfig: Buffer.from(data.name).toString('base64') })
     }
@@ -249,7 +260,35 @@ class ActionsFixture {
   }
 }
 
+function signedJob(job: number, status: 'queued' | 'completed' = 'queued', labels = ['boxlite']) {
+  const secret = Buffer.alloc(32, 1)
+  const raw = Buffer.from(
+    JSON.stringify({
+      action: status,
+      installation: { id: 1 },
+      repository: { id: 21, owner: { id: 7 } },
+      workflow_job: { id: job, run_id: 31, status, labels },
+    }),
+  )
+  return verifyWebhook(
+    {
+      raw,
+      event: 'workflow_job',
+      delivery: randomUUID(),
+      signature: 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex'),
+    },
+    secret,
+  )!
+}
+
 const scenarios = [
+  'retains both queued notices when one slot accepts only one offer',
+  'keeps a queued job across an empty poll with spare capacity',
+  'keeps a queued wake when a zero-capacity poll reports another job completed',
+  'keeps a replacement job awake when the original job completes during its poll',
+  'parks an empty session and wakes on a new signed notice during close',
+  'does not retry registration after the only queued job completes during backoff',
+  'replays a queued notice after takeover interrupts its first poll',
   'subtracts assigned jobs from acquired holds on an idle poll',
   'subtracts assigned jobs from acquired holds on reconnect',
   'reconciles acquired and replayed demand',
@@ -285,7 +324,8 @@ const scenarios = [
   'holds accepted quota through idle polls and an owner restart',
   'reuses a held slot after cancellation between statistics samples',
   'returns an undispatched reservation for a deleted set',
-  'rotates idle sessions through every page of restored specifications',
+  'gives every queued specification a turn beyond the session limit',
+  'recovers an occupied label past a full page of sleeping registrations',
   'credits work only to the original JIT runner',
   'rejects conflicting persisted request identities on restore',
   'opens a healthy specification while 64 sessions back off',
@@ -336,7 +376,11 @@ for (const storage of ['sqlite', 'postgres'])
           await pg.query('CREATE SCHEMA ' + schema)
           await pg.query(postgresStateTable)
         }
-        const state = new ListenerState(db ?? new PostgresStateDatabase(pg!), 'test')
+        const pagedRestore =
+          scenario === 'gives every queued specification a turn beyond the session limit' ||
+          scenario === 'recovers an occupied label past a full page of sleeping registrations'
+        const database = db ?? new PostgresStateDatabase(pg!)
+        const state = new ListenerState(database, 'test', pagedRestore ? 1 : undefined)
         const journal = new ExecutionJournal(state)
         const fixture = new ActionsFixture()
         const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fixture.fetch.bind(fixture))
@@ -350,6 +394,9 @@ for (const storage of ['sqlite', 'postgres'])
         }
         let source: CredentialSource = { kind: 'pat', repository: 21, token: () => 'local-token' }
         if (
+          scenario === 'keeps a replacement job awake when the original job completes during its poll' ||
+          scenario === 'parks an empty session and wakes on a new signed notice during close' ||
+          scenario === 'does not retry registration after the only queued job completes during backoff' ||
           scenario === 'checks an organization runner group' ||
           scenario === 'starts an organization worker with the custom resource label'
         ) {
@@ -380,13 +427,18 @@ for (const storage of ['sqlite', 'postgres'])
           fixture.labels = ['boxlite-1vcpu-1gbmem-10gbdisk']
           fixture.discoverCustom = true
         }
+        const checksBackoff = scenario.startsWith('backs off')
+        const checksJitRecovery = scenario === 'recovers an acknowledged JIT upload'
         const boxes = new Map<string, WorkerState>()
         const delivered = new Set<string>()
-        const recoverJit = jest.fn(async (name: string) =>
-          delivered.has(name) ? ('delivered' as const) : ('unknown' as const),
-        )
+        const confirmed = new Set<string>()
+        let canConfirmJit = !checksJitRecovery
         const workers: WorkerExecutor = {
-          recoverJit,
+          recoverJit: async (name) => {
+            if (!canConfirmJit || !delivered.has(name)) return 'unknown'
+            confirmed.add(name)
+            return 'delivered'
+          },
           create: jest.fn(async (launch) => {
             const box = { box_id: randomUUID(), status: 'running', recoverableJit: true }
             boxes.set(launch.name, box)
@@ -406,7 +458,7 @@ for (const storage of ['sqlite', 'postgres'])
           deliverJit: jest.fn(async (name, jit) => {
             expect(Buffer.from(jit, 'base64').toString()).toBe(name)
             delivered.add(name)
-            if (scenario === 'recovers an acknowledged JIT upload') throw Error('Lost Box upload reply')
+            if (checksJitRecovery) throw Error('Lost Box upload reply')
           }),
         }
         const errors: string[] = []
@@ -432,7 +484,23 @@ for (const storage of ['sqlite', 'postgres'])
         let maximum = 2
         let policyOwner: ExecutionLease | undefined
         let policyChecks: StateCheck[] | undefined
-        const start = () => {
+        const seedNotice = async (job: number, label: string) => {
+          await state.ingest([
+            {
+              key: 'notice/' + scope.installation.id + '/' + job,
+              expected: null,
+              payload: {
+                installationId: scope.installation.id,
+                accountId: 7,
+                repositoryId: 21,
+                job: { id: job, runId: 31 },
+                labels: [label],
+              },
+            },
+          ])
+        }
+        let started = false
+        const start = (queued = true) => {
           const controller = new AbortController()
           listener = new Listener({
             state,
@@ -444,18 +512,31 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: { tickMs: 5, leaseMs: 450 },
+            timing: { tickMs: 5 },
           })
-          const task = listener.run(controller.signal)
+          const initial = !started
+          started = true
+          const task = (async () => {
+            if (initial && queued && !fixture.discoverCustom) await seedNotice(99999, 'boxlite')
+            if (!initial) {
+              // The previous listener has stopped. Allow the next owner to take over immediately.
+              await database.transaction('test', async (tx) => {
+                const lease = (await tx.get('@lease', true))!
+                const expired = { ...lease, version: randomUUID(), payload: { until: 0 } }
+                expect(await tx.put(expired, lease.version)).toBe(true)
+              })
+            }
+            await listener.run(controller.signal)
+          })()
           return async () => {
             controller.abort()
             await task
           }
         }
         const until = async (predicate: () => boolean | Promise<boolean>) => {
-          const deadline = Date.now() + 4500
+          const deadline = performance.now() + 4500
           while (!(await predicate())) {
-            if (Date.now() > deadline)
+            if (performance.now() > deadline)
               throw new Error(
                 'Listener deadline: ' +
                   JSON.stringify({ errors: errors.slice(-4), requests: fixture.requests.slice(-8) }),
@@ -510,7 +591,7 @@ for (const storage of ['sqlite', 'postgres'])
                   ['boxlite'],
                 ).scaleSets,
                 authority: async () => new Set(['repo']),
-                charged: () => 0,
+                charged: () => 1,
                 releaseSupply: () => {},
                 creationReady: () => true,
                 policy: async () => ({ limits: [{ domain: 'organization' as const, maximum: 2 }] }),
@@ -538,14 +619,14 @@ for (const storage of ['sqlite', 'postgres'])
                   if (rest) return Response.json({ message: 'You have exceeded a secondary rate limit.' }, { status })
                   return new Response(null, { status, headers: limited ? { 'retry-after': '60' } : undefined })
                 })
-                await controller.restore()
+                controller.restoreLabel('boxlite')
                 await until(() => errors.length > 0)
                 const peer = jest.fn(async () => 'fresh')
                 expect(await work.refreshStatistics(peer, peer)).toBe(limited ? undefined : 'fresh')
                 expect(peer).toHaveBeenCalledTimes(limited ? 0 : 1)
                 return
               }
-              await controller.restore()
+              controller.restoreLabel('boxlite')
               await until(() => calls('/messages') > 0)
               const stats = () => calls('/tenant/_apis/runtime/runnerscalesets/9')
               const initial = stats()
@@ -635,7 +716,7 @@ for (const storage of ['sqlite', 'postgres'])
               new AbortController().signal,
             )
             stop = () => controller.close()
-            await controller.restore()
+            controller.restoreLabel('boxlite')
             await until(() => fixture.requests.includes('GET /messages'))
             fixture.publish(1, 1, [123])
             await until(() => fixture.sessions.length === 2)
@@ -704,6 +785,167 @@ for (const storage of ['sqlite', 'postgres'])
             expect([...fixture.throttledSets.values()]).toEqual(Array(64).fill(1))
             return
           }
+          if (scenario === 'keeps a queued wake when a zero-capacity poll reports another job completed') {
+            const polls = () => fixture.requests.filter((request) => request === 'GET /messages').length
+            maximum = 0
+            await seedNotice(903, 'boxlite')
+            stop = start(false)
+            await until(() => polls() === 1)
+            fixture.publish(1, 0, [], [{ messageType: 'JobCompleted', runnerRequestId: 902 }])
+            await until(() => polls() === 2)
+            maximum = 1
+            fixture.idle()
+            await until(
+              () =>
+                polls() >= 3 ||
+                fixture.requests.some((request) => request.startsWith('DELETE ') && request.includes('/sessions/')),
+            )
+            expect(polls()).toBe(3)
+            fixture.publish(2, 0, [903])
+            await until(() => fixture.acknowledged.includes(2))
+            expect(fixture.acquired).toEqual([[903]])
+            return
+          }
+          if (scenario === 'keeps a queued job across an empty poll with spare capacity') {
+            await seedNotice(501, 'boxlite')
+            stop = start(false)
+            await until(() => fixture.requests.includes('GET /messages'))
+            fixture.idle()
+            await until(
+              () =>
+                fixture.requests.filter((request) => request === 'GET /messages').length > 1 ||
+                fixture.requests.some((request) => request.startsWith('DELETE ') && request.includes('/sessions/')),
+            )
+            expect((await state.read(['notice/0/501'])).map((row) => row.key)).toEqual(['notice/0/501'])
+            fixture.publish(1, 0, [901])
+            await until(() => fixture.acknowledged.includes(1))
+            expect(fixture.acquired).toEqual([[901]])
+            return
+          }
+          if (scenario === 'retains both queued notices when one slot accepts only one offer') {
+            maximum = 1
+            await seedNotice(501, 'boxlite')
+            await seedNotice(502, 'boxlite')
+            const cycles = jest.spyOn(state, 'recover')
+            stop = start(false)
+            fixture.publish(1, 0, [901, 902])
+            await until(() => fixture.acknowledged.includes(1))
+            const observed = cycles.mock.calls.length
+            await until(() => cycles.mock.calls.length >= observed + 3)
+            expect(fixture.acquired).toEqual([[901]])
+            expect((await state.read(['notice/0/501', 'notice/0/502'])).map((row) => row.key)).toEqual([
+              'notice/0/501',
+              'notice/0/502',
+            ])
+            return
+          }
+          if (scenario === 'replays a queued notice after takeover interrupts its first poll') {
+            await seedNotice(903, 'boxlite')
+            stop = start(false)
+            await until(() => fixture.requests.includes('GET /messages'))
+            await stop()
+            expect(await state.read(['notice/0/903'])).toHaveLength(1)
+            stop = start(false)
+            await until(() => fixture.sessions.length === 2)
+            fixture.publish(1, 0, [903])
+            await until(() => fixture.acknowledged.includes(1))
+            expect(await state.read(['notice/0/903'])).toHaveLength(1)
+            expect(fixture.acquired).toEqual([[903]])
+            expect(await journal.used(scope.organization)).toBe(1)
+            return
+          }
+          if (scenario === 'does not retry registration after the only queued job completes during backoff') {
+            let registrations = 0
+            fetch.mockImplementation(async (input, options = {}) => {
+              if (new URL(String(input)).pathname.endsWith('/registration-token')) {
+                registrations++
+                return new Response(null, { status: 503 })
+              }
+              return fixture.fetch(input, options)
+            })
+            stop = start(false)
+            await listener!.receive(signedJob(904))
+            await until(() => report.mock.calls.some(([, , context]) => context?.retryAt !== undefined))
+            const deadline = report.mock.calls.find(([, , context]) => context?.retryAt !== undefined)![2]!.retryAt!
+            const before = registrations
+            expect(before).toBeGreaterThan(0)
+            await listener!.receive(signedJob(904, 'completed'))
+            expect(await state.read(['notice/1/904'])).toEqual([])
+            await until(() => Date.now() >= deadline + 100)
+            expect(registrations).toBe(before)
+            return
+          }
+          if (scenario === 'keeps a replacement job awake when the original job completes during its poll') {
+            const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
+            try {
+              stop = start(false)
+              await listener!.receive(signedJob(901))
+              const polls = () => fixture.requests.filter((request) => request === 'GET /messages').length
+              await until(() => polls() === 1)
+              await listener!.receive(signedJob(901, 'completed'))
+              await listener!.receive(signedJob(902))
+              await until(() =>
+                observed.mock.calls.some(([notices]) => notices.length === 1 && notices[0].row.key === 'notice/1/902'),
+              )
+              fixture.idle()
+              await until(() => polls() === 2)
+              expect((await state.read(['notice/1/901', 'notice/1/902'])).map((row) => row.key)).toEqual([
+                'notice/1/902',
+              ])
+              expect(fixture.sessions).toHaveLength(1)
+              fixture.publish(1, 0, [902])
+              await until(() => fixture.acknowledged.includes(1))
+              expect(fixture.acquired).toEqual([[902]])
+            } finally {
+              observed.mockRestore()
+            }
+            return
+          }
+          if (scenario === 'parks an empty session and wakes on a new signed notice during close') {
+            let closing = false
+            let resume!: () => void
+            const release = new Promise<void>((resolve) => {
+              resume = resolve
+            })
+            fetch.mockImplementation(async (input, options = {}) => {
+              if (options.method === 'DELETE' && new URL(String(input)).pathname.includes('/sessions/')) {
+                closing = true
+                await release
+              }
+              return fixture.fetch(input, options)
+            })
+            try {
+              stop = start(false)
+              const first = signedJob(901)
+              expect(await listener!.receive(first)).toBe('stored')
+              expect(await listener!.receive(first)).toBe('duplicate')
+              await until(() => fixture.requests.includes('GET /messages'))
+              const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
+              try {
+                await listener!.receive(signedJob(901, 'completed'))
+                await until(() => observed.mock.calls.some(([notices]) => notices.length === 0))
+              } finally {
+                observed.mockRestore()
+              }
+              fixture.idle()
+              await until(() => closing || fixture.requests.filter((request) => request === 'GET /messages').length > 1)
+              expect(closing).toBe(true)
+              expect(fixture.sessions).toHaveLength(1)
+              expect(await listener!.receive(signedJob(902))).toBe('stored')
+              await until(() =>
+                observe.mock.calls.some(([event]) => event.event === 'ci-job-notification' && event.jobId === 902),
+              )
+              resume()
+              await until(() => fixture.sessions.length === 2)
+              fixture.publish(1, 0, [902])
+              await until(() => fixture.acknowledged.includes(1))
+              expect(fixture.acquired).toEqual([[902]])
+              expect(await journal.used(scope.organization)).toBe(1)
+            } finally {
+              resume()
+            }
+            return
+          }
           if (scenario === 'rejects conflicting persisted request identities on restore') {
             const owner = (await state.acquire(randomUUID(), 30000))!
             const key = await journal.define(owner, scope)
@@ -746,31 +988,48 @@ for (const storage of ['sqlite', 'postgres'])
               new AbortController().signal,
             )
             stop = () => controller.close()
-            await expect(controller.restore()).rejects.toBeInstanceOf(StateCorrupt)
+            await expect(ScaleSetController.recover(state, owner)).rejects.toBeInstanceOf(StateCorrupt)
             expect(fixture.requests).toEqual([])
             return
           }
-          if (scenario === 'rotates idle sessions through every page of restored specifications') {
-            const owner = (await state.acquire(randomUUID(), 600))!
-            const key = await journal.define(owner, scope)
+          if (pagedRestore) {
+            // Persist the previous deployment's registrations before the new listener scans for work.
+            const previous = new ListenerState(database, 'test')
+            const owner = (await previous.acquire(randomUUID(), 30_000))!
+            const key = await new ExecutionJournal(previous).define(owner, scope)
             const labels = Array.from({ length: 101 }, (_, index) => 'boxlite-1vcpu-1gbmem-' + (index + 1) + 'gbdisk')
-            for (const label of labels) {
-              await state.commit(owner, [
-                {
-                  key: 'scale-set/' + key.slice(6) + '/' + label,
-                  expected: null,
-                  payload: {
-                    name: 'boxlite-' + randomUUID().replaceAll('-', ''),
-                    set: null,
-                    assigned: 0,
-                    held: 0,
-                    pending: [],
-                    message: null,
-                    session: null,
-                  },
-                },
-              ])
+            const recoveryLabel = [...labels].sort().at(-1)!
+            const recovering = scenario === 'recovers an occupied label past a full page of sleeping registrations'
+            const rows = labels.map((label) => ({
+              key: 'scale-set/' + key.slice(6) + '/' + label,
+              expected: null,
+              payload: {
+                name: 'boxlite-' + randomUUID().replaceAll('-', ''),
+                set: null,
+                assigned: 0,
+                held: recovering && label === recoveryLabel ? 1 : 0,
+                pending: recovering && label === recoveryLabel ? [{ id: '123', phase: 'verify' }] : [],
+                message: null,
+                session: null,
+              },
+            }))
+            await previous.commit(owner, rows.slice(0, 100))
+            await previous.commit(owner, rows.slice(100))
+            if (recovering) {
+              expect(await ScaleSetController.recover(previous, owner)).toEqual(new Map([[key, [recoveryLabel]]]))
             }
+            expect(await state.activate()).toBe(true)
+            if (recovering) {
+              stop = start(false)
+              await until(() => fixture.requests.includes('GET /messages'))
+              expect(
+                observe.mock.calls
+                  .filter(([event]) => event.event === 'ci-scale-set-session-opened')
+                  .map(([event]) => event.label),
+              ).toEqual([recoveryLabel])
+              return
+            }
+            for (const [index, label] of labels.entries()) await seedNotice(1000 + index, label)
             for (let i = 0; i < 64; i++) fixture.idle()
             stop = start()
             const opened = () =>
@@ -822,13 +1081,13 @@ for (const storage of ['sqlite', 'postgres'])
             const former = (await state.acquire(randomUUID(), 600))!,
               scans = state.scans()
             await scans.synchronize(former, 'personal-token', scope.binding, [scope])
-            const claim = (await scans.claim('label-scanner'))!
-            await scans.publish(
-              claim,
-              [{ repository: 21, job: 55, run: 33, status: 'queued', labels: fixture.labels, runner: null }],
-              ['boxlite'],
-            )
-            await scans.finish(claim, { success: true, intervalMs: 60_000 })
+            jest.mocked(host.scan).mockImplementation(async (claim) => ({
+              queued: async () => [
+                { repository: 21, job: 55, run: 33, status: 'queued', labels: fixture.labels, runner: null },
+              ],
+              publish: (jobs) => scans.publish(claim, jobs, ['boxlite']),
+              close: async () => {},
+            }))
           }
           if (scenario === 'retries an offline assignment after a statless cancellation releases the other candidate') {
             let reject!: () => void
@@ -853,7 +1112,12 @@ for (const storage of ['sqlite', 'postgres'])
               fixture.publish(2, 1, [], [{ messageType: 'JobAssigned', runnerRequestId: 123 }])
               await until(() => jest.mocked(workers.create).mock.calls.length === 1)
               fixture.publish(3, undefined, [], [{ messageType: 'JobCompleted', runnerRequestId: 124 }])
-              await until(() => report.mock.calls.some((call) => call[1] === 'scale-set-session'))
+              await until(() =>
+                report.mock.calls.some(
+                  ([error, operation]) =>
+                    operation === 'scale-set-session' && error instanceof GitHubRequestError && error.status === 429,
+                ),
+              )
               expect(await journal.used(scope.organization)).toBe(1)
               reject()
               await until(() => delivered.size === 1)
@@ -1005,29 +1269,14 @@ for (const storage of ['sqlite', 'postgres'])
           }
           stop = start()
           if (fixture.discoverCustom && !scanOnly) {
-            await until(() => fixture.requests.includes('GET /messages/default'))
+            expect(fixture.defaultSet).toBeUndefined()
             expect(fixture.definition).toBeUndefined()
-            const secret = Buffer.alloc(32, 1),
-              raw = Buffer.from(
-                JSON.stringify({
-                  action: 'queued',
-                  installation: { id: 1 },
-                  repository: { id: 21, owner: { id: 7 } },
-                  workflow_job: { id: 51, run_id: 31, status: 'queued', labels: fixture.labels },
-                }),
-              )
-            const webhook = verifyWebhook(
-              {
-                raw,
-                event: 'workflow_job',
-                delivery: randomUUID(),
-                signature: 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex'),
-              },
-              secret,
-            )!
+            const webhook = signedJob(51, 'queued', fixture.labels)
             expect(await listener!.receive(webhook)).toBe('stored')
           }
           await until(() => fixture.sessions.length > 0)
+          if (fixture.discoverCustom) expect(fixture.defaultSet).toBeUndefined()
+          if (scanOnly) expect(host.scan).toHaveBeenCalledTimes(1)
           if (scenario === 'traces a failed poll with its scale set and HTTP status') {
             await until(() => fixture.sessions.length === 2)
             expect(report).toHaveBeenCalledWith(
@@ -1681,24 +1930,33 @@ for (const storage of ['sqlite', 'postgres'])
             for (const [launch] of (workers.create as jest.Mock).mock.calls)
               expect(launch).toMatchObject({ cpus: 1, memoryMiB: 1024, diskGiB: 10 })
           }
-          if (scenario.startsWith('backs off')) {
-            for (const box of boxes.values()) {
-              if (scenario === 'backs off failed Box startup') {
-                box.status = 'error'
-                box.exit_code = 1
-              } else box.status = 'stopped'
+          if (checksBackoff) {
+            const startedAt = Date.now()
+            const clock = jest.spyOn(Date, 'now').mockReturnValue(startedAt)
+            try {
+              for (const box of boxes.values()) {
+                if (scenario === 'backs off failed Box startup') {
+                  box.status = 'error'
+                  box.exit_code = 1
+                } else box.status = 'stopped'
+              }
+              await until(() => boxes.size === 0 || (workers.create as jest.Mock).mock.calls.length > 2)
+              expect(workers.create).toHaveBeenCalledTimes(2)
+              fixture.publish(2, 0, [126])
+              await until(() => fixture.acknowledged.includes(2))
+              expect(fixture.acquired).toEqual([[123, 124]])
+              clock.mockReturnValue(startedAt + 1999)
+              fixture.publish(3, 1)
+              await until(() => fixture.acknowledged.includes(3))
+              await fixture.completeIdlePoll(until)
+              expect(workers.create).toHaveBeenCalledTimes(2)
+              clock.mockReturnValue(startedAt + 2000)
+              fixture.idle()
+              await until(() => (workers.create as jest.Mock).mock.calls.length >= 3)
+              expect(workers.create).toHaveBeenCalledTimes(3)
+            } finally {
+              clock.mockRestore()
             }
-            await until(() => (workers.create as jest.Mock).mock.calls.length > 2 || boxes.size === 0)
-            await delay(300)
-            expect(workers.create).toHaveBeenCalledTimes(2)
-            fixture.publish(2, 0, [126])
-            await until(() => fixture.acknowledged.includes(2))
-            expect(fixture.acquired).toEqual([[123, 124]])
-            fixture.publish(3, 1)
-            await until(() => fixture.acknowledged.includes(3))
-            await delay(200)
-            expect(workers.create).toHaveBeenCalledTimes(2)
-            await until(() => (workers.create as jest.Mock).mock.calls.length === 3)
             return
           }
           if (scenario === 'checks an organization runner group') {
@@ -1707,15 +1965,16 @@ for (const storage of ['sqlite', 'postgres'])
             expect(fixture.requests).toContain('GET /orgs/owner/actions/runner-groups/5/repositories')
           }
           await stop()
+          if (checksJitRecovery) canConfirmJit = true
           stop = start()
           await until(() => fixture.sessions.length === 2)
           fixture.publish(1, 2)
           await until(() => fixture.acknowledged.filter((id) => id === 1).length === 2)
           expect(workers.create).toHaveBeenCalledTimes(2)
           expect(workers.deliverJit).toHaveBeenCalledTimes(2)
-          if (scenario === 'recovers an acknowledged JIT upload') {
-            await until(() => recoverJit.mock.calls.length >= 2)
-            expect(new Set(recoverJit.mock.calls.map(([name]) => name))).toEqual(delivered)
+          if (checksJitRecovery) {
+            await until(() => confirmed.size === 2)
+            expect(confirmed).toEqual(delivered)
           }
           fixture.publish(2, 0)
           await until(() => fixture.acknowledged.includes(2))
@@ -1817,7 +2076,7 @@ it('reserves one shared global slot for concurrent offers to two tenants', async
         lifetime.signal,
       )
       controllers.push(controller)
-      await controller.restore()
+      controller.restoreLabel('boxlite')
     }
     await until(() => fixtures.every((f) => f.requests.includes('GET /messages')))
     for (const fixture of fixtures) fixture.publish(0, 0, [123])

@@ -69,7 +69,7 @@ impl GuestServer {
         &self,
         exec_id: &str,
     ) -> Result<mpsc::Receiver<Result<ExecOutput, Status>>, ExecutionError> {
-        info!(execution_id = %exec_id, "attach request");
+        debug!(execution_id = %exec_id, "attach request");
         match self.execution_lookup(exec_id).await? {
             ExecutionLookup::Live(state) => match state.attach(exec_id).await {
                 Ok(output) => Ok(output),
@@ -358,6 +358,17 @@ async fn start_execution(
         };
 
     let reservation = if ssh_workload.is_some() {
+        if server
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || server.registry.is_shutting_down().await
+        {
+            return error_response(
+                execution_id,
+                "execution_cancelled",
+                "Execution registry is shutting down",
+            );
+        }
         if server.registry.exists(&execution_id).await {
             return error_response(execution_id, "execution_exists", "Execution already exists");
         }
@@ -633,9 +644,8 @@ async fn spawn_with_executor(
                     format!("Invalid {}: missing container_id", executor_const::ENV_VAR),
                 ));
             }
-            // Caller-controllable (a client can override BOXLITE_EXECUTOR in its
-            // exec env) and joined into a filesystem path below, so require a
-            // single normal component — `..`/`/…` must not escape containers/.
+            // BOXLITE_EXECUTOR can be overridden by the caller. Require the
+            // same single-component ID shape as the container's state paths.
             if !is_single_path_component(container_id) {
                 return Err(spawn_error(
                     execution_id,
@@ -650,26 +660,6 @@ async fn spawn_with_executor(
                 container_id = %container_id,
                 "Using ContainerExecutor"
             );
-            // Refuse cleanly when the container's init has already exited
-            // (docker semantics: no exec in a stopped container). Without
-            // this, the tenant build reaches libcontainer against a dead
-            // init and surfaces an opaque procfs internal error.
-            //
-            // Presence is the signal, not parseability: a torn record still
-            // means init is gone, and letting a bad parse fall through here
-            // would hand the exec straight back to the panic.
-            let exit_file = server.layout.shared().container(container_id).exit_file();
-            if exit_file.exists() {
-                let how = boxlite_shared::layout::ExitRecord::read(&exit_file).map_or_else(
-                    || "init exited".to_string(),
-                    |record| format!("init exited with code {}", record.exit_code),
-                );
-                return Err(spawn_error(
-                    execution_id,
-                    format!("container is not running: {how}"),
-                ));
-            }
-
             // Look up container from registry
             let container_arc = {
                 let containers_guard = server.containers.lock().await;
@@ -680,6 +670,14 @@ async fn spawn_with_executor(
                     )
                 })?
             };
+            // The reaper fills the slot before the exit action writes to
+            // virtiofs. No exec in a container whose init has exited.
+            if let Some(code) = server.init_exit_code(container_id).await {
+                return Err(spawn_error(
+                    execution_id,
+                    format!("container is not running: init exited with code {code}"),
+                ));
+            }
             let executor = ContainerExecutor::new(container_arc);
             let container_ref = executor.container_ref();
             let spawn = match ssh_workload.as_ref() {
@@ -892,6 +890,45 @@ mod container_id_path_tests {
             execution_id_for_request(Some("ssh-id"), true).unwrap(),
             "ssh-id"
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_execution_is_rejected_before_spawn_when_shutting_down() {
+        use crate::service::ssh::SshWorkload;
+        use boxlite_shared::ExecRequest;
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+
+        let make_req = |id: &str| ExecRequest {
+            execution_id: Some(id.to_string()),
+            program: "boxlite-internal:ssh".to_string(),
+            args: Vec::new(),
+            env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "container=c1".to_string())]),
+            workdir: "/".to_string(),
+            timeout_ms: 0,
+            tty: None,
+            user: None,
+        };
+
+        let server = GuestServer::new(GuestLayout::new());
+        server.shutting_down.store(true, Ordering::SeqCst);
+        let response =
+            super::start_ssh_execution(&server, make_req("ssh-1"), SshWorkload::Shell).await;
+        let error = response
+            .error
+            .expect("shutting_down flag must reject ssh exec");
+        assert_eq!(error.reason, "execution_cancelled");
+        assert_eq!(error.detail, "Execution registry is shutting down");
+
+        let server = GuestServer::new(GuestLayout::new());
+        server.registry.shutdown_all(0).await;
+        let response =
+            super::start_ssh_execution(&server, make_req("ssh-2"), SshWorkload::Shell).await;
+        let error = response
+            .error
+            .expect("registry shutdown must reject ssh exec");
+        assert_eq!(error.reason, "execution_cancelled");
+        assert_eq!(error.detail, "Execution registry is shutting down");
     }
 
     /// A failure that is not a command refusal still reaches the host as an error.
@@ -1331,5 +1368,72 @@ mod container_id_path_tests {
         };
         assert!(stdout.data.is_empty());
         assert_eq!(stdout.total_bytes, Some(0));
+    }
+
+    #[tokio::test]
+    async fn spawn_with_executor_rejects_exec_when_container_init_exited() {
+        use super::spawn_with_executor;
+        use crate::container::Container;
+        use boxlite_shared::constants::executor as executor_const;
+        use boxlite_shared::ExecRequest;
+        use nix::sys::signal::Signal;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        for (container_id, status, expected_code) in [
+            ("init-exited-code", ExitStatus::Code(42), 42),
+            (
+                "init-exited-sigterm",
+                ExitStatus::Signal(Signal::SIGTERM),
+                143,
+            ),
+            (
+                "init-exited-sigkill",
+                ExitStatus::Signal(Signal::SIGKILL),
+                137,
+            ),
+        ] {
+            let server = GuestServer::new(GuestLayout::new());
+            let dir = tempfile::tempdir().unwrap();
+            let container = Container::for_unit_test(
+                container_id,
+                dir.path().to_path_buf(),
+                dir.path().join("bundle"),
+            );
+            server
+                .containers
+                .lock()
+                .await
+                .insert(container_id.to_string(), Arc::new(Mutex::new(container)));
+            server
+                .init_exits
+                .lock()
+                .await
+                .insert(container_id.to_string(), ExitSlot::settled(status));
+
+            let mut env = HashMap::new();
+            env.insert(
+                executor_const::ENV_VAR.to_string(),
+                format!("{}={container_id}", executor_const::CONTAINER_KEY),
+            );
+            let req = ExecRequest {
+                program: "/bin/sh".to_string(),
+                args: vec![],
+                env,
+                ..Default::default()
+            };
+
+            let err = match spawn_with_executor(&server, &req, "exec-1", None).await {
+                Ok(_) => panic!("exec must be rejected once container init has exited"),
+                Err(err) => err,
+            };
+            let exec_err = err.error.expect("rejection must include ExecError");
+            assert_eq!(exec_err.reason, "spawn_failed");
+            assert_eq!(
+                exec_err.detail,
+                format!("container is not running: init exited with code {expected_code}")
+            );
+        }
     }
 }

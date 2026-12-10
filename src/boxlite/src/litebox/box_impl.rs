@@ -18,7 +18,10 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::attach::AttachOptions;
 use super::config::BoxConfig;
-use super::exec::{BoxCommand, ExecStderr, ExecStdin, ExecStdout, Execution};
+use super::exec::{
+    BoxCommand, ExecStderr, ExecStdin, ExecStdout, Execution, SyncExecResult,
+    collect_sync_execution,
+};
 use super::state::BoxState;
 use crate::disk::Disk;
 use crate::event_listener::EventListener;
@@ -608,7 +611,8 @@ impl BoxImpl {
             components.stdin_tx.map(ExecStdin::new),
             Some(ExecStdout::new(components.stdout_rx)),
             Some(ExecStderr::new(components.stderr_rx)),
-        ))
+        )
+        .with_output_drops(components.output_drops))
     }
 
     /// The guest writes init's exit code before powering the VM off. Recover
@@ -736,7 +740,8 @@ impl BoxImpl {
             components.stdin_tx.map(ExecStdin::new),
             Some(ExecStdout::new(components.stdout_rx)),
             Some(ExecStderr::new(components.stderr_rx)),
-        ))
+        )
+        .with_output_drops(components.output_drops))
     }
 
     /// Live sessions in the box. Inactive boxes have none; paused boxes reject
@@ -1819,6 +1824,31 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         self.resize(options).await
     }
 
+    async fn exec_sync(
+        &self,
+        mut command: BoxCommand,
+        max_output_bytes: Option<usize>,
+    ) -> BoxliteResult<SyncExecResult> {
+        let (timeout, limit) = command.sync_exec_limits(max_output_bytes)?;
+        // Let the host deadline fire first, but keep a guest fallback on cancellation.
+        command.timeout = Some(timeout + Duration::from_secs(5));
+        let mut execution = None;
+        let result = tokio::time::timeout(timeout, async {
+            let execution = execution.insert(self.exec(command).await?);
+            collect_sync_execution(execution, limit).await
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(execution) = execution {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), execution.kill()).await;
+                }
+                Err(BoxliteError::Internal("execution timed out".into()))
+            }
+        }
+    }
+
     async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
         self.exec(command).await
     }
@@ -1838,9 +1868,9 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     async fn mount_add(
         &self,
-        request: crate::litebox::mounts::MountRequest,
+        options: crate::litebox::mounts::MountOptions,
     ) -> BoxliteResult<crate::litebox::mounts::MountInfo> {
-        BoxImpl::mount_add(self, request).await
+        BoxImpl::mount_add(self, options).await
     }
 
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -1939,6 +1969,10 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
 
     async fn ssh_status(&self) -> BoxliteResult<SshStatus> {
         BoxImpl::ssh_status(self).await
+    }
+
+    async fn ssh_take_usage(&self) -> BoxliteResult<crate::SshUsageBatch> {
+        BoxImpl::ssh_take_usage(self).await
     }
 
     async fn ssh_disable(&self) -> BoxliteResult<SshStatus> {

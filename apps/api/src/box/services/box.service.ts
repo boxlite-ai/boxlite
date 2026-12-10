@@ -28,6 +28,7 @@ import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { boxVolumeForDispatch } from '../utils/box-volume.util'
 import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
+import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -135,11 +136,14 @@ const DEFAULT_BOX_GPU = 0
 const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 
 export type BoxCreationOptions = {
+  onStarted?: () => void
   maxCreatedBoxes?: number
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
   onPersist?: (manager: EntityManager, box: Box) => Promise<void>
+  /** Trusted Cloud App provisioning context, supplied independently of the public DTO. */
+  appEnvironmentId?: string
 }
 
 export type ProxyAdmission = (box: Box, boxId: string) => void
@@ -365,12 +369,18 @@ export class BoxService {
       // `box.image` records for a private image.
       const resolvedImage = await this.imageResolverService.resolve(organization, createBoxDto.image)
       const image = resolvedImage.ref
-      const needsFreshBox = !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
+      const appId =
+        options.appEnvironmentId === undefined
+          ? null
+          : await appForEnvironment(this.boxRepository.manager, organization.id, options.appEnvironmentId)
+      const needsFreshBox =
+        appId !== null || !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
 
       if (createBoxDto.volumes && createBoxDto.volumes.length > 0) {
         const volumes = await this.volumeService.validateVolumes(
           organization.id,
           createBoxDto.volumes.map((v) => v.volumeId),
+          options.appEnvironmentId,
         )
         // Replace the caller's selector with the volume it resolved to inside
         // this organization. A name is only unique per organization, but
@@ -426,7 +436,7 @@ export class BoxService {
           })
 
           if (warmPoolBox) {
-            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, options.maxCreatedBoxes)
+            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, options)
           }
         }
       }
@@ -434,6 +444,8 @@ export class BoxService {
       const box = new Box(region.id, createBoxDto.name)
 
       box.organizationId = organization.id
+      box.appId = appId
+      box.environmentId = options.appEnvironmentId ?? null
 
       //  TODO: make configurable
       box.class = boxClass
@@ -535,6 +547,7 @@ export class BoxService {
         .emitAsync(BoxEvents.CREATED, new BoxCreatedEvent(insertedBox))
         .catch((err) => this.logger.error('Failed to emit BoxCreatedEvent', err))
 
+      if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
       return this.toBoxDto(insertedBox)
     } catch (error) {
       if (error.code === '23505') {
@@ -554,7 +567,7 @@ export class BoxService {
     createBoxDto: CreateBoxDto,
     organization: Organization,
     ctx: Context,
-    maxCreatedBoxes?: number,
+    { maxCreatedBoxes, onStarted }: BoxCreationOptions,
   ): Promise<BoxDto> {
     const now = new Date()
     const updateData: Partial<Box> = {
@@ -619,6 +632,7 @@ export class BoxService {
       BoxEvents.STATE_UPDATED,
       new BoxStateUpdatedEvent(updatedBox, BoxState.STARTED, BoxState.STARTED),
     )
+    if (updatedBox.state === BoxState.STARTED) onStarted?.()
     return this.toBoxDto(updatedBox)
   }
 

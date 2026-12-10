@@ -88,10 +88,10 @@ disabled. Checkpoint capture and box creation from a checkpoint are a separate c
 `checkpoints_enabled` requires both `CHECKPOINTS_ENABLED=true` and a configured
 checkpoint archive prefix.
 
-Hosted `GET /v1/config` reports `memory_checkpoints_enabled: false`. Hosted
-`POST /v1/checkpoints` recognizes `kind: "disk"` and `kind: "full"`. Disk
-responses include `kind: "disk"`. A full request returns HTTP 400 with code
-`unsupported` before checkpoint admission.
+Hosted `GET /v1/config` reports `memory_checkpoints_enabled: true` only when
+checkpoints are enabled, storage is configured, and `MEMORY_CHECKPOINTS_ENABLED=true`
+(the default is `false`). Full capture and restore also require a runner that
+advertises `memory_checkpoint`.
 
 Private tunnels are enabled. Clients check that capability before every private
 prepare.
@@ -106,6 +106,7 @@ prepare.
 | [Runner API](#runner-api)                                                 | `apps/runner`                | `/`                                                                                  | `3003`                   |
 | [Preview proxy API](#preview-proxy-api)                                   | `apps/proxy`                 | `proxy.<domain>`, `<port>-<box>.proxy.<domain>`                                      | `4000`                   |
 | [Registry proxy API](#registry-proxy-api)                                 | `apps/image-service`         | `/v2`                                                                                | `4100`                   |
+| [Secret Server write API](#secret-server-write-api)                        | `apps/secret-server`         | `/internal/v1`                                                                       | `PORT`                   |
 | [Telemetry collector API](#telemetry-collector-api)                       | `apps/otel-collector`        | OTLP/HTTP and health listeners                                                       | `4318`, `13133`, `13132` |
 | [Local development stack](#local-development-stack)                       | `apps/infra-local`           | `http://localhost:28080`                                                             | local host ports only    |
 | [Externally served APIs](#externally-served-apis)                         | `apps/dashboard`, `apps/api` | discovered via `GET /config`                                                         | —                        |
@@ -158,10 +159,130 @@ enabling consumers of this contract.
 | --- | --- | --- |
 | `GET` | `/admin/organizations` | Lists registration metadata, counts and impact without usage reads; `include=memberEmails` adds up to 200 emails per organization. |
 | `GET` | `/admin/organizations/{organizationId}` | Flat registration, member, Box and impact detail; `include=usage,activation` selects optional sections. |
+| `GET`, `PUT` | `/admin/organizations/{organizationId}/app-hosting-permissions` | A system administrator reads or replaces `appHostingPermissions`. Supply an array of the read, write and delete App scopes. An empty array closes access. Both operations return the saved scopes in read, write, delete order. |
 
 The [removal-release notes](../../../../apps/api/README.md#retired-cloud-operations) list retired operations and their remaining alternatives.
 
 ## Control-plane API
+
+### Cloud Apps
+
+The [hosted Apps OpenAPI document](../../../../openapi/apps.openapi.yaml) describes the
+organization-scoped HTTP operations, deployment and log event streams, and PostgreSQL
+WebSocket used by `boxlite app`. Each API server serves the contract at
+`/api/apps.openapi.yaml`. Select **Hosted Apps** in the Swagger UI at `/api` to browse it.
+The Rust CLI’s private request builders travel with the
+crate. Run `make generate:app-operations` after changing the contract. CI compares the
+builders with the document and checks each operation against its mounted API route and
+permission. The Dashboard also uses internal projections such as
+`GET /apps/{app}/envs/{env}/db/view`.
+
+Cloud Apps share the platform login, selected organization and API-key system. The dashboard
+entry is `/dashboard/apps`, in Applications after CI and at the same level. Management requests use
+`Authorization: Bearer <platform JWT or API key>` with `read:apps`, `write:apps`, or
+`delete:apps` permissions. Organization API keys can manage multiple Apps and other resources
+according to their explicit grants. Their issuer must remain an organization member. Each request
+requires both the organization's current grant and the caller's permission, including for owners
+and administrators. Removing a grant takes effect on the next request or DB connection.
+Existing Apps, deployments and stored key grants survive. Restoring a grant restores access
+to the same App. Signed-in site visitors follow the site's access policy. An organization
+key presented to the site needs effective `read:apps`.
+
+Every organization can open **Applet** in the Dashboard. The Dashboard reads the
+invitation from `appHostingPermissions`. When the organization lacks `read:apps`,
+the list and detail URLs show the App hosting introduction. **Get early access**
+submits the organization's request. Members with effective `read:apps` open the
+list or the linked App directly.
+The organization member list marks the authenticated administrator's own entry with
+`isSystemAdmin: true`, so the Dashboard applies the same ceiling to an administrator
+who holds an ordinary member role in that organization.
+
+The Dashboard submits `POST /api/organizations/{organizationId}/experimental-feature-requests`
+with its user JWT and a JSON body such as `{"feature":"App Hosting"}`. Any user
+with access to the organization can submit a single-line feature name of 1–80
+characters. The API resolves the organization and contact email from the authenticated
+request. It returns `400` for an invalid body and `422` for a missing account email.
+Each accepted request emits one WARN and returns `204 No Content`. Search logs by
+`event.name=experimental_feature.requested`. The attributes include `organization.id`,
+`user.id`, `user.email`, `feature.name` and the server's UTC `event.timestamp`.
+Backoffice grants App scopes through the existing Admin API.
+
+Ordinary Open app and SQL in read mode require `read:apps`. Writing SQL, connecting to
+the DB with `?write=1`, opening as a test user, reading the resolved runtime environment,
+restoring an App and deleting a preview environment require `write:apps`. Soft deletion
+and permanent deletion of the entire App require `delete:apps`.
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| `GET`, `POST` | `/v1/{organizationId}/apps` | List or create Apps in the selected organization. Creation returns an App with `url: null` and an initialization prompt. |
+| `GET` | `/v1/{organizationId}/apps/{app}/view` | Dashboard projection, including environments, deployment, services, data and configuration. |
+| `DELETE` | `/v1/{organizationId}/apps/{app}` | Soft-delete the App and start its seven-day retention period. |
+| `GET` | `/v1/{organizationId}/apps/deleted` | List retained Apps and their purge dates. |
+| `POST` | `/v1/{organizationId}/apps/deleted/{name}/restore` | Restore a retained App. |
+| `DELETE` | `/v1/{organizationId}/apps/deleted/{name}` | Permanently purge a soft-deleted App in this organization. Requires `delete:apps` and returns `204` when resource cleanup completes. |
+| `GET` | `/v1/{organizationId}/apps/{app}` | CLI status for an explicitly selected App. |
+| `GET` | `/v1/{organizationId}/apps/{app}/handoff` | Initialization instructions without issuing or exposing credentials. |
+| `GET` | `/v1/me` | Organization identity for CLI login and `whoami`; App selection is local to the CLI. |
+| `POST`, `PUT` | `/v1/{organizationId}/apps/{app}/uploads/...` | Upload a source manifest and missing source objects to platform object storage. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/plan` | Compare desired manifest with current environment. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/deployments` | Queue `deploy`, `apply` or `rollback` in PostgreSQL for the App worker. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/domains` | Bind a platform hostname already held by the organization. |
+| `GET` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes` | List the environment's volume declarations. |
+| `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`. |
+| `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
+| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
+| HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
+| HTTP | `/internal/apps/auth/...` | Organization-aware App OAuth flow; independent of the dashboard's OIDC session. |
+| `GET` | `/internal/apps/artifacts/{version}/{file}` | Agent instructions and Supervisor binaries bundled with the API image. |
+
+An early purge closes the restore window before resource cleanup starts. If cleanup
+fails partway through, retry the same request or let the App worker retry on its
+next maintenance pass. The App name stays reserved until cleanup succeeds.
+
+App and environment creation leave the organization's platform-domain allowance available.
+The first healthy release publishes a stable BoxLite preview URL outside that allowance.
+Before then, the App, environment, and deployment views return `url: null`.
+
+The App gateway uses the preview hostname or a manually bound domain to route requests to the
+environment's private Box tunnel. A manually bound domain serves the same release as the preview URL.
+
+Box creation and volume allocation use the platform services and organization limits. App metadata, deployment state,
+logs and callback status live in the platform PostgreSQL schema `cloud_app`; source content lives
+in the configured GCS/S3 bucket. Neon remains the application database provider, through its official API.
+
+Sleeping an environment stops its running Boxes, including workers. An already sleeping environment
+accepts another sleep request. A failed Box from a previous deployment remains available for cleanup.
+Volume file operations from the CLI and Console start the Box if it is asleep.
+Uploads create files by default. To replace an existing file, send `overwrite=1`.
+The Supervisor checks the upload size before publishing the file on a managed S3 volume.
+
+```mermaid
+sequenceDiagram
+    participant Client as CLI or Console
+    participant API as Cloud Apps API
+    participant Proxy as Private tunnel Proxy
+    participant Preview as Preview API
+    participant SV as Box Supervisor
+    Client->>API: Request a volume file operation
+    API->>API: Check organization and App permissions
+    API->>Proxy: Send tunnel token and control credential
+    Proxy->>Preview: Submit tunnel token for verification
+    Preview-->>Proxy: Grant tunnel access
+    Proxy->>SV: Forward with the control credential
+    SV->>SV: Verify control credential and access mounted path
+```
+
+`boxlite api GET /apps/APP/envs/ENV/volumes` lists the environment’s mounts. To read a directory from
+the running Box, use `boxlite api GET "/apps/APP/envs/ENV/volumes/uploads/files?path=/avatars"`.
+
+API replicas only enqueue publications. A separate worker uses renewable Redis environment locks
+and persisted PostgreSQL state. Interrupted publications become failed when the next worker recovers
+the environment; users can publish again. Schedules and retention cleanup run in the worker.
+
+Deployment configuration and the dev rollout command are documented in
+[Cloud Apps configuration](../../../../apps/infra/docs/configuration.md#cloud-apps). Existing prototype data is not imported.
+
+### Existing platform routes
 
 **Service:** `apps/api` · **Base URL:** `https://api.<domain>` · **Port:** `3000` in
 deployments (`PORT` environment variable; no in-code default)
@@ -185,11 +306,15 @@ serves and the events it emits are catalogued below alongside its routes.
 | `DELETE` | `/api-keys/{name}`          | Deletes the caller's API key by name.                          |
 | `DELETE` | `/api-keys/{userId}/{name}` | Deletes a named API key belonging to a specified user.         |
 
-Key creation takes an explicit `permissions` array. When authenticated with an API key,
-the requested permissions must be a subset of that key's permissions, including for
-owners and system admins; broader grants return 403 before a key is created.
-The user's existing grantability checks still apply. An owner using a user JWT
-can create a key with any supported permission.
+Omitting `permissions` requests all supported non-App scopes and the App scopes enabled for the
+organization. Explicit arrays retain their meaning, including `[]` for a key with no permissions.
+The Go constructor `NewCreateApiKey(name, permissions)` omits the field for a nil slice and sends
+`[]` for an empty slice.
+
+The issuer must be allowed to grant every requested scope, including when requesting the default
+set. An API key may delegate only scopes it holds. Owners and system administrators are also
+subject to the organization's App grants. A request exceeding either limit returns 403 before
+the key is created. Existing keys retain their stored grants.
 
 Both DELETE routes require `write:members` when authenticated with an API key,
 including owner/admin keys and revocation of the calling key itself. A
@@ -291,7 +416,7 @@ for metadata precedence and membership-cache timing.
 | `POST` | `/preview/{boxId}/tunnels/{port}/access`                            | Proxy-only active tunnel policy, token verification and browser-user revalidation; returns no token verifier. |
 | `GET`  | `/preview/{boxId}/tunnels/{port}/session`                            | Checks a user JWT and returns the tunnel grant and user ID for browser login. |
 | `POST` | `/preview/tunnel-handoff`                                          | Proxy-only issue or single-use consumption of a 30-second browser login handoff. |
-| `GET`  | `/preview/domains/{hostname}`                                       | Resolves a platform or eligible custom hostname to `{boxId, port}` for the proxy; `404` unless it may be forwarded now. |
+| `GET`  | `/preview/domains/{hostname}`                                       | Resolves a platform or eligible custom hostname to `{boxId, port}` or `{type:"app", environmentId}` for the proxy; `404` when its target cannot route. |
 | `POST` | `/preview/{boxId}/ensure-ready`                                     | Wakes a stopped box for the proxy, by auto-resume rules. |
 | `GET`  | `/preview/{boxId}/access`                                           | Checks whether the caller may preview a box.          |
 
@@ -416,7 +541,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Health and API documentation</b> · 5 routes</summary>
+<summary><b>Health and API documentation</b> · 6 routes</summary>
 
 | Method | Path                | What it does                                                  |
 | ------ | ------------------- | ------------------------------------------------------------- |
@@ -425,6 +550,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 | `GET`  | `/api`              | Serves the interactive Swagger UI.                            |
 | `GET`  | `/api-json`         | Returns the generated product OpenAPI document as JSON.       |
 | `GET`  | `/api-yaml`         | Returns the generated product OpenAPI document as YAML.       |
+| `GET`  | `/api/apps.openapi.yaml` | Downloads the hosted Apps OpenAPI contract as YAML. |
 
 </details>
 
@@ -694,18 +820,28 @@ registry login routes `read:registries`, `write:registries`, or
 `delete:registries`. Attaching a managed volume while creating a box is authorized
 independently of `write:boxes`: the caller must also hold `read:volumes` and
 `write:volumes`, so a box-only credential cannot reach another's volume data
-(GHSA-2qqv-7cwv-mj8h). A system admin and an interactive owner without an API key
-are not permission-bounded; every API key is bounded by the permissions it
-carries. The WebSocket `/attach` upgrade enforces `write:boxes` inline — an
-upgrade never passes through the organization guard — using the same admin and
-owner exemptions, so it resolves the caller's system role just as the HTTP path
-does. A browser, which cannot set `Authorization` on a WebSocket, instead sends a
+(GHSA-2qqv-7cwv-mj8h). Resource permission checks exempt system administrators,
+including their API keys. Organization owners have all organization resource
+permissions in an interactive session. API keys issued to ordinary users are
+bounded by their stored permissions. The WebSocket `/attach` upgrade enforces
+`write:boxes` inline — an upgrade never passes through the organization guard —
+using the same administrator and owner exemptions. It resolves the caller's
+system role as the HTTP path does. A browser, which cannot set `Authorization`
+on a WebSocket, instead sends a
 `?ticket=` bought from `POST /box/{boxIdOrName}/attach-tickets`. Spending it
 re-checks the ticket's credential the same way:
 the API key that bought it, which must still exist and be unexpired, or else
 its user. The attach URL may omit `{prefix}`; the ticket already names the organization.
 `GET /v1/me` can return `path_prefix: null` for an authenticated user with no
 organization membership.
+
+`GET /v1/me` evaluates scopes in the organization resolved by `path_prefix`,
+using the same ten-second membership cache and permission policy as the HTTP
+resource guards. An ordinary user's API key with `write:boxes` alone receives
+`box:read`, `box:write`, `box:exec`, and `me:read`. The Box and volume deletion
+scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
+`delete:volumes`. Ordinary users without organization access receive
+`me:read` alone.
 
 <details>
 <summary><b>Discovery</b> · 2 routes</summary>
@@ -766,7 +902,7 @@ Rollback must retain the public replay reader and fences, or stop affected
 writes; returning to a version that ignores valid keys can duplicate effects.
 
 <details>
-<summary><b>Box lifecycle</b> · 7 routes</summary>
+<summary><b>Box lifecycle</b> · 8 routes</summary>
 
 | Method   | Path                                     | What it does                                |
 | -------- | ---------------------------------------- | ------------------------------------------- |
@@ -774,6 +910,7 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 | `GET`    | `/v1[/{prefix}]/boxes`               | Lists boxes in the organization.            |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}`       | Gets a box by ID or name.                   |
 | `HEAD`   | `/v1[/{prefix}]/boxes/{boxId}`       | Checks whether a box exists.                |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/usage` | Gets one box's [usage](#box-usage) by ID.   |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}`       | Destroys a box.                             |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/start` | Starts a box and waits until it is running. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/stop`  | Stops a box.                                |
@@ -785,9 +922,9 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 
 | Method | Path | What it does |
 | ------ | ---- | ------------ |
-| `POST` | `/v1[/{prefix}]/checkpoints` | Takes `source_box_id`, optional `name`, and optional `kind` (defaults to `disk`). Returns `201` for accepted disk capture, `409` with `code: "invalid_state"` for a source state mismatch, or `400` with `code: "unsupported"` for `full`. |
+| `POST` | `/v1[/{prefix}]/checkpoints` | Takes `source_box_id`, optional `name`, and optional `kind` (defaults to `disk`). Returns `201` for accepted capture, `409` with `code: "invalid_state"` for a source state mismatch, or `400` with `code: "unsupported"` when full capture is disabled or the source runner lacks `memory_checkpoint`. |
 | `GET` | `/v1[/{prefix}]/checkpoints` | Lists organization checkpoints; accepts `pageToken` or `page_token`, and returns `next_page_token`. |
-| `GET` | `/v1[/{prefix}]/checkpoints/{key}` | Gets checkpoint metadata by ID or name, including state and optional `error_reason`. |
+| `GET` | `/v1[/{prefix}]/checkpoints/{key}` | Gets checkpoint metadata by ID or name, including state, `kind`, `memory_size_bytes` once known for full captures, and optional `error_reason`. |
 | `DELETE` | `/v1[/{prefix}]/checkpoints/{key}` | Deletes an unused checkpoint; `force=true` tolerates an already absent checkpoint, but active capture/use returns `409`; returns `204`. |
 | `POST` | `/v1[/{prefix}]/boxes` | With `checkpoint_id`, creates a Box from a checkpoint; returns `201`. |
 
@@ -797,11 +934,12 @@ creates a Box that inherits the saved settings. `checkpoint_id` excludes `image`
 `/boxes/import` route on the hosted service and no way to replace an existing Box
 from a checkpoint.
 
-Disk capture requires a stopped, idle source. Callers stop the Box and wait for
-`stopped` before requesting capture. A source state mismatch returns HTTP 409
+Disk capture requires an idle, stopped source. Full capture requires an idle,
+started source on a memory-capable runner. A source state mismatch returns HTTP 409
 with `code: "invalid_state"`. The runner checks again under its source-operation
-lock before native export. A `kind: "full"` request returns HTTP 400 with
-`code: "unsupported"` before admission.
+lock before native export. Full restores are routed only to runners with
+`memory_checkpoint`. Turning off memory checkpoint admission blocks new full
+captures and restores without changing access to retained checkpoint metadata.
 
 Capture, creation from a checkpoint, and deletion require `write:boxes`; reads require
 organization membership. Turning off checkpoint admission leaves reads, deletion, and
@@ -830,7 +968,7 @@ for storage and lifecycle details.
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Prepares a tunnel with optional `isPublic` (default true); returns `uri`, `isPublic`, `token`. Private tokens are complete once, then masked. |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Revokes either access mode; `204`, idempotent. |
 | `GET`    | `/v1[/{prefix}]/domains`                                  | Lists all full hostnames, URLs, typed targets and the platform-only allowance; no short `name` field. |
-| `PUT`    | `/v1[/{prefix}]/domains/{domain}/target`                  | Routes an owned full hostname to a box port using `{"type":"box","box":"<id-or-name>","port":3000}`; replaces any existing binding without declaring the port public. |
+| `PUT`    | `/v1[/{prefix}]/domains/{domain}/target`                  | Routes an owned full hostname to a Box port or App environment (`{"type":"app","app":"<id-or-name>","environment":"main"}`); does not declare Box ports public. |
 | `DELETE` | `/v1[/{prefix}]/domains/{domain}/target`                  | Requires the full held hostname; stops routing it and keeps ownership; `204`, idempotent. |
 | `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/inbound`            | Enables or disables a box's inbound access.             |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Replaces guest SSH configuration once; counts as activity and may auto-resume a box. |
@@ -1022,6 +1160,51 @@ resolve `/dashboard/user/invitations` against `DASHBOARD_URL` and accept after
 sign-in. See [invitation link lifetime](../../../../apps/infra/docs/configuration.md#invitation-link-lifetime).
 
 </details>
+
+### Box usage
+
+[`BoxUsageService`](../../../../apps/api/src/usage/services/box-usage.service.ts) reads one box's
+usage from `box_usage_periods_archive`, the same periods the usage export sends for billing.
+
+1. It reads the archived periods of the box in the caller's organization, oldest `startAt` first.
+2. With none, it reads the box row by ID and organization: a row answers an empty list, no row
+   answers 404. Archived periods outlive the row, so a deleted box stays readable.
+3. It encodes each period as the usage export does and returns `{"periods": [...]}`, one entry
+   per period with its start, end and allocation. A box bills full compute while running and disk
+   alone once stopped, so a stopped period has `cpu` and `memory_gib` of 0.
+
+| Field | Value |
+| --- | --- |
+| `start_at`, `end_at` | ISO 8601 UTC, to the millisecond |
+| `cpu` | vCPUs, as allocated |
+| `memory_gib` | GiB, as the export bills it: rounded half-up to six decimal places, so 0.125 GiB steps are exact |
+| `disk_gib` | GiB, as allocated |
+
+Usage in a resource is its value times the seconds from `start_at` to `end_at`, counted to the
+millisecond. Billing computes the same product from the same exported values, so totals summed
+from the periods match the billed quantities.
+
+Example: a box with 0.125 vCPU, 128 MiB memory and 10 GiB disk runs from 10:00:00 to 10:20:00,
+then stops until 11:00:00. The read returns two periods:
+
+```json
+{"start_at":"2026-11-30T10:00:00.000Z","end_at":"2026-11-30T10:20:00.000Z","cpu":0.125,"memory_gib":0.125,"disk_gib":10}
+{"start_at":"2026-11-30T10:20:00.000Z","end_at":"2026-11-30T11:00:00.000Z","cpu":0,"memory_gib":0,"disk_gib":10}
+```
+
+The first period bills 0.125 × 1200 = 150 vCPU-seconds and 0.125 × 1200 = 150 GiB-seconds of
+memory.
+
+- A running period is not listed. The roll-over closes a running period after a day, so a box
+  that runs without stopping can show no usage for up to a day.
+- A closed period is listed once the archive job moves it, within about a minute.
+- A period that lasted no time is left out. A period the export refuses as malformed is skipped
+  with a warning; it is never billed either.
+- The route uses its own `box-usage` throttle, not the `authenticated` one. Set
+  `RATE_LIMIT_BOX_USAGE_TTL` (seconds) and `RATE_LIMIT_BOX_USAGE_LIMIT`; with either unset it is
+  unlimited. A limited response carries `Retry-After`.
+- The index `("boxId", "organizationId", "endAt")` on the archive keeps the read off a scan of the
+  organization's history.
 
 ### Runner CPU incidents
 
@@ -1403,6 +1586,49 @@ and tunnels them to guest ports is in [`proxy/README.md`](../../../../apps/proxy
 
 </details>
 
+## Secret Server write API
+
+The `write` and `all` roles serve these endpoints. Callers authenticate with
+an allowlisted Google identity or the development bearer token in local and dev. See the
+[Secret Server configuration](../../../../apps/secret-server/README.md#server-skeleton).
+
+| Method | Path | Success response |
+| --- | --- | --- |
+| `POST` | `/internal/v1/boxes/{box_id}/secrets` | `201` for a new transfer or `200` for a matching retry. Returns `secrets` containing `{name, secret_id}` entries in request order. |
+| `GET` | `/internal/v1/secrets/{secret_id}` | `200` with metadata for a UUID. The request has no body. |
+
+The POST body is JSON with `org_id`, `created_by`, and a nonempty `secrets` array.
+Each entry requires `name`, `value`, `hosts`, `headers`, and `placeholder`.
+The limits are 64 secrets per box, 64 KiB per value, and 1 MiB for the JSON body.
+
+Request field names are case-sensitive. Malformed UTF-8 and unpaired Unicode
+surrogate escapes receive `400 malformed_json`.
+
+The GET response contains `secret_id`, `org_id`, `scope`, `box_id`, `name`,
+`disabled`, `hosts`, `headers`, `placeholder`, `key_id`, `created_by`, and `created_at`.
+Both routes omit plaintext values, ciphertext, and encrypted data keys.
+
+Errors use `application/problem+json` with a `code` and, where applicable, a `field`.
+
+| Status | Code or cause |
+| --- | --- |
+| `400` | POST `malformed_json` |
+| `401` | `unauthorized` |
+| `404` | GET `secret_not_found`, or `not_found` for an unregistered route |
+| `405` | `method_not_allowed`, with the supported methods in `Allow` |
+| `409` | POST `box_org_mismatch`, `box_secrets_exist`, or `secret_conflict` |
+| `413`, `415` | POST `payload_too_large` or `unsupported_media_type`, respectively |
+| `422` | A POST field fails validation, or GET returns `secret_id_invalid` |
+| `500` | `internal_error` |
+| `503` | `request_timeout` on either route, or POST `encryption_unavailable` |
+
+GET allows two seconds for pool acquisition and the metadata query. If a POST
+times out while PostgreSQL is confirming `COMMIT`, the outcome can be unknown.
+Retry the identical payload with the same box ID to recover any committed IDs.
+
+See the [write API design](https://github.com/boxlite-ai/boxlite/issues/2626)
+for the complete validation rules and field-level error codes.
+
 ## Registry proxy API
 
 **Service:** `apps/image-service` (binary `cmd/registry-proxy`) · **Base path:**
@@ -1558,7 +1784,7 @@ is unset; the same document carries PostHog's key and host to the browser.
 | Box admission | [`commerce-box-limit.service.ts`](../../../../apps/api/src/boxlite-rest/commerce-box-limit.service.ts) | `billingApiUrl`                  | 2 server-side reads on Commerce: `GET /plan` and `GET /organization/{organizationId}/plan`, bearer `USAGE_EXPORT_TOKEN`, used by hosted CREATE BOX.                                                        |
 | Usage export  | [`api/src/usage/services`](../../../../apps/api/src/usage/services/), hand-written                     | `usageExport.url`                | 2 routes on the same Commerce service, server-side: `POST /internal/usage-events` and `POST /internal/allocation-snapshot`, bearer `USAGE_EXPORT_TOKEN`, which must equal Commerce's `USAGE_INGEST_TOKEN`. |
 | Internal state reads | [`box-billing-state.service.ts`](../../../../apps/api/src/box/services/box-billing-state.service.ts) | `usageExport.url` | `GET /internal/billing-states`, server-side bearer `USAGE_EXPORT_TOKEN`. |
-| PostHog       | `posthog-js` in the dashboard; `posthog-node` in the API                                | `posthog.apiKey`, `posthog.host` | Browser product analytics; server-side `api_*` operation events from the global metrics interceptor, two `groupIdentify` calls, and feature-flag evaluation.                                               |
+| PostHog              | `posthog-js` in the dashboard; `posthog-node` in the API                                               | `posthog.apiKey`, `posthog.host` | Browser analytics; legacy `api_*` captures; shared business and [Cloud readiness events](../../../../apps/api/README.md#cloud-readiness-metrics); organization grouping; feature flags. Shared events also reach OTLP. |
 | Pylon         | [`App.tsx`](../../../../apps/dashboard/src/App.tsx) widget, production builds only                     | `pylonAppId`                     | Outbound support-chat widget; it registers no route here.                                                                                                                                                  |
 
 The analytics client is generated from

@@ -22,6 +22,7 @@ import { BoxModule } from '../box/box.module'
 import { AuthModule } from '../auth/auth.module'
 import { ApiKeyModule } from '../api-key/api-key.module'
 import { OrganizationModule } from '../organization/organization.module'
+import { UsageModule } from '../usage/usage.module'
 import { UserModule } from '../user/user.module'
 import { BoxliteMeController } from './boxlite-me.controller'
 import { BoxliteConfigController } from './boxlite-config.controller'
@@ -40,6 +41,7 @@ import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { RequestReplayModule } from './request-replay.module'
 import { AuditModule } from '../audit/audit.module'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
+import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.interceptor'
 
 @Module({
   imports: [
@@ -48,6 +50,7 @@ import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
     ApiKeyModule,
     OrganizationModule,
     UserModule,
+    UsageModule,
     ImageModule,
     RegistryModule,
     AuditModule,
@@ -72,6 +75,7 @@ import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
     BoxliteInvitationController,
   ],
   providers: [
+    BoxReadinessInterceptor,
     BoxliteWsProxyService,
     CommerceBoxLimitService,
     CiConnectService,
@@ -84,6 +88,6 @@ import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
     CiSecretsService,
     CiWebhookService,
   ],
-  exports: [BoxliteWsProxyService],
+  exports: [BoxliteWsProxyService, CommerceBoxLimitService],
 })
 export class BoxliteRestModule {}
