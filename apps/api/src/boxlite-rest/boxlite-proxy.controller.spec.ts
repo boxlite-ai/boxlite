@@ -9,8 +9,11 @@ import { EventEmitter } from 'node:events'
 import { ForbiddenException, HttpStatus, Logger, NotFoundException, RequestMethod } from '@nestjs/common'
 import { HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants'
 import { Reflector } from '@nestjs/core'
-import { createProxyMiddleware, type Options } from 'http-proxy-middleware'
+import { createProxyMiddleware, fixRequestBody, type Options } from 'http-proxy-middleware'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { AUDIT_CONTEXT_KEY } from '../audit/decorators/audit.decorator'
+import { AuditAction } from '../audit/enums/audit-action.enum'
+import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { hasNoEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
@@ -1000,5 +1003,290 @@ describe('BoxliteProxyController business events', () => {
         'correlation.id': 'box-uuid',
       })
     }
+  })
+
+  describe('chunked file-uploads proxy', () => {
+    const validUploadId = '11111111-2222-4333-8444-555555555555'
+
+    function makeUploadHarness(fileUploadChunksEnabled = true) {
+      const runnerHandler = jest.fn()
+      const uploadCreateHandler = jest.fn()
+      jest
+        .mocked(createProxyMiddleware)
+        .mockReturnValueOnce(runnerHandler as never)
+        .mockReturnValueOnce(uploadCreateHandler as never)
+      const boxService = {
+        findOneByIdOrName: jest.fn().mockResolvedValue({
+          id: 'box-uuid',
+          organizationId: 'org-1',
+          runnerId: 'runner-1',
+          autoResume: true,
+          state: 'started',
+          desiredState: 'started',
+        }),
+        updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      }
+      const runnerService = {
+        findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
+      }
+      const autoResume = { ensureReady: jest.fn().mockResolvedValue(undefined) }
+      const organizationService = { assertOrganizationIsNotSuspended: jest.fn() }
+      const tunnelService = { prepare: jest.fn(), revoke: jest.fn() }
+      const proxyAgents = {
+        forTarget: jest.fn(() => ({ pool: 'target' })),
+        forTransfer: jest.fn(() => ({ pool: 'transfer' })),
+      }
+      const config = {
+        get: jest.fn((key: string) => (key === 'fileUploadChunksEnabled' ? fileUploadChunksEnabled : undefined)),
+      }
+      const controller = new BoxliteProxyController(
+        boxService as never,
+        runnerService as never,
+        autoResume as never,
+        tunnelService as never,
+        proxyAgents as never,
+        organizationService as never,
+        config as never,
+      )
+      return { controller, boxService, runnerHandler, uploadCreateHandler, proxyAgents, config }
+    }
+
+    afterEach(() => jest.useRealTimers())
+
+    it('creates exactly two singleton proxies and reuses them across all five upload routes', async () => {
+      const { controller, runnerHandler, uploadCreateHandler } = makeUploadHarness()
+
+      expect(createProxyMiddleware).toHaveBeenCalledTimes(2)
+      expect(jest.mocked(createProxyMiddleware).mock.calls[0][0].selfHandleResponse).toBe(false)
+      expect(jest.mocked(createProxyMiddleware).mock.calls[1][0].selfHandleResponse).toBe(true)
+
+      const auth = { ...activeAuth, userId: 'user-1' }
+      const chunkReq = {
+        method: 'PATCH',
+        params: { boxId: 'mybox', uploadId: validUploadId },
+        headers: { 'upload-offset': '0', 'content-length': '4', 'content-type': 'application/octet-stream' },
+        rawHeaders: ['Upload-Offset', '0', 'Content-Length', '4', 'Content-Type', 'application/octet-stream'],
+      }
+      await controller.createFileUpload(
+        auth as never,
+        { method: 'POST', params: { boxId: 'mybox' }, headers: {} } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      await controller.appendFileUploadChunk(auth as never, chunkReq as never, new EventEmitter() as never, jest.fn())
+      await controller.getFileUpload(
+        auth as never,
+        { method: 'GET', params: { boxId: 'mybox', uploadId: validUploadId }, headers: {} } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      await controller.completeFileUpload(
+        auth as never,
+        { method: 'POST', params: { boxId: 'mybox', uploadId: validUploadId }, headers: {} } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      await controller.cancelFileUpload(
+        auth as never,
+        { method: 'DELETE', params: { boxId: 'mybox', uploadId: validUploadId }, headers: {} } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+
+      expect(createProxyMiddleware).toHaveBeenCalledTimes(2)
+      expect(uploadCreateHandler).toHaveBeenCalledTimes(1)
+      expect(runnerHandler).toHaveBeenCalledTimes(4)
+    })
+
+    it('decorates createFileUpload with Audit and WRITE_BOXES and rejects 501 when disabled', () => {
+      const reflector = new Reflector()
+      const handler = BoxliteProxyController.prototype.createFileUpload
+      expect(reflector.get(AUDIT_CONTEXT_KEY, handler)).toMatchObject({
+        action: AuditAction.UPLOAD_FILES,
+        targetType: AuditTarget.BOX,
+        methods: ['POST'],
+        completion: 'response',
+      })
+      expect(reflector.get(RequiredOrganizationResourcePermissions, handler)).toEqual([
+        OrganizationResourcePermission.WRITE_BOXES,
+      ])
+
+      const { controller } = makeUploadHarness(false)
+      expect(() =>
+        controller.createFileUpload(
+          { ...activeAuth, userId: 'user-1' } as never,
+          { params: { boxId: 'mybox' } } as never,
+          new EventEmitter() as never,
+          jest.fn(),
+        ),
+      ).toThrow(expect.objectContaining({ status: 501 }))
+    })
+
+    it('strips forged upload headers and injects lowercase auth and upload headers in router', async () => {
+      const { controller } = makeUploadHarness()
+      const auth = { ...activeAuth, userId: 'user-1' }
+      const req = {
+        method: 'POST',
+        params: { boxId: 'mybox' },
+        headers: {
+          'X-Boxlite-Upload-Organization': 'evil-org',
+          'x-boxlite-upload-principal': 'evil-user',
+          'content-type': 'application/json',
+        },
+      }
+
+      await controller.createFileUpload(auth as never, req as never, new EventEmitter() as never, jest.fn())
+
+      expect(req.headers['X-Boxlite-Upload-Organization']).toBeUndefined()
+      expect(req.headers['x-boxlite-upload-principal']).toBeUndefined()
+      expect(req.headers['content-type']).toBe('application/json')
+
+      const { router } = jest.mocked(createProxyMiddleware).mock.calls[1][0]
+      if (typeof router !== 'function') throw new Error('Expected uploadCreateProxy router')
+      const options: Options = { headers: { 'x-existing': '1' } }
+      const target = await router(req as never, undefined, options)
+      expect(target).toBe('http://runner.local')
+      expect(options.headers).toEqual({
+        'x-existing': '1',
+        authorization: 'Bearer runner-key',
+        'x-boxlite-upload-organization': 'org-1',
+        'x-boxlite-upload-principal': 'user-1',
+      })
+    })
+
+    it('routes chunks through forTransfer and skips fixRequestBody only for chunks', async () => {
+      const { controller, proxyAgents } = makeUploadHarness()
+      const auth = { ...activeAuth, userId: 'user-1' }
+      const chunkReq = {
+        method: 'PATCH',
+        params: { boxId: 'mybox', uploadId: validUploadId },
+        headers: { 'upload-offset': '0', 'content-length': '4', 'content-type': 'application/octet-stream' },
+        rawHeaders: ['Upload-Offset', '0', 'Content-Length', '4', 'Content-Type', 'application/octet-stream'],
+      }
+      const createReq = { method: 'POST', params: { boxId: 'mybox' }, headers: {} }
+      const completeReq = { method: 'POST', params: { boxId: 'mybox', uploadId: validUploadId }, headers: {} }
+
+      await controller.appendFileUploadChunk(auth as never, chunkReq as never, new EventEmitter() as never, jest.fn())
+      await controller.createFileUpload(auth as never, createReq as never, new EventEmitter() as never, jest.fn())
+      await controller.completeFileUpload(auth as never, completeReq as never, new EventEmitter() as never, jest.fn())
+
+      expect(proxyAgents.forTransfer).toHaveBeenCalledTimes(1)
+      expect(proxyAgents.forTarget).toHaveBeenCalledTimes(2)
+
+      const runnerProxyReq = jest.mocked(createProxyMiddleware).mock.calls[0][0].on?.proxyReq
+      const createProxyReq = jest.mocked(createProxyMiddleware).mock.calls[1][0].on?.proxyReq
+      const outgoing = { setHeader: jest.fn(), once: jest.fn() }
+
+      runnerProxyReq?.(outgoing as never, chunkReq as never, new EventEmitter() as never, {} as never)
+      expect(fixRequestBody).not.toHaveBeenCalled()
+
+      createProxyReq?.(outgoing as never, createReq as never, new EventEmitter() as never, {} as never)
+      expect(fixRequestBody).toHaveBeenCalledTimes(1)
+
+      runnerProxyReq?.(outgoing as never, completeReq as never, new EventEmitter() as never, {} as never)
+      expect(fixRequestBody).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([
+      ['destroyed', { destroyed: true }],
+      ['closed', { closed: true }],
+      ['writableEnded', { writableEnded: true }],
+      ['writableFinished', { writableFinished: true }],
+    ])(
+      'does not start an activity heartbeat when the response becomes %s before registration',
+      async (state, flags) => {
+        jest.useFakeTimers()
+        const { controller, boxService, runnerHandler } = makeUploadHarness()
+        boxService.findOneByIdOrName.mockResolvedValue({
+          id: 'box-uuid',
+          organizationId: 'org-1',
+          runnerId: 'runner-1',
+          autoResume: true,
+          autoStop: 10,
+          state: 'started',
+          desiredState: 'started',
+        })
+        let notifyActivityStarted!: () => void
+        const activityStarted = new Promise<void>((resolve) => {
+          notifyActivityStarted = resolve
+        })
+        let releaseActivity!: () => void
+        boxService.updateLastActivityAt.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseActivity = resolve
+              notifyActivityStarted()
+            }),
+        )
+
+        const auth = { ...activeAuth, userId: 'user-1' }
+        const chunkReq = {
+          method: 'PATCH',
+          params: { boxId: 'mybox', uploadId: validUploadId },
+          headers: { 'upload-offset': '0', 'content-length': '4', 'content-type': 'application/octet-stream' },
+          rawHeaders: ['Upload-Offset', '0', 'Content-Length', '4', 'Content-Type', 'application/octet-stream'],
+        }
+        const res = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          closed: false,
+          writableEnded: false,
+          writableFinished: false,
+        })
+
+        const pending = controller.appendFileUploadChunk(auth as never, chunkReq as never, res as never, jest.fn())
+        await activityStarted
+        Object.assign(res, flags)
+        res.emit(state === 'writableFinished' ? 'finish' : 'close')
+        releaseActivity()
+        await pending
+
+        expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
+        jest.advanceTimersByTime(15_000)
+        expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
+        if (state === 'destroyed' || state === 'writableEnded') {
+          expect(runnerHandler).not.toHaveBeenCalled()
+        }
+      },
+    )
+
+    it('keeps the activity heartbeat running for an open chunk upload until the response closes', async () => {
+      jest.useFakeTimers()
+      const { controller, boxService, runnerHandler } = makeUploadHarness()
+      boxService.findOneByIdOrName.mockResolvedValue({
+        id: 'box-uuid',
+        organizationId: 'org-1',
+        runnerId: 'runner-1',
+        autoResume: true,
+        autoStop: 10,
+        state: 'started',
+        desiredState: 'started',
+      })
+
+      const auth = { ...activeAuth, userId: 'user-1' }
+      const chunkReq = {
+        method: 'PATCH',
+        params: { boxId: 'mybox', uploadId: validUploadId },
+        headers: { 'upload-offset': '0', 'content-length': '4', 'content-type': 'application/octet-stream' },
+        rawHeaders: ['Upload-Offset', '0', 'Content-Length', '4', 'Content-Type', 'application/octet-stream'],
+      }
+      const res = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        closed: false,
+        writableEnded: false,
+        writableFinished: false,
+      })
+
+      await controller.appendFileUploadChunk(auth as never, chunkReq as never, res as never, jest.fn())
+
+      expect(runnerHandler).toHaveBeenCalledTimes(1)
+      expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
+
+      jest.advanceTimersByTime(5_000)
+      expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+
+      res.emit('close')
+      jest.advanceTimersByTime(10_000)
+      expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+    })
   })
 })

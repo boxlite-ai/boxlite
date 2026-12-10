@@ -128,6 +128,7 @@ async function bootstrap() {
   app.enableCors({
     origin: uniqueAllowedOrigins.length > 0 ? uniqueAllowedOrigins : true,
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
+    exposedHeaders: ['Upload-Offset', 'Location', 'Retry-After'],
     credentials: true,
   })
 

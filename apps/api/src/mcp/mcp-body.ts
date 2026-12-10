@@ -12,6 +12,7 @@ import {
   Injectable,
 } from '@nestjs/common'
 import { json, type NextFunction, type Request, type RequestHandler, type Response, urlencoded } from 'express'
+import { isFileUploadRoute } from '../boxlite-rest/file-upload-http'
 import { MCP_ROUTE } from './mcp-auth-metadata'
 
 /**
@@ -34,7 +35,11 @@ const CLOUD_APP_PATH = /^\/api\/(?:internal\/apps\/ingress\/|v1\/[^/]+\/apps(?:\
 export function useApiBodyParsers(app: INestApplication): void {
   for (const parse of [json(), urlencoded({ extended: true })]) {
     app.use((req: Request, res: Response, next: NextFunction) =>
-      MCP_PATH.test(req.path) || CLOUD_APP_PATH.test(req.path) ? next() : parse(req, res, next),
+      MCP_PATH.test(req.path) ||
+      CLOUD_APP_PATH.test(req.path) ||
+      (req.method === 'PATCH' && isFileUploadRoute(req.path))
+        ? next()
+        : parse(req, res, next),
     )
   }
 }

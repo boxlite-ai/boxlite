@@ -8,6 +8,7 @@ function createConfig(values: {
   filestoreInstanceCount?: number
   readOnlyEnabled?: boolean
   typedMountsEnabled?: boolean
+  fileUploadChunksEnabled?: boolean
 }) {
   return {
     get: (key: string) => {
@@ -18,6 +19,7 @@ function createConfig(values: {
       if (key === 'volume.filestoreSupported') return values.filestoreSupported ?? true
       if (key === 'volume.readOnlyEnabled') return values.readOnlyEnabled
       if (key === 'volume.typedMountsEnabled') return values.typedMountsEnabled
+      if (key === 'fileUploadChunksEnabled') return values.fileUploadChunksEnabled
       return undefined
     },
     getOrThrow: (key: string) => {
@@ -99,5 +101,16 @@ describe('exec capability discovery', () => {
   it('advertises sync_exec_enabled: true', () => {
     const controller = new BoxliteConfigController(createConfig({}))
     expect(controller.getConfig().capabilities.sync_exec_enabled).toBe(true)
+  })
+})
+
+describe('file upload chunks capability discovery', () => {
+  it.each([
+    { fileUploadChunksEnabled: undefined, expected: false },
+    { fileUploadChunksEnabled: false, expected: false },
+    { fileUploadChunksEnabled: true, expected: true },
+  ])('advertises file_upload_chunks_enabled only when enabled: %j', ({ fileUploadChunksEnabled, expected }) => {
+    const controller = new BoxliteConfigController(createConfig({ fileUploadChunksEnabled }))
+    expect(controller.getConfig().capabilities.file_upload_chunks_enabled).toBe(expected)
   })
 })
