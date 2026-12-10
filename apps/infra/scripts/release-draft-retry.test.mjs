@@ -24,7 +24,7 @@ test('a partial draft restores complete platform output and handles missing stag
   for (const name of [runtime, cli, ...wheels]) {
     const bytes = Buffer.from(name)
     await writeFile(join(directory, name), bytes)
-    assets.push({ id: assets.length + 1, name, state: 'uploaded' })
+    assets.push({ id: assets.length + 1, name, state: 'uploaded', size: 1 })
   }
   const wheelUnit = 'wheels-' + target
   const contracts = { [wheelUnit]: ['cp312', 'cp313', 'cp314t'].map(abi => abi + '-manylinux_x86_64') }
@@ -54,7 +54,7 @@ test('Runner needs the named archive and its checksum, and Node needs both platf
   const native = 'boxlite-ai-boxlite-darwin-arm64-0.16.3.tgz'
   const runner = 'boxlite-runner-v0.16.3-linux-amd64.tar.gz'
   const select = names => draftUnits({ tag, platforms: [{ target, rust_target: 'aarch64-apple-darwin' }], wheels: {},
-    assets: names.map((name, i) => ({ name, id: i + 1, state: 'uploaded' })) })
+    assets: names.map((name, i) => ({ name, id: i + 1, state: 'uploaded', size: 1 })) })
   const complete = select([main, native, runner, runner + '.sha256'])
   assert.deepEqual(complete['node-' + target].files.map(file => file.name), [main, native])
   assert.deepEqual(complete.runner.files.map(file => file.name), [runner, runner + '.sha256'])
@@ -67,7 +67,7 @@ test('the wheel plan requires declared ABIs and the exact Linux acceptance clien
   const alternate = primary.replace('2_28', '2_17')
   const extra = primary.replaceAll('cp312', 'cp39')
   const select = names => draftUnits({ tag, platforms: [{ target }], wheels: { [unit]: ['cp312-manylinux_x86_64'] },
-    assets: names.map((name, i) => ({ name, id: i + 1, state: 'uploaded' })) })[unit]
+    assets: names.map((name, i) => ({ name, id: i + 1, state: 'uploaded', size: 1 })) })[unit]
   assert.deepEqual(select([primary, extra]).files.map(file => file.name), [primary])
   assert.equal(select([alternate]), undefined)
 })
@@ -82,9 +82,9 @@ test('a newly dispatched publish stages complete named groups from the same sour
   const name = 'boxlite-c-v0.16.3-linux-x64-gnu.tar.gz'
   const oldRun = '48331881515', newRun = '48486255918'
   const unit = 'c-linux-x64-gnu'
-  const asset = { id: 11, name, state: 'uploaded' }
+  const asset = { id: 11, name, state: 'uploaded', size: 1 }
   const wheel = 'boxlite-0.16.3-cp312-cp312-macosx_14_0_arm64.whl'
-  const inventory = [asset, { id: 12, name: wheel, state: 'uploaded' }]
+  const inventory = [asset, { id: 12, name: wheel, state: 'uploaded', size: 1 }]
   await writeFile(join(root, 'assets'), JSON.stringify([inventory]))
   await writeFile(join(root, 'ids'), 'wheels-macos-15\tcp312-macosx_arm64\n')
   await writeFile(join(root, 'gh'), `#!/bin/sh
@@ -133,4 +133,13 @@ esac
   assert.deepEqual(missing.other['wheels-darwin-arm64'], after.other['wheels-darwin-arm64'])
   assert.deepEqual((await plan(newRun, 'b'.repeat(40))).drafts, {})
   assert.ok(!(await readdir(root)).includes('requests'), 'a new run should not read old jobs, caches or the candidate manifest')
+})
+
+test('a zero-byte C SDK archive only drops its own platform from draft reuse', () => {
+  const tag = 'v0.16.3'
+  const platforms = [{ target: 'linux-x64-gnu' }, { target: 'darwin-arm64' }]
+  const assets = platforms.map(({ target }, i) => ({
+    id: i + 1, name: 'boxlite-c-' + tag + '-' + target + '.tar.gz', state: 'uploaded', size: i,
+  }))
+  assert.deepEqual(Object.keys(draftUnits({ tag, platforms, assets, wheels: {} })), ['c-darwin-arm64'])
 })

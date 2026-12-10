@@ -873,7 +873,8 @@ test('Linux, other platforms and image lookup start from independent release lan
   const ancestors = id => new Set([].concat(jobs[id].needs || []).flatMap(dep => [dep, ...ancestors(dep)]))
   assert.equal(jobs.resolve.steps.some(step => step.uses === './.github/actions/stage-release-draft'), false,
     'draft downloads in resolve block every build lane')
-  assert.equal(jobs.resolve.permissions.contents, 'read')
+  assert.equal(jobs.resolve.permissions.contents, 'write', 'GitHub filters drafts for read-only callers')
+  assert.equal(jobs['reuse-other'].permissions.contents, 'write', 'draft downloads need push access')
   for (const [id, inventory] of [['reuse', 'linux_drafts'], ['reuse-other', 'other_drafts']]) {
     const job = jobs[id]
     assert.deepEqual([...ancestors(id)], ['resolve'])
@@ -945,3 +946,39 @@ for (const assignment of ["version = '1.2.3'", 'version="1.2.3"']) {
     })
   }
 }
+
+test('draft lookup distinguishes an API failure from an absent tag', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-read-'))
+  t.after(() => rmSync(dir, {recursive:true,force:true}))
+  writeFileSync(join(dir, 'gh'), '#!/bin/sh\nexit 42\n', { mode: 0o755 })
+  const step = release.jobs.resolve.steps.find(s => s.id === 'draft')
+  const run = spawnSync('bash', ['-ec', step.run], { cwd: dir, encoding:'utf8', env: {
+    ...process.env, PATH: dir + ':' + process.env.PATH, TAG: 'v0.16.3', COMMAND: 'publish', GH_REPO: 'org/repo',
+    GITHUB_REPOSITORY: 'org/repo', GITHUB_WORKSPACE: workspace, GITHUB_OUTPUT: join(dir, 'outputs'),
+  } })
+  assert.notEqual(run.status, 0, 'an API error must stop the release before draft creation')
+})
+
+test('tag-only draft creation works without a git checkout and can be retried', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-open-'))
+  t.after(() => rmSync(dir, {recursive:true,force:true}))
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh
+set -eu
+case "$*" in
+  api*) if test -f release.json; then cat release.json; fi ;;
+  "release create "*) test "$GH_REPO" = org/repo; test ! -f release.json; jq -nc --arg tag "$TAG" --arg sha "$SHA" '{id:7,tag_name:$tag,target_commitish:$sha,draft:true}' > release.json ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 })
+  const step = release.jobs.reuse.steps.find(s => s.id === 'draft')
+  const environment = { ...process.env, GITHUB_REPOSITORY: 'org/repo', GITHUB_WORKSPACE: workspace, GITHUB_OUTPUT: join(dir,'outputs'),
+    COMMAND: 'publish', TAG:'v0.16.3', SHA:'a'.repeat(40), PATH:dir + ':' + process.env.PATH }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    writeFileSync(environment.GITHUB_OUTPUT,'')
+    const declared = step.env.GH_REPO ?? release.env.GH_REPO
+    const env = { ...environment, GH_REPO: declared === '${{ github.repository }}' ? 'org/repo' : '' }
+    const run = spawnSync('bash', ['-ec', step.run], {cwd:dir,encoding:'utf8',env})
+    assert.equal(run.status, 0, run.stderr)
+    assert.match(readFileSync(environment.GITHUB_OUTPUT,'utf8'), /^id=7$/m)
+  }
+})

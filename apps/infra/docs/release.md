@@ -96,9 +96,9 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 ### Retries
 
-A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. A component and platform group is eligible when the draft has every expected filename in the uploaded state. Missing groups try this run’s Actions Cache when available, then build.
+A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. A component and platform group is eligible when the draft has every expected filename in the uploaded state with a positive size. Missing groups try this run’s Actions Cache when available, then build.
 
-The planner reads the draft inventory directly, including on attempt one. Draft reuse works before the release candidate manifest is written.
+The planner and both transfer jobs use a token with push access to see drafts. Only a successful release listing can establish that a tag needs a new draft. Draft reuse works before the release candidate manifest is written.
 
 After `resolve` reads the inventory, `reuse` downloads Linux x64 and Runner groups by asset ID while `reuse-other` handles Linux arm64 and macOS. A transfer marks its platform ready after uploading all its standard Actions artifacts. Failed transfers schedule the affected producer.
 
@@ -118,7 +118,7 @@ The C SDK upload stages the exact archive and its `producer.json` together. A mi
 
 A partial rerun can copy an earlier job’s execution timeline under a new check ID. The planner keeps the original receipt, while a later build or failure supersedes it.
 
-The Runner build also checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
+The Runner publisher reuses a GHCR layer only when it matches the local archive SHA-256. A repacked archive with different bytes is pushed under the component lock. The Runner build also checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
 
 **Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. A standalone component publication builds fresh outputs. A new full release can reuse files and images by name and source SHA.
 

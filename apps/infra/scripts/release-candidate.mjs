@@ -294,8 +294,10 @@ async function syncDraft(candidate, releaseId, manifestOnly) {
 }
 
 export function draftUnits({ tag, platforms, assets, wheels }) {
-  const inventory = new Map(assets.filter(asset => asset.state === 'uploaded' && assetName.test(asset.name)
-    && Number.isSafeInteger(asset.id) && asset.id > 0).map(({ name, id }) => [name, { name, id }]))
+  const inventory = new Map(assets
+    .filter(({ state, size, id, name }) => state === 'uploaded' && Number.isSafeInteger(size) && size > 0
+      && Number.isSafeInteger(id) && id > 0 && assetName.test(name))
+    .map(({ name, id }) => [name, { name, id }]))
   const units = {}
   function add(unit, names) {
     if (names.length && names.every(name => inventory.has(name)))

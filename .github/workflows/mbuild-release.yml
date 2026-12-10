@@ -33,6 +33,7 @@ permissions:
 
 env:
   GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   resolve:
@@ -42,8 +43,9 @@ jobs:
     name: resolve ${{ inputs.tag }}
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: boxlite
+    # GitHub only exposes draft releases to callers with push access.
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       verified_tag: ${{ steps.workspace_version.outputs.tag }}
@@ -167,21 +169,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           COMMAND: ${{ inputs.command }}
-        run: |
-          set -euo pipefail
-          if [[ "$COMMAND" != publish ]]; then
-            release=$(gh release view "$TAG" --json databaseId,isDraft)
-            if [[ "$COMMAND" == repair-* ]]; then
-              jq -e '(.isDraft | not)' <<< "$release" >/dev/null || { echo 'Repair requires a public Release' >&2; exit 1; }
-            fi
-            jq -r '"id=\(.databaseId)\npublic=\(.isDraft | not)"' <<< "$release" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # A full release can start with a tag alone. The Linux reuse job
-          # opens its draft before the component upload jobs need the ID.
-          if ! release=$(gh release view "$TAG" --json databaseId,isDraft,tagName); then exit 0; fi
-          id=$(jq -er --arg tag "$TAG" 'select(.isDraft and .tagName == $tag) | .databaseId' <<< "$release")
-          echo "id=$id" >> "$GITHUB_OUTPUT"
+        run: bash "$GITHUB_WORKSPACE/scripts/release/select-release.sh"
 
       # Read out of the released commit with `git show` rather than a second
       # checkout: one file is wanted, and the working tree is still main's.
@@ -238,25 +226,18 @@ jobs:
       build_plan: ${{ steps.staged.outputs.plan }}
       release_id: ${{ needs.resolve.outputs.release_id || steps.draft.outputs.id }}
     steps:
+      - uses: actions/checkout@v5
+        if: env.DRAFT_FILES != '' || needs.resolve.outputs.release_id == ''
+        with:
+          persist-credentials: false
       - name: Open the draft for a tag-only manual release
         id: draft
         if: needs.resolve.outputs.release_id == ''
         env:
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
-        run: |
-          set -euo pipefail
-          if ! gh release view "$TAG" --json databaseId >/dev/null; then
-            gh release create "$TAG" --draft --verify-tag --target "$SHA" --generate-notes
-          fi
-          id=$(gh release view "$TAG" --json databaseId,isDraft,tagName,targetCommitish |
-            jq -er --arg tag "$TAG" --arg sha "$SHA" 'select(.isDraft and .tagName == $tag and .targetCommitish == $sha) | .databaseId')
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-      - &reuse-checkout
-        if: env.DRAFT_FILES != ''
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
+          COMMAND: ${{ inputs.command }}
+        run: bash "$GITHUB_WORKSPACE/scripts/release/select-release.sh" --open
       - &reuse-node
         if: env.DRAFT_FILES != ''
         uses: actions/setup-node@v4
@@ -277,13 +258,17 @@ jobs:
     needs: resolve
     if: github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release'
     runs-on: boxlite-2vcpu-4gbmem-30gbdisk
-    permissions: { contents: read, actions: read }
+    # Downloading private draft assets needs the same access as listing them.
+    permissions: { contents: write, actions: read }
     env:
       DRAFT_FILES: ${{ needs.resolve.outputs.other_drafts }}
     outputs:
       build_plan: ${{ steps.staged.outputs.plan }}
     steps:
-      - *reuse-checkout
+      - if: env.DRAFT_FILES != ''
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - *reuse-node
       - *reuse-draft
 

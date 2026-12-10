@@ -80,6 +80,8 @@ test('a new full release uses the live SHA-tagged manifest even without a build 
   const version = 'v0.16.3'
   const build = jobs.publish.steps.find(step => step.name === 'Build and upload')
   const read = name => JSON.parse(readFileSync(join(dir, name), 'utf8'))
+  const archive = 'boxlite-runner-' + version + '-linux-amd64.tar.gz'
+  writeFileSync(join(dir, archive), 'runner bytes')
   for (const [run, digest] of [
     ['48331881515', 'sha256:49bb86205c1494c69781757ef754b7db7dd200b03f00d3d6ece3299fe8faac67'],
     ['48486255918', 'sha256:7982195d3b536ca3debe2de240369e7647f3efe14372305a8c810ad4df24f8b9'],
@@ -91,7 +93,7 @@ test('a new full release uses the live SHA-tagged manifest even without a build 
       writeFileSync(env.GITHUB_OUTPUT, '')
       const result = spawnSync('bash', ['-c', steps.registry.run], { cwd: dir, encoding: 'utf8', env: {
         ...env, SOURCE_SHA: source, GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: '1', REGISTRY_REF: ref.replace('/api:', '/' + unit.slice(5) + ':'),
-        REMOTE: digest, UNIT: unit } })
+        REMOTE: digest, UNIT: unit, DEPENDENCY: archive } })
       assert.equal(result.status, 0, result.stderr)
       assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim(), 'hit=true')
       const hit = evaluate(cache.outputs.hit.value, { steps: { registry: { outputs: { hit: 'true' } } } })
@@ -155,4 +157,22 @@ test('an unavailable registry cache probe leaves the normal publisher runnable',
     assert.equal(canProceed && evaluate(build.if, { steps: { cache: { outputs: { hit } } } }) === 'true', true,
       failure + ' failure prevented the image rebuild')
   }
+})
+
+test('Runner rebuilds its GHCR layer when the fresh archive differs from the build-only archive', t => {
+  const { dir, env } = fixture(t)
+  const registry = cache.runs.steps.find(step => step.id === 'registry')
+  const build = jobs['publish-runner'].steps.find(step => step.id === 'built')
+  const archive = 'boxlite-runner-' + tag + '-linux-amd64.tar.gz'
+  for (const [bytes, expected] of [['new archive timestamps', false], ['runner bytes', true]]) {
+    writeFileSync(join(dir, archive), bytes)
+    writeFileSync(env.GITHUB_OUTPUT, '')
+    const result = spawnSync('bash', ['-ec', registry.run], { cwd: dir, encoding: 'utf8',
+      env: { ...env, UNIT: 'ghcr-runner', SOURCE_SHA: sha, DEPENDENCY: archive, REGISTRY_REF: 'ghcr.io/example/runner:' + tag + '-' + sha } })
+    assert.equal(result.status, 0, result.stderr)
+    const hit = readFileSync(env.GITHUB_OUTPUT, 'utf8').includes('hit=true')
+    assert.equal(hit, expected, 'remote layer must match the current archive')
+    assert.equal(evaluate(build.if, { steps: { cache: { outputs: { hit: String(hit) } } } }), String(!expected))
+  }
+  assert.equal(registry.env.DEPENDENCY, '${{ inputs.dependency }}')
 })
