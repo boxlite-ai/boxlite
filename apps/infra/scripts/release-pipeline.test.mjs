@@ -268,6 +268,37 @@ test('the failure notification identifies the failed packaging job', () => {
   }
 })
 
+test('release Slack identifies the stopped restore job and keeps skipped builds in the details', t => {
+  const cli = cliHarness(t)
+  const { jobs } = load(readFileSync(new URL('.github/workflows/mbuild-release.yml', root), 'utf8'))
+  for (const [lane, build, state] of [
+    ['reuse', 'build-runtime', 'failure'], ['reuse-other', 'build-runtime-other', 'failure'],
+    ['reuse', 'build-runtime', 'cancelled'], ['reuse-other', 'build-runtime-other', 'cancelled'],
+  ]) {
+    const results = Object.fromEntries(jobs.report.needs.map(job => [job, { result: 'skipped' }]))
+    results.resolve.result = 'success'
+    results[lane].result = state
+    assert.ok(jobs[build].needs.includes(lane))
+    const report = cli('report', { RELEASE_RESULTS: JSON.stringify(results) })
+    assert.equal(report.status, 0, report.stderr)
+    const message = report.requests.find(request => request.url === webhook).body
+    const label = jobs[lane].name
+    assert.equal(message.text, tag + ': ' + label + ' — ' + state)
+    assert.equal(message.blocks[0].text.text, message.text)
+    assert.ok(message.blocks.flatMap(block => block.fields ?? []).some(field => field.text === 'Phase\n' + label))
+    assert.ok(report.summary.includes('| ' + build + ' | skipped |'))
+    assert.ok(report.summary.includes('| ' + label + ' | ' + state + ' |'))
+  }
+})
+
+test('release failure headlines prefer a failure to cancellation and never blame a skipped job', () => {
+  const report = results => releaseReport({ repo, tag, runId: '10', results })
+  const failed = report({ 'build-node': { result: 'cancelled' }, 'draft-node': { result: 'failure' } })
+  assert.equal(failed.payload.text, tag + ': draft-node — failure')
+  const skipped = report({ resolve: { result: 'success' }, 'build-node': { result: 'skipped' } })
+  assert.equal(skipped.payload.text, tag + ': Release — stopped')
+})
+
 test('Slack payloads are JSON, while HTTP and transport failures do not expose webhook secrets', async () => {
   const payload = releaseReport({ repo, tag, runId: '10', results: {} }).payload
   await sendSlack(webhook, payload, async (url, init) => {

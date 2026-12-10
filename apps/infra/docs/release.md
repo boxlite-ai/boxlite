@@ -217,4 +217,6 @@ Approve each cloud Environment in the parent run. The dev deployment and E2E sha
 | Standalone dev and stage rollout results | Dev Slack |
 | Standalone prod approval and rollout result | Release Slack |
 
+A release failure alert names the failed job, or a cancelled job if none failed. For draft recovery, the alert identifies **Restore Linux x64 and Runner** or **Restore Linux arm64 and macOS**. Skipped builds remain visible in the run summary.
+
 Deployment results include a button to the originating run. The prod approval message shows whether dev E2E passed or a reviewer waived the failure. For standalone deployments, use the [deployment runbook](deployment.md#deploy-through-github-actions).

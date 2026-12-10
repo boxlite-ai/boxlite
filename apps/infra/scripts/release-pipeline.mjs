@@ -156,11 +156,20 @@ const runButton = (repo, runId, label) =>
 
 export const releaseReport = ({ repo, tag, runId, results }) => {
   const release = VERSION.test(tag) ? tag : '(invalid release tag)'
+  const labels = {
+    reuse: 'Restore Linux x64 and Runner',
+    'reuse-other': 'Restore Linux arm64 and macOS',
+  }
+  const publication = {
+    attach: 'Draft attachments', pypi: 'PyPI', npm: 'npm', 'tag-go-module': 'Go module tag',
+    finalize: 'GitHub Release', publish_crates: 'crates.io',
+  }
+  const separate = new Set(['resolve', 'publish', 'publish-runner', 'distribution', 'dev', 'e2e-override', ...Object.keys(publication)])
   const rows = [
     [results.resolve?.outputs?.version_failed === 'true' ? 'Version check' : 'Release ref', results.resolve?.result],
     ...Object.entries(results)
-      .filter(([job]) => job.startsWith('build-') || job.startsWith('package-'))
-      .map(([job, outcome]) => [job, outcome.result]),
+      .filter(([job]) => !separate.has(job))
+      .map(([job, outcome]) => [labels[job] ?? job, outcome.result]),
     ['Image publication', results.publish?.result],
     ...(results['publish-runner'] ? [['Runner publication', results['publish-runner'].result]] : []),
     ['Release assets', results.distribution?.result],
@@ -172,14 +181,11 @@ export const releaseReport = ({ repo, tag, runId, results }) => {
     if (e2e) rows.push(['E2E cloud', waiver === 'success' ? 'dev E2E 失败，已人工豁免 (dev E2E failed, manually waived)' : e2e])
     if (waiver && waiver !== 'skipped') rows.push(['E2E waiver', waiver])
   }
-  for (const [job, label] of Object.entries({
-    attach: 'Draft attachments', pypi: 'PyPI', npm: 'npm', 'tag-go-module': 'Go module tag',
-    finalize: 'GitHub Release', publish_crates: 'crates.io',
-  })) {
+  for (const [job, label] of Object.entries(publication)) {
     if (results[job]) rows.push([label, results[job].result])
   }
-  const stopped = rows.find(([, result]) => ['failure', 'cancelled'].includes(result)) ??
-    rows.find(([, result]) => result !== 'success')
+  const stopped = rows.find(([, result]) => result === 'failure') ??
+    rows.find(([, result]) => result === 'cancelled')
   const phase = stopped?.[0] ?? 'Release'
   const title = release + ': ' + phase + ' — ' + (stopped?.[1] ?? 'stopped')
   const blocks = [
