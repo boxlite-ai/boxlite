@@ -47,7 +47,7 @@ jobs:
       actions: read
     outputs:
       build_plan: ${{ steps.retry.outputs.plan }}
-      draft_units: ${{ steps.retry.outputs.units }}
+      other_draft_units: ${{ steps.retry.outputs.other_units }}
       sha: ${{ steps.ref.outputs.sha }}
       source_sha: ${{ steps.source.outputs.sha }}
       mode: ${{ steps.selection.outputs.mode }}
@@ -200,38 +200,59 @@ jobs:
           WHEEL_IDENTIFIERS: ${{ runner.temp }}/wheel-ids
         run: node apps/infra/scripts/release-build-plan.mjs
 
-  prepare-draft:
-    name: Stage draft ${{ matrix.unit || 'inventory' }}
+  prepare-runtime:
     needs: resolve
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    # Draft visibility requires push access. Only trusted workflow code handles these bytes here.
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        unit: ${{ fromJSON(needs.resolve.outputs.draft_units || '[""]') }}
-    steps:
-      - uses: actions/checkout@v5
-        if: matrix.unit != ''
-        with:
-          persist-credentials: false
-      - name: Verify the draft files by immutable asset ID
-        id: fetch
-        if: matrix.unit != ''
-        env:
-          DRAFT_FILES: ${{ toJSON(fromJSON(needs.resolve.outputs.build_plan || '{}').drafts[matrix.unit].files) }}
-        run: node apps/infra/scripts/release-candidate.mjs download-draft
-      - uses: actions/upload-artifact@v4
-        if: steps.fetch.outcome == 'success'
-        with:
-          name: retry-draft-${{ github.run_attempt }}-${{ matrix.unit }}
-          path: retry-draft/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
+    if: &stage-runtime ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
+    uses: ./.github/workflows/release-prepare-draft.yml
+    permissions: { contents: write }
+    with:
+      plan: ${{ needs.resolve.outputs.build_plan }}
+      units: '["runtime-linux-x64-gnu"]'
+
+  prepare-wheels:
+    needs: resolve
+    if: &stage-wheels ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
+    uses: ./.github/workflows/release-prepare-draft.yml
+    permissions: { contents: write }
+    with:
+      plan: ${{ needs.resolve.outputs.build_plan }}
+      units: '["wheels-linux-x64-gnu"]'
+
+  prepare-node:
+    needs: resolve
+    if: &stage-node ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
+    uses: ./.github/workflows/release-prepare-draft.yml
+    permissions: { contents: write }
+    with:
+      plan: ${{ needs.resolve.outputs.build_plan }}
+      units: '["node-linux-x64-gnu"]'
+
+  prepare-c:
+    needs: resolve
+    if: &stage-c ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
+    uses: ./.github/workflows/release-prepare-draft.yml
+    permissions: { contents: write }
+    with:
+      plan: ${{ needs.resolve.outputs.build_plan }}
+      units: '["c-linux-x64-gnu"]'
+
+  prepare-runner:
+    needs: resolve
+    if: &stage-runner ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runner') }}
+    uses: ./.github/workflows/release-prepare-draft.yml
+    permissions: { contents: write }
+    with:
+      plan: ${{ needs.resolve.outputs.build_plan }}
+      units: '["runner"]'
+
+  prepare-other:
+    needs: resolve
+    if: &stage-other ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    uses: ./.github/workflows/release-prepare-draft.yml
+    permissions: { contents: write }
+    with:
+      plan: ${{ needs.resolve.outputs.build_plan }}
+      units: ${{ needs.resolve.outputs.other_draft_units }}
 
   standalone-build:
     needs: resolve
@@ -249,8 +270,8 @@ jobs:
       linux_x64_only: ${{ inputs.command == 'publish-runner' }}
 
   build-runtime:
-    needs: [resolve, prepare-draft]
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
+    needs: [resolve, prepare-runtime]
+    if: *stage-runtime
     uses: ./.github/workflows/build-runtime.yml
     permissions:
       contents: read
@@ -263,8 +284,8 @@ jobs:
       tag: ${{ inputs.tag }}
 
   build-wheels:
-    needs: [resolve, prepare-draft]
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
+    needs: [resolve, prepare-wheels]
+    if: *stage-wheels
     uses: ./.github/workflows/build-wheels.yml
     with:
       spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
@@ -272,8 +293,8 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node:
-    needs: [resolve, prepare-draft]
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
+    needs: [resolve, prepare-node]
+    if: *stage-node
     uses: ./.github/workflows/build-node.yml
     with:
       spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
@@ -281,8 +302,8 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c:
-    needs: [resolve, prepare-draft]
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
+    needs: [resolve, prepare-c]
+    if: *stage-c
     uses: ./.github/workflows/build-c.yml
     with:
       spec_platform: ${{ needs.resolve.outputs.mode == 'release' && 'linux-x64' || 'all' }}
@@ -303,8 +324,8 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-runtime-other:
-    needs: [resolve, prepare-draft]
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
+    needs: [resolve, prepare-other]
+    if: *stage-other
     uses: ./.github/workflows/build-runtime.yml
     permissions:
       contents: read
@@ -317,7 +338,7 @@ jobs:
       tag: ${{ inputs.tag }}
 
   build-wheels-other:
-    needs: [resolve, prepare-draft]
+    needs: [resolve, prepare-other]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-wheels.yml
     with:
@@ -326,7 +347,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node-other:
-    needs: [resolve, prepare-draft]
+    needs: [resolve, prepare-other]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-node.yml
     with:
@@ -335,7 +356,7 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c-other:
-    needs: [resolve, prepare-draft]
+    needs: [resolve, prepare-other]
     if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' }}
     uses: ./.github/workflows/build-c.yml
     with:
@@ -375,8 +396,8 @@ jobs:
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-runner-binary:
-    needs: [resolve, build-c]
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runner') }}
+    needs: [resolve, build-c, prepare-runner]
+    if: *stage-runner
     uses: ./.github/workflows/build-runner-binary.yml
     with:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
@@ -389,7 +410,7 @@ jobs:
       group: mbuild-release-ghcr-${{ matrix.artifact }}-${{ inputs.tag }}
       queue: max
     name: publish ${{ inputs.tag }} · ${{ matrix.artifact }}
-    needs: [resolve, prepare-draft]
+    needs: [resolve]
     if: ${{ inputs.command == 'publish' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:

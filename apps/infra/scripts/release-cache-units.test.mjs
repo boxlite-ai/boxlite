@@ -193,15 +193,15 @@ test('a whole-run retry selects the draft before the build cache, while a target
   for (const [attempt, expected] of [[2, 'retry-draft-2-' + unit], [3, undefined]]) {
     const selected = await runScript('select', { PLAN: JSON.stringify(plan), UNIT: unit, GITHUB_RUN_ATTEMPT: String(attempt) })
     assert.equal(selected.draft, expected)
-    const context = { steps: { select: { outputs: selected }, draft: { outputs: { hit: 'true' } } } }
+    const context = { inputs: {}, steps: { select: { outputs: selected }, draft: { outputs: { hit: 'true' } } } }
     assert.equal(expression(action.runs.steps.find(step => step.id === 'restore').if, context), 'false')
   }
 })
 
 test('a component command can evaluate draft staging environment before the step is skipped', () => {
-  const workflow = load(readFileSync(new URL('.github/workflows/mbuild-release.yml', root)))
-  const fetch = workflow.jobs['prepare-draft'].steps.find(step => step.id === 'fetch')
-  const env = (unit, plan) => expression(fetch.env.DRAFT_FILES, { matrix: { unit }, needs: { resolve: { outputs: { build_plan: plan } } } })
+  const workflow = load(readFileSync(new URL('.github/workflows/release-prepare-draft.yml', root)))
+  const fetch = workflow.jobs.stage.steps.find(step => step.id === 'fetch')
+  const env = (unit, plan) => expression(fetch.env.DRAFT_FILES, { matrix: { unit }, inputs: { plan } })
   assert.doesNotThrow(() => env('', ''))
   const files = [{ name: 'archive.tgz', id: 123 }]
   assert.deepEqual(JSON.parse(env('node-linux-x64-gnu', JSON.stringify({ drafts: { 'node-linux-x64-gnu': { files } } }))), files)

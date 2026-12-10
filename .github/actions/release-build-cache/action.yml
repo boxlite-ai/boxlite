@@ -37,12 +37,23 @@ runs:
           core.setOutput('key', key)
           core.setOutput('receipt', receipt)
           core.setOutput('manifest', manifest)
-    - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
-      if: inputs.registry-ref != '' && (steps.select.outputs.key != '' || steps.select.outputs.draft != '')
+    - id: lookup
+      if: inputs.registry-ref != '' && steps.select.outputs.draft == '' && steps.select.outputs.key != ''
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      with:
+        key: ${{ steps.select.outputs.key }}
+        path: .release-build-cache
+        lookup-only: true
+    - id: oras
+      if: inputs.registry-ref != '' && (steps.select.outputs.draft != '' || steps.lookup.outputs.cache-hit == 'true')
+      uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+      continue-on-error: true
       with:
         version: 1.3.6
     - id: registry
-      if: inputs.registry-ref != '' && (steps.select.outputs.key != '' || steps.select.outputs.draft != '')
+      if: steps.oras.outcome == 'success'
+      continue-on-error: true
       shell: bash
       env:
         REGISTRY_REF: ${{ inputs.registry-ref }}
@@ -80,7 +91,7 @@ runs:
           core.setOutput('hit', await restoreDraft({ root: GITHUB_WORKSPACE, directory: DIRECTORY, unit: UNIT, plan: JSON.parse(PLAN),
             run: GITHUB_RUN_ID, attempt: GITHUB_RUN_ATTEMPT, dependency: DEPENDENCY }))
     - id: restore
-      if: steps.draft.outputs.hit != 'true' && steps.select.outputs.key != ''
+      if: steps.draft.outputs.hit != 'true' && steps.select.outputs.key != '' && (inputs.registry-ref == '' || steps.registry.outputs.hit == 'true')
       continue-on-error: true
       uses: actions/cache/restore@v4
       with:

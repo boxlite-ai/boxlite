@@ -78,11 +78,23 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 Draft filenames and SHA-256 digests must match the latest successful producer in the run. Downloads verify the asset ID, size and bytes.
 
+After the retry planner finishes, draft transfers can run in parallel. A full release with no reusable files still schedules six staging jobs, each of which skips the transfer.
+
+| Producer | Can start after | Required for dev |
+| --- | --- | --- |
+| GHCR images | Retry plan | Yes |
+| Linux x64 runtime, wheels, Node or C SDK | That component’s Linux x64 draft staging | Yes |
+| Runner binary | Runner draft staging and the Linux x64 C SDK | Yes, via GHCR Runner |
+| GHCR Runner | Runner binary | Yes |
+| macOS and Linux ARM64 builds | Other-platform draft staging and required build inputs | No |
+
 A failed targeted rebuild invalidates its prior receipt. A successful replacement whose draft upload is still pending can use its verified Actions Cache.
 
 Platform archives can be reused before the full draft manifest exists. Both restore paths check the declared wheel ABIs and the exact Linux x64 acceptance wheel.
 
-Image pins come from the draft manifest and must match the live registry tag. Runner reuse also verifies its input digest.
+Draft image pins must match the live tag. Without a draft pin, an evicted Actions Cache entry goes straight to rebuild.
+
+If ORAS setup, login or tag resolution fails during cache verification, the publisher rebuilds the image and reports the publication result. Runner reuse also verifies its input digest.
 
 Each recovered unit uploads fresh Actions Artifacts and records the original producer attempt.
 
