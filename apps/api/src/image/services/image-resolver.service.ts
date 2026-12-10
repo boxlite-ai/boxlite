@@ -102,17 +102,26 @@ export class ImageResolverService {
   // tag answers instead of every organization's.
   private catalogGeneration = 0
   // Local generation state is lazily pruned: an organization's entry expires
-  // after an hour untouched and the map never holds more than the cap. Losing
-  // a generation is safe — every catalog entry it stamped was minted under a
-  // token that then stops matching, so the next resolution re-validates against
-  // the shared Redis epoch and re-fills; nothing can still carry the retired
-  // number because catalog entries expire after ten seconds. The catalogCache
-  // is already TTL- and LRU-bounded, so only this map needs the extra care;
-  // the shared epoch keys and their organization-deletion cleanup are a
-  // separate concern.
+  // after an hour untouched and the map never holds more than the cap. An
+  // entry lost to the idle window or to eviction is replaced by a freshly
+  // allocated generation, never a reused one: a number already minted — in a
+  // lane key or on a cache stamp — must not be issued again, or a caller after
+  // the loss would join the flight or serve the stamp of a pre-loss
+  // resolution. The catalogCache is already TTL- and LRU-bounded, so only this
+  // map needs the extra care; the shared epoch keys and their
+  // organization-deletion cleanup are a separate concern.
   private static readonly ORG_GENERATION_IDLE_MS = 60 * 60 * 1000
   private static readonly ORG_GENERATION_MAX_ENTRIES = 1000
   private readonly orgCatalogGenerations = new Map<string, { generation: number; touchedAt: number }>()
+  // The one allocator every stored generation is drawn from. Monotonic and
+  // process-global, so a value once minted never comes back — including the
+  // invalidation bump, which draws here rather than writing "one past" a
+  // number a later miss could re-issue.
+  private nextOrgGeneration = 0
+  // Epoch reads currently waiting on Redis; see the cap in readCatalogEpoch.
+  private catalogEpochReadsInFlight = 0
+  /** Concurrent epoch reads before further reads answer null instead of queueing behind them. */
+  private static readonly CATALOG_EPOCH_MAX_IN_FLIGHT = 32
 
   constructor(
     @InjectRepository(ImageVersion)
@@ -124,19 +133,30 @@ export class ImageResolverService {
   ) {}
 
   // The organization's local tag generation on this instance; an entry stamped
-  // under a smaller number is gone. Reading an entry refreshes its touch time
-  // and drops it once it has been idle past the window, so an actively used
-  // organization never loses its generation.
+  // under a smaller number is gone. Reading an entry refreshes its touch time;
+  // an entry that is missing or idle past the window is replaced by a freshly
+  // allocated generation, so nothing minted under the lost number — a lane
+  // still in flight or an entry the ten seconds had not yet expired — can be
+  // joined or served afterward.
   private orgGeneration(organizationId: string): number {
     const entry = this.orgCatalogGenerations.get(organizationId)
-    if (!entry) return 0
+    if (!entry) return this.claimOrgGeneration(organizationId)
     const now = Date.now()
     if (now - entry.touchedAt > ImageResolverService.ORG_GENERATION_IDLE_MS) {
       this.orgCatalogGenerations.delete(organizationId)
-      return 0
+      return this.claimOrgGeneration(organizationId)
     }
     entry.touchedAt = now
     return entry.generation
+  }
+
+  // Draw the next never-before-used generation and hold it for the
+  // organization. Persisting it here keeps the `local:` epoch fallback token
+  // stable across the reads between this access and the next invalidation.
+  private claimOrgGeneration(organizationId: string): number {
+    const generation = ++this.nextOrgGeneration
+    this.setOrgGeneration(organizationId, generation)
+    return generation
   }
 
   // Write path of the generation map, and where the cap holds: while the idle
@@ -160,7 +180,10 @@ export class ImageResolverService {
 
   invalidateOrganization(organizationId: string): void {
     this.catalogGeneration += 1
-    this.setOrgGeneration(organizationId, this.orgGeneration(organizationId) + 1)
+    // Drawn from the same allocator as a post-eviction miss: a bump written as
+    // "one past" the lost entry's number would hand that number back to the
+    // next miss and reopen the lane it stamped.
+    this.setOrgGeneration(organizationId, ++this.nextOrgGeneration)
     this.catalogCache.deleteWhere((key) => key.startsWith(`${organizationId}\n`))
     // Cross-replica invalidation is an INCR, not a delete: other replicas read
     // the epoch per tag resolution and drop entries minted under an older one.
@@ -281,6 +304,14 @@ export class ImageResolverService {
   // A key that was never bumped is epoch "0" — a normal, cacheable epoch.
   private async readCatalogEpoch(organizationId: string): Promise<string | null> {
     if (!this.redis) return null
+    // A stalled Redis holds each read open for its full deadline, so the
+    // reads in flight are counted too: past the cap the read answers null at
+    // once — the same local-generation fallback the timeout gets — rather
+    // than queueing behind reads that may each wait the deadline out. On a
+    // healthy Redis a read completes in microseconds and the count never
+    // approaches the cap.
+    if (this.catalogEpochReadsInFlight >= ImageResolverService.CATALOG_EPOCH_MAX_IN_FLIGHT) return null
+    this.catalogEpochReadsInFlight++
     // A connected-but-silent Redis never rejects its GET; without a deadline
     // the read would hang tag resolution — including cache-hit serving, which
     // reads the epoch first — and with it BoxService.create. Expiry answers
@@ -299,6 +330,7 @@ export class ImageResolverService {
       return null
     } finally {
       clearTimeout(timer)
+      this.catalogEpochReadsInFlight--
     }
   }
 

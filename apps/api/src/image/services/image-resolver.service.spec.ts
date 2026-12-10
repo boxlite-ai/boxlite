@@ -476,11 +476,45 @@ describe('ImageResolverService', () => {
     })
 
     /**
+     * A stalled Redis holds every epoch read open for its full deadline, so
+     * unbounded concurrency would stack deadlines up behind it. The reads in
+     * flight are capped: once the cap is reached a further read answers null
+     * immediately instead of queueing, and resolution proceeds through the
+     * local-generation fallback.
+     */
+    it('answers through the local fallback at once once the epoch read cap is reached', async () => {
+      jest.useFakeTimers()
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const redis = makeRedis()
+        redis.get.mockReturnValue(new Promise<string>(() => {}))
+        const service = new ImageResolverService(repository, noLogins, redis)
+        const cap = (ImageResolverService as any).CATALOG_EPOCH_MAX_IN_FLIGHT
+
+        // Fill the cap with reads the silent Redis holds open.
+        const stalled = Array.from({ length: cap }, () => service.resolve(organization, 'quay.io/acme/app:v1'))
+
+        // The next read must not queue behind them — completing without any
+        // timer advancing is the proof — and must not have opened a read of
+        // its own.
+        const probe = service.resolve(organization, 'quay.io/acme/app:v2')
+        await expect(probe).resolves.toEqual({ ref: `quay.io/acme/app@${DIGEST}`, isOrgOwned: true, imageId: 'img-1' })
+        expect(redis.get).toHaveBeenCalledTimes(cap)
+        // The fallback did not skip the catalog: the probe queried it and the
+        // stalled reads never reached one.
+        expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+        expect(stalled).toHaveLength(cap)
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    /**
      * The per-organization generation map is lazily pruned: an entry an
      * organization has not touched for an hour is dropped on the next access.
-     * Losing a generation is safe — every catalog entry minted under it
-     * expired after ten seconds, and the next resolution re-validates against
-     * the shared Redis epoch and re-fills.
+     * The replacement is a freshly allocated generation, not the lost one, so
+     * nothing minted under the retired number can be joined or served — the
+     * next resolution re-validates against the shared Redis epoch and re-fills.
      */
     it('drops an organization generation that has been idle past its window', async () => {
       jest.useFakeTimers()
@@ -491,15 +525,15 @@ describe('ImageResolverService', () => {
         await service.resolve(organization, 'quay.io/acme/app:v1')
         service.invalidateOrganization('org-1')
         await service.resolve(organization, 'quay.io/acme/app:v1')
-        expect((service as any).orgCatalogGenerations.get('org-1')).toMatchObject({ generation: 1 })
+        expect((service as any).orgCatalogGenerations.get('org-1')).toMatchObject({ generation: 2 })
 
         await jest.advanceTimersByTimeAsync(60 * 60 * 1000 + 1)
 
-        // The prune is lazy: the access below drops the idle entry and then
-        // opens a fresh query instead of serving the entry minted under the
-        // retired generation.
+        // The prune is lazy: the access below drops the idle entry, claims a
+        // never-before-used generation, and opens a fresh query instead of
+        // serving the entry minted under the retired generation.
         await service.resolve(organization, 'quay.io/acme/app:v1')
-        expect((service as any).orgCatalogGenerations.has('org-1')).toBe(false)
+        expect((service as any).orgCatalogGenerations.get('org-1')).toMatchObject({ generation: 3 })
         expect(createQueryBuilder).toHaveBeenCalledTimes(3)
       } finally {
         jest.useRealTimers()
@@ -594,6 +628,65 @@ describe('ImageResolverService', () => {
       fresh.resolve({ digest: `sha256:${'c'.repeat(64)}`, imageId: 'img-fresh' })
       expect((await first).imageId).toBe('img-stale')
       expect((await second).imageId).toBe('img-fresh')
+    })
+
+    /**
+     * Evicting an organization's generation entry must not hand the lost
+     * number back out: with the shared epoch unmoved, the re-issued number
+     * would make the next caller join the lane still in flight from before
+     * the eviction and persist its pre-eviction answer. The replacement is
+     * drawn from the same monotonic counter as every other generation, so the
+     * two numbers can never meet.
+     */
+    it('does not join a tag lane whose organization generation was evicted mid-flight', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      const stale = deferred<{ digest: string; imageId: string }>()
+      const fresh = deferred<{ digest: string; imageId: string }>()
+      jest
+        .mocked(builder.getRawOne)
+        .mockReset()
+        .mockImplementationOnce(() => stale.promise)
+        .mockImplementationOnce(() => fresh.promise)
+      const redis = makeRedis()
+      redis.get.mockResolvedValue('0')
+      const service = new ImageResolverService(repository, noLogins, redis)
+
+      const first = service.resolve(organization, 'quay.io/acme/app:v1')
+      await new Promise((resolve) => setImmediate(resolve))
+      // The write gives the map an entry to lose (its own bump retires the
+      // lane the caller joined under); the shared epoch stands untouched.
+      service.invalidateOrganization('org-1')
+
+      // Evict org-1's entry: make it the map's oldest, then overflow the cap.
+      const generations: Map<string, { generation: number; touchedAt: number }> = (service as any)
+        .orgCatalogGenerations
+      const cap = (ImageResolverService as any).ORG_GENERATION_MAX_ENTRIES
+      const now = Date.now()
+      const evicted = generations.get('org-1')
+      if (!evicted) throw new Error('org-1 should hold a generation entry while its lane is in flight')
+      evicted.touchedAt = now - 10_000
+      while (generations.size < cap) generations.set(`org-fill-${generations.size}`, { generation: 1, touchedAt: now })
+      ;(service as any).setOrgGeneration('org-over', 1)
+      expect(generations.has('org-1')).toBe(false)
+
+      const second = service.resolve(organization, 'quay.io/acme/app:v1')
+      await new Promise((resolve) => setImmediate(resolve))
+
+      // One builder grab in the setup, one query per resolve: the
+      // post-eviction caller opened its own query instead of joining the lane
+      // minted under the evicted generation.
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+
+      stale.resolve({ digest: `sha256:${'b'.repeat(64)}`, imageId: 'img-stale' })
+      fresh.resolve({ digest: `sha256:${'c'.repeat(64)}`, imageId: 'img-fresh' })
+      expect((await first).imageId).toBe('img-stale')
+      expect((await second).imageId).toBe('img-fresh')
+
+      // The stale answer never reached the cache: the entry minted after the
+      // eviction serves the next read.
+      expect((await service.resolve(organization, 'quay.io/acme/app:v1')).imageId).toBe('img-fresh')
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
     })
 
     it('reads no shared epoch on the digest path', async () => {
