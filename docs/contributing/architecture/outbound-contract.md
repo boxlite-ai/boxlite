@@ -66,6 +66,9 @@ For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and st
 
 The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
 An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
+
+Cloud outbound PUT rejects four-label numeric hostnames such as `*.192.0.2.1` and `1234.0.2.1` before reading Runner status or reserving an update. IPv4 literals and CIDRs are accepted, and saved recovery attempts remain readable.
+
 This foundation preserves the current rule grammar and does not increase rule limits or enable IPv6 forwarding.
 
 Configuration contains user policy only.

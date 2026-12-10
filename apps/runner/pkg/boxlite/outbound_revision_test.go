@@ -3,6 +3,7 @@ package boxlite
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -92,9 +93,23 @@ func TestOutboundRunnerClientCrossFFI(t *testing.T) {
 	if err != nil || status.ApplicationState != sdk.OutboundConfirmed || status.Persisted.Revision != "rev-b" {
 		t.Fatalf("status: %+v %v", status, err)
 	}
+	recovery := sdk.OutboundSnapshot{Revision: "rev-c", Policy: sdk.OutboundPolicy{Mode: sdk.NetworkModeEnabled}}
+	if _, err := client.RecoverOutboundSnapshot(t.Context(), "box1", "invalid boot", "rev-b", recovery); !sdk.IsInvalidArgument(err) {
+		t.Fatalf("invalid boot: %v", err)
+	}
+	var backendError *sdk.Error
+	if _, err := client.OutboundRecoveryStatus(t.Context(), "box1"); !errors.As(err, &backendError) || backendError.Code != sdk.ErrUnsupported {
+		t.Fatalf("remote recovery status: %v", err)
+	}
+	if _, err := client.RecoverOutboundSnapshot(t.Context(), "box1", "boot-a", "rev-b", recovery); !errors.As(err, &backendError) || backendError.Code != sdk.ErrUnsupported {
+		t.Fatalf("remote recovery: %v", err)
+	}
 	stopped.Store(true)
 	if _, err := client.ReplaceOutboundSnapshot(t.Context(), "box1", "rev-b", sdk.OutboundSnapshot{Revision: "rev-c", Policy: sdk.OutboundPolicy{Mode: sdk.NetworkModeEnabled}}); !sdk.IsInvalidState(err) {
 		t.Fatalf("stopped mutation: %v", err)
+	}
+	if _, err := client.RecoverOutboundSnapshot(t.Context(), "box1", "boot-a", "rev-b", recovery); !sdk.IsInvalidState(err) {
+		t.Fatalf("stopped recovery: %v", err)
 	}
 	status, err = client.OutboundStatus(t.Context(), "box1")
 	if err != nil || status.ApplicationState != sdk.OutboundUncertain || status.Persisted.Revision != "rev-b" {

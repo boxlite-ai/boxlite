@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, ServiceUnavailableException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
+import { isIPv4 } from 'node:net'
 import { isDeepStrictEqual } from 'node:util'
 import type { EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
@@ -113,7 +114,15 @@ export class OutboundPolicyCoordinator {
     canAdoptImport: boolean,
   ): Promise<Box> {
     const candidate: OutboundSnapshot = { revision: randomUUID(), policy: structuredClone(policy) }
-    if (!validOutboundSnapshot(candidate)) throw new BadRequestException('Invalid outbound policy')
+    if (
+      !validOutboundSnapshot(candidate) ||
+      candidate.policy.allow_net.some((rule) => {
+        const host = rule.trim()
+        return /^(?:\*\.)?(?:[0-9]+\.){3}[0-9]+$/.test(host) && !isIPv4(host)
+      })
+    ) {
+      throw new BadRequestException('Invalid outbound policy')
+    }
     const reservation = await this.reserveObserved(id, organizationId, async (locked, runtime) => {
       let previous = persistedOutbound(locked.box)
       const record = outboundRecord(locked.box)

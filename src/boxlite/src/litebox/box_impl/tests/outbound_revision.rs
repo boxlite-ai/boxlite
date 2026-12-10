@@ -1,6 +1,7 @@
 //! Controlled backend outcomes with the real Runtime lock and SQLite store.
 use super::*;
 use crate::litebox::box_impl::outbound::{OutboundControl, OutboundWrite};
+use crate::litebox::network::NetworkHandle;
 use crate::net::{
     OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
     OutboundSnapshot, OutboundSnapshotStatus,
@@ -243,9 +244,10 @@ fn set_fixture_boot(bx: &BoxImpl, started_at: chrono::DateTime<chrono::Utc>) {
 async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
     let (fixture, backend) = fixture(Reply::Ack).await;
     let bx = &fixture.box_impl;
+    let network = NetworkHandle::new(bx.clone());
     let started_at = chrono::Utc::now();
     set_fixture_boot(bx, started_at);
-    let earlier_boot = bx
+    let earlier_boot = network
         .outbound_recovery_status()
         .await
         .unwrap()
@@ -257,7 +259,7 @@ async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
         "initial"
     );
 
-    let result = bx
+    let result = network
         .recover_outbound_snapshot(
             &earlier_boot,
             replacement("initial", snapshot("rev-other-boot", NetworkMode::Disabled)),
@@ -267,7 +269,7 @@ async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
 
     assert_eq!(result, OutboundReplaceOutcome::PreconditionFailed);
     assert!(backend.calls.lock().unwrap().is_empty());
-    let current_boot = bx
+    let current_boot = network
         .outbound_recovery_status()
         .await
         .unwrap()
@@ -275,15 +277,16 @@ async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
         .unwrap();
     assert_ne!(current_boot, earlier_boot);
     assert_eq!(
-        bx.recover_outbound_snapshot(
-            &current_boot,
-            replacement(
-                "initial",
-                snapshot("rev-current-boot", NetworkMode::Disabled)
-            ),
-        )
-        .await
-        .unwrap(),
+        network
+            .recover_outbound_snapshot(
+                &current_boot,
+                replacement(
+                    "initial",
+                    snapshot("rev-current-boot", NetworkMode::Disabled)
+                ),
+            )
+            .await
+            .unwrap(),
         OutboundReplaceOutcome::Applied
     );
 }

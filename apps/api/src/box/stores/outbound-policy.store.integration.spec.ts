@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { DataSource } from 'typeorm'
 import { createServer, Server, ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
+import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
@@ -49,6 +51,9 @@ const org = '00000000-0000-4000-8000-0000000000aa'
 const runnerId = '00000000-0000-4000-8000-0000000000bb'
 const candidate = { revision: 'candidate-b', policy: { mode: 'disabled' as const, allow_net: [] } }
 const reserved = { version: 1 as const, revision: 'initial', pending: { expected: 'initial', candidate, runnerId } }
+const outboundContract = JSON.parse(
+  readFileSync(resolve(__dirname, '../../../../../tests/fixtures/outbound/contract-v1.json'), 'utf8'),
+) as { policy_cases: { id: string; policy: { mode: string; allow_net?: string[] } }[] }
 
 describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   let primary: DataSource
@@ -64,6 +69,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   let beforeStatus: () => Promise<void>
   let onApply: (next: OutboundSnapshot) => Promise<void>
   let acknowledge: (next: OutboundSnapshot, response: ServerResponse) => void
+  let rejectReplacement: boolean
   let runtimePhase: 'confirmed' | 'pending' | 'uncertain'
   let runtimeBoot: string | undefined
   let recoveryDispatches: string[]
@@ -142,6 +148,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     beforeStatus = async () => undefined
     onApply = async () => undefined
     runtimePhase = 'confirmed'
+    rejectReplacement = false
     acknowledge = (next, response) => {
       response.setHeader('ETag', `"${next.revision}"`)
       response.end(JSON.stringify(next.policy))
@@ -180,6 +187,11 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
           }
         }
         writes.push({ expected, candidate: next })
+        if (rejectReplacement) {
+          response.writeHead(400)
+          response.end(JSON.stringify({ error: { code: 'invalid_argument' } }))
+          return
+        }
         beforeCompare()
         if (expected !== `"${live.revision}"`) {
           response.writeHead(412)
@@ -1094,28 +1106,15 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     }
   })
 
-  itWithRedis('fences a lost hosted reply and applies a fresh key through the durable coordinator', async () => {
-    const redis = new Redis({
-      host: process.env.REDIS_HOST,
-      port: Number(process.env.REDIS_PORT || 6379),
-      username: process.env.REDIS_USERNAME || undefined,
-      password: process.env.REDIS_PASSWORD || undefined,
-      lazyConnect: true,
-    })
-    const userId = randomUUID()
-    const firstKey = randomUUID()
-    const freshKey = randomUUID()
-    const firstPolicy = candidate.policy
-    const newerPolicy: OutboundPolicy = { mode: 'enabled', allow_net: ['newer.example'] }
+  async function createHostedOutboundApp(redis?: Redis, userId = randomUUID()) {
     const repository = new BoxRepository(transport, { emit: jest.fn() } as never, { invalidate: jest.fn() } as never)
     const service = Object.create(BoxService.prototype) as BoxService
     Object.assign(service, { boxRepository: repository, runnerService: { findOne: async () => runner } })
     const moduleRef = await Test.createTestingModule({
       controllers: [BoxliteBoxController],
       providers: [
-        BoxRequestReplayService,
-        { provide: getRedisConnectionToken(), useValue: redis },
         { provide: BoxService, useValue: service },
+        ...(redis ? [BoxRequestReplayService, { provide: getRedisConnectionToken(), useValue: redis }] : []),
       ],
     })
       .useMocker(() => ({}))
@@ -1134,7 +1133,103 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     const app = moduleRef.createNestApplication()
     app.setGlobalPrefix('api')
     app.useGlobalFilters(new AllExceptionsFilter({} as never))
-    app.useGlobalInterceptors(new RequestReplayInterceptor(moduleRef.get(BoxRequestReplayService)))
+    if (redis) app.useGlobalInterceptors(new RequestReplayInterceptor(moduleRef.get(BoxRequestReplayService)))
+    return app
+  }
+
+  const numericHostCases = outboundContract.policy_cases.filter(({ id }) => id.startsWith('numeric-host-'))
+
+  it.each(numericHostCases)('rejects $id before reserving an outbound update', async ({ policy }) => {
+    const before = outboundRecord(await readBox())
+    const app = await createHostedOutboundApp()
+    rejectReplacement = true
+    const statusReads = jest.fn(async () => undefined)
+    beforeStatus = statusReads
+    try {
+      await app.listen(0, '127.0.0.1')
+      const response = await fetch(`${await app.getUrl()}/api/v1/boxes/${box.id}/network/outbound`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(policy),
+      })
+      expect(response.status).toBe(400)
+      await response.text()
+      expect(outboundRecord(await readBox())).toEqual(before)
+      expect(statusReads).not.toHaveBeenCalled()
+      expect(writes).toHaveLength(0)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('confirms hostname, wildcard, IPv4, and CIDR rules through the hosted outbound PUT', async () => {
+    const example = outboundContract.policy_cases.find(({ id }) => id === 'hostname-and-ipv4')
+    if (!example) throw new Error('Missing hostname-and-ipv4 fixture')
+    expect(example.policy.allow_net).toHaveLength(4)
+    const app = await createHostedOutboundApp()
+    try {
+      await app.listen(0, '127.0.0.1')
+      const response = await fetch(`${await app.getUrl()}/api/v1/boxes/${box.id}/network/outbound`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(example.policy),
+      })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual(example.policy)
+      expect(writes).toHaveLength(1)
+      expect(writes[0].candidate.policy).toEqual(example.policy)
+      expect(persistedOutbound(await readBox())).toEqual(writes[0].candidate)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it.each(numericHostCases)(
+    'retains the saved $id attempt until a valid successor is confirmed',
+    async ({ policy }) => {
+      if (!policy.allow_net) throw new Error('Missing numeric rules in fixture')
+      runtimeBoot = 'boot-a'
+      const pending = {
+        ...reserved.pending,
+        bootId: runtimeBoot,
+        candidate: {
+          revision: 'historical-attempt',
+          policy: { mode: 'enabled' as const, allow_net: policy.allow_net },
+        },
+      }
+      await store.locked(box.id, org, ({ write }) => write({ ...reserved, pending }))
+      const predecessor = live
+      const valid: OutboundPolicy = { mode: 'enabled', allow_net: ['valid.example.com'] }
+      const duringDispatch = jest.fn(async () => {
+        expect(outboundRecord(await readBox()).earlier).toEqual([pending])
+      })
+      onApply = duringDispatch
+
+      await coordinator.replace(box.id, org, valid)
+
+      expect(duringDispatch).toHaveBeenCalledTimes(1)
+      expect(writes).toHaveLength(1)
+      expect(writes[0]).toMatchObject({ expected: `"${predecessor.revision}"`, candidate: { policy: valid } })
+      const result = await readBox()
+      expect(persistedOutbound(result)).toEqual(writes[0].candidate)
+      expect(outboundRecord(result)).toEqual({ version: 1, revision: writes[0].candidate.revision })
+    },
+  )
+
+  itWithRedis('fences a lost hosted reply and applies a fresh key through the durable coordinator', async () => {
+    const redis = new Redis({
+      host: process.env.REDIS_HOST,
+      port: Number(process.env.REDIS_PORT || 6379),
+      username: process.env.REDIS_USERNAME || undefined,
+      password: process.env.REDIS_PASSWORD || undefined,
+      lazyConnect: true,
+    })
+    const userId = randomUUID()
+    const firstKey = randomUUID()
+    const freshKey = randomUUID()
+    const firstPolicy = candidate.policy
+    const newerPolicy: OutboundPolicy = { mode: 'enabled', allow_net: ['newer.example'] }
+    const app = await createHostedOutboundApp(redis, userId)
     let disconnectHostedReply: () => void
     app.use((req, res, next) => {
       if (req.headers['idempotency-key'] === firstKey) disconnectHostedReply = () => res.destroy()

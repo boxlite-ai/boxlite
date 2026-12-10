@@ -176,6 +176,57 @@ func TestOutboundRevisionHTTPSeparatesPolicyAndReadbackMetadata(t *testing.T) {
 	}
 }
 
+func TestOutboundRevisionHTTPMapsReadFailures(t *testing.T) {
+	for _, tc := range []struct {
+		suffix string
+		lookup func() (outboundControl, error)
+		status int
+		code   string
+	}{
+		{"", func() (outboundControl, error) {
+			return nil, &sdk.Error{Code: sdk.ErrNotFound, Message: "missing box"}
+		}, http.StatusNotFound, "not_found"},
+		{"/status", func() (outboundControl, error) {
+			return &outboundControlStub{err: &sdk.Error{Code: sdk.ErrNetwork, Message: "observation failed"}}, nil
+		}, http.StatusServiceUnavailable, "network_unavailable"},
+	} {
+		response := httptest.NewRecorder()
+		outboundRouter(tc.lookup).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/boxes/box1/network/outbound"+tc.suffix, nil))
+		if response.Code != tc.status || response.Header().Get("ETag") != "" || !strings.Contains(response.Body.String(), `"code":"`+tc.code+`"`) {
+			t.Fatalf("read %q: %d %v %s", tc.suffix, response.Code, response.Header(), response.Body)
+		}
+	}
+}
+
+func TestOutboundRecoveryHTTPRequiresOneBootAndRecoveryCapability(t *testing.T) {
+	lookups := 0
+	control := &outboundControlStub{outcome: sdk.OutboundApplied}
+	router := outboundRouter(func() (outboundControl, error) { lookups++; return control, nil })
+	for _, tc := range []struct {
+		boot    []string
+		lookups int
+		code    string
+	}{
+		{nil, 0, "invalid_argument"},
+		{[]string{"boot-a", "boot-b"}, 0, "invalid_argument"},
+		{[]string{"invalid boot"}, 0, "invalid_argument"},
+		{[]string{"boot-a"}, 1, "unsupported"},
+	} {
+		request := httptest.NewRequest(http.MethodPut, "/boxes/box1/network/outbound/recovery", strings.NewReader(`{"mode":"disabled"}`))
+		request.Header.Set("If-Match", `"rev-a"`)
+		request.Header.Set("X-Boxlite-Outbound-Revision", "rev-b")
+		for _, boot := range tc.boot {
+			request.Header.Add(outboundBootHeader, boot)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest || response.Header().Get("ETag") != "" ||
+			lookups != tc.lookups || control.calls != 0 || !strings.Contains(response.Body.String(), `"code":"`+tc.code+`"`) {
+			t.Fatalf("recovery %q: %d %s, lookups=%d writes=%d", tc.boot, response.Code, response.Body, lookups, control.calls)
+		}
+	}
+}
+
 func TestOutboundRevisionLegacyResourceRejectsCoordinatorHeaders(t *testing.T) {
 	router := gin.New()
 	router.PUT("/boxes/:boxId/network/outbound", BoxliteSetOutboundNetwork)

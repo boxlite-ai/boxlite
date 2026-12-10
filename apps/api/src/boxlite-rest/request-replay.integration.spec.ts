@@ -121,7 +121,7 @@ class BoxCreateController {
       response.destroy()
       return
     }
-    response.json(policy)
+    response.json({ mode: 'disabled', allow_net: [] })
   }
 }
 
@@ -298,6 +298,7 @@ integration('Replay HTTP contract with shared Redis', () => {
     expect(original.status).toBe(200)
     expect(original.headers.get('etag') ?? '').not.toMatch(/^"/)
     const policy = await original.json()
+    expect(policy).toEqual({ mode: 'disabled', allow_net: [] })
     await completed(key)
 
     const replay = await replaceOutbound(key, undefined, 1)

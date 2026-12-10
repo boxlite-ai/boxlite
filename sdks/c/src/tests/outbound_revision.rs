@@ -237,3 +237,72 @@ fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs()
         crate::error::boxlite_error_free(&mut error);
     }
 }
+
+#[test]
+fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
+    let peer = Peer::new(500, "", "unexpected request");
+    let (_runtime, mut network) = network_at(&peer.url);
+    let mut json = ptr::dangling_mut();
+    let mut error = CBoxliteError::default();
+    assert_eq!(
+        unsafe { boxlite_network_outbound_recovery_status(&mut network, &mut json, &mut error) },
+        BoxliteErrorCode::Unsupported
+    );
+    assert!(json.is_null());
+    unsafe { crate::error::boxlite_error_free(&mut error) };
+
+    let mut error = CBoxliteError::default();
+    assert_eq!(
+        unsafe {
+            boxlite_network_outbound_recovery_status(&mut network, ptr::null_mut(), &mut error)
+        },
+        BoxliteErrorCode::InvalidArgument
+    );
+    unsafe { crate::error::boxlite_error_free(&mut error) };
+
+    for (boot, expected) in [
+        (c"invalid boot", BoxliteErrorCode::InvalidArgument),
+        (c"boot-a", BoxliteErrorCode::Unsupported),
+    ] {
+        let mut applied = 99;
+        let mut error = CBoxliteError::default();
+        assert_eq!(
+            unsafe {
+                boxlite_network_recover_outbound_snapshot(
+                    &mut network,
+                    boot.as_ptr(),
+                    c"rev-a".as_ptr(),
+                    c"rev-b".as_ptr(),
+                    c"{\"mode\":\"enabled\"}".as_ptr(),
+                    &mut applied,
+                    &mut error,
+                )
+            },
+            expected
+        );
+        assert_eq!(applied, 0);
+        unsafe { crate::error::boxlite_error_free(&mut error) };
+    }
+
+    let mut error = CBoxliteError::default();
+    assert_eq!(
+        unsafe {
+            boxlite_network_recover_outbound_snapshot(
+                &mut network,
+                c"boot-a".as_ptr(),
+                c"rev-a".as_ptr(),
+                c"rev-b".as_ptr(),
+                c"{\"mode\":\"enabled\"}".as_ptr(),
+                ptr::null_mut(),
+                &mut error,
+            )
+        },
+        BoxliteErrorCode::InvalidArgument
+    );
+    unsafe { crate::error::boxlite_error_free(&mut error) };
+
+    assert!(matches!(
+        peer.requests.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+}
