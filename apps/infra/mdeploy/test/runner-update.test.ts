@@ -48,10 +48,20 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
         JSON.stringify(
           ['default', 'runner-2'].map((label, index) => ({
             name: `boxlite-app-dev2-runner${index ? '-2' : ''}`,
+            zone: `projects/test/zones/asia-southeast1-${index ? 'a' : 'b'}`,
+            status: 'RUNNING',
             labels: { 'boxlite-runner': label, 'boxlite-stage': 'dev2' },
           })),
         ),
       )
+    }
+    if (args[1] === 'regions') {
+      return ok(JSON.stringify({ zones: ['a', 'b', 'c'].map(z => 'projects/test/zones/asia-southeast1-' + z) }))
+    }
+    if (args[2] === 'os-policy-assignments' && args[3] === 'list') {
+      const zone = args.find(arg => arg.startsWith('--location='))!.slice(11)
+      const name = 'boxlite-app-dev2-runner-binary' + (zone.endsWith('-a') ? '-fleet' : '')
+      return ok(JSON.stringify(zone.endsWith('-c') ? [] : [{ name: `projects/p/locations/${zone}/osPolicyAssignments/${name}` }]))
     }
     if (args[2] === 'os-policy-assignments') {
       const assignment = args[4]!
@@ -240,6 +250,8 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
     updates.map((call) => call[5]),
     ['boxlite-app-dev2-runner-binary', 'boxlite-app-dev2-runner-binary-fleet'],
   )
+  assert.deepEqual(updates.map(call => call.find(arg => arg.startsWith('--location='))),
+    ['--location=asia-southeast1-b', '--location=asia-southeast1-a'])
   const report = calls.findIndex((call) => call[3] === 'os-policy-assignment-reports')
   assert.ok(report > calls.indexOf(updates[0]!) && report < calls.indexOf(updates[1]!))
   for (const update of updates) {
@@ -352,4 +364,39 @@ test('GCP rejects unscoped or cross-stage hosts and selectors before writing', a
       assert.equal(calls.filter((call) => call[4] === 'update').length, 0)
     }
   }
+})
+
+test('GCP refuses a stopped runner in a third zone before writing any assignment', async () => {
+  const calls: string[][] = []
+  const base = gcpFleet(calls)
+  const run: RunCommand = (file, args) => {
+    const result = base(file, args)
+    if (args[1] !== 'instances') return result
+    const hosts = JSON.parse(result.stdout)
+    if (!args.some(arg => arg.includes('status=RUNNING'))) {
+      hosts.push({
+        name: 'boxlite-app-dev2-runner-3',
+        zone: 'projects/test/zones/asia-southeast1-c',
+        status: 'TERMINATED',
+        labels: { 'boxlite-runner': 'runner-3', 'boxlite-stage': 'dev2' },
+      })
+    }
+    return ok(JSON.stringify(hosts))
+  }
+  await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /runner-3 must be running/)
+  assert.equal(calls.filter(call => call[4] === 'update').length, 0)
+})
+
+test('GCP refuses a fleet assignment in a zone with no matching VM before any update', async () => {
+  const calls: string[][] = []
+  const base = gcpFleet(calls)
+  const run: RunCommand = (file, args) => {
+    const result = base(file, args)
+    if (args[2] === 'os-policy-assignments' && args[3] === 'list' && args.includes('--location=asia-southeast1-c')) {
+      return ok(JSON.stringify([{ name: 'projects/p/locations/asia-southeast1-c/osPolicyAssignments/boxlite-app-dev2-runner-binary-fleet' }]))
+    }
+    return result
+  }
+  await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /asia-southeast1-c.*no matching runner/)
+  assert.equal(calls.filter(call => call[4] === 'update').length, 0)
 })
