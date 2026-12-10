@@ -38,7 +38,12 @@ test('resolve supplies the native artifact layouts and rebuilds only groups that
     runner: ['runner.tar.gz', 'runner.tar.gz.sha256'],
   }
   const drafts = Object.fromEntries(Object.entries(units).map(([unit, names]) => [unit, { files: names.map(name => ({ name })) }]))
-  drafts.runner.files[0].digest = 'sha256:' + createHash('sha256').update(units.runner[0]).digest('hex')
+  for (const { files } of Object.values(drafts)) {
+    for (const file of files) {
+      const bytes = file.name.endsWith('.tgz') ? await readFile(join(dir, file.name)) : file.name
+      file.digest = 'sha256:' + createHash('sha256').update(bytes).digest('hex')
+    }
+  }
   const outputs = {}, replaced = []
   const client = {
     listArtifacts: async () => ({ artifacts: [{ name: 'c-sdk-linux-x64-gnu' }] }),
@@ -98,4 +103,42 @@ test('native build matrices omit prepared platforms and keep the full platform l
       assert.deepEqual(JSON.parse(evaluate('toJSON(' + matrix + ')').coerceString()), expected ? platforms : [])
     }
   }
+})
+
+test('npm assembly rejects a platform tested with a different loader from the final main package', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'release-loader-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const linux = 'linux-x64-gnu', mac = 'darwin-arm64'
+  const packageWorkflow = load(await readFile(new URL('.github/workflows/package-node.yml', root), 'utf8'))
+  const assemble = packageWorkflow.jobs.package.steps.find(step => step.name?.startsWith('Assemble')).run
+  const sdk = join(dir, 'package/native')
+  await mkdir(sdk, { recursive: true })
+  await writeFile(join(sdk, 'boxlite.js'), 'rebuilt loader')
+  for (const target of [linux, mac]) {
+    const npm = join(dir, 'staged-npm', 'npm-' + target)
+    await mkdir(npm, { recursive: true })
+    await writeFile(join(npm, 'boxlite-ai-boxlite-' + target + '-1.2.3.tgz'), 'platform')
+    if (target === linux) execFileSync('tar', ['-czf', join(npm, 'boxlite-ai-boxlite-1.2.3.tgz'), 'package/native/boxlite.js'], { cwd: dir })
+    await mkdir(join(dir, 'tested-loaders', 'tested-node-loader-' + target), { recursive: true })
+  }
+  const smoke = load(await readFile(new URL('.github/workflows/build-node.yml', root), 'utf8')).jobs.test.steps
+  const record = smoke.find(step => step.name === 'Record the loader exercised by the smoke tests')
+  const upload = smoke.find(step => step.with?.name?.startsWith('tested-node-loader-'))
+  assert.ok(smoke.indexOf(record) > smoke.findIndex(step => step.name === 'Test package'))
+  assert.equal(upload.if, record.if)
+  const receipt = async (target, bytes) => {
+    const workspace = join(dir, 'tested-loaders', 'tested-node-loader-' + target)
+    await mkdir(join(workspace, 'sdks/node/native'), { recursive: true })
+    await writeFile(join(workspace, 'sdks/node/native/boxlite.js'), bytes)
+    execFileSync('bash', ['-euc', record.run], { cwd: workspace })
+    assert.equal(upload.with.path, 'loader.sha256')
+  }
+  await receipt(linux, 'rebuilt loader')
+  await receipt(mac, 'draft loader')
+  const pack = () => execFileSync('bash', ['-ec', assemble], { cwd: dir, stdio: 'pipe' })
+  assert.throws(pack, /darwin-arm64/, 'a mixed loader must block packaging')
+  await receipt(mac, 'rebuilt loader')
+  pack()
+  await rm(join(dir, 'tested-loaders', 'tested-node-loader-' + mac, 'loader.sha256'))
+  assert.throws(pack, /darwin-arm64/)
 })

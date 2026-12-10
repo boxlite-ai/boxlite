@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +14,7 @@ import { cacheKey } from '../../../.github/actions/release-build-cache/record.mj
 import { stageUnits } from '../../../.github/actions/stage-release-draft/stage.mjs'
 import { runScript } from './tests/release-cache-action.mjs'
 import { draftUnits } from './release-candidate.mjs'
+import { registryDownload } from '../mdeploy/stack/runner-registry.ts'
 import { buildKey } from './release-build-plan.mjs'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
@@ -37,20 +38,27 @@ function fixture(t) {
   const env = { ...process.env, PATH: dir + delimiter + process.env.PATH, GITHUB_REPOSITORY: 'boxlite-ai/boxlite',
     GITHUB_OUTPUT: join(dir, 'outputs'), RUNNER_TEMP: dir, GITHUB_ACTOR: 'fixture', GH_TOKEN: 'fixture',
     GITHUB_RUN_ATTEMPT: '2', GITHUB_RUN_ID: '10', TAG: tag, SHA: sha, REGISTRY_CONFIG: join(dir, 'auth.json'),
+    GITHUB_ACTION_PATH: join(root, '.github/actions/release-build-cache'), GITHUB_WORKSPACE: dir,
+    MANIFEST_TAG: tag, MANIFEST_SHA: sha, ARTIFACT_TYPE: 'application/vnd.boxlite.runner.v1', LAYER_TYPE: 'application/gzip',
     DENY_LOGIN: '0', DENY_MANIFEST: '0', DENY_BLOB: '0', BLOB_BYTES: 'runner bytes', REMOTE: manifest, BLOB: blob }
+  symlinkSync(root, join(dir, '.release-ci'))
   writeFileSync(env.GITHUB_OUTPUT, '')
   writeFileSync(join(dir, 'oras'), `#!/bin/sh
 set -eu
+describe_manifest() {
+  jq -nc --arg tag "$MANIFEST_TAG" --arg sha "$MANIFEST_SHA" --arg kind "$ARTIFACT_TYPE" --arg media "$LAYER_TYPE" --arg blob "$BLOB" \
+    '{artifactType:$kind,annotations:{"org.opencontainers.image.version":$tag,"org.opencontainers.image.revision":$sha},layers:[{digest:$blob,mediaType:$media}]}'
+}
 case "$1" in
   login) cat >/dev/null; exit "$DENY_LOGIN" ;;
   resolve) test -n "$REMOTE" || exit 1; printf '%s\\n' "$REMOTE" ;;
   manifest|blob)
     test "$2" = fetch
-    case "$*" in *verify-ghcr-cache.json*) printf '{"layers":[{"digest":"%s"}]}' "$BLOB"; exit 0 ;; *anonymous*) ;; *) exit 4 ;; esac
+    case "$*" in *verify-ghcr-cache.json*) describe_manifest; exit 0 ;; *anonymous*) ;; *) exit 4 ;; esac
     jq -e '. == {"auths":{}}' "$RUNNER_TEMP/anonymous-registry.json" >/dev/null
     if [ "$1" = manifest ]; then
       test "$DENY_MANIFEST" = 0
-      printf '{"layers":[{"digest":"%s"}]}\\n' "$BLOB"
+      describe_manifest
     else
       test "$DENY_BLOB" = 0
       case "$*" in *'--output -'*) printf '%s' "$BLOB_BYTES" ;; *) exit 5 ;; esac
@@ -94,7 +102,7 @@ test('a new full release uses the live SHA-tagged manifest even without a build 
     for (const unit of ['ghcr-api', 'ghcr-runner']) {
       writeFileSync(env.GITHUB_OUTPUT, '')
       const result = spawnSync('bash', ['-c', steps.registry.run], { cwd: dir, encoding: 'utf8', env: {
-        ...env, SOURCE_SHA: source, GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: '1', REGISTRY_REF: ref.replace('/api:', '/' + unit.slice(5) + ':'),
+        ...env, TAG: version, MANIFEST_TAG: version, MANIFEST_SHA: source, SOURCE_SHA: source, GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: '1', REGISTRY_REF: ref.replace('/api:', '/' + unit.slice(5) + ':'),
         REMOTE: digest, UNIT: unit, DEPENDENCY: archive } })
       assert.equal(result.status, 0, result.stderr)
       assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim(), 'hit=true')
@@ -258,5 +266,32 @@ test('unverified Runner downloads schedule only the Runner for rebuilding', asyn
       assert.deepEqual(result.prepared, ['c-linux-x64-gnu'])
       assert.deepEqual(uploads, ['c-sdk-linux-x64-gnu'])
     })
+  }
+})
+
+test('Runner GHCR reuse and anonymous verification enforce the host manifest contract', t => {
+  const { dir, env } = fixture(t)
+  const archive = 'boxlite-runner-' + tag + '-linux-amd64.tar.gz'
+  writeFileSync(join(dir, archive), 'runner bytes')
+  writeFileSync(join(dir, 'runner.json'), JSON.stringify({ manifest, archive: blob }))
+  const probe = cache.runs.steps.find(step => step.id === 'registry')
+  const anonymous = jobs['publish-runner'].steps.find(step => step.run?.includes('anonymous-registry.json'))
+  const hostCheck = registryDownload.split("<<'VERIFY_RUNNER'\n")[1].split('\nVERIFY_RUNNER')[0]
+  for (const overrides of [{}, { MANIFEST_SHA: '0'.repeat(40) }, { MANIFEST_TAG: 'v0.0.1' },
+    { ARTIFACT_TYPE: 'application/octet-stream' }, { LAYER_TYPE: 'application/zip' }]) {
+    writeFileSync(env.GITHUB_OUTPUT, '')
+    const scenario = { ...env, ...overrides, UNIT: 'ghcr-runner', DEPENDENCY: archive, SOURCE_SHA: sha,
+      REGISTRY_REF: 'ghcr.io/example/runner:' + tag + '-' + sha }
+    const run = step => spawnSync('bash', ['-ec', step.run], { cwd: dir, encoding: 'utf8', env: scenario })
+    const manifestBytes = spawnSync('oras', ['manifest', 'fetch', '--registry-config', 'verify-ghcr-cache.json', 'fixture'], { env: scenario })
+    assert.equal(manifestBytes.status, 0)
+    const path = join(dir, 'manifest.json')
+    writeFileSync(path, manifestBytes.stdout)
+    const host = spawnSync('python3', ['-c', hostCheck, path, tag, sha, blob])
+    assert.equal(host.status === 0, Object.keys(overrides).length === 0, JSON.stringify(overrides))
+    const result = run(probe)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').includes('hit=true'), host.status === 0, JSON.stringify(overrides))
+    assert.equal(run(anonymous).status === 0, host.status === 0, JSON.stringify(overrides))
   }
 })

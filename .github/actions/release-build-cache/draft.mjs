@@ -40,7 +40,11 @@ export async function restoreDraft({ root, directory, unit, plan, run, attempt }
       const prefix = unit.startsWith('wheels-') ? 'wheelhouse/' : unit.startsWith('node-') ? 'sdks/node/packages/' : ''
       await mkdir(join(stage, prefix), { recursive: true })
       let files = entry.files
-      for (const { name } of files) assert.match(name, /^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/)
+      for (const file of files) {
+        assert.match(file.name, /^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/)
+        const actual = 'sha256:' + await digest(join(directory, file.name))
+        assert.equal(actual, file.digest, 'GitHub release asset digest mismatch: ' + file.name)
+      }
       if (unit.startsWith('node-')) {
         const target = unit.slice(5)
         assert.match(target, /^[a-z0-9-]+$/)
@@ -53,8 +57,7 @@ export async function restoreDraft({ root, directory, unit, plan, run, attempt }
       }
       if (unit === 'runner') {
         const [archive, checksum] = files
-        const hash = await digest(join(stage, archive.name))
-        assert.equal('sha256:' + hash, archive.digest, 'Runner archive does not match its GitHub release asset digest: ' + archive.name)
+        const hash = archive.digest.slice('sha256:'.length)
         await writeFile(join(stage, checksum.name), `${hash}  ${archive.name}\n`)
       }
       const origin = prefix + 'producer.json'

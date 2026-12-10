@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 BoxLite AI
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -24,7 +25,7 @@ test('a partial draft restores complete platform output and handles missing stag
   for (const name of [runtime, cli, ...wheels]) {
     const bytes = Buffer.from(name)
     await writeFile(join(directory, name), bytes)
-    assets.push({ id: assets.length + 1, name, state: 'uploaded', size: 1 })
+    assets.push({ id: assets.length + 1, name, state: 'uploaded', size: bytes.length, digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex') })
   }
   const wheelUnit = 'wheels-' + target
   const contracts = { [wheelUnit]: ['cp312', 'cp313', 'cp314t'].map(abi => abi + '-manylinux_x86_64') }
@@ -38,6 +39,9 @@ test('a partial draft restores complete platform output and handles missing stag
   assert.equal(await restore(unit, 4), false)
   await rm(join(directory, cli))
   assert.equal(await restore(unit), false)
+  assert.deepEqual(await readdir(root), [])
+  await writeFile(join(directory, cli), cli.toUpperCase())
+  assert.equal(await restore(unit), false, 'same-size corruption must miss the runtime/CLI pair')
   assert.deepEqual(await readdir(root), [])
   await writeFile(join(directory, cli), cli)
   assert.equal(await restore(unit), true)
@@ -82,7 +86,8 @@ test('a newly dispatched publish stages complete named groups from the same sour
   const name = 'boxlite-c-v0.16.3-linux-x64-gnu.tar.gz'
   const oldRun = '48331881515', newRun = '48486255918'
   const unit = 'c-linux-x64-gnu'
-  const asset = { id: 11, name, state: 'uploaded', size: 1 }
+  const digest = 'sha256:' + createHash('sha256').update('prior build bytes').digest('hex')
+  const asset = { id: 11, name, state: 'uploaded', size: 17, digest }
   const wheel = 'boxlite-0.16.3-cp312-cp312-macosx_14_0_arm64.whl'
   const inventory = [asset, { id: 12, name: wheel, state: 'uploaded', size: 1 }]
   await writeFile(join(root, 'assets'), JSON.stringify([inventory]))
@@ -118,7 +123,7 @@ esac
   assert.notEqual(before.key, after.key)
   assert.equal(after.attempt, 1)
   assert.deepEqual(after.sources, {})
-  assert.deepEqual(after.drafts[unit].files, [{ id: 11, name }])
+  assert.deepEqual(after.drafts[unit].files, [{ id: 11, name, digest }])
   execFileSync(process.execPath, [candidate, 'download-draft'], { cwd: root,
     env: { ...env, DRAFT_FILES: JSON.stringify(after.drafts[unit].files) } })
   const output = join(root, 'restored')

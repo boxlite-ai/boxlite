@@ -227,7 +227,9 @@ jobs:
       release_id: ${{ needs.resolve.outputs.release_id || steps.draft.outputs.id }}
     steps:
       - uses: actions/checkout@v5
+        id: checkout
         if: env.DRAFT_FILES != '' || needs.resolve.outputs.release_id == ''
+        continue-on-error: ${{ needs.resolve.outputs.release_id != '' }}
         with:
           persist-credentials: false
       - name: Open the draft for a tag-only manual release
@@ -239,14 +241,16 @@ jobs:
           COMMAND: ${{ inputs.command }}
         run: bash "$GITHUB_WORKSPACE/scripts/release/select-release.sh" --open
       - &reuse-node
-        if: env.DRAFT_FILES != ''
+        id: node
+        if: env.DRAFT_FILES != '' && steps.checkout.outcome == 'success'
+        continue-on-error: true
         uses: actions/setup-node@v4
         with:
           node-version: '22'
       - &reuse-draft
         name: Stage the reusable draft groups
         id: staged
-        if: env.DRAFT_FILES != ''
+        if: env.DRAFT_FILES != '' && steps.node.outcome == 'success'
         continue-on-error: true
         uses: ./.github/actions/stage-release-draft
         with:
@@ -266,6 +270,8 @@ jobs:
       build_plan: ${{ steps.staged.outputs.plan }}
     steps:
       - if: env.DRAFT_FILES != ''
+        id: checkout
+        continue-on-error: true
         uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -565,7 +571,6 @@ jobs:
           artifact-ids: ${{ steps.source.outputs.id }}
           merge-multiple: true
       - name: Check out release cache tooling
-        if: needs.resolve.outputs.build_plan != ''
         uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
@@ -628,7 +633,7 @@ jobs:
           resolved=$(oras resolve --registry-config "$anonymous" "$repo:$TAG-$SHA")
           [[ "$resolved" == "$manifest" ]] || { echo 'Runner tag differs from the candidate manifest' >&2; exit 1; }
           oras manifest fetch --registry-config "$anonymous" "$repo@$manifest" | jq -e --arg archive "$archive" \
-            '.layers | length == 1 and .[0].digest == $archive' >/dev/null
+            --arg tag "$TAG" --arg sha "$SHA" -f "$GITHUB_WORKSPACE/.release-ci/.github/actions/release-build-cache/runner-manifest.jq" >/dev/null
           downloaded=$(oras blob fetch --output - --registry-config "$anonymous" "$repo@$archive" | sha256sum)
           [[ "sha256:${downloaded%% *}" == "$archive" ]] || { echo 'Anonymous Runner download differs from the candidate' >&2; exit 1; }
       - uses: actions/upload-artifact@v4

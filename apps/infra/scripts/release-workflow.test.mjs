@@ -884,7 +884,7 @@ test('Linux, other platforms and image lookup start from independent release lan
     assert.equal(stage['continue-on-error'], true)
     assert.equal(job.env.DRAFT_FILES, '${{ needs.resolve.outputs.' + inventory + ' }}')
     for (const files of ['', '{"runner":{}}'])
-      assert.equal(evaluate(stage.if, { env: { DRAFT_FILES: files } }), Boolean(files))
+      assert.equal(evaluate(stage.if, { env: { DRAFT_FILES: files }, steps: { node: { outcome: 'success' } } }), Boolean(files))
   }
   for (const component of ['c', 'runtime', 'wheels', 'node', 'go']) {
     assert.ok(ancestors('build-' + component).has('reuse'))
@@ -980,5 +980,30 @@ esac
     const run = spawnSync('bash', ['-ec', step.run], {cwd:dir,encoding:'utf8',env})
     assert.equal(run.status, 0, run.stderr)
     assert.match(readFileSync(environment.GITHUB_OUTPUT,'utf8'), /^id=7$/m)
+  }
+})
+
+test('optional draft recovery setup failures allow builds; opening a missing draft remains required', () => {
+  for (const [id, releaseId, failure, expected] of [
+    ['reuse', '7', 'checkout', 'success'], ['reuse-other', '7', 'checkout', 'success'],
+    ['reuse', '7', 'setup-node', 'success'], ['reuse-other', '7', 'setup-node', 'success'],
+    ['reuse', '', 'checkout', 'failure'], ['reuse', '', 'draft', 'failure'],
+  ]) {
+    const ctx = { env: { DRAFT_FILES: releaseId ? '{"runner":{}}' : '' },
+      needs: { resolve: { outputs: { release_id: releaseId } } }, steps: {} }
+    let status = 'success'
+    const ran = []
+    for (const step of release.jobs[id].steps) {
+      if (status !== 'success' || (step.if && !evaluate(step.if, ctx))) continue
+      const action = step.uses?.split('/').at(-1).split('@')[0] ?? step.id
+      ran.push(action)
+      const outcome = action === failure ? 'failure' : 'success'
+      if (step.id) ctx.steps[step.id] = { outcome }
+      const optional = step['continue-on-error']
+      if (outcome === 'failure' && !(typeof optional === 'string' ? evaluate(optional, ctx) : optional)) status = 'failure'
+    }
+    assert.ok(ran.includes(failure))
+    assert.equal(status, expected, id + ' ' + failure)
+    assert.ok(!ran.includes('stage-release-draft'))
   }
 })

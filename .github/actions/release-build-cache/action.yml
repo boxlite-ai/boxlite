@@ -48,6 +48,7 @@ runs:
         DEPENDENCY: ${{ inputs.dependency }}
         UNIT: ${{ inputs.unit }}
         SOURCE_SHA: ${{ fromJSON(inputs.plan).sha }}
+        TAG: ${{ fromJSON(inputs.plan).tag }}
         GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
@@ -55,9 +56,10 @@ runs:
         printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin --registry-config "$config"
         manifest=$(oras resolve --registry-config "$config" "$REGISTRY_REF") || exit 0
         if [[ "$UNIT" == ghcr-runner ]]; then
-          archive=$(oras manifest fetch --registry-config "$config" "${REGISTRY_REF%:*}@$manifest" | jq -er '.layers | select(length == 1) | .[0].digest')
           local_digest=$(sha256sum -- "$DEPENDENCY")
-          [[ "sha256:${local_digest%% *}" == "$archive" ]] || exit 0
+          archive="sha256:${local_digest%% *}"
+          oras manifest fetch --registry-config "$config" "${REGISTRY_REF%:*}@$manifest" |
+            jq -e --arg archive "$archive" --arg tag "$TAG" --arg sha "$SOURCE_SHA" -f "$GITHUB_ACTION_PATH/runner-manifest.jq" >/dev/null || exit 0
           jq -n --arg manifest "$manifest" --arg archive "$archive" '{manifest: $manifest, archive: $archive}' > runner.json
         else
           jq -n --arg artifact "${UNIT#ghcr-}" --arg digest "$manifest" '[{artifact: $artifact, digest: $digest}]' > image.json

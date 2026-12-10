@@ -96,9 +96,9 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 ### Retries
 
-A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. A component and platform group is eligible when the draft has every expected filename in the uploaded state with a positive size. Missing groups try this run’s Actions Cache when available, then build.
+A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. A component and platform group is eligible when the draft has every expected filename in the uploaded state with a positive size. Each downloaded input must match its GitHub release asset SHA-256 before extraction or upload. A missing or invalid group tries this run’s Actions Cache when available, then builds.
 
-The planner and both transfer jobs use a token with push access to see drafts. Only a successful release listing can establish that a tag needs a new draft. Draft reuse works before the release candidate manifest is written.
+The planner and both transfer jobs use a token with push access to see drafts. Only a successful release listing can establish that a tag needs a new draft. Draft reuse works before the release candidate manifest is written. If checkout or Node setup for an existing draft fails, native builds proceed. A tag-only release must open its draft successfully before it can proceed.
 
 After `resolve` reads the inventory, `reuse` downloads Linux x64 and Runner groups by asset ID while `reuse-other` handles Linux arm64 and macOS. A transfer marks its platform ready after uploading all its standard Actions artifacts. Failed transfers schedule the affected producer.
 
@@ -120,9 +120,11 @@ A partial rerun can copy an earlier job’s execution timeline under a new check
 
 When restoring a draft Runner, `reuse` compares the downloaded archive’s SHA-256 with the digest GitHub recorded for that release asset. A match regenerates the `.sha256` file and stages both files as `runner-linux-amd64` for the draft upload, GHCR check and release candidate. A missing or mismatched digest leaves the Runner on its normal build path while other components can still be reused.
 
-The Runner publisher reuses a GHCR layer only when it matches the local archive SHA-256. A repacked archive with different bytes is pushed under the component lock. When the Runner build restores its own Actions Cache, it checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
+The Runner publisher checks the OCI artifact type, version, source revision, and single gzip layer against the host installer contract. It reuses the manifest only when the layer digest also matches the local archive SHA-256. A repacked archive with different bytes is pushed under the component lock. When the Runner build restores its own Actions Cache, it checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
 
 Draft components for the same release tag and source SHA can be reused independently. Rebuilding the Linux x64 C SDK at that SHA leaves the existing Runner eligible for reuse. To ship a Runner linked against the rebuilt library, also rebuild the Runner.
+
+One successful Node smoke test per platform records the SHA-256 of its JavaScript loader. Before assembling the npm distribution, packaging verifies that every platform tested the loader shipped in the final main package.
 
 **Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. A standalone component publication builds fresh outputs. A new full release can reuse files and images by name and source SHA.
 

@@ -298,6 +298,19 @@ jobs:
           if [[ "$BUILD_DIST" == true ]]; then npm run build; fi
           node -e "import('./dist/index.js').then(m => console.log('BoxLite loaded:', Object.keys(m)))"
 
+      - name: Record the loader exercised by the smoke tests
+        shell: bash
+        if: matrix.node-version == fromJSON(needs.config.outputs.node-versions)[0]
+        run: shasum -a 256 sdks/node/native/boxlite.js | cut -d' ' -f1 > loader.sha256
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.node-version == fromJSON(needs.config.outputs.node-versions)[0]
+        with:
+          name: tested-node-loader-${{ matrix.platform.target }}
+          path: loader.sha256
+          overwrite: true
+          if-no-files-found: error
+
   # ============================================================================
   # PUBLISH TO NPM
 
