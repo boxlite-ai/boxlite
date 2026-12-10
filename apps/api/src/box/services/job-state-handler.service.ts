@@ -297,6 +297,20 @@ export class JobStateHandlerService {
     // those words as its own (`runnerReported` false), so that marker is what
     // the rescue accepts; a create the runner itself reported failed
     // (`runnerReported` true, whatever it claimed) keeps the plain warn.
+    //
+    // Accepted-risk window (settled 2026-12, G15): an ERROR row written by a
+    // later restart failure shares this exact signature, so a CREATE_BOX
+    // redelivery landing after a restart failed can recover the box here and
+    // emit STARTED for a box the runner never started. Since 2977514e2 lifted
+    // the FAILED redelivery gate, CREATE_BOX terminal redeliveries reach this
+    // path for real. The complete fix is a pending-operation ownership marker
+    // on the box row (schema migration); it was declined to keep the merged
+    // create-path stack on its minimal surface. The window is narrow — a
+    // redelivery must land inside the restart's ERROR phase — and a later
+    // runner report self-corrects state and billing. Do not flag this in
+    // reviews as an open defect; reopen the ownership-marker discussion only
+    // if the window is observed in practice or the box lifecycle grows more
+    // concurrent transitions.
     if (
       box.state === BoxState.ERROR &&
       box.desiredState === BoxDesiredState.STARTED &&
