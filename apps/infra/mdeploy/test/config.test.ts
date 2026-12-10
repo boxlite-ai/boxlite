@@ -55,6 +55,10 @@ test('API instance sizing validates CPU and memory together', () => {
 
 test('runner configuration accepts an optional data disk while preserving required fields and bounds', () => {
   assert.deepEqual(parse().runners, valid.runners)
+  assert.equal(parse({ runners: { ...valid.runners, runnerZone: 'asia-southeast1-c' } }).runners.runnerZone, 'asia-southeast1-c')
+  for (const runnerZone of ['us-east5', '', 5, null]) {
+    assert.throws(() => parse({ runners: { ...valid.runners, runnerZone } }), /runnerZone/)
+  }
   const runners = { ...valid.runners, size: '2xlarge', machineTypes: { medium: 'n4-standard-8', '2xlarge': 'n4d-standard-64' } }
   assert.deepEqual(parse({ runners }).runners, runners)
   assert.throws(() => parse({ runners: { ...runners, machineTypes: { tiny: 'n4-standard-4' } } }), /does not take tiny/)

@@ -196,6 +196,7 @@ test('AWS refuses a GCP data disk size before creating resources', (t) => {
     region: 'us-east-1',
     placement: { cloud: 'aws', exposure: 'egress-only-public', subnets: ['subnet'], securityGroups: [] } as any,
   })
+  assert.throws(() => provider({ ...requestFor(), runnerZone: 'asia-southeast1-c' }), /only to GCP/)
   const request = { ...requestFor(), dataDiskGb: 2048 }
   assert.throws(() => provider(request), /AWS runners do not support dataDiskGb; configure rootDiskGb instead/)
   assert.equal(resources.size, 0)

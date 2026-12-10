@@ -42,7 +42,7 @@ mod linux {
     }
 
     #[test]
-    fn v1_header_and_packed_ram_skip_mmio_and_respect_chunk_boundaries() {
+    fn v2_header_and_packed_ram_skip_mmio_and_respect_chunk_boundaries() {
         let ranges = X86_LAYOUT.ranges(MMIO_HOLE_START + PAGE as u64).unwrap();
         assert_eq!(
             ranges,
@@ -76,7 +76,7 @@ mod linux {
         assert_eq!(memory_writer.writes, [MIB, PAGE, PAGE]);
         let (header, body) = state_writer.output.split_at(32);
         assert_eq!(&header[..8], b"BXLVMST1");
-        assert_eq!(&header[8..12], &1u32.to_le_bytes());
+        assert_eq!(&header[8..12], &2u32.to_le_bytes());
         assert_eq!(&header[12..16], &2u32.to_le_bytes());
         assert_eq!(&header[16..24], &((MIB + 2 * PAGE) as u64).to_le_bytes());
         assert_eq!(&header[24..32], &(machine.len() as u64).to_le_bytes());
@@ -105,7 +105,8 @@ mod linux {
         ));
         for (field, value) in [
             (0..1, &[0][..]), // magic
-            (8..9, &[2]),     // version
+            (8..9, &[1]),     // legacy v1 version rejected
+            (8..9, &[3]),     // unknown future version
             (12..13, &[0]),   // zero vCPUs
             (12..13, &[65]),
             (16..24, &0u64.to_le_bytes()), // RAM length
