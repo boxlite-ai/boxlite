@@ -233,9 +233,17 @@ organization roles, preserving existing grants without adding permissions to
 unscoped keys. Rollback restores the old labels. The unmerged Tenant HTTP API is
 replaced directly; no compatibility deployment with that API is required.
 
-API-key validation retains the existing Redis cache namespace. Old cached scope
-labels translate on read, so membership removal, key revocation, and identity
-linking continue to invalidate the same entries across deployment versions.
+API-key validation moved its entries to the versioned `api-key:validation:v2:` name.
+Every fill in this release double-writes the previous release's flat
+`api-key:validation:` payload alongside it, so replicas on both releases read fresh
+data, and every invalidation in this release deletes both names. The previous release
+deletes the flat name only, so while the fleet runs mixed, a v2 entry can outlive a
+change made on an old replica and keep serving the pre-change values until its TTL
+expires: the first rollout therefore runs a short
+`API_KEY_VALIDATION_CACHE_TTL_SECONDS` (see the first-release rollout runbook in
+`apps/api/README.md`) to bound that window. Old cached scope labels still translate
+on read, so membership removal, key revocation, and identity linking need no
+compatibility deployment on the PostgreSQL side.
 
 A separate pre-deploy migration adds `organization_invitation_request`. Creating
 an invite and saving its replay snapshot share a transaction and an advisory lock

@@ -8,7 +8,7 @@ describe('AddApiHotPathIndexes1795737600000', () => {
       query: jest.fn().mockImplementation(async (sql: string, params: string[] = []) => {
         const schema = options.schema ?? 'public'
         if (sql.includes('indisvalid FROM pg_index')) {
-          return params[0]?.includes('idx_runner_api_key') ? [{ indisvalid: false }] : []
+          return params.some((param) => param?.includes('idx_runner_api_key')) ? [{ indisvalid: false }] : []
         }
         if (sql.includes("THEN 'runner'")) {
           return [{ qualified: `"${schema}".runner`, schemaname: schema }]

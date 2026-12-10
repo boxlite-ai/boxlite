@@ -32,9 +32,10 @@ export class AddApiHotPathIndexes1795737600000 implements MigrationInterface {
       },
     ]
     for (const target of targets) {
-      const [existing] = await queryRunner.query('SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)', [
-        `${target.schema}.${target.index}`,
-      ])
+      const [existing] = await queryRunner.query(
+        `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(format('%I.%I', $1::text, $2::text))`,
+        [target.schema, target.index],
+      )
       if (existing?.indisvalid === false) {
         await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS ${this.qualifiedIndex(target.schema, target.index)}`)
       }
@@ -71,7 +72,10 @@ export class AddApiHotPathIndexes1795737600000 implements MigrationInterface {
   // table's actual schema instead of the connection's search_path. The index
   // name is quoted too: the legacy names are mixed-case identifiers created
   // quoted (e.g. "job_runnerId_status_index"), and an unquoted DROP folds to
-  // lowercase, misses the object, and — with IF EXISTS — silently no-ops.
+  // lowercase, misses the object, and — with IF EXISTS — silently no-ops. The
+  // validity lookup quotes through format('%I.%I', …) for the same reason: an
+  // unquoted to_regclass argument folds and misses, and the stale index then
+  // skips its DROP CONCURRENTLY repair path.
   private qualifiedIndex(schema: string, index: string): string {
     return `"${schema}"."${index}"`
   }

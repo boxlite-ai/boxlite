@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { RESEED_MOVED_KEY_VALIDATION, SET_API_KEY_USER_IF_NOT_USER_CHANGED } from '../src/common/utils/api-key'
+
 /**
  * In-memory stand-in for the Redis surface the API's access caches use: get, set,
- * setex, del, and the two Lua scripts OrganizationAccessCache runs, reproduced with
+ * setex, del, and the Lua scripts the API's access caches run, reproduced with
  * the same generation semantics. Tests seed and inspect entries through `values`.
  */
 export class FakeRedis {
@@ -48,6 +50,40 @@ export class FakeRedis {
     valueKey: string,
     ...args: string[]
   ): Promise<number> {
+    if (script === SET_API_KEY_USER_IF_NOT_USER_CHANGED) {
+      // KEYS [user cache, userChanged], ARGV [ttlSeconds, user payload]. The
+      // fill is skipped with 0 while the user-changed tombstone stands,
+      // mirroring the production Lua.
+      const [, payload] = args
+      if (this.values.has(valueKey)) return 0
+      this.values.set(generationKey, payload)
+      return 1
+    }
+    if (script === RESEED_MOVED_KEY_VALIDATION) {
+      // KEYS [validation v2, orgBlocked, revoked, legacy], ARGV [bare payload,
+      // ttlMs, folded account's user id]. Tombstoned keys drop both names;
+      // otherwise the legacy entry is dropped unconditionally and the owner
+      // fence decides between the bare reseed and a kept fresh entry.
+      const [revokedKey, legacyKey, barePayload, , foldedUserId] = args
+      if (this.values.has(valueKey) || this.values.has(revokedKey)) {
+        this.values.delete(generationKey)
+        this.values.delete(legacyKey)
+        return 0
+      }
+      this.values.delete(legacyKey)
+      const existing = this.values.get(generationKey)
+      if (existing) {
+        try {
+          const parsed = JSON.parse(existing)
+          const owner = parsed?.user?.userId ?? parsed?.userId
+          if (owner != null && owner !== foldedUserId) return 2
+        } catch {
+          // An unparsable entry is replaced by the reseed, like the Lua.
+        }
+      }
+      this.values.set(generationKey, barePayload)
+      return 1
+    }
     if (script.includes('INCR')) {
       const generation = (this.generations.get(generationKey) ?? 0) + 1
       this.generations.set(generationKey, generation)

@@ -835,9 +835,12 @@ and synchronous SDK behavior are unchanged; a timeout is not a running Box.
 
 ## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
 
-The PostgreSQL pool keeps no retained connections by default (`DB_POOL_MIN=0`), so unset
-deployments on small database tiers stay safe; the idle timeout defaults to 30 seconds
-(`DB_POOL_IDLE_TIMEOUT_MS`). An unset `DB_POOL_MAX` resolves to `max(10, DB_POOL_MIN)` so the
+The PostgreSQL pool defaults `DB_POOL_MIN=0` with a 30-second idle timeout
+(`DB_POOL_IDLE_TIMEOUT_MS`) — the no-retained-connections posture unset deployments on
+small database tiers need — but that is what `DB_POOL_AGGRESSIVE_WARMUP_ENABLED=false`
+selects: the default-on warmup raises the effective floor to the ceiling, so a default
+deployment retains every pooled connection (see below). An unset `DB_POOL_MAX` resolves to
+`max(10, DB_POOL_MIN)` so the
 ceiling always holds the configured floor, and `DB_POOL_MIN` is clamped to a lower explicit
 `DB_POOL_MAX`. All three knobs must be whole numbers: a malformed value fails boot instead of
 silently becoming `NaN`, and an idle timeout beyond the Node.js 32-bit timer limit fails boot
@@ -2134,6 +2137,26 @@ an enclosing transaction and supports retry after partial completion. Deploy the
 schema and workers before enabling speculative traffic. Rollback must drain or
 retain ownership of pending/rejected work.
 
+The first release presets the switches off before anything ships, so no replica boots
+with the new defaults while its peers still run the previous release. Through mdeploy,
+set the stage environment once, in the `api` group the deploy forwards to the API
+process:
+
+```bash
+npm run mstage env set -- --stage <stage> \
+  BOX_CREATION_QUOTA_REDIS_ENABLED=false \
+  BOX_CREATION_SPECULATIVE_CREATE_ENABLED=false \
+  RUNNER_DIRECT_CREATE_ENABLED=false \
+  API_KEY_VALIDATION_CACHE_TTL_SECONDS=10
+```
+
+Then deploy through the mdeploy chain (`mbuild` / `mbuild-release` / `mdeploy-all`),
+which delivers these keys with the stack. The legacy `deploy-infra.yml` workflow does
+not forward them; do not deploy this rollout with it. Once every replica runs the new
+release, remove all four keys with `mstage env del` so the defaults take over. The
+10-second validation TTL exists for this rollout: it bounds the cross-version API-key
+cache skew described in the migrations README and leaves with the other keys.
+
 Disabling `BOX_CREATION_QUOTA_REDIS_ENABLED` also stops tracking and
 reconciliation, and the quota keys carry no TTL. Boxes created or destroyed
 meanwhile are not counted, so a re-enable trusts the stored counts until the
@@ -2442,7 +2465,10 @@ this INSERT fence.
 Limited creates use PostgreSQL transaction locks and count committed Boxes in a
 separate `READ COMMITTED` statement after locking. Cached Box data cannot admit a request.
 Older API instances, warm-pool claims, checkpoint restores, and other callback-based
-creates take the original organization lock exclusively.
+creates take the original organization lock exclusively. This PostgreSQL lock path runs
+only while `BOX_CREATION_QUOTA_REDIS_ENABLED=false`; it does not coordinate with the Redis
+quota the replicas running with the flag on enforce, so the two paths must not run mixed
+(see the rollout preconditions in the speculative-create section).
 
 To try parallel admission, an ordinary one-Box insert needs a safe integer request
 limit of at least 8.
@@ -2601,14 +2627,20 @@ every current and previous lookup-key variant, one DEL per key through a
 pipeline so the batch stays Redis-Cluster safe.
 
 A runner status callback dispatches its completion handler once per status
-transition, judged against the row the status update locked. The exception is a
-`CREATE_BOX` terminal callback (`COMPLETED` or `FAILED`), which dispatches on
-every delivery: both handlers' writes are conditional — the state list narrows
+transition, judged against the row the status update locked. The exceptions are
+the at-least-once terminal callbacks — a `CREATE_BOX` terminal callback
+(`COMPLETED` or `FAILED`) and an `EXPORT_CHECKPOINT` terminal callback — which
+dispatch on every delivery. Both create handlers' writes are conditional — the
+state list narrows
 to the create-time states, the job's runner must match, and a box with an
 incomplete job for that runner is fenced off — so a repeat is a no-op, or the
 retry that rescues a first delivery whose effect write failed, and a late
 delivery cannot overwrite a box that has since entered a restart or a newer
-attempt on the runner. Author tradeoff: a `FAILED` delivery whose handler
+attempt on the runner. The checkpoint receiver's writes run inside a
+transaction guarded by the checkpoint's pessimistic lock and its
+activeJobId/runnerId checks, so a redelivery after the effect landed is a
+harmless no-op and a redelivery after a failed effect write is the retry that
+un-sticks the box or the checkpoint. Author tradeoff: a `FAILED` delivery whose handler
 throws is not retried, as for every other transition-gated job type.
 The create handler reports whether its delivery wrote the Box row, and only
 such a delivery releases the Box's state-change Redis lock: the create request

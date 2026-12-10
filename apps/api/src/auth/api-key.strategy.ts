@@ -23,6 +23,7 @@ import {
   apiKeyValidationCacheKey,
   apiKeyValidationCacheKeyLegacy,
   generateApiKeyHash,
+  SET_API_KEY_USER_IF_NOT_USER_CHANGED,
   SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
 } from '../common/utils/api-key'
 import { RegionService } from '../region/services/region.service'
@@ -260,7 +261,7 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
   }
 
   private async cacheValidation(keyHash: string, apiKey: ApiKey, user?: ApiKeyUserCache): Promise<void> {
-    const configuredSeconds = this.configService.get('apiKey.validationCacheTtlSeconds') ?? 3 * 60 * 60
+    const configuredSeconds = this.validationCacheTtlSeconds()
     const keyExpiry = apiKey.expiresAt ? apiKey.expiresAt.getTime() - Date.now() - 5_000 : Number.POSITIVE_INFINITY
     const ttlMs = Math.floor(Math.min(configuredSeconds * 1_000, keyExpiry))
     if (ttlMs <= 0) return
@@ -316,8 +317,19 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       apiKey: validation.apiKey,
       organizationId: validation.apiKey.organizationId,
     }
-    this.principalCache.set(keyHash, { principal, expiresAt: Date.now() + 60_000 })
+    this.principalCache.set(keyHash, {
+      principal,
+      // The promotion must not outlive the shared entry it was read from: a
+      // first rollout runs a short validation TTL, and a Redis hit promoted
+      // for the full 60 seconds would serve a principal long after the entry
+      // — and any invalidation aimed at it — has gone.
+      expiresAt: Date.now() + Math.min(60_000, this.validationCacheTtlSeconds() * 1_000),
+    })
     return principal
+  }
+
+  private validationCacheTtlSeconds(): number {
+    return this.configService.get('apiKey.validationCacheTtlSeconds') ?? 3 * 60 * 60
   }
 
   private isExpired(apiKey: ApiKey): boolean {
@@ -332,7 +344,7 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     if (!user) return null
     userCache = { userId: user.id, role: user.role, email: user.email }
     const userCacheTtl = this.configService.get('apiKey.userCacheTtlSeconds')
-    await this.cacheBestEffort(`api-key:user:${userId}`, userCacheTtl, JSON.stringify(userCache))
+    await this.cacheUserBestEffort(userId, userCacheTtl, userCache)
     return userCache
   }
 
@@ -342,12 +354,27 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     return user ? { userId: user.id, role: user.role, email: user.email } : null
   }
 
-  /** A cache fill is an optimization; its failure must not fail an authenticated request. */
-  private async cacheBestEffort(key: string, ttlSeconds: number, value: string): Promise<void> {
+  /**
+   * A cache fill is an optimization; its failure must not fail an authenticated
+   * request. The fill runs the user-changed fence in one EVAL, so a fill that
+   * raced a role or email change cannot republish the pre-change entry after
+   * the change's DEL — the guard and the write are atomic.
+   */
+  private async cacheUserBestEffort(userId: string, ttlSeconds: number, userCache: ApiKeyUserCache): Promise<void> {
     try {
-      await this.redis.setex(key, ttlSeconds, value)
+      const stored = await this.redis.eval(
+        SET_API_KEY_USER_IF_NOT_USER_CHANGED,
+        2,
+        `api-key:user:${userId}`,
+        apiKeyUserChangedCacheKey(userId),
+        ttlSeconds,
+        JSON.stringify(userCache),
+      )
+      if (stored === 0) {
+        this.logger.debug(`Skipped filling api-key:user:${userId}: a user-change tombstone stands`)
+      }
     } catch (error) {
-      this.logger.warn(`Could not fill ${key} in Redis: ${error}`)
+      this.logger.warn(`Could not fill api-key:user:${userId} in Redis: ${error}`)
     }
   }
 

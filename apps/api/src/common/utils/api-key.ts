@@ -157,9 +157,7 @@ export function apiKeyUserChangedCacheKey(userId: string): string {
  * with 0 — authentication fails; the optional user-changed guard skips with
  * 2 — the caller keeps its fresh database answer uncached while the tombstone
  * stands; otherwise the wrapped entry and, when the legacy name is passed,
- * the previous release's flat payload are written with the same TTL. The
- * optional keys stay nil for callers that fill without them (the account-link
- * reseed), which keeps their behavior unchanged.
+ * the previous release's flat payload are written with the same TTL.
  */
 export const SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE = `
 if redis.call('EXISTS', KEYS[2]) == 1 then
@@ -175,6 +173,67 @@ redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 if KEYS[5] then
   redis.call('SET', KEYS[5], ARGV[3], 'PX', ARGV[2])
 end
+return 1
+`
+
+/**
+ * Fills the per-user entry the authentication paths read while the shared
+ * validation entry is cold. KEYS: [user cache, user changed]; ARGV: [ttl
+ * seconds, user payload]. The user-change tombstone's SET precedes the
+ * user-cache DEL on the writer's connection, so a fill this script accepts
+ * has landed before that DEL and is removed by it; a fill arriving after the
+ * tombstone is skipped with 0, and the request keeps its fresh database
+ * answer uncached. Guard and write share one EVAL: an EXISTS-then-SETEX pair
+ * could pass the guard, then lose the race to a change committing in between
+ * and republish the pre-change entry after the DEL.
+ */
+export const SET_API_KEY_USER_IF_NOT_USER_CHANGED = `
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+redis.call('SETEX', KEYS[1], ARGV[1], ARGV[2])
+return 1
+`
+
+/**
+ * Drops and reseeds a moved key's validation entry atomically. KEYS:
+ * [validation, organization blocked, revoked, legacy validation]; ARGV:
+ * [bare payload, ttl ms, folded account's user id]. The delete and the
+ * reseed must not be two round trips: a fill landing between them re-enters,
+ * and the reseed that follows either clobbers a fresh wrapped entry the fill
+ * just upgraded to, or — for a stale fill still carrying the folded account's
+ * owner — lands on an entry the next request then trusts. One EVAL makes the
+ * drop and the reseed atomic, and the owner fence decides between the two
+ * fills: an entry still owned by the folded account (the pre-move cache, or a
+ * stale fill that resolved the key from PostgreSQL before the move committed)
+ * is replaced, while an entry owned by the new account is a fresh resolve and
+ * outranks the reseed — the bare entry would only cost it another owner
+ * lookup. Guarded by the same organization-blocked and revocation tombstones
+ * the fill guard checks, and a blocked or revoked key's entry is dropped
+ * rather than reseeded. The unversioned legacy entry goes in the same EVAL:
+ * replicas on the previous release read that name, and the moved key must
+ * stop resolving to the folded account there too — they re-resolve the owner
+ * fresh from PostgreSQL, whose row now carries the new account. Returns 1
+ * when the bare entry landed, 0 when a tombstone dropped the entry instead,
+ * and 2 when the fence kept a fresh entry in place.
+ */
+export const RESEED_MOVED_KEY_VALIDATION = `
+if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('EXISTS', KEYS[3]) == 1 then
+  redis.call('DEL', KEYS[1], KEYS[4])
+  return 0
+end
+redis.call('DEL', KEYS[4])
+local existing = redis.call('GET', KEYS[1])
+if existing then
+  local ok, parsed = pcall(cjson.decode, existing)
+  if ok and type(parsed) == 'table' then
+    local owner = type(parsed.user) == 'table' and parsed.user.userId or parsed.userId
+    if owner ~= nil and owner ~= ARGV[3] then
+      return 2
+    end
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 return 1
 `
 

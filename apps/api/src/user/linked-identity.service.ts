@@ -11,7 +11,10 @@ import { DataSource, EntityManager, In } from 'typeorm'
 import {
   apiKeyOrganizationBlockedCacheKey,
   apiKeyRevokedCacheKey,
+  apiKeyUserChangedCacheKey,
   apiKeyValidationCacheKey,
+  apiKeyValidationCacheKeyLegacy,
+  RESEED_MOVED_KEY_VALIDATION,
 } from '../common/utils/api-key'
 import { ApiKey } from '../api-key/api-key.entity'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
@@ -23,41 +26,12 @@ import { User } from './user.entity'
 // short lifetime bounds how long the bare entry serves on its own.
 const MOVED_KEY_VALIDATION_TTL_MS = 60_000
 
-// The write one EVAL runs when adopt reseeds a moved key's validation entry,
-// replacing the separate delete-then-reseed pair. The delete and the reseed
-// must not be two round trips: a fill landing between them re-enters, and the
-// reseed that follows either clobbers a fresh wrapped entry the fill just
-// upgraded to, or — for a stale fill still carrying the folded account's
-// owner — lands on an entry the next request then trusts. One EVAL makes the
-// drop and the reseed atomic, and the owner fence decides between the two
-// fills: an entry still owned by the folded account (the pre-move cache, or a
-// stale fill that resolved the key from PostgreSQL before the move committed)
-// is replaced, while an entry owned by the new account is a fresh resolve and
-// outranks the reseed — the bare entry would only cost it another owner
-// lookup. Guarded by the same organization-blocked and revocation tombstones
-// the fill guard checks, and a blocked or revoked key's entry is dropped
-// rather than reseeded. KEYS: [validation, organization blocked, revoked];
-// ARGV: [bare payload, ttl ms, folded account's user id]. Returns 1 when the
-// bare entry landed, 0 when a tombstone dropped the entry instead, and 2 when
-// the fence kept a fresh entry in place.
-const RESEED_MOVED_KEY_VALIDATION = `
-if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('EXISTS', KEYS[3]) == 1 then
-  redis.call('DEL', KEYS[1])
-  return 0
-end
-local existing = redis.call('GET', KEYS[1])
-if existing then
-  local ok, parsed = pcall(cjson.decode, existing)
-  if ok and type(parsed) == 'table' then
-    local owner = type(parsed.user) == 'table' and parsed.user.userId or parsed.userId
-    if owner ~= nil and owner ~= ARGV[3] then
-      return 2
-    end
-  end
-end
-redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-return 1
-`
+// The tombstone stands in front of the reseed window: a fill still carrying
+// the folded account's owner read the entry or the key row before the move
+// committed, so it can only arrive while that request is in flight, and the
+// strategy's fill guard checks this marker and skips those fills. Keyed by
+// the folded account, so fills for the new account's owner are untouched.
+const SECONDARY_USER_CHANGED_TTL_MS = 60_000
 
 interface Membership {
   organizationId: string
@@ -127,6 +101,13 @@ export class LinkedIdentityService {
       const otherCacheKeys = organizations.map(({ id }) => analyticsConsentCacheKey('creator', id))
       return { memberships, movedKeys, otherCacheKeys }
     })
+    // The tombstone precedes the reseeds: issued first on this connection, so
+    // no reseed can be undone by an in-flight stale fill (see
+    // writeUserChangedTombstone). Only a move with keys has cache entries to
+    // fence.
+    if (moved.movedKeys.length > 0) {
+      this.writeUserChangedTombstone(secondaryUserId)
+    }
     await this.forgetCachedOwners(moved.movedKeys, moved.otherCacheKeys, secondaryUserId)
     await invalidateMembershipAccessCaches(
       this.redis,
@@ -135,6 +116,28 @@ export class LinkedIdentityService {
         { organizationId: membership.organizationId, userId: secondaryUserId },
       ]),
     )
+  }
+
+  /**
+   * Tombstones the folded account before the reseeds: issued first on this
+   * connection, so no reseed can be undone by an in-flight stale fill — the
+   * fill guard rejects any refill carrying the secondary as owner with 2,
+   * while fills resolving the key to its new owner carry the primary's id and
+   * pass. A moved key's bare reseeded entry carries no owner, so without the
+   * tombstone such a stale fill would upgrade it to a wrapped entry naming
+   * the folded account. Fire-and-forget — a lost tombstone only re-opens the
+   * race the reseed fence already narrows, and must not fail the move.
+   */
+  private writeUserChangedTombstone(secondaryUserId: string): void {
+    try {
+      this.redis
+        .set(apiKeyUserChangedCacheKey(secondaryUserId), '1', 'PX', SECONDARY_USER_CHANGED_TTL_MS)
+        .catch((error) => {
+          this.logger.warn(`Could not tombstone the account link for ${secondaryUserId}: ${error}`)
+        })
+    } catch (error) {
+      this.logger.warn(`Could not tombstone the account link for ${secondaryUserId}: ${error}`)
+    }
   }
 
   /**
@@ -148,7 +151,10 @@ export class LinkedIdentityService {
    * same EVAL that drops the entry, fenced on the entry's owner, so a fill
    * landing in between cannot leave either account's stale owner standing: a
    * stale fill is replaced by the bare entry, and a fresh fill (the owner
-   * resolved after the move) is kept over it. The bare entry answers the next
+   * resolved after the move) is kept over it. The same EVAL also drops the
+   * previous release's flat entry, whose payload still names the secondary —
+   * replicas on that release re-resolve the owner from PostgreSQL. The bare
+   * entry answers the next
    * authentication immediately while the owner is resolved fresh from the
    * database and the entry is upgraded to the wrapped format; without the
    * reseed, a request that read the key before the commit could refill the
@@ -174,16 +180,19 @@ export class LinkedIdentityService {
     try {
       const stored = await this.redis.eval(
         RESEED_MOVED_KEY_VALIDATION,
-        3,
+        4,
         apiKeyValidationCacheKey(apiKey.keyHash),
         apiKeyOrganizationBlockedCacheKey(apiKey.organizationId),
         apiKeyRevokedCacheKey(apiKey.keyHash),
+        apiKeyValidationCacheKeyLegacy(apiKey.keyHash),
         JSON.stringify(apiKey),
         MOVED_KEY_VALIDATION_TTL_MS,
         secondaryUserId,
       )
       if (stored === 2) {
-        this.logger.log(`Kept the fresh validation entry of moved key ${apiKey.keyHash}: a newer fill outranks the reseed`)
+        this.logger.log(
+          `Kept the fresh validation entry of moved key ${apiKey.keyHash}: a newer fill outranks the reseed`,
+        )
       } else if (stored !== 1) {
         this.logger.warn(`Skipped reseeding the moved key ${apiKey.keyHash}: its fill guard rejected the entry`)
       }
