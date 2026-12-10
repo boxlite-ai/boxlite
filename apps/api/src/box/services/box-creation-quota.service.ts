@@ -54,11 +54,18 @@ return {1, current}`
 // steady-state transition (e.g. STARTED -> ERROR) releases as before. A
 // skipped release of a genuinely dead Box self-corrects through the next
 // reconciliation pass, which reads the current PostgreSQL row.
+// RELEASE's rescue-keep skip answers this sentinel instead of 0 so the caller
+// can tell "a rescue owns the slot" apart from "nothing to delete". The
+// scalar values already in use across the scripts are -1/-2 (ownership/lease
+// losses) and the current count or size (>= 0), so -3 is free. Observability
+// only: release() logs it, and no caller branches on RELEASE's result.
+const RELEASE_RESCUE_KEEP = -3
+
 const RELEASE = `
 if ARGV[2] == '${BoxState.UNKNOWN}' or ARGV[2] == '${BoxState.CREATING}' or ARGV[2] == '${BoxState.STARTING}' then
   local value = redis.call('HGET', KEYS[2], ARGV[1])
   if value and string.sub(value, 1, 7) == 'active:' then
-    return 0
+    return ${RELEASE_RESCUE_KEEP}
   end
 end
 local removed = redis.call('HDEL', KEYS[2], ARGV[1])
@@ -496,7 +503,15 @@ export class BoxCreationQuotaService {
   // unconditionally — their reservation was never tracked active.
   private async release(organizationId: string, boxId: string, oldState?: BoxState): Promise<void> {
     const keys = this.keys(organizationId)
-    await this.evalBounded<number>(RELEASE, 2, keys.count, keys.boxes, boxId, oldState ?? '')
+    const released = await this.evalBounded<number>(RELEASE, 2, keys.count, keys.boxes, boxId, oldState ?? '')
+    if (released === RELEASE_RESCUE_KEEP) {
+      // The skip is the intended self-correcting behavior (the slot is live,
+      // reconciliation is the repair path), so it is only made observable: at
+      // debug level, a rescue-keep looks identical to a no-op release.
+      this.logger.debug(
+        `Skipped releasing the Redis quota slot of Box ${boxId} in ${organizationId}: a rescue owns its active entry`,
+      )
+    }
   }
 
   /** Bound a request-path eval with a deadline. A connected-but-silent Redis

@@ -432,6 +432,28 @@ describe('BoxCreationQuotaService', () => {
     expect(release?.[5]).toBe(BoxState.STARTING)
   })
 
+  // RELEASE's rescue-keep skip and a plain no-op release both change nothing,
+  // so without the sentinel an operator cannot tell a deliberately kept slot
+  // from a release that found nothing to delete. The sentinel surfaces as a
+  // debug log naming the box and organization.
+  it('logs the rescue-keep skip when the release eval reports it', async () => {
+    const { service, redis } = makeService()
+    redis.eval.mockResolvedValueOnce(-3).mockResolvedValueOnce(0)
+    const debug = jest.spyOn((service as any).logger, 'debug').mockImplementation(() => undefined)
+    const value = box()
+    value.state = BoxState.STARTING
+    const rescueKept = new BoxStateUpdatedEvent(value, BoxState.STARTING, BoxState.ERROR)
+
+    await service.handleBoxStateUpdated(rescueKept)
+    expect(debug).toHaveBeenCalledTimes(1)
+    expect(debug).toHaveBeenCalledWith(expect.stringContaining(value.id))
+    expect(debug).toHaveBeenCalledWith(expect.stringContaining(organizationId))
+
+    // A plain release (nothing to delete) is not logged.
+    await service.handleBoxStateUpdated(rescueKept)
+    expect(debug).toHaveBeenCalledTimes(1)
+  })
+
   // `signal ?? leaseSignal` dropped the lease's loss signal whenever a caller
   // deadline was supplied, so a renewal failure could not stop a repair that
   // was already running under the cron's or the create path's signal.
