@@ -142,7 +142,18 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     // Map job types to transitional states
     switch (job.type) {
       case JobType.CREATE_BOX:
-        return job.status === JobStatus.COMPLETED ? BoxState.STARTED : BoxState.CREATING
+        // COMPLETED means STARTED and a still-running create keeps its
+        // transitional CREATING. A terminal FAILED create reports the box
+        // row's own state: the failure verdict is already durable in the job
+        // row, so the row is the source of truth — ERROR once the guarded
+        // failure write landed, or its pre-failure transitional state in the
+        // window before it does. Reporting CREATING for a FAILED create parks
+        // the box in the start wait loop until the fifteen-minute activity
+        // timeout overwrites the runner's real failure reason with the
+        // generic timeout.
+        if (job.status === JobStatus.COMPLETED) return BoxState.STARTED
+        if (job.status === JobStatus.FAILED) return box.state
+        return BoxState.CREATING
       case JobType.START_BOX:
         return job.status === JobStatus.COMPLETED ? BoxState.STARTED : BoxState.STARTING
       case JobType.STOP_BOX:
