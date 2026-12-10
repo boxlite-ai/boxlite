@@ -427,12 +427,14 @@ fn prepare_rootfs<'a>(
                 .map_err(|e| format!("Failed to create bundle directory: {e}"))?;
 
             // BlockDeviceMount creates the mountpoint if needed.
-            BlockDeviceMount::mount(
+            // Container rootfs COW disks trade crash durability for lower write I/O.
+            BlockDeviceMount::mount_with_options(
                 Path::new(&disk.device),
                 shared_rootfs,
                 Filesystem::Ext4,
                 disk.need_format,
                 disk.need_resize,
+                true,
             )
             .map_err(|e| format!("Failed to mount rootfs disk: {}", e))?;
 
