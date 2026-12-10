@@ -2255,20 +2255,21 @@ describe('BoxService inbound defaults', () => {
     expect(update).not.toHaveBeenCalled()
   })
 
-  it('releases the reservation and reports a claim failure that does not prove a rollback', async () => {
+  it('releases the reservation when the claim failure left the admission uncommitted', async () => {
     // A lost CAS proves the claim transaction rolled back. Any other failure
-    // may be a connection lost after COMMIT, so the claim can have committed:
-    // the release then under-counts the organization until reconciliation
-    // re-adds the Box. That trade is reported so its real frequency shows up.
+    // may be a connection lost after COMMIT, so the error path confirms the
+    // admission first: one SELECT proves the row never became ADMITTED, and
+    // only then is the reservation released.
     const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
     const releaseExisting = jest.fn().mockResolvedValue(undefined)
     const lostAcknowledgement = Object.assign(new Error('connection terminated'), { name: 'ConnectionError' })
+    const findOne = jest.fn().mockResolvedValue(null)
     const update = jest.fn().mockRejectedValue(lostAcknowledgement)
     const logger = { warn: jest.fn() }
     const service = Object.create(BoxService.prototype) as BoxService
     Object.assign(service as any, {
       logger,
-      boxRepository: { update },
+      boxRepository: { update, findOne },
       boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
       eventEmitter: { emit: jest.fn() },
       toBoxDto: jest.fn((box) => box),
@@ -2290,10 +2291,96 @@ describe('BoxService inbound defaults', () => {
         },
       ),
     ).rejects.toBe(lostAcknowledgement)
+    expect(findOne).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'warm-box', organizationId: 'org-1', creationAdmission: 'admitted' },
+      }),
+    )
     expect(releaseExisting).toHaveBeenCalledWith('org-1', 'warm-box')
     expect(logger.warn).toHaveBeenCalledTimes(1)
     expect(logger.warn.mock.calls[0][0]).toContain('warm-box')
     expect(logger.warn.mock.calls[0][0]).toContain('ConnectionError: connection terminated')
+  })
+
+  it('keeps the reservation when the lost acknowledgement had already committed the admission', async () => {
+    // The claim committed its ADMITTED write but the acknowledgement was lost:
+    // releasing the reservation here would hand an admitted Box's slot to the
+    // next create (over-admitting by one until reconciliation repairs it).
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
+    const releaseExisting = jest.fn().mockResolvedValue(undefined)
+    const lostAcknowledgement = Object.assign(new Error('connection terminated'), { name: 'ConnectionError' })
+    const update = jest.fn().mockRejectedValue(lostAcknowledgement)
+    const findOne = jest.fn().mockResolvedValue({ id: 'warm-box' })
+    const logger = { warn: jest.fn() }
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      logger,
+      boxRepository: { update, findOne },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+      creationQuota: { enabled: true, reserveExisting: jest.fn().mockResolvedValue(undefined), releaseExisting },
+    })
+
+    await expect(
+      (service as any).assignWarmPoolBox(
+        warmPoolBox,
+        { name: 'assigned-box' },
+        { id: 'org-1' },
+        {},
+        {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            done: jest.fn(),
+          },
+        },
+      ),
+    ).rejects.toBe(lostAcknowledgement)
+    expect(releaseExisting).not.toHaveBeenCalled()
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    expect(logger.warn.mock.calls[0][0]).toContain('already committed')
+  })
+
+  it('keeps the reservation when the admission check itself fails', async () => {
+    // An unreadable row proves nothing about the claim's commit outcome: the
+    // conservative side keeps the slot (a rolled-back claim's stale
+    // reservation expires through the reservation grace; a released committed
+    // one over-admits).
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', cpu: 2, mem: 4, disk: 10 } as any
+    const releaseExisting = jest.fn().mockResolvedValue(undefined)
+    const lostAcknowledgement = Object.assign(new Error('connection terminated'), { name: 'ConnectionError' })
+    const update = jest.fn().mockRejectedValue(lostAcknowledgement)
+    const findOne = jest.fn().mockRejectedValue(new Error('connection refused'))
+    const logger = { warn: jest.fn() }
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      logger,
+      boxRepository: { update, findOne },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+      creationQuota: { enabled: true, reserveExisting: jest.fn().mockResolvedValue(undefined), releaseExisting },
+    })
+
+    await expect(
+      (service as any).assignWarmPoolBox(
+        warmPoolBox,
+        { name: 'assigned-box' },
+        { id: 'org-1' },
+        {},
+        {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            done: jest.fn(),
+          },
+        },
+      ),
+    ).rejects.toBe(lostAcknowledgement)
+    expect(releaseExisting).not.toHaveBeenCalled()
+    expect(logger.warn).toHaveBeenCalledTimes(2)
+    expect(logger.warn.mock.calls[1][0]).toContain('Keeping the quota reservation of warm-pool Box warm-box')
   })
 
   it('refuses a malformed pick before any quota reservation is made', async () => {

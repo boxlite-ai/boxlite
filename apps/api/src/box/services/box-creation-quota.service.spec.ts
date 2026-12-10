@@ -146,6 +146,104 @@ describe('BoxCreationQuotaService', () => {
     }
   })
 
+  /**
+   * A timed-out ACQUIRE may still have committed its reservation server-side:
+   * the deadline rejects the wait, not the script. The create it answered
+   * fails, its row never exists, and reconciliation deliberately leaves a
+   * fresh row-less reservation alone for the grace window — so near the limit
+   * the next create (a fresh box id reserving a second slot) falsely 429s.
+   * The fire-and-forget conditional release clears the slot only while it
+   * still stores this attempt's own token value.
+   */
+  it('releases only its own reservation after an acquire timeout whose eval committed server-side', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis } = makeService()
+      const hash = new Map<string, string>()
+      let count = 0
+      let storedValue = ''
+      redis.eval.mockImplementation(async (script: string, _numKeys: number, ...args: string[]) => {
+        const source = String(script)
+        if (source.includes("'HSET'") && source.includes("'INCR'")) {
+          // ACQUIRE committed server-side but its reply never comes back.
+          hash.set(args[4], `reserved:${args[5]}:${args[6]}`)
+          storedValue = `reserved:${args[5]}:${args[6]}`
+          count += 1
+          return new Promise(() => undefined)
+        }
+        if (source.includes("'HGET'") && source.includes('~= ARGV[2]')) {
+          if (hash.get(args[2]) !== args[3]) return 0
+          hash.delete(args[2])
+          count -= 1
+          return count
+        }
+        return 0
+      })
+      const persist = jest.fn()
+
+      const running = service.run(organizationId, 'box-1', 10, persist)
+      const assertion = expect(running).rejects.toMatchObject({
+        message: 'Box creation quota is not responding',
+        retryAfterSeconds: 5,
+      })
+      await jest.advanceTimersByTimeAsync(1_000)
+      await assertion
+      await Promise.resolve()
+
+      const release = redis.eval.mock.calls.find(([script]) => String(script).includes("'HGET'"))
+      expect(release).toBeDefined()
+      expect(release![4]).toBe('box-1')
+      // The conditional release targets exactly the value this attempt's
+      // ACQUIRE stored — never a bare box id.
+      expect(release![5]).toBe(storedValue)
+      expect(hash.has('box-1')).toBe(false)
+      expect(count).toBe(0)
+      expect(persist).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('keeps a newer attempt reservation when the stale conditional release does not match its token', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis } = makeService()
+      const hash = new Map<string, string>()
+      let count = 0
+      redis.eval.mockImplementation(async (script: string, _numKeys: number, ...args: string[]) => {
+        const source = String(script)
+        if (source.includes("'HSET'") && source.includes("'INCR'")) {
+          hash.set(args[4], `reserved:${args[5]}:${args[6]}`)
+          count += 1
+          return new Promise(() => undefined)
+        }
+        if (source.includes("'HGET'") && source.includes('~= ARGV[2]')) {
+          if (hash.get(args[2]) !== args[3]) return 0
+          hash.delete(args[2])
+          count -= 1
+          return count
+        }
+        return 0
+      })
+
+      const running = service.run(organizationId, 'box-1', 10, jest.fn())
+      const assertion = expect(running).rejects.toMatchObject({
+        message: 'Box creation quota is not responding',
+        retryAfterSeconds: 5,
+      })
+      // A newer attempt re-reserved the same box id before the stale release
+      // lands: the conditional release must not clear that entry.
+      hash.set('box-1', 'reserved:999:newer-attempt-token')
+      await jest.advanceTimersByTimeAsync(1_000)
+      await assertion
+
+      expect(hash.get('box-1')).toBe('reserved:999:newer-attempt-token')
+      expect(count).toBe(1)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('keeps the committed write alive when a silent Redis stalls the tracking eval', async () => {
     jest.useFakeTimers()
     try {

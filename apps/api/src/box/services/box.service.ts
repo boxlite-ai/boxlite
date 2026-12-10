@@ -761,27 +761,41 @@ export class BoxService {
             }),
           )
     } catch (error) {
-      // The reservation in our quota hash is still exclusively ours: a
-      // same-organization concurrent claim conflicts at reserveExisting before
-      // any row claim, and a different organization's winner reserves in its
-      // own hash — leaving the reservation behind would 429 real creates.
-      //
-      // A lost CAS proves the claim transaction rolled back. Any other
-      // failure does not: a connection lost after COMMIT was sent leaves the
-      // outcome unknown, and a claim that did commit is then under-counted by
-      // one slot until the next per-minute reconciliation re-adds the Box from
-      // PostgreSQL. That is the chosen trade: keeping the reservation would
-      // hold the slot for the five-minute reservation grace whenever the claim
-      // did roll back, refusing this organization's creates for that long.
       if (reservedLimit !== undefined) {
-        if (!(error instanceof BoxConflictError)) {
-          this.logger.warn(
-            `Releasing the quota reservation of warm-pool Box ${warmPoolBox.id} after a claim failure that does not prove a rollback; reconciliation corrects the count if the claim committed: ${
-              error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-            }`,
-          )
+        // The reservation in our quota hash is still exclusively ours: a
+        // same-organization concurrent claim conflicts at reserveExisting before
+        // any row claim, and a different organization's winner reserves in its
+        // own hash — leaving the reservation behind would 429 real creates.
+        //
+        // A lost CAS proves the claim transaction rolled back, so its
+        // reservation is released without a further check. Any other failure
+        // does not prove a rollback: a connection lost after COMMIT was sent
+        // leaves the outcome unknown, and releasing then would hand an already
+        // admitted Box's slot to the next create (over-admitting by one until
+        // reconciliation re-adds the Box). This error path therefore confirms
+        // the admission first — one indexed SELECT — and releases only a
+        // reservation whose admission provably never committed. When the
+        // confirmation itself fails, the slot stays: a rolled-back claim's
+        // stale reservation expires through the reservation grace, the same
+        // window a keep already costs.
+        if (error instanceof BoxConflictError) {
+          await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
+        } else {
+          const committed = await this.claimAdmissionCommitted(warmPoolBox.id, organization.id)
+          const outcome = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+          if (committed === false) {
+            this.logger.warn(
+              `Releasing the quota reservation of warm-pool Box ${warmPoolBox.id} after a claim failure that left the admission uncommitted: ${outcome}`,
+            )
+            await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
+          } else {
+            this.logger.warn(
+              `Keeping the quota reservation of warm-pool Box ${warmPoolBox.id} after a claim failure whose admission had ${
+                committed === true ? 'already committed' : 'not been provably left uncommitted'
+              }: ${outcome}`,
+            )
+          }
         }
-        await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
       }
       throw error
     }
@@ -806,6 +820,29 @@ export class BoxService {
     )
     if (updatedBox.state === BoxState.STARTED) onStarted?.()
     return this.toBoxDto(updatedBox, { lastActivityAt: updatedBox.updatedAt, preparingImage: false })
+  }
+
+  /** Error-path-only admission check for a claim whose acknowledgement was
+   * lost: the committed row itself says whether the claim's ADMITTED write
+   * landed. Null when the check fails — the caller then keeps the slot, the
+   * conservative side of the trade, since a kept stale reservation expires
+   * through the reservation grace while a released committed one
+   * over-admits. */
+  private async claimAdmissionCommitted(boxId: string, organizationId: string): Promise<boolean | null> {
+    try {
+      const box = await this.boxRepository.findOne({
+        where: { id: boxId, organizationId, creationAdmission: BoxCreationAdmission.ADMITTED },
+        select: { id: true },
+      })
+      return box !== null
+    } catch (error) {
+      this.logger.warn(
+        `Failed to check the committed admission of warm-pool Box ${boxId} after its claim failure: ${
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        }`,
+      )
+      return null
+    }
   }
 
   /** Tenant-facing reads and mutations must never reach a Box that has not

@@ -50,6 +50,22 @@ if removed == 1 and redis.call('EXISTS', KEYS[1]) == 1 then
 end
 return 0`
 
+// A timed-out ACQUIRE may still have committed its reservation server-side
+// (the deadline rejects the wait, not the script), while the create it
+// answered fails and never persists a row. Reconciliation deliberately leaves
+// a fresh row-less reservation alone for the grace window, so the next create
+// — a fresh box id reserving a second slot — can falsely 429 near the limit.
+// This eval clears the slot only while the hash still stores this attempt's
+// own reserved:<ts>:<token> value: a converted or re-reserved entry belongs
+// to a newer owner and must stay.
+const RELEASE_OWNED_RESERVATION = `
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('HDEL', KEYS[2], ARGV[1])
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  return redis.call('DECR', KEYS[1])
+end
+return 0`
+
 const RELEASE_OBSERVED = `
 if ARGV[2] ~= '' and redis.call('GET', KEYS[3]) ~= ARGV[2] then return -2 end
 if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[3] then return 0 end
@@ -356,6 +372,8 @@ export class BoxCreationQuotaService {
 
   private async acquire(organizationId: string, boxId: string, limit: number): Promise<AdmissionResult> {
     const keys = this.keys(organizationId)
+    const reservedAt = String(Date.now())
+    const token = randomUUID()
     try {
       return (await this.evalBounded<AdmissionResult>(
         ACQUIRE,
@@ -365,16 +383,43 @@ export class BoxCreationQuotaService {
         keys.ready,
         String(limit),
         boxId,
-        String(Date.now()),
-        randomUUID(),
+        reservedAt,
+        token,
       )) as AdmissionResult
     } catch (error) {
       // A deadline failure already answers the caller with the unavailable
-      // error and must keep its "not responding" message.
-      if (error instanceof BoxCreationAdmissionUnavailableError) throw error
+      // error and must keep its "not responding" message. The eval itself may
+      // have committed the reservation server-side, so a fire-and-forget
+      // conditional release repairs the slot without blocking the error.
+      if (error instanceof BoxCreationAdmissionUnavailableError) {
+        this.releaseTimedOutReservation(organizationId, boxId, reservedAt, token)
+        throw error
+      }
       this.logger.warn(`Redis box quota is unavailable for ${organizationId}: ${this.errorMessage(error)}`)
       throw new BoxCreationAdmissionUnavailableError('Redis box quota is unavailable', 5)
     }
+  }
+
+  /** Release the reservation a timed-out ACQUIRE may have committed
+   * server-side. Only an entry still storing this attempt's own
+   * reserved:<ts>:<token> value is cleared, so a newer attempt's reservation
+   * (or an entry another writer converted) is never released. The eval is
+   * bounded like the acquire it repairs: a still-silent Redis rejects after
+   * the deadline, marks the organization dirty, and reconciliation stays the
+   * repair path. */
+  private releaseTimedOutReservation(organizationId: string, boxId: string, reservedAt: string, token: string): void {
+    const keys = this.keys(organizationId)
+    void this.evalBounded<number>(
+      RELEASE_OWNED_RESERVATION,
+      2,
+      keys.count,
+      keys.boxes,
+      boxId,
+      `reserved:${reservedAt}:${token}`,
+    ).catch((error) => {
+      this.dirtyOrganizations.add(organizationId)
+      this.logger.warn(`Failed to release the timed-out reservation of Box ${boxId}: ${this.errorMessage(error)}`)
+    })
   }
 
   private async release(organizationId: string, boxId: string): Promise<void> {
