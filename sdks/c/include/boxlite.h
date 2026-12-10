@@ -63,6 +63,8 @@ typedef enum BoxliteErrorCode {
   // Interactive execution session was reaped server-side after disconnect.
   // Reattach is no longer possible — start a new exec.
   SessionReaped = 21,
+  // Hosted organization balance is insufficient for the operation.
+  InsufficientBalance = 22,
 } BoxliteErrorCode;
 
 // Network mode exposed by [`CNetworkInfo`].
@@ -1777,6 +1779,33 @@ enum BoxliteErrorCode boxlite_box_mount_add(CBoxHandle *handle,
                                             void *user_data,
                                             CBoxliteError *out_error);
 
+// Deliver a local managed volume, selected by id or name, to a Box. The
+// callback receives JSON with source (empty), target, read_only, state,
+// managed_volume (the volume id), and sub_path (when the mount delivers one
+// directory of the volume). A running Box reports `mounted`; a stopped one
+// saves the mount and reports `configured` for its next start. The Box is
+// never started.
+//
+// `sub_path` selects an existing directory inside the volume; NULL delivers
+// the whole volume. `managed_volume` and `target` are required; the input
+// strings are copied before returning.
+//
+// # Safety
+//
+// `handle` must be NULL or a handle this runtime issued and has not yet
+// freed. Every non-NULL string must point to readable, NUL-terminated storage
+// for the call; it is copied before the function returns. `cb` must be NULL
+// or a valid function of this signature. `user_data` is passed to `cb` and
+// must stay valid until then. A non-NULL `out_error` must be writable.
+enum BoxliteErrorCode boxlite_box_mount_add_managed_volume(CBoxHandle *handle,
+                                                           const char *managed_volume,
+                                                           const char *sub_path,
+                                                           const char *target,
+                                                           bool read_only,
+                                                           CBoxMountCb cb,
+                                                           void *user_data,
+                                                           CBoxliteError *out_error);
+
 // Lazily detach the mount at target, or discard one a stopped Box saved as
 // `configured`. On success the callback receives JSON null. The Box is never
 // started.
@@ -1787,13 +1816,18 @@ enum BoxliteErrorCode boxlite_box_mount_remove(CBoxHandle *handle,
                                                CBoxliteError *out_error);
 
 // Read the mounts of the Box as a JSON array, including any saved as
-// `configured` for its next start. The Box is never started.
+// `configured` for its next start. Each entry has source, target, read_only
+// and state. Volume entries have an empty source and managed_volume (id),
+// plus sub_path for a mount that delivers one directory of the volume.
+// The Box is never started.
 enum BoxliteErrorCode boxlite_box_mount_list(CBoxHandle *handle,
                                              CBoxMountCb cb,
                                              void *user_data,
                                              CBoxliteError *out_error);
 
 // Read the mount at target as JSON. An absent target returns JSON null.
+// Fields match list entries: source, target, read_only, state, and for
+// volumes an empty source, managed_volume (id), and optional sub_path.
 enum BoxliteErrorCode boxlite_box_mount_get(CBoxHandle *handle,
                                             const char *target,
                                             CBoxMountCb cb,

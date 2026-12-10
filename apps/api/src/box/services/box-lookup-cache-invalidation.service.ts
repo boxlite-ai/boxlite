@@ -4,51 +4,128 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Injectable, Logger } from '@nestjs/common'
+import { Redis } from 'ioredis'
 import { DataSource } from 'typeorm'
 import {
+  BOX_LOOKUP_CACHE_TTL_MS,
+  SNAPSHOT_WATERMARK_TTL_MS,
   boxLookupCacheKeyByAuthToken,
   boxLookupCacheKeyById,
   boxLookupCacheKeyByName,
   boxOrgIdCacheKeyById,
   boxOrgIdCacheKeyByName,
 } from '../utils/box-lookup-cache.util'
+import { Box } from '../entities/box.entity'
+import { BoxState } from '../enums/box-state.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
 
-type InvalidateBoxLookupCacheArgs =
-  | {
-      id: string
-      organizationId: string
-      name: string
-      previousOrganizationId?: string | null
-      previousName?: string | null
-    }
-  | {
-      authToken: string
-    }
+export type ExecAdmissionSnapshot = Pick<
+  Box,
+  'id' | 'organizationId' | 'name' | 'runnerId' | 'state' | 'desiredState' | 'pending' | 'autoResume' | 'autoStop'
+> & { updatedAt: number }
+
+type InvalidateBoxLookupCacheArgs = Omit<ExecAdmissionSnapshot, 'updatedAt'> & {
+  updatedAt: Date
+  previousOrganizationId?: string | null
+  previousName?: string | null
+}
+
+// Optimistic create→exec cache. Committed writes replace the projection and
+// carry the strictly-increasing DB-side `updatedAt` (see
+// box-monotonic-updated-at.ts), so a strictly older projection is an
+// out-of-order write-through in every direction — including a not-ready one,
+// which must not lower the stored watermark and reopen the door for a stale
+// ready write. Equal timestamps (clock artifacts from rows written before the
+// monotonic stamp) conservatively keep the non-ready projection.
+//
+// The ordering fence outlives the projection: KEYS[2] holds the last accepted
+// timestamp for an hour, while the projection (KEYS[1]) expires after the
+// admission TTL. When the projection is gone (TTL expiry or fail-closed DEL),
+// the watermark still rejects delayed stale write-throughs; while it exists,
+// its stamp always equals the stored projection's (both keys are written in
+// the same atomic script), so the cheap path compares against the projection
+// directly and never reads KEYS[2].
+const WRITE_EXEC_SNAPSHOT = `
+local incoming = cjson.decode(ARGV[1])
+local current = redis.call('GET', KEYS[1])
+local fence = nil
+if current then
+  local ok, existing = pcall(cjson.decode, current)
+  if ok and type(existing.updatedAt) == 'number' then
+    if existing.updatedAt > incoming.updatedAt then return 0 end
+    if existing.updatedAt == incoming.updatedAt then
+      local existingReady = existing.state == 'started' and existing.desiredState == 'started' and existing.pending == false
+      local incomingReady = incoming.state == 'started' and incoming.desiredState == 'started' and incoming.pending == false
+      if not existingReady and incomingReady then return 0 end
+    end
+  else
+    -- Unparseable snapshot: fall back to the watermark as the fence.
+    fence = tonumber(redis.call('GET', KEYS[2]))
+  end
+else
+  -- Projection expired or fail-closed-deleted: the watermark outlives it.
+  fence = tonumber(redis.call('GET', KEYS[2]))
+end
+if fence and fence > incoming.updatedAt then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+redis.call('SET', KEYS[2], tostring(incoming.updatedAt), 'PX', ARGV[3])
+return 1
+`
 
 @Injectable()
 export class BoxLookupCacheInvalidationService {
   private readonly logger = new Logger(BoxLookupCacheInvalidationService.name)
 
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    @InjectRedis() private readonly redis: Redis,
+  ) {}
 
-  invalidate(args: InvalidateBoxLookupCacheArgs): void {
+  async getStartedExecSnapshot(boxId: string, organizationId: string): Promise<ExecAdmissionSnapshot | null> {
+    try {
+      const cached = await this.redis.get(`box:exec-snapshot:v1:${boxId}`)
+      if (!cached) return null
+      const snapshot = JSON.parse(cached) as ExecAdmissionSnapshot
+      if (
+        snapshot.id !== boxId ||
+        snapshot.organizationId !== organizationId ||
+        typeof snapshot.name !== 'string' ||
+        typeof snapshot.runnerId !== 'string' ||
+        !snapshot.runnerId ||
+        snapshot.state !== BoxState.STARTED ||
+        snapshot.desiredState !== BoxDesiredState.STARTED ||
+        snapshot.pending !== false ||
+        typeof snapshot.autoResume !== 'boolean' ||
+        typeof snapshot.autoStop !== 'number' ||
+        !Number.isFinite(snapshot.updatedAt)
+      ) {
+        return null
+      }
+      return snapshot
+    } catch {
+      return null
+    }
+  }
+
+  invalidateAuthToken(authToken: string): void {
     const cache = this.dataSource.queryResultCache
-    if (!cache) {
-      return
-    }
+    if (!cache) return
 
-    if ('authToken' in args) {
-      cache
-        .remove([boxLookupCacheKeyByAuthToken({ authToken: args.authToken })])
-        .then(() => this.logger.debug(`Invalidated box lookup cache for authToken ${args.authToken}`))
-        .catch((error) =>
-          this.logger.warn(
-            `Failed to invalidate box lookup cache for authToken ${args.authToken}: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        )
-      return
-    }
+    cache
+      .remove([boxLookupCacheKeyByAuthToken({ authToken })])
+      .then(() => this.logger.debug(`Invalidated box lookup cache for authToken ${authToken}`))
+      .catch((error) =>
+        this.logger.warn(
+          `Failed to invalidate box lookup cache for authToken ${authToken}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+  }
+
+  async invalidate(args: InvalidateBoxLookupCacheArgs): Promise<void> {
+    const cache = this.dataSource.queryResultCache
+    if (!cache) return
 
     const organizationIds = Array.from(
       new Set(
@@ -83,11 +160,52 @@ export class BoxLookupCacheInvalidationService {
       }
     }
 
-    if (cacheIds.length === 0) {
-      return
+    if (cacheIds.length === 0) return
+
+    try {
+      const snapshot: ExecAdmissionSnapshot = {
+        id: args.id,
+        organizationId: args.organizationId,
+        name: args.name,
+        runnerId: args.runnerId,
+        state: args.state,
+        desiredState: args.desiredState,
+        pending: args.pending,
+        autoResume: args.autoResume,
+        autoStop: args.autoStop,
+        updatedAt: args.updatedAt.getTime(),
+      }
+      const pipeline = this.redis.pipeline()
+      pipeline.eval(
+        WRITE_EXEC_SNAPSHOT,
+        2,
+        `box:exec-snapshot:v1:${args.id}`,
+        `box:exec-snapshot-wm:v1:${args.id}`,
+        JSON.stringify(snapshot),
+        BOX_LOOKUP_CACHE_TTL_MS,
+        SNAPSHOT_WATERMARK_TTL_MS,
+      )
+      const results = await pipeline.exec()
+      for (const [error] of results ?? []) {
+        if (error) throw error
+      }
+    } catch (error) {
+      // The watermark key is intentionally preserved here: it is the ordering
+      // fence that outlives the projection, and deleting it would let a
+      // delayed stale write-through pass unchecked.
+      await this.redis
+        .del(`box:exec-snapshot:v1:${args.id}`)
+        .catch((delError) =>
+          this.logger.warn(
+            `Fallback DEL of exec admission snapshot for ${args.id} failed: ${delError instanceof Error ? delError.message : String(delError)}`,
+          ),
+        )
+      this.logger.warn(
+        `Failed to write through exec admission snapshot for ${args.id}: ${error instanceof Error ? error.message : String(error)}`,
+      )
     }
 
-    cache
+    return cache
       .remove(cacheIds)
       .then(() => this.logger.debug(`Invalidated box lookup cache for ${args.id}`))
       .catch((error) =>

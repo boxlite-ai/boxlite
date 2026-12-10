@@ -15,11 +15,13 @@ import {
 } from '@boxlite-ai/ci-listener'
 import { subscribeBusinessEvents } from '../common/utils/business-event.util'
 import { CiNativeState } from './ci-native-state'
+import { billingAdmission } from '../box/services/billing-admission'
 import { CiNativeHost } from './ci-native-host'
 import { CiListenerService } from './ci-listener.service'
 import { CiSettingsService } from './ci-settings.service'
 import { AddCiListenerState1793700000000 } from '../migrations/pre-deploy/1793700000000-add-ci-listener-state-migration'
 const integration = process.env.DB_HOST ? describe : describe.skip
+if (process.env.CI_TEST_ISOLATED_SCHEMA === '1') jest.setTimeout(60_000)
 integration('CI native host (Postgres binding and shared inbox)', () => {
   const schema = 'ci_native_host_' + randomUUID().replaceAll('-', ''),
     org = randomUUID(),
@@ -40,7 +42,10 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
     hint: { installationId: 10, accountId: 20, repositoryId: 30, job: { id: 50, runId: 40 } },
   })
   beforeAll(async () => {
-    if (!['localhost', '127.0.0.1', '::1'].includes(process.env.DB_HOST!))
+    if (
+      !['localhost', '127.0.0.1', '::1'].includes(process.env.DB_HOST!) &&
+      process.env.CI_TEST_ISOLATED_SCHEMA !== '1'
+    )
       throw Error(`Disposable local PostgreSQL required: DB_HOST=${process.env.DB_HOST}`)
     db = await new DataSource({
       type: 'postgres',
@@ -49,7 +54,9 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
-      extra: { options: `-c search_path=${schema},public` },
+      schema,
+      installExtensions: false,
+      extra: { options: `-c search_path=${schema}` },
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}";
       CREATE TABLE ci_installation_binding(id uuid PRIMARY KEY,generation bigint,github_host text,
@@ -598,6 +605,33 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
       stop()
     }
   })
+  it('records a negative owner job refusal without scheduling its redelivery after a top-up', async () => {
+    const event = notification()
+    billingAdmission.replace([org])
+    try {
+      expect(await host.accept(event)).toBe('stored')
+      expect(await host.accept(event)).toBe('duplicate')
+      const [fact] = await store.state.read(['job-fact/10/50'])
+      expect(fact.payload).toMatchObject({
+        status: 'queued',
+        rejection: {
+          code: 'insufficient_balance',
+          message: 'Insufficient balance. Top up your organization to continue.',
+        },
+      })
+      expect(await store.state.read(['notice/10/50'])).toEqual([])
+      billingAdmission.replace([])
+      expect(await host.accept(notification())).toBe('stored')
+      expect(await store.state.read(['notice/10/50'])).toEqual([])
+      const another = notification()
+      another.hint.job!.id = 51
+      expect(await host.accept(another)).toBe('stored')
+      expect(await store.state.read(['notice/10/51'])).toHaveLength(1)
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
+
   it('rejects a conflicting event body without replacing the original receipt', async () => {
     const event = notification()
     await host.accept(event)

@@ -14,6 +14,7 @@ import { AuditLogSubscriber } from './subscribers/audit-log.subscriber'
 import { BoxliteProxyController } from '../boxlite-rest/boxlite-proxy.controller'
 import { RunnerProxyAgents } from '../boxlite-rest/runner-proxy-agents'
 import { BoxService } from '../box/services/box.service'
+import { OrganizationService } from '../organization/services/organization.service'
 import { RunnerService } from '../box/services/runner.service'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { TunnelService } from '../box/services/tunnel.service'
@@ -138,6 +139,7 @@ databaseSuite.each([
           {
             provide: BoxService,
             useValue: {
+              findStartedExecAdmissionById: async () => null,
               findOneByIdOrName: async () => ({
                 id: 'box-id',
                 runnerId: 'runner',
@@ -156,6 +158,7 @@ databaseSuite.each([
           { provide: BoxAutoResumeService, useValue: {} },
           { provide: TunnelService, useValue: {} },
           { provide: RunnerProxyAgents, useValue: proxyAgents },
+          { provide: OrganizationService, useValue: { assertOrganizationIsNotSuspended: jest.fn() } },
         ],
       })
         .overrideGuard(CombinedAuthGuard)

@@ -199,16 +199,26 @@ BOXLITE_EXPERIMENTAL=native-vmm boxlite serve
 | GET | `/mounts/by-target?target=...` | `200` with details or `null` |
 | DELETE | `/mounts/by-target?target=...` | `204`; an absent target is `404` |
 
-POST accepts `source`, `target`, and optional `read_only` (default `false`); for example,
-`{"source":"/srv/projects/demo","target":"/workspace","read_only":true}`.
+POST takes `target` with exactly one source: a host directory in `source`, for example
+`{"source":"/srv/projects/demo","target":"/workspace","read_only":true}`, or a managed volume
+of the server's local runtime in `managed_volume`, by id or name, for example
+`{"target":"/data","managed_volume":"my-data"}`. A volume request may add `sub_path` to
+mount one existing directory of the volume, for example
+`{"target":"/work","managed_volume":"my-data","sub_path":"team/backend"}`. `read_only` is optional (default `false`).
+Details and listings name a volume by its id in `managed_volume` and carry its `sub_path` when
+one was given, whether the box was created with it or it was added later. Both sources, neither,
+`sub_path` with `source`, an empty or malformed `sub_path`, or
+a malformed volume id or name return `400`; a well-formed volume, or a `sub_path` directory,
+that does not exist returns `404`.
 All routes use the server's authentication and browser guard, never start a box, and
 answer `unsupported` until the feature is enabled. `GET /v1/config` then advertises
 `runtime_mounts_enabled`. A missing box returns `404`; a malformed body or target
 returns `400`. Mount states and lazy removal follow the [CLI contract](../../../../../docs/reference/cli/README.md#boxlite-mount).
 
-The server passes the supplied host path to `MountHandle`, so callers must be trusted to
-choose host directories readable by the server process. Saved declarations reopen their
-source on each start; a missing source reports its container target. A cancelled wait does
+The server passes the supplied host path or volume to `MountHandle`, so callers must be
+trusted to choose host directories readable by the server process and to name its local
+volumes. Saved declarations reopen their source on each start; a missing host directory
+reports its container target, and a missing volume reports the volume. A cancelled wait does
 not undo an accepted change.
 
 ### Guest SSH

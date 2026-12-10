@@ -101,16 +101,20 @@ describe('runner proxy telemetry', () => {
     }
     let releaseBox!: (value: typeof box) => void
     let rejectBox!: (error: unknown) => void
+    // Construct the pending lookup up front so releaseBox exists regardless of
+    // how many await boundaries precede the findOneByIdOrName call.
+    const pendingLookup =
+      disconnectBeforeLookup || deferLookup
+        ? new Promise<typeof box>((resolve, reject) => {
+            releaseBox = resolve
+            rejectBox = reject
+          })
+        : undefined
     const boxService = {
+      findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       findOneByIdOrName:
         disconnectBeforeLookup || deferLookup
-          ? jest.fn(
-              () =>
-                new Promise((resolve, reject) => {
-                  releaseBox = resolve
-                  rejectBox = reject
-                }),
-            )
+          ? jest.fn(() => pendingLookup)
           : jest.fn().mockResolvedValue(box),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
     }
@@ -120,6 +124,7 @@ describe('runner proxy telemetry', () => {
       { ensureReady: jest.fn() } as any,
       {} as any,
       { forTarget: () => ({}), forTransfer: () => ({}) } as never,
+      { assertOrganizationIsNotSuspended: () => undefined } as never,
     )
     const req = {
       method: 'POST',

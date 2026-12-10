@@ -2,6 +2,8 @@
 import { ExecutionScope, object, positive } from './execution/model'
 import { StateCorrupt, StateRecord } from './state/database'
 import { JobNotice } from './jobs'
+import { JobRejection, jobObservationChanges } from './job-observation'
+import { ExecutionLease, ListenerState } from './state/store'
 
 export interface PendingJob {
   record: StateRecord
@@ -32,6 +34,41 @@ export function pendingJob(record: StateRecord): PendingJob {
 }
 export function repositories(scope: ExecutionScope): number[] {
   return scope.runners.kind === 'repository' ? [scope.runners.repository.id] : [...scope.runners.repositories]
+}
+/** Consume the notice and record its terminal admission result under the same repository lock as ingress and scans. */
+export async function rejectQueuedJob(
+  state: ListenerState,
+  lease: ExecutionLease,
+  row: StateRecord,
+  rejection: JobRejection,
+) {
+  const { installation, account, notice } = pendingJob(row)
+  if (
+    !object(row.payload) ||
+    !Array.isArray(row.payload.labels) ||
+    !row.payload.labels.every((label): label is string => typeof label === 'string')
+  )
+    throw new StateCorrupt()
+  const labels = row.payload.labels
+  const hint = {
+    installationId: installation,
+    accountId: account,
+    repositoryId: notice.repository,
+    job: { id: notice.job, runId: notice.run },
+  }
+  await state.ingress(
+    `${installation}/${notice.repository}`,
+    async (tx) => {
+      const rows = await tx.read([row.key, `job-fact/${installation}/${notice.job}`])
+      if (!rows.some((current) => current.key === row.key && current.version === row.version)) return
+      const fact = rows.find((current) => current.key !== row.key)
+      await tx.write([
+        ...jobObservationChanges(fact, hint, { status: 'queued', labels, runner: null }, rejection),
+        { key: row.key, expected: row.version },
+      ])
+    },
+    lease,
+  )
 }
 export function matches(scope: ExecutionScope, job: PendingJob): boolean {
   return (
