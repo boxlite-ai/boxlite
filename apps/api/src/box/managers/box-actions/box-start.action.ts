@@ -92,9 +92,16 @@ export class BoxStartAction extends BoxAction {
       Object.assign(box, live.box)
       if (
         live.checkpointState?.activeJobId ||
+        // The sync loop dispatches on the live desired state; this fallback
+        // re-enters the start path before it can, so a delayed BoxCreatedEvent
+        // must not pull a Box whose desired state already moved away from
+        // STARTED (say, to DESTROYED) back up.
+        box.desiredState !== BoxDesiredState.STARTED ||
         String(box.state) === String(box.desiredState) ||
         [BoxState.DESTROYED, BoxState.RESIZING].includes(box.state) ||
-        (box.state === BoxState.ERROR && box.desiredState !== BoxDesiredState.DESTROYED)
+        // With the STARTED guard above, the old desired-state exception is
+        // unreachable: an ERROR row is condemned here as before.
+        box.state === BoxState.ERROR
       ) {
         return DONT_SYNC_AGAIN
       }
