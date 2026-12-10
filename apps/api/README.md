@@ -808,7 +808,7 @@ full cycle covers the pool and any connection rebuilt along the way. A ping gets
 answer, and a connection that misses it has its socket destroyed before it is handed back as broken,
 to be replaced by a later tick. The batch is skipped while requests are queued for a connection, and a
 drain under way is returned untouched once a request queues or the shutdown starts. A
-fill opens five connections at a time and holds what it opened until it ends; pg-pool hands out an
+fill opens five connections at a time and hands each one back as soon as its proof answers; pg-pool hands out an
 idle client before it opens one, so the fill checks the idle connections out only while the new ones
 are started and returns them without a query. It steps aside while requests are queued — between
 rounds, and during the checkout drain, where it hands back what it borrowed — stops at the first

@@ -205,22 +205,36 @@ describe('DatabasePoolWarmup', () => {
     expect(clearIntervalSpy).toHaveBeenCalledWith(timer)
   })
 
-  it('fills the pool to its ceiling in rounds before it releases anything', async () => {
+  it('fills the pool to its ceiling in rounds', async () => {
     const pool = fakePool(12)
     const { warmup } = build(pool)
 
     await warmup.warmAtBoot()
 
-    expect(pool.connect).toHaveBeenCalledTimes(12)
+    // Twelve connections were created, each proven once and handed back, and
+    // the second round started only after the first round of five answered.
     expect(pool.totalCount).toBe(12)
     expect(pool.idleCount).toBe(12)
     for (const client of pool.clients) {
       expect(client.query).toHaveBeenCalledWith({ text: 'SELECT 1', query_timeout: 2_000 })
       expect(client.release).toHaveBeenCalledWith()
     }
-    // The sixth connection opens only once the first round of five has answered.
     expect(pool.connect.mock.invocationCallOrder[5]).toBeGreaterThan(pool.clients[4].query.mock.invocationCallOrder[0])
     expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('releases proven connections while a later open is still pending', async () => {
+    const pool = fakePool(4)
+    pool.state.stallAfter = 3
+    const { warmup } = build(pool)
+
+    void warmup.tick()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    // Three connections are proven and borrowable while the fourth is still
+    // connecting.
+    expect(pool.idleCount).toBe(3)
+    expect(queriesOf(pool)).toEqual([1, 1, 1])
   })
 
   it('stops at a refused connection and reports how many it lost', async () => {

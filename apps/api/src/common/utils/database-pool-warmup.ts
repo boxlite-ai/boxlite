@@ -169,41 +169,28 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
   }
 
   /**
-   * Opens connections until the pool holds `target`, proving each with a query.
-   * An opened client stays checked out until the fill ends: released early, the
-   * next batch would be handed the same clients and the pool would never grow.
+   * Opens connections until the pool holds `target`, proving each with a
+   * query and returning it right away, so proven connections are borrowable
+   * while later batches are still opening. Every batch goes through start(),
+   * which drains the idle connections before it spawns, so a returned
+   * connection cannot stand in for a new one.
    */
   private async fill(target: number, signal: AbortSignal): Promise<PromiseSettledResult<unknown>[]> {
     const pool = this.pool()
     if (!pool) return []
     const results: PromiseSettledResult<unknown>[] = []
-    const held: PoolClient[] = []
-    const releaseHeld = () => {
-      for (const client of held.splice(0)) this.release(client)
-    }
-    signal.addEventListener('abort', releaseHeld, { once: true })
-    this.lifecycle.signal.addEventListener('abort', releaseHeld, { once: true })
-    try {
-      // A waiter means a request needs a connection now; leave the rest to it.
-      while (!signal.aborted && !this.lifecycle.signal.aborted && pool.waitingCount === 0) {
-        const deficit = Math.min(CONCURRENCY, target - pool.totalCount)
-        if (!(deficit > 0)) break
-        const opening = await this.start(pool, deficit, target, signal)
-        // A refused checkout means the pool is closing; there is nothing to fill.
-        if (!opening) break
-        const opened = await Promise.allSettled(opening)
-        results.push(...opened)
-        for (const result of opened) {
-          if (result.status === 'fulfilled') held.push(result.value)
-        }
-        // A refused connection means the database is not answering yet; the
-        // next tick retries instead of pressing a recovering primary.
-        if (opened.some((result) => result.status === 'rejected')) break
-      }
-    } finally {
-      signal.removeEventListener('abort', releaseHeld)
-      this.lifecycle.signal.removeEventListener('abort', releaseHeld)
-      releaseHeld()
+    // A waiter means a request needs a connection now; leave the rest to it.
+    while (!signal.aborted && !this.lifecycle.signal.aborted && pool.waitingCount === 0) {
+      const deficit = Math.min(CONCURRENCY, target - pool.totalCount)
+      if (!(deficit > 0)) break
+      const opening = await this.start(pool, deficit, target, signal)
+      // A refused checkout means the pool is closing; there is nothing to fill.
+      if (!opening) break
+      const opened = await Promise.allSettled(opening)
+      results.push(...opened)
+      // A refused connection means the database is not answering yet; the
+      // next tick retries instead of pressing a recovering primary.
+      if (opened.some((result) => result.status === 'rejected')) break
     }
     return results
   }
@@ -224,7 +211,7 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
     count: number,
     target: number,
     signal: AbortSignal,
-  ): Promise<Promise<PoolClient>[] | undefined> {
+  ): Promise<Promise<void>[] | undefined> {
     const idle: PoolClient[] = []
     let steppedAside = false
     while (pool.idleCount > 0) {
@@ -320,13 +307,13 @@ export class DatabasePoolWarmup implements OnApplicationBootstrap, BeforeApplica
     return client
   }
 
-  /** Opens one connection and proves it answers before it counts as warm. */
-  private async open(pool: Pool): Promise<PoolClient> {
+  /** Opens one connection, proves it answers, and hands it back proven. */
+  private async open(pool: Pool): Promise<void> {
     const client = await this.checkout(pool)
     try {
       await client.query({ text: 'SELECT 1', query_timeout: PROBE_TIMEOUT_MS })
       this.proven.add(client)
-      return client
+      this.release(client)
     } catch (error) {
       this.discard(client)
       throw error

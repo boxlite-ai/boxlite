@@ -183,8 +183,8 @@ force `false` for the worker alongside its `DB_POOL_MIN=0`.
 Every ten seconds the API proves up to five of the longest-idle connections with `SELECT 1`, cycling
 through the whole pool. One that does not answer within two seconds is discarded and replaced.
 
-With the warmup off, keep `DB_POOL_IDLE_TIMEOUT_MS` at or below five minutes on a traffic-bearing
-stage. The network forgets an idle flow after 350 seconds on current AWS instance types and after ten
+With the warmup off, keep `DB_POOL_IDLE_TIMEOUT_MS` positive and at or below five minutes on a traffic-bearing
+stage: pg-pool installs no eviction timer at `0`. The network forgets an idle flow after 350 seconds on current AWS instance types and after ten
 minutes in a GCP VPC; a connection that outlives that stays open on the API but its replies are
 dropped, so the next request fails where a fresh connection would have succeeded. The `DB_POOL_MIN`
 floor sits outside that timeout — pg-pool retains the floor past `DB_POOL_IDLE_TIMEOUT_MS`, and with
