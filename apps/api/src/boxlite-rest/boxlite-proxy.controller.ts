@@ -946,7 +946,15 @@ export class BoxliteProxyController {
         .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
     }
 
-    if (policy.activity && typeof box.autoStop === 'number' && box.autoStop > 0) {
+    if (
+      policy.activity &&
+      typeof box.autoStop === 'number' &&
+      box.autoStop > 0 &&
+      !res.destroyed &&
+      !res.closed &&
+      !res.writableEnded &&
+      !res.writableFinished
+    ) {
       // A long-running operation (a file upload/download, a streaming exec) is
       // still activity for its whole lifetime, not just its first request.
       // Refresh the idle timer periodically so the AutoStop sweeper does not
@@ -956,6 +964,9 @@ export class BoxliteProxyController {
       const stop = (): void => {
         if (stopped) return
         stopped = true
+        res.off('close', stop)
+        res.off('finish', stop)
+        res.off('error', stop)
         stopHeartbeat()
       }
       res.once('close', stop)

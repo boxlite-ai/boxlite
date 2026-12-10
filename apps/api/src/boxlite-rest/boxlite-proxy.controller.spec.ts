@@ -1048,8 +1048,10 @@ describe('BoxliteProxyController business events', () => {
         organizationService as never,
         config as never,
       )
-      return { controller, runnerHandler, uploadCreateHandler, proxyAgents, config }
+      return { controller, boxService, runnerHandler, uploadCreateHandler, proxyAgents, config }
     }
+
+    afterEach(() => jest.useRealTimers())
 
     it('creates exactly two singleton proxies and reuses them across all five upload routes', async () => {
       const { controller, runnerHandler, uploadCreateHandler } = makeUploadHarness()
@@ -1183,6 +1185,108 @@ describe('BoxliteProxyController business events', () => {
 
       runnerProxyReq?.(outgoing as never, completeReq as never, new EventEmitter() as never, {} as never)
       expect(fixRequestBody).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([
+      ['destroyed', { destroyed: true }],
+      ['closed', { closed: true }],
+      ['writableEnded', { writableEnded: true }],
+      ['writableFinished', { writableFinished: true }],
+    ])(
+      'does not start an activity heartbeat when the response becomes %s before registration',
+      async (state, flags) => {
+        jest.useFakeTimers()
+        const { controller, boxService, runnerHandler } = makeUploadHarness()
+        boxService.findOneByIdOrName.mockResolvedValue({
+          id: 'box-uuid',
+          organizationId: 'org-1',
+          runnerId: 'runner-1',
+          autoResume: true,
+          autoStop: 10,
+          state: 'started',
+          desiredState: 'started',
+        })
+        let notifyActivityStarted!: () => void
+        const activityStarted = new Promise<void>((resolve) => {
+          notifyActivityStarted = resolve
+        })
+        let releaseActivity!: () => void
+        boxService.updateLastActivityAt.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseActivity = resolve
+              notifyActivityStarted()
+            }),
+        )
+
+        const auth = { ...activeAuth, userId: 'user-1' }
+        const chunkReq = {
+          method: 'PATCH',
+          params: { boxId: 'mybox', uploadId: validUploadId },
+          headers: { 'upload-offset': '0', 'content-length': '4', 'content-type': 'application/octet-stream' },
+          rawHeaders: ['Upload-Offset', '0', 'Content-Length', '4', 'Content-Type', 'application/octet-stream'],
+        }
+        const res = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          closed: false,
+          writableEnded: false,
+          writableFinished: false,
+        })
+
+        const pending = controller.appendFileUploadChunk(auth as never, chunkReq as never, res as never, jest.fn())
+        await activityStarted
+        Object.assign(res, flags)
+        res.emit(state === 'writableFinished' ? 'finish' : 'close')
+        releaseActivity()
+        await pending
+
+        expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
+        jest.advanceTimersByTime(15_000)
+        expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
+        if (state === 'destroyed' || state === 'writableEnded') {
+          expect(runnerHandler).not.toHaveBeenCalled()
+        }
+      },
+    )
+
+    it('keeps the activity heartbeat running for an open chunk upload until the response closes', async () => {
+      jest.useFakeTimers()
+      const { controller, boxService, runnerHandler } = makeUploadHarness()
+      boxService.findOneByIdOrName.mockResolvedValue({
+        id: 'box-uuid',
+        organizationId: 'org-1',
+        runnerId: 'runner-1',
+        autoResume: true,
+        autoStop: 10,
+        state: 'started',
+        desiredState: 'started',
+      })
+
+      const auth = { ...activeAuth, userId: 'user-1' }
+      const chunkReq = {
+        method: 'PATCH',
+        params: { boxId: 'mybox', uploadId: validUploadId },
+        headers: { 'upload-offset': '0', 'content-length': '4', 'content-type': 'application/octet-stream' },
+        rawHeaders: ['Upload-Offset', '0', 'Content-Length', '4', 'Content-Type', 'application/octet-stream'],
+      }
+      const res = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        closed: false,
+        writableEnded: false,
+        writableFinished: false,
+      })
+
+      await controller.appendFileUploadChunk(auth as never, chunkReq as never, res as never, jest.fn())
+
+      expect(runnerHandler).toHaveBeenCalledTimes(1)
+      expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
+
+      jest.advanceTimersByTime(5_000)
+      expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+
+      res.emit('close')
+      jest.advanceTimersByTime(10_000)
+      expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
     })
   })
 })
