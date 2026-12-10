@@ -247,6 +247,8 @@ paths:
                 $ref: "#/components/schemas/Volume"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "408":
           $ref: "#/components/responses/RequestTimeoutError"
         "409":
@@ -444,6 +446,8 @@ paths:
                 $ref: "#/components/schemas/Box"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "408":
@@ -624,6 +628,8 @@ paths:
                 $ref: "#/components/schemas/Box"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -737,6 +743,8 @@ paths:
                 $ref: "#/components/schemas/SshStatus"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1048,6 +1056,8 @@ paths:
                 $ref: "#/components/schemas/ExecResponse"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "408":
@@ -1108,6 +1118,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ExecutionInfo"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
     delete:
@@ -1131,6 +1143,8 @@ paths:
           description: Execution killed and evicted.
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1270,6 +1284,8 @@ paths:
           description: WebSocket upgrade successful; bidirectional protocol begins.
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1304,6 +1320,8 @@ paths:
           description: Signal sent
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1338,6 +1356,8 @@ paths:
           description: TTY resized
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1400,6 +1420,8 @@ paths:
           description: Upload successful
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -1446,6 +1468,8 @@ paths:
                 format: binary
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -2217,6 +2241,8 @@ paths:
                 $ref: "#/components/schemas/Checkpoint"
         "400":
           $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
@@ -2773,6 +2799,29 @@ components:
             upstream:
               value: {error: {message: "agent unavailable", type: UpstreamUnavailableError, code: upstream_unavailable, request_id: req_1}}
 
+    OperationForbidden:
+      description: |
+        Authorization failed, or the service refused the operation due to insufficient balance.
+        For operations that can manage an existing execution or configure SSH without waking
+        the Box, the balance check applies only when the operation needs to wake it.
+        After a top-up has been credited and synchronized, retry the operation.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/ErrorResponse"
+              - type: object
+                required: [error]
+                properties:
+                  error: {$ref: "#/components/schemas/InsufficientBalanceErrorModel"}
+          examples:
+            insufficientBalance:
+              value:
+                statusCode: 403
+                error: Forbidden
+                code: insufficient_balance
+                message: Insufficient balance. Top up your organization to continue.
+
     BadRequestError:
       description: Invalid request parameters or body, including malformed or duplicate Idempotency-Key headers and non-JSON keyed request bodies on hosted writes.
       content:
@@ -3304,12 +3353,28 @@ components:
           type: string
           description: Machine-readable reason returned by hosted APIs.
 
+    InsufficientBalanceErrorModel:
+      type: object
+      required: [message, type, code]
+      properties:
+        message:
+          type: string
+          example: Insufficient balance. Top up your organization to continue.
+        type:
+          type: string
+          enum:
+            - InsufficientBalanceError
+        code:
+          type: string
+          enum:
+            - insufficient_balance
+
     ErrorModel:
       type: object
       description: |
         Standard error response.
 
-        - `message` is human-readable text (English) for logs and
+        - `message` is human-readable text for logs and
           developer display.
         - `type` is a stable PascalCase identifier (K8s `Status.reason`
           style). Useful for log filtering. The canonical dispatch

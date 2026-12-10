@@ -102,6 +102,7 @@ async function main() {
     if (
       typeof host?.vmName !== 'string' ||
       !/^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/.test(host.vmName) ||
+      (host.zone !== undefined && (typeof host.zone !== 'string' || !/^[a-z]+-[a-z]+[0-9]+-[a-z]$/.test(host.zone))) ||
       typeof host.name !== 'string' ||
       !host.name ||
       /[\x00-\x1f\x7f]/.test(host.name) ||
@@ -110,7 +111,7 @@ async function main() {
     ) {
       throw new RegistryError('Invalid GCE Runner assignment')
     }
-    const instanceId = await currentInstanceId(project, zone, host.vmName)
+    const instanceId = await currentInstanceId(project, host.zone ?? zone, host.vmName)
     if (machines.has(instanceId)) throw new RegistryError(`Duplicate GCE instance for Runner ${host.name}`)
     const id = await registeredId(endpoint, host)
     if (ids.has(id)) throw new RegistryError(`Duplicate registered UUID for Runner ${host.name}`)

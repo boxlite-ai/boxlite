@@ -13,6 +13,8 @@ import {
 
 const boxId = "runtime-mounts-box";
 const target = "/workspace/a & b";
+const volumeId = "7adf5f5d-9830-4424-894e-58b36e97cc87";
+const mountSources = [undefined, "my-data", volumeId];
 const collection = `/v1/boxes/${boxId}/mounts`;
 const detail = `${collection}/by-target?target=%2Fworkspace%2Fa+%26+b`;
 const start = `/v1/boxes/${boxId}/start`;
@@ -63,9 +65,16 @@ describe("runtime mounts on a REST runtime", () => {
     await closed;
   });
 
-  test("runtime mounts share the Node and SimpleBox REST contract", async () => {
-    const options = { source: "/host/project", target };
-    const mount = { ...options, read_only: false, state: "mounted" };
+  test.each(mountSources)("mounts via REST: %s", async (volume) => {
+    const source = volume ? "" : "/host/project";
+    const options = { source, managedVolume: volume, target };
+    const mount = {
+      ...options,
+      read_only: false,
+      state: "mounted",
+      managed_volume: volume ? volumeId : null,
+      sub_path: null as string | null,
+    };
     replies.set("GET /v1/config", {
       status: 200,
       body: { capabilities: { runtime_mounts_enabled: true } },
@@ -88,22 +97,31 @@ describe("runtime mounts on a REST runtime", () => {
     expect(() => simple.mount).toThrow("Box has not been created");
     expect(await simple.getId()).toBe(boxId);
     const box = (await runtime.get(boxId))!;
-    expect(await simple.mount.add(options)).toEqual({
+    const expected = {
       ...options,
       readOnly: false,
       state: "mounted",
-    });
+      managedVolume: volume ? volumeId : null,
+      subPath: null as string | null,
+    };
+    expect(await simple.mount.add(options)).toEqual(expected);
     const posted = requests.filter(
       ({ route }) => route === `POST ${collection}`,
     );
     expect(posted.map(({ body }) => JSON.parse(body))).toEqual([
-      { ...options, read_only: false },
+      {
+        source: options.source,
+        target,
+        read_only: false,
+        ...(volume ? { managed_volume: volume } : {}),
+      },
     ]);
-    mount.state = "detaching";
-    expect((await box.mount.get(target))?.state).toBe("detaching");
-    expect(await simple.mount.list()).toEqual([
-      { ...options, readOnly: false, state: "detaching" },
-    ]);
+    mount.state = expected.state = "detaching";
+    if (volume) {
+      mount.sub_path = expected.subPath = "team/backend";
+    }
+    expect(await box.mount.get(target)).toEqual(expected);
+    expect(await simple.mount.list()).toEqual([expected]);
     await simple.mount.remove(target);
     replies.set(`GET ${detail}`, { status: 200, body: null });
     replies.set(`GET ${collection}`, { status: 200, body: { mounts: [] } });
@@ -116,9 +134,67 @@ describe("runtime mounts on a REST runtime", () => {
     await expect(box.mount.remove(target).catch(errorCode)).resolves.toBe(
       "not_found",
     );
+    if (volume) {
+      replies.set(`POST ${collection}`, {
+        status: 400,
+        body: { error: { code: "invalid_argument", message: "mixed" } },
+      });
+      const mixed = { ...options, source: "/host/project" };
+      await expect(box.mount.add(mixed).catch(errorCode)).resolves.toBe(
+        "invalid_argument",
+      );
+    }
     const routes = requests.map(({ route }) => route);
     expect(routes).toContain(`GET ${detail}`);
     expect(routes).toContain(`DELETE ${detail}`);
+  });
+
+  test("a volume subPath crosses the REST boundary", async () => {
+    const options = {
+      source: "",
+      managedVolume: "my-data",
+      subPath: "team/backend",
+      target,
+    };
+    // The server answers in the REST wire shape, not in the binding's camel case.
+    const wire = {
+      source: "",
+      target,
+      read_only: false,
+      state: "mounted",
+      managed_volume: volumeId,
+      sub_path: "team/backend",
+    };
+    replies.set("GET /v1/config", {
+      status: 200,
+      body: { capabilities: { runtime_mounts_enabled: true } },
+    });
+    replies.set(`GET /v1/boxes/${boxId}`, { status: 200, body: boxInfo });
+    replies.set(`POST ${collection}`, { status: 201, body: wire });
+    replies.set(`GET ${detail}`, { status: 200, body: wire });
+
+    const box = (await runtime.get(boxId))!;
+    const expected = {
+      ...options,
+      readOnly: false,
+      state: "mounted",
+      managedVolume: volumeId,
+      subPath: "team/backend",
+    };
+    expect(await box.mount.add(options)).toEqual(expected);
+    const posted = requests.filter(
+      ({ route }) => `POST ${collection}` === route,
+    );
+    expect(posted.map(({ body }) => JSON.parse(body))).toEqual([
+      {
+        source: "",
+        target,
+        read_only: false,
+        managed_volume: "my-data",
+        sub_path: "team/backend",
+      },
+    ]);
+    expect(await box.mount.get(target)).toEqual(expected);
   });
 
   test("a server without the capability answers unsupported", async () => {
@@ -161,9 +237,9 @@ describe("runtime mounts on a REST runtime", () => {
     expect(await simple.getId()).toBe(boxId);
     const box = (await runtime.get(boxId))!;
     const expected = { ...options, readOnly: false, state: "configured" };
-    expect(await simple.mount.add(options)).toEqual(expected);
-    expect(await box.mount.get(target)).toEqual(expected);
-    expect(await simple.mount.list()).toEqual([expected]);
+    expect(await simple.mount.add(options)).toMatchObject(expected);
+    expect(await box.mount.get(target)).toMatchObject(expected);
+    expect(await simple.mount.list()).toMatchObject([expected]);
     await box.mount.remove(target);
     replies.set(`GET ${detail}`, { status: 200, body: null });
     replies.set(`GET ${collection}`, { status: 200, body: { mounts: [] } });

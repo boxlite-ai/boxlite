@@ -3,10 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ConflictException, NotFoundException } from '@nestjs/common'
+import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
+import { In } from 'typeorm'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { context, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
+import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base'
+import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
-import { JobService } from './job.service'
+import { JOB_STATUS_BATCH_MAX_SIZE, JOB_STATUS_BATCH_MAX_WAIT_MS, JobService } from './job.service'
 
 const jobId = '00000000-0000-4000-8000-000000000001'
 const missingJobId = '00000000-0000-4000-8000-000000000002'
@@ -49,6 +54,7 @@ function makeService(returnedRows: Array<Partial<Job>>, storedJob: Job | null) {
   const jobRepository = {
     query: jest.fn().mockResolvedValue([returnedRows, returnedRows.length]),
     findOneBy: jest.fn().mockResolvedValue(storedJob),
+    findBy: jest.fn().mockResolvedValue(storedJob ? [storedJob] : []),
     manager: {
       transaction: jest.fn(async (callback: (manager: typeof entityManager) => Promise<unknown>) =>
         callback(entityManager),
@@ -61,6 +67,21 @@ function makeService(returnedRows: Array<Partial<Job>>, storedJob: Job | null) {
 }
 
 describe('JobService.updateRunnerJobStatus', () => {
+  const tracerProvider = new BasicTracerProvider()
+
+  beforeAll(() => {
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+    trace.setGlobalTracerProvider(tracerProvider)
+    propagation.setGlobalPropagator(new W3CTraceContextPropagator())
+  })
+
+  afterAll(async () => {
+    await tracerProvider.shutdown()
+    trace.disable()
+    propagation.disable()
+    context.disable()
+  })
+
   it('logs a completion-handler failure without failing the status update', async () => {
     const storedJob = makeJob(JobStatus.IN_PROGRESS)
     const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
@@ -68,7 +89,9 @@ describe('JobService.updateRunnerJobStatus', () => {
     jobStateHandlerService.handleJobCompletion.mockRejectedValue(new Error('state handler down'))
     const error = jest.spyOn((service as unknown as { logger: { error: jest.Mock } }).logger, 'error')
 
-    await expect(updateRunnerJobStatus(service, storedJob.id, 'runner', JobStatus.COMPLETED)).resolves.toMatchObject({
+    await expect(
+      updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.COMPLETED),
+    ).resolves.toMatchObject({
       status: JobStatus.COMPLETED,
     })
     await new Promise(setImmediate)
@@ -101,22 +124,96 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [sql, params] = jobRepository.query.mock.calls[0]
     expect(sql).toContain('UPDATE job AS j')
-    expect(sql).toContain('"runnerId"=$2')
+    expect(sql).toContain('j."runnerId"=v."runnerId"')
     expect(sql).toContain('version=j.version+1')
     expect(sql).toContain('RETURNING j.*')
     expect(sql).toContain('pg_input_is_valid')
-    expect(params).toEqual([
-      storedJob.id,
-      storedJob.runnerId,
-      JobStatus.COMPLETED,
-      null,
-      '{"exitCode":0}',
-      expect.any(Date),
+    expect(params).toHaveLength(1)
+    expect(JSON.parse(params[0])).toEqual([
+      {
+        jobId: storedJob.id,
+        runnerId: storedJob.runnerId,
+        status: JobStatus.COMPLETED,
+        errorMessage: null,
+        resultMetadata: '{"exitCode":0}',
+        now: expect.any(String),
+      },
     ])
     expect(jobRepository.manager.transaction).not.toHaveBeenCalled()
-    expect(jobRepository.findOneBy).not.toHaveBeenCalled()
+    expect(jobRepository.findBy).not.toHaveBeenCalled()
     expect(entityManager.findOne).not.toHaveBeenCalled()
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(updated)
+  })
+
+  it('groups concurrent status updates into one PostgreSQL statement', async () => {
+    const first = makeJob(JobStatus.COMPLETED)
+    const second = {
+      ...makeJob(JobStatus.COMPLETED),
+      id: '00000000-0000-4000-8000-000000000003',
+    }
+    const { jobRepository, service } = makeService([first, second], null)
+
+    const [firstResult, secondResult] = await Promise.all([
+      updateRunnerJobStatus(service, first.id, first.runnerId, JobStatus.COMPLETED),
+      updateRunnerJobStatus(service, second.id, second.runnerId, JobStatus.COMPLETED),
+    ])
+
+    expect(firstResult.id).toBe(first.id)
+    expect(secondResult.id).toBe(second.id)
+    expect(jobRepository.query).toHaveBeenCalledTimes(1)
+    const [, params] = jobRepository.query.mock.calls[0]
+    expect(JSON.parse(params[0]).map((update: { jobId: string }) => update.jobId)).toEqual([first.id, second.id])
+  })
+
+  it('restores each job trace context when a batch completes different boxes', async () => {
+    const first = makeJob(JobStatus.COMPLETED)
+    const second = {
+      ...makeJob(JobStatus.COMPLETED),
+      id: '00000000-0000-4000-8000-000000000003',
+      resourceId: 'box-2',
+    }
+    const tracer = tracerProvider.getTracer('job-status-test')
+    // The saved (job.traceContext) and the request (caller) traces must use
+    // different trace IDs: a regression that forwards the caller's context
+    // instead of restoring the saved one would otherwise still pass.
+    const savedContexts = [first, second].map((_job, index) => {
+      const span = tracer.startSpan(`saved_job_${index + 1}`)
+      const savedContext = trace.setSpan(ROOT_CONTEXT, span)
+      return { savedContext, savedTraceId: span.spanContext().traceId }
+    })
+    first.traceContext = {}
+    propagation.inject(savedContexts[0].savedContext, first.traceContext)
+    second.traceContext = {}
+    propagation.inject(savedContexts[1].savedContext, second.traceContext)
+    const requestContexts = [first, second].map((_job, index) => {
+      const span = tracer.startSpan(`status_request_${index + 1}`)
+      const requestContext = trace.setSpan(ROOT_CONTEXT, span)
+      return { requestContext, requestTraceId: span.spanContext().traceId }
+    })
+    const completionTraceIds = new Map<string, string | undefined>()
+    const { service, jobStateHandlerService } = makeService([first, second], null)
+    jobStateHandlerService.handleJobCompletion.mockImplementation(async (job: Job) => {
+      completionTraceIds.set(job.id, trace.getActiveSpan()?.spanContext().traceId)
+    })
+
+    await Promise.all(
+      [first, second].map((job, index) =>
+        context.with(requestContexts[index].requestContext, () =>
+          updateRunnerJobStatus(service, job.id, job.runnerId, JobStatus.COMPLETED),
+        ),
+      ),
+    )
+
+    // The completion handlers observed exactly the saved job trace IDs —
+    // never the caller's request traces.
+    expect(completionTraceIds).toEqual(
+      new Map([
+        [first.id, savedContexts[0].savedTraceId],
+        [second.id, savedContexts[1].savedTraceId],
+      ]),
+    )
+    expect(savedContexts[0].savedTraceId).not.toBe(requestContexts[0].requestTraceId)
+    expect(savedContexts[1].savedTraceId).not.toBe(requestContexts[1].requestTraceId)
   })
 
   it('hides a job owned by another runner as NotFound', async () => {
@@ -128,8 +225,8 @@ describe('JobService.updateRunnerJobStatus', () => {
     )
     expect(storedJob.status).toBe(JobStatus.IN_PROGRESS)
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
-    expect(jobRepository.findOneBy).toHaveBeenCalledWith({ id: storedJob.id })
-    expect(jobRepository.findOneBy).toHaveBeenCalledTimes(1)
+    expect(jobRepository.findBy).toHaveBeenCalledWith({ id: In([storedJob.id]) })
+    expect(jobRepository.findBy).toHaveBeenCalledTimes(1)
     expect(jobRepository.manager.transaction).not.toHaveBeenCalled()
     expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
   })
@@ -150,8 +247,8 @@ describe('JobService.updateRunnerJobStatus', () => {
       updateRunnerJobStatus(missing.service, missingJobId, 'runner-1', JobStatus.COMPLETED),
     ).rejects.toBeInstanceOf(NotFoundException)
     expect(missing.jobRepository.query).toHaveBeenCalledTimes(1)
-    expect(missing.jobRepository.findOneBy).toHaveBeenCalledWith({ id: missingJobId })
-    expect(missing.jobRepository.findOneBy).toHaveBeenCalledTimes(1)
+    expect(missing.jobRepository.findBy).toHaveBeenCalledWith({ id: In([missingJobId]) })
+    expect(missing.jobRepository.findBy).toHaveBeenCalledTimes(1)
 
     const completedJob = makeJob(JobStatus.COMPLETED)
     const conflict = makeService([], completedJob)
@@ -159,8 +256,349 @@ describe('JobService.updateRunnerJobStatus', () => {
       updateRunnerJobStatus(conflict.service, completedJob.id, completedJob.runnerId, JobStatus.FAILED),
     ).rejects.toBeInstanceOf(ConflictException)
     expect(conflict.jobRepository.query).toHaveBeenCalledTimes(1)
-    expect(conflict.jobRepository.findOneBy).toHaveBeenCalledWith({ id: completedJob.id })
-    expect(conflict.jobRepository.findOneBy).toHaveBeenCalledTimes(1)
+    expect(conflict.jobRepository.findBy).toHaveBeenCalledWith({ id: In([completedJob.id]) })
+    expect(conflict.jobRepository.findBy).toHaveBeenCalledTimes(1)
     expect(conflict.jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+  })
+
+  const disableBatching = (): (() => void) => {
+    const previous = process.env.JOB_STATUS_BATCH_FLUSH_ENABLED
+    process.env.JOB_STATUS_BATCH_FLUSH_ENABLED = 'false'
+    return () => {
+      if (previous === undefined) delete process.env.JOB_STATUS_BATCH_FLUSH_ENABLED
+      else process.env.JOB_STATUS_BATCH_FLUSH_ENABLED = previous
+    }
+  }
+
+  it('still flushes one update per statement when JOB_STATUS_BATCH_FLUSH_ENABLED is false', async () => {
+    const storedJob = makeJob(JobStatus.IN_PROGRESS)
+    const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
+    const restoreEnv = disableBatching()
+    try {
+      const { jobRepository, jobStateHandlerService, service } = makeService([returnedRow], storedJob)
+
+      const updated = await updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.COMPLETED)
+
+      expect(updated.status).toBe(JobStatus.COMPLETED)
+      expect(jobRepository.query).toHaveBeenCalledTimes(1)
+      const [, params] = jobRepository.query.mock.calls[0]
+      expect(JSON.parse(params[0])).toHaveLength(1)
+      expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(updated)
+    } finally {
+      restoreEnv()
+    }
+  })
+
+  it('runs one statement per concurrent update when batching is disabled, without a shared gate', async () => {
+    const restoreEnv = disableBatching()
+    try {
+      const { jobRepository, service } = makeService([], null)
+      // Hold the first statement open: the second must start while it is still
+      // pending, proving the kill switch bypasses any shared serialization.
+      let releaseFirst!: (value: [Job[], number]) => void
+      const firstQuery = new Promise<[Job[], number]>((resolve) => (releaseFirst = resolve))
+      const readyRow = { ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS, version: 2 }
+      jobRepository.query
+        .mockImplementationOnce(() => firstQuery)
+        .mockImplementationOnce(() => Promise.resolve([[readyRow], 1]))
+
+      const first = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS)
+      const second = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS)
+
+      expect(jobRepository.query).toHaveBeenCalledTimes(2)
+      releaseFirst([[readyRow as unknown as Job], 1])
+      await Promise.all([first, second])
+    } finally {
+      restoreEnv()
+    }
+  })
+
+  it('settles identical duplicate updates for one job from a single flushed row', async () => {
+    const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
+    const { jobRepository, jobStateHandlerService, service } = makeService([returnedRow], null)
+
+    const [first, retried] = await Promise.all([
+      updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.COMPLETED, '', '{"exitCode":0}'),
+      updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.COMPLETED, '', '{"exitCode":0}'),
+    ])
+
+    expect(first).toBe(retried)
+    expect(jobRepository.query).toHaveBeenCalledTimes(1)
+    const [, params] = jobRepository.query.mock.calls[0]
+    expect(JSON.parse(params[0])).toHaveLength(1)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+  })
+
+  it('flushes differing transitions for one job sequentially in arrival order', async () => {
+    const inProgressRow = { ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS, version: 2 }
+    const completedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 3 }
+    const { jobRepository, jobStateHandlerService, service } = makeService([], null)
+    jobRepository.query
+      .mockResolvedValueOnce([[inProgressRow], 1])
+      .mockResolvedValueOnce([[completedRow], 1])
+
+    const [first, second] = await Promise.all([
+      updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS),
+      updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.COMPLETED),
+    ])
+
+    expect(first.status).toBe(JobStatus.IN_PROGRESS)
+    expect(second.status).toBe(JobStatus.COMPLETED)
+    expect(jobRepository.query).toHaveBeenCalledTimes(2)
+    const [, firstParams] = jobRepository.query.mock.calls[0]
+    const [, secondParams] = jobRepository.query.mock.calls[1]
+    expect(JSON.parse(firstParams[0])).toEqual([expect.objectContaining({ status: JobStatus.IN_PROGRESS })])
+    expect(JSON.parse(secondParams[0])).toEqual([expect.objectContaining({ status: JobStatus.COMPLETED })])
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+  })
+
+  it('slices a burst larger than the batch cap into capped statements', async () => {
+    const { jobRepository, service } = makeService([], null)
+    jobRepository.query.mockImplementation((sql: string, params: [string]) => {
+      const rows = JSON.parse(params[0]).map((v: { jobId: string; runnerId: string; status: JobStatus }) => ({
+        id: v.jobId,
+        runnerId: v.runnerId,
+        status: v.status,
+        type: JobType.START_BOX,
+        resourceType: ResourceType.BOX,
+        resourceId: 'box-1',
+        version: 2,
+      }))
+      return Promise.resolve([rows, rows.length])
+    })
+
+    const updates = Array.from({ length: JOB_STATUS_BATCH_MAX_SIZE + 1 }, (_, index) => ({
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+      runnerId: 'runner-1',
+    }))
+    const settled = await Promise.all(
+      updates.map((job) => updateRunnerJobStatus(service, job.id, job.runnerId, JobStatus.IN_PROGRESS)),
+    )
+
+    expect(settled).toHaveLength(JOB_STATUS_BATCH_MAX_SIZE + 1)
+    expect(jobRepository.query).toHaveBeenCalledTimes(2)
+    const [, firstParams] = jobRepository.query.mock.calls[0]
+    const [, secondParams] = jobRepository.query.mock.calls[1]
+    expect(JSON.parse(firstParams[0])).toHaveLength(JOB_STATUS_BATCH_MAX_SIZE)
+    expect(JSON.parse(secondParams[0])).toHaveLength(1)
+  })
+
+  it('normalizes uppercase job IDs to the canonical lowercase form', async () => {
+    // The id must contain a-f letters, otherwise toUpperCase is a no-op and
+    // the test cannot distinguish normalization from identity.
+    const mixedCaseJobId = '0000000a-0000-4b0c-8abc-00000000d001'
+    const returnedRow = { ...makeJob(JobStatus.COMPLETED), id: mixedCaseJobId, status: JobStatus.COMPLETED, version: 2 }
+    const { jobRepository, service } = makeService([returnedRow], null)
+
+    await expect(
+      updateRunnerJobStatus(service, mixedCaseJobId.toUpperCase(), 'runner-1', JobStatus.COMPLETED),
+    ).resolves.toMatchObject({ status: JobStatus.COMPLETED })
+
+    const [, params] = jobRepository.query.mock.calls[0]
+    expect(JSON.parse(params[0])[0].jobId).toBe(mixedCaseJobId)
+  })
+
+  it('never resolves a waiter from another runner that joined the same jobId', async () => {
+    const storedJob = makeJob(JobStatus.IN_PROGRESS)
+    const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
+    const { jobRepository, jobStateHandlerService, service } = makeService([returnedRow], storedJob)
+
+    // Owning runner enqueues first; a different runner posts the same jobId and
+    // payload inside the batch window. The join is refused (runnerId is part of
+    // the payload match), so the foreign entry flushes separately and is
+    // classified as NotFound for that runner.
+    jobRepository.query.mockResolvedValueOnce([[returnedRow], 1]).mockResolvedValueOnce([[], 0])
+    const [owner, intruder] = await Promise.allSettled([
+      updateRunnerJobStatus(service, storedJob.id, 'runner-1', JobStatus.COMPLETED),
+      updateRunnerJobStatus(service, storedJob.id, 'runner-2', JobStatus.COMPLETED),
+    ])
+
+    expect(owner.status).toBe('fulfilled')
+    expect((owner as PromiseFulfilledResult<Job>).value).toMatchObject({ status: JobStatus.COMPLETED })
+    expect(intruder.status).toBe('rejected')
+    expect((intruder as PromiseRejectedResult).reason).toBeInstanceOf(NotFoundException)
+    expect(jobRepository.query).toHaveBeenCalledTimes(2)
+    const [, firstParams] = jobRepository.query.mock.calls[0]
+    const [, secondParams] = jobRepository.query.mock.calls[1]
+    expect(JSON.parse(firstParams[0])[0].runnerId).toBe('runner-1')
+    expect(JSON.parse(secondParams[0])[0].runnerId).toBe('runner-2')
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not reject the owning runner when a foreign runner enqueued first', async () => {
+    const storedJob = makeJob(JobStatus.IN_PROGRESS)
+    const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
+    const { jobRepository, service } = makeService([], storedJob)
+    // The foreign runner's statement matches zero rows (it does not own the
+    // job); the owner's statement runs separately after it and matches.
+    jobRepository.query.mockResolvedValueOnce([[], 0]).mockResolvedValueOnce([[returnedRow], 1])
+
+    const [intruder, owner] = await Promise.allSettled([
+      updateRunnerJobStatus(service, storedJob.id, 'runner-2', JobStatus.COMPLETED),
+      updateRunnerJobStatus(service, storedJob.id, 'runner-1', JobStatus.COMPLETED),
+    ])
+
+    expect(owner.status).toBe('fulfilled')
+    expect((owner as PromiseFulfilledResult<Job>).value).toMatchObject({ status: JobStatus.COMPLETED })
+    expect(intruder.status).toBe('rejected')
+    expect((intruder as PromiseRejectedResult).reason).toBeInstanceOf(NotFoundException)
+    // Two statements: the foreign runner's row first, then the owner's.
+    expect(jobRepository.query).toHaveBeenCalledTimes(2)
+    const [, firstParams] = jobRepository.query.mock.calls[0]
+    const [, secondParams] = jobRepository.query.mock.calls[1]
+    expect(JSON.parse(firstParams[0])[0].runnerId).toBe('runner-2')
+    expect(JSON.parse(secondParams[0])[0].runnerId).toBe('runner-1')
+  })
+
+  it('keeps non-contiguous updates in arrival order instead of coalescing across a differing entry', async () => {
+    const { jobRepository, service } = makeService([], null)
+    const inProgressRow = { ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS, version: 2 }
+    const completedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 3 }
+    jobRepository.query
+      .mockResolvedValueOnce([[inProgressRow], 1])
+      .mockResolvedValueOnce([[completedRow], 1])
+      .mockResolvedValueOnce([[], 0])
+    const completedJob = makeJob(JobStatus.COMPLETED)
+    jobRepository.findBy.mockResolvedValue([completedJob])
+
+    const first = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS, 'm1')
+    const second = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.COMPLETED)
+    const third = updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.IN_PROGRESS, 'm1')
+    const [firstResult, secondResult, thirdResult] = await Promise.allSettled([first, second, third])
+
+    expect(firstResult.status).toBe('fulfilled')
+    expect((firstResult as PromiseFulfilledResult<Job>).value.status).toBe(JobStatus.IN_PROGRESS)
+    expect(secondResult.status).toBe('fulfilled')
+    expect((secondResult as PromiseFulfilledResult<Job>).value.status).toBe(JobStatus.COMPLETED)
+    // The third update arrives after COMPLETED committed: a 409, not a stale
+    // IN_PROGRESS resolution borrowed from the first statement.
+    expect(thirdResult.status).toBe('rejected')
+    expect((thirdResult as PromiseRejectedResult).reason).toBeInstanceOf(ConflictException)
+    expect(jobRepository.query).toHaveBeenCalledTimes(3)
+    const [, firstParams] = jobRepository.query.mock.calls[0]
+    expect(JSON.parse(firstParams[0])).toEqual([expect.objectContaining({ status: JobStatus.IN_PROGRESS })])
+    const [, secondParams] = jobRepository.query.mock.calls[1]
+    expect(JSON.parse(secondParams[0])).toEqual([expect.objectContaining({ status: JobStatus.COMPLETED })])
+    const [, thirdParams] = jobRepository.query.mock.calls[2]
+    expect(JSON.parse(thirdParams[0])).toEqual([expect.objectContaining({ status: JobStatus.IN_PROGRESS })])
+  })
+
+  it('starts the flush synchronously when the batch cap is reached', async () => {
+    jest.useFakeTimers()
+    try {
+      const { jobRepository, service } = makeService([], null)
+      jobRepository.query.mockImplementation((sql: string, params: [string]) => {
+        const rows = JSON.parse(params[0]).map((v: { jobId: string; runnerId: string; status: JobStatus }) => ({
+          id: v.jobId,
+          runnerId: v.runnerId,
+          status: v.status,
+          version: 2,
+        }))
+        return Promise.resolve([rows, rows.length])
+      })
+
+      const updates = Array.from({ length: JOB_STATUS_BATCH_MAX_SIZE }, (_, index) => ({
+        id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+        runnerId: 'runner-1',
+      }))
+      const settled = Promise.all(
+        updates.map((job) => updateRunnerJobStatus(service, job.id, job.runnerId, JobStatus.IN_PROGRESS)),
+      )
+
+      // Without advancing timers: the cap flush starts synchronously, so the
+      // statement runs before any 0ms (clamped >= 1ms) timer could fire — a
+      // burst arriving faster than 1ms cannot push the flush back forever.
+      await settled
+      expect(jobRepository.query).toHaveBeenCalledTimes(1)
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('settles an in-flight flush and queued waiters on destroy, then rejects post-destroy calls', async () => {
+    // Fake timers make the timer-count assertion meaningful.
+    jest.useFakeTimers()
+    try {
+      const storedJob = makeJob(JobStatus.IN_PROGRESS)
+      const returnedRow = { ...makeJob(JobStatus.IN_PROGRESS), status: JobStatus.IN_PROGRESS, version: 2 }
+      const { jobRepository, service } = makeService([returnedRow], storedJob)
+      // Deferred query: hold the flush in flight until the test releases it.
+      let releaseQuery!: (value: [Job[], number]) => void
+      const deferred = new Promise<[Job[], number]>((resolve) => (releaseQuery = resolve))
+      jobRepository.query.mockImplementation(() => deferred)
+
+      const inFlight = updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.IN_PROGRESS)
+      jest.advanceTimersByTime(JOB_STATUS_BATCH_MAX_WAIT_MS) // flush starts; query pending
+      const queued = updateRunnerJobStatus(service, missingJobId, storedJob.runnerId, JobStatus.IN_PROGRESS) // gated behind the in-flight flush
+
+      service.onModuleDestroy()
+
+      // Destroy settles queued callers immediately; the in-flight flush owns
+      // its waiter and must still settle it normally when the query returns.
+      await expect(queued).rejects.toBeInstanceOf(ServiceUnavailableException)
+      // The flush still completes and finally() must not schedule another
+      // flush after destroy.
+      releaseQuery([[returnedRow as unknown as Job], 1])
+      await expect(inFlight).resolves.toMatchObject({ status: JobStatus.IN_PROGRESS })
+      await jest.advanceTimersByTimeAsync(1)
+      expect(jest.getTimerCount()).toBe(0)
+      // Post-destroy calls are refused at the entry, before enqueueing.
+      await expect(
+        updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.IN_PROGRESS),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException)
+      expect(jobRepository.query).toHaveBeenCalledTimes(1)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('strips NUL code points and lone surrogates so one invalid value cannot fail the batch', async () => {
+    const returnedRow = { ...makeJob(JobStatus.FAILED), status: JobStatus.FAILED, version: 2 }
+    const { jobRepository, service } = makeService([returnedRow], null)
+
+    await expect(
+      updateRunnerJobStatus(service, jobId, 'runner-1', JobStatus.FAILED, 'boom\0\ud800', '{"a":"x\0y\udfff"}'),
+    ).resolves.toMatchObject({ status: JobStatus.FAILED })
+
+    const [, params] = jobRepository.query.mock.calls[0]
+    // \ud800/\udfff are unpaired surrogates: JSON.stringify would emit them as
+    // escapes that PostgreSQL jsonb rejects — toWellFormed() turns them into
+    // U+FFFD replacement characters.
+    expect(JSON.parse(params[0])[0]).toMatchObject({ errorMessage: 'boom\ufffd', resultMetadata: '{"a":"xy\ufffd"}' })
+  })
+
+  it('maps explicit null text fields to the omitted-field COALESCE path', async () => {
+    const storedJob = makeJob(JobStatus.IN_PROGRESS)
+    const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
+    const { jobRepository, service } = makeService([returnedRow], storedJob)
+
+    await expect(
+      updateRunnerJobStatus(service, storedJob.id, storedJob.runnerId, JobStatus.COMPLETED, null, null),
+    ).resolves.toMatchObject({ status: JobStatus.COMPLETED })
+
+    const [, params] = jobRepository.query.mock.calls[0]
+    // null reaches the statement as NULL, so COALESCE keeps the stored values.
+    expect(JSON.parse(params[0])[0]).toMatchObject({ errorMessage: null, resultMetadata: null })
+  })
+
+  it('classifies every unmatched job with one read instead of one per row', async () => {
+    const first = makeJob(JobStatus.IN_PROGRESS)
+    const second = { ...makeJob(JobStatus.IN_PROGRESS), id: missingJobId }
+    const { jobRepository, service } = makeService([], null)
+    jobRepository.findBy.mockResolvedValue([])
+
+    const results = await Promise.allSettled([
+      updateRunnerJobStatus(service, first.id, first.runnerId, JobStatus.COMPLETED),
+      updateRunnerJobStatus(service, second.id, second.runnerId, JobStatus.COMPLETED),
+    ])
+
+    expect(jobRepository.query).toHaveBeenCalledTimes(1)
+    expect(jobRepository.findBy).toHaveBeenCalledTimes(1)
+    expect(jobRepository.findBy).toHaveBeenCalledWith({ id: In([first.id, second.id]) })
+    for (const result of results) {
+      expect(result.status).toBe('rejected')
+      expect((result as PromiseRejectedResult).reason).toBeInstanceOf(NotFoundException)
+    }
   })
 })

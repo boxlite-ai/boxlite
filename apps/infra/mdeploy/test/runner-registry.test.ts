@@ -14,7 +14,7 @@ import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 const clock = fileURLToPath(new URL('./support/discovery-clock.cjs', import.meta.url))
 const command = fileURLToPath(new URL('../../scripts/resolve-gcp-runner-registry.mjs', import.meta.url))
 const first = { vmName: 'boxlite-app-dev-runner', name: 'first', token: 'synthetic-first' }
-const second = { vmName: 'boxlite-app-dev-runner-2', name: 'second', token: 'synthetic-second' }
+const second = { zone: 'us-east5-c', vmName: 'boxlite-app-dev-runner-2', name: 'second', token: 'synthetic-second' }
 const firstUUID = '11111111-1111-4111-8111-111111111111'
 const secondUUID = '22222222-2222-4222-8222-222222222222'
 
@@ -111,7 +111,7 @@ test('registry command pairs each signed-in Runner with its GCE instance and pub
     assert.equal(result.stdout, '')
     assert.match(result.stderr, reason)
   }
-  const stack = mockRunnerStack(t)
+  const stack = mockRunnerStack(t, new Map([['Runner-runner-2', second.zone]]))
   function discover(count: number) {
     const request = stack.requestFor(count)
     request.apiUrl = api
@@ -181,6 +181,7 @@ test('registry command pairs each signed-in Runner with its GCE instance and pub
     gcp_iit: { [liveIds[first.vmName]!]: firstUUID, [liveIds[second.vmName]!]: secondUUID },
   })
   await denied([], /empty/)
+  await denied([{ ...first, zone: 'invalid' }], /Invalid GCE Runner assignment/)
   setLive({ [first.vmName]: '9.99e18' })
   await denied([first], /Invalid GCE instance ID/)
   setLive(liveIds)

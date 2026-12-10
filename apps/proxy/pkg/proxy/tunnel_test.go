@@ -134,10 +134,13 @@ func TestTunnelConnectRenewsBoxActivityBeforeStreaming(t *testing.T) {
 	renewed := make(chan string, 1)
 	api := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/preview/"+boxID+"/tunnels/3000/access" {
-			_, _ = writer.Write([]byte(`{"id":"tunnel-1","boxId":"AbCdEf123456","port":3000,"isPublic":true,"authGeneration":1}`))
+			_, _ = writer.Write([]byte(`{"id":"tunnel-1","organizationId":"org-1","boxId":"AbCdEf123456","port":3000,"isPublic":true,"authGeneration":1}`))
 			return
 		}
 		if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/last-activity") {
+			if request.Header.Get(ownerOrganizationHeader) != "org-1" || request.Header.Get(activityLifetimeHeader) != "false" {
+				t.Errorf("missing service-owned activity metadata")
+			}
 			select {
 			case renewed <- request.URL.Path:
 			default:
