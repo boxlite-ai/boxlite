@@ -294,15 +294,19 @@ export class BoxliteBoxController {
               const settled = await admissionOutcome
               if (settled.kind === 'admission-failed') {
                 const settledError = settled.error as Error | undefined
+                // Both the abort and the admitted guard's 409 are artifacts of
+                // the admission race itself, whichever outcome landed first.
                 const settledArtifact =
-                  settledError?.name === 'AbortError' || (readinessFailure && settled.error instanceof BoxConflictError)
+                  settledError?.name === 'AbortError' || settled.error instanceof BoxConflictError
                 if (!settledArtifact) {
                   throw settled.error
                 }
-                // Both outcomes were race artifacts (an abort, or the admitted
-                // guard's 409 beside a readiness failure): the row may already
-                // carry the runner's persisted verdict, so one error-path read
-                // reports it.
+                // A readiness failure already carries the row's persisted
+                // verdict, so it reports directly; an abort artifact reads the
+                // row once below for the runner's persisted failure.
+                if (readinessFailure) {
+                  throw first.error
+                }
                 throw await this.persistedStartupFailureOrArtifact(box.id, organization.id, first.error)
               }
             }
@@ -310,7 +314,17 @@ export class BoxliteBoxController {
           }
           case 'startup-committed': {
             const admission = await admissionOutcome
-            if (admission.kind === 'admission-failed') throw admission.error
+            if (admission.kind === 'admission-failed') {
+              // The admitted guard's 409 is the admission race's own artifact,
+              // not an answer about the Box that did start: one error-path read
+              // reports the persisted failure when the row carries one, and
+              // keeps the 409 otherwise. Commercial rejections are not
+              // artifacts and report untouched.
+              if (admission.error instanceof BoxConflictError) {
+                throw await this.persistedStartupFailureOrArtifact(box.id, organization.id, admission.error)
+              }
+              throw admission.error
+            }
             box = first.box
             break
           }
@@ -339,8 +353,9 @@ export class BoxliteBoxController {
    * about what failed, but the row often already carries the runner's
    * persisted verdict. When it does, the persisted reason becomes the reported
    * readiness failure; any other state, or a failed read, keeps the original
-   * error. Commercial rejections never reach this read: they are not artifacts
-   * and report untouched.
+   * error. A settled readiness failure never reaches this read — it already
+   * carries the persisted reason. Commercial rejections never reach this
+   * read: they are not artifacts and report untouched.
    */
   private async persistedStartupFailureOrArtifact(
     boxId: string,
