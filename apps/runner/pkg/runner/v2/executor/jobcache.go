@@ -31,7 +31,6 @@ type jobCacheEntry struct {
 	done      bool
 	result    *jobResult
 	reported  bool
-	reporting bool
 	expiresAt time.Time
 }
 
@@ -86,32 +85,9 @@ func (c *jobCache) complete(entry *jobCacheEntry, result *jobResult) {
 	entry.expiresAt = c.now().Add(c.ttl)
 }
 
-// beginReport claims the single in-flight report for an entry: a duplicate
-// accept or a startup replay must not spawn an overlapping report loop for
-// the same result. The claim covers completed, not-yet-reported entries only;
-// a failed attempt releases it so a later replay can retry the report.
-func (c *jobCache) beginReport(entry *jobCacheEntry) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !entry.done || entry.reported || entry.reporting {
-		return false
-	}
-	entry.reporting = true
-	return true
-}
-
 func (c *jobCache) markReported(entry *jobCacheEntry) {
 	c.mu.Lock()
 	entry.reported = true
-	entry.reporting = false
-	c.mu.Unlock()
-}
-
-// abandonReport releases the report claim without marking the entry
-// reported, so a later replay can retry the report.
-func (c *jobCache) abandonReport(entry *jobCacheEntry) {
-	c.mu.Lock()
-	entry.reporting = false
 	c.mu.Unlock()
 }
 

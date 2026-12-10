@@ -136,27 +136,15 @@ func (e *Executor) AcceptDirectCreate(ctx context.Context, job *apiclient.Job) e
 
 	done, result, reported := cache.snapshot(entry)
 	if done && !reported {
-		// The retry only reports the cached result; the payload's memory is
-		// no longer needed once the job has finished executing.
-		job.Payload = nil
 		go e.retryDirectReport(ctx, job, entry, result)
 	}
 	return nil
 }
 
 func (e *Executor) retryDirectReport(ctx context.Context, job *apiclient.Job, entry *jobCacheEntry, result *jobResult) {
-	// One report loop per entry: a duplicate accept racing a startup replay
-	// must not send overlapping report attempts for the same result.
-	if !e.directJobCache().beginReport(entry) {
-		return
-	}
-	// The report lives on the executor's context like every other terminal
-	// callback: an HTTP request that already returned, or a startup sequence
-	// that has moved on, must not own the retry's lifetime.
-	ctx = trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(e.extractTraceContext(ctx, job)))
+	ctx = e.extractTraceContext(ctx, job)
 	if err := e.updateJobStatus(ctx, job.GetId(), result.status, result.resultMetadata, result.errorMessage); err != nil {
 		e.log.ErrorContext(ctx, "Failed to retry direct job status", "job_id", job.GetId(), "error", err)
-		e.directJobCache().abandonReport(entry)
 		return
 	}
 	e.directJobCache().markReported(entry)
@@ -183,7 +171,6 @@ func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
 	if !isNew {
 		done, result, reported := cache.snapshot(entry)
 		if done && !reported {
-			job.Payload = nil
 			go e.retryDirectReport(ctx, job, entry, result)
 		}
 		return
