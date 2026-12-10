@@ -1,0 +1,201 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { Logger } from '@nestjs/common'
+import Redis from 'ioredis'
+import { Singleflight } from '../../common/utils/singleflight.util'
+import { Organization } from '../entities/organization.entity'
+import { OrganizationUser } from '../entities/organization-user.entity'
+
+// Shares the `organization:<id>` key with OrganizationAccessGuard's inline cache,
+// so the TTL matches its window: whichever writer lands last sets the expiry.
+const ORGANIZATION_CACHE_TTL_SECONDS = 10
+const MEMBERSHIP_CACHE_TTL_SECONDS = 10
+const logger = new Logger('OrganizationAccessCache')
+
+const SET_IF_GENERATION = `
+local current = redis.call('GET', KEYS[1]) or '0'
+if current ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+return 1
+`
+
+// The generation counter must outlive any read that captured it, but not live
+// forever for organizations and memberships that are gone; a fresh counter after
+// expiry only costs one lost cache fill, never a stale write.
+const GENERATION_TTL_SECONDS = 3600
+
+const INVALIDATE = `
+local generation = redis.call('INCR', KEYS[1])
+redis.call('DEL', KEYS[2])
+if generation == 1 then redis.call('EXPIRE', KEYS[1], ${GENERATION_TTL_SECONDS}) end
+return generation
+`
+
+export type OrganizationMembershipReference = {
+  organizationId: string
+  userId: string
+}
+
+// Redis keys are exact while a client may spell an organization uuid in any form
+// PostgreSQL accepts: 32 hex digits, case-insensitive, with an optional single hyphen
+// after every group of four except the last, optionally wrapped in balanced braces.
+// Whitespace, a `urn:uuid:` prefix and hyphens anywhere else are rejected by
+// PostgreSQL (22P02), so they keep their own key and fail in the loader instead of
+// being served from the canonical entry. Every reader and writer of
+// `organization:<id>` goes through here.
+const PG_UUID = /^(?:\{[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}\}|[0-9a-f]{4}(?:-?[0-9a-f]{4}){7})$/
+export function canonicalOrganizationId(organizationId: string): string {
+  const spelled = organizationId.toLowerCase()
+  if (!PG_UUID.test(spelled)) return spelled
+  const hex = spelled.replace(/[{}-]/g, '')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+// A user id is an opaque, case-sensitive string from the identity provider, and
+// `organization_user.userId` is a varchar column, so it stays verbatim: two ids
+// that differ only in case are two users and must never share an entry.
+export function organizationMembershipCacheKey(organizationId: string, userId: string): string {
+  return `organization-user:${canonicalOrganizationId(organizationId)}:${userId}`
+}
+
+function generationKey(cacheKey: string): string {
+  return `organization-access:generation:${cacheKey}`
+}
+
+async function invalidate(redis: Redis, cacheKey: string): Promise<void> {
+  try {
+    await redis.eval(INVALIDATE, 2, generationKey(cacheKey), cacheKey)
+  } catch (error) {
+    logger.error(`Failed to invalidate organization access cache ${cacheKey}:`, error)
+  }
+}
+
+export async function invalidateOrganizationAccessCache(redis: Redis, organizationId: string): Promise<void> {
+  await invalidate(redis, `organization:${canonicalOrganizationId(organizationId)}`)
+}
+
+export async function invalidateMembershipAccessCache(
+  redis: Redis,
+  organizationId: string,
+  userId: string,
+): Promise<void> {
+  await invalidate(redis, organizationMembershipCacheKey(organizationId, userId))
+}
+
+export async function invalidateMembershipAccessCaches(
+  redis: Redis,
+  memberships: OrganizationMembershipReference[],
+): Promise<void> {
+  const unique = new Map(
+    memberships.map((membership) => [`${membership.organizationId}:${membership.userId}`, membership]),
+  )
+  await Promise.all(
+    [...unique.values()].map((membership) =>
+      invalidateMembershipAccessCache(redis, membership.organizationId, membership.userId),
+    ),
+  )
+}
+
+export class OrganizationAccessCache {
+  private readonly singleflight = new Singleflight()
+
+  constructor(private readonly redis: Redis) {}
+
+  async getOrganization(
+    organizationId: string,
+    loader: () => Promise<Organization | null>,
+  ): Promise<Organization | null> {
+    return this.read(
+      `organization:${canonicalOrganizationId(organizationId)}`,
+      ORGANIZATION_CACHE_TTL_SECONDS,
+      loader,
+      (raw) => {
+        const organization = Object.assign(Object.create(Organization.prototype), JSON.parse(raw)) as Organization
+        for (const field of ['createdAt', 'updatedAt', 'suspendedAt', 'suspendedUntil'] as const) {
+          const value = organization[field]
+          if (value != null) (organization as any)[field] = new Date(value)
+        }
+        return organization
+      },
+    )
+  }
+
+  async getOrganizationUser(
+    organizationId: string,
+    userId: string,
+    loader: () => Promise<OrganizationUser | null>,
+  ): Promise<OrganizationUser | null> {
+    return this.read(
+      organizationMembershipCacheKey(organizationId, userId),
+      MEMBERSHIP_CACHE_TTL_SECONDS,
+      loader,
+      (raw) => JSON.parse(raw) as OrganizationUser,
+    )
+  }
+
+  async invalidateOrganization(organizationId: string): Promise<void> {
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
+  }
+
+  private async read<T>(
+    cacheKey: string,
+    ttlSeconds: number,
+    loader: () => Promise<T | null>,
+    parse: (raw: string) => T,
+  ): Promise<T | null> {
+    // Redis is an accelerator here: a read or write that fails falls back to the
+    // loader or the loaded value instead of turning a transient cache error into
+    // a denied request.
+    const cached = await this.readEntry(cacheKey)
+    if (cached !== null) {
+      try {
+        return parse(cached)
+      } catch (error) {
+        logger.warn(`Discarding unreadable cache entry ${cacheKey}: ${error}`)
+      }
+    }
+
+    const generation = (await this.readGeneration(generationKey(cacheKey))) ?? '0'
+    const serialized = await this.singleflight.run<string | null>(`${cacheKey}:generation:${generation}`, async () => {
+      const value = await loader()
+      if (!value) return null
+      const raw = JSON.stringify(value)
+      await this.writeEntry(cacheKey, generation, raw, ttlSeconds)
+      return raw
+    })
+    return serialized === null ? null : parse(serialized)
+  }
+
+  private async readEntry(cacheKey: string): Promise<string | null> {
+    try {
+      return await this.redis.get(cacheKey)
+    } catch (error) {
+      logger.warn(`Could not read ${cacheKey} from Redis; loading from the database: ${error}`)
+      return null
+    }
+  }
+
+  private async readGeneration(key: string): Promise<string | null | undefined> {
+    try {
+      return await this.redis.get(key)
+    } catch (error) {
+      logger.warn(
+        `Could not read generation ${key}; loading from the database, coalescing under generation 0: ${error}`,
+      )
+      return undefined
+    }
+  }
+
+  private async writeEntry(cacheKey: string, generation: string, raw: string, ttlSeconds: number): Promise<void> {
+    try {
+      await this.redis.eval(SET_IF_GENERATION, 2, generationKey(cacheKey), cacheKey, generation, raw, ttlSeconds)
+    } catch (error) {
+      logger.warn(`Could not fill ${cacheKey} in Redis; serving the loaded value: ${error}`)
+    }
+  }
+}

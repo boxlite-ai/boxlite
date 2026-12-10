@@ -447,14 +447,12 @@ impl VirtQueues {
         Ok(self.queues.iter().map(Queue::state).collect())
     }
 
+    /// Returns whether `VIRTIO_F_INDIRECT_DESC` is enabled for these queues.
+    pub(crate) fn indirect(&self) -> bool {
+        self.indirect
+    }
+
     /// Returns the current state of queue `index`, if it exists.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Used by device snapshot restore checks in later stages."
-        )
-    )]
     pub(crate) fn state(&self, index: usize) -> Option<QueueState> {
         self.queues.get(index).map(|queue| queue.state())
     }

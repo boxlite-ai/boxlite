@@ -29,6 +29,7 @@ use std::{fmt, io, sync::Arc};
 use serde::{Deserialize, Serialize};
 
 use self::{queue::VirtQueues, worker::VirtioWorkers};
+pub(crate) use crate::bus::{DeviceSnapshot, SnapshotSupport};
 use crate::{events::EventSender, memory::GuestMemoryView};
 
 pub(crate) mod blk;
@@ -70,15 +71,6 @@ pub(crate) struct DeviceSpec {
     pub(crate) queue_max: &'static [u16],
     /// Whether the host can save the device.
     pub(crate) snapshot: SnapshotSupport,
-}
-
-/// Host snapshot capability, not a guest virtio feature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SnapshotSupport {
-    /// The device cannot be saved.
-    Unsupported,
-    /// The device can be saved after it is quiesced.
-    Stopped,
 }
 
 /// What a device constructor gets besides the chipset: the guest memory its
@@ -325,17 +317,6 @@ impl fmt::Display for EventError {
 
 impl std::error::Error for EventError {}
 
-/// A self-owned, versioned device state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DeviceSnapshot {
-    /// The state format identifier.
-    pub(crate) format: u32,
-    /// The state version within `format`.
-    pub(crate) version: u32,
-    /// The device-private payload.
-    pub(crate) payload: Vec<u8>,
-}
-
 /// Canonical snapshot returned by an active [`VirtioDevice`].
 ///
 /// The transport validates and persists `queues` as the single source of truth
@@ -366,13 +347,6 @@ pub(crate) struct RestoreContext {
 
 impl RestoreContext {
     /// Builds an [`ActivationContext`] from this restore context.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Called by device restore implementations in later stages."
-        )
-    )]
     pub(crate) fn into_activation(self) -> ActivationContext {
         ActivationContext {
             memory: self.memory,

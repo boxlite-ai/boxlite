@@ -63,6 +63,8 @@ typedef enum BoxliteErrorCode {
   // Interactive execution session was reaped server-side after disconnect.
   // Reattach is no longer possible — start a new exec.
   SessionReaped = 21,
+  // Hosted organization balance is insufficient for the operation.
+  InsufficientBalance = 22,
 } BoxliteErrorCode;
 
 // Network mode exposed by [`CNetworkInfo`].
@@ -331,7 +333,7 @@ typedef struct DomainHandle CBoxliteDomainHandle;
 // name and `port` a guest port. Passed in, the strings are borrowed for the
 // call; inside a `CDomain`, they belong to it.
 //
-// App targets use `app` with a null `box` and zero `port`; binding is reserved.
+// App targets use `app` with a null `box` and zero `port`, selecting the main environment.
 typedef struct CDomainTarget {
   int32_t type;
   const char *box;
@@ -366,7 +368,8 @@ typedef struct ExecutionHandle CExecutionHandle;
 // C-compatible command descriptor with all BoxCommand options.
 //
 // All string fields are nullable — NULL means "use default".
-// `timeout_secs` of 0.0 means no timeout.
+// `timeout_secs` of 0.0 means no timeout for streaming exec (`boxlite_box_exec`),
+// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync`).
 typedef struct BoxliteCommand {
   // Command to execute (required, must not be NULL).
   const char *command;
@@ -382,7 +385,7 @@ typedef struct BoxliteCommand {
   const char *workdir;
   // User spec (e.g., "nobody", "1000:1000"). NULL = container default.
   const char *user;
-  // Timeout in seconds. 0.0 = no timeout.
+  // Timeout in seconds (0.0 = no timeout for streaming exec; default 30.0s for sync exec).
   double timeout_secs;
   // Enable TTY mode for interactive programs.
   int tty;
@@ -443,6 +446,30 @@ typedef struct ExecResult {
 } ExecResult;
 
 typedef struct ExecResult CBoxliteExecResult;
+
+// Exit status and bounded output of a synchronous non-interactive execution.
+//
+// `stdout_text` and `stderr_text` are always non-NULL and NUL-terminated
+// (`len + 1` bytes allocated), while `stdout_len` and `stderr_len` record the
+// exact byte length (preserving any interior NULs for binary-aware callers).
+// `error_message` is NULL when no error message is present.
+//
+// Release with `boxlite_free_sync_exec_result`.
+typedef struct CSyncExecResult {
+  int exit_code;
+  char *stdout_text;
+  size_t stdout_len;
+  char *stderr_text;
+  size_t stderr_len;
+  bool stdout_truncated;
+  bool stderr_truncated;
+  char *error_message;
+} CSyncExecResult;
+
+// Sync exec completion. On success, the callback owns the non-null result
+// and must release it with `boxlite_free_sync_exec_result`; on failure it is
+// null. The error pointer is borrowed for callback dispatch only.
+typedef void (*CBoxSyncExecCb)(struct CSyncExecResult*, CBoxliteError*, void*);
 
 typedef struct ImageHandle CBoxliteImageHandle;
 
@@ -1545,6 +1572,43 @@ void boxlite_simple_free(CBoxliteSimple *box_runner);
 
 void boxlite_result_free(CBoxliteExecResult *result);
 
+// Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync`. Passing NULL
+// is a no-op.
+//
+// # Safety
+//
+// `result` must be either NULL or a pointer previously returned by
+// `boxlite_box_exec_sync` that has not already been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
+// `error_message` fields have not been mutated by the caller.
+void boxlite_free_sync_exec_result(struct CSyncExecResult *result);
+
+// Execute a non-interactive command synchronously to completion and deliver
+// the result via the runtime event queue (`boxlite_runtime_drain`).
+//
+// `cmd->timeout_secs == 0.0` uses the default 30-second timeout (not no timeout).
+// `max_output_bytes == 0` uses the runtime default (1 MiB).
+// On success, the callback receives an owned `CSyncExecResult*` that must be
+// freed with `boxlite_free_sync_exec_result`.
+//
+// # Safety
+//
+// - If non-NULL, `handle` must point to a valid live `CBoxHandle`.
+// - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
+//   string and array pointers remain valid for the duration of this call
+//   (they are copied before returning and need not outlive submission).
+// - `user_data` is forwarded verbatim to `cb` on completion dispatch. After
+//   this call returns `Ok`, `user_data` must remain valid until `cb` has
+//   finished running, or — if the caller stops draining — until
+//   `boxlite_runtime_free` has returned and all in-flight
+//   `boxlite_runtime_drain` calls have exited.
+// - If non-NULL, `out_error` must point to writable `CBoxliteError` storage.
+enum BoxliteErrorCode boxlite_box_exec_sync(CBoxHandle *handle,
+                                            const struct BoxliteCommand *cmd,
+                                            size_t max_output_bytes,
+                                            CBoxSyncExecCb cb,
+                                            void *user_data,
+                                            CBoxliteError *out_error);
+
 enum BoxliteErrorCode boxlite_image_pull(CBoxliteImageHandle *handle,
                                          const char *image_ref,
                                          CBoxImagePullCb cb,
@@ -1715,6 +1779,33 @@ enum BoxliteErrorCode boxlite_box_mount_add(CBoxHandle *handle,
                                             void *user_data,
                                             CBoxliteError *out_error);
 
+// Deliver a local managed volume, selected by id or name, to a Box. The
+// callback receives JSON with source (empty), target, read_only, state,
+// managed_volume (the volume id), and sub_path (when the mount delivers one
+// directory of the volume). A running Box reports `mounted`; a stopped one
+// saves the mount and reports `configured` for its next start. The Box is
+// never started.
+//
+// `sub_path` selects an existing directory inside the volume; NULL delivers
+// the whole volume. `managed_volume` and `target` are required; the input
+// strings are copied before returning.
+//
+// # Safety
+//
+// `handle` must be NULL or a handle this runtime issued and has not yet
+// freed. Every non-NULL string must point to readable, NUL-terminated storage
+// for the call; it is copied before the function returns. `cb` must be NULL
+// or a valid function of this signature. `user_data` is passed to `cb` and
+// must stay valid until then. A non-NULL `out_error` must be writable.
+enum BoxliteErrorCode boxlite_box_mount_add_managed_volume(CBoxHandle *handle,
+                                                           const char *managed_volume,
+                                                           const char *sub_path,
+                                                           const char *target,
+                                                           bool read_only,
+                                                           CBoxMountCb cb,
+                                                           void *user_data,
+                                                           CBoxliteError *out_error);
+
 // Lazily detach the mount at target, or discard one a stopped Box saved as
 // `configured`. On success the callback receives JSON null. The Box is never
 // started.
@@ -1725,13 +1816,18 @@ enum BoxliteErrorCode boxlite_box_mount_remove(CBoxHandle *handle,
                                                CBoxliteError *out_error);
 
 // Read the mounts of the Box as a JSON array, including any saved as
-// `configured` for its next start. The Box is never started.
+// `configured` for its next start. Each entry has source, target, read_only
+// and state. Volume entries have an empty source and managed_volume (id),
+// plus sub_path for a mount that delivers one directory of the volume.
+// The Box is never started.
 enum BoxliteErrorCode boxlite_box_mount_list(CBoxHandle *handle,
                                              CBoxMountCb cb,
                                              void *user_data,
                                              CBoxliteError *out_error);
 
 // Read the mount at target as JSON. An absent target returns JSON null.
+// Fields match list entries: source, target, read_only, state, and for
+// volumes an empty source, managed_volume (id), and optional sub_path.
 enum BoxliteErrorCode boxlite_box_mount_get(CBoxHandle *handle,
                                             const char *target,
                                             CBoxMountCb cb,
@@ -1886,6 +1982,20 @@ void boxlite_options_add_bind_mount(CBoxliteOptions *opts,
                                     const char *host_path,
                                     const char *guest_path,
                                     int read_only);
+
+// Bind a directory from a cloud-managed volume root.
+//
+// `sub_path` is a relative path below `host_path`; an empty string selects
+// the whole root. The Go SDK validates it before calling this entry point;
+// raw C callers must do the same, because invalid values otherwise fail later
+// when the guest starts. When `read_only` is zero, the guest may create
+// missing subpath components inside `host_path`. A read-only mount never
+// creates or modifies the volume.
+void boxlite_options_add_bind_mount_subdir(CBoxliteOptions *opts,
+                                           const char *host_path,
+                                           const char *guest_path,
+                                           const char *sub_path,
+                                           int read_only);
 
 // Mount a managed volume, addressed by its server-assigned id **or** by its
 // name — the server resolves either.

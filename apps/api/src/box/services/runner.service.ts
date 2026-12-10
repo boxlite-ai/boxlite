@@ -26,6 +26,7 @@ import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
+import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
@@ -239,6 +240,14 @@ export class RunnerService {
     return RunnerFullDto.fromRunner(runner, region?.regionType)
   }
 
+  /** The row as stored now, for a caller that compares credentials instead of trusting a cached copy. */
+  async findOneFullUncachedOrFail(id: string): Promise<RunnerFullDto> {
+    const runner = await this.findOneUncachedOrFail(id)
+    const region = await this.regionService.findOne(runner.region)
+
+    return RunnerFullDto.fromRunner(runner, region?.regionType)
+  }
+
   async findOneByDomain(domain: string): Promise<Runner | null> {
     return this.runnerRepository.findOneBy({ domain })
   }
@@ -323,10 +332,15 @@ export class RunnerService {
     })
 
     const { requiredCapability } = params
-    return runners
-      .filter((runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability))
-      .sort((a, b) => b.availabilityScore - a.availabilityScore)
-      .slice(0, 10)
+    const eligible = runners.filter(
+      (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
+    )
+    if (requiredCapability !== undefined && eligible.length === 0 && runners.length > 0) {
+      this.logger.warn(
+        `No runner advertises ${requiredCapability}; ${runners.length} otherwise eligible runner(s) were filtered`,
+      )
+    }
+    return eligible.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
   }
 
   /**
@@ -631,6 +645,7 @@ export class RunnerService {
                       signal: abortController.signal,
                       infoFailed: runnerInfoFailed,
                       nestedVirtualizationEnabled: runnerInfo?.nestedVirtualizationEnabled,
+                      capabilities: runnerInfo?.capabilities,
                     },
                   )
                 })(),
@@ -1056,7 +1071,7 @@ export class RunnerService {
  * condition, and must not re-spell the string to recognise it.
  */
 export const NO_AVAILABLE_RUNNERS = 'No available runners'
-
+export { VOLUME_MOUNT_OPTIONS_CAPABILITY }
 interface AvailabilityScoreParams {
   cpuLoadAverage: number
   cpuUsage: number

@@ -42,6 +42,51 @@ function databaseAcquisitionTimeout(): number {
   return timeout
 }
 
+/**
+ * Like `requiredCount` but for knobs that may legitimately stay unset, and
+ * whose unset state must stay distinguishable from a configured value. Zero is
+ * a valid setting for the floor (no retained idle connections) and for the
+ * idle timeout (pg-pool arms its idle-eviction timer only for a positive
+ * timeout, so zero leaves idle clients connected).
+ */
+function optionalCount(value: string | undefined, name: string, minimum: number): number | undefined {
+  const raw = value?.trim()
+  if (!raw) {
+    return undefined
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${name} must be a whole number, got "${value}"`)
+  }
+  const parsed = Number(raw)
+  if (!Number.isSafeInteger(parsed) || parsed < minimum) {
+    throw new Error(`${name} must be a whole number of at least ${minimum}, got "${value}"`)
+  }
+  return parsed
+}
+
+function databasePool(): { max: number; min: number; idleTimeoutMillis: number } {
+  const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
+  // The floor stays 0 unless a deployment opts in: stages on small tiers
+  // (a 25-50 connection default) cannot afford an accidental 20-connection
+  // floor, and pg's own ceiling default is 10. Sized stages raise both knobs
+  // through their stage store (for example DB_POOL_MIN=20, DB_POOL_MAX=25).
+  const min = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 0
+  const effectiveMax = max ?? Math.max(10, min)
+  const idleTimeoutMillis = optionalCount(process.env.DB_POOL_IDLE_TIMEOUT_MS, 'DB_POOL_IDLE_TIMEOUT_MS', 0) ?? 30_000
+  // The idle timeout parks clients on a setTimeout, and Node clamps delays
+  // past the 32-bit timer limit down to 1ms — a huge configured timeout would
+  // evict immediately instead of never, so fail the boot like the acquisition
+  // timeout above does.
+  if (idleTimeoutMillis > 2_147_483_647) {
+    throw new Error('DB_POOL_IDLE_TIMEOUT_MS exceeds the Node.js timer limit')
+  }
+  return {
+    max: effectiveMax,
+    min: Math.min(min, effectiveMax),
+    idleTimeoutMillis,
+  }
+}
+
 function organizationInvitationTtlSeconds(): number {
   const name = 'ORGANIZATION_INVITATION_TTL_SECONDS'
   const seconds = requiredCount(process.env[name], 604800, name)
@@ -399,6 +444,37 @@ export function boxMigrationConfig(env: NodeJS.ProcessEnv = process.env) {
   return { archivePrefix: `${scheme}${segments.join('/')}/` }
 }
 
+/**
+ * Batched flush of runner job-status updates. Batching defaults to true; only an
+ * explicit `JOB_STATUS_BATCH_FLUSH_ENABLED=false` disables it: each update then
+ * runs its own single-row statement outside the shared queue and single-flight
+ * gate, restoring per-request concurrency and failure isolation.
+ *
+ * Exported so its rule can be tested directly rather than through an import
+ * whose side effect is reading the process environment.
+ */
+export function jobStatusFlushConfig(env: NodeJS.ProcessEnv = process.env) {
+  return {
+    batchEnabled: env.JOB_STATUS_BATCH_FLUSH_ENABLED?.trim().toLowerCase() !== 'false',
+  }
+}
+
+/**
+ * Read-side toggle for the exec admission snapshots. Reads default to on; only
+ * an explicit `BOX_EXEC_SNAPSHOT_READ_ENABLED=false` disables them, which sends
+ * every exec admission back through the full lookup path (`findOneByIdOrName`,
+ * served by the query-result cache and PostgreSQL). Useful to keep admission
+ * accurate while a write-through rollout is incomplete.
+ *
+ * Exported so its rule can be tested directly rather than through an import
+ * whose side effect is reading the process environment.
+ */
+export function boxExecSnapshotConfig(env: NodeJS.ProcessEnv = process.env) {
+  return {
+    readEnabled: env.BOX_EXEC_SNAPSHOT_READ_ENABLED?.trim().toLowerCase() !== 'false',
+  }
+}
+
 export const DEFAULT_PLATFORM_SUBDOMAIN_MIN_LENGTH = 5
 /** A DNS label is at most 63 octets (RFC 1035 §2.3.4). */
 export const DNS_LABEL_MAX_LENGTH = 63
@@ -641,9 +717,7 @@ const configuration = {
       rejectUnauthorized: process.env.DB_TLS_REJECT_UNAUTHORIZED !== 'false',
     },
     pool: {
-      max: process.env.DB_POOL_MAX && parseInt(process.env.DB_POOL_MAX, 10),
-      min: process.env.DB_POOL_MIN && parseInt(process.env.DB_POOL_MIN, 10),
-      idleTimeoutMillis: process.env.DB_POOL_IDLE_TIMEOUT_MS && parseInt(process.env.DB_POOL_IDLE_TIMEOUT_MS, 10),
+      ...databasePool(),
       connectionTimeoutMillis: databaseAcquisitionTimeout(),
     },
   },
@@ -719,6 +793,12 @@ const configuration = {
     // Which object store backs volume buckets. Must match the runner's
     // VOLUME_STORAGE_BACKEND: the API creates the bucket the runner mounts.
     storageBackend: process.env.VOLUME_STORAGE_BACKEND || 's3',
+    // Rollout switches for the cloud mount-option API surface. They default
+    // off so an API deployed before its Runner fleet does not advertise
+    // readOnly/typed mounts. Turn them on per environment after the fleet is
+    // ready; the same values gate create admission below.
+    readOnlyEnabled: process.env.VOLUME_READ_ONLY_ENABLED === 'true',
+    typedMountsEnabled: process.env.TYPED_MOUNTS_ENABLED === 'true',
     // Filestore is a GCP deployment feature. The deployment turns it off on
     // other clouds; local APIs default to enabled so an explicit instance list
     // keeps working without hosted deployment metadata.
@@ -753,6 +833,9 @@ const configuration = {
   },
   domain: domainConfig(),
   audit: {
+    asyncWritesEnabled: process.env.AUDIT_ASYNC_WRITES_ENABLED !== 'false',
+    writeBatchingEnabled: process.env.AUDIT_WRITE_BATCHING_ENABLED !== 'false',
+    consumerThreadEnabled: process.env.BOXLITE_AUDIT_CONSUMER_THREAD_ENABLED !== 'false',
     retentionDays: process.env.AUDIT_LOG_RETENTION_DAYS
       ? parseInt(process.env.AUDIT_LOG_RETENTION_DAYS, 10)
       : undefined,
@@ -939,6 +1022,12 @@ const configuration = {
     prefix: process.env.API_KEY_PREFIX || 'blk',
     validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10', 10),
     userCacheTtlSeconds: parseInt(process.env.API_KEY_USER_CACHE_TTL_SECONDS || '60', 10),
+  },
+  runnerAuthCache: {
+    enabled: process.env.ENABLE_RUNNER_AUTH_CACHE !== 'false',
+  },
+  apiModuleCache: {
+    enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
   },
   runnerHealthTimeout: parseInt(process.env.RUNNER_HEALTH_TIMEOUT_SECONDS || '3', 10),
   warmPool: {

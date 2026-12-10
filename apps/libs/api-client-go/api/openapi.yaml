@@ -851,6 +851,16 @@ paths:
         schema:
           type: number
         style: form
+      - description: "Comma-separated capabilities the polling runner binary itself\
+          \ provides (e.g. filestore,volume-mount-options). Jobs that require a capability\
+          \ only return to a poll that declares it."
+        explode: true
+        in: query
+        name: capabilities
+        required: false
+        schema:
+          type: string
+        style: form
       responses:
         "200":
           content:
@@ -1042,7 +1052,16 @@ paths:
   /users/me:
     get:
       operationId: getAuthenticatedUser
-      parameters: []
+      parameters:
+      - description: Referral code of the inviting organization; read only on the
+          request that creates the account
+        explode: false
+        in: header
+        name: X-BoxLite-Referral-Code
+        required: false
+        schema:
+          type: string
+        style: simple
       responses:
         "200":
           content:
@@ -1050,6 +1069,34 @@ paths:
               schema:
                 $ref: "#/components/schemas/User"
           description: User details
+        "422":
+          content:
+            application/json:
+              examples:
+                invalid_referral_code:
+                  value:
+                    statusCode: 422
+                    error: Unprocessable Entity
+                    message: Invalid referral code
+                    code: invalid_referral_code
+              schema:
+                type: object
+          description: invalid_referral_code. Use a different referral code or continue
+            without one.
+        "503":
+          content:
+            application/json:
+              examples:
+                referral_unavailable:
+                  value:
+                    statusCode: 503
+                    error: Service Unavailable
+                    message: Referral codes cannot be checked right now; try again
+                      later
+                    code: referral_unavailable
+              schema:
+                type: object
+          description: referral_unavailable. Retry with the same referral code later.
       security:
       - bearer: []
       - oauth2:
@@ -4203,6 +4250,7 @@ components:
         mountPath: /data
         filestore: ""
         subpath: users/alice
+        readOnly: false
       properties:
         volumeId:
           description: The ID of the volume (bucket-backed or Filestore-backed)
@@ -4218,11 +4266,16 @@ components:
           description: The Filestore instance reference; absent for bucket-backed
             volumes
         subpath:
-          description: "Optional subpath within the volume to mount. When specified,\
-            \ only this S3 prefix will be accessible. When omitted, the entire volume\
-            \ is mounted."
+          description: "Optional relative subdirectory within the volume. Cloud read-write\
+            \ mounts create a missing subpath; cloud read-only mounts fail without\
+            \ creating it. When omitted, the entire volume is mounted."
           example: users/alice
           type: string
+        readOnly:
+          description: "Mount this Box read-only. The mount is enforced by the runtime,\
+            \ not only by the guest mount flags. Defaults to false."
+          example: false
+          type: boolean
       required:
       - mountPath
       - volumeId
@@ -4278,10 +4331,12 @@ components:
           mountPath: /data
           filestore: ""
           subpath: users/alice
+          readOnly: false
         - volumeId: volume123
           mountPath: /data
           filestore: ""
           subpath: users/alice
+          readOnly: false
         createdAt: 2024-10-01T12:00:00Z
         updatedAt: 2024-10-01T12:00:00Z
         lastActivityAt: 2024-10-01T12:00:00Z
@@ -4478,10 +4533,12 @@ components:
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           - volumeId: volume123
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           createdAt: 2024-10-01T12:00:00Z
           updatedAt: 2024-10-01T12:00:00Z
           lastActivityAt: 2024-10-01T12:00:00Z
@@ -4518,10 +4575,12 @@ components:
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           - volumeId: volume123
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           createdAt: 2024-10-01T12:00:00Z
           updatedAt: 2024-10-01T12:00:00Z
           lastActivityAt: 2024-10-01T12:00:00Z
@@ -4606,10 +4665,23 @@ components:
       required:
       - executionId
       type: object
+    AttachError:
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+      required:
+      - code
+      - message
+      type: object
     AttachTicket:
       example:
         ticket: ticket
         expiresIn: 30
+        attachError:
+          code: insufficient_balance
+          message: Insufficient balance. Top up your organization to continue.
       properties:
         ticket:
           description: "Single-use credential for the attach WebSocket, sent as its\
@@ -4619,6 +4691,13 @@ components:
           description: Seconds until the ticket expires
           example: 30
           type: number
+        attachError:
+          allOf:
+          - $ref: "#/components/schemas/AttachError"
+          description: Current reason an attach handshake would be refused
+          example:
+            code: insufficient_balance
+            message: Insufficient balance. Top up your organization to continue.
       required:
       - expiresIn
       - ticket

@@ -8,25 +8,37 @@
 
 use std::io;
 
-use virtio_queue::DescriptorChain;
+use serde::{Deserialize, Serialize};
+use virtio_queue::{DescriptorChain, QueueState};
 use vm_memory::GuestAddress;
 
 use crate::memory::{GuestMemoryMmap, ReclaimPolicy, ReclaimRange, host_page_size};
 use crate::virtio::{
-    ActivationContext, DeviceError, DeviceEvent, DeviceSpec, FeatureError, SnapshotSupport,
-    VirtioDevice, queue::Completion,
+    ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
+    RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice, VirtioDeviceSnapshot,
+    queue::{Completion, QueueSnapshot},
 };
 
 const REPORTING: u64 = 1 << 5;
 const MAX_DESCRIPTORS: usize = 256;
 const MAX_CONTROL_RANGES: usize = 9;
+const SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VBLN");
+const SNAPSHOT_VERSION: u32 = 1;
+const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BalloonSnapshot {
+    negotiated_features: u64,
+    actual: u32,
+}
+
 const SPEC: DeviceSpec = DeviceSpec {
     device_id: 5,
     name: "balloon",
     features: REPORTING,
     config_len: 8,
     queue_max: &[256; 3],
-    snapshot: SnapshotSupport::Unsupported,
+    snapshot: SnapshotSupport::Stopped,
 };
 
 pub(crate) struct VirtioBalloon {
@@ -50,6 +62,43 @@ impl VirtioBalloon {
             control_ranges: [(GuestAddress(0), 0, 0); MAX_CONTROL_RANGES],
             control_count: 0,
         })
+    }
+
+    fn attach_active(&mut self, ctx: ActivationContext) -> Result<(), DeviceError> {
+        if self.context.is_some()
+            || ctx.queues.len() != 3
+            || !ctx.queues.is_ready(0)
+            || !ctx.queues.is_ready(1)
+            || (self.features & REPORTING != 0 && !ctx.queues.is_ready(2))
+        {
+            return Err(DeviceError::NeedsReset("balloon queues"));
+        }
+        let mut control_ranges = [(GuestAddress(0), 0, 0); MAX_CONTROL_RANGES];
+        let mut control_count = 0;
+        let snapshot = vm_memory::GuestAddressSpace::memory(&ctx.memory);
+        for range in ctx.queues.control_ranges() {
+            let slot = control_ranges
+                .get_mut(control_count)
+                .ok_or(DeviceError::NeedsReset("balloon queue control ranges"))?;
+            if range.0.0.checked_add(range.1 as u64).is_none() {
+                return Err(DeviceError::NeedsReset(
+                    "balloon queue control range overflow",
+                ));
+            }
+            let slice = vm_memory::GuestMemoryBackend::get_slice(&*snapshot, range.0, range.1)
+                .map_err(|_| DeviceError::NeedsReset("balloon queue control region"))?;
+            let host = slice.ptr_guard().as_ptr() as usize;
+            host.checked_add(range.1).ok_or(DeviceError::NeedsReset(
+                "balloon queue control host overflow",
+            ))?;
+            *slot = (range.0, range.1, host);
+            control_count += 1;
+        }
+        drop(snapshot);
+        self.control_ranges = control_ranges;
+        self.control_count = control_count;
+        self.context = Some(ctx);
+        Ok(())
     }
 }
 
@@ -109,38 +158,7 @@ impl VirtioDevice for VirtioBalloon {
     }
 
     fn activate(&mut self, ctx: ActivationContext) -> Result<(), DeviceError> {
-        if self.context.is_some()
-            || ctx.queues.len() != 3
-            || !ctx.queues.is_ready(0)
-            || !ctx.queues.is_ready(1)
-            || (self.features & REPORTING != 0 && !ctx.queues.is_ready(2))
-        {
-            return Err(DeviceError::NeedsReset("balloon queues"));
-        }
-        self.control_count = 0;
-        let snapshot = vm_memory::GuestAddressSpace::memory(&ctx.memory);
-        for range in ctx.queues.control_ranges() {
-            let slot = self
-                .control_ranges
-                .get_mut(self.control_count)
-                .ok_or(DeviceError::NeedsReset("balloon queue control ranges"))?;
-            if range.0.0.checked_add(range.1 as u64).is_none() {
-                return Err(DeviceError::NeedsReset(
-                    "balloon queue control range overflow",
-                ));
-            }
-            let slice = vm_memory::GuestMemoryBackend::get_slice(&*snapshot, range.0, range.1)
-                .map_err(|_| DeviceError::NeedsReset("balloon queue control region"))?;
-            let host = slice.ptr_guard().as_ptr() as usize;
-            host.checked_add(range.1).ok_or(DeviceError::NeedsReset(
-                "balloon queue control host overflow",
-            ))?;
-            *slot = (range.0, range.1, host);
-            self.control_count += 1;
-        }
-        drop(snapshot);
-        self.context = Some(ctx);
-        Ok(())
+        self.attach_active(ctx)
     }
 
     fn reset(&mut self) -> Result<(), DeviceError> {
@@ -184,6 +202,94 @@ impl VirtioDevice for VirtioBalloon {
         if notify {
             ctx.interrupt.raise();
         }
+        Ok(())
+    }
+
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Err(SnapshotError::InvalidState("balloon device is not active"));
+        };
+        let states = ctx.queues.save()?;
+        let Ok(states): Result<[QueueState; 3], _> = states.try_into() else {
+            return Err(SnapshotError::InvalidState("balloon queue count mismatch"));
+        };
+        if states.iter().any(|q| q.next_avail != q.next_used) {
+            return Err(SnapshotError::InvalidState("balloon queue indices diverge"));
+        }
+        let queues = states.into_iter().map(QueueSnapshot::from).collect();
+        let snap = BalloonSnapshot {
+            negotiated_features: self.features,
+            actual: self.actual,
+        };
+        let payload = postcard::to_allocvec(&snap)
+            .map_err(|_| SnapshotError::InvalidState("encoding balloon snapshot failed"))?;
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: SNAPSHOT_FORMAT,
+                version: SNAPSHOT_VERSION,
+                payload,
+            },
+        })
+    }
+
+    fn restore_state(
+        &mut self,
+        state: DeviceSnapshot,
+        ctx: RestoreContext,
+    ) -> Result<(), DeviceError> {
+        if self.context.is_some() {
+            return Err(DeviceError::NeedsReset("balloon device is already active"));
+        }
+        if state.format != SNAPSHOT_FORMAT {
+            return Err(DeviceError::NeedsReset("invalid balloon snapshot format"));
+        }
+        if state.version != SNAPSHOT_VERSION {
+            return Err(DeviceError::NeedsReset(
+                "unsupported balloon snapshot version",
+            ));
+        }
+        if state.payload.len() > MAX_SNAPSHOT_PAYLOAD_LEN {
+            return Err(DeviceError::NeedsReset(
+                "oversized balloon snapshot payload",
+            ));
+        }
+        let (snap, trailing) = postcard::take_from_bytes::<BalloonSnapshot>(&state.payload)
+            .map_err(|_| DeviceError::NeedsReset("invalid balloon snapshot payload"))?;
+        if !trailing.is_empty() {
+            return Err(DeviceError::NeedsReset(
+                "trailing bytes in balloon snapshot",
+            ));
+        }
+        if snap.negotiated_features != self.features {
+            return Err(DeviceError::NeedsReset("balloon snapshot feature mismatch"));
+        }
+        if ctx.queues.len() != 3 {
+            return Err(DeviceError::NeedsReset("balloon queue count mismatch"));
+        }
+        if ctx.queues.indirect() {
+            return Err(DeviceError::NeedsReset(
+                "balloon snapshot indirect unsupported",
+            ));
+        }
+        for index in 0..3 {
+            let queue_state = ctx
+                .queues
+                .state(index)
+                .ok_or(DeviceError::NeedsReset("balloon queue count mismatch"))?;
+            if queue_state.event_idx_enabled {
+                return Err(DeviceError::NeedsReset(
+                    "balloon snapshot event_idx unsupported",
+                ));
+            }
+            if queue_state.next_avail != queue_state.next_used {
+                return Err(DeviceError::NeedsReset(
+                    "balloon snapshot queue indices diverge",
+                ));
+            }
+        }
+        self.attach_active(ctx.into_activation())?;
+        self.actual = snap.actual;
         Ok(())
     }
 }

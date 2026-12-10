@@ -187,6 +187,7 @@ describe('API timing trace relationships', () => {
 
     const jobs = new JobService(
       { insert: jest.fn().mockResolvedValue(undefined) } as any,
+      {} as any,
       { lpush: jest.fn().mockResolvedValue(1) } as any,
       {} as any,
     )
@@ -213,6 +214,7 @@ describe('API timing trace relationships', () => {
     await new Promise(setImmediate)
 
     const jobs = new JobService(
+      {} as any,
       {} as any,
       {
         lpush: jest.fn(async () => {
@@ -288,6 +290,7 @@ describe('API timing trace relationships', () => {
       boxActivityService: { updateLastActivityAt: jest.fn().mockResolvedValue(undefined) },
       organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
       eventEmitter: { emit: jest.fn() },
+      findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       findOneByIdOrName: BoxService.prototype.findOneByIdOrName,
       updateLastActivityAt: BoxService.prototype.updateLastActivityAt,
       ensureStartedForProxy: BoxService.prototype.ensureStartedForProxy,
@@ -302,7 +305,14 @@ describe('API timing trace relationships', () => {
         findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
       },
     })
-    const controller = new BoxliteProxyController(boxService as any, runnerService, autoResume, {} as any)
+    const controller = new BoxliteProxyController(
+      boxService as any,
+      runnerService,
+      autoResume,
+      {} as any,
+      { forTarget: () => ({}), forTransfer: () => ({}) } as never,
+      { assertOrganizationIsNotSuspended: () => undefined } as never,
+    )
     const req = {
       method: 'POST',
       url: '/exec',

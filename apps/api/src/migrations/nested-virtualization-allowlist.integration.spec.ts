@@ -6,6 +6,9 @@ import { OrganizationRole } from '../organization/entities/organization-role.ent
 import { OrganizationUser } from '../organization/entities/organization-user.entity'
 import { OrganizationInvitation } from '../organization/entities/organization-invitation.entity'
 import { OrganizationService } from '../organization/services/organization.service'
+import { UserEmailVerifiedEvent } from '../user/events/user-email-verified.event'
+import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../common/utils/singleflight.util'
 import { AddNestedVirtualizationAllowlist1793870400000 } from './pre-deploy/1793870400000-add-nested-virtualization-allowlist-migration'
 import PreDeployDataSource from './pre-deploy/data-source'
 import { EncryptionService } from '../encryption/encryption.service'
@@ -48,7 +51,16 @@ describeWithDatabase('Organization nesting allowlist storage (real PostgreSQL)',
       await runner.release()
     }
     service = Object.create(OrganizationService.prototype)
-    Object.assign(service, { organizationRepository: organizations, activeJobs: new Set() })
+    // The writers under test invalidate the access caches after they save; the
+    // service holds those collaborators as instance fields that `Object.create` skips.
+    Object.assign(service, {
+      organizationRepository: organizations,
+      activeJobs: new Set(),
+      configService: { get: () => undefined },
+      nestedVirtualizationCache: new TtlLruCache<string, boolean>(1_000, 60_000),
+      nestedVirtualizationSingleflight: new Singleflight(),
+      redis: { eval: async () => 1 },
+    })
   })
   beforeEach(async () => {
     await organizations.update(organizationId, { nestedVirtualizationEnabled: false })
@@ -138,7 +150,11 @@ describeWithDatabase('Organization nesting allowlist storage (real PostgreSQL)',
             return { organization: stale } as any
           })
           try {
-            await service.handleUserEmailVerifiedEvent({ entityManager: manager, userId: 'owner' } as any)
+            // Driven the way UserService.update drives it: the handler defers its
+            // cache invalidation onto the transactional event, which commits afterwards.
+            const verified = new UserEmailVerifiedEvent(manager, 'owner')
+            await service.handleUserEmailVerifiedEvent(verified)
+            await verified.runAfterCommitTasks()
           } finally {
             find.mockRestore()
           }

@@ -617,7 +617,9 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	for _, vol := range volumeMounts {
 		// The bucket is already FUSE-mounted on this host, so the runner is a
 		// host-bind consumer even though the box is mounting a managed volume.
-		opts = append(opts, boxlite.WithBindMount(vol.hostPath, vol.mountPath))
+		// hostPath stays at the volume root; subPath and readOnly remain part
+		// of the mount configuration so guest resolution can enforce them.
+		opts = append(opts, bindMountOption(vol))
 	}
 
 	if len(volumeMounts) > 0 {
@@ -802,6 +804,9 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 		if isFilestoreVolumePreparationError(err) {
 			return "", err
 		}
+		// Other preparation failures must not block the native box lookup: the
+		// recovery path logs what it could not re-establish and lets the box's
+		// own mount configuration decide the outcome.
 		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 	}
 
@@ -1055,15 +1060,14 @@ func (c *Client) ListInfo(ctx context.Context) ([]boxlite.BoxInfo, error) {
 	return c.listPublicBoxes(ctx)
 }
 
-// TakeSSHUsage borrows its own native handle, so telemetry cannot evict or
-// close a business operation's cached handle. This read never boots the box.
-func (c *Client) TakeSSHUsage(ctx context.Context, nativeID string) (*boxlite.SSHUsageBatch, error) {
+// WatchSSHUsage holds a separate native handle for the subscription.
+func (c *Client) WatchSSHUsage(ctx context.Context, nativeID string, receive func(*boxlite.SSHUsageBatch)) error {
 	box, err := c.runtime.Get(ctx, nativeID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer box.Close()
-	return box.SSH().RunnerTakeUsage(ctx)
+	return box.SSH().RunnerWatchUsage(ctx, receive)
 }
 
 // GetBox retrieves a box handle from cache or fetches it from the runtime.

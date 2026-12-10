@@ -25,7 +25,7 @@ function makePendingJob(id: string): Job {
   } as unknown as Job
 }
 
-function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean) {
+function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean, mountOptionsBoxIds: string[] = []) {
   const jobRepository = {
     find: jest.fn().mockResolvedValue(pendingJobs),
     update: jest.fn(async () => ({
@@ -35,14 +35,24 @@ function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean) 
     create: jest.fn((row: Job) => row),
     save: jest.fn(),
   }
+  const boxRepository = {
+    find: jest.fn().mockResolvedValue(
+      mountOptionsBoxIds.map((id) => ({
+        id,
+        volumes: [{ volumeId: 'vol-1', mountPath: '/data', readOnly: true }],
+      })),
+    ),
+  }
 
-  const service = new JobService(jobRepository as any, {} as any, {} as any)
-  return { service, jobRepository }
+  const service = new JobService(jobRepository as any, boxRepository as any, {} as any, {} as any)
+  return { service, jobRepository, boxRepository }
 }
 
 // claimPendingJobs is private; poll routing is exercised elsewhere.
-function claimPendingJobs(service: JobService, runnerId: string, limit: number) {
-  return (service as any).claimPendingJobs(runnerId, limit) as Promise<Array<{ id: string; status: JobStatus }>>
+function claimPendingJobs(service: JobService, runnerId: string, limit: number, capabilities: string[] = []) {
+  return (service as any).claimPendingJobs(runnerId, limit, capabilities) as Promise<
+    Array<{ id: string; status: JobStatus }>
+  >
 }
 
 describe('JobService.claimPendingJobs', () => {
@@ -93,12 +103,75 @@ describe('JobService.claimPendingJobs', () => {
 
     await expect(claimPendingJobs(service, 'runner-1', 10)).rejects.toThrow('deadlock detected')
   })
+
+  // A runner id survives binary rollbacks, and the stored capability report
+  // can outlive the binary that wrote it. The claim must therefore trust the
+  // poll's own declaration, not the report: a rolled-back binary polls without
+  // declaring volume-mount-options, and its queued read-only creates stay
+  // pending instead of being executed writable.
+  it('leaves a mount-options job pending when the poll does not declare the capability', async () => {
+    const jobs = [makePendingJob('job-1')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-1'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10)
+
+    expect(claimed).toEqual([])
+    // Classification reads the persisted volumes with a valid query: a
+    // where-clause on the transient `requiresVolumeMountOptions` marker
+    // throws EntityPropertyNotFoundError in TypeORM.
+    expect(boxRepository.find).toHaveBeenCalledWith({
+      where: { id: In(['box-job-1']) },
+      select: ['id', 'volumes'],
+    })
+  })
+
+  it('claims a mount-options job when the poll itself declares the capability', async () => {
+    const jobs = [makePendingJob('job-1')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-1'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10, ['volume-mount-options'])
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-1'])
+    expect(boxRepository.find).toHaveBeenCalledTimes(1)
+  })
+
+  it('still claims ordinary jobs from a poll that declares no capabilities', async () => {
+    const jobs = [makePendingJob('job-gated'), makePendingJob('job-plain')]
+    const { service, jobRepository } = makeService(jobs, () => true, ['box-job-gated'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10)
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
+    expect(jobRepository.update).toHaveBeenCalledWith(
+      { id: In(['job-plain']), status: JobStatus.PENDING },
+      expect.objectContaining({ status: JobStatus.IN_PROGRESS }),
+      { returning: ['id'] },
+    )
+  })
+
+  it('does not let gated jobs starve ordinary jobs queued behind them', async () => {
+    const jobs = [makePendingJob('job-gated-1'), makePendingJob('job-gated-2'), makePendingJob('job-plain')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-gated-1', 'box-job-gated-2'])
+
+    // limit 2: the two gated jobs sit ahead of the plain job in createdAt
+    // order. Eligibility is applied before the window, so the plain job is
+    // claimed instead of the poll returning nothing forever.
+    const claimed = await claimPendingJobs(service, 'runner-1', 2)
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
+    // The classification query covers every BOX job in the batch; gating is
+    // applied to the classified set before the window.
+    expect(boxRepository.find).toHaveBeenCalledWith({
+      where: { id: In(['box-job-gated-1', 'box-job-gated-2', 'box-job-plain']) },
+      select: ['id', 'volumes'],
+    })
+  })
 })
 
 describe('JobService.findJobsForRunner', () => {
   it('keeps numbered pages and seeks by immutable ID for cursor requests', async () => {
     const repository = { findAndCount: jest.fn().mockResolvedValue([[], 0]) }
-    const service = new JobService(repository as any, {} as any, {} as any)
+    const service = new JobService(repository as any, { find: async () => [] } as any, {} as any, {} as any)
     const status = JobStatus.IN_PROGRESS
     const runnerId = 'runner-1'
     await service.findJobsForRunner(runnerId)

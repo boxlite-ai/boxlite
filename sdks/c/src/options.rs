@@ -208,6 +208,26 @@ pub unsafe extern "C" fn boxlite_options_add_bind_mount(
     options_add_bind_mount(opts, host_path, guest_path, read_only)
 }
 
+/// Bind a directory from a cloud-managed volume root.
+///
+/// `sub_path` is a relative path below `host_path`; an empty string selects
+/// the whole root. The Go SDK validates it before calling this entry point;
+/// raw C callers must do the same, because invalid values otherwise fail later
+/// when the guest starts. When `read_only` is zero, the guest may create
+/// missing subpath components inside `host_path`. A read-only mount never
+/// creates or modifies the volume.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_options_add_bind_mount_subdir(
+    opts: *mut CBoxliteOptions,
+    host_path: *const c_char,
+    guest_path: *const c_char,
+    sub_path: *const c_char,
+    read_only: c_int,
+) {
+    unsafe { mark_checkpoint_override(opts) };
+    options_add_bind_mount_subdir(opts, host_path, guest_path, sub_path, read_only)
+}
+
 /// Mount a managed volume, addressed by its server-assigned id **or** by its
 /// name — the server resolves either.
 ///
@@ -645,6 +665,30 @@ pub unsafe fn options_add_bind_mount(
     }
 }
 
+pub unsafe fn options_add_bind_mount_subdir(
+    handle: *mut OptionsHandle,
+    host_path: *const c_char,
+    guest_path: *const c_char,
+    sub_path: *const c_char,
+    read_only: c_int,
+) {
+    unsafe {
+        if handle.is_null() || host_path.is_null() || guest_path.is_null() || sub_path.is_null() {
+            return;
+        }
+        if let (Ok(h), Ok(g), Ok(s)) = (
+            c_str_to_string(host_path),
+            c_str_to_string(guest_path),
+            c_str_to_string(sub_path),
+        ) {
+            (*handle)
+                .options
+                .volumes
+                .push(VolumeSpec::cloud_bind_mount(h, g, s, read_only != 0));
+        }
+    }
+}
+
 pub unsafe fn options_add_managed_volume(
     handle: *mut OptionsHandle,
     managed_volume: *const c_char,
@@ -902,6 +946,38 @@ mod headers_map_tests {
     use super::*;
     use std::ffi::CString;
     use std::ptr;
+
+    #[test]
+    fn bind_mount_subdir_ffi_maps_the_cloud_contract() {
+        let host = CString::new("/mnt/boxlite-volume-id").unwrap();
+        let guest = CString::new("/workspace").unwrap();
+        let sub_path = CString::new("team/backend").unwrap();
+        let mut handle = OptionsHandle {
+            options: BoxOptions::default().into(),
+            name: None,
+            checkpoint_override: false,
+            checkpoint_selected: false,
+        };
+
+        unsafe {
+            options_add_bind_mount_subdir(
+                &mut handle,
+                host.as_ptr(),
+                guest.as_ptr(),
+                sub_path.as_ptr(),
+                1,
+            );
+        }
+
+        let volume = handle.options.volumes.first().expect("map the C volume");
+        assert_eq!(volume.managed_volume.as_deref(), Some(""));
+        assert_eq!(volume.host_path, "/mnt/boxlite-volume-id");
+        assert_eq!(volume.guest_path, "/workspace");
+        assert_eq!(volume.sub_path.as_deref(), Some("team/backend"));
+        assert!(volume.cloud_volume);
+        assert!(volume.read_only);
+        volume.validate().expect("the FFI mapping must stay valid");
+    }
 
     #[test]
     fn secret_headers_ffi_preserves_templates() {

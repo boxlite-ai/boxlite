@@ -348,6 +348,32 @@ organization boundaries.
 | `POST`   | `/auth/link/adopt`                                   | Moves a linked account's data for the Action.  |
 | `GET`    | `/auth/link/status`                                  | Tells the Action whether BoxLite knows a user. |
 
+#### Referral attribution at sign-up
+
+Send `X-BoxLite-Referral-Code` on the first JWT-authenticated request that creates
+the account (for example, `GET /api/users/me`). With Turnstile enabled, send it
+on `POST /api/auth/register`.
+
+TypeScript callers can use `usersApi.getAuthenticatedUser({ signal, timeout: 10_000 })`
+for an ordinary sign-up. For a referred sign-up, include the header on that first request.
+
+```ts
+await usersApi.getAuthenticatedUser({
+  signal,
+  timeout: 10_000,
+  headers: { 'X-BoxLite-Referral-Code': code },
+})
+```
+
+- With Commerce configured, the API resolves the code to the inviting organization's
+  ID and writes it to `organization.referredByOrganizationId` on the default
+  organization created at sign-up. Other organizations the user creates or joins
+  keep their own attribution. Case and surrounding spaces are ignored.
+- A malformed or unknown code returns 422 `invalid_referral_code`, and a Commerce
+  failure returns 503 `referral_unavailable`. Neither creates the account.
+- Existing accounts ignore the header. Attribution requires both `BILLING_API_URL`
+  and `USAGE_EXPORT_TOKEN`.
+
 </details>
 
 <details>
@@ -927,7 +953,7 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 
 | Method | Path             | What it does                                                               |
 | ------ | ---------------- | -------------------------------------------------------------------------- |
-| `GET`  | `/v1/config` | Reports which optional portable API capabilities are enabled.              |
+| `GET`  | `/v1/config` | Reports which optional portable API capabilities are enabled (including `sync_exec_enabled: true`). |
 | `GET`  | `/v1/me`     | Returns the calling principal, path prefix, scopes, and credential expiry. |
 
 </details>
@@ -1034,7 +1060,7 @@ for storage and lifecycle details.
 
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
-| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner. |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.             |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Kills an execution.                                     |
@@ -1854,7 +1880,7 @@ their base URL from `GET /config` and disable the corresponding UI when it
 is unset; the same document carries PostHog's key and host to the browser.
 
 <details>
-<summary><b>External interfaces</b> · 5 APIs, 2 SaaS integrations</summary>
+<summary><b>External interfaces</b> · 6 APIs, 2 SaaS integrations</summary>
 
 | Interface     | Client                                                                                  | Base URL source                  | What it covers                                                                                                                                                                                             |
 | ------------- | --------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1862,6 +1888,7 @@ is unset; the same document carries PostHog's key and host to the browser.
 | Billing API   | [`billingApiClient.ts`](../../../../apps/dashboard/src/billing-api/billingApiClient.ts), hand-written  | `billingApiUrl`                  | 22 routes: wallet and top-ups, signup credit delivery, plans, payment methods, invoices, usage series and prices, coupons, billing emails, portal and checkout URLs.                                                               |
 | Box admission | [`commerce-box-limit.service.ts`](../../../../apps/api/src/boxlite-rest/commerce-box-limit.service.ts) | `billingApiUrl`                  | 2 server-side reads on Commerce: `GET /plan` and `GET /organization/{organizationId}/plan`, bearer `USAGE_EXPORT_TOKEN`, used by hosted CREATE BOX.                                                        |
 | Usage export  | [`api/src/usage/services`](../../../../apps/api/src/usage/services/), hand-written                     | `usageExport.url`                | 2 routes on the same Commerce service, server-side: `POST /internal/usage-events` and `POST /internal/allocation-snapshot`, bearer `USAGE_EXPORT_TOKEN`, which must equal Commerce's `USAGE_INGEST_TOKEN`. |
+| Referral code | [`commerce-internal.client.ts`](../../../../apps/api/src/commerce/commerce-internal.client.ts) | `usageExport.url` | `GET /internal/organization?referral-code=`, authenticated with `USAGE_EXPORT_TOKEN` at account creation. |
 | Internal state reads | [`box-billing-state.service.ts`](../../../../apps/api/src/box/services/box-billing-state.service.ts) | `usageExport.url` | `GET /internal/billing-states`, server-side bearer `USAGE_EXPORT_TOKEN`. |
 | PostHog              | `posthog-js` in the dashboard; `posthog-node` in the API                                               | `posthog.apiKey`, `posthog.host` | Browser analytics; legacy `api_*` captures; shared business and [Cloud readiness events](../../../../apps/api/README.md#cloud-readiness-metrics); organization grouping; feature flags. Shared events also reach OTLP. |
 | Pylon         | [`App.tsx`](../../../../apps/dashboard/src/App.tsx) widget, production builds only                     | `pylonAppId`                     | Outbound support-chat widget; it registers no route here.                                                                                                                                                  |
@@ -1905,6 +1932,69 @@ serves card default/delete, `plan/pay-open-charge`, and a credit admission API
 that nothing in this repository calls.
 
 </details>
+
+### Organization billing admission
+
+The Cloud API reads Commerce once per collection under a renewable Redis lease.
+The request timeout is 10 seconds. The next collection starts 30 seconds after
+the request finishes, including after an HTTP failure. Each accepted result
+publishes a shared negative-organization set and a separate batch for stopping
+running Boxes. The Redis write checks lease ownership.
+
+```text
+Commerce snapshot → Redis publication → API memory (5-second refresh)
+                                      → stop worker → Box lifecycle
+```
+
+A negative balance adds the organization. Zero or positive removes it. A missing,
+invalid or errored row keeps the last admission decision for that organization.
+An unsuccessful collection keeps the previous successful timestamp and snapshot.
+Each process serves its last loaded set during read failures. Every API replica
+loads the Redis baseline at startup, including replicas without Commerce
+credentials. It uses ordinary admission until a baseline is available.
+
+Box, Checkpoint and Volume creation, Box start, tenant recovery, exec and Box
+file transfers use the method-level `BillingAdmissionGuard`. After authentication
+and organization permission checks, it checks the selected organization before
+resource lookup or idempotency replay. A member of both A and B receives
+`403 insufficient_balance` when acting for a blocked A, even for a missing
+Box or source Checkpoint. With B's credentials, the same member can use B's
+Boxes when B is funded. A Box outside B still returns 404.
+
+WebSocket attach checks the authenticated organization during the upgrade.
+A Box-scoped ticket used with a Box name resolves the name to validate the
+grant first. Admin recovery and public tunnel traffic obtain the billing
+organization from the target Box.
+
+Box creation checks the balance again after runner selection, including creates
+with inline secrets, before any secret is written. An exec or file transfer refused after readiness may
+already have started the Box, so its `Idempotency-Key` replays the refusal
+instead of allowing another attempt.
+
+A Volume create that passes the guard can write its record and finish provisioning,
+even if the organization turns negative before either step. When an App deployment
+changes the current Box's image, size or volume mounts, the API checks the balance
+at submission and saves that decision with the deployment. Its worker can
+provision missing volumes, delete the old Box, create the replacement and
+activate the release. A subsequent replacement request checks the current
+balance. The replacement Box is eligible for the normal billing stop scan.
+Initial deployments and CI jobs check again at dispatch.
+
+The Proxy keeps no balance state. Connections that are already open, including
+public tunnel traffic, continue until the stop worker stops the Box. Waking it
+again goes through the API's balance check, and the Proxy relays the refusal.
+
+Apps service-status views read the last stored Supervisor report while an
+organization is blocked. Stored logs and their follow stream remain available.
+An explicit `?box=1` log read requires a connection to the Box and returns
+the billing refusal before contacting the Supervisor.
+
+The stop worker owns a separate lease and keeps its position by creation time
+and Box ID. Each new batch authorizes stops only for organizations it confirms
+as negative. The worker submits each normal platform stop within 30 seconds of
+the **start** of the Commerce request. An accepted stop can finish later.
+For example, an eight-second request leaves 22 seconds for stop submissions.
+The next collection begins at second 38 even if a stop is still running.
 
 ## Services without a first-party API
 

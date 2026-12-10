@@ -126,6 +126,40 @@ func main() {
 }
 ```
 
+### Synchronous Execution
+
+Set `cmd.Sync = true` on a `*boxlite.Cmd` returned by `box.Command(name, arg...)`
+and call `cmd.Exec(ctx)` (or `cmd.Run(ctx)` / `cmd.Output(ctx)` /
+`cmd.CombinedOutput(ctx)`) to opt in to the synchronous non-interactive fast
+path (`POST /exec` with `sync: true`). `cmd.Exec(ctx)` returns `*ExecResult`
+with bounded `Stdout`/`Stderr` (preserving interior NUL bytes), `ExitCode`,
+`StdoutTruncated`, `StderrTruncated`, and `ErrorMessage`. Zero values for
+`Timeout` and `MaxOutputBytes` select the runtime defaults (30s timeout, 1 MiB
+per-stream capture limit); setting `MaxOutputBytes` when `Sync` is `false`
+returns `ErrInvalidArgument`. `cmd.Run(ctx)` writes any captured output to configured writers and returns
+an error wrapping `ErrOutputTruncated` (check with
+`errors.Is(err, boxlite.ErrOutputTruncated)`) when a requested output stream
+(`Stdout`/`Stderr` non-nil) is truncated (either because it exceeded
+`MaxOutputBytes` or guest output buffering dropped data); `cmd.Output(ctx)` and
+`cmd.CombinedOutput(ctx)` return the captured bytes alongside that error.
+When `Sync` is `true`, canceling `ctx` only stops waiting locally and does not
+terminate a command already submitted to the runtime or guest; set `Cmd.Timeout`
+to bound command execution duration.
+`Box.Exec` and default `Box.Command` remain streaming.
+
+```go
+cmd := box.Command("sh", "-c", "echo hello")
+cmd.Timeout = 10 * time.Second
+cmd.Sync = true
+cmd.MaxOutputBytes = 64 * 1024
+
+res, err := cmd.Exec(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(res.ExitCode, res.Stdout, res.StdoutTruncated)
+```
+
 ### Live Execution Discovery and Recovery
 
 `box.Executions().List(ctx)` returns `[]ExecutionInfo` from the live guest,
@@ -379,8 +413,9 @@ See [fractional CPUs](../../docs/guides/resource-limits.md#fractional-cpus-linux
 
 `box.Mount()` exposes `Add`, `Remove`, `List`, and `Get` for a Linux x86_64
 native Box. For a local Box with a custom kernel, use
-`WithExperimentalFeatures("native-vmm", "custom-kernel")`. For REST, `Source` names
-a directory on the server host.
+`WithExperimentalFeatures("native-vmm", "custom-kernel")`. Set exactly one of
+`MountOptions.Source` (a host directory) and `MountOptions.ManagedVolume` (a local
+volume id or name). For REST, both sources refer to resources on the server host.
 
 ```go
 mount := box.Mount()
@@ -388,6 +423,16 @@ info, err := mount.Add(ctx, boxlite.MountOptions{
     Source: "/srv/projects/demo", Target: "/workspace", ReadOnly: true,
 })
 ```
+
+To mount a whole managed volume, use
+`boxlite.MountOptions{ManagedVolume: "data", Target: "/data"}` instead.
+`MountOptions.SubPath` mounts one existing directory of that volume instead,
+for example `MountOptions{ManagedVolume: "data", SubPath: "team/backend", Target: "/work"}`.
+`SubPath` is refused without `ManagedVolume`. The directory must exist and contain
+neither `..` nor a symbolic link.
+`MountInfo.ManagedVolume` contains its volume id and `Source` is empty;
+`MountInfo.SubPath` reports the mounted subdirectory whenever one was given.
+Runtime additions mount a volume at most once, whatever `SubPath` they use.
 
 `Add` returns the mount for that operation: `MountMounted` on a running Box, or
 `MountConfigured` when a stopped Box saves it for its next start. `Get` returns `nil`

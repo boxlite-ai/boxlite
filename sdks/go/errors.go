@@ -39,6 +39,8 @@ const (
 	// disconnect; reattach is no longer possible — start a new exec.
 	// Server-side HTTP 410.
 	ErrSessionReaped ErrorCode = 21
+	// Hosted organization balance is insufficient for the operation.
+	ErrInsufficientBalance ErrorCode = 22
 )
 
 // Error is a typed error from the BoxLite runtime.
@@ -90,3 +92,8 @@ var ErrRuntimeClosed = &Error{
 	Code:    ErrInvalidState,
 	Message: "runtime closed",
 }
+
+// ErrOutputTruncated is returned by Cmd.Run, Cmd.Output, and Cmd.CombinedOutput
+// when Sync is true and a requested output stream was truncated (either because
+// it exceeded MaxOutputBytes or guest output buffering dropped data).
+var ErrOutputTruncated = errors.New("boxlite: command output truncated")

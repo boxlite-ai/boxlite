@@ -107,7 +107,12 @@ describe('audit targets at HTTP boundaries', () => {
       } else {
         expect(boxes.create).toHaveBeenCalledTimes(1)
         expect(boxes.create.mock.calls[0][0]).toMatchObject({ cmd, entrypoint })
-        if (outcome === 'timeout') expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function))
+        if (outcome === 'timeout')
+          expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function), {
+            id: box.id,
+            state: box.state,
+            errorReason: box.errorReason,
+          })
         else expect(waitForStarted).not.toHaveBeenCalled()
       }
     })
@@ -122,7 +127,11 @@ describe('audit targets at HTTP boundaries', () => {
     expect(res.status).toBe(408)
     expect(await res.json()).toMatchObject({ boxId: box.id })
     expect(boxes.create).toHaveBeenCalledTimes(1)
-    expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function))
+    expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function), {
+      id: box.id,
+      state: box.state,
+      errorReason: box.errorReason,
+    })
     expect(audit.updateLog).toHaveBeenCalledWith(
       'audit',
       expect.objectContaining({ statusCode: 408, targetId: box.id }),
@@ -159,7 +168,8 @@ describe('audit targets at HTTP boundaries', () => {
     })
     expect(res.status).toBe(408)
     expect(await res.json()).toMatchObject({ boxId: box.id })
-    expect(createFromCheckpoint).toHaveBeenCalledWith({ id: 'org' }, 'base', 'worker', 10)
+    expect(createFromCheckpoint).toHaveBeenCalledWith({ id: 'org' }, 'base', 'worker', expect.any(Function))
+    await expect(createFromCheckpoint.mock.calls[0][3]()).resolves.toBe(10)
     expect(boxes.create).not.toHaveBeenCalled()
     expect(audit.createLog.mock.calls[0][0].metadata.body).toMatchObject({ checkpoint_id: 'base', name: 'worker' })
     expect(audit.updateLog).toHaveBeenCalledWith(

@@ -580,17 +580,19 @@ impl Container {
                     diagnostics.push(format!("PID: {}", pid));
 
                     // Try to get process state information
-                    #[cfg(target_os = "linux")]
-                    {
-                        if let Ok(proc) = procfs::process::Process::new(pid.as_raw()) {
-                            if let Ok(stat) = proc.stat() {
-                                if let Ok(state) = stat.state() {
-                                    diagnostics.push(format!("Process state: {:?}", state));
-                                }
+                    match std::fs::read(format!("/proc/{pid}/stat")) {
+                        Ok(stat) => {
+                            if let Some(state) =
+                                crate::service::exec::process_instance::stat_fields(&stat)
+                                    .and_then(|mut fields| fields.next())
+                            {
+                                diagnostics.push(format!("Process state: {state}"));
                             }
-                        } else {
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             diagnostics.push("Process: no longer exists (exited)".to_string());
                         }
+                        Err(_) => {}
                     }
                 } else {
                     diagnostics.push(

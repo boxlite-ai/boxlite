@@ -180,6 +180,7 @@ impl Qcow2Helper {
     ///
     /// This creates a qcow2 disk that uses the base disk as a backing file.
     /// Reads come from the base (shared), writes go to the child (per-box).
+    /// The new child header is synced to disk before returning.
     ///
     /// # Arguments
     /// * `base_disk` - Path to base disk (read-only, shared)
@@ -194,6 +195,26 @@ impl Qcow2Helper {
         backing_format: BackingFormat,
         child_path: &Path,
         virtual_size: u64,
+    ) -> BoxliteResult<Disk> {
+        Self::create_cow_child_disk_impl(base_disk, backing_format, child_path, virtual_size, true)
+    }
+
+    /// Create a COW child without waiting for the header to be flushed to disk.
+    pub(crate) fn create_cow_child_disk_unsynced(
+        base_disk: &Path,
+        backing_format: BackingFormat,
+        child_path: &Path,
+        virtual_size: u64,
+    ) -> BoxliteResult<Disk> {
+        Self::create_cow_child_disk_impl(base_disk, backing_format, child_path, virtual_size, false)
+    }
+
+    fn create_cow_child_disk_impl(
+        base_disk: &Path,
+        backing_format: BackingFormat,
+        child_path: &Path,
+        virtual_size: u64,
+        sync: bool,
     ) -> BoxliteResult<Disk> {
         // Ensure parent directory exists
         if let Some(parent) = child_path.parent() {
@@ -223,7 +244,7 @@ impl Qcow2Helper {
         );
 
         // Create COW child with backing file reference
-        Self::write_cow_child_header(child_path, base_disk, backing_format, virtual_size)?;
+        Self::write_cow_child_header(child_path, base_disk, backing_format, virtual_size, sync)?;
 
         tracing::info!("Created COW child disk: {}", child_path.display());
         // COW children are per-box, should be cleaned up
@@ -567,6 +588,7 @@ impl Qcow2Helper {
         backing_path: &Path,
         backing_format: BackingFormat,
         virtual_size: u64,
+        sync: bool,
     ) -> BoxliteResult<()> {
         use std::io::Write;
 
@@ -745,16 +767,15 @@ impl Qcow2Helper {
             ))
         })?;
 
-        // Sync to disk to ensure header is durable before returning.
-        // Without this, the header may stay in page cache and be lost if the
-        // process exits before the kernel flushes it (causing EINVAL on restart).
-        file.sync_all().map_err(|e| {
-            BoxliteError::Storage(format!(
-                "Failed to sync COW child disk {}: {}",
-                child_path.display(),
-                e
-            ))
-        })?;
+        if sync {
+            file.sync_all().map_err(|e| {
+                BoxliteError::Storage(format!(
+                    "Failed to sync COW child disk {}: {}",
+                    child_path.display(),
+                    e
+                ))
+            })?;
+        }
 
         Ok(())
     }
@@ -2246,5 +2267,59 @@ mod tests {
             .read_cluster(1, cluster_size)
             .expect_err("cluster starting past EOF must still fail");
         assert!(err.to_string().contains("unexpected EOF"), "{err}");
+    }
+
+    #[test]
+    fn test_create_cow_child_disk_unsynced() {
+        use std::io::Read;
+
+        let dir = TempDir::new().unwrap();
+        let cluster_size = 1u64 << CLUSTER_BITS;
+        let virtual_size = cluster_size * 4;
+
+        let base = dir.path().join("base.raw");
+        write_raw_disk(&base, virtual_size);
+
+        let child = dir.path().join("child-unsynced.qcow2");
+        let disk = Qcow2Helper::create_cow_child_disk_unsynced(
+            &base,
+            BackingFormat::Raw,
+            &child,
+            virtual_size,
+        )
+        .unwrap();
+
+        assert!(child.exists(), "unsynced child disk file should exist");
+        assert_eq!(disk.path(), child.as_path());
+        assert_eq!(disk.format(), DiskFormat::Qcow2);
+        assert!(has_qcow2_magic(&child).unwrap());
+
+        let header = Qcow2Helper::read_qcow2_header(&child).unwrap();
+        assert_eq!(header.version, 3);
+        assert_eq!(header.size, virtual_size);
+        assert_eq!(header.cluster_bits, CLUSTER_BITS as u32);
+
+        let backing = read_backing_file_path(&child).unwrap();
+        assert_eq!(
+            backing,
+            Some(base.canonicalize().unwrap().to_string_lossy().to_string())
+        );
+
+        let mut hdr_bytes = [0u8; 120];
+        std::fs::File::open(&child)
+            .unwrap()
+            .read_exact(&mut hdr_bytes)
+            .unwrap();
+        let ext_type = u32::from_be_bytes(hdr_bytes[104..108].try_into().unwrap());
+        let ext_len = u32::from_be_bytes(hdr_bytes[108..112].try_into().unwrap());
+        assert_eq!(ext_type, 0xE2792ACA);
+        assert_eq!(ext_len, 3);
+        assert_eq!(&hdr_bytes[112..115], b"raw");
+
+        drop(disk);
+        assert!(
+            !child.exists(),
+            "non-persistent child disk should be removed on drop"
+        );
     }
 }

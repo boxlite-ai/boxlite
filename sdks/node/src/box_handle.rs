@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use boxlite::{BoxCommand, CloneOptions, ExportOptions, LiteBox};
+use boxlite::{BoxCommand, BoxliteError, CloneOptions, ExportOptions, LiteBox};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::copy::{JsCopyOptions, into_copy_options};
-use crate::exec::JsExecution;
+use crate::exec::{JsExecution, JsSyncExecResult};
 use crate::info::JsBoxInfo;
 use crate::metrics::JsBoxMetrics;
 use crate::mounts::JsMountHandle;
@@ -14,6 +14,57 @@ use crate::snapshot_options::{JsCloneOptions, JsExportOptions};
 use crate::snapshots::JsSnapshotHandle;
 use crate::ssh::JsSshHandle;
 use crate::util::map_err;
+
+fn build_box_command(
+    command: String,
+    args: Option<Vec<String>>,
+    env: Option<Vec<Vec<String>>>,
+    tty: bool,
+    user: Option<String>,
+    timeout_secs: Option<f64>,
+    working_dir: Option<String>,
+) -> Result<BoxCommand> {
+    let mut cmd = BoxCommand::new(command);
+    cmd = cmd.args(args.unwrap_or_default());
+
+    if let Some(env_vars) = env {
+        for env_var in env_vars {
+            if env_var.len() == 2 {
+                cmd = cmd.env(env_var[0].clone(), env_var[1].clone());
+            }
+        }
+    }
+
+    if tty {
+        cmd = cmd.tty(true);
+    }
+
+    if let Some(user) = user {
+        cmd = cmd.user(user);
+    }
+
+    if let Some(secs) = timeout_secs {
+        cmd = cmd.timeout_seconds(secs).map_err(map_err)?;
+    }
+
+    if let Some(dir) = working_dir {
+        cmd = cmd.working_dir(dir);
+    }
+
+    Ok(cmd)
+}
+
+fn parse_max_output_bytes(value: Option<f64>) -> Result<Option<usize>> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || v > usize::MAX as f64 {
+        return Err(map_err(BoxliteError::InvalidArgument(
+            "max_output_bytes must be a finite non-negative integer".to_string(),
+        )));
+    }
+    Ok(Some(v as usize))
+}
 
 /// Box handle for interacting with a running container.
 ///
@@ -84,42 +135,56 @@ impl JsBox {
         working_dir: Option<String>,
     ) -> Result<JsExecution> {
         let handle = Arc::clone(&self.handle);
-
-        let args = args.unwrap_or_default();
-        let tty = tty.unwrap_or(false);
-
-        let mut cmd = BoxCommand::new(command);
-        cmd = cmd.args(args);
-
-        if let Some(env_vars) = env {
-            for env_var in env_vars {
-                if env_var.len() == 2 {
-                    cmd = cmd.env(env_var[0].clone(), env_var[1].clone());
-                }
-            }
-        }
-
-        if tty {
-            cmd = cmd.tty(true);
-        }
-
-        if let Some(user) = user {
-            cmd = cmd.user(user);
-        }
-
-        if let Some(secs) = timeout_secs {
-            cmd = cmd.timeout_seconds(secs).map_err(map_err)?;
-        }
-
-        if let Some(dir) = working_dir {
-            cmd = cmd.working_dir(dir);
-        }
+        let cmd = build_box_command(
+            command,
+            args,
+            env,
+            tty.unwrap_or(false),
+            user,
+            timeout_secs,
+            working_dir,
+        )?;
 
         let execution = handle.exec(cmd).await.map_err(map_err)?;
 
         Ok(JsExecution {
             execution: Arc::new(tokio::sync::Mutex::new(execution)),
         })
+    }
+
+    /// Execute a command synchronously inside the box and return collected output.
+    ///
+    /// # Arguments
+    /// * `command` - Command to execute (path or name)
+    /// * `args` - Command arguments (optional)
+    /// * `env` - Environment variables as array of [key, value] tuples (optional)
+    /// * `user` - Run as specified user (optional)
+    /// * `timeoutSecs` - Execution timeout in seconds (optional)
+    /// * `workingDir` - Working directory inside the container (optional)
+    /// * `maxOutputBytes` - Maximum bytes to capture for stdout/stderr (optional)
+    #[napi(js_name = "execSync")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_sync(
+        &self,
+        command: String,
+        args: Option<Vec<String>>,
+        env: Option<Vec<Vec<String>>>,
+        user: Option<String>,
+        timeout_secs: Option<f64>,
+        working_dir: Option<String>,
+        max_output_bytes: Option<f64>,
+    ) -> Result<JsSyncExecResult> {
+        let limit = parse_max_output_bytes(max_output_bytes)?;
+        let cmd = build_box_command(command, args, env, false, user, timeout_secs, working_dir)?;
+        let handle = Arc::clone(&self.handle);
+
+        let result = match limit {
+            Some(max_bytes) => handle.exec_sync_with_limit(cmd, max_bytes).await,
+            None => handle.exec_sync(cmd).await,
+        }
+        .map_err(map_err)?;
+
+        Ok(JsSyncExecResult::from(result))
     }
 
     /// Get the snapshot handle for this box.
@@ -228,5 +293,48 @@ impl JsBox {
             .copy_out(&container_src, std::path::Path::new(&host_dest), opts)
             .await
             .map_err(map_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_output_bytes_accepts_none_and_valid_integers() {
+        assert_eq!(parse_max_output_bytes(None).unwrap(), None);
+        assert_eq!(parse_max_output_bytes(Some(0.0)).unwrap(), Some(0));
+        assert_eq!(parse_max_output_bytes(Some(1024.0)).unwrap(), Some(1024));
+        assert_eq!(
+            parse_max_output_bytes(Some(10_485_760.0)).unwrap(),
+            Some(10_485_760)
+        );
+    }
+
+    #[test]
+    fn parse_max_output_bytes_rejects_invalid_numbers() {
+        for invalid in [-1.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30] {
+            let err = parse_max_output_bytes(Some(invalid)).unwrap_err();
+            assert!(
+                err.reason.contains("invalid argument"),
+                "expected InvalidArgument for {invalid}, got: {}",
+                err.reason
+            );
+        }
+    }
+
+    #[test]
+    fn build_box_command_rejects_invalid_timeout() {
+        let err = build_box_command(
+            "echo".to_string(),
+            None,
+            None,
+            false,
+            None,
+            Some(-1.0),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.reason.contains("invalid argument"));
     }
 }

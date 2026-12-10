@@ -44,8 +44,8 @@ fn add_system_dirs_uses_binds_when_mount_destinations_overlap_aliases() {
     bwrap.add_system_dirs(
         &dirs,
         &[
-            Path::new("/opt/nonexistent-boxlite-test"),
-            Path::new("/lib-other"),
+            (Path::new("/opt/nonexistent-boxlite-test"), None),
+            (Path::new("/lib-other"), None),
         ],
     );
     assert_eq!(
@@ -61,7 +61,7 @@ fn add_system_dirs_uses_binds_when_mount_destinations_overlap_aliases() {
         "/tmp/../lib",
     ] {
         let mut bwrap = BwrapCommand::new();
-        bwrap.add_system_dirs(&dirs, &[Path::new(destination)]);
+        bwrap.add_system_dirs(&dirs, &[(Path::new(destination), None)]);
         assert_eq!(
             bwrap.get_args(),
             ["--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib"],
@@ -111,7 +111,7 @@ fn add_system_dirs_resolves_symlinked_mount_destinations() {
         &broken_trailing,
     ] {
         let mut bwrap = BwrapCommand::new();
-        bwrap.add_system_dirs(&dirs, &[destination]);
+        bwrap.add_system_dirs(&dirs, &[(destination, None)]);
         assert_eq!(
             bwrap.get_args(),
             [
@@ -129,7 +129,7 @@ fn add_system_dirs_resolves_symlinked_mount_destinations() {
 
     for destination in [to_other.as_path(), &to_other.join("missing")] {
         let mut bwrap = BwrapCommand::new();
-        bwrap.add_system_dirs(&dirs, &[destination]);
+        bwrap.add_system_dirs(&dirs, &[(destination, None)]);
         assert_eq!(
             bwrap.get_args(),
             [
@@ -142,6 +142,77 @@ fn add_system_dirs_resolves_symlinked_mount_destinations() {
             ],
             "destination: {}",
             destination.display()
+        );
+    }
+}
+
+#[test]
+fn add_system_dirs_uses_pre_resolved_and_deduplicates_paths() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let broken = root.join("broken");
+    symlink(root.join("nonexistent-target"), &broken).unwrap();
+
+    let dirs = [
+        SystemDir::Bind("/usr".into()),
+        SystemDir::UsrAlias {
+            path: "/lib".into(),
+            target: "usr/lib".into(),
+        },
+    ];
+
+    let mut bwrap = BwrapCommand::new();
+    // Without deduplicating on the first pre_resolved entry, the second entry
+    // (`broken`, None) would resolve to `None` (dangling symlink) and force
+    // `--ro-bind /lib /lib` instead of `--symlink usr/lib /lib`.
+    bwrap.add_system_dirs(
+        &dirs,
+        &[
+            (broken.as_path(), Some(Path::new("/opt/safe"))),
+            (broken.as_path(), None),
+        ],
+    );
+    assert_eq!(
+        bwrap.get_args(),
+        ["--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib"]
+    );
+}
+
+#[test]
+fn add_system_dirs_without_usr_alias_binds_directly() {
+    let dirs = [
+        SystemDir::Bind("/usr".into()),
+        SystemDir::Bind("/lib".into()),
+    ];
+
+    let mut bwrap = BwrapCommand::new();
+    bwrap.add_system_dirs(&dirs, &[(Path::new("relative-invalid"), None)]);
+    assert_eq!(
+        bwrap.get_args(),
+        ["--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib"]
+    );
+}
+
+#[test]
+fn add_system_dirs_rejects_invalid_destination_even_with_pre_resolved() {
+    let dirs = [
+        SystemDir::Bind("/usr".into()),
+        SystemDir::UsrAlias {
+            path: "/lib".into(),
+            target: "usr/lib".into(),
+        },
+    ];
+
+    for invalid_dest in [Path::new("relative/path"), Path::new("/tmp/../lib")] {
+        let mut bwrap = BwrapCommand::new();
+        bwrap.add_system_dirs(&dirs, &[(invalid_dest, Some(Path::new("/opt/safe")))]);
+        assert_eq!(
+            bwrap.get_args(),
+            ["--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib"],
+            "invalid destination should fall back to ro-bind: {}",
+            invalid_dest.display()
         );
     }
 }

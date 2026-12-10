@@ -1183,34 +1183,31 @@ fn filesystem_init(
         code.extend_from_slice(&[0; 4]);
         code.extend_from_slice(&[0x4c, 0x89, 0xe8]); // restore input fd
     }
-    // Direct-I/O exports do not negotiate shared mmap support. Check the
-    // driver's error rather than treating shared mappings as coherent access.
+    // Both a shared and a private read-only mapping of a direct-I/O file work.
+    // Map the input, fault its first byte into r14 or r15, then unmap it.
     code.extend_from_slice(&[0x49, 0x89, 0xc5]); // input fd in r13
-    immediate(&mut code, 0xb8, 9); // mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0)
-    immediate(&mut code, 0xbf, 0);
-    immediate(&mut code, 0xbe, 4096);
-    immediate(&mut code, 0xba, 1);
-    code.extend_from_slice(&[0x41, 0xba, 1, 0, 0, 0, 0x4d, 0x89, 0xe8]);
-    code.extend_from_slice(&[0x45, 0x31, 0xc9, 0x0f, 0x05]);
-    code.extend_from_slice(&[0x48, 0x83, 0xf8, 0xed, 0x0f, 0x85]); // -ENODEV
-    failures.push(code.len());
-    code.extend_from_slice(&[0; 4]);
-    // Linux permits a private, read-only mapping of a direct-I/O file. Fault
-    // the first byte and compare it with the following read, then unmap it.
-    immediate(&mut code, 0xb8, 9);
-    immediate(&mut code, 0xbf, 0);
-    immediate(&mut code, 0xbe, 4096);
-    immediate(&mut code, 0xba, 1);
-    code.extend_from_slice(&[0x41, 0xba, 2, 0, 0, 0, 0x4d, 0x89, 0xe8]);
-    code.extend_from_slice(&[0x45, 0x31, 0xc9, 0x0f, 0x05]);
-    code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x88]);
-    failures.push(code.len());
-    code.extend_from_slice(&[0; 4]);
-    code.extend_from_slice(&[0x44, 0x0f, 0xb6, 0x30, 0x48, 0x89, 0xc7]); // byte in r14
-    immediate(&mut code, 0xb8, 11); // munmap(address, 4096)
-    code.extend_from_slice(&[0x0f, 0x05, 0x48, 0x85, 0xc0, 0x0f, 0x88]);
-    failures.push(code.len());
-    code.extend_from_slice(&[0; 4]);
+    let mut compares = Vec::new();
+    for (flag, load, compare) in [(1u32, 0x30u8, 0x34u8), (2, 0x38, 0x3c)] {
+        immediate(&mut code, 0xb8, 9); // mmap(NULL, 4096, PROT_READ, flag, fd, 0)
+        immediate(&mut code, 0xbf, 0);
+        immediate(&mut code, 0xbe, 4096);
+        immediate(&mut code, 0xba, 1);
+        code.extend_from_slice(&[0x41, 0xba]);
+        code.extend_from_slice(&flag.to_le_bytes());
+        code.extend_from_slice(&[0x4d, 0x89, 0xe8, 0x45, 0x31, 0xc9, 0x0f, 0x05]);
+        // mmap answers an error in [-4095, -1]; a mapping never lies that low.
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc7, 0x48, 0xc1, 0xff, 0x08, 0x48, 0x85, 0xff, 0x0f, 0x88,
+        ]);
+        failures.push(code.len());
+        code.extend_from_slice(&[0; 4]);
+        code.extend_from_slice(&[0x44, 0x0f, 0xb6, load, 0x48, 0x89, 0xc7]);
+        immediate(&mut code, 0xb8, 11); // munmap(address, 4096)
+        code.extend_from_slice(&[0x0f, 0x05, 0x48, 0x85, 0xc0, 0x0f, 0x88]);
+        failures.push(code.len());
+        code.extend_from_slice(&[0; 4]);
+        compares.push(compare);
+    }
     // Read the host input into the stack; retain the actual byte count in r12.
     code.extend_from_slice(&[0x4c, 0x89, 0xe8]); // restore input fd
     code.extend_from_slice(&[0x89, 0xc7, 0x31, 0xc0, 0x48, 0x89, 0xe6]);
@@ -1219,9 +1216,11 @@ fn filesystem_init(
     code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x8e]);
     failures.push(code.len());
     code.extend_from_slice(&[0; 4]);
-    code.extend_from_slice(&[0x44, 0x38, 0x34, 0x24, 0x0f, 0x85]); // mapped byte == read byte
-    failures.push(code.len());
-    code.extend_from_slice(&[0; 4]);
+    for compare in compares {
+        code.extend_from_slice(&[0x44, 0x38, compare, 0x24, 0x0f, 0x85]); // mapped byte == read byte
+        failures.push(code.len());
+        code.extend_from_slice(&[0; 4]);
+    }
     if let Some(expected) = await_host_byte {
         // Publishing ready after the first read lets the host update the source
         // without racing that read. Keep using the same fd and positioned reads.

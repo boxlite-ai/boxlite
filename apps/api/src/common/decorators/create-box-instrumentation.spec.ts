@@ -131,6 +131,7 @@ describe('create box instrumentation contracts', () => {
   it('records create orchestration, event and runner dispatch stages', async () => {
     const createContext = {
       organizationService: { isNestedVirtualizationEnabled: async () => false },
+      organizationBoxLimits: { resolve: async () => ({}) },
       getValidatedOrDefaultRegion: async () => {
         throw new Error('stop after admission starts')
       },
@@ -189,16 +190,27 @@ describe('create box instrumentation contracts', () => {
       findOne: jest.fn().mockResolvedValue(pending),
       save: jest.fn(async (_entity, value) => value),
     }
+    const runnerJobId = '6f5e9c1a-3b3d-4c5e-8f7a-9b1c2d3e4f5a'
     const jobs = new JobService(
       {
         insert: jest.fn().mockResolvedValue(undefined),
+        query: jest
+          .fn()
+          .mockResolvedValue([
+            [{ id: runnerJobId, status: JobStatus.COMPLETED, runnerId: 'runner-1', type: JobType.CREATE_BOX }],
+          ]),
         manager: { transaction: jest.fn(async (operation) => operation(manager)) },
       } as any,
+      {} as any,
       { lpush: jest.fn().mockResolvedValue(1) } as any,
       { handleJobCompletion: jest.fn().mockResolvedValue(undefined) } as any,
     )
     await jobs.createJob(null, JobType.CREATE_BOX, 'runner-1', ResourceType.BOX, 'box-1', { image: 'base' })
     await jobs.updateJobStatus('job-1', JobStatus.IN_PROGRESS)
+    expect(await histogramCount('box_job_status_update_duration')).toBe(1)
+    // The runner callback path is a separate method; it must emit the same histogram.
+    await jobs.updateRunnerJobStatus(runnerJobId, 'runner-1', JobStatus.COMPLETED)
+    expect(await histogramCount('box_job_status_update_duration')).toBe(2)
 
     const boxRepository = {
       findOne: jest.fn().mockResolvedValue({
@@ -351,6 +363,7 @@ describe('create box instrumentation contracts', () => {
     await new Promise(setImmediate)
 
     const jobs = new JobService(
+      {} as any,
       {} as any,
       { lpush: jest.fn().mockRejectedValue(new Error('Redis unavailable')) } as any,
       {} as any,

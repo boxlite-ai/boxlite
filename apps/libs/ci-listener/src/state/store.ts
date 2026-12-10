@@ -418,10 +418,10 @@ export class ListenerState {
         }
       }
       if (change.payload === undefined) {
-        if (!change.expected || !(await tx.remove(change.key, change.expected))) throw new StateConflict()
+        if (!change.expected || !(await tx.remove(change.key, change.expected))) throw new StateConflict(change.key)
       } else {
         const next = record(change.key, change.payload)
-        if (!(await tx.put(next, change.expected))) throw new StateConflict()
+        if (!(await tx.put(next, change.expected))) throw new StateConflict(change.key)
         result.push(next)
       }
     }
