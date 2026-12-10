@@ -17,11 +17,11 @@ import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
-import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
+import { BoxCreationAdmissionUnavailableError, BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
-import { LockOwnershipLostError, RedisLockProvider } from '../common/redis-lock.provider'
+import { LockOwnershipLostError, RedisLockLease, RedisLockProvider } from '../common/redis-lock.provider'
 
 const describeIfServices = process.env.DB_HOST && process.env.REDIS_HOST ? describe : describe.skip
 const schemaName = `redis_box_quota_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -65,6 +65,7 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
   let lockRedis: Redis
   let events: EventEmitter2
   let ownsSchema = false
+  let ownsRunLock = false
 
   beforeAll(async () => {
     dataSource = await new DataSource({
@@ -130,6 +131,7 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
       }
       if (!locked) await delay(500)
     }
+    ownsRunLock = true
     // A run that died mid-suite leaves ready markers behind, and each one is
     // repaired by the scheduled pass.
     await redis.flushdb()
@@ -169,7 +171,12 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
         if (redis.status === 'ready') await redis.del(...orgKeys).catch(() => undefined)
       }
       if (lockRedis) {
-        await lockRedis.del(runLockKey).catch(() => undefined)
+        // The lock's 30s TTL can lapse mid-suite and a parallel run may already
+        // hold it again: delete only when this run acquired the lock and it
+        // still stores this run's pid, so a successor's lock is not released
+        // underneath it.
+        const owned = ownsRunLock && (await lockRedis.get(runLockKey).catch(() => null)) === String(process.pid)
+        if (owned) await lockRedis.del(runLockKey).catch(() => undefined)
       }
       if (dataSource?.isInitialized) {
         if (ownsSchema) await dataSource.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
@@ -305,6 +312,44 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     expect(await postgresBoxCount()).toBe(2)
   }, 20_000)
 
+  // A create-failure ERROR report can land after a rescue already started the
+  // Box: the rescue's trackCommitted converted the reservation to the active
+  // stamp. The RELEASE predicate must not delete a live Box's slot then —
+  // deleting it under-counts and a limit=1 organization runs two live Boxes.
+  it('keeps a rescued Box slot when a late create-failure report releases it', async () => {
+    const rescued = newBox('late-error-rescued')
+    await quota.reserveExisting(organizationId, rescued.id, 1)
+    await quota.trackCommitted(organizationId, rescued.id)
+
+    await quota.handleBoxStateUpdated(new BoxStateUpdatedEvent(rescued, BoxState.CREATING, BoxState.ERROR))
+
+    await expectRedisCount(organizationId, 1)
+    expect(await redis.hget(keys(organizationId).boxes, rescued.id)).toMatch(/^active:/)
+  }, 20_000)
+
+  it('releases a genuinely dead create whose reservation never became active', async () => {
+    const dead = newBox('late-error-dead')
+    await quota.reserveExisting(organizationId, dead.id, 1)
+
+    await quota.handleBoxStateUpdated(new BoxStateUpdatedEvent(dead, BoxState.CREATING, BoxState.ERROR))
+
+    await expectRedisCount(organizationId, 0)
+    expect(await redis.hexists(keys(organizationId).boxes, dead.id)).toBe(0)
+  }, 20_000)
+
+  // The oldState predicate is scoped to create-path transitions: a
+  // steady-state death reports STARTED -> ERROR and releases its slot even
+  // though the entry carries the active stamp.
+  it('releases a steady-state death even though its entry carries the active stamp', async () => {
+    const started = newBox('started-then-error')
+    await quota.reserveExisting(organizationId, started.id, 1)
+    await quota.trackCommitted(organizationId, started.id)
+
+    await quota.handleBoxStateUpdated(new BoxStateUpdatedEvent(started, BoxState.STARTED, BoxState.ERROR))
+
+    await expectRedisCount(organizationId, 0)
+    expect(await redis.hexists(keys(organizationId).boxes, started.id)).toBe(0)
+  }, 20_000)
 
   it('reconciles missing active records, stale reservations, and counter/hash drift', async () => {
     const active = newBox('active')
@@ -415,6 +460,44 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     } finally {
       await first?.release()
       await successor?.release()
+    }
+  }, 20_000)
+
+  // The abort listener releases the 60s lease the moment the create path's 1s
+  // deadline fires, so the next repair is not locked out for the whole TTL; a
+  // repair that keeps mutating past the release loses the fencing check.
+  it('releases the repair lease when the initialization deadline aborts the repair', async () => {
+    const locks = new RedisLockProvider(redis)
+    const leaseKey = `box:quota:{${encodeURIComponent(organizationId)}}:reconcile`
+    const warn = jest.spyOn((quota as any).logger, 'warn').mockImplementation(() => undefined)
+    const find = boxes.find.bind(boxes)
+    let releaseRead!: () => void
+    const read = new Promise<void>((resolve) => (releaseRead = resolve))
+    const spy = jest.spyOn(boxes, 'find').mockImplementation(async (options?: any) => {
+      await read
+      return find(options)
+    })
+    let successor: RedisLockLease | null = null
+    try {
+      // The cold-organization repair hangs on its PostgreSQL snapshot; the
+      // create path's 1s deadline aborts it.
+      const admission = quota.reserveExisting(organizationId, 'lease-abort-box', 10).catch((error) => error)
+      await delay(1_200)
+
+      expect(await admission).toBeInstanceOf(BoxCreationAdmissionUnavailableError)
+      // A successor replica can acquire the lease immediately after the abort
+      // instead of waiting out its TTL.
+      const deadline = realNow() + 2_000
+      while (realNow() < deadline && !successor) {
+        successor = await locks.acquireLease(leaseKey, 60)
+        if (!successor) await delay(50)
+      }
+      expect(successor).not.toBeNull()
+    } finally {
+      await successor?.release().catch(() => undefined)
+      releaseRead()
+      spy.mockRestore()
+      warn.mockRestore()
     }
   }, 20_000)
 

@@ -10,6 +10,7 @@ import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
+import { LockOwnershipLostError } from '../common/redis-lock.provider'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
 const organizationId = '11111111-1111-4111-8111-111111111111'
 
@@ -415,6 +416,51 @@ describe('BoxCreationQuotaService', () => {
     expect(String(redis.eval.mock.calls[0][0])).toContain("redis.call('HDEL'")
   })
 
+  // The RELEASE script skips an active: entry when the reported oldState is
+  // still a create-path state: that combination means a rescue converted the
+  // reservation before the late create-failure report landed. The event's
+  // oldState must therefore reach the eval unchanged.
+  it('passes the reported oldState to the release eval for the rescue predicate', async () => {
+    const { service, redis } = makeService()
+    const value = box()
+    value.state = BoxState.STARTING
+
+    await service.handleBoxStateUpdated(new BoxStateUpdatedEvent(value, BoxState.STARTING, BoxState.ERROR))
+
+    const release = redis.eval.mock.calls.find(([script]) => String(script).includes("redis.call('HDEL'"))
+    expect(release).toBeDefined()
+    expect(release?.[5]).toBe(BoxState.STARTING)
+  })
+
+  // `signal ?? leaseSignal` dropped the lease's loss signal whenever a caller
+  // deadline was supplied, so a renewal failure could not stop a repair that
+  // was already running under the cron's or the create path's signal.
+  it('stops the repair on lease loss even while a caller signal is supplied', async () => {
+    const { service, locks } = makeService()
+    const leaseController = new AbortController()
+    locks.acquireLease.mockResolvedValue({
+      signal: leaseController.signal,
+      fencingToken: 'fence-1',
+      release: jest.fn().mockResolvedValue(undefined),
+    })
+    const reconcile = jest
+      .spyOn(service, 'reconcileOrganization')
+      .mockImplementation(async (_organizationId: string, signal?: AbortSignal) => {
+        await new Promise((_, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })
+    const caller = new AbortController()
+
+    const running = (service as any).reconcileShared(organizationId, caller.signal)
+    await Promise.resolve()
+    leaseController.abort(new LockOwnershipLostError('lease lost'))
+
+    await expect(running).rejects.toBeInstanceOf(LockOwnershipLostError)
+    expect(reconcile).toHaveBeenCalledWith(organizationId, expect.anything(), 'fence-1')
+    caller.abort()
+  })
+
   it('tracks a Box recovering from an excluded state', async () => {
     const { service, redis } = makeService()
     const value = box()
@@ -516,13 +562,12 @@ describe('BoxCreationQuotaService', () => {
     // The first org's lease acquire hangs forever, exactly like a
     // connected-but-silent Redis: the mock mirrors the provider's contract
     // of rejecting when the caller's signal aborts.
-    locks.acquireLease.mockImplementation(
-      (key: string, _ttl: number, signal?: AbortSignal) =>
-        key.includes(organizationId)
-          ? new Promise<never>((_, reject) => {
-              signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
-            })
-          : Promise.resolve(lease),
+    locks.acquireLease.mockImplementation((key: string, _ttl: number, signal?: AbortSignal) =>
+      key.includes(organizationId)
+        ? new Promise<never>((_, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+          })
+        : Promise.resolve(lease),
     )
     const reconcile = jest.spyOn(service, 'reconcileOrganization').mockResolvedValue()
     const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)

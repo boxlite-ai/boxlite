@@ -44,7 +44,23 @@ end
 redis.call('HSET', KEYS[2], ARGV[2], 'reserved:' .. ARGV[3] .. ':' .. ARGV[4])
 return {1, current}`
 
+// A create-path failure report can race a rescue: the late ERROR event still
+// carries the create-path state it transitioned from, while the rescue's
+// STARTED event already converted the entry to active: (TRACK_ACTIVE). An
+// unconditional HDEL there would delete a live Box's slot and DECR the count
+// it still uses, under-counting past the limit. When the reported oldState is
+// still a create-path state and the entry carries the active stamp, a later
+// rescue owns the slot and the release is skipped; a reservation or a
+// steady-state transition (e.g. STARTED -> ERROR) releases as before. A
+// skipped release of a genuinely dead Box self-corrects through the next
+// reconciliation pass, which reads the current PostgreSQL row.
 const RELEASE = `
+if ARGV[2] == '${BoxState.UNKNOWN}' or ARGV[2] == '${BoxState.CREATING}' or ARGV[2] == '${BoxState.STARTING}' then
+  local value = redis.call('HGET', KEYS[2], ARGV[1])
+  if value and string.sub(value, 1, 7) == 'active:' then
+    return 0
+  end
+end
 local removed = redis.call('HDEL', KEYS[2], ARGV[1])
 if removed == 1 and redis.call('EXISTS', KEYS[1]) == 1 then
   return redis.call('DECR', KEYS[1])
@@ -285,7 +301,7 @@ export class BoxCreationQuotaService {
       if (isCounted) {
         await this.trackCommitted(event.box.organizationId, event.box.id)
       } else {
-        await this.release(event.box.organizationId, event.box.id)
+        await this.release(event.box.organizationId, event.box.id, event.oldState)
       }
     } catch (error) {
       this.dirtyOrganizations.add(event.box.organizationId)
@@ -470,9 +486,14 @@ export class BoxCreationQuotaService {
     })
   }
 
-  private async release(organizationId: string, boxId: string): Promise<void> {
+  // The event path passes the transition's oldState: a create-path oldState
+  // ({UNKNOWN, CREATING, STARTING}) against an already-converted active: entry
+  // means a rescue owns the slot, and RELEASE skips the delete. Failure-path
+  // callers (persist rollback, compensation) have no oldState and release
+  // unconditionally — their reservation was never tracked active.
+  private async release(organizationId: string, boxId: string, oldState?: BoxState): Promise<void> {
     const keys = this.keys(organizationId)
-    await this.evalBounded<number>(RELEASE, 2, keys.count, keys.boxes, boxId)
+    await this.evalBounded<number>(RELEASE, 2, keys.count, keys.boxes, boxId, oldState ?? '')
   }
 
   /** Bound a request-path eval with a deadline. A connected-but-silent Redis
@@ -575,10 +596,11 @@ export class BoxCreationQuotaService {
    * and a silent Redis never rejects them — without this bound every create
    * for the organization joins the same stuck singleflight promise instead of
    * receiving the retryable unavailable error. On expiry the caller's answer
-   * is the same one a failed acquire gives; the repair itself is aborted so it
-   * releases its lease at the next signal checkpoint (or loses it at the lease
-   * TTL), and the shared entry is cleared so the next create starts a fresh
-   * repair. The repair may still commit server-side — the ready marker it
+   * is the same one a failed acquire gives; the repair itself is aborted and
+   * its lease releases with the abort (the run's own release is a guarded
+   * no-op after it), and the shared entry is cleared so the next create starts
+   * a fresh repair. The repair may still commit server-side — a mutation past
+   * the release loses the new owner's fencing token — and the ready marker it
    * clears (BEGIN/ACQUIRE both DEL it when state is inconsistent) makes the
    * next ACQUIRE re-enter this path, so the state cannot stick half-written.
    */
@@ -618,9 +640,25 @@ export class BoxCreationQuotaService {
     // Another replica owns the repair. Keep scheduled dirty work for the next
     // pass; initialization callers still recheck admission after this attempt.
     if (!lease) return false
-    await withRedisLockLease(lease, (leaseSignal) =>
-      this.reconcileOrganization(organizationId, signal ?? leaseSignal, lease.fencingToken),
-    )
+    // The caller's deadline (the create path's 1s bound or the cron's 30s)
+    // aborts the repair only at its next checkpoint, and those checkpoints sit
+    // behind unbounded PostgreSQL reads — release the 60s lease right away so
+    // a timed-out caller does not lock the organization's repair out for the
+    // whole TTL. The run's own release is a guarded no-op after this one, and
+    // a repair that keeps mutating past the release loses the next
+    // BEGIN/ENSURE_ACTIVE/FINISH to the new owner's fencing token. The run
+    // signal combines the caller's deadline with the lease's own loss signal,
+    // so a renewal failure stops the repair even when a deadline is supplied.
+    const onCallerAbort = () => {
+      void lease.release().catch(() => undefined)
+    }
+    signal?.addEventListener('abort', onCallerAbort, { once: true })
+    const runSignal = signal ? AbortSignal.any([signal, lease.signal]) : lease.signal
+    try {
+      await withRedisLockLease(lease, () => this.reconcileOrganization(organizationId, runSignal, lease.fencingToken))
+    } finally {
+      signal?.removeEventListener('abort', onCallerAbort)
+    }
     return true
   }
 
