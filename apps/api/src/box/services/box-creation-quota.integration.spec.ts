@@ -14,6 +14,7 @@ import { AddBoxCreationQuotaIndex1795478400000 } from '../../migrations/pre-depl
 import { BoxEvents } from '../constants/box-events.constants'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { Box } from '../entities/box.entity'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
@@ -371,6 +372,22 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     await quota.reconcileOrganization(organizationId)
     await expectRedisCount(organizationId, 2)
     expect(await postgresBoxCount()).toBe(1)
+  }, 20_000)
+
+  // A REJECTED admission never commits, so its reservation is dead even
+  // while the row sits in a non-excluded state: without the admission arm
+  // the early-release check would hold the slot for the full grace.
+  it('releases a within-grace reservation whose admission was rejected', async () => {
+    const rejected = newBox('rejected-admission')
+    rejected.creationAdmission = BoxCreationAdmission.REJECTED
+    await boxes.insert(rejected)
+
+    await quota.reserveExisting(organizationId, rejected.id, 1)
+    await expectRedisCount(organizationId, 1)
+
+    await quota.reconcileOrganization(organizationId)
+    await expectRedisCount(organizationId, 0)
+    expect(await redis.hexists(keys(organizationId).boxes, rejected.id)).toBe(0)
   }, 20_000)
 
   it('keeps concurrent replica reconciliation idempotent', async () => {

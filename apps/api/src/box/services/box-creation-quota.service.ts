@@ -407,11 +407,14 @@ export class BoxCreationQuotaService {
         const reservedAt = Number(value.slice('reserved:'.length).split(':', 1)[0])
         if (Number.isFinite(reservedAt) && now - reservedAt < RESERVATION_GRACE_MS) {
           const excluded = await boxRepository.exists({
-            where: {
-              id: boxId,
-              organizationId,
-              state: In(BOX_CREATION_LIMIT_EXCLUDED_STATES),
-            },
+            where: [
+              { id: boxId, organizationId, state: In(BOX_CREATION_LIMIT_EXCLUDED_STATES) },
+              // A REJECTED admission never commits, so its reservation is
+              // dead by definition even while the row still sits in a
+              // non-excluded state; without this arm a failed release would
+              // hold the slot for the full reservation grace.
+              { id: boxId, organizationId, creationAdmission: BoxCreationAdmission.REJECTED },
+            ],
           })
           if (!excluded) continue
         }
