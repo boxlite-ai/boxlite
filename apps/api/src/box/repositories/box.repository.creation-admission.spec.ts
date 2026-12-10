@@ -47,7 +47,20 @@ describe('BoxRepository creation admission', () => {
   }
 
   it('changes only admission columns under an expected-state guard', async () => {
-    const { repository, query } = makeRepository([{ id: 'box-1', creationAdmission: 'admitted' }])
+    const row = {
+      id: 'box-1',
+      organizationId: 'org-1',
+      name: 'my-box',
+      runnerId: 'runner-1',
+      state: 'started',
+      desiredState: 'started',
+      pending: false,
+      autoResume: true,
+      autoStop: 0,
+      creationAdmission: 'admitted',
+      updatedAt: new Date('2026-12-10T00:00:01Z'),
+    }
+    const { repository, query, cacheInvalidation } = makeRepository([row])
 
     const updated = await repository.transitionCreationAdmission('box-1', 'pending' as any, 'admitted' as any)
 
@@ -62,11 +75,27 @@ describe('BoxRepository creation admission', () => {
     expect(sql).toContain(`AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')`)
     expect(sql).toContain(`AND "desiredState" <> 'destroyed'`)
     expect(sql).not.toContain('"state" =')
+    // The write carries the same DB-monotonic stamp as every other Box write,
+    // so the write-through below is strictly newer than the snapshot it
+    // replaces.
+    expect(sql).toContain('"updatedAt" = GREATEST(clock_timestamp(), "updatedAt" + interval')
     expect(parameters).toEqual(['box-1', 'pending', 'admitted', null])
-    // The cache invalidation runs after the commit, awaited.
-    expect(repository['boxLookupCacheInvalidationService'].invalidateAndWait).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'box-1' }),
-    )
+    // The cache invalidation runs after the commit, awaited, and carries the
+    // full exec projection of the committed row so the write-through replaces
+    // the stale pending snapshot with the admitted one.
+    expect(cacheInvalidation.invalidateAndWait).toHaveBeenCalledWith({
+      id: 'box-1',
+      organizationId: 'org-1',
+      name: 'my-box',
+      runnerId: 'runner-1',
+      state: 'started',
+      desiredState: 'started',
+      pending: false,
+      autoResume: true,
+      autoStop: 0,
+      creationAdmission: 'admitted',
+      updatedAt: new Date('2026-12-10T00:00:01Z'),
+    })
   })
 
   it('leaves the rejection transition unguarded by terminal states', async () => {

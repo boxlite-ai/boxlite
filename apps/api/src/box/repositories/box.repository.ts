@@ -273,13 +273,18 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     to: BoxCreationAdmission,
     reason?: string,
   ): Promise<Box> {
-    // The admission writes share the box row with runner callbacks and other
+    // The admission write shares the box row with runner callbacks and other
     // pessimistic writers; a bounded lock wait keeps a stuck transaction from
     // pinning a pooled connection on this hot path (see the file-head note on
     // lock timeouts). set_config only spans one connection, so the UPDATE
     // runs inside the same transaction. The ADMITTED commit additionally
     // refuses Boxes a concurrent delete or failure already moved past
     // recovery — quota must not be granted to a Box that can no longer serve.
+    // The UPDATE also carries the DB-monotonic stamp every other Box write
+    // uses, and RETURNING * answers the row as of this statement: the
+    // post-commit invalidation below writes that admitted projection through,
+    // so the stale pending snapshot (which the read side rejects and would
+    // otherwise survive its TTL) is replaced instead of merely invalidated.
     const admittedGuard =
       to === BoxCreationAdmission.ADMITTED
         ? `AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')
@@ -291,7 +296,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         `UPDATE box
          SET "creationAdmission" = $3,
              "creationAdmissionReason" = $4,
-             "creationAdmissionUpdatedAt" = now()
+             "creationAdmissionUpdatedAt" = now(),
+             "updatedAt" = ${BOX_MONOTONIC_UPDATED_AT_SQL}
          WHERE id = $1 AND "creationAdmission" = $2 ${admittedGuard}
          RETURNING *`,
         [id, from, to, reason ?? null],
@@ -307,7 +313,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // see the commit, and a fire-and-forget delete can land after the 201
     // reaches the client — either way the caller's first lookup 409s on a
     // stale pending row. A missed (timed out or failed) invalidation expires
-    // with the cache TTL.
+    // with the cache TTL. The full exec projection rides along so the
+    // committed write-through replaces the stale snapshot with the admitted
+    // one (see the comment above the UPDATE).
     try {
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
@@ -316,6 +324,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
             id: box.id,
             organizationId: box.organizationId,
             name: box.name,
+            runnerId: box.runnerId,
+            state: box.state,
+            desiredState: box.desiredState,
+            pending: box.pending,
+            autoResume: box.autoResume,
+            autoStop: box.autoStop,
+            creationAdmission: box.creationAdmission,
+            updatedAt: box.updatedAt,
           }),
           new Promise<never>((_, reject) => {
             timer = setTimeout(

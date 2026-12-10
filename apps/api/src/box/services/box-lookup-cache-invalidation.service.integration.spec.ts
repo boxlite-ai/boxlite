@@ -9,6 +9,7 @@ import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidati
 import { boxLookupCacheKeyById } from '../utils/box-lookup-cache.util'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
 const describeIfRedis = process.env.REDIS_HOST ? describe : describe.skip
 
@@ -49,7 +50,10 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
       retryStrategy: null,
     })
     await redis.connect()
-    service = new BoxLookupCacheInvalidationService({ queryResultCache: { remove: async () => undefined } } as any, redis)
+    service = new BoxLookupCacheInvalidationService(
+      { queryResultCache: { remove: async () => undefined } } as any,
+      redis,
+    )
   })
 
   afterAll(async () => {
@@ -148,6 +152,36 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
     await service.invalidate({ ...base(boxId), pending: true, updatedAt: at('2026-12-08T00:00:10Z') })
 
     await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toBeNull()
+  })
+
+  it('replaces a stale pending snapshot with the admission-commit write-through (read side passes)', async () => {
+    const boxId = randomUUID()
+    // The snapshot an earlier committed write stored while the box was still
+    // PENDING admission: the read side rejects it until the TTL expires it.
+    await service.invalidate({
+      ...base(boxId),
+      pending: true,
+      creationAdmission: BoxCreationAdmission.PENDING,
+      updatedAt: at('2026-12-08T00:00:00Z'),
+    })
+    await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toBeNull()
+
+    // The admission commit's write-through is strictly newer (the UPDATE
+    // carries the DB-monotonic stamp) and admitted: it must replace the stale
+    // snapshot so the admitted box's exec stops walking the slow path.
+    await service.invalidate({
+      ...base(boxId),
+      creationAdmission: BoxCreationAdmission.ADMITTED,
+      updatedAt: at('2026-12-08T00:00:01Z'),
+    })
+
+    await expect(service.getStartedExecSnapshot(boxId, 'org-1')).resolves.toMatchObject({
+      creationAdmission: BoxCreationAdmission.ADMITTED,
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      updatedAt: Date.parse('2026-12-08T00:00:01Z'),
+    })
   })
 
   // The query-result cache client writes every cache id under its 'typeorm:'
