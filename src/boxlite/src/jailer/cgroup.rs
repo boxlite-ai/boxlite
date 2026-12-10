@@ -200,7 +200,15 @@ pub(crate) enum CgroupSetupError {
 /// - Failed to write resource limit configuration files
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn setup_cgroup(box_id: &str, config: &CgroupConfig) -> Result<PathBuf, JailerError> {
-    setup_cgroup_for_sandbox(box_id, config).map_err(setup_error)
+    setup_cgroup_with(box_id, config, LimitPolicy::AllRequired).map_err(setup_error)
+}
+
+/// Which limit failures reject the setup.
+pub(super) enum LimitPolicy<'a> {
+    /// Every configured limit must be written.
+    AllRequired,
+    /// Only `cpu.max` must be written; the other limits stay best-effort.
+    CpuMaxRequired { box_id: &'a str },
 }
 
 fn ensure_delegation_for_setup(
@@ -213,30 +221,12 @@ fn ensure_delegation_for_setup(
         .map_err(|e| delegation_setup_error(box_cgroup, box_cgroup.is_dir(), e))
 }
 
-/// Crate-internal entry point that distinguishes replacement failures from
-/// best-effort host cgroup unavailability.
-pub(crate) fn setup_cgroup_for_sandbox(
+/// Create a fresh per-box cgroup and write its limits. An existing per-box
+/// cgroup is replaced so the kernel assigns a new cgroup inode with `kill_seq == 0`.
+pub(super) fn setup_cgroup_with(
     box_id: &str,
     config: &CgroupConfig,
-) -> Result<PathBuf, CgroupSetupError> {
-    setup_cgroup_with(box_id, config, write_existing_file)
-}
-
-/// Async counterpart to [`setup_cgroup_for_sandbox`] that uses
-/// `tokio::time::sleep` for `EBUSY` backoff so cancellation stops immediately
-/// without blocking Tokio workers or leaving a background thread running.
-pub(crate) async fn setup_cgroup_for_sandbox_async(
-    box_id: &str,
-    config: &CgroupConfig,
-) -> Result<PathBuf, CgroupSetupError> {
-    setup_cgroup_with_async(box_id, config, write_existing_file).await
-}
-
-/// Create a fresh per-box cgroup and write its limits through `write_limit`.
-fn setup_cgroup_with(
-    box_id: &str,
-    config: &CgroupConfig,
-    write_limit: impl FnMut(&Path, &str) -> io::Result<()>,
+    policy: LimitPolicy<'_>,
 ) -> Result<PathBuf, CgroupSetupError> {
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
     let mut generation = Some(ensure_delegation_for_setup(
@@ -251,17 +241,17 @@ fn setup_cgroup_with(
         &box_cgroup,
         generation,
         config,
-        write_limit,
+        policy,
     )
 }
 
 /// Async counterpart to [`setup_cgroup_with`] that uses `tokio::time::sleep`
 /// for `EBUSY` backoff so cancellation stops immediately without blocking
 /// Tokio workers or leaving a background thread running.
-async fn setup_cgroup_with_async(
+pub(super) async fn setup_cgroup_with_async(
     box_id: &str,
     config: &CgroupConfig,
-    write_limit: impl FnMut(&Path, &str) -> io::Result<()>,
+    policy: LimitPolicy<'_>,
 ) -> Result<PathBuf, CgroupSetupError> {
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
     let mut generation = Some(ensure_delegation_for_setup(
@@ -276,7 +266,7 @@ async fn setup_cgroup_with_async(
         &box_cgroup,
         generation,
         config,
-        write_limit,
+        policy,
     )
 }
 
@@ -313,7 +303,7 @@ fn finish_cgroup_setup(
     box_cgroup: &Path,
     mut generation: Option<u64>,
     config: &CgroupConfig,
-    write_limit: impl FnMut(&Path, &str) -> io::Result<()>,
+    policy: LimitPolicy<'_>,
 ) -> Result<PathBuf, CgroupSetupError> {
     generation = DELEGATION.generation(boxlite_cgroup).or(generation);
     DELEGATION
@@ -322,7 +312,8 @@ fn finish_cgroup_setup(
             &mut generation,
             box_cgroup,
             config,
-            write_limit,
+            policy,
+            write_existing_file,
         )
         .map_err(CgroupSetupError::Unavailable)?;
 
@@ -338,10 +329,8 @@ fn finish_cgroup_setup(
 /// Create the Box cgroup with a CPU quota the start depends on. Every failure is
 /// returned: a Box must not boot with a weaker quota than requested.
 pub(super) fn setup_cpu_cgroup(box_id: &str, config: &CgroupConfig) -> Result<(), JailerError> {
-    let group = setup_cgroup_with(box_id, config, |path, value| {
-        write_limit_requiring_cpu_max(box_id, path, value)
-    })
-    .map_err(setup_error)?;
+    let group = setup_cgroup_with(box_id, config, LimitPolicy::CpuMaxRequired { box_id })
+        .map_err(setup_error)?;
     require_cgroup_kill(&group)
 }
 
@@ -350,11 +339,9 @@ pub(super) async fn setup_cpu_cgroup_async(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<(), JailerError> {
-    let group = setup_cgroup_with_async(box_id, config, |path, value| {
-        write_limit_requiring_cpu_max(box_id, path, value)
-    })
-    .await
-    .map_err(setup_error)?;
+    let group = setup_cgroup_with_async(box_id, config, LimitPolicy::CpuMaxRequired { box_id })
+        .await
+        .map_err(setup_error)?;
     require_cgroup_kill(&group)
 }
 
@@ -364,18 +351,6 @@ fn setup_error(err: CgroupSetupError) -> JailerError {
         CgroupSetupError::ReplaceFailed(msg) => JailerError::Cgroup(msg),
         CgroupSetupError::Unavailable(e) => e,
     }
-}
-
-/// Write one limit; only `cpu.max` has to succeed.
-fn write_limit_requiring_cpu_max(box_id: &str, path: &Path, value: &str) -> io::Result<()> {
-    let written = write_existing_file(path, value);
-    if path.ends_with("cpu.max") {
-        return written;
-    }
-    if let Err(error) = written {
-        tracing::warn!(box_id, path = %path.display(), %error, "Cannot apply jailer resource limit");
-    }
-    Ok(())
 }
 
 // A detached bwrap launcher can leave descendants behind when only its PID is killed.
@@ -489,6 +464,7 @@ impl DelegationCache {
         generation: &mut Option<u64>,
         box_cgroup: &Path,
         config: &CgroupConfig,
+        policy: LimitPolicy<'_>,
         mut write_limit: impl FnMut(&Path, &str) -> io::Result<()>,
     ) -> Result<(), JailerError> {
         let mut refreshed = false;
@@ -497,7 +473,18 @@ impl DelegationCache {
             let result = apply_limits(config, |file, value| {
                 wrote_any = true;
                 let path = box_cgroup.join(file);
-                write_limit(&path, value).map_err(|e| (path, e))
+                let Err(error) = write_limit(&path, value) else {
+                    return Ok(());
+                };
+                // Missing files must reach the delegation refresh before we warn.
+                if let LimitPolicy::CpuMaxRequired { box_id } = policy
+                    && file != "cpu.max"
+                    && (refreshed || error.kind() != io::ErrorKind::NotFound)
+                {
+                    tracing::warn!(box_id, path = %path.display(), %error, "Cannot apply jailer resource limit");
+                    return Ok(());
+                }
+                Err((path, error))
             });
             match result {
                 Ok(()) => {
@@ -1326,6 +1313,7 @@ mod tests {
                 &mut generation,
                 &box_dir,
                 &config,
+                LimitPolicy::CpuMaxRequired { box_id: "box" },
                 |path, value| {
                     if path.ends_with("pids.max")
                         && !path.exists()
@@ -1390,6 +1378,7 @@ mod tests {
                 &mut generation,
                 &box_dir,
                 &config,
+                LimitPolicy::AllRequired,
                 |path, value| {
                     write_existing_file(path, value)?;
                     if !concurrent_refreshed && path.ends_with("memory.max") {
@@ -1424,6 +1413,7 @@ mod tests {
                 &mut generation,
                 &box_dir,
                 &config,
+                LimitPolicy::AllRequired,
                 |path, value| {
                     write_existing_file(path, value)?;
                     if path.ends_with("memory.max") {
@@ -1462,6 +1452,7 @@ mod tests {
                 &mut generation,
                 &box_dir,
                 &cpu_only,
+                LimitPolicy::CpuMaxRequired { box_id: "box" },
                 write_existing_file,
             )
             .unwrap_err();
@@ -1477,6 +1468,7 @@ mod tests {
                 &mut generation,
                 &box_dir,
                 &cpu_only,
+                LimitPolicy::CpuMaxRequired { box_id: "box" },
                 |_, _| {
                     calls += 1;
                     Err(io::Error::from_raw_os_error(libc::EACCES))
@@ -1496,6 +1488,7 @@ mod tests {
                 &mut generation,
                 &box_dir,
                 &CgroupConfig::default(),
+                LimitPolicy::AllRequired,
                 |_, _| {
                     empty_calls += 1;
                     Ok(())
@@ -1551,6 +1544,7 @@ mod tests {
                 &mut generation,
                 &box_dir,
                 &config,
+                LimitPolicy::AllRequired,
                 |path, value| {
                     writes += 1;
                     write_existing_file(path, value)?;

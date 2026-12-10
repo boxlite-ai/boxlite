@@ -213,14 +213,17 @@ print(f"Memory: {memory_mb:.2f} MB")
 The jailer applies host limits to a separate cgroup for each Box. It caches
 successful cgroup v2 controller delegation in-process, keyed by the parent
 cgroup path, so later launches under the same parent skip the delegation check.
+
 If creating a child cgroup or writing a controller file returns `ENOENT` (not
 found), the jailer refreshes delegation and retries once. During cgroup setup, if
 an `ENOENT` or concurrent delegation change occurs while applying a Box's
 limits, the jailer replays all configured limits for that Box once so any
-earlier limits reset by the kernel are preserved, and returns an error if the
-replay fails or delegation changes again. Concurrent callers that observed the
-same stale entry can share the refresh. Other errors do not trigger a retry, and
-limits are still written per Box.
+earlier limits reset by the kernel are preserved. Concurrent callers that observed
+the same stale entry can share the refresh.
+
+Other write errors do not trigger a retry. With a required CPU quota, a failed
+`cpu.max` write or a second delegation change rejects startup. Other resource
+limit writes that still fail are logged as warnings.
 
 Jailer preparation uses a lightweight `SandboxContext` containing launch
 metadata such as resource limits. It does not build the filesystem or Unix

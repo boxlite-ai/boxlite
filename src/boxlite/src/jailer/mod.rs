@@ -743,7 +743,7 @@ impl<S: Sandbox> Jailer<S> {
 
         Self::handle_cgroup_setup_result(
             &self.box_id,
-            cgroup::setup_cgroup_for_sandbox(&self.box_id, &config),
+            cgroup::setup_cgroup_with(&self.box_id, &config, cgroup::LimitPolicy::AllRequired),
         )
     }
 
@@ -763,7 +763,12 @@ impl<S: Sandbox> Jailer<S> {
 
         Self::handle_cgroup_setup_result(
             &self.box_id,
-            cgroup::setup_cgroup_for_sandbox_async(&self.box_id, &config).await,
+            cgroup::setup_cgroup_with_async(
+                &self.box_id,
+                &config,
+                cgroup::LimitPolicy::AllRequired,
+            )
+            .await,
         )
     }
 
