@@ -175,7 +175,9 @@ Kernel and cgroup behavior by case:
   into a cgroup with a bumped `kill_seq` delivers `SIGKILL` to the new child.
   To obtain a fresh cgroup inode with `kill_seq == 0`, `setup_cgroup` removes
   and recreates any existing per-box cgroup directory before spawn (briefly
-  retrying `EBUSY` while exiting tasks drain). When writing the JSON config to
+  retrying `EBUSY` while exiting tasks drain; if `EBUSY` persists after the
+  timeout, `prepare()` fails and aborts spawn rather than reusing the old
+  cgroup). When writing the JSON config to
   the shim's stdin pipe fails, `ShimSpawner` logs the child's exit status or
   signal and the tail of `shim.stderr` to the host log (`tracing::error!`)
   while keeping the client-facing error sanitized.

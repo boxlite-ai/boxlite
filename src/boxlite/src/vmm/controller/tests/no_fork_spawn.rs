@@ -994,3 +994,76 @@ fn cgroup_pids_max_not_bypassed_on_eagain() {
         "marker file must not be created when pids.max is exhausted"
     );
 }
+
+#[test]
+#[ignore = "requires Linux writable cgroup v2 and bubblewrap"]
+fn cgroup_persistent_ebusy_prevents_spawn() {
+    assert!(
+        crate::jailer::bwrap::is_available(),
+        "test requires bubblewrap"
+    );
+    let box_id = BoxIDMint::mint();
+    let cgroup_dir = require_writable_cgroup_dir(box_id.as_str());
+
+    struct OccupantGuard {
+        child: std::process::Child,
+        cgroup_dir: PathBuf,
+    }
+    impl Drop for OccupantGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_dir(&self.cgroup_dir);
+        }
+    }
+
+    let occupant = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(cgroup_dir.join("cgroup.procs"), occupant.id().to_string()).unwrap();
+    let _guard = OccupantGuard {
+        child: occupant,
+        cgroup_dir: cgroup_dir.clone(),
+    };
+
+    let env = TestEnv::new(box_id.as_str());
+    let script_dir = tempfile::tempdir().unwrap();
+    let ran_marker = env.layout.logs_dir().join("ran_marker");
+    let binary = write_script(
+        script_dir.path(),
+        "ebusy_probe.sh",
+        &format!("touch '{}'", ran_marker.display()),
+    );
+    let options = BoxOptions::default();
+
+    let err =
+        match ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options).spawn("{}", true) {
+            Ok(mut spawned) => {
+                let _ = spawned.child.kill();
+                let _ = spawned.child.wait();
+                panic!("persistent EBUSY when replacing cgroup must abort spawn");
+            }
+            Err(err) => err,
+        };
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("previous processes are still exiting"),
+        "unexpected error message: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("/sys/fs/cgroup"),
+        "client error leaked host cgroup path: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains(box_id.as_str()),
+        "client error leaked box_id: {err_msg}"
+    );
+    assert!(
+        !ran_marker.exists(),
+        "shim script must not be spawned when cgroup replacement fails with EBUSY"
+    );
+}

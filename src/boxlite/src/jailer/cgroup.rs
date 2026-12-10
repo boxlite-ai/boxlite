@@ -211,7 +211,7 @@ pub fn setup_cgroup(box_id: &str, config: &CgroupConfig) -> Result<PathBuf, Jail
         &boxlite_cgroup,
         &mut generation,
         || recreate_cgroup_dir(&box_cgroup),
-        |e| create_error(&box_cgroup, e),
+        |e| recreate_error(&box_cgroup, e),
     )?;
     generation = DELEGATION.generation(&boxlite_cgroup).or(generation);
     DELEGATION.apply_limits(&boxlite_cgroup, &mut generation, &box_cgroup, config)?;
@@ -407,6 +407,17 @@ fn create_error(path: &Path, e: io::Error) -> JailerError {
         "Failed to create cgroup at {}: {e}",
         path.display()
     ))
+}
+
+fn recreate_error(path: &Path, e: io::Error) -> JailerError {
+    if e.raw_os_error() == Some(libc::EBUSY) {
+        JailerError::CgroupBusy(format!(
+            "Failed to replace cgroup at {}: {e}",
+            path.display()
+        ))
+    } else {
+        create_error(path, e)
+    }
 }
 
 /// Delegate controllers to child cgroups — but only those actually available
@@ -1326,5 +1337,15 @@ mod tests {
                 "expected invalid box_id error for {invalid:?}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn recreate_error_classifies_ebusy_as_cgroup_busy() {
+        let path = Path::new("/sys/fs/cgroup/boxlite/box-1");
+        let busy = recreate_error(path, io::Error::from_raw_os_error(libc::EBUSY));
+        assert!(matches!(busy, JailerError::CgroupBusy(_)));
+
+        let other = recreate_error(path, io::Error::from_raw_os_error(libc::EACCES));
+        assert!(matches!(other, JailerError::Cgroup(_)));
     }
 }

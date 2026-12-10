@@ -51,6 +51,14 @@ impl Sandbox for BwrapSandbox {
             Ok(path) => {
                 tracing::info!(id = %ctx.id, path = %path.display(), "Cgroup created");
             }
+            Err(crate::jailer::JailerError::CgroupBusy(detail)) => {
+                let diagnostic = crate::util::HostDiagnostic::new(
+                    "Failed to prepare box cgroup: previous processes are still exiting",
+                    format!("box_id={}: {detail}", ctx.id),
+                );
+                tracing::error!("{}", diagnostic.operator());
+                return Err(BoxliteError::Engine(diagnostic.into_client()));
+            }
             Err(e) => {
                 tracing::warn!(id = %ctx.id, error = %e,
                     "Cgroup setup failed (continuing without cgroup limits)");
