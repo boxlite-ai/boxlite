@@ -585,15 +585,25 @@ describe('Sidebar primary navigation', () => {
       '/dashboard/volumes',
       '/dashboard/domains',
       '/dashboard/secrets',
-      '/dashboard/audit-logs',
     ])
     expect(infrastructure.querySelector('[aria-label="Toggle Management navigation"]')).toBeNull()
   })
 
-  it('hides Audit Logs from members who cannot read them', () => {
+  it('places Audit under Management and expands Management on the audit route', () => {
+    localStorage.setItem('boxlite-navigation-expanded', 'true')
+    renderRoute('/dashboard/audit')
+    const trigger = document.querySelector<HTMLButtonElement>('[aria-label="Toggle Management navigation"]')
+    expect(trigger?.getAttribute('aria-expanded')).toBe('true')
+    const link = document.querySelector('#management-navigation a[href="/dashboard/audit"]')
+    expect(link?.textContent).toBe('Audit')
+    expect(link?.getAttribute('aria-current')).toBe('page')
+  })
+
+  it('hides Audit from members who cannot read audit logs', () => {
+    localStorage.setItem('boxlite-navigation-expanded', 'true')
     organizationState.permissions = new Set()
     renderRoute('/dashboard/boxes')
-    expect(document.querySelector('aside a[href="/dashboard/audit-logs"]')).toBeNull()
+    expect(document.querySelector('#management-navigation a[href="/dashboard/audit"]')).toBeNull()
   })
   it('keeps a single active CI destination on the connections route', () => {
     localStorage.setItem('boxlite-navigation-expanded', 'true')
@@ -666,6 +676,7 @@ describe('Sidebar primary navigation', () => {
     expect(popup).not.toBeNull()
     expect(popup.querySelector('a[href="/dashboard/billing"]')?.textContent).toBe('Billing')
     expect(popup.querySelector('a[href="/dashboard/settings"]')?.textContent).toBe('Organization')
+    expect(popup.querySelector('a[href="/dashboard/audit"]')?.textContent).toBe('Audit')
     await act(async () => trigger.click())
     expect(document.querySelector('[role="dialog"][aria-label="Management navigation"]')).toBeNull()
   })

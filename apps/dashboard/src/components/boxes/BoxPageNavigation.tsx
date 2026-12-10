@@ -18,7 +18,7 @@ export function BoxPageNavigation({
 }: {
   boxId: string
   current: BoxView
-  /** Audit Logs needs the read:audit_logs permission. */
+  /** Audit needs the read:audit_logs permission. */
   showAuditLogs: boolean
   className?: string
 }) {
@@ -28,7 +28,7 @@ export function BoxPageNavigation({
         [
           { page: 'overview', label: 'Overview', path: RoutePath.BOX_DETAILS, icon: 'overview' },
           { page: 'terminal', label: 'Terminal', path: RoutePath.BOX_TERMINAL, icon: 'terminal' },
-          { page: 'audit', label: 'Audit Logs', path: RoutePath.BOX_AUDIT_LOGS, icon: 'document' },
+          { page: 'audit', label: 'Audit', path: RoutePath.BOX_AUDIT, icon: 'document' },
         ] as const
       )
         .filter(({ page }) => showAuditLogs || page !== 'audit')

@@ -168,7 +168,7 @@ describe('BoxTerminal page', () => {
     expect(links.map((link) => [link.textContent, link.getAttribute('aria-current')])).toEqual([
       ['Overview', null],
       ['Terminal', 'page'],
-      ['Audit Logs', null],
+      ['Audit', null],
     ])
     await act(async () =>
       links[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })),
@@ -384,9 +384,9 @@ describe('BoxTerminal page', () => {
 
   it.each([
     ['omits', false, true, ['Overview', 'Terminal']],
-    ['shows', true, false, ['Overview', 'Terminal', 'Audit Logs']],
+    ['shows', true, false, ['Overview', 'Terminal', 'Audit']],
   ] as const)(
-    '%s the Audit Logs tab when audit read is %s and Box write is %s',
+    '%s the Audit tab when audit read is %s and Box write is %s',
     async (_, canReadAuditLogs, writable, expected) => {
       mocks.canReadAuditLogs = canReadAuditLogs
       mocks.writable = writable

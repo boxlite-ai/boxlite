@@ -63,7 +63,7 @@ import { BoxSshTab } from './BoxSshTab'
 import { BoxStatusIndicator } from './box-presentation'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 
-const PAGE_TITLE_SUFFIX: Record<BoxView, string> = { overview: '', terminal: ' · Terminal', audit: ' · Audit Logs' }
+const PAGE_TITLE_SUFFIX: Record<BoxView, string> = { overview: '', terminal: ' · Terminal', audit: ' · Audit' }
 
 /** Keep one Box's header and SSH controls mounted across its views. */
 export default function BoxDetails({ page = 'overview' }: { page?: BoxView }) {

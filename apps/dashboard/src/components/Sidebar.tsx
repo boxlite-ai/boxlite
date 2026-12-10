@@ -33,6 +33,7 @@ import {
   Building2,
   CreditCardIcon,
   ChevronDown,
+  FileText,
   KeyRound,
   LogOut,
   UserRound,
@@ -54,7 +55,7 @@ import {
   AlertDialogCancel,
   AlertDialogAction,
 } from '@/components/ui/alert-dialog'
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 
@@ -120,7 +121,6 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
   },
   { label: 'Domains', icon: 'domain', path: RoutePath.DOMAINS },
   { label: 'Secrets', icon: 'secret', path: RoutePath.SECRETS },
-  { label: 'Audit Logs', icon: 'audit', path: RoutePath.AUDIT_LOGS },
 ]
 
 const APPLICATION_NAV_ITEMS: NavItem[] = [
@@ -308,19 +308,15 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     )
     if (activeGroup)
       setOpenGroups((groups) => (groups.includes(activeGroup.path) ? groups : [...groups, activeGroup.path]))
-    if ([RoutePath.BILLING, RoutePath.SETTINGS].some((path) => pathname === path || pathname.startsWith(`${path}/`)))
+    if (
+      [RoutePath.BILLING, RoutePath.SETTINGS, RoutePath.AUDIT].some(
+        (path) => pathname === path || pathname.startsWith(`${path}/`),
+      )
+    )
       setManagementOpen(true)
   }, [pathname])
   const { selectedOrganization, authenticatedUserHasPermission } = useSelectedOrganization()
   const canReadAuditLogs = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS)
-  const navSections = useMemo(
-    () =>
-      NAV_SECTIONS.map((section) => ({
-        ...section,
-        items: section.items.filter((item) => canReadAuditLogs || item.path !== RoutePath.AUDIT_LOGS),
-      })),
-    [canReadAuditLogs],
-  )
 
   const openOnboardingGuide = useCallback(() => {
     const event = new Event(ONBOARDING_OPEN_EVENT, { cancelable: true })
@@ -348,7 +344,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       active && CURRENT_NAV_ITEM_CLASS,
     )
 
-  const managementActive = isActive(RoutePath.BILLING) || isActive(RoutePath.SETTINGS)
+  const managementActive = isActive(RoutePath.BILLING) || isActive(RoutePath.SETTINGS) || isActive(RoutePath.AUDIT)
   const managementLinks = [
     {
       label: 'Billing',
@@ -361,6 +357,15 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
             label: 'Organization',
             path: RoutePath.SETTINGS,
             icon: 'organization' as const,
+          },
+        ]
+      : []),
+    ...(canReadAuditLogs
+      ? [
+          {
+            label: 'Audit',
+            path: RoutePath.AUDIT,
+            icon: 'audit' as const,
           },
         ]
       : []),
@@ -426,6 +431,14 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
           <Link to={RoutePath.SETTINGS} aria-current={isActive(RoutePath.SETTINGS) ? 'page' : undefined}>
             <Building2 className="size-4" />
             Organization
+          </Link>
+        </DropdownMenuItem>
+      )}
+      {canReadAuditLogs && (
+        <DropdownMenuItem asChild>
+          <Link to={RoutePath.AUDIT} aria-current={isActive(RoutePath.AUDIT) ? 'page' : undefined}>
+            <FileText className="size-4" />
+            Audit
           </Link>
         </DropdownMenuItem>
       )}
@@ -547,7 +560,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
             aria-label="Primary"
             className="hidden min-h-0 w-full flex-1 flex-col items-center gap-3 overflow-y-auto overflow-x-hidden px-2 py-4 md:flex"
           >
-            {navSections.map((section, index) => (
+            {NAV_SECTIONS.map((section, index) => (
               <div
                 key={section.label}
                 role="group"
@@ -885,7 +898,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
               collisionPadding={8}
               className="max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-[14rem] overflow-y-auto"
             >
-              {navSections.map((section) => (
+              {NAV_SECTIONS.map((section) => (
                 <div key={section.label}>
                   <DropdownMenuLabel>{section.label}</DropdownMenuLabel>
                   {section.items.map((item) => (

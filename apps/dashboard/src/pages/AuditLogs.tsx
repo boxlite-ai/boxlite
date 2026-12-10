@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { useAuditLogsQuery, type AuditLogsQueryParams } from '@/hooks/queries/useAuditLogsQuery'
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { handleApiError } from '@/lib/error-handling'
 import { OrganizationRolePermissionsEnum, PaginatedAuditLogs } from '@boxlite-ai/api-client'
@@ -139,7 +140,7 @@ export function AuditLogsView({ target, refreshSignal }: AuditLogsViewProps) {
   if (!authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS))
     return (
       <p role="alert" className="p-6">
-        Ask your organization administrator for audit log read permission to view Audit Logs.
+        Ask your organization administrator for audit log read permission to view Audit.
       </p>
     )
   return <AuditLogsContent target={target} refreshSignal={refreshSignal} />
@@ -375,15 +376,18 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
   )
 }
 
-const AuditLogs: React.FC = () => (
-  <PageLayout className="h-[var(--app-content-height,calc(100svh_-_60px))]">
-    <PageHeader>
-      <PageTitle>Audit Logs</PageTitle>
-    </PageHeader>
-    <PageContent className="min-h-0 flex-1 pb-0">
-      <AuditLogsView />
-    </PageContent>
-  </PageLayout>
-)
+const AuditLogs: React.FC = () => {
+  usePageTitle('Audit')
+  return (
+    <PageLayout className="h-[var(--app-content-height,calc(100svh_-_60px))]">
+      <PageHeader>
+        <PageTitle>Audit</PageTitle>
+      </PageHeader>
+      <PageContent className="min-h-0 flex-1 pb-0">
+        <AuditLogsView />
+      </PageContent>
+    </PageLayout>
+  )
+}
 
 export default AuditLogs

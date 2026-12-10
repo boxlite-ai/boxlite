@@ -165,7 +165,7 @@ function App() {
         <Route path={getRouteSubPath(RoutePath.QUICKSTART)} element={<FirstBoxQuickstart />} />
         <Route path={getRouteSubPath(RoutePath.VOLUMES)} element={<Volumes />} />
         <Route path={getRouteSubPath(RoutePath.SECRETS)} element={<Secrets />} />
-        <Route path={getRouteSubPath(RoutePath.AUDIT_LOGS)} element={<AuditLogs />} />
+        <Route path={getRouteSubPath(RoutePath.AUDIT)} element={<AuditLogs />} />
         <Route path={getRouteSubPath(RoutePath.DOMAINS)} element={<Domains />} />
         <Route path={getRouteSubPath(RoutePath.IMAGES)} element={<Images tab="images" />} />
         <Route path={getRouteSubPath(RoutePath.CI)} element={<CiPage tab="runners" />} />
@@ -206,7 +206,7 @@ function App() {
           }
         >
           <Route path={getRouteSubPath(RoutePath.BOX_TERMINAL)} element={<BoxDetails page="terminal" />} />
-          <Route path={getRouteSubPath(RoutePath.BOX_AUDIT_LOGS)} element={<BoxDetails page="audit" />} />
+          <Route path={getRouteSubPath(RoutePath.BOX_AUDIT)} element={<BoxDetails page="audit" />} />
           <Route path={getRouteSubPath(RoutePath.BOX_DETAILS)} element={<BoxDetails />} />
         </Route>
         {HIDDEN_DASHBOARD_ROUTES.map((path) => (

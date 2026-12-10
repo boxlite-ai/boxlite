@@ -50,7 +50,7 @@ export enum RoutePath {
   ROLES = '/dashboard/roles',
   SETTINGS = '/dashboard/settings',
   ONBOARDING = '/dashboard/onboarding',
-  AUDIT_LOGS = '/dashboard/audit-logs',
+  AUDIT = '/dashboard/audit',
   REGIONS = '/dashboard/regions',
   RUNNERS = '/dashboard/runners',
   EXPERIMENTAL = '/dashboard/experimental',
@@ -68,7 +68,7 @@ export enum RoutePath {
   // Boxes
   BOX_DETAILS = '/dashboard/boxes/:boxId',
   BOX_TERMINAL = '/dashboard/boxes/:boxId/terminal',
-  BOX_AUDIT_LOGS = '/dashboard/boxes/:boxId/audit-logs',
+  BOX_AUDIT = '/dashboard/boxes/:boxId/audit',
 
   // Email verification
   EMAIL_VERIFY = '/dashboard/organization/:organizationId/verify-email/:email/:token',

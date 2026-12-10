@@ -297,9 +297,9 @@ SSH server or live cloud handshake. Focused checks:
 
 ## Box overview and terminal
 
-Each Box has three pages, linked by **Overview**, **Terminal** and **Audit Logs**. The existing
+Each Box has three pages, linked by **Overview**, **Terminal** and **Audit**. The existing
 `/dashboard/boxes/:boxId` URL opens Overview; `/terminal` opens the dedicated
-shell page; `/audit-logs` lists the Box's events, described in [Audit logs](#audit-logs).
+shell page; `/audit` lists the Box's events, described in [Audit](#audit).
 The current destination is marked for assistive technology.
 
 Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
@@ -330,10 +330,10 @@ Run `make test:apps:dashboard FILTER=Box` for box page, session,
 and lifecycle checks. The local UI preview may use a simulated transport and
 does not prove live guest-shell connectivity.
 
-## Audit logs
+## Audit
 
-**Audit Logs** sits under Infrastructure and lists the organization's events newest first.
-Each Box's **Audit Logs** tab lists the same events for that Box only, without the Target column.
+**Audit** sits under Management and lists the organization's events newest first.
+Each Box's **Audit** tab lists the same events for that Box only, without the Target column.
 Both read `GET /audit/organizations/{organizationId}` with `userVisible=true`; the Box tab
 adds `targetType=box&targetId={boxId}` with the Box's resolved ID, so a route that names the
 Box still finds its events. One list, `CONSOLE_AUDIT_EVENTS` in `apps/shared/audit-events.ts`,
