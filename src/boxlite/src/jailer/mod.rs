@@ -842,8 +842,12 @@ mod tests {
 
     #[test]
     fn test_build_path_access_empty_box_dir() {
+        // Nest the box so the shared bases/ lookup stays inside the tempdir:
+        // its grant depends on what exists two levels above the box.
         let dir = tempdir().unwrap();
-        let layout = test_layout(dir.path().to_path_buf());
+        let box_dir = dir.path().join("boxes/test-box");
+        std::fs::create_dir_all(&box_dir).unwrap();
+        let layout = test_layout(box_dir);
 
         let paths = build_path_access(&layout, &[], &[]);
 

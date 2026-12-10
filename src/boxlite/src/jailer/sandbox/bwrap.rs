@@ -225,6 +225,12 @@ impl BwrapSandbox {
     }
 }
 
+/// Static executable that `boxlite-test-utils` builds for tests that run inside bwrap.
+#[cfg(test)]
+fn jailer_test_probe() -> std::path::PathBuf {
+    std::path::PathBuf::from(boxlite_test_utils::JAILER_PROBE)
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
@@ -434,7 +440,7 @@ mod tests {
     #[test]
     fn apply_mounts_symlinked_runtime_into_synthetic_shim_dir() {
         use crate::jailer::shim_cache::BWRAP_SANDBOX_SHIM_DIR;
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
         if !bwrap::is_available() {
             eprintln!(
@@ -451,12 +457,7 @@ mod tests {
         std::fs::create_dir_all(&build_out).unwrap();
 
         let real_shim = target_dir.join("boxlite-shim");
-        std::fs::write(
-            &real_shim,
-            "#!/bin/sh\nif [ \"$#\" -gt 0 ]; then\n  cat \"$1\"\nelse\n  printf '%s:' \"$LD_LIBRARY_PATH\"\n  cat /run/boxlite-shim/libkrunfw.so.5\nfi\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&real_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::copy(jailer_test_probe(), &real_shim).expect("copy static sandbox probe");
 
         let real_fw = build_out.join("libkrunfw.so.5.4.0");
         std::fs::write(&real_fw, b"fw-ok").unwrap();
@@ -541,7 +542,7 @@ mod tests {
             );
 
             let mut sibling_cmd = Command::new(&runtime_shim);
-            sibling_cmd.arg(&sibling);
+            sibling_cmd.arg("read").arg(&sibling);
             BwrapSandbox::new().apply(&ctx, &mut sibling_cmd);
             let sibling_out = sibling_cmd.output().expect("execute sibling probe");
             assert!(!sibling_out.status.success());

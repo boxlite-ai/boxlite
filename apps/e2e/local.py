@@ -300,7 +300,9 @@ def input_digest(env, *, dependencies=False):
     scan(ROOT)
     ignored = {"FILTER", "E2E_ARGS", "MAKEFLAGS", "MFLAGS", "MAKELEVEL",
                "TMPDIR", "TMP", "TEMP", "TEMPDIR", "NIX_BUILD_TOP", "SHLVL", "_",
-               "PWD", "OLDPWD", "TERM", "COLUMNS", "LINES"}
+               "PWD", "OLDPWD", "TERM", "COLUMNS", "LINES",
+               # Agent harness identifiers differ on every tool call.
+               "PI_TOOL_CALL_ID", "PI_TOUCH_ID"}
     digest.update(json.dumps({key: value for key, value in env.items()
                               if key not in ignored and not key.startswith("DELTA_")},
                              sort_keys=True).encode())

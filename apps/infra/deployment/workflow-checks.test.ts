@@ -577,9 +577,10 @@ function cliUnitTests(runner: 'cargo' | 'nextest', exitCode = 0) {
     const log = join(directory, 'cargo.log')
     const binary = join(directory, 'boxlite')
     writeFileSync(binary, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-    for (const tool of ['bash', 'jq', 'mktemp', 'rm']) {
+    // Nixpkgs' make runs recipes through "sh" from PATH instead of /bin/sh.
+    for (const tool of ['bash', 'jq', 'make', 'mktemp', 'rm', 'sh']) {
       const found = spawnSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', tool], { encoding: 'utf8' })
-      assert.equal(found.status, 0, `${tool} is required for the real CLI build wrapper`)
+      assert.equal(found.status, 0, `${tool} is required to run the real test:unit:cli target`)
       symlinkSync(found.stdout.trim(), join(directory, tool))
     }
     writeFileSync(join(directory, 'cargo'), `#!/bin/sh
@@ -602,7 +603,7 @@ exit "$CARGO_STATUS"
       writeFileSync(join(directory, 'cargo-nextest'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
     }
     // Isolate tool discovery so an installed nextest cannot hide the fallback.
-    const result = spawnSync('/usr/bin/make', [
+    const result = spawnSync(join(directory, 'make'), [
       '-f', join(REPO_ROOT, 'make/test.mk'), 'test:unit:cli',
       'NEXTEST_PROFILE=ci', `SCRIPT_DIR=${join(REPO_ROOT, 'scripts')}`,
     ], {
@@ -817,6 +818,11 @@ for (const sharedCache of [true, false]) {
         for (const path of [bin, pythonBin, dirname(wrapper), hostCache, dirname(hostBinary), join(directory, 'scripts'), join(directory, 'home')]) {
           mkdirSync(path, { recursive: true })
         }
+        for (const tool of ['bash', 'cat', 'chmod', 'cp', 'dirname', 'echo', 'install', 'ln', 'mkdir', 'rm', 'sh']) {
+          const found = spawnSync('bash', ['-c', 'type -P "$1"', 'bash', tool], { encoding: 'utf8' })
+          assert.equal(found.status, 0, `${tool} is required for the wheel cache fixture`)
+          symlinkSync(found.stdout.trim(), join(bin, tool))
+        }
         writeFileSync(join(bin, 'pip'), `#!/bin/sh
 printf 'pip %s\\n' "$*" >> "$TRACE"
 [ "$INSTALL_SUCCEEDS" = true ] || exit 1
@@ -843,9 +849,9 @@ exec "$@"
 printf 'make %s\\nwrapper=%s\\ncache=%s\\n' "$*" "\${RUSTC_WRAPPER:-}" "\${SCCACHE_DIR:-}" >> "$TRACE"
 if [ "$1" = runtime ]; then
   if [ -n "\${RUSTC_WRAPPER:-}" ]; then
-    "$RUSTC_WRAPPER" /bin/echo compiler-invoked >> "$TRACE"
+    "$RUSTC_WRAPPER" echo compiler-invoked >> "$TRACE"
   else
-    /bin/echo compiler-invoked >> "$TRACE"
+    echo compiler-invoked >> "$TRACE"
   fi
 fi
 `, { mode: 0o755 })
@@ -856,6 +862,7 @@ fi
           .replaceAll('/tmp/boxlite-sccache', cache)
           .replaceAll('/host', host)
         const env = {
+          SHLVL: '1',
           ...Object.fromEntries(Object.entries<string>(config.linux.environment).map(([name, value]) => [name, relocate(value)])),
           PATH: `${bin}:${pythonBin}:${dirname(wrapper)}:/usr/bin:/bin`, HOME: join(directory, 'home'),
           TRACE: trace, PYTHON_BIN: pythonBin, INSTALL_SUCCEEDS: String(source === 'pip'),
@@ -870,8 +877,8 @@ fi
         assert.ok(calls.includes(`wrapper=${wrapper}\n`), 'runtime must use the stable wrapper from the wheel environment')
         assert.ok(calls.includes(`cache=${cache}\n`), 'runtime must use the configured disk cache')
         assert.match(calls, /compiler-invoked\n/, 'both installed and fallback wrappers must invoke the compiler')
-        assert.equal(calls.includes('installed-wrapper /bin/echo'), source === 'pip', 'standalone wheels must install a published package')
-        assert.equal(calls.includes('host-wrapper /bin/echo'), source === 'host', 'CI wheels must execute the verified host binary')
+        assert.equal(calls.includes('installed-wrapper echo'), source === 'pip', 'standalone wheels must install a published package')
+        assert.equal(calls.includes('host-wrapper echo'), source === 'host', 'CI wheels must execute the verified host binary')
         assert.equal(lstatSync(wrapper).isSymbolicLink(), source === 'pip')
         if (source === 'host') {
           assert.ok(!calls.includes('pip '), 'the verified host binary needs no second installation')

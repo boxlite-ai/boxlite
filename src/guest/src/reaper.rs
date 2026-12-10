@@ -901,7 +901,7 @@ mod tests {
         // ---- Phase 1: unfenced, the sweep steals the child and its owner's
         // wait fails with ECHILD. Order is forced, so this is deterministic.
         let reaper = bare();
-        let mut victim = std::process::Command::new("/bin/sh")
+        let mut victim = std::process::Command::new("sh")
             .arg("-c")
             .arg("exit 0")
             .spawn()
@@ -933,7 +933,7 @@ mod tests {
         for _ in 0..20 {
             let result = {
                 let _fence = reap_fence();
-                std::process::Command::new("/bin/sh")
+                std::process::Command::new("sh")
                     .arg("-c")
                     .arg("exit 0")
                     .output()

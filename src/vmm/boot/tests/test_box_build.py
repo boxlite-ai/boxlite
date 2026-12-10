@@ -77,7 +77,8 @@ class BoxBuildContract(unittest.TestCase):
         self.cache = self.repo / "target/vmm/boot/.cache"
         self.bin = self.fixture / "bin"
         self.bin.mkdir()
-        for name in ("awk", "bash", "dirname", "getconf", "mkdir", "mv", "rm", "tar", "gzip"):
+        # Nixpkgs' GNU make runs recipes through "sh" from PATH instead of /bin/sh.
+        for name in ("awk", "bash", "dirname", "getconf", "mkdir", "mv", "rm", "sh", "tar", "gzip"):
             (self.bin / name).symlink_to(shutil.which(name))
         # macOS has only shasum; the wrapper falls back to it when sha256sum is missing.
         for name in ("sha256sum", "shasum"):
@@ -90,7 +91,7 @@ class BoxBuildContract(unittest.TestCase):
                     "BOX_TEST_HOST": "Linux-x86_64"}
 
     def run_box(self, *args, expected=0, **env):
-        result = subprocess.run(["/bin/bash", str(self.script), "--jobs", "2", *args], cwd=self.repo,
+        result = subprocess.run(["bash", str(self.script), "--jobs", "2", *args], cwd=self.repo,
                                 env={**self.env, **env}, text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result

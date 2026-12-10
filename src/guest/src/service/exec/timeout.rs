@@ -98,7 +98,7 @@ mod tests {
     #[tokio::test]
     async fn timeout_target_signals_its_live_leader() {
         let _test_guard = reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");

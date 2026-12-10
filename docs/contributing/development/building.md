@@ -28,20 +28,57 @@ repo root instead. It needs [flakes enabled](https://wiki.nixos.org/wiki/Flakes)
 is community-maintained, and is verified on x86_64 NixOS only.
 
 ```bash
+# Initialize this checkout's missing submodules, including new worktrees.
+nix develop -c make setup:submodules
+# Check development and build-script contracts without building a runtime.
+nix develop -c make test:dev-tools
 nix develop -c make cli
+# Install or refresh both hooks for this checkout.
+nix develop -c prek install -t pre-commit -t pre-push
+# Run Git from the shell so hooks inherit its compiler and native libraries.
+nix develop -c git commit
+nix develop -c git push
 ```
 
+Each worktree uses its own `flake.nix`; environment fixes on another branch do
+not change the shell here. Update this checkout before entering its dev shell.
+Host-run tests resolve ordinary commands through `PATH`. The dev shell supplies
+`bwrap`. Building the tests compiles a static probe on Linux for the sandbox
+tests, so their assertions do not depend on a host shell or dynamic loader in
+the sandbox. The probe needs a static libc; only the `boxlite-test-utils` build
+script compiles it, so a build that uses `boxlite` as a library never does.
+
 - `flake.lock` pins nixpkgs (`nixos-26.05`), so every host gets the same gcc,
-  musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin.
+  musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin. Go is `go_1_25`,
+  the minor version that `apps/go.work` and CI use.
 - Rust is not pinned by Nix: rustup follows `rust-toolchain.toml`, as on CI.
+  Coverage uses the matching `llvm-tools-preview` component from that toolchain;
+  `cargo-nextest` and `cargo-llvm-cov` come from the dev shell.
 - musl comes from `pkgsCross.musl64` as `x86_64-linux-musl-*` and `musl-gcc` on
   `PATH`; static glibc is on `LIBRARY_PATH` only. Adding either as a shell
   package breaks dynamic host links.
 - `BOXLITE_LIBRESOLV_DIR` points `libgvproxy-sys` at a directory holding
   `libresolv.a`, for hosts without `/usr/lib/<triple>` or `/usr/lib64`.
-- CI checks it: the `nix` job in `.github/workflows/test.yml` runs this command
-  with `--ignore-environment` on Ubuntu and boots a box when build inputs
-  change. A red `nix` job does not block merge yet, but a change to build
+- `clang-tools` supplies `clang-tidy` and `clang-format` with the system include
+  paths, so `make lint:c` resolves libc headers on a host without `/usr/include`.
+  `jq`, `ripgrep` and the `prek` hook runner are also supplied by the shell.
+  Release workflow tests use the supplied `zip`, `unzip` and Perl's `shasum`.
+  `util-linux` provides `flock` for deployment locking tests and `unshare`.
+- Native guest tests use the shell's `libseccomp`; the musl guest build still
+  builds its own static target library. Java 21 supports API client generation,
+  and `golangci-lint` supports the Go CI lint command.
+- The shell includes the Docker client and Compose; the container engine runs on
+  the host. For rootless Podman, set
+  `DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"` before initial E2E
+  setup. See [local E2E prerequisites](../../../apps/e2e/README.md#managed-local-e2e-preferred)
+  for FUSE configuration and the single-stack reservation shared by worktrees.
+  On NixOS, enable `programs.fuse.userAllowOther = true;` in the host configuration
+  and activate it before running volume tests; entering the dev shell does not
+  change `/etc/fuse.conf` or device permissions.
+- CI checks it: the `nix` job in `.github/workflows/test.yml` checks C lint and
+  formatting, development-tool contracts and infrastructure tests in the clean dev
+  shell, then builds the CLI, checks CI tool discovery and boots a box when build inputs change.
+  A red `nix` job does not block merge yet, but a change to build
   scripts, Make recipes, or `-sys` crates that breaks the shell should fix
   `flake.nix` too. Ubuntu has `/usr/lib`, so CI misses a regression that breaks
   only on NixOS, such as a lost `BOXLITE_LIBRESOLV_DIR`.

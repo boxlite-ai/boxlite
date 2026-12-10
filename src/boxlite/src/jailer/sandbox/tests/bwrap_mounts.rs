@@ -170,11 +170,16 @@ fn apply_readonly_parent_suppresses_writable_child_in_bwrap() {
     let (_dir, root) = tempdir_with(&["ro_parent/rw_child", "rw_control"]);
     let ro_child = root.join("ro_parent/rw_child");
     let rw_control = root.join("rw_control");
+    let probe = jailer_test_probe();
 
     let limits = Box::leak(Box::new(ResourceLimits::default()));
     let ctx = SandboxContext {
         id: "test-ro-suppresses-rw",
         paths: vec![
+            PathAccess {
+                path: probe.clone(),
+                writable: false,
+            },
             PathAccess {
                 path: root.join("ro_parent"),
                 writable: false,
@@ -196,12 +201,8 @@ fn apply_readonly_parent_suppresses_writable_child_in_bwrap() {
         detached: true,
     };
 
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg("test -d \"$1\" || exit 11; if touch \"$1/probe.txt\" 2>/dev/null; then exit 10; fi; touch \"$2/probe.txt\"")
-        .arg("sh")
-        .arg(&ro_child)
-        .arg(&rw_control);
+    let mut cmd = Command::new(&probe);
+    cmd.arg("mounts").arg(&ro_child).arg(&rw_control);
     BwrapSandbox::new().apply(&ctx, &mut cmd);
 
     let output = cmd.output().expect("execute bwrap ro-parent test");

@@ -753,7 +753,7 @@ mod release_tests {
         use std::os::unix::process::ExitStatusExt;
 
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
@@ -789,7 +789,7 @@ mod release_tests {
         use std::os::unix::process::ExitStatusExt;
 
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
@@ -826,7 +826,7 @@ mod release_tests {
         use std::os::unix::process::ExitStatusExt;
 
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
@@ -866,7 +866,7 @@ mod release_tests {
         use std::os::unix::process::ExitStatusExt;
 
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
@@ -893,7 +893,7 @@ mod release_tests {
         use std::os::unix::process::{CommandExt as _, ExitStatusExt};
 
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut command = std::process::Command::new("/bin/sleep");
+        let mut command = std::process::Command::new("sleep");
         command.arg("30");
         // SAFETY: `setpgid` is async-signal-safe and this closure performs no
         // allocation or locking between fork and exec.
@@ -939,7 +939,7 @@ mod release_tests {
         use std::os::unix::process::ExitStatusExt;
 
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");

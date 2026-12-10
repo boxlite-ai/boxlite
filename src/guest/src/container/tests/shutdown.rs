@@ -272,7 +272,7 @@ fn shutdown_sends_sigkill_directly_for_default_disposition() {
 }
 
 fn spawn_trapping_shell() -> ChildGuard {
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = Command::new("sh");
     cmd.args([
         "-c",
         "trap 'kill $child 2>/dev/null; exit 42' TERM; sleep 30 & child=$!; printf x; wait $child",

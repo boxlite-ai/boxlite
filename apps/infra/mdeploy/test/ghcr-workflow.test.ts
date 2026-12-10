@@ -39,6 +39,7 @@ esac
         encoding: 'utf8',
         timeout: 10_000,
         env: {
+          SHLVL: '1',
           PATH: `${directory}:${process.env.PATH}`,
           PLAN_CALLS: calls,
           IMAGE_STATUS: components === 'runner' ? '1' : missing ? '66' : '0',
@@ -95,6 +96,7 @@ test('release import passes the published tag and commit to the selected artifac
   for (const components of ['api', 'api+runner']) {
     const sha = 'a'.repeat(40)
     const result = spawnSync('bash', ['-c', imported.run], { encoding: 'utf8', env: {
+      SHLVL: '1',
       PATH: dir + ':' + process.env.PATH, RUNNER_TEMP: dir, COMPONENTS: components, VERSION: 'v0.16.1',
       SHA: sha, GHCR_REPOSITORY: 'example/fixture', STAGE: 'stage',
     } })
