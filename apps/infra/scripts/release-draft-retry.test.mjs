@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 BoxLite AI
 import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { buildKey, planBuilds } from './release-build-plan.mjs'
 import { recordBuild } from './tests/release-cache-action.mjs'
-import { draftUnits, linuxClients } from './release-candidate.mjs'
+import { draftUnits, fileDigest, linuxClients } from './release-candidate.mjs'
 import { restoreDraft } from '../../../.github/actions/release-build-cache/draft.mjs'
 
 test('a partial draft restores complete platform output and rejects a changed byte before publishing any files', async t => {
@@ -176,4 +178,72 @@ test('registry draft pins must match the latest image producer and the Runner ar
   assert.equal(units['ghcr-runner'].attempt, 2)
   assert.deepEqual(select('sha256:' + 'd'.repeat(64), archive), {})
   assert.equal(select('sha256:' + manifest, 'sha256:' + 'd'.repeat(64))['ghcr-runner'], undefined)
+})
+
+test('full retry plans and stages verified draft bytes through the release command-line entry points', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'release-retry-cli-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const repo = fileURLToPath(new URL('../../../', import.meta.url))
+  const planner = join(repo, 'apps/infra/scripts/release-build-plan.mjs')
+  const candidate = join(repo, 'apps/infra/scripts/release-candidate.mjs')
+  const tag = 'v1.2.3', sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
+  const unit = 'wheels-darwin-arm64', wheel = 'boxlite-1.2.3-cp312-cp312-macosx_14_0_arm64.whl'
+  const wheelhouse = join(dir, 'wheelhouse'), manifest = join(dir, 'release-candidate.json')
+  const image = 'd'.repeat(64), key = buildKey(tag, sha, 10)
+  await mkdir(wheelhouse)
+  await writeFile(join(wheelhouse, wheel), 'wheel bytes')
+  await writeFile(join(wheelhouse, 'producer.json'), '{}')
+  await writeFile(join(dir, 'producer.json'), '{}')
+  await writeFile(join(dir, 'image.json'), '{}')
+  await writeFile(manifest, JSON.stringify({ tag, sha, images: { api: 'sha256:' + image } }))
+  const jobs = [await recordBuild(dir, unit, 1, key), await recordBuild(dir, 'ghcr-api', 1, key, '', image)]
+  await writeFile(join(dir, 'jobs'), JSON.stringify([{ jobs }]))
+  const assets = []
+  for (const [id, name, path] of [[11, wheel, join(wheelhouse, wheel)], [12, 'release-candidate.json', manifest]]) {
+    assets.push({ id, name, size: (await readFile(path)).length, digest: await fileDigest(path) })
+  }
+  await writeFile(join(dir, 'assets'), JSON.stringify([assets.map(asset => ({ ...asset, state: 'uploaded' }))]))
+  await writeFile(join(dir, 'ids'), 'wheels-macos-15\tcp312-macosx_arm64\n')
+  await writeFile(join(dir, 'gh'), `#!/bin/sh
+set -eu
+api="repos/$GITHUB_REPOSITORY"
+case "$*" in
+  "api $api/releases/7") echo '{"draft":true,"tag_name":"v1.2.3"}' ;;
+  "api $api/commits/refs%2Ftags%2Fv1.2.3") printf '{"sha":"%s"}' "$LIVE_SHA" ;;
+  "api --paginate --slurp $api/actions/runs/10/jobs?filter=all&per_page=100") cat "$FIXTURE/jobs" ;;
+  "api --paginate --slurp $api/releases/7/assets?per_page=100") cat "$FIXTURE/assets" ;;
+  "api -H Accept: application/octet-stream $api/releases/assets/11") cat "$FIXTURE/wheelhouse/$WHEEL" ;;
+  "api -H Accept: application/octet-stream $api/releases/assets/12") cat "$FIXTURE/release-candidate.json" ;;
+  *) echo "Unexpected gh arguments: $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 })
+  const env = { ...process.env, PATH: dir + delimiter + process.env.PATH, GITHUB_REPOSITORY: 'fixture/boxlite',
+    TAG: tag, SHA: sha, LIVE_SHA: sha, FIXTURE: dir, WHEEL: wheel, RELEASE_ID: '7', GITHUB_RUN_ID: '10',
+    GITHUB_RUN_ATTEMPT: '2', GITHUB_OUTPUT: join(dir, 'outputs'), WHEEL_IDENTIFIERS: join(dir, 'ids') }
+  async function plan(overrides = {}) {
+    await writeFile(env.GITHUB_OUTPUT, '')
+    execFileSync(process.execPath, [planner], { cwd: repo, env: { ...env, ...overrides }, stdio: 'pipe' })
+    const [planRow, otherUnits] = (await readFile(env.GITHUB_OUTPUT, 'utf8')).trim().split('\n')
+    return { plan: JSON.parse(planRow.slice('plan='.length)), otherUnits }
+  }
+  const { plan: selected, otherUnits } = await plan()
+  assert.deepEqual(selected.drafts[unit].files, [assets[0]])
+  assert.equal(selected.drafts['ghcr-api'].manifest, 'sha256:' + image)
+  assert.equal(otherUnits, 'other_units=' + JSON.stringify([unit]))
+  const stage = () => spawnSync(process.execPath, [candidate, 'download-draft'], { cwd: dir, encoding: 'utf8',
+    env: { ...env, DRAFT_FILES: JSON.stringify(selected.drafts[unit].files) } })
+  const staged = stage()
+  assert.equal(staged.status, 0, staged.stderr)
+  assert.equal(await readFile(join(dir, 'retry-draft', wheel), 'utf8'), 'wheel bytes')
+  await rm(join(dir, 'retry-draft'), { recursive: true })
+  await writeFile(join(wheelhouse, wheel), 'wrong bytes')
+  assert.notEqual(stage().status, 0, 'a same-size asset with different bytes must fail staging')
+
+  await writeFile(manifest, '{}')
+  const damaged = (await plan()).plan
+  assert.deepEqual(damaged.drafts[unit], selected.drafts[unit])
+  assert.equal(damaged.drafts['ghcr-api'], undefined)
+  const moved = (await plan({ LIVE_SHA: 'b'.repeat(40) })).plan
+  assert.deepEqual(moved.drafts, {})
+  assert.deepEqual(moved.sources, selected.sources, 'unusable draft keeps the verified cache candidates')
 })

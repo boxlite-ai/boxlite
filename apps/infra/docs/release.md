@@ -78,7 +78,7 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 Draft filenames and SHA-256 digests must match the latest successful producer in the run. Downloads verify the asset ID, size and bytes.
 
-After the retry planner finishes, draft transfers can run in parallel. A full release with no reusable files still schedules six staging jobs, each of which skips the transfer.
+After the retry planner finishes, draft transfers can run in parallel. A full release with no reusable files still schedules six staging jobs, each of which skips the transfer. Single-component publications skip staging and build the selected component and its prerequisites directly.
 
 | Producer | Can start after | Required for dev |
 | --- | --- | --- |

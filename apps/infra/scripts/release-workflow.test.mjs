@@ -747,12 +747,13 @@ test('single components select their producers and bypass rollout, including wit
         const deps = [job.needs || []].flat()
         const condition = expression(job.if).replaceAll('needs.*.result', 'results').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")
         const statuses = deps.map(dep => state[dep].result)
-        if (!condition.includes('cancelled()') && statuses.some(result => result !== 'success')) return false
+        const succeeded = dep => state[dep].result === 'success' && [jobs[dep].needs || []].flat().every(succeeded)
+        if (!condition.includes('cancelled()') && !deps.every(succeeded)) return false
         const evaluate = new Function('needs','results','inputs','github','contains','fromJSON','cancelled','return ' + condition)
         return Boolean(evaluate(state, statuses, inputs, { ref: 'refs/heads/main' }, (a,b) => a.includes(b), JSON.parse, () => false))
       }
       for (const id of Object.keys(release.jobs).filter(id => id.startsWith('prepare-'))) {
-        if (allows(id)) needs[id].result = 'success'
+        assert.equal(allows(id), false, command + ' scheduled ' + id)
       }
       const enabled = []
       assert.equal(allows('standalone-build'), buildOnly)
@@ -782,6 +783,19 @@ test('single components select their producers and bypass rollout, including wit
         if (component === 'go') expected.push('tag-go-module')
       }
       assert.deepEqual(enabled, expected, command + ' build-only=' + buildOnly)
+      if (!buildOnly) {
+        for (const result of ['skipped', 'failure', 'cancelled']) {
+          for (const [input, dependent] of [['build-c', 'build-go'], ['build-c', 'build-runner-binary'], ['build-runner-binary', 'publish-runner']]) {
+            if (!enabled.includes(dependent)) continue
+            needs[input].result = result
+            assert.equal(allows(dependent), false, dependent + ' after ' + input + ' ' + result)
+            needs[input].result = 'success'
+          }
+          needs.resolve.result = result
+          assert.equal(allows(expected[0]), false, command + ' after resolve ' + result)
+          needs.resolve.result = 'success'
+        }
+      }
       if (!buildOnly && group) {
         needs[selection.producer].result = 'failure'
         assert.equal(allows('distribution'), false, 'failed ' + component + ' must block publication')
