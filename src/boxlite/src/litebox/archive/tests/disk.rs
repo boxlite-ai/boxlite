@@ -433,6 +433,12 @@ fn disk_v3_to_v7_build_and_extract_roundtrip_and_wire_shape() {
         let (decoded, extracted_dir) = extract_and_verify(&archive_path, &temp_root).unwrap();
         assert_eq!(decoded.version, expected_ver);
         assert_eq!(decoded.container_disk_checksum, checksum);
+        decoded
+            .box_options
+            .as_ref()
+            .expect("v3-v7 box_options")
+            .sanitize_common()
+            .unwrap();
         assert_eq!(
             std::fs::read(extracted_dir.path().join(disk_filenames::CONTAINER_DISK)).unwrap(),
             b"roundtrip-disk-payload"
@@ -516,6 +522,13 @@ fn disk_extract_and_verify_rejects_full_checkpoints_and_legacy_drafts_before_tem
         box_options: BoxOptions::default(),
         memory_checkpoint: MemoryCheckpointMetadata {
             memory_size_bytes: 64 * 1024 * 1024,
+            engine: "libkrun".into(),
+            platform: "linux-x86_64-kvm".into(),
+            container_id: "container".into(),
+            vmstate_checksum: "sparse-sha256:vmstate".into(),
+            vmstate_size_bytes: 64 * 1024 * 1024,
+            guest_rootfs_checksum: "sha256:guest".into(),
+            outbound_disabled: false,
         },
         container_disk_checksum: "sha256:abc".into(),
         exported_at: "2026-07-26T00:00:00Z".into(),
@@ -538,7 +551,7 @@ fn disk_extract_and_verify_rejects_full_checkpoints_and_legacy_drafts_before_tem
         ),
         (
             "legacy_v8_3368_8_fields",
-            br#"{"version":8,"image":"alpine:latest","memory_checkpoint":{"memory_size_bytes":1024,"snapshot_format":"krun","vmm":"libkrun","f3":1,"f4":2,"f5":3,"f6":4,"f7":5}}"#.to_vec(),
+            br#"{"version":8,"image":"alpine:latest","memory_checkpoint":{"memory_size_bytes":1024,"engine":"libkrun","platform":"linux-x86_64-kvm","container_id":"container","vmstate_checksum":"sparse-sha256:vmstate","vmstate_size_bytes":1024,"guest_rootfs_checksum":"sha256:guest","outbound_disabled":false}}"#.to_vec(),
         ),
         (
             "legacy_v8_corrupt_mc",
@@ -689,6 +702,13 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
         box_options: BoxOptions::default(),
         memory_checkpoint: MemoryCheckpointMetadata {
             memory_size_bytes: 1024,
+            engine: "libkrun".into(),
+            platform: "linux-x86_64-kvm".into(),
+            container_id: "container".into(),
+            vmstate_checksum: "sparse-sha256:vmstate".into(),
+            vmstate_size_bytes: 1024,
+            guest_rootfs_checksum: "sha256:guest".into(),
+            outbound_disabled: false,
         },
         container_disk_checksum: String::new(),
         exported_at: "2026-07-26T00:00:00Z".into(),

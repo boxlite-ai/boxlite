@@ -2,7 +2,7 @@ use crate::container::Container;
 use crate::layout::GuestLayout;
 use crate::service::exec::registry::ExecutionRegistry;
 use boxlite_shared::{BoxTransport, BoxliteError, BoxliteResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,6 +36,12 @@ pub(crate) struct GuestServer {
 
     /// Container registry: container_id -> Container
     pub containers: Arc<Mutex<HashMap<String, Arc<Mutex<Container>>>>>,
+
+    /// Container IDs currently undergoing `Container.Init` before insertion
+    /// into `containers`. Reserving an ID here before `prepare_rootfs` ensures
+    /// duplicate or concurrent `Init` calls never touch an existing or
+    /// in-flight container's bundle.
+    pub initializing_containers: Arc<std::sync::Mutex<HashSet<String>>>,
 
     /// Execution registry for tracking running executions
     pub registry: ExecutionRegistry,
@@ -76,6 +82,7 @@ impl GuestServer {
             layout,
             init_state: Arc::new(Mutex::new(GuestInitState::default())),
             containers: Arc::new(Mutex::new(HashMap::new())),
+            initializing_containers: Arc::new(std::sync::Mutex::new(HashSet::new())),
             registry: ExecutionRegistry::new(),
             ssh_manager: Arc::new(crate::service::ssh::SshManager::default()),
             frozen_mounts: Mutex::new(Vec::new()),

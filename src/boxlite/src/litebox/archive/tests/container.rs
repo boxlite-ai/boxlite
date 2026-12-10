@@ -370,6 +370,10 @@ fn extract_with_manifest_precheck_rejects_symlink_and_hardlink_manifest_without_
         let err = extract_with_manifest_precheck(&archive_path, &temp_root, |_| Ok(()))
             .expect_err("symlink/hardlink first manifest.json must be rejected");
         assert!(matches!(err, BoxliteError::Storage(_)));
+        assert!(
+            err.to_string().contains("expected regular file"),
+            "unexpected error: {err}"
+        );
         assert!(!temp_root.exists());
     }
 }
@@ -441,6 +445,7 @@ fn manifest_size_limit_enforced_on_write_and_read() {
     )
     .expect_err("oversized manifest must be rejected on build");
     assert!(matches!(write_err, BoxliteError::Storage(_)));
+    assert!(!write_archive.exists());
 
     // Read side
     let read_archive = dir.path().join("read-oversized.tar");
@@ -462,6 +467,10 @@ fn manifest_size_limit_enforced_on_write_and_read() {
     let read_err = extract_with_manifest_precheck(&read_archive, &temp_root, |_| Ok(()))
         .expect_err("oversized manifest must be rejected on read");
     assert!(matches!(read_err, BoxliteError::Storage(_)));
+    assert!(
+        read_err.to_string().contains("exceeds"),
+        "unexpected error: {read_err}"
+    );
     assert!(!temp_root.exists());
 }
 
@@ -534,6 +543,253 @@ fn extract_with_manifest_precheck_rejects_path_traversal() {
     let err = extract_with_manifest_precheck(&archive_path, &temp_root, |_| Ok(()))
         .expect_err("path traversal member must be rejected");
     assert!(matches!(err, BoxliteError::Storage(_)));
+    assert!(
+        err.to_string().contains("path traversal"),
+        "unexpected error: {err}"
+    );
     assert!(!dir.path().join("escape").exists());
     assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
+}
+
+#[test]
+fn extract_with_manifest_precheck_rejects_link_payload_and_cleans_up_temp_dir() {
+    use crate::litebox::archive::container::extract_with_manifest_precheck;
+    use boxlite_shared::errors::BoxliteError;
+
+    let dir = tempdir().unwrap();
+    let archive_path = dir.path().join("link-payload.tar");
+    let temp_root = dir.path().join("tmp");
+    std::fs::create_dir_all(&temp_root).unwrap();
+
+    let manifest_bytes = br#"{"version":7}"#;
+    {
+        let file = std::fs::File::create(&archive_path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        let mut m_hdr = tar::Header::new_gnu();
+        m_hdr.set_entry_type(tar::EntryType::Regular);
+        m_hdr.set_mode(0o644);
+        m_hdr.set_size(manifest_bytes.len() as u64);
+        m_hdr.set_cksum();
+        builder
+            .append_data(&mut m_hdr, MANIFEST_FILENAME, &manifest_bytes[..])
+            .unwrap();
+
+        let mut l_hdr = tar::Header::new_gnu();
+        l_hdr.set_entry_type(tar::EntryType::Link);
+        l_hdr.set_size(0);
+        l_hdr.set_mode(0o644);
+        builder
+            .append_link(
+                &mut l_hdr,
+                disk_filenames::CONTAINER_DISK,
+                MANIFEST_FILENAME,
+            )
+            .unwrap();
+        builder.finish().unwrap();
+    }
+
+    let err = extract_with_manifest_precheck(&archive_path, &temp_root, |_| Ok(()))
+        .expect_err("link payload member must be rejected");
+    assert!(matches!(err, BoxliteError::Storage(_)));
+    assert!(err.to_string().contains(disk_filenames::CONTAINER_DISK));
+    assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
+}
+
+fn write_at(file: &mut std::fs::File, offset: u64, data: &[u8]) {
+    use std::io::{Seek, SeekFrom, Write};
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(data).unwrap();
+}
+
+#[test]
+fn sparse_sha256_matches_solid_zero_padded_file_across_multiple_holes() {
+    use crate::litebox::archive::container::sparse_sha256_file;
+
+    let dir = tempdir().unwrap();
+    let sparse_path = dir.path().join("sparse.bin");
+    let solid_path = dir.path().join("solid.bin");
+
+    let total_len: u64 = 512 * 1024 + 1234; // > 8 blocks, unaligned tail
+    let seg1 = vec![0xA5u8; 4096];
+    let seg2 = vec![0x5Au8; 70 * 1024]; // spans multiple 64 KiB blocks
+    let seg3 = vec![0x3Cu8; 1000];
+
+    {
+        let mut f = std::fs::File::create(&sparse_path).unwrap();
+        f.set_len(total_len).unwrap();
+        write_at(&mut f, 0, &seg1);
+        write_at(&mut f, 128 * 1024 + 500, &seg2);
+        write_at(&mut f, total_len - seg3.len() as u64, &seg3);
+    }
+    {
+        let mut data = vec![0u8; total_len as usize];
+        data[..seg1.len()].copy_from_slice(&seg1);
+        let s2 = 128 * 1024 + 500;
+        data[s2..s2 + seg2.len()].copy_from_slice(&seg2);
+        let s3 = total_len as usize - seg3.len();
+        data[s3..].copy_from_slice(&seg3);
+        std::fs::write(&solid_path, &data).unwrap();
+    }
+
+    let h_sparse = sparse_sha256_file(&sparse_path).unwrap();
+    let h_solid = sparse_sha256_file(&solid_path).unwrap();
+    assert!(h_sparse.starts_with("sparse-sha256:"));
+    assert_eq!(h_sparse, h_solid);
+}
+
+#[test]
+fn sparse_sha256_sub_block_holes_match_solid_without_double_hashing() {
+    use crate::litebox::archive::container::sparse_sha256_file;
+
+    let dir = tempdir().unwrap();
+    let sparse_path = dir.path().join("sub_block_sparse.bin");
+    let solid_path = dir.path().join("sub_block_solid.bin");
+
+    let total_len: u64 = 128 * 1024;
+    let p0 = vec![0x11u8; 4096];
+    let p2 = vec![0x22u8; 4096];
+    // Both writes sit inside block 0 [0, 64 KiB) with a 4 KiB hole at [4 KiB, 8 KiB).
+    {
+        let mut f = std::fs::File::create(&sparse_path).unwrap();
+        f.set_len(total_len).unwrap();
+        write_at(&mut f, 0, &p0);
+        write_at(&mut f, 8192, &p2);
+    }
+    {
+        let mut data = vec![0u8; total_len as usize];
+        data[..4096].copy_from_slice(&p0);
+        data[8192..12288].copy_from_slice(&p2);
+        std::fs::write(&solid_path, &data).unwrap();
+    }
+
+    assert_eq!(
+        sparse_sha256_file(&sparse_path).unwrap(),
+        sparse_sha256_file(&solid_path).unwrap()
+    );
+}
+
+#[test]
+fn sparse_sha256_detects_single_byte_tampering_shift_and_resize() {
+    use crate::litebox::archive::container::sparse_sha256_file;
+
+    let dir = tempdir().unwrap();
+    let base_path = dir.path().join("base.bin");
+    let total_len: u64 = 256 * 1024;
+
+    let make_base = |path: &std::path::Path| {
+        let mut f = std::fs::File::create(path).unwrap();
+        f.set_len(total_len).unwrap();
+        write_at(&mut f, 1024, b"hello-sparse");
+        write_at(&mut f, 192 * 1024, b"tail-data");
+    };
+    make_base(&base_path);
+    let base_hash = sparse_sha256_file(&base_path).unwrap();
+
+    // 1. Flip 1 bit in data region.
+    let flip_data = dir.path().join("flip_data.bin");
+    make_base(&flip_data);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&flip_data)
+            .unwrap();
+        write_at(&mut f, 1024, b"i");
+    }
+    assert_ne!(sparse_sha256_file(&flip_data).unwrap(), base_hash);
+
+    // 2. Write 1 non-zero byte inside a hole region.
+    let hole_write = dir.path().join("hole_write.bin");
+    make_base(&hole_write);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&hole_write)
+            .unwrap();
+        write_at(&mut f, 96 * 1024, &[0x01]);
+    }
+    assert_ne!(sparse_sha256_file(&hole_write).unwrap(), base_hash);
+
+    // 3. Shift data to a different offset.
+    let shifted = dir.path().join("shifted.bin");
+    {
+        let mut f = std::fs::File::create(&shifted).unwrap();
+        f.set_len(total_len).unwrap();
+        write_at(&mut f, 2048, b"hello-sparse");
+        write_at(&mut f, 192 * 1024, b"tail-data");
+    }
+    assert_ne!(sparse_sha256_file(&shifted).unwrap(), base_hash);
+
+    // 4. Truncate by 1 byte.
+    let truncated = dir.path().join("truncated.bin");
+    make_base(&truncated);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&truncated)
+        .unwrap()
+        .set_len(total_len - 1)
+        .unwrap();
+    assert_ne!(sparse_sha256_file(&truncated).unwrap(), base_hash);
+
+    // 5. Extend by 1 zero byte.
+    let extended = dir.path().join("extended.bin");
+    make_base(&extended);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&extended)
+        .unwrap()
+        .set_len(total_len + 1)
+        .unwrap();
+    assert_ne!(sparse_sha256_file(&extended).unwrap(), base_hash);
+}
+
+#[test]
+fn sparse_sha256_empty_and_all_zero_files_differ_and_match_solid_zero() {
+    use crate::litebox::archive::container::sparse_sha256_file;
+
+    let dir = tempdir().unwrap();
+    let empty_path = dir.path().join("empty.bin");
+    let zero_path = dir.path().join("zero.bin");
+    let solid_zero_path = dir.path().join("solid_zero.bin");
+
+    std::fs::File::create(&empty_path).unwrap();
+    {
+        let f = std::fs::File::create(&zero_path).unwrap();
+        f.set_len(128 * 1024).unwrap();
+    }
+    std::fs::write(&solid_zero_path, vec![0u8; 128 * 1024]).unwrap();
+
+    let h_empty = sparse_sha256_file(&empty_path).unwrap();
+    let h_zero = sparse_sha256_file(&zero_path).unwrap();
+    let h_solid_zero = sparse_sha256_file(&solid_zero_path).unwrap();
+    assert!(h_empty.starts_with("sparse-sha256:"));
+    assert!(h_zero.starts_with("sparse-sha256:"));
+    assert_ne!(h_empty, h_zero);
+    assert_eq!(h_zero, h_solid_zero);
+}
+
+#[test]
+fn sparse_sha256_cross_block_shift_changes_digest() {
+    use crate::litebox::archive::container::{SPARSE_HASH_BLOCK_SIZE, sparse_sha256_file};
+
+    let dir = tempdir().unwrap();
+    let block0_path = dir.path().join("block0.bin");
+    let block1_path = dir.path().join("block1.bin");
+    let total_len: u64 = 256 * 1024;
+    let payload = vec![0xABu8; 4096];
+
+    {
+        let mut f = std::fs::File::create(&block0_path).unwrap();
+        f.set_len(total_len).unwrap();
+        write_at(&mut f, 0, &payload);
+    }
+    {
+        let mut f = std::fs::File::create(&block1_path).unwrap();
+        f.set_len(total_len).unwrap();
+        write_at(&mut f, SPARSE_HASH_BLOCK_SIZE, &payload);
+    }
+
+    assert_ne!(
+        sparse_sha256_file(&block0_path).unwrap(),
+        sparse_sha256_file(&block1_path).unwrap()
+    );
 }

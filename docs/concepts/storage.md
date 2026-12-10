@@ -137,8 +137,22 @@ two independent formats and version namespaces:
 2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
    - Use `"format": "full"` and `"format_version": 1`
      (`FullCheckpointManifest::FORMAT_VERSION = 1`), omit top-level `"version"`
-     and `"guest_disk_checksum"`, and require
-     `"memory_checkpoint": { "memory_size_bytes": ... }` and `"box_options"`.
+     and `"guest_disk_checksum"`, and require `"box_options"` and
+     `"memory_checkpoint"`.
+   - `memory_checkpoint` records `memory_size_bytes`, lowercase `engine` (e.g.
+     `"libkrun"`), checkpoint `platform`, `container_id`, `vmstate_checksum`,
+     `vmstate_size_bytes`, and `guest_rootfs_checksum`, plus an optional
+     `outbound_disabled` flag (defaulting to `false`). The `format: "full"`
+     archive payload includes `vmstate.krun` and `guest-rootfs.ext4` alongside
+     `disk.qcow2` after the leading `manifest.json`.
+   - `vmstate_checksum` uses a 64 KiB block-aligned canonical sparse digest
+     (`sparse-sha256:<hex>`): it hashes the domain prefix
+     `boxlite-sparse-sha256-v1\0`, the little-endian `u64` logical file length,
+     and each non-zero 64 KiB block (`offset (u64 LE) || len (u32 LE) || bytes`,
+     where an unaligned trailing block encodes its actual byte length), skipping
+     all-zero blocks so sparse files with holes and solid zero-filled files of
+     the same length produce identical digests. `container_disk_checksum` and
+     `guest_rootfs_checksum` use `sha256:<hex>`.
    - The current local VMM backend does not enable full checkpoint export or
      import. The disk-only importer rejects `"format": "full"` manifests—as
      well as legacy draft bare `"version": 8` manifests or legacy

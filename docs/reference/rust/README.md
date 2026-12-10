@@ -532,8 +532,11 @@ checkpoints without sending a request.
 `ArchiveManifest` is the disk-only manifest type (it does not carry a
 `memory_checkpoint` field). `FullCheckpointManifest`
 (`FullCheckpointManifest::FORMAT_VERSION = 1`) and `MemoryCheckpointMetadata`
-are separate types for full memory checkpoint manifests; all three are
-exported at the crate root. Disk-only import rejects `format: "full"`
+(carrying `memory_size_bytes`, `engine`, `platform`, `container_id`,
+`vmstate_checksum` using `sparse-sha256:`, `vmstate_size_bytes`,
+`guest_rootfs_checksum`, and optional `outbound_disabled`) are separate types
+for full memory checkpoint manifests; all three are exported at the crate root.
+Disk-only import rejects `format: "full"`
 manifests, as well as legacy draft `version: 8` or legacy manifests with
 non-null `memory_checkpoint`, with `Unsupported` during preflight (`format:
 "disk"` manifests with any `memory_checkpoint`, including `null`, are rejected

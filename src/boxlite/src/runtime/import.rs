@@ -579,6 +579,7 @@ mod tests {
             serde_json::json!({"version": 8, "image": "alpine:latest", "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
             serde_json::json!({"version": 7, "image": "alpine:latest", "memory_checkpoint": {"memory_size_bytes": 4096}, "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
             serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096}, "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+            serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096, "engine": "libkrun", "platform": "linux-x86_64-kvm", "container_id": "container", "vmstate_checksum": "sparse-sha256:vmstate", "vmstate_size_bytes": 4096, "guest_rootfs_checksum": "sha256:guest", "outbound_disabled": false}, "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
         ] {
             build_zstd_tar_archive(
                 &archive_path,
