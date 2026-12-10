@@ -977,9 +977,10 @@ a preview parameter to restore defaults.
 
 Billing → Usage shows a **Usage & Cost** card under This Cycle, for organization
 owners only. It reads pure resource usage from `GET /organizations/:id/usage/boxes`
-(capped at 92 days, server-sorted and paginated) and estimates list-price costs
-client-side using Commerce's published `GET /usage-prices` rates. If list prices
-are unavailable, the card still renders archived resource hours and Box totals.
+(capped at 92 days, paginated and ordered by CPU usage descending) and estimates
+list-price costs client-side using Commerce's published `GET /usage-prices` rates.
+If list prices are unavailable, the card still renders archived resource hours and
+Box totals.
 
 Usage appears once a period is archived: a running Box shows up after it stops
 or its period rolls over at 24 hours. The cost is at list price per Box and can

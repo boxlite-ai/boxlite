@@ -15,20 +15,15 @@ const BOXES = Array.from({ length: 14 }, (_, index) => ({
 
 const round6 = (value: number) => Math.round(value * 1_000_000) / 1_000_000
 
-/** Organization archived resource usage per Box, sorted and paginated like the API. */
+/** Organization archived resource usage per Box, ordered by CPU usage descending and paginated like the API. */
 export function usageHandlers(apiUrl: string) {
   return [
     http.get(`${apiUrl}/organizations/:organizationId/usage/boxes`, ({ request }) => {
       const url = new URL(request.url)
       const to = Math.min(Date.parse(url.searchParams.get('to') ?? '') || Date.now(), Date.now())
       const from = Date.parse(url.searchParams.get('from') ?? '') || to - 30 * 86_400_000
-      const sortByParam = url.searchParams.get('sortBy')
-      const sortBy: keyof Pick<OrganizationBoxUsageDto, 'cpuHours' | 'memoryGibHours' | 'diskGibHours'> =
-        sortByParam === 'memoryGibHours' || sortByParam === 'diskGibHours' ? sortByParam : 'cpuHours'
-      const sortOrder = url.searchParams.get('sortOrder') === 'asc' ? 'asc' : 'desc'
       const page = Math.max(1, Number.parseInt(url.searchParams.get('page') ?? '1', 10) || 1)
       const pageSize = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('pageSize') ?? '20', 10) || 20))
-      const boxIdFilter = url.searchParams.get('boxId')?.trim() || undefined
 
       const stepMs = 86_400_000
       const boxHours = BOXES.map(() => ({ cpu: 0, memory: 0, disk: 0 }))
@@ -49,11 +44,8 @@ export function usageHandlers(apiUrl: string) {
         memoryGibHours: round6(boxHours[index].memory),
         diskGibHours: round6(boxHours[index].disk),
       }))
-        .filter((box) => box.cpuHours > 0 && (!boxIdFilter || box.boxId === boxIdFilter))
-        .sort((a, b) => {
-          const delta = sortOrder === 'asc' ? a[sortBy] - b[sortBy] : b[sortBy] - a[sortBy]
-          return delta !== 0 ? delta : a.boxId.localeCompare(b.boxId)
-        })
+        .filter((box) => box.cpuHours > 0)
+        .sort((a, b) => b.cpuHours - a.cpuHours || a.boxId.localeCompare(b.boxId))
 
       const sum = (pick: (value: OrganizationBoxUsageDto) => number) =>
         round6(allBoxes.reduce((total, box) => total + pick(box), 0))

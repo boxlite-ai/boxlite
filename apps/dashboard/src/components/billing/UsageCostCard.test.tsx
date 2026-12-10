@@ -91,14 +91,12 @@ describe('UsageCostCard', () => {
     vi.useRealTimers()
   })
 
-  it('requests 30 days sorted by CPU desc, estimates list-price cost, and forwards server-side sort toggles', () => {
+  it('requests 30 days paginated and estimates list-price cost client-side', () => {
     render()
 
     expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith({
       from: new Date('2026-11-08T12:00:00.000Z'),
       to: now,
-      sortBy: 'cpuHours',
-      sortOrder: 'desc',
       page: 1,
       pageSize: 10,
     })
@@ -106,19 +104,6 @@ describe('UsageCostCard', () => {
     expect(document.body.textContent).toContain('$1.10')
     expect(document.body.textContent).toContain('12')
     expect(boxIds()).toEqual(['box-large', 'box-small'])
-
-    // Clicking the CPU header toggles sortOrder to asc.
-    const headers = Array.from(document.querySelectorAll<HTMLButtonElement>('thead button'))
-    act(() => headers[0].click())
-    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith(
-      expect.objectContaining({ sortBy: 'cpuHours', sortOrder: 'asc', page: 1 }),
-    )
-
-    // Clicking the Memory header switches sortBy to memoryGibHours desc.
-    act(() => headers[1].click())
-    expect(mocks.boxUsageQuery).toHaveBeenLastCalledWith(
-      expect.objectContaining({ sortBy: 'memoryGibHours', sortOrder: 'desc', page: 1 }),
-    )
   })
 
   it('still renders resource usage when list prices are unavailable', () => {

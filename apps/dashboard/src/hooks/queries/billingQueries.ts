@@ -26,11 +26,7 @@ import { useOrganizationWalletQuery } from './useOrganizationWalletQuery'
 import { useUsageFundingSeriesQuery } from './useUsageFundingSeriesQuery'
 import { useOrganizationConcurrencyQuery } from './useOrganizationConcurrencyQuery'
 import { useOrganizationBoxUsageQuery } from './useOrganizationBoxUsageQuery'
-import {
-  GetOrganizationBoxUsageSortByEnum,
-  GetOrganizationBoxUsageSortOrderEnum,
-  GetOrganizationUsageConcurrencyGranularityEnum,
-} from '@boxlite-ai/api-client'
+import { GetOrganizationUsageConcurrencyGranularityEnum } from '@boxlite-ai/api-client'
 
 function useSelectedOrgBillingScope() {
   const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
@@ -157,15 +153,7 @@ export function useOwnerConcurrencyQuery(
   })
 }
 
-export function useOwnerBoxUsageQuery(params: {
-  from: Date
-  to: Date
-  sortBy?: GetOrganizationBoxUsageSortByEnum
-  sortOrder?: GetOrganizationBoxUsageSortOrderEnum
-  page?: number
-  pageSize?: number
-  boxId?: string
-}) {
+export function useOwnerBoxUsageQuery(params: { from: Date; to: Date; page?: number; pageSize?: number }) {
   const scope = useSelectedOrgBillingScope()
   return useOrganizationBoxUsageQuery({ ...scope, ...params })
 }

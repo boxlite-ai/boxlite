@@ -6,7 +6,6 @@
 import type { UsagePrices } from '@/billing-api'
 import { BRAND, Metric, Panel, SectionTitle } from '@/components/ascii'
 import { ResourcePagination } from '@/components/ResourcePagination'
-import { SortOrderIcon } from '@/components/SortIcon'
 import { Button } from '@/components/ui/button'
 import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-picker'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
@@ -18,11 +17,7 @@ import { useOwnerBoxUsageQuery } from '@/hooks/queries/billingQueries'
 import { useUsagePricesQuery } from '@/hooks/queries/useUsagePricesQuery'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { formatMoney } from '@/lib/utils'
-import {
-  GetOrganizationBoxUsageSortByEnum,
-  GetOrganizationBoxUsageSortOrderEnum,
-  OrganizationUserRoleEnum,
-} from '@boxlite-ai/api-client'
+import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { subDays } from 'date-fns'
 import { useMemo, useState } from 'react'
 import { DateRange } from 'react-day-picker'
@@ -33,29 +28,9 @@ const DAY_MS = 24 * 60 * 60 * 1000
 const MAX_RANGE_MS = 92 * DAY_MS
 
 const RESOURCES = [
-  { key: 'cpu', priceCode: 'cpu', label: 'CPU', unit: 'vCPU·h', hours: 'cpuHours', color: 'hsl(var(--chart-1))' },
-  {
-    key: 'memory',
-    priceCode: 'mem',
-    label: 'Memory',
-    unit: 'GiB·h',
-    hours: 'memoryGibHours',
-    color: 'hsl(var(--chart-2))',
-  },
-  {
-    key: 'disk',
-    priceCode: 'disk',
-    label: 'Disk',
-    unit: 'GiB·h',
-    hours: 'diskGibHours',
-    color: 'hsl(var(--chart-3))',
-  },
-] as const
-
-const SORT_COLUMNS = [
-  [GetOrganizationBoxUsageSortByEnum.CPU_HOURS, 'CPU (vCPU·h)'],
-  [GetOrganizationBoxUsageSortByEnum.MEMORY_GIB_HOURS, 'Memory (GiB·h)'],
-  [GetOrganizationBoxUsageSortByEnum.DISK_GIB_HOURS, 'Disk (GiB·h)'],
+  { key: 'cpu', label: 'CPU', unit: 'vCPU·h', hours: 'cpuHours', color: 'hsl(var(--chart-1))' },
+  { key: 'memory', label: 'Memory', unit: 'GiB·h', hours: 'memoryGibHours', color: 'hsl(var(--chart-2))' },
+  { key: 'disk', label: 'Disk', unit: 'GiB·h', hours: 'diskGibHours', color: 'hsl(var(--chart-3))' },
 ] as const
 
 type UnitPrices = { cpu: number; memory: number; disk: number }
@@ -101,20 +76,11 @@ export function UsageCostCard() {
     const to = new Date()
     return { from: subDays(to, 30), to }
   })
-  const [sort, setSort] = useState<{
-    field: GetOrganizationBoxUsageSortByEnum
-    order: GetOrganizationBoxUsageSortOrderEnum
-  }>({
-    field: GetOrganizationBoxUsageSortByEnum.CPU_HOURS,
-    order: GetOrganizationBoxUsageSortOrderEnum.DESC,
-  })
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 10 })
 
   const query = useOwnerBoxUsageQuery({
     from: range.from,
     to: range.to,
-    sortBy: sort.field,
-    sortOrder: sort.order,
     page: pagination.pageIndex + 1,
     pageSize: pagination.pageSize,
   })
@@ -128,17 +94,6 @@ export function UsageCostCard() {
     const to = picked.to ?? new Date()
     const earliest = new Date(to.getTime() - MAX_RANGE_MS)
     setRange({ from: picked.from < earliest ? earliest : picked.from, to })
-    setPagination((previous) => ({ ...previous, pageIndex: 0 }))
-  }
-
-  const onSort = (field: GetOrganizationBoxUsageSortByEnum) => {
-    setSort((previous) => ({
-      field,
-      order:
-        previous.field === field && previous.order === GetOrganizationBoxUsageSortOrderEnum.DESC
-          ? GetOrganizationBoxUsageSortOrderEnum.ASC
-          : GetOrganizationBoxUsageSortOrderEnum.DESC,
-    }))
     setPagination((previous) => ({ ...previous, pageIndex: 0 }))
   }
 
@@ -256,26 +211,9 @@ export function UsageCostCard() {
                   <TableRow>
                     <TableHead>Box</TableHead>
                     <TableHead className="text-right">Cost</TableHead>
-                    {SORT_COLUMNS.map(([field, label]) => (
-                      <TableHead key={field} className="cursor-pointer hover:bg-muted">
-                        <button
-                          type="button"
-                          className="group/sort-header flex w-full items-center justify-end gap-2"
-                          onClick={() => onSort(field)}
-                        >
-                          {label}
-                          <SortOrderIcon
-                            sort={
-                              sort.field === field
-                                ? sort.order === GetOrganizationBoxUsageSortOrderEnum.DESC
-                                  ? 'desc'
-                                  : 'asc'
-                                : null
-                            }
-                          />
-                        </button>
-                      </TableHead>
-                    ))}
+                    <TableHead className="text-right">CPU (vCPU·h)</TableHead>
+                    <TableHead className="text-right">Memory (GiB·h)</TableHead>
+                    <TableHead className="text-right">Disk (GiB·h)</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
