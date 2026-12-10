@@ -101,10 +101,8 @@ test('restore selects the exact case-sensitive unit from the actual retry plan',
     context.steps.select = { outputs: await runScript('select', { PLAN: inputs.plan, UNIT: unit, GITHUB_RUN_ATTEMPT: '2' }) }
     assert.equal(expression(restore.with.key, context), plan.sources[unit]?.key ?? '', unit)
     assert.equal(expression(restore.if, context), String(Object.hasOwn(plan.sources, unit)))
-    for (const [id, field] of [['verify', 'receipt'], ['registry', 'manifest']]) {
-      const step = action.runs.steps.find(item => item.id === id)
-      assert.equal(expression(step.env[field.toUpperCase()], context), plan.sources[unit]?.[field] ?? '')
-    }
+    const verify = action.runs.steps.find(step => step.id === 'verify')
+    assert.equal(expression(verify.env.RECEIPT, context), plan.sources[unit]?.receipt ?? '')
   }
   for (const [attempt, sources] of [[3, plan.sources], [1, {}]]) {
     const selected = await runScript('select', { PLAN: JSON.stringify({ ...plan, sources }), UNIT: units[0], GITHUB_RUN_ATTEMPT: String(attempt) })
@@ -185,26 +183,6 @@ test('runtime uploads the single readable archive directly from its build locati
   assert.notEqual(verify().status, 0, 'wrong target')
   rmSync(join(dir, other))
   assert.notEqual(verify().status, 0, 'missing archive')
-})
-
-test('a whole-run retry selects the draft before the build cache, while a targeted build ignores both', async () => {
-  const unit = 'c-linux-x64-gnu'
-  const plan = { attempt: 2, sources: { [unit]: { key: 'existing-cache' } }, drafts: { [unit]: { files: [] } } }
-  for (const [attempt, expected] of [[2, 'retry-draft-2-' + unit], [3, undefined]]) {
-    const selected = await runScript('select', { PLAN: JSON.stringify(plan), UNIT: unit, GITHUB_RUN_ATTEMPT: String(attempt) })
-    assert.equal(selected.draft, expected)
-    const context = { inputs: {}, steps: { select: { outputs: selected }, draft: { outputs: { hit: 'true' } } } }
-    assert.equal(expression(action.runs.steps.find(step => step.id === 'restore').if, context), 'false')
-  }
-})
-
-test('a component command can evaluate draft staging environment before the step is skipped', () => {
-  const workflow = load(readFileSync(new URL('.github/workflows/release-prepare-draft.yml', root)))
-  const fetch = workflow.jobs.stage.steps.find(step => step.id === 'fetch')
-  const env = (unit, plan) => expression(fetch.env.DRAFT_FILES, { matrix: { unit }, inputs: { plan } })
-  assert.doesNotThrow(() => env('', ''))
-  const files = [{ name: 'archive.tgz', id: 123 }]
-  assert.deepEqual(JSON.parse(env('node-linux-x64-gnu', JSON.stringify({ drafts: { 'node-linux-x64-gnu': { files } } }))), files)
 })
 
 test('a byte-valid Actions Cache must still contain exactly the declared wheels and the Linux acceptance client', async t => {

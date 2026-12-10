@@ -9,8 +9,8 @@ const sha = '1'.repeat(40)
 const receipt = '2'.repeat(64)
 const manifest = '3'.repeat(64)
 const key = buildKey('v1.2.3', sha, 10)
-const workflow = load(readFileSync(new URL('../../../.github/workflows/mbuild-release.yml', import.meta.url)))
-const receiptStep = workflow.jobs.publish.steps.find(step => step.name?.includes('steps.saved.outputs.record')).name
+const workflow = load(readFileSync(new URL('../../../.github/workflows/build-c.yml', import.meta.url)))
+const receiptStep = workflow.jobs.build.steps.find(step => step.name?.includes('steps.saved.outputs.record')).name
 
 function producer(unit, attempt, check, published = '') {
   const source = JSON.stringify({ scope: key, unit, attempt, check: String(check), receipt, manifest: published })

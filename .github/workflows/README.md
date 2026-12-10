@@ -19,13 +19,18 @@ The connection needs permission to register workers and quota for the requested
 
 | Runner label | Jobs |
 | --- | --- |
-| `boxlite` | Lightweight lint and setup, Python and Node SDK unit tests, Actions and Python CodeQL, plugin package validation, Go SDK release configuration, status and runtime distribution staging |
+| `boxlite` | Lightweight lint and setup, Python and Node SDK unit tests, Actions and Python CodeQL, plugin package validation, Go SDK release configuration, product release PR classification, tagging and dispatch, status and runtime distribution staging |
 | `boxlite-2vcpu-4gbmem-30gbdisk` | C/C++ CodeQL and Secret Server PostgreSQL integration |
 | `boxlite-2vcpu-8gbmem-30gbdisk` | Dashboard tests and API client drift |
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
 | GitHub-hosted Ubuntu | API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
+
+In `mbuild-release`, release planning, E2E waiver reviews and failure reporting use `boxlite`. The two draft transfer jobs each use `boxlite-2vcpu-4gbmem-30gbdisk`.
+Runtime, wheel and Node builds and Runtime packaging always load the shared platform matrix on `boxlite`, including scheduled Runtime builds.
+C SDK and Runner ref lookups use BoxLite when the release workflow on `main` calls them.
+After `resolve` reads the inventory, `reuse` stages Linux x64 and Runner while `reuse-other` stages Linux arm64 and macOS. The ordinary GHCR matrix starts directly from `resolve`. Only missing component platforms enter the native build matrices.
 
 Each Node build packs its platform archive. The Node packaging job collects those archives, and `mbuild-release` attaches the verified release files on GitHub-hosted Ubuntu.
 
@@ -62,7 +67,8 @@ RELEASE VERSION PULL REQUEST            release-dependency-audit (title-selected
 
 BUILD + CACHE (weekly)                  build-runtime
 
-PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the draft for the tag
+PRODUCT RELEASE (version PR merged)     start-product-release → tag merged commit → create draft → notify #release → dispatch mbuild-release
+                                        mbuild-release → verify version → notify #release with run link
                                         ├─ build-runtime · build-wheels · build-node · build-c
                                         │                                              ├─ build-go
                                         │                                              └─ build-runner-binary
@@ -119,6 +125,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
+| `start-product-release.yml` | merged PR to main | — | Tags the verified merge commit, creates the GitHub draft, notifies #release and dispatches publication. |
 | `mbuild-release.yml` | dispatch | — | Owns product builds, GHCR publication, dev acceptance, draft attachment, package publication and approved prod deployment. Also dispatches individual component builds and publications. |
 | `e2e-local.yml` | push, `pull_request_target`, dispatch | — | VM-based tests on a self-hosted GCP VM runner. Needs `/dev/kvm`; PRs need the `e2e-local` label |
 | `build-box-images.yml` | PR, push, dispatch | — | Builds changed flavors for both arches; shared inputs and manual runs build every flavor |
@@ -127,7 +134,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 Longer treatments live with their subject rather than here: [E2E local
 runbook](../../docs/contributing/development/e2e-local.md), [deployment](../../apps/infra/docs/deployment.md).
 
-Set `TAG` to the existing stable version tag and start the product release from `main`.
+A merged version PR starts publication automatically. For manual recovery, verify the existing tag and check the [release runbook](../../apps/infra/docs/release.md#release-runbook) before dispatching from `main`.
 
 ```sh
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"
@@ -567,7 +574,7 @@ Repository secrets, in Settings → Secrets and variables → Actions:
 
 - `CARGO_REGISTRY_TOKEN` — crates.io, for the Rust crates
 - `GH_APP_PRIVATE_KEY` — GitHub App key that registers the self-hosted E2E runner
-- `SLACK_WEBHOOK_URL` — optional #release webhook for release and prod approvals, deployment outcomes and release E2E reports
+- `SLACK_WEBHOOK_URL` — optional #release webhook for draft creation, release startup, version or tag creation errors, release and prod approvals, deployment outcomes and release E2E reports
 - `SLACK_DEV_DEPLOYMENT_WEBHOOK_URL` — optional #dev_deployment webhook for standalone dev approvals and dev/stage deployment outcomes. An empty secret skips that channel.
 
 The top-level PyPI and npm jobs use trusted publishing. Configure each registry to authorize `mbuild-release.yml` for the packages it publishes.

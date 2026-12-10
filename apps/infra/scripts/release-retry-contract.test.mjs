@@ -38,7 +38,12 @@ test('runtime packaging downloads every platform member and excludes aggregate o
 
 test('a cache hit runs the wheel producer through its normal artifact upload', () => {
   const producer = workflow('build-wheels').jobs.build_wheels
-  assert.equal(producer.if, undefined, 'all wheel jobs are skipped on a verified all-hit plan')
+  const inputs = { build_plan: JSON.stringify({ attempt: 2, sources: { 'wheels-linux-x64-gnu': { receipt: 'cached' } }, prepared: [] }) }
+  const needs = { config: { outputs: { 'build-platforms': JSON.stringify(platforms.slice(0, 1)) } } }
+  const context = { inputs, needs, github: { run_attempt: 2 } }
+  const ast = new Parser(new Lexer(producer.if).lex().tokens, Object.keys(context), []).parse()
+  const result = new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate()
+  assert.equal(result.coerceString(), 'true', 'cache-only wheel jobs must upload restored files for this attempt')
   const build = producer.steps.find(step => step.uses?.startsWith('pypa/cibuildwheel@'))
   assert.match(build.if, /steps\.cache\.outputs\.hit/)
   const upload = producer.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'))

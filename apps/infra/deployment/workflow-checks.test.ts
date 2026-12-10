@@ -54,6 +54,9 @@ for (const [name, job, linuxRunner] of [
 }
 
 for (const [name, job, runner] of [
+  ['start-product-release.yml', 'classify', 'boxlite'],
+  ['start-product-release.yml', 'start', 'boxlite'],
+  ['config.yml', 'config', 'boxlite'],
   ['build-go.yml', 'config', 'boxlite'],
   ['build-plugins.yml', 'build', 'boxlite'],
   ['api-client-drift.yml', 'check-generated-clients', 'boxlite-2vcpu-8gbmem-30gbdisk'],
@@ -65,6 +68,35 @@ for (const [name, job, runner] of [
 ] as const) {
   test(`${name}/${job} requests its qualified BoxLite runner`, () => {
     assert.equal(workflow(name).jobs[job]['runs-on'], runner)
+  })
+}
+
+for (const job of ['resolve', 'request-e2e-override', 'e2e-override', 'report']) {
+  test(`release metadata job ${job} runs its scripts with Node 22 on BoxLite`, () => {
+    const definition = workflow('mbuild-release.yml').jobs[job]
+    assert.equal(definition['runs-on'], 'boxlite')
+    const setup = definition.steps.findIndex((step: any) =>
+      step.uses?.startsWith('actions/setup-node@') && step.with['node-version'] === '22')
+    const script = definition.steps.findIndex((step: any) => /\bnode\s/.test(step.run ?? ''))
+    assert.ok(setup >= 0 && setup < script, 'install Node before the first release script')
+  })
+}
+
+for (const [file, job] of [['build-c.yml', 'resolve-ref'], ['build-runner-binary.yml', 'resolve-ref']]) {
+  test(`shared release preparation ${file}/${job} selects BoxLite only for the main publisher`, () => {
+    const repository = 'boxlite-ai/boxlite'
+    const selection = workflow(file).jobs[job]['runs-on']
+    for (const [caller, expected] of [
+      ['mbuild-release.yml@refs/heads/main', 'boxlite'],
+      ['mbuild-release.yml@refs/heads/feature', 'ubuntu-latest'],
+      ['mdeploy-all.yml@refs/heads/main', 'ubuntu-latest'],
+    ]) {
+      const github = { repository, workflow_ref: `${repository}/.github/workflows/${caller}` }
+      const context = JSON.parse(JSON.stringify({ github }), data.reviver)
+      const ast = new Parser(new Lexer(selection.slice(3, -2).trim()).lex().tokens, ['github'], []).parse()
+      const runner = new Evaluator(ast, context).evaluate().coerceString()
+      assert.equal(runner, expected, caller)
+    }
   })
 }
 
@@ -210,6 +242,7 @@ for (const [path, expected] of [
   ['sdks/python/boxlite/sync_api/_ssh.py', ['rust', 'python']],
   ['sdks/python/tests/test_ssh_native_rest.py', ['rust', 'python']],
   ['scripts/test/coverage-bindings.sh', ['rust', 'infra']],
+  ['scripts/release/select-release.sh', ['infra']],
   ['tests/scripts/test_native_coverage.py', ['rust', 'infra']],
   ['sdks/node/lib/options.ts', ['node']],
   ['src/cli/src/main.rs', ['rust']],
@@ -228,7 +261,7 @@ for (const [path, expected] of [
 
 // Anything a suite filter selects on must also reach the workflow that runs
 // the filter, or a push to main changes the suite's inputs and tests nothing.
-for (const path of ['apps/runner/cmd/runner/main.go', 'apps/secret-server/internal/encryption/cipher.go', 'apps/secret-server/internal/encryption/cipher_test.go', 'apps/secret-server/go.mod', 'apps/go.work', 'apps/go.work.sum', 'openapi/box.openapi.yaml', 'openapi/admin.openapi.yaml']) {
+for (const path of ['scripts/release/select-release.sh', 'apps/runner/cmd/runner/main.go', 'apps/secret-server/internal/encryption/cipher.go', 'apps/secret-server/internal/encryption/cipher_test.go', 'apps/secret-server/go.mod', 'apps/go.work', 'apps/go.work.sum', 'openapi/box.openapi.yaml', 'openapi/admin.openapi.yaml']) {
   test(`a push that selects a suite reaches the Test workflow: ${path}`, () => {
     assert.equal(acceptsFiles('test.yml', 'push', [path]), true)
   })
@@ -399,7 +432,7 @@ function checkCoverageJob(suite: string, command: string, report: string) {
 
 for (const [suite, command, report] of [
   ['plugins', 'make plugin:boxlite:coverage', 'target/coverage/plugins/coverage.xml'],
-  ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info'],
+  ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info,target/coverage/infra/runner.lcov'],
 ]) {
   test(`${suite} coverage runs on drafts and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
 }
