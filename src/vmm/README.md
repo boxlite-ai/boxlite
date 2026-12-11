@@ -182,9 +182,10 @@ Snapshots advertise `Stopped`. `quiesce` leaves pending socket I/O for the
 worker to resume. `save_state` returns `InvalidState` while a TX frame is in
 flight.
 
-`save_state` records the queue cursors with the prefetched RX chains as never
-taken (`VNET` v1) and the MAC, so the source keeps its buffers. `restore_state`
-requires the same MAC, reconnects to the configured gvproxy path and
+`save_state` returns rewound canonical queue snapshots (with the prefetched RX
+chains as never taken) to the transport via `VirtioDeviceSnapshot` and encodes
+only the MAC in the `VNET` v1 device payload, so the source keeps its buffers.
+`restore_state` requires the same MAC, reconnects to the configured gvproxy path and
 re-prefetches RX from the restored rings. A gvproxy instance closes its listener
 after the first connection, so a restore beside the source needs a fresh one
 through `RestoreConfig::network`.
@@ -196,7 +197,7 @@ pending heads while a restored device collects them from the saved cursor:
 Source Net: live RX cursor 4, pending heads 1–3
     | save_state: leave the live cursor and pending heads intact
     v
-VNET snapshot: saved RX cursor 1 + MAC
+VNET + transport snapshot: saved RX cursor 1 + MAC
     | restore_state + RestoreConfig::network
     v
 Restored Net: re-prefetch heads 1–3 <--> fresh gvproxy
@@ -653,9 +654,10 @@ Snapshots advertise `Stopped`. `quiesce` succeeds without draining traffic or
 releasing activation; `save_state` refuses while guest TX packets wait for host
 capacity.
 
-`save_state` records the queue cursors with the prefetched RX chains as never
-taken (`VSKT` v1). It also saves the CID, the start of the host port range and
-one identity per live flow, queued RST or undelivered reset. Each identity is
+`save_state` returns rewound canonical queue snapshots (with the prefetched RX
+chains as never taken) to the transport via `VirtioDeviceSnapshot`, and encodes
+`VSKT` v1 with the CID, the start of the host port range, and one identity per
+live flow, queued RST, or undelivered reset. Each identity is
 exactly 10 bytes: little-endian `u32` guest and host ports and the guest's
 `u16` socket type.
 
@@ -1085,13 +1087,24 @@ through `ActivationContext`.
 - **Snapshots.** `MmioTransport::save_state` and `restore_state` (with
   `MmioInterrupt::save_state` and `restore_state`) persist and restore
   register, queue, interrupt, and active device state for devices declaring
-  `SnapshotSupport::Stopped`. `restore_state` requires a cold reset
-  transport, validates all invariants and (for active snapshots) ready-queue
-  guest memory before mutating state while preserving staged `QueueReady`
-  registers on inactive `FEATURES_OK` snapshots without validating ring memory,
-  restores interrupt registers without pulsing the edge line, and rolls back
-  worker preparation and interrupt registers (with best-effort device reset)
-  if `prepare`, `device.restore_state`, or `start` fails.
+  `SnapshotSupport::Stopped`. Active snapshots carry one canonical
+  `TransportQueues::Active(Vec<QueueSnapshot>)` verified against the transport
+  on save and restored once via `VirtQueues::restore` into `RestoreContext`
+  (keeping queue state out of device payloads), while inactive
+  snapshots carry `TransportQueues::Config(Vec<QueueConfig>)` to preserve
+  staged `QueueReady` registers without validating ring memory. `save_state`
+  and `restore_state` refuse inactive snapshots for devices where
+  `snapshot_requires_activation()` is true (such as `virtio-fs`), and
+  `BusDevice::restore_state` adds `device.max_snapshot_payload_bytes()` to the
+  4096-byte `MAX_MMIO_SNAPSHOT_PAYLOAD_LEN` envelope allowance. `save_state`
+  requires explicit `WorkerControl::pending_kicks` support and propagates
+  `SnapshotError::Unsupported` from runtimes that do not expose kick state.
+  `restore_state` requires a pristine unused cold transport (tracked
+  independently of the wrapping 8-bit `config_generation` counter), restores
+  interrupt registers without pulsing the edge line, catches panics from
+  `device.restore_state` as fatal typed errors, and rolls back worker
+  preparation and interrupt registers (with best-effort device reset) if
+  `prepare`, `device.restore_state`, or `start` fails.
 
 ## Virtio workers
 
@@ -1130,11 +1143,19 @@ replace the shared one without changing the transport, the devices or `Vm`.
   `DeviceFailed(Error::VirtioDevice)`; a `stop` that outlives its timeout fails
   the slot too. A poll error or a panic of the thread itself sends
   `DeviceFailed(Error::VirtioWorker)`.
-- **Pause and resume.** `pause` waits for any in-flight `on_event` without
-  closing registered sources or joining the worker thread, then calls
-  `VirtioDevice::quiesce` on each device. A transport restored while the runtime
-  is paused starts its slot directly in `Paused`. `resume` calls
-  `VirtioDevice::resume` and re-enables event delivery.
+- **Pause and resume.** Worker pause capability is controlled by
+  `VirtioDevice::supports_pause` (defaulting to `SnapshotSupport::Stopped`),
+  decoupling reversible pause from snapshot persistence. `pause` waits for any
+  in-flight `on_event` without closing registered sources or joining the worker
+  thread, then calls `VirtioDevice::quiesce` on each device. A
+  `DeviceError::Unsupported` return from `quiesce` is non-fatal: earlier slots
+  are resumed and all slots return to `Running` with `PauseError::Unsupported`,
+  unless rolling back an earlier slot fails, in which case that
+  `PauseError::Device` failure is surfaced to the caller.
+  A transport restored while the runtime is paused starts its slot directly in
+  `Paused`. `resume` calls `VirtioDevice::resume` and re-enables event
+  delivery; `DeviceError::Unsupported` from `resume` is fatal because the
+  quiesced device could not re-arm.
 - **Shutdown.** `shutdown` closes every source, wakes the thread and waits up
   to 300 s for it to exit before it joins it. A timeout reports
   `Error::VirtioWorker` with `TimedOut`, and a later call retries without having
@@ -1276,20 +1297,22 @@ took, and then announces that slot on the kernel command line.
   `quiesce` rejects in-flight deferred chains with `DeviceError::Fatal` without
   flushing; otherwise it flushes the backend while keeping the activation and
   control doorbell intact. `save_state` requires an active device with no
-  deferred chains and encodes `BlkSnapshot` (`format = "VBLK"`, `version = 1`,
-  bounded to 512 payload bytes) containing `block_id`, negotiated features,
-  `DiskInfo` (`capacity_sectors`, `read_only`, `discard_sector_alignment`), and
-  the single `QueueSnapshot`. `restore_state` validates the cold state,
-  envelope, strict `postcard` payload (no trailing bytes), matching non-empty
-  `block_id`, feature/`event_idx`/`indirect` consistency, host `DiskInfo` match,
-  `next_avail == next_used`, and queue state before calling `attach_active`; if
-  registering the control doorbell fails, any registered backend source is
-  deregistered and the device stays cold. Same-process pause/resume keeps the
-  existing control doorbell registered so `DiskSender::grow` requests queued
-  before or during a pause run on resume; cold restore registers a fresh
-  control doorbell on the restored device. Verifying that the supplied disk
-  copy or qcow2 overlay matches the checkpoint's image contents is the snapshot
-  caller's responsibility.
+  deferred chains and returns a `VirtioDeviceSnapshot` carrying the canonical
+  single `QueueSnapshot` (owned and persisted by the transport) plus
+  `BlkSnapshot` (`format = "VBLK"`, `version = 1`, bounded to 512 payload
+  bytes) containing `block_id`, negotiated features, and `DiskInfo`
+  (`capacity_sectors`, `read_only`, `discard_sector_alignment`).
+  `restore_state` validates the cold state, envelope, strict `postcard` payload
+  (no trailing bytes), matching non-empty `block_id`, feature/`event_idx`/
+  `indirect` consistency against `ctx.queues`, host `DiskInfo` match, and
+  `next_avail == next_used` before calling `attach_active`; if registering the
+  control doorbell fails, any registered backend source is deregistered and the
+  device stays cold. Same-process pause/resume keeps the existing control
+  doorbell registered so `DiskSender::grow` requests queued before or during a
+  pause run on resume; cold restore registers a fresh control doorbell on the
+  restored device. Verifying that the supplied disk copy or qcow2 overlay
+  matches the checkpoint's image contents is the snapshot caller's
+  responsibility.
 - **Known limits.** The imago backend runs on the shared worker thread, so
   a slow disk stalls every other virtio device while a request runs; a
   thread-pool or io_uring engine behind the same contract is a follow-up.
@@ -1323,12 +1346,14 @@ port and shares `ConsoleWriter`/`ConsoleWorker` with COM1.
   Activation remains available for `resume`, which re-enables kicks without
   clearing a broken ring.
 - **Snapshots.** `VirtioConsole` advertises `SnapshotSupport::Stopped`.
-  `save_state` requires an active, unbroken port and encodes `ConsoleSnapshot`
-  (`VCON` v1, at most 256 payload bytes) with the two `QueueSnapshot`s.
+  `save_state` requires an active, unbroken port, returns the two canonical
+  queue snapshots to the transport via `VirtioDeviceSnapshot`, and emits an
+  empty `VCON` v1 device payload; `restore_state` validates `ctx.queues` and
+  the empty payload.
   `transmit` completes every accepted head before returning, so no chain is
   deferred at save after `quiesce`.
-- **Restore.** `restore_state` validates the envelope and strict `postcard`
-  payload, requires a ready TX queue as activation does, and rebuilds the port
+- **Restore.** `restore_state` validates the envelope, empty payload, and
+  `ctx.queues`, requires a ready TX queue as activation does, and rebuilds the port
   over the restored queues. The saved cursors let it continue TX where the
   source stopped. The chipset matches device snapshots by name, so a state
   file holding a `virtio-console` snapshot rebuilds the port.
@@ -1357,9 +1382,10 @@ read-only `num_pages=0` and guest-writable `actual`, reset to zero. Linux setup
 uses inflate/deflate queues 0/1; reporting alone is queue 2. All have maximum
 size 256. Queue 2 is required only when reporting is negotiated and is never consumed
 otherwise. No quota, stats, hinting, or poison support is advertised. The
-device advertises `SnapshotSupport::Stopped` (`VBLN` v1), saving negotiated
-features, `actual`, and the three queue snapshots and recomputing HVA control
-ranges against the restored RAM on cold restore. `devices::add_all` composes
+device advertises `SnapshotSupport::Stopped` (`VBLN` v1), returning the three
+canonical queue snapshots to the transport via `VirtioDeviceSnapshot`, saving
+negotiated features and `actual` in the device payload, and recomputing HVA
+control ranges against the restored RAM on cold restore. `devices::add_all` composes
 the device through `balloon::add` after
 the disks, so its window, interrupt line and `virtio_mmio.device=` argument come
 from the slot record rather than from the device: the disks keep the slots they
@@ -1532,8 +1558,10 @@ FORGET/BATCH_FORGET/DESTROY use zero reply
 bytes but still complete the descriptor. Reset clears session state and objects
 after the caller has stopped callbacks; it keeps export roots and ID counters.
 
-The device advertises `Stopped` snapshots. An activated, quiesced `Fs` saves
-format `26`, version `3`: the FUSE session and both queue states and cursors.
+The device advertises `Stopped` snapshots. An activated, quiesced `Fs` returns
+the two canonical queue snapshots to the transport via `VirtioDeviceSnapshot`
+and encodes `FsState` directly in the `DeviceSnapshot` (format `26`, version `3`)
+device payload.
 
 VM pause parks vCPUs, pauses workers, then quiesces fs to freeze exports;
 export saves device state. Resume unfreezes fs, resumes worker dispatch, then

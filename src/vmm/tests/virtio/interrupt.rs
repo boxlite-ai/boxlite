@@ -206,3 +206,69 @@ fn restore_rejects_reserved_status_bits_without_modifying_state() {
         assert_eq!(interrupt.save_state(), before);
     }
 }
+
+#[test]
+fn restore_rejects_non_pristine_config_generation_without_modifying_state() {
+    let vm = Arc::new(MockVm::new());
+    let interrupt = MmioInterrupt::new(IrqLine::new(vm, 5));
+    interrupt.raise_config();
+    interrupt.raise_config();
+    interrupt.reset();
+    let before = interrupt.save_state();
+    assert_eq!(
+        before,
+        MmioInterruptState {
+            status: 0,
+            device_status: 0,
+            config_generation: 2,
+        }
+    );
+
+    for candidate_gen in [0, 1, 2, 5] {
+        let candidate = MmioInterruptState {
+            status: 0x1,
+            device_status: 0x0f,
+            config_generation: candidate_gen,
+        };
+        assert_eq!(
+            interrupt.restore_state(candidate),
+            Err(SnapshotError::InvalidState(
+                "interrupt state is not pristine"
+            ))
+        );
+        assert_eq!(interrupt.save_state(), before);
+    }
+}
+
+#[test]
+fn restore_rejects_used_interrupt_after_256_config_interrupts_wrap_generation_to_zero() {
+    let vm = Arc::new(MockVm::new());
+    let interrupt = MmioInterrupt::new(IrqLine::new(vm, 5));
+    for _ in 0..256 {
+        interrupt.raise_config();
+    }
+    interrupt.reset();
+    let before = interrupt.save_state();
+    assert_eq!(
+        before,
+        MmioInterruptState {
+            status: 0,
+            device_status: 0,
+            config_generation: 0,
+        }
+    );
+    assert!(!interrupt.is_pristine());
+
+    let candidate = MmioInterruptState {
+        status: 0x1,
+        device_status: 0x0f,
+        config_generation: 3,
+    };
+    assert_eq!(
+        interrupt.restore_state(candidate),
+        Err(SnapshotError::InvalidState(
+            "interrupt state is not pristine"
+        ))
+    );
+    assert_eq!(interrupt.save_state(), before);
+}

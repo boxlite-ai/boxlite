@@ -27,8 +27,8 @@ use crate::{
     virtio::{
         DeviceSnapshot, RestoreContext, SnapshotError,
         interrupt::MmioInterrupt,
-        mmio::{MmioResources, MmioTransport, MmioTransportState},
-        queue::QueueSnapshot,
+        mmio::{MmioResources, MmioTransport, MmioTransportState, TransportQueues},
+        queue::{QueueSnapshot, VirtQueues},
     },
 };
 
@@ -80,7 +80,6 @@ struct TestBlkSnapshot {
     capacity_sectors: u64,
     read_only: bool,
     discard_sector_alignment: u32,
-    queue: QueueSnapshot,
 }
 
 fn decode_blk_snap(snap: &DeviceSnapshot) -> TestBlkSnapshot {
@@ -99,17 +98,35 @@ fn restore_ctx_with(
     memory: &Arc<GuestMemoryMmap>,
     interrupt: &Arc<TestInterrupt>,
     registrar: &Arc<dyn EventRegistrar>,
+    queues: &[QueueSnapshot],
     event_idx: bool,
     indirect: bool,
 ) -> RestoreContext {
+    let states: Vec<QueueState> = queues
+        .iter()
+        .copied()
+        .map(|q| {
+            let mut state = QueueState::from(q);
+            state.event_idx_enabled = event_idx;
+            state
+        })
+        .collect();
+    let max_sizes: Vec<u16> = states.iter().map(|s| s.max_size).collect();
+    let restored_queues = VirtQueues::restore(
+        &states,
+        &max_sizes,
+        event_idx,
+        indirect,
+        Arc::clone(memory).into(),
+    )
+    .unwrap();
     RestoreContext {
         memory: Arc::clone(memory).into(),
+        queues: restored_queues,
         interrupt: Arc::clone(interrupt) as Arc<dyn VirtioInterrupt>,
         events: Arc::clone(registrar),
         waker: Arc::new(|| {}),
         sender: EventLoop::new().unwrap().sender(),
-        event_idx,
-        indirect,
     }
 }
 
@@ -503,8 +520,9 @@ fn save_state_and_quiesce_reject_inactive_or_inflight_then_succeed() {
     assert_eq!(fixture.fake().flushes, 1);
 
     let saved = fixture.blk.save_state().unwrap();
-    assert_eq!(saved.format, BLK_SNAPSHOT_FORMAT);
-    assert_eq!(saved.version, BLK_SNAPSHOT_VERSION);
+    assert_eq!(saved.queues.len(), 1);
+    assert_eq!(saved.device.format, BLK_SNAPSHOT_FORMAT);
+    assert_eq!(saved.device.version, BLK_SNAPSHOT_VERSION);
 }
 
 // 2. restore_state rejects invalid envelope and payload with zero registrar calls, then valid restore succeeds.
@@ -519,25 +537,25 @@ fn restore_state_rejects_invalid_envelope_and_payload_without_side_effects() {
 
     let bad_format = DeviceSnapshot {
         format: u32::from_le_bytes(*b"BAD!"),
-        ..valid.clone()
+        ..valid.device.clone()
     };
     let bad_version = DeviceSnapshot {
         version: BLK_SNAPSHOT_VERSION + 1,
-        ..valid.clone()
+        ..valid.device.clone()
     };
     let oversized = DeviceSnapshot {
         payload: vec![0u8; MAX_BLK_SNAPSHOT_PAYLOAD_LEN + 1],
-        ..valid.clone()
+        ..valid.device.clone()
     };
     let truncated = DeviceSnapshot {
-        payload: valid.payload[..valid.payload.len() - 1].to_vec(),
-        ..valid.clone()
+        payload: valid.device.payload[..valid.device.payload.len() - 1].to_vec(),
+        ..valid.device.clone()
     };
-    let mut trailing_payload = valid.payload.clone();
+    let mut trailing_payload = valid.device.payload.clone();
     trailing_payload.push(0x99);
     let trailing = DeviceSnapshot {
         payload: trailing_payload,
-        ..valid.clone()
+        ..valid.device.clone()
     };
 
     for (bad, expected_reason) in [
@@ -549,7 +567,14 @@ fn restore_state_rejects_invalid_envelope_and_payload_without_side_effects() {
     ] {
         let reg = Arc::new(TestRegistrar::default());
         let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
-        let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
+        let ctx = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg_trait,
+            &valid.queues,
+            false,
+            true,
+        );
         assert_eq!(
             target.restore_state(bad, ctx),
             Err(DeviceError::NeedsReset(expected_reason))
@@ -559,8 +584,15 @@ fn restore_state_rejects_invalid_envelope_and_payload_without_side_effects() {
 
     let reg = Arc::new(TestRegistrar::default());
     let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
-    let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
-    target.restore_state(valid, ctx).unwrap();
+    let ctx = restore_ctx_with(
+        &fixture.memory,
+        &fixture.interrupt,
+        &reg_trait,
+        &valid.queues,
+        false,
+        true,
+    );
+    target.restore_state(valid.device, ctx).unwrap();
     assert_eq!(reg.registered.load(Ordering::SeqCst), 1);
 }
 
@@ -570,7 +602,7 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
     let mut fixture = Fixture::raw(false);
     fixture.blk.quiesce().unwrap();
     let valid = fixture.blk.save_state().unwrap();
-    let base_snap = decode_blk_snap(&valid);
+    let base_snap = decode_blk_snap(&valid.device);
     let features = fixture.blk.spec().features;
 
     // block_id mismatches
@@ -608,7 +640,14 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
         let mut target = cold_raw_blk(&fixture.path, false, features);
         let reg = Arc::new(TestRegistrar::default());
         let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
-        let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
+        let ctx = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg_trait,
+            &valid.queues,
+            false,
+            true,
+        );
         assert_eq!(
             target.restore_state(encode_blk_snap(&bad_snap), ctx),
             Err(DeviceError::NeedsReset(expected_reason))
@@ -616,22 +655,7 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
         assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
     }
 
-    // ctx.event_idx == true rejected
-    {
-        let mut target = cold_raw_blk(&fixture.path, false, features);
-        let reg = Arc::new(TestRegistrar::default());
-        let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
-        let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, true, true);
-        assert_eq!(
-            target.restore_state(valid.clone(), ctx),
-            Err(DeviceError::NeedsReset(
-                "block snapshot event_idx unsupported"
-            ))
-        );
-        assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
-    }
-
-    // ctx.indirect != (negotiated & VIRTIO_F_INDIRECT_DESC != 0) rejected
+    // queue event_idx_enabled == true rejected
     {
         let mut target = cold_raw_blk(&fixture.path, false, features);
         let reg = Arc::new(TestRegistrar::default());
@@ -640,11 +664,34 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
             &fixture.memory,
             &fixture.interrupt,
             &reg_trait,
+            &valid.queues,
+            true,
+            true,
+        );
+        assert_eq!(
+            target.restore_state(valid.device.clone(), ctx),
+            Err(DeviceError::NeedsReset(
+                "block snapshot event_idx unsupported"
+            ))
+        );
+        assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
+    }
+
+    // ctx.queues.indirect() != (negotiated & VIRTIO_F_INDIRECT_DESC != 0) rejected
+    {
+        let mut target = cold_raw_blk(&fixture.path, false, features);
+        let reg = Arc::new(TestRegistrar::default());
+        let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
+        let ctx = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg_trait,
+            &valid.queues,
             false,
             false,
         );
         assert_eq!(
-            target.restore_state(valid.clone(), ctx),
+            target.restore_state(valid.device.clone(), ctx),
             Err(DeviceError::NeedsReset(
                 "block snapshot indirect feature mismatch"
             ))
@@ -652,8 +699,15 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
         assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
 
         // Retry with matching indirect=true succeeds on the same cold device.
-        let ctx_ok = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
-        target.restore_state(valid, ctx_ok).unwrap();
+        let ctx_ok = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg_trait,
+            &valid.queues,
+            false,
+            true,
+        );
+        target.restore_state(valid.device, ctx_ok).unwrap();
         assert_eq!(reg.registered.load(Ordering::SeqCst), 1);
     }
 
@@ -667,7 +721,14 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
         let mut target = cold_raw_blk(&fixture.path, false, no_indirect);
         let reg = Arc::new(TestRegistrar::default());
         let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
-        let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
+        let ctx = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg_trait,
+            &valid.queues,
+            false,
+            true,
+        );
         assert_eq!(
             target.restore_state(encoded.clone(), ctx),
             Err(DeviceError::NeedsReset(
@@ -680,6 +741,7 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
             &fixture.memory,
             &fixture.interrupt,
             &reg_trait,
+            &valid.queues,
             false,
             false,
         );
@@ -694,58 +756,43 @@ fn restore_state_rejects_invalid_queue_and_active_device() {
     let mut fixture = Fixture::raw(false);
     fixture.blk.quiesce().unwrap();
     let valid = fixture.blk.save_state().unwrap();
-    let base_snap = decode_blk_snap(&valid);
     let features = fixture.blk.spec().features;
 
     // Already active
     {
         let reg: Arc<dyn EventRegistrar> = Arc::new(TestRegistrar::default());
-        let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg, false, true);
+        let ctx = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg,
+            &valid.queues,
+            false,
+            true,
+        );
         assert_eq!(
-            fixture.blk.restore_state(valid.clone(), ctx),
+            fixture.blk.restore_state(valid.device.clone(), ctx),
             Err(DeviceError::NeedsReset("block device is already active"))
         );
     }
 
-    let mut unready = base_snap.clone();
-    let mut q = QueueState::from(unready.queue);
-    q.ready = false;
-    unready.queue = QueueSnapshot::from(q);
-
-    let mut bad_max = base_snap.clone();
-    let mut q = QueueState::from(bad_max.queue);
-    q.max_size = 128;
-    bad_max.queue = QueueSnapshot::from(q);
-
-    let mut bad_event_idx = base_snap.clone();
-    let mut q = QueueState::from(bad_event_idx.queue);
-    q.event_idx_enabled = true;
-    bad_event_idx.queue = QueueSnapshot::from(q);
-
-    let mut zero_avail = base_snap.clone();
-    let mut q = QueueState::from(zero_avail.queue);
-    q.avail_ring = 0;
-    zero_avail.queue = QueueSnapshot::from(q);
-
-    let mut oob_ram = base_snap.clone();
-    let mut q = QueueState::from(oob_ram.queue);
-    q.desc_table = MEMORY_BYTES as u64 + 0x1000;
-    oob_ram.queue = QueueSnapshot::from(q);
-
-    let mut diverged_indices = base_snap;
-    let mut q = QueueState::from(diverged_indices.queue);
-    q.next_avail = 3;
-    q.next_used = 1;
-    diverged_indices.queue = QueueSnapshot::from(q);
-
-    // Explicit assertion for next_avail != next_used error reason and zero side effects.
+    // Diverged next_avail != next_used rejected with zero side effects.
     {
+        let mut diverged = valid.queues.clone();
+        diverged[0].next_avail = 3;
+        diverged[0].next_used = 1;
         let mut target = cold_raw_blk(&fixture.path, false, features);
         let reg = Arc::new(TestRegistrar::default());
         let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
-        let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
+        let ctx = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg_trait,
+            &diverged,
+            false,
+            true,
+        );
         assert_eq!(
-            target.restore_state(encode_blk_snap(&diverged_indices), ctx),
+            target.restore_state(valid.device.clone(), ctx),
             Err(DeviceError::NeedsReset(
                 "block snapshot queue indices diverge"
             ))
@@ -753,22 +800,94 @@ fn restore_state_rejects_invalid_queue_and_active_device() {
         assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
     }
 
-    for (bad_snap, expected_reason) in [
-        (unready, "block queue is not ready"),
-        (bad_max, "virtio queue max_size mismatch"),
-        (bad_event_idx, "virtio queue event_idx mismatch"),
-        (zero_avail, "virtio queue avail_ring is zero"),
-        (oob_ram, "block queue memory"),
-    ] {
+    // Unready queue rejected with zero side effects.
+    {
+        let mut unready = valid.queues.clone();
+        unready[0].ready = false;
+        unready[0].next_avail = 0;
+        unready[0].next_used = 0;
         let mut target = cold_raw_blk(&fixture.path, false, features);
         let reg = Arc::new(TestRegistrar::default());
         let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
-        let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
+        let ctx = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg_trait,
+            &unready,
+            false,
+            true,
+        );
         assert_eq!(
-            target.restore_state(encode_blk_snap(&bad_snap), ctx),
-            Err(DeviceError::NeedsReset(expected_reason))
+            target.restore_state(valid.device.clone(), ctx),
+            Err(DeviceError::NeedsReset("block queue is not ready"))
         );
         assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
+    }
+
+    // Queue count mismatch rejected with zero side effects.
+    {
+        let extra = vec![valid.queues[0], valid.queues[0]];
+        let mut target = cold_raw_blk(&fixture.path, false, features);
+        let reg = Arc::new(TestRegistrar::default());
+        let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
+        let ctx = restore_ctx_with(
+            &fixture.memory,
+            &fixture.interrupt,
+            &reg_trait,
+            &extra,
+            false,
+            true,
+        );
+        assert_eq!(
+            target.restore_state(valid.device.clone(), ctx),
+            Err(DeviceError::NeedsReset("block queue count mismatch"))
+        );
+        assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
+    }
+
+    // Transport-level queue corruption (max_size, event_idx, zero avail, OOB RAM) is rejected
+    // before VirtioBlk::restore_state is invoked.
+    let dir = tempdir().unwrap();
+    let path = raw_image(dir.path());
+    let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEMORY_BYTES)]).unwrap());
+    let mut h1 = E2eBlkHarness::new(&path, DiskFormat::Raw, false, Arc::clone(&mem));
+    let offered = h1.offered_features();
+    h1.bring_up(offered);
+    h1.workers.pause().unwrap();
+    let base_transport = h1.transport.save_state().unwrap();
+    drop(h1);
+
+    let mutate_active_queue = |f: fn(&mut QueueSnapshot)| {
+        let mut state = base_transport.clone();
+        let TransportQueues::Active(ref mut queues) = state.queues else {
+            panic!("expected active transport queues");
+        };
+        f(&mut queues[0]);
+        state
+    };
+
+    for (bad_state, expected) in [
+        (
+            mutate_active_queue(|q| q.max_size = 128),
+            SnapshotError::InvalidState("virtio queue max_size mismatch"),
+        ),
+        (
+            mutate_active_queue(|q| q.event_idx_enabled = true),
+            SnapshotError::InvalidState("virtio queue event_idx mismatch"),
+        ),
+        (
+            mutate_active_queue(|q| q.avail_ring = 0),
+            SnapshotError::InvalidState("virtio queue avail_ring is zero"),
+        ),
+        (
+            mutate_active_queue(|q| q.desc_table = MEMORY_BYTES as u64 + 0x1000),
+            SnapshotError::Memory,
+        ),
+    ] {
+        let mut h2 = E2eBlkHarness::new(&path, DiskFormat::Raw, false, Arc::clone(&mem));
+        h2.workers.pause().unwrap();
+        assert_eq!(h2.transport.restore_state(bad_state), Err(expected));
+        assert_eq!(h2.status(), 0);
     }
 }
 
@@ -799,11 +918,12 @@ fn restore_state_rolls_back_backend_source_when_control_registration_fails() {
         &fixture.memory,
         &fixture.interrupt,
         &failing_trait,
+        &valid.queues,
         false,
         true,
     );
     assert_eq!(
-        target.restore_state(valid.clone(), ctx),
+        target.restore_state(valid.device.clone(), ctx),
         Err(DeviceError::NeedsReset("block control source"))
     );
     assert_eq!(*failing_reg.deregistered.lock().unwrap(), vec![SourceId(0)]);
@@ -811,8 +931,15 @@ fn restore_state_rolls_back_backend_source_when_control_registration_fails() {
     // Device stays cold and succeeds on retry with a working registrar.
     let ok_reg = Arc::new(TestRegistrar::default());
     let ok_trait: Arc<dyn EventRegistrar> = ok_reg.clone();
-    let ctx_ok = restore_ctx_with(&fixture.memory, &fixture.interrupt, &ok_trait, false, true);
-    target.restore_state(valid, ctx_ok).unwrap();
+    let ctx_ok = restore_ctx_with(
+        &fixture.memory,
+        &fixture.interrupt,
+        &ok_trait,
+        &valid.queues,
+        false,
+        true,
+    );
+    target.restore_state(valid.device, ctx_ok).unwrap();
     assert_eq!(ok_reg.registered.load(Ordering::SeqCst), 2);
 }
 

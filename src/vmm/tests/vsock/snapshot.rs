@@ -8,15 +8,34 @@
 
 use super::*;
 
-fn restore_context(h: &Harness, registrar: Arc<Registrar>) -> RestoreContext {
+fn restore_queues(h: &Harness, snapshots: &[QueueSnapshot]) -> crate::virtio::queue::VirtQueues {
+    let queues = snapshots
+        .iter()
+        .copied()
+        .map(|snap| Queue::try_from(QueueState::from(snap)).unwrap())
+        .collect();
+    crate::virtio::queue::VirtQueues::prepare(
+        queues,
+        &[256, 256, 256],
+        false,
+        false,
+        h.memory.clone().into(),
+    )
+    .unwrap()
+}
+
+fn restore_context(
+    h: &Harness,
+    registrar: Arc<Registrar>,
+    queues: crate::virtio::queue::VirtQueues,
+) -> RestoreContext {
     RestoreContext {
         memory: h.memory.clone().into(),
+        queues,
         interrupt: h.interrupt.clone(),
         events: registrar,
         waker: Arc::new(|| {}),
         sender: EventLoop::new().unwrap().sender(),
-        event_idx: false,
-        indirect: false,
     }
 }
 
@@ -26,15 +45,16 @@ fn submit(h: &mut Harness, packet: &Packet) {
     h.tx.submit(&h.memory, &data, false, data.len());
 }
 
-fn restore(h: &mut Harness, state: DeviceSnapshot) {
+fn restore(h: &mut Harness, state: VirtioDeviceSnapshot) {
     h.device.reset().unwrap();
     h.device.set_features(0).unwrap();
-    let ctx = restore_context(h, h.registrar.clone());
-    h.device.restore_state(state, ctx).unwrap();
+    let queues = restore_queues(h, &state.queues);
+    let ctx = restore_context(h, h.registrar.clone(), queues);
+    h.device.restore_state(state.device, ctx).unwrap();
 }
 
 fn snapshot(device: &Vsock) -> VsockSnapshot {
-    postcard::from_bytes(&device.save_state().unwrap().payload).unwrap()
+    postcard::from_bytes(&device.save_state().unwrap().device.payload).unwrap()
 }
 
 fn reset(guest: u32, host: u32, socket_type: u16) -> ResetKey {
@@ -52,7 +72,7 @@ fn snapshot_round_trips_prefetched_rx() {
     let active = h.device.active.as_ref().unwrap();
     let cursor = active.ctx.queues.state(RX).unwrap();
     let saved = h.device.save_state().unwrap();
-    assert_eq!(snapshot(&h.device).queues[RX].next_avail, 0);
+    assert_eq!(saved.queues[RX].next_avail, 0);
     assert_eq!(active.ctx.queues.state(RX).unwrap(), cursor);
     assert_eq!(active.rx.len(), SIZE as usize);
 
@@ -128,14 +148,14 @@ fn restored_resets_precede_guest_tx_and_survive_re_export() {
                 "starved resets must not spin"
             );
             let mid = h.device.save_state().unwrap();
-            let snap: VsockSnapshot = postcard::from_bytes(&mid.payload).unwrap();
+            let snap: VsockSnapshot = postcard::from_bytes(&mid.device.payload).unwrap();
             assert_eq!(
                 snap.resets,
                 ((port + 1)..7003)
                     .map(|p| reset(p, 2696, STREAM))
                     .collect::<Vec<_>>()
             );
-            assert_eq!(snap.queues[RX].next_avail, h.rx.used);
+            assert_eq!(mid.queues[RX].next_avail, h.rx.used);
             restore(&mut h, mid);
         }
     }
@@ -212,67 +232,85 @@ fn restore_rejects_bad_envelopes_and_identities() {
     let mut h = Harness::new(vec![]);
     h.tick();
     let valid = h.device.save_state().unwrap();
-    let snap: VsockSnapshot = postcard::from_bytes(&valid.payload).unwrap();
+    let snap: VsockSnapshot = postcard::from_bytes(&valid.device.payload).unwrap();
     let with = |snap: &VsockSnapshot| DeviceSnapshot {
         payload: postcard::to_allocvec(snap).unwrap(),
-        ..valid.clone()
+        ..valid.device.clone()
     };
-    let mut cases = vec![
+    let mut cases: Vec<(DeviceSnapshot, Vec<QueueSnapshot>, &'static str)> = vec![
         (
             DeviceSnapshot {
                 format: u32::from_le_bytes(*b"BAD!"),
-                ..valid.clone()
+                ..valid.device.clone()
             },
+            valid.queues.clone(),
             "invalid vsock snapshot format",
         ),
         (
             DeviceSnapshot {
-                version: valid.version + 1,
-                ..valid.clone()
+                version: valid.device.version + 1,
+                ..valid.device.clone()
             },
+            valid.queues.clone(),
             "unsupported vsock snapshot version",
         ),
         (
             DeviceSnapshot {
                 payload: vec![0; MAX_SNAPSHOT_PAYLOAD_LEN + 1],
-                ..valid.clone()
+                ..valid.device.clone()
             },
+            valid.queues.clone(),
             "oversized vsock snapshot payload",
         ),
         (
             DeviceSnapshot {
-                payload: [valid.payload.clone(), vec![0x99]].concat(),
-                ..valid.clone()
+                payload: [valid.device.payload.clone(), vec![0x99]].concat(),
+                ..valid.device.clone()
             },
+            valid.queues.clone(),
             "trailing bytes in vsock snapshot",
         ),
     ];
     let mut bad = snap.clone();
     bad.cid = 4;
-    cases.push((with(&bad), "vsock snapshot CID mismatch"));
+    cases.push((
+        with(&bad),
+        valid.queues.clone(),
+        "vsock snapshot CID mismatch",
+    ));
     for cursor in [0, u32::MAX] {
         let mut bad = snap.clone();
         bad.ports_start = cursor;
         cases.push((
             with(&bad),
+            valid.queues.clone(),
             "vsock snapshot host port cursor is out of range",
         ));
     }
-    let mut bad = snap.clone();
-    bad.queues[2].ready = false;
-    cases.push((with(&bad), "vsock snapshot queue is not ready"));
-    for index in 0..snap.queues.len() {
-        let mut bad = snap.clone();
-        bad.queues[index].next_avail = 1;
-        cases.push((with(&bad), "vsock snapshot queue indices diverge"));
+    let mut bad_queues = valid.queues.clone();
+    bad_queues[2].ready = false;
+    cases.push((
+        valid.device.clone(),
+        bad_queues,
+        "vsock snapshot queue is not ready",
+    ));
+    for index in 0..valid.queues.len() {
+        let mut bad_queues = valid.queues.clone();
+        bad_queues[index].next_avail = 1;
+        cases.push((
+            valid.device.clone(),
+            bad_queues,
+            "vsock snapshot queue indices diverge",
+        ));
     }
 
-    for (bad, expected_reason) in cases {
+    for (bad_device, bad_queues, expected_reason) in cases {
         let mut target = Vsock::new(3, vec![]).unwrap();
         target.set_features(0).unwrap();
         let registrar = Arc::new(Registrar::new());
+        let queues = restore_queues(&h, &bad_queues);
         assert_eq!(
-            target.restore_state(bad, restore_context(&h, registrar.clone())),
+            target.restore_state(bad_device, restore_context(&h, registrar.clone(), queues)),
             Err(DeviceError::NeedsReset(expected_reason))
         );
         assert!(target.active.is_none());
@@ -282,8 +320,12 @@ fn restore_rejects_bad_envelopes_and_identities() {
     let mut target = Vsock::new(3, vec![]).unwrap();
     assert_eq!(
         target.restore_state(
-            valid.clone(),
-            restore_context(&h, Arc::new(Registrar::new()))
+            valid.device.clone(),
+            restore_context(
+                &h,
+                Arc::new(Registrar::new()),
+                restore_queues(&h, &valid.queues),
+            )
         ),
         Err(DeviceError::NeedsReset(
             "vsock snapshot before feature negotiation"
@@ -298,7 +340,7 @@ fn restore_rejects_bad_envelopes_and_identities() {
 #[test]
 fn mmio_snapshot_round_trips_the_full_reset_backlog() {
     use crate::bus::BusDevice;
-    use crate::virtio::mmio::MmioTransportState;
+    use crate::virtio::mmio::{MmioTransportState, TransportQueues};
 
     let mut source = TransportHarness::new(vec![]);
     source.activate();
@@ -318,17 +360,16 @@ fn mmio_snapshot_round_trips_the_full_reset_backlog() {
         .collect();
 
     // Ring addresses at the 52-bit guest physical address limit the CPUID
-    // check accepts take eight postcard bytes, in device and transport metadata.
+    // check accepts take eight postcard bytes in `TransportQueues::Active`.
     let base = (1u64 << 52) - 0x200000;
     let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(base), 0x200000)]).unwrap());
-    for (index, (queue, config)) in snap.queues.iter_mut().zip(&mut state.queues).enumerate() {
+    let TransportQueues::Active(ref mut queues) = state.queues else {
+        panic!("expected active transport queues");
+    };
+    for (index, queue) in queues.iter_mut().enumerate() {
         queue.desc_table = base + index as u64 * 0x10000;
         queue.avail_ring = queue.desc_table + 0x1000;
         queue.used_ring = queue.desc_table + 0x2000;
-        config.size = queue.size.into();
-        config.desc = queue.desc_table;
-        config.avail = queue.avail_ring;
-        config.used = queue.used_ring;
         if index == RX {
             queue.next_avail = u16::MAX;
             queue.next_used = u16::MAX;
@@ -340,6 +381,7 @@ fn mmio_snapshot_round_trips_the_full_reset_backlog() {
             .write_obj(queue.next_used.to_le(), GuestAddress(queue.used_ring + 2))
             .unwrap();
     }
+    let expected_rx = queues[RX];
     device.payload = postcard::to_allocvec(&snap).unwrap();
 
     // Restore, then export through the production wrapper: the envelope must
@@ -358,15 +400,17 @@ fn mmio_snapshot_round_trips_the_full_reset_backlog() {
     BusDevice::restore_state(&mut target.mmio, saved.clone()).unwrap();
     assert_eq!(BusDevice::save_state(&target.mmio).unwrap(), saved);
     let device_state = target.device.lock().unwrap().save_state().unwrap();
-    let again: VsockSnapshot = postcard::from_bytes(&device_state.payload).unwrap();
+    let again: VsockSnapshot = postcard::from_bytes(&device_state.device.payload).unwrap();
     assert_eq!(again, snap);
     assert_eq!(postcard::to_allocvec(&again.resets[0]).unwrap().len(), 10);
 
+    let rx_queue = device_state.queues[RX];
+    assert_eq!(rx_queue, expected_rx);
     target.rx = Driver {
-        base: snap.queues[RX].desc_table,
+        base: rx_queue.desc_table,
         data: base + 0x40000,
-        avail: snap.queues[RX].next_avail,
-        used: snap.queues[RX].next_used,
+        avail: rx_queue.next_avail,
+        used: rx_queue.next_used,
     };
     for _ in 0..SIZE {
         target.rx.submit(&memory, &[], true, HEADER_LEN);

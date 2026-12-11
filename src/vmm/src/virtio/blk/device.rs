@@ -7,7 +7,6 @@
 use std::io;
 
 use serde::{Deserialize, Serialize};
-use virtio_queue::QueueState;
 
 use super::{
     DEVICE_ID, QUEUE_MAXIMUM, SECTOR_SIZE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH,
@@ -23,8 +22,9 @@ use crate::{
     virtio::{
         ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
         RestoreContext, SnapshotError, SnapshotSupport, SourceId, VirtioDevice,
+        VirtioDeviceSnapshot,
         mmio::VIRTIO_F_VERSION_1,
-        queue::{Completion, QueueSnapshot, VIRTIO_F_INDIRECT_DESC, VirtQueues},
+        queue::{Completion, QueueSnapshot, VIRTIO_F_INDIRECT_DESC},
     },
 };
 
@@ -39,7 +39,6 @@ struct BlkSnapshot {
     capacity_sectors: u64,
     read_only: bool,
     discard_sector_alignment: u32,
-    queue: QueueSnapshot,
 }
 
 /// A virtio block device.
@@ -348,22 +347,21 @@ impl VirtioDevice for VirtioBlk {
             .map_err(|_| DeviceError::Fatal("block flush"))
     }
 
-    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
         let Some(active) = self.active.as_ref() else {
             return Err(SnapshotError::InvalidState("block device is not active"));
         };
-        let mut states = active.ctx.queues.save()?;
+        let states = active.ctx.queues.save()?;
         if states.len() != 1 {
             return Err(SnapshotError::InvalidState("block queue count mismatch"));
         }
-        let queue = QueueSnapshot::from(states.pop().expect("checked single queue state"));
+        let queues = states.into_iter().map(QueueSnapshot::from).collect();
         let snap = BlkSnapshot {
             block_id: self.block_id.clone(),
             negotiated_features: self.negotiated,
             capacity_sectors: self.disk_info.capacity_sectors,
             read_only: self.disk_info.read_only,
             discard_sector_alignment: self.disk_info.discard_sector_alignment,
-            queue,
         };
         let payload = postcard::to_allocvec(&snap)
             .map_err(|_| SnapshotError::InvalidState("encoding block snapshot failed"))?;
@@ -372,10 +370,13 @@ impl VirtioDevice for VirtioBlk {
                 "block snapshot payload exceeds limit",
             ));
         }
-        Ok(DeviceSnapshot {
-            format: SNAPSHOT_FORMAT,
-            version: SNAPSHOT_VERSION,
-            payload,
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: SNAPSHOT_FORMAT,
+                version: SNAPSHOT_VERSION,
+                payload,
+            },
         })
     }
 
@@ -409,12 +410,18 @@ impl VirtioDevice for VirtioBlk {
         if snap.negotiated_features != self.negotiated {
             return Err(DeviceError::NeedsReset("block snapshot feature mismatch"));
         }
-        if ctx.event_idx {
+        let Some(queue_state) = (ctx.queues.len() == 1)
+            .then(|| ctx.queues.state(0))
+            .flatten()
+        else {
+            return Err(DeviceError::NeedsReset("block queue count mismatch"));
+        };
+        if queue_state.event_idx_enabled {
             return Err(DeviceError::NeedsReset(
                 "block snapshot event_idx unsupported",
             ));
         }
-        if ctx.indirect != (snap.negotiated_features & VIRTIO_F_INDIRECT_DESC != 0) {
+        if ctx.queues.indirect() != (snap.negotiated_features & VIRTIO_F_INDIRECT_DESC != 0) {
             return Err(DeviceError::NeedsReset(
                 "block snapshot indirect feature mismatch",
             ));
@@ -430,28 +437,11 @@ impl VirtioDevice for VirtioBlk {
                 "block snapshot discard alignment mismatch",
             ));
         }
-        if snap.queue.next_avail != snap.queue.next_used {
+        if queue_state.next_avail != queue_state.next_used {
             return Err(DeviceError::NeedsReset(
                 "block snapshot queue indices diverge",
             ));
         }
-        let queues = VirtQueues::restore(
-            &[QueueState::from(snap.queue)],
-            QUEUE_MAXIMUM,
-            ctx.event_idx,
-            ctx.indirect,
-            ctx.memory.clone(),
-        )
-        .map_err(|err| match err {
-            SnapshotError::Memory => DeviceError::NeedsReset("block queue memory"),
-            SnapshotError::InvalidState(reason) => DeviceError::NeedsReset(reason),
-            SnapshotError::Device(device_err) => device_err,
-            SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
-                DeviceError::NeedsReset("block queue restore")
-            }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            SnapshotError::Refused(_) => DeviceError::NeedsReset("block queue restore"),
-        })?;
-        self.attach_active(ctx.into_activation(queues))
+        self.attach_active(ctx.into_activation())
     }
 }

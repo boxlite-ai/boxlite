@@ -13,7 +13,8 @@ use super::*;
 use crate::{
     events::EventLoop,
     virtio::{
-        EventError, EventRegistrar, EventSource, SourceId, VirtioInterrupt, queue::VirtQueues,
+        EventError, EventRegistrar, EventSource, SourceId, VirtioInterrupt,
+        queue::{QueueSnapshot, VirtQueues},
     },
 };
 
@@ -876,6 +877,40 @@ fn activation_rejects_a_control_table_spanning_adjacent_regions() {
     assert!(balloon.context.is_none());
 }
 
+fn restore_context_for_balloon(
+    memory: &Arc<GuestMemoryMmap>,
+    interrupt: Arc<Interrupt>,
+    queues: &[QueueSnapshot],
+    event_idx: bool,
+    indirect: bool,
+) -> RestoreContext {
+    let states: Vec<QueueState> = queues
+        .iter()
+        .copied()
+        .map(|q| {
+            let mut state = QueueState::from(q);
+            state.event_idx_enabled = event_idx;
+            state
+        })
+        .collect();
+    let restored_queues = VirtQueues::restore(
+        &states,
+        SPEC.queue_max,
+        event_idx,
+        indirect,
+        Arc::clone(memory).into(),
+    )
+    .unwrap();
+    RestoreContext {
+        memory: Arc::clone(memory).into(),
+        queues: restored_queues,
+        interrupt,
+        events: Arc::new(NoSources),
+        waker: Arc::new(|| {}),
+        sender: EventLoop::new().unwrap().sender(),
+    }
+}
+
 #[test]
 fn snapshot_restore_preserves_actual_and_recomputes_control_ranges_for_new_memory() {
     let mem1 = memory();
@@ -890,25 +925,24 @@ fn snapshot_restore_preserves_actual_and_recomputes_control_ranges_for_new_memor
     assert_eq!(read_u16(&mem1, used(2) + 2), 1);
 
     let saved = b1.save_state().unwrap();
-    assert_eq!(saved.format, SNAPSHOT_FORMAT);
-    assert_eq!(saved.version, SNAPSHOT_VERSION);
+    assert_eq!(saved.queues.len(), 3);
+    assert_eq!(saved.device.format, SNAPSHOT_FORMAT);
+    assert_eq!(saved.device.version, SNAPSHOT_VERSION);
     let encoded = postcard::to_allocvec(&saved).unwrap();
-    let decoded: DeviceSnapshot = postcard::from_bytes(&encoded).unwrap();
+    let decoded: VirtioDeviceSnapshot = postcard::from_bytes(&encoded).unwrap();
 
     let mem2 = memory();
     let interrupt2 = Arc::new(Interrupt::default());
     let mut b2 = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
     b2.set_features(REPORTING).unwrap();
-    let restore_ctx = RestoreContext {
-        memory: Arc::clone(&mem2).into(),
-        interrupt: Arc::clone(&interrupt2) as Arc<dyn VirtioInterrupt>,
-        events: Arc::new(NoSources),
-        waker: Arc::new(|| {}),
-        sender: EventLoop::new().unwrap().sender(),
-        event_idx: false,
-        indirect: false,
-    };
-    b2.restore_state(decoded, restore_ctx).unwrap();
+    let restore_ctx = restore_context_for_balloon(
+        &mem2,
+        Arc::clone(&interrupt2),
+        &decoded.queues,
+        false,
+        false,
+    );
+    b2.restore_state(decoded.device, restore_ctx).unwrap();
 
     let mut actual_bytes = [0u8; 4];
     b2.read_config(4, &mut actual_bytes).unwrap();
@@ -944,28 +978,21 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
     let (b1, _) = activated(&mem);
     let valid = b1.save_state().unwrap();
 
-    let (mut snap, _) = postcard::take_from_bytes::<BalloonSnapshot>(&valid.payload).unwrap();
-    snap.queues[2].next_avail = snap.queues[2].next_used.wrapping_add(1);
-    let diverged = DeviceSnapshot {
-        payload: postcard::to_allocvec(&snap).unwrap(),
-        ..valid.clone()
-    };
-
     let bad_format = DeviceSnapshot {
         format: u32::from_le_bytes(*b"BAD!"),
-        ..valid.clone()
+        ..valid.device.clone()
     };
     let bad_version = DeviceSnapshot {
         version: SNAPSHOT_VERSION + 1,
-        ..valid.clone()
+        ..valid.device.clone()
     };
     let oversized = DeviceSnapshot {
         payload: vec![0; MAX_SNAPSHOT_PAYLOAD_LEN + 1],
-        ..valid.clone()
+        ..valid.device.clone()
     };
     let trailing = DeviceSnapshot {
-        payload: [valid.payload.clone(), vec![0x99]].concat(),
-        ..valid.clone()
+        payload: [valid.device.payload.clone(), vec![0x99]].concat(),
+        ..valid.device.clone()
     };
 
     for (bad, expected_reason) in [
@@ -973,19 +1000,16 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
         (bad_version, "unsupported balloon snapshot version"),
         (oversized, "oversized balloon snapshot payload"),
         (trailing, "trailing bytes in balloon snapshot"),
-        (diverged, "balloon snapshot queue indices diverge"),
     ] {
         let mut target = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
         target.set_features(REPORTING).unwrap();
-        let ctx = RestoreContext {
-            memory: Arc::clone(&mem).into(),
-            interrupt: Arc::new(Interrupt::default()),
-            events: Arc::new(NoSources),
-            waker: Arc::new(|| {}),
-            sender: EventLoop::new().unwrap().sender(),
-            event_idx: false,
-            indirect: false,
-        };
+        let ctx = restore_context_for_balloon(
+            &mem,
+            Arc::new(Interrupt::default()),
+            &valid.queues,
+            false,
+            false,
+        );
         assert_eq!(
             target.restore_state(bad, ctx),
             Err(DeviceError::NeedsReset(expected_reason))
@@ -995,20 +1019,42 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
         assert_eq!(target.control_count, 0);
     }
 
+    // Diverged queue indices rejected with zero side effects.
+    {
+        let mut diverged_queues = valid.queues.clone();
+        diverged_queues[2].next_avail = diverged_queues[2].next_used.wrapping_add(1);
+        let mut target = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
+        target.set_features(REPORTING).unwrap();
+        let ctx = restore_context_for_balloon(
+            &mem,
+            Arc::new(Interrupt::default()),
+            &diverged_queues,
+            false,
+            false,
+        );
+        assert_eq!(
+            target.restore_state(valid.device.clone(), ctx),
+            Err(DeviceError::NeedsReset(
+                "balloon snapshot queue indices diverge"
+            ))
+        );
+        assert!(target.context.is_none());
+        assert_eq!(target.actual, 0);
+        assert_eq!(target.control_count, 0);
+    }
+
     // Feature mismatch rejected with zero side effects.
     let mut target = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
     target.set_features(0).unwrap();
-    let ctx = RestoreContext {
-        memory: Arc::clone(&mem).into(),
-        interrupt: Arc::new(Interrupt::default()),
-        events: Arc::new(NoSources),
-        waker: Arc::new(|| {}),
-        sender: EventLoop::new().unwrap().sender(),
-        event_idx: false,
-        indirect: false,
-    };
+    let ctx = restore_context_for_balloon(
+        &mem,
+        Arc::new(Interrupt::default()),
+        &valid.queues,
+        false,
+        false,
+    );
     assert_eq!(
-        target.restore_state(valid.clone(), ctx),
+        target.restore_state(valid.device.clone(), ctx),
         Err(DeviceError::NeedsReset("balloon snapshot feature mismatch"))
     );
     assert!(target.context.is_none());
@@ -1020,17 +1066,15 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
     ] {
         let mut target = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
         target.set_features(REPORTING).unwrap();
-        let ctx = RestoreContext {
-            memory: Arc::clone(&mem).into(),
-            interrupt: Arc::new(Interrupt::default()),
-            events: Arc::new(NoSources),
-            waker: Arc::new(|| {}),
-            sender: EventLoop::new().unwrap().sender(),
+        let ctx = restore_context_for_balloon(
+            &mem,
+            Arc::new(Interrupt::default()),
+            &valid.queues,
             event_idx,
             indirect,
-        };
+        );
         assert_eq!(
-            target.restore_state(valid.clone(), ctx),
+            target.restore_state(valid.device.clone(), ctx),
             Err(DeviceError::NeedsReset(expected_reason))
         );
         assert!(target.context.is_none());
@@ -1042,17 +1086,15 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
     let (mut active, _) = activated(&mem);
     active.write_config(4, &77u32.to_le_bytes()).unwrap();
     let prev_control_count = active.control_count;
-    let ctx = RestoreContext {
-        memory: Arc::clone(&mem).into(),
-        interrupt: Arc::new(Interrupt::default()),
-        events: Arc::new(NoSources),
-        waker: Arc::new(|| {}),
-        sender: EventLoop::new().unwrap().sender(),
-        event_idx: false,
-        indirect: false,
-    };
+    let ctx = restore_context_for_balloon(
+        &mem,
+        Arc::new(Interrupt::default()),
+        &valid.queues,
+        false,
+        false,
+    );
     assert_eq!(
-        active.restore_state(valid, ctx),
+        active.restore_state(valid.device, ctx),
         Err(DeviceError::NeedsReset("balloon device is already active"))
     );
     assert!(active.context.is_some());
@@ -1078,19 +1120,14 @@ fn snapshot_round_trips_without_reporting_feature_and_unready_q2() {
     let mem2 = memory();
     let mut b2 = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
     b2.set_features(0).unwrap();
-    b2.restore_state(
-        saved,
-        RestoreContext {
-            memory: Arc::clone(&mem2).into(),
-            interrupt: Arc::new(Interrupt::default()),
-            events: Arc::new(NoSources),
-            waker: Arc::new(|| {}),
-            sender: EventLoop::new().unwrap().sender(),
-            event_idx: false,
-            indirect: false,
-        },
-    )
-    .unwrap();
+    let ctx = restore_context_for_balloon(
+        &mem2,
+        Arc::new(Interrupt::default()),
+        &saved.queues,
+        false,
+        false,
+    );
+    b2.restore_state(saved.device, ctx).unwrap();
 
     assert!(b2.context.is_some());
     let mut actual = [0u8; 4];

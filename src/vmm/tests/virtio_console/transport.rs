@@ -66,6 +66,10 @@ impl WorkerControl for FakeWorker {
     }
 
     fn cancel_prepare(&self) {}
+
+    fn pending_kicks(&self) -> Result<u32, crate::virtio::SnapshotError> {
+        Err(crate::virtio::SnapshotError::Unsupported)
+    }
 }
 
 /// Writes one 4-byte control register.

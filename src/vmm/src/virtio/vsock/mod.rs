@@ -9,10 +9,10 @@ mod connection;
 mod packet;
 mod source;
 
-use super::queue::{Completion, QueueSnapshot, VirtQueues};
+use super::queue::{Completion, QueueSnapshot};
 use crate::virtio::{
     ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
-    RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice,
+    RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice, VirtioDeviceSnapshot,
 };
 use backend::{Backend, FIRST_HOST_PORT, MAX_CONNECTIONS, MAX_PENDING, Mappings, ResetKey};
 use buffer::Buffer;
@@ -77,15 +77,14 @@ struct Active {
     resets: VecDeque<ResetKey>,
 }
 
-/// The queue cursors and flow identities of one activated device. Host sockets
-/// are never saved: a restored backend starts empty and resets every flow in
-/// `resets` before it accepts new work.
+/// The flow identities of one activated device. Host sockets are never saved:
+/// a restored backend starts empty and resets every flow in `resets` before it
+/// accepts new work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct VsockSnapshot {
     cid: u64,
     /// The host port the next accepted host connection allocates.
     ports_start: u32,
-    queues: [QueueSnapshot; 3],
     /// Deduplicated identities: live flows, queued RSTs and the reset backlog.
     resets: Vec<ResetKey>,
 }
@@ -261,7 +260,7 @@ impl VirtioDevice for Vsock {
     /// taken, plus every flow a restored backend must reset. Guest TX packets
     /// waiting for host capacity refuse the save, as does unconsumed teardown
     /// or reuse of a port where a synthetic reset could hit a replacement.
-    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
         let Some(active) = self.active.as_ref() else {
             return Err(SnapshotError::InvalidState("vsock device is not active"));
         };
@@ -283,18 +282,21 @@ impl VirtioDevice for Vsock {
             return Err(SnapshotError::InvalidState("vsock queue count mismatch"));
         };
         active.check_snapshot_tx(states[TX], &resets)?;
+        let queues = states.into_iter().map(QueueSnapshot::from).collect();
         let snap = VsockSnapshot {
             cid: self.cid,
             ports_start: active.backend.ports_start(),
-            queues: states.map(QueueSnapshot::from),
             resets,
         };
         let payload = postcard::to_allocvec(&snap)
             .map_err(|_| SnapshotError::InvalidState("encoding vsock snapshot failed"))?;
-        Ok(DeviceSnapshot {
-            format: SNAPSHOT_FORMAT,
-            version: SNAPSHOT_VERSION,
-            payload,
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: SNAPSHOT_FORMAT,
+                version: SNAPSHOT_VERSION,
+                payload,
+            },
         })
     }
 
@@ -343,39 +345,26 @@ impl VirtioDevice for Vsock {
                 "vsock snapshot reset identities exceed the bound",
             ));
         }
-        if snap.queues.iter().any(|queue| !queue.ready) {
-            return Err(DeviceError::NeedsReset("vsock snapshot queue is not ready"));
+        if ctx.queues.len() != 3 {
+            return Err(DeviceError::NeedsReset("vsock queue count mismatch"));
         }
-        if snap
-            .queues
-            .iter()
-            .any(|queue| queue.next_avail != queue.next_used)
-        {
-            return Err(DeviceError::NeedsReset(
-                "vsock snapshot queue indices diverge",
-            ));
-        }
-        let states = snap.queues.map(QueueState::from);
-        let queues = VirtQueues::restore(
-            &states,
-            SPEC.queue_max,
-            ctx.event_idx,
-            ctx.indirect,
-            ctx.memory.clone(),
-        )
-        .map_err(|err| match err {
-            SnapshotError::Memory => DeviceError::NeedsReset("vsock queue memory"),
-            SnapshotError::InvalidState(reason) => DeviceError::NeedsReset(reason),
-            SnapshotError::Device(device_err) => device_err,
-            SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
-                DeviceError::NeedsReset("vsock queue restore")
+        for index in 0..3 {
+            if !ctx.queues.is_ready(index) || ctx.queues.max_size(index) != Some(256) {
+                return Err(DeviceError::NeedsReset("vsock snapshot queue is not ready"));
             }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            SnapshotError::Refused(_) => DeviceError::NeedsReset("vsock queue restore"),
-        })?;
+            let queue_state = ctx
+                .queues
+                .state(index)
+                .ok_or(DeviceError::NeedsReset("vsock queue count mismatch"))?;
+            if queue_state.next_avail != queue_state.next_used {
+                return Err(DeviceError::NeedsReset(
+                    "vsock snapshot queue indices diverge",
+                ));
+            }
+        }
         let mut backend = Backend::new(self.cid, self.mappings.clone(), ctx.events.clone())?;
         backend.set_ports_start(snap.ports_start);
-        self.attach(backend, ctx.into_activation(queues), snap.resets.into())
+        self.attach(backend, ctx.into_activation(), snap.resets.into())
     }
 
     fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError> {
