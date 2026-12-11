@@ -675,12 +675,14 @@ export const gcpApiProvider =
               // against the same database (40 connections per Api+worker
               // pair) and exhaust small Cloud SQL tiers on boot; force the
               // floor off rather than trusting every stage to unset
-              // DB_POOL_MIN for this service.
+              // DB_POOL_MIN for this service. The aggressive warmup, which
+              // would hold the worker's whole ceiling, goes with it.
               values: {
                 ...request.environment,
                 CLOUD_APP_PROCESS_ROLE: 'worker',
                 RUN_MIGRATIONS: 'false',
                 DB_POOL_MIN: '0',
+                DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false',
               },
               addresses,
             }),

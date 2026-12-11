@@ -577,6 +577,22 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 	return execution, nil
 }
 
+// AttachLive reuses an execution whose output broadcaster is already live.
+// The boolean is false when the caller must resolve the box and use Attach.
+func (m *ExecManager) AttachLive(id, boxID string) (*ManagedExec, bool, error) {
+	execution, err := m.GetForBox(id, boxID)
+	if errors.Is(err, ErrExecNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if execution.recovered || execution.isDone() {
+		return nil, false, nil
+	}
+	return execution, true, nil
+}
+
 // Attach lazily acquires output for an adopted execution. Repeated WebSocket
 // connections share its existing broadcaster rather than claiming a second reader.
 func (m *ExecManager) Attach(ctx context.Context, bx *boxlite.Box, id, boxID string) (*ManagedExec, error) {

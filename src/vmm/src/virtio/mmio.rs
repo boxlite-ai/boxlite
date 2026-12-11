@@ -370,6 +370,11 @@ impl MmioTransport {
                 Some(saved.device),
             )
         } else {
+            if self.device_requires_activation()? {
+                return Err(SnapshotError::InvalidState(
+                    "inactive device requires activation to snapshot",
+                ));
+            }
             (TransportQueues::Config(self.queues.clone()), 0, None)
         };
         Ok(MmioTransportState {
@@ -401,6 +406,11 @@ impl MmioTransport {
         let restored_queues = self.validate_restore(&state)?;
 
         if !state.active {
+            if self.device_requires_activation()? {
+                return Err(SnapshotError::InvalidState(
+                    "inactive snapshot of a device that requires activation",
+                ));
+            }
             if state.features_ok {
                 let negotiated = state.driver_features & self.spec.features & !VIRTIO_F_VERSION_1;
                 self.device
@@ -702,6 +712,15 @@ impl MmioTransport {
         self.worker.cancel_prepare();
         self.best_effort_device_reset();
         self.interrupt.rollback_state(prev_interrupt, prev_pristine);
+    }
+
+    /// Whether the device must be active for the transport to save or
+    /// restore it.
+    fn device_requires_activation(&self) -> std::result::Result<bool, SnapshotError> {
+        self.device
+            .lock()
+            .map(|guard| guard.snapshot_requires_activation())
+            .map_err(|_| SnapshotError::InvalidState("virtio device lock is poisoned"))
     }
 
     /// The offered features: the device's own, plus the transport-owned
@@ -1176,7 +1195,8 @@ impl MmioTransport {
 
 const MMIO_SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VMMI");
 const MMIO_SNAPSHOT_VERSION: u32 = 1;
-const MAX_MMIO_SNAPSHOT_PAYLOAD_LEN: usize = 4096;
+/// The transport's own envelope allowance; a device's bound is added to it.
+pub(crate) const MAX_MMIO_SNAPSHOT_PAYLOAD_LEN: usize = 4096;
 
 fn snapshot_error_to_vmm(err: SnapshotError) -> Error {
     let kind = match err {
@@ -1286,7 +1306,13 @@ impl BusDevice for MmioTransport {
                 "unsupported virtio-mmio snapshot version",
             )));
         }
-        if state.payload.len() > MAX_MMIO_SNAPSHOT_PAYLOAD_LEN {
+        let allowance = MAX_MMIO_SNAPSHOT_PAYLOAD_LEN.saturating_add(
+            self.device
+                .lock()
+                .map_err(|_| Error::Snapshot(io::Error::other("virtio device lock is poisoned")))?
+                .max_snapshot_payload_bytes(),
+        );
+        if state.payload.len() > allowance {
             return Err(Error::Snapshot(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "oversized virtio-mmio snapshot payload",

@@ -71,6 +71,7 @@ struct DeviceState {
     reads: Vec<(u64, usize)>,
     writes: Vec<(u64, Vec<u8>)>,
     set_features_calls: usize,
+    requires_activation: bool,
     log_set_features: bool,
     activation: Option<ActivationContext>,
     events: Vec<DeviceEvent>,
@@ -216,6 +217,10 @@ impl VirtioDevice for TransportDevice {
         state.activation = Some(ctx.into_activation());
         Ok(())
     }
+
+    fn snapshot_requires_activation(&self) -> bool {
+        self.state.lock().unwrap().requires_activation
+    }
 }
 
 struct Registrar;
@@ -295,7 +300,7 @@ impl WorkerControl for RecordingWorker {
     }
 
     fn pending_kicks(&self) -> Result<u32, SnapshotError> {
-        if let Some(error) = *self.pending_kicks_error.lock().unwrap() {
+        if let Some(error) = self.pending_kicks_error.lock().unwrap().clone() {
             return Err(error);
         }
         Ok(self.pending.load(Ordering::SeqCst))
@@ -1183,6 +1188,39 @@ fn inactive_transport_snapshot_roundtrips_negotiating_features_ok_and_failed_sta
 }
 
 #[test]
+fn transport_refuses_to_save_or_restore_an_inactive_device_that_requires_activation() {
+    // A filesystem holds open handles only once active; an inactive record
+    // could not carry them, so the transport refuses instead of writing a
+    // snapshot that silently drops the session.
+    let mut src = make(spec(0b111));
+    src.state.lock().unwrap().requires_activation = true;
+    src.negotiate_with(VERSION_1 | 0b101);
+    assert!(matches!(
+        src.transport.save_state(),
+        Err(SnapshotError::InvalidState(
+            "inactive device requires activation to snapshot"
+        ))
+    ));
+
+    // The same device refuses an inactive record saved by another build.
+    let mut other = make(spec(0b111));
+    other.negotiate_with(VERSION_1 | 0b101);
+    let saved = postcard_roundtrip(&other.transport.save_state().unwrap());
+    assert!(!saved.active);
+    let mut dst = make(spec(0b111));
+    dst.state.lock().unwrap().requires_activation = true;
+    dst.state.lock().unwrap().log_set_features = true;
+    assert!(matches!(
+        dst.transport.restore_state(saved),
+        Err(SnapshotError::InvalidState(
+            "inactive snapshot of a device that requires activation"
+        ))
+    ));
+    assert_eq!(dst.status(), 0);
+    assert!(dst.log.lock().unwrap().is_empty());
+}
+
+#[test]
 fn active_transport_snapshot_roundtrips_and_enforces_lifecycle_order() {
     let saved = active_state_with_features(0b111);
     assert!(saved.active);
@@ -1544,9 +1582,17 @@ fn active_restore_panic_rolls_back_worker_and_interrupts() {
         ["prepare", "restore_state", "cancel"]
     );
     assert_eq!(dst.interrupt.save_state(), MmioInterruptState::default());
+    assert!(dst.interrupt.is_pristine());
     assert_eq!(dst.status(), 0);
-    assert!(!dst.transport.save_state().unwrap().active);
-    assert!(!dst.transport.save_state().unwrap().features_ok);
+    assert!(!dst.transport.active);
+    assert!(!dst.transport.features_ok);
+    assert!(dst.transport.pristine);
+    assert_eq!(
+        dst.transport.save_state(),
+        Err(SnapshotError::InvalidState(
+            "virtio device lock is poisoned"
+        ))
+    );
 }
 
 #[test]

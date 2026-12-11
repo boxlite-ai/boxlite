@@ -2,7 +2,8 @@
 // Copyright (c) 2026 BoxLite AI
 
 import { config as loadDotenv } from 'dotenv'
-import { readFileSync, statSync } from 'node:fs'
+import { readWorkspaceVersion as readCargoWorkspaceVersion } from 'mdeploy/runner-binary'
+import { statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -233,21 +234,7 @@ function findRepositoryRoot(moduleDirectory: any) {
 }
 
 export function readWorkspaceVersion({ moduleDirectory = DEFAULT_MODULE_DIRECTORY } = {}) {
-  const repositoryRoot = findRepositoryRoot(moduleDirectory)
-  const cargoTomlPath = join(repositoryRoot, 'Cargo.toml')
-  let cargoToml
-  try {
-    cargoToml = readFileSync(cargoTomlPath, 'utf8')
-  } catch (cause) {
-    throw new Error(`could not read workspace release version from '${cargoTomlPath}'`, { cause })
-  }
-  const version = cargoToml.match(/^version\s*=\s*"(.+?)"/m)?.[1]
-  if (!version) {
-    throw new Error(
-      `could not parse release version from '${cargoTomlPath}' (expected a top-level \`version = "X.Y.Z"\`)`,
-    )
-  }
-  return version
+  return readCargoWorkspaceVersion({ from: findRepositoryRoot(moduleDirectory) })
 }
 
 function requireHostname(name: any, value: any) {

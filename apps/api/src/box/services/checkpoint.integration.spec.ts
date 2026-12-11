@@ -73,7 +73,12 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   const runnerSelection = { getRandomAvailableRunner: jest.fn() }
   const archiveStore = { remove: jest.fn() }
   let settings: { archivePrefix?: string; maxPerOrganization: number; enabled?: boolean; memoryEnabled?: boolean }
-  const cache = { invalidate: jest.fn() }
+  const cache = {
+    invalidate: jest.fn(),
+    invalidateAndWait: jest.fn().mockResolvedValue(undefined),
+    invalidateOrgId: jest.fn(),
+    invalidateAuthToken: jest.fn(),
+  }
   const jobNotifications: { visible: boolean; boxUnlocked: boolean }[] = []
   const uploadNotifications = { lpush: jest.fn() }
 
@@ -1091,7 +1096,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         })
       }),
     ).toBe(true)
-    expect(destroy.run).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), expect.anything())
+    expect(destroy.run).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), expect.anything(), false)
   })
 
   it('retains cancelled checkpoint targets until native destruction is confirmed', async () => {

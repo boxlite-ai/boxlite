@@ -82,9 +82,10 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
       CLOUD_APP_PROCESS_ROLE: 'api',
       CLOUD_APP_SOURCE_BUCKET: 'source-bucket',
       RUN_MIGRATIONS: 'true',
-      // What a stage would set for the API's warm floor; the worker must
-      // override it, not inherit it.
+      // What a stage would set for the API's warm floor and aggressive warmup;
+      // the worker must override both, not inherit them.
       DB_POOL_MIN: '20',
+      DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true',
     },
     secrets: { NEON_API_KEY: out('projects/cloud-test/secrets/neon/versions/1') },
     capabilities: [{ kind: 'manage-app-source', storage }],
@@ -107,6 +108,7 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
   assert.equal(env.CLOUD_APP_PROCESS_ROLE.value, 'worker')
   assert.equal(env.RUN_MIGRATIONS.value, 'false')
   assert.equal(env.DB_POOL_MIN.value, '0')
+  assert.equal(env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED.value, 'false')
   assert.equal(env.NEON_API_KEY.value, undefined)
   assert.deepEqual(env.NEON_API_KEY.valueSource.secretKeyRef, { secret: 'neon', version: '1' })
   const grant = created.get('ApiCapability0')!
@@ -125,7 +127,9 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
       enforceOnKey: 'IP',
       rateLimitThreshold: { count: 120, intervalSec: 60 },
     })
-    const pattern = /^request\.path\.urlDecode\(\)\.lower\(\)\.matches\('([^']+)'\)$/.exec(throttle.match.expr.expression)
+    const pattern = /^request\.path\.urlDecode\(\)\.lower\(\)\.matches\('([^']+)'\)$/.exec(
+      throttle.match.expr.expression,
+    )
     assert.ok(pattern)
     const match = new RegExp(pattern[1])
     for (const [path, limited] of [

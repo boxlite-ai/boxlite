@@ -64,7 +64,12 @@ function optionalCount(value: string | undefined, name: string, minimum: number)
   return parsed
 }
 
-function databasePool(): { max: number; min: number; idleTimeoutMillis: number } {
+function databasePool(): {
+  max: number
+  min: number
+  idleTimeoutMillis: number
+  warmup: { enabled: boolean }
+} {
   const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
   // The floor stays 0 unless a deployment opts in: stages on small tiers
   // (a 25-50 connection default) cannot afford an accidental 20-connection
@@ -80,12 +85,18 @@ function databasePool(): { max: number; min: number; idleTimeoutMillis: number }
   if (idleTimeoutMillis > 2_147_483_647) {
     throw new Error('DB_POOL_IDLE_TIMEOUT_MS exceeds the Node.js timer limit')
   }
+  const enabled = process.env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED !== 'false'
   return {
     max: effectiveMax,
-    min: Math.min(min, effectiveMax),
+    // pg-pool evicts an idle client only while the pool holds more than the
+    // floor, so a floor at the ceiling is what keeps every connection open.
+    min: enabled ? effectiveMax : Math.min(min, effectiveMax),
     idleTimeoutMillis,
+    warmup: { enabled },
   }
 }
+
+export type DatabasePoolSettings = ReturnType<typeof databasePool>
 
 function organizationInvitationTtlSeconds(): number {
   const name = 'ORGANIZATION_INVITATION_TTL_SECONDS'
@@ -886,6 +897,17 @@ const configuration = {
   billing: {
     apiKey: process.env.BILLING_API_KEY,
   },
+  boxCreationQuota: {
+    redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED !== 'false',
+  },
+  boxCreationSpeculativeCreate: {
+    enabled: process.env.BOX_CREATION_SPECULATIVE_CREATE_ENABLED !== 'false',
+    inflightLimit: requiredCount(
+      process.env.BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT,
+      100,
+      'BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT',
+    ),
+  },
   organizationBoxDefaultLimitedNetworkEgress: process.env.ORGANIZATION_BOX_DEFAULT_LIMITED_NETWORK_EGRESS === 'true',
   pylonAppId: process.env.PYLON_APP_ID,
   billingApiUrl: billingApiUrlConfig(),
@@ -1020,7 +1042,7 @@ const configuration = {
   requirePaymentMethod: process.env.REQUIRE_PAYMENT_METHOD === 'true',
   apiKey: {
     prefix: process.env.API_KEY_PREFIX || 'blk',
-    validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10', 10),
+    validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10800', 10),
     userCacheTtlSeconds: parseInt(process.env.API_KEY_USER_CACHE_TTL_SECONDS || '60', 10),
   },
   runnerAuthCache: {
@@ -1028,6 +1050,9 @@ const configuration = {
   },
   apiModuleCache: {
     enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
+  },
+  runnerDirectCreate: {
+    enabled: process.env.RUNNER_DIRECT_CREATE_ENABLED !== 'false',
   },
   runnerHealthTimeout: parseInt(process.env.RUNNER_HEALTH_TIMEOUT_SECONDS || '3', 10),
   warmPool: {

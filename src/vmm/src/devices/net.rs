@@ -2,12 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A modern virtio-net queue pair over gvproxy's QEMU Unix stream.
+//!
+//! Snapshots record the queue cursors with the prefetched RX chains as never
+//! taken, plus the MAC. Host I/O stays with the source: a frame still being
+//! written refuses the save, and a restored device reconnects to its own
+//! gvproxy and re-prefetches RX from the restored rings.
 
 use crate::virtio::{
-    ActivationContext, DeviceError, DeviceEvent, DeviceSpec, EventSource, FeatureError,
-    SnapshotSupport, SourceId, VirtioDevice, queue::Completion,
+    ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, EventSource,
+    FeatureError, RestoreContext, SnapshotError, SnapshotSupport, SourceId, VirtioDevice,
+    VirtioDeviceSnapshot,
+    queue::{Completion, QueueSnapshot},
 };
 use mio::{Interest, Registry, Token, event::Source};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
@@ -25,14 +33,24 @@ const QUEUE_SIZE: u16 = 256;
 const HEADER_LEN: usize = 12; // Modern virtio_net_hdr, including num_buffers.
 const MAX_FRAME_LEN: usize = 65_549; // gvproxy's IPv4 ceiling plus Ethernet header.
 const IO_BUDGET: usize = 256;
+const SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VNET");
+const SNAPSHOT_VERSION: u32 = 1;
+const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 128;
 const SPEC: DeviceSpec = DeviceSpec {
     device_id: 1,
     name: "net",
     features: FEATURES,
     config_len: 6,
     queue_max: &[QUEUE_SIZE, QUEUE_SIZE],
-    snapshot: SnapshotSupport::Unsupported,
+    snapshot: SnapshotSupport::Stopped,
 };
+
+/// The MAC of one activated device. The gvproxy stream, a frame in flight
+/// and a partially read frame are host I/O and never saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct NetSnapshot {
+    mac: [u8; 6],
+}
 
 pub(crate) struct Net {
     socket_path: PathBuf,
@@ -49,6 +67,39 @@ impl Net {
             active: None,
             failed: false,
         }
+    }
+
+    fn queues_valid(ctx: &ActivationContext) -> bool {
+        ctx.queues.len() == 2
+            && (0..2).all(|index| {
+                ctx.queues.is_ready(index) && ctx.queues.max_size(index) == Some(QUEUE_SIZE)
+            })
+    }
+
+    /// Connects to gvproxy and takes the queues. `prefetch` collects the RX
+    /// buffers the driver already posted, as the first readiness event would.
+    fn attach(&mut self, ctx: ActivationContext, prefetch: bool) -> Result<(), DeviceError> {
+        self.failed = true;
+        let stream: UnixStream = mio::net::UnixStream::connect(&self.socket_path)
+            .map_err(|e| fault("connect gvproxy", e))?
+            .into();
+        let connecting = stream.peer_addr().is_err();
+        let source_id = register(&stream, &ctx)?;
+        let mut active = Active {
+            ctx,
+            stream,
+            source_id,
+            connecting,
+            pending: [VecDeque::new(), VecDeque::new()],
+            tx: None,
+            rx: RxBuffer::default(),
+        };
+        if prefetch && !connecting {
+            active.collect(RX)?;
+        }
+        self.active = Some(active);
+        self.failed = false;
+        Ok(())
     }
 }
 
@@ -76,36 +127,98 @@ impl VirtioDevice for Net {
     }
 
     fn activate(&mut self, ctx: ActivationContext) -> Result<(), DeviceError> {
-        if self.failed
-            || self.active.is_some()
-            || ctx.queues.len() != 2
-            || (0..2).any(|i| !ctx.queues.is_ready(i) || ctx.queues.max_size(i) != Some(QUEUE_SIZE))
-        {
+        if self.failed || self.active.is_some() || !Self::queues_valid(&ctx) {
             return Err(fault("activate", "invalid state or RX/TX queues"));
         }
-        self.failed = true;
-        let stream: UnixStream = mio::net::UnixStream::connect(&self.socket_path)
-            .map_err(|e| fault("connect gvproxy", e))?
-            .into();
-        let connecting = stream.peer_addr().is_err();
-        let source_id = register(&stream, &ctx)?;
-        self.active = Some(Active {
-            ctx,
-            stream,
-            source_id,
-            connecting,
-            pending: [VecDeque::new(), VecDeque::new()],
-            tx: None,
-            rx: RxBuffer::default(),
-        });
-        self.failed = false;
-        Ok(())
+        self.attach(ctx, false)
     }
 
     fn reset(&mut self) -> Result<(), DeviceError> {
         self.active = None;
         self.failed = false;
         Ok(())
+    }
+
+    /// Saves the queue cursors with the prefetched RX chains recorded as never
+    /// taken, and the MAC. RX chains are only taken as deferred and completed
+    /// in take order, so the pending heads are the consumed tail. A TX frame
+    /// still in flight is host I/O, so it refuses the save; a partially read
+    /// frame stays with the source.
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
+        if self.failed {
+            return Err(SnapshotError::InvalidState("net device failed"));
+        }
+        let Some(active) = self.active.as_ref() else {
+            return Err(SnapshotError::InvalidState("net device is not active"));
+        };
+        if active.tx.is_some() || !active.pending[TX].is_empty() {
+            return Err(SnapshotError::InvalidState("net TX frame is in flight"));
+        }
+        let heads: Vec<u16> = active.pending[RX].iter().map(|chain| chain.head).collect();
+        let states = active.ctx.queues.save_rewound(RX, &heads)?;
+        if states.len() != 2 {
+            return Err(SnapshotError::InvalidState("net queue count mismatch"));
+        }
+        let queues = states.into_iter().map(QueueSnapshot::from).collect();
+        let snap = NetSnapshot { mac: self.mac };
+        let payload = postcard::to_allocvec(&snap)
+            .map_err(|_| SnapshotError::InvalidState("encoding net snapshot failed"))?;
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: SNAPSHOT_FORMAT,
+                version: SNAPSHOT_VERSION,
+                payload,
+            },
+        })
+    }
+
+    /// Reconnects to the configured gvproxy path over the restored rings and
+    /// re-prefetches the RX chains the source had taken.
+    fn restore_state(
+        &mut self,
+        state: DeviceSnapshot,
+        ctx: RestoreContext,
+    ) -> Result<(), DeviceError> {
+        if self.failed || self.active.is_some() {
+            return Err(DeviceError::NeedsReset("net device is already active"));
+        }
+        // Like a failed activation, any refusal leaves the device unusable
+        // until reset; `attach` clears the flag once the device is connected.
+        self.failed = true;
+        if state.format != SNAPSHOT_FORMAT {
+            return Err(DeviceError::NeedsReset("invalid net snapshot format"));
+        }
+        if state.version != SNAPSHOT_VERSION {
+            return Err(DeviceError::NeedsReset("unsupported net snapshot version"));
+        }
+        if state.payload.len() > MAX_SNAPSHOT_PAYLOAD_LEN {
+            return Err(DeviceError::NeedsReset("oversized net snapshot payload"));
+        }
+        let (snap, trailing) = postcard::take_from_bytes::<NetSnapshot>(&state.payload)
+            .map_err(|_| DeviceError::NeedsReset("invalid net snapshot payload"))?;
+        if !trailing.is_empty() {
+            return Err(DeviceError::NeedsReset("trailing bytes in net snapshot"));
+        }
+        if snap.mac != self.mac {
+            return Err(DeviceError::NeedsReset("net snapshot MAC mismatch"));
+        }
+        if (0..2).any(|i| {
+            ctx.queues
+                .state(i)
+                .is_none_or(|q| q.next_avail != q.next_used)
+        }) {
+            return Err(DeviceError::NeedsReset(
+                "net snapshot queue indices diverge",
+            ));
+        }
+        let ctx = ctx.into_activation();
+        if !Self::queues_valid(&ctx) {
+            return Err(DeviceError::NeedsReset(
+                "net snapshot RX/TX queue is not ready",
+            ));
+        }
+        self.attach(ctx, true)
     }
 
     fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError> {

@@ -26,7 +26,7 @@ use vm_memory::{Bytes, GuestAddress};
 
 mod deferred;
 mod scheduling;
-
+mod snapshot;
 const SIZE: u16 = 8;
 static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -805,6 +805,9 @@ impl TransportHarness {
     fn new(mappings: Vec<PortMapping>) -> Self {
         let memory =
             Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x200000)]).unwrap());
+        Self::with_memory(mappings, memory)
+    }
+    fn with_memory(mappings: Vec<PortMapping>, memory: Arc<GuestMemoryMmap>) -> Self {
         let events = EventLoop::new().unwrap();
         let (signal, irq) = std::sync::mpsc::channel();
         let line = crate::irq::IrqLine::new(Arc::new(IrqSignal(signal)), 5);
@@ -1146,8 +1149,10 @@ fn activation_requires_three_ready_queues_and_preserves_the_active_backend() {
 }
 
 #[test]
-fn quiesce_succeeds_while_snapshots_stay_unsupported_and_event_buffers_remain_available() {
-    use crate::virtio::{DeviceSnapshot, RestoreContext, SnapshotError, queue::VirtQueues};
+fn quiesce_keeps_event_buffers_and_a_bad_envelope_cannot_restore() {
+    use crate::virtio::{
+        DeviceSnapshot, RestoreContext, SnapshotError, SnapshotSupport, queue::VirtQueues,
+    };
     let mut h = Harness::new(vec![]);
     let mut event = Driver::new(2);
     event.submit(&h.memory, &[], true, 4);
@@ -1166,9 +1171,12 @@ fn quiesce_succeeds_while_snapshots_stay_unsupported_and_event_buffers_remain_av
         if !active {
             h.device.reset().unwrap();
         }
-        assert_eq!(h.device.spec().snapshot, SnapshotSupport::Unsupported);
-        assert_eq!(h.device.save_state(), Err(SnapshotError::Unsupported));
+        assert_eq!(h.device.spec().snapshot, SnapshotSupport::Stopped);
         assert_eq!(h.device.quiesce(), Ok(()));
+        assert_eq!(
+            h.device.save_state().err(),
+            (!active).then_some(SnapshotError::InvalidState("vsock device is not active"))
+        );
         assert_eq!(
             h.device.restore_state(
                 DeviceSnapshot {
@@ -1196,7 +1204,11 @@ fn quiesce_succeeds_while_snapshots_stay_unsupported_and_event_buffers_remain_av
                     sender: EventLoop::new().unwrap().sender(),
                 },
             ),
-            Err(DeviceError::Unsupported("restore_state"))
+            Err(DeviceError::NeedsReset(if active {
+                "vsock device is already active"
+            } else {
+                "invalid vsock snapshot format"
+            }))
         );
     }
 }

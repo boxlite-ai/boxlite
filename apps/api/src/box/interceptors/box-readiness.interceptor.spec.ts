@@ -23,6 +23,7 @@ import { BoxStateWaiterService } from '../services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../services/checkpoint-recover.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxReadinessInterceptor } from './box-readiness.interceptor'
@@ -40,7 +41,13 @@ describe('Cloud readiness metrics at actual REST routes', () => {
   let dispose: () => void
   let allow: boolean
   let arrivals: string[]
-  let boxService: { create: jest.Mock; findOneByIdOrName: jest.Mock; start: jest.Mock; toBoxDto: jest.Mock }
+  let boxService: {
+    create: jest.Mock
+    findOneByIdOrName: jest.Mock
+    start: jest.Mock
+    toBoxDto: jest.Mock
+    assertCommerciallyAdmitted: BoxService['assertCommerciallyAdmitted']
+  }
   let waiter: { waitForStarted: jest.Mock }
 
   beforeEach(async () => {
@@ -59,6 +66,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         .mockResolvedValue({ ...started, state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
       start: jest.fn().mockResolvedValue({ ...started, state: BoxState.STARTING }),
       toBoxDto: jest.fn(async (box) => box),
+      assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
     }
     waiter = { waitForStarted: jest.fn().mockResolvedValue(started) }
     const module = await Test.createTestingModule({
@@ -221,6 +229,23 @@ describe('Cloud readiness metrics at actual REST routes', () => {
           .map((event) => event['event.outcome']),
       ).toEqual(['requested', 'success'])
     }
+  })
+
+  it('refuses an in-progress start that has not cleared admission without waiting', async () => {
+    boxService.findOneByIdOrName.mockResolvedValue({
+      ...started,
+      state: BoxState.STARTING,
+      creationAdmission: BoxCreationAdmission.PENDING,
+    })
+    expect((await post('/api/v1/boxes/box-1/start')).status).toBe(409)
+    expect(waiter.waitForStarted).not.toHaveBeenCalled()
+    expect(boxService.start).not.toHaveBeenCalled()
+    expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'exception'])
+    expect(observed[1]).toMatchObject({
+      'event.name': 'cloud.box.start',
+      'operation.result': 'user_error',
+      'box.id': started.id,
+    })
   })
 
   it.each([

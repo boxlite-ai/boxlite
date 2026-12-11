@@ -28,6 +28,7 @@ use super::super::filesystem::{
     ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::state::{FileHandle, MAX_HANDLE_BYTES, NodeLocation};
 
 use caps::{CapSet, Capability};
 
@@ -157,6 +158,97 @@ fn statx(file: &File) -> io::Result<(libc::stat64, u64)> {
     Ok((st, stx.stx_mnt_id))
 }
 
+/// Where this process sees the `O_PATH` descriptor `file`, as `readlink` on
+/// its proc entry reports it.
+fn fd_path(proc_self_fd: &File, file: &File) -> io::Result<Vec<u8>> {
+    let name = PassthroughFs::proc_name(file)?;
+    let mut path = vec![0_u8; libc::PATH_MAX as usize];
+    // SAFETY: name is NUL-terminated and the buffer is writable for its whole
+    // length; readlinkat writes no more than that and appends no NUL.
+    let length = unsafe {
+        libc::readlinkat(
+            proc_self_fd.as_raw_fd(),
+            name.as_ptr(),
+            path.as_mut_ptr().cast(),
+            path.len(),
+        )
+    };
+    if length < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let length = length as usize;
+    if length >= path.len() {
+        return Err(errno(libc::ENAMETOOLONG));
+    }
+    path.truncate(length);
+    Ok(path)
+}
+
+/// The components of `path` below `prefix`, or `None` when `path` lies elsewhere.
+/// Both are absolute, resolved paths. An equal path yields no components.
+fn path_beneath(prefix: &[u8], path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if path == prefix {
+        return Some(Vec::new());
+    }
+    let root = prefix.strip_suffix(b"/").unwrap_or(prefix);
+    let rest = path.strip_prefix(root)?.strip_prefix(b"/")?;
+    (!rest.is_empty()).then(|| {
+        rest.split(|byte| *byte == b'/')
+            .map(<[u8]>::to_vec)
+            .collect()
+    })
+}
+
+/// The file handle of the `O_PATH` descriptor `file`, or `None` on a file
+/// system that does not provide one. Every other failure is reported.
+pub(crate) fn file_handle(file: &File) -> io::Result<Option<FileHandle>> {
+    // Keeping the kernel header and payload in one `repr(C)` struct gives the
+    // header its native alignment instead of casting from a byte array.
+    #[repr(C)]
+    struct FileHandleBuffer {
+        header: libc::file_handle,
+        bytes: [u8; MAX_HANDLE_BYTES],
+    }
+    const _: () =
+        assert!(mem::size_of::<libc::file_handle>() == mem::offset_of!(FileHandleBuffer, bytes));
+    let mut buffer = FileHandleBuffer {
+        header: libc::file_handle {
+            handle_bytes: MAX_HANDLE_BYTES as libc::c_uint,
+            handle_type: 0,
+            f_handle: [],
+        },
+        bytes: [0_u8; MAX_HANDLE_BYTES],
+    };
+    let mut mount_id: libc::c_int = 0;
+    // SAFETY: the empty path addresses the owned descriptor. The pointer to the
+    // whole buffer allows the kernel to write both the header and its trailing bytes.
+    let result = unsafe {
+        libc::name_to_handle_at(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            (&raw mut buffer).cast::<libc::file_handle>(),
+            &mut mount_id,
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    match cvt(result) {
+        Ok(()) => {}
+        // EOPNOTSUPP and ENOSYS: the file system does not export file handles.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    let len = buffer.header.handle_bytes as usize;
+    if len > MAX_HANDLE_BYTES {
+        return Err(errno(libc::EIO));
+    }
+    Ok(Some(FileHandle {
+        handle_type: buffer.header.handle_type,
+        handle: buffer.bytes[..len].to_vec(),
+    }))
+}
+
 #[derive(Clone, PartialOrd, Ord, PartialEq, Eq)]
 pub(crate) struct InodeAltKey {
     ino: u64,
@@ -172,6 +264,30 @@ impl InodeAltKey {
             mnt_id,
         }
     }
+
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        let (attr, mount) = statx(file)?;
+        Ok(Self::new(&attr, mount))
+    }
+
+    /// The identity as a snapshot records it: `(dev, ino, mnt_id)`.
+    pub(crate) fn parts(&self) -> (u64, u64, u64) {
+        (self.dev, self.ino, self.mnt_id)
+    }
+
+    /// The identity a snapshot recorded as `(dev, ino, mnt_id)`.
+    pub(crate) fn from_parts((dev, ino, mnt_id): (u64, u64, u64)) -> Self {
+        Self { ino, dev, mnt_id }
+    }
+}
+
+/// One backend inode as a snapshot lists it.
+pub(crate) struct ExportedInode {
+    pub(crate) location: NodeLocation,
+    /// `(dev, ino, mnt_id)` of the host file.
+    pub(crate) key: (u64, u64, u64),
+    /// The file handle, when the file system provides one.
+    pub(crate) handle: io::Result<Option<FileHandle>>,
 }
 
 struct InodeData {
@@ -308,14 +424,7 @@ fn checked_range(offset: u64, size: u32) -> io::Result<()> {
 
 impl PassthroughFs {
     pub(crate) fn new(root: PathBuf) -> io::Result<Self> {
-        let path = CString::new(root.as_os_str().as_bytes()).map_err(|_| errno(libc::EINVAL))?;
-        let file = openat(
-            libc::AT_FDCWD,
-            &path,
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            0,
-        )?;
-        Self::from_dir_fd(file)
+        Self::from_dir_fd(open_root(&root)?)
     }
 
     /// Builds a backend over a directory descriptor the runtime already holds.
@@ -410,6 +519,169 @@ impl PassthroughFs {
                 .checked_add(1)
                 .ok_or_else(|| errno(libc::EOVERFLOW))?;
         }
+        Ok(())
+    }
+
+    /// Captures a pinned inode using its cached identity. The path is resolved
+    /// before asking for a file handle, since an unreachable file cannot be reopened.
+    pub(crate) fn export_inode(&self, inode: u64, root_path: &[u8]) -> io::Result<ExportedInode> {
+        let data = self
+            .state()
+            .inodes
+            .get(&inode)
+            .map(|record| record.data.clone())
+            .ok_or_else(|| errno(libc::EBADF))?;
+        let path = fd_path(&self.proc_self_fd, &data.file)
+            .ok()
+            .and_then(|path| path_beneath(root_path, &path))
+            .filter(|components| !self.looks_deleted(components, &data));
+        let (location, handle) = match path {
+            Some(path) => (NodeLocation::Path(path), file_handle(&data.file)),
+            None => (NodeLocation::Invalid, Ok(None)),
+        };
+        Ok(ExportedInode {
+            location,
+            key: data.identity.parts(),
+            handle,
+        })
+    }
+
+    /// Distinguishes the kernel's ` (deleted)` procfs marker from a live host
+    /// file whose real name ends with ` (deleted)`. Only probes when the final
+    /// component carries that suffix.
+    fn looks_deleted(&self, components: &[Vec<u8>], data: &InodeData) -> bool {
+        let Some(last) = components.last() else {
+            return false;
+        };
+        if !last.ends_with(b" (deleted)") {
+            return false;
+        }
+        let Ok(reopened) = self.open_beneath(components) else {
+            return true;
+        };
+        let Ok(key) = InodeAltKey::of(&reopened) else {
+            return true;
+        };
+        key != data.identity
+    }
+
+    /// Where this process sees the export root.
+    pub(crate) fn root_path(&self) -> io::Result<Vec<u8>> {
+        fd_path(&self.proc_self_fd, &self.root.file)
+    }
+
+    /// The export root's identity as a snapshot records it: `(dev, ino, mnt_id)`.
+    pub(crate) fn root_key(&self) -> (u64, u64, u64) {
+        self.root_key.parts()
+    }
+
+    /// The export root's file handle, when the file system provides one.
+    pub(crate) fn root_handle(&self) -> io::Result<Option<FileHandle>> {
+        file_handle(&self.root.file)
+    }
+
+    /// The inode and handle allocators, to be restored as they were.
+    pub(crate) fn allocators(&self) -> (u64, u64) {
+        let state = self.state();
+        (state.next_inode, state.next_handle)
+    }
+
+    /// Opens `path` strictly below the export root in one `openat2` call with
+    /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. The kernel confines the entire
+    /// walk to `self.root` even if the host renames an intermediate directory
+    /// concurrently, while `O_PATH | O_NOFOLLOW` still opens a trailing symlink.
+    pub(crate) fn open_beneath(&self, path: &[Vec<u8>]) -> io::Result<File> {
+        if path.is_empty() {
+            return Err(errno(libc::EINVAL));
+        }
+        let mut joined = Vec::new();
+        for (index, bytes) in path.iter().enumerate() {
+            if bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0) {
+                return Err(errno(libc::EINVAL));
+            }
+            if index > 0 {
+                joined.push(b'/');
+            }
+            joined.extend_from_slice(bytes);
+        }
+        let name = CString::new(joined).map_err(|_| errno(libc::EINVAL))?;
+        // SAFETY: open_how is a plain integer struct and non-exhaustive; zeroed
+        // padding is the valid initializer the kernel expects.
+        let mut how: libc::open_how = unsafe { mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: name is NUL-terminated and root owns the directory FD during the call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root.file.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat2 returned a new owned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd as i32) })
+    }
+
+    /// Registers the verified descriptor under its saved number and lookup count.
+    pub(crate) fn restore_inode(
+        &self,
+        inode: u64,
+        file: File,
+        key: InodeAltKey,
+        lookups: u64,
+    ) -> io::Result<()> {
+        let data = Arc::new(InodeData {
+            inode,
+            identity: key.clone(),
+            file,
+        });
+        let mut state = self.state();
+        // insert refuses a repeated inode number and a repeated host identity alike.
+        if !state.inodes.insert(
+            inode,
+            key,
+            InodeRecord {
+                data,
+                lookups,
+                opens: 0,
+                inflight: 0,
+            },
+        ) {
+            return Err(errno(libc::EEXIST));
+        }
+        Ok(())
+    }
+
+    /// Restores the allocators as saved. The state's reader has checked that
+    /// they exceed every number in use.
+    pub(crate) fn restore_allocators(&self, next_inode: u64, next_handle: u64) {
+        let mut state = self.state();
+        state.next_inode = next_inode;
+        state.next_handle = next_handle;
+    }
+
+    /// Reopens a handle on backend inode `inode` under the number `handle` it
+    /// had when its state was saved. `open_flags` are the saved POSIX flags.
+    pub(crate) fn restore_handle(
+        &self,
+        inode: u64,
+        handle: u64,
+        open_flags: u32,
+        directory: bool,
+    ) -> io::Result<()> {
+        // The file is the one that was verified: reopening neither creates nor truncates it.
+        const CREATING: i32 = libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC;
+        self.open_handle(
+            inode,
+            flags(open_flags)? & !CREATING,
+            directory,
+            Some(handle),
+        )?;
         Ok(())
     }
 
@@ -607,6 +879,20 @@ impl PassthroughFs {
         )
     }
 
+    /// Reopens the `O_PATH` descriptor `file` for `flags`, after checking
+    /// that it is the regular file or directory the handle kind requires.
+    fn reopen_as(&self, file: &File, flags: i32, directory: bool) -> io::Result<File> {
+        match stat(file)?.st_mode & libc::S_IFMT {
+            libc::S_IFREG if !directory => {}
+            libc::S_IFDIR if directory => {}
+            libc::S_IFREG => return Err(errno(libc::ENOTDIR)),
+            libc::S_IFDIR => return Err(errno(libc::EISDIR)),
+            libc::S_IFLNK => return Err(errno(libc::ELOOP)),
+            _ => return Err(errno(libc::EOPNOTSUPP)),
+        }
+        self.reopen(file, flags | if directory { libc::O_DIRECTORY } else { 0 })
+    }
+
     fn xattr_file(&self, inode: u64) -> io::Result<(File, InodeRef<'_>)> {
         let node = self.inode(inode)?;
         // l*xattr on a proc-FD symlink would address the proc entry, not the
@@ -693,12 +979,35 @@ impl PassthroughFs {
         })
     }
 
+    /// Reopens backend inode `inode` for the validated `flags` and registers
+    /// the handle: under `restored`, or under the next number.
+    fn open_handle(
+        &self,
+        inode: u64,
+        flags: i32,
+        directory: bool,
+        restored: Option<u64>,
+    ) -> io::Result<u64> {
+        let node = self.inode(inode)?;
+        let file = self.reopen_as(&node.data.file, flags, directory)?;
+        self.add_handle(
+            &node,
+            file,
+            directory,
+            flags & libc::O_ACCMODE != libc::O_RDONLY,
+            restored,
+        )
+    }
+
+    /// Registers `file` as a handle on `node`. A new handle takes the next
+    /// number; a restored one keeps `restored`.
     fn add_handle(
         &self,
         node: &InodeRef<'_>,
         file: File,
         directory: bool,
         writable: bool,
+        restored: Option<u64>,
     ) -> io::Result<u64> {
         // Each handle owns an independently opened description. Normalize it once
         // before publication so cached writes can use their file offsets.
@@ -727,7 +1036,15 @@ impl PassthroughFs {
             }
         }
         let mut state = self.state();
-        let handle = next(&mut state.next_handle)?;
+        let handle = match restored {
+            Some(handle) => {
+                if state.handles.contains_key(&handle) {
+                    return Err(errno(libc::EEXIST));
+                }
+                handle
+            }
+            None => next(&mut state.next_handle)?,
+        };
         let record = state
             .inodes
             .get_mut(&node.data.inode)
@@ -765,25 +1082,7 @@ impl PassthroughFs {
         if flags & (libc::O_CREAT | libc::O_EXCL) != 0 {
             return Err(errno(libc::EINVAL));
         }
-        let node = self.inode(inode)?;
-        match stat(&node.data.file)?.st_mode & libc::S_IFMT {
-            libc::S_IFREG if !directory => {}
-            libc::S_IFDIR if directory => {}
-            libc::S_IFREG => return Err(errno(libc::ENOTDIR)),
-            libc::S_IFDIR => return Err(errno(libc::EISDIR)),
-            libc::S_IFLNK => return Err(errno(libc::ELOOP)),
-            _ => return Err(errno(libc::EOPNOTSUPP)),
-        }
-        let file = self.reopen(
-            &node.data.file,
-            flags | if directory { libc::O_DIRECTORY } else { 0 },
-        )?;
-        let handle = self.add_handle(
-            &node,
-            file,
-            directory,
-            flags & libc::O_ACCMODE != libc::O_RDONLY,
-        )?;
+        let handle = self.open_handle(inode, flags, directory, None)?;
         Ok((
             Some(handle),
             if directory {
@@ -898,6 +1197,19 @@ impl PassthroughFs {
         }
         Ok(())
     }
+}
+
+/// Opens the export root `path` as an `O_PATH` directory descriptor. The
+/// descriptor anchors every lookup and reopen beneath the export; a symlink
+/// at the root or a non-directory is refused.
+pub(crate) fn open_root(path: &std::path::Path) -> io::Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| errno(libc::EINVAL))?;
+    openat(
+        libc::AT_FDCWD,
+        &path,
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )
 }
 
 impl FileSystem for PassthroughFs {
@@ -1053,6 +1365,7 @@ impl FileSystem for PassthroughFs {
             file,
             false,
             flags & libc::O_ACCMODE != libc::O_RDONLY,
+            None,
         ) {
             Ok(handle) => handle,
             Err(error) => {
