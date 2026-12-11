@@ -53,6 +53,13 @@ impl GuestSession {
         let channel = self.connection.channel().await?;
         Ok(SshInterface::new(channel))
     }
+
+    /// Clear the cached transport channel so the next service interface lookup reconnects.
+    ///
+    /// Already-obtained interface handles keep their existing channel.
+    pub async fn reset(&self) {
+        self.connection.reset().await;
+    }
 }
 
 // ============================================================================

@@ -1585,40 +1585,81 @@ impl OutboundNetworkConfig {
         NetworkSpec::try_from(self.clone())?;
         // Padding is trimmed, not rejected: gvproxy and the cloud API always
         // accepted it.
-        for rule in self.allow_net.iter().map(|rule| rule.trim()) {
-            let valid = if rule.parse::<std::net::Ipv4Addr>().is_ok() {
-                true
-            } else if let Some((address, prefix)) = rule.split_once('/') {
-                address.parse::<std::net::Ipv4Addr>().is_ok()
-                    && !prefix.is_empty()
-                    && prefix.bytes().all(|c| c.is_ascii_digit())
-                    && prefix.parse::<u8>().is_ok_and(|bits| bits <= 32)
-            } else {
-                let hostname = rule.strip_prefix("*.").unwrap_or(rule);
-                !hostname.is_empty()
-                    && hostname.len() <= 253
-                    && !(hostname.split('.').count() == 4
-                        && hostname.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
-                    && hostname.split('.').all(|label| {
-                        !label.is_empty()
-                            && label.len() <= 63
-                            && !label.starts_with('-')
-                            && !label.ends_with('-')
-                            && label
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                    })
-            };
-            if !valid {
-                return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
-                    format!(
-                        "invalid allow_net rule: {rule:?}; expected a hostname, wildcard hostname, IPv4 or IPv4 CIDR"
-                    ),
-                ));
-            }
+        for rule in &self.allow_net {
+            validate_outbound_rule(rule.trim())?;
         }
         Ok(())
     }
+
+    /// A write-valid policy with the same filter as an installed gvproxy
+    /// snapshot. Keep the literal snapshot when comparing revisions.
+    pub(crate) fn equivalent_gvproxy_policy(&self) -> BoxliteResult<Self> {
+        let mut equivalent = self.clone();
+        for rule in &mut equivalent.allow_net {
+            let raw = rule.trim();
+            if let Err(error) = validate_outbound_rule(raw) {
+                *rule = installed_gvproxy_hostname(raw).ok_or(error)?;
+            }
+        }
+        equivalent.validate()?;
+        Ok(equivalent)
+    }
+}
+
+fn validate_outbound_rule(rule: &str) -> BoxliteResult<()> {
+    let valid = if rule.parse::<std::net::Ipv4Addr>().is_ok() {
+        true
+    } else if let Some((address, prefix)) = rule.split_once('/') {
+        address.parse::<std::net::Ipv4Addr>().is_ok()
+            && !prefix.is_empty()
+            && prefix.bytes().all(|c| c.is_ascii_digit())
+            && prefix.parse::<u8>().is_ok_and(|bits| bits <= 32)
+    } else {
+        valid_outbound_hostname(rule.strip_prefix("*.").unwrap_or(rule))
+    };
+    if !valid {
+        return Err(BoxliteError::InvalidArgument(format!(
+            "invalid allow_net rule: {rule:?}; expected a hostname, wildcard hostname, IPv4 or IPv4 CIDR"
+        )));
+    }
+    Ok(())
+}
+
+fn valid_outbound_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !(host.split('.').count() == 4 && host.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+fn installed_gvproxy_hostname(rule: &str) -> Option<String> {
+    let host = if let Some((host, service)) = rule.rsplit_once(':') {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
+        if host.contains([':', '[', ']']) || service.contains(['[', ']']) {
+            return None;
+        }
+        host
+    } else {
+        rule
+    };
+    // gvproxy identifies wildcard rules before trimming the extracted name.
+    let (prefix, name) = host
+        .strip_prefix("*.")
+        .map_or(("", host), |name| ("*.", name));
+    let name = name.trim();
+    let name = name.strip_suffix('.').unwrap_or(name);
+    valid_outbound_hostname(name).then(|| format!("{prefix}{}", name.to_ascii_lowercase()))
 }
 
 /// Wire shape for the inbound direction, aligned field-for-field with

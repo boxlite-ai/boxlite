@@ -2,7 +2,7 @@ use crate::container::Container;
 use crate::layout::GuestLayout;
 use crate::service::exec::registry::ExecutionRegistry;
 use boxlite_shared::{BoxTransport, BoxliteError, BoxliteResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,6 +36,12 @@ pub(crate) struct GuestServer {
 
     /// Container registry: container_id -> Container
     pub containers: Arc<Mutex<HashMap<String, Arc<Mutex<Container>>>>>,
+
+    /// Container IDs currently undergoing `Container.Init` before insertion
+    /// into `containers`. Reserving an ID here before `prepare_rootfs` ensures
+    /// duplicate or concurrent `Init` calls never touch an existing or
+    /// in-flight container's bundle.
+    pub initializing_containers: Arc<std::sync::Mutex<HashSet<String>>>,
 
     /// Execution registry for tracking running executions
     pub registry: ExecutionRegistry,
@@ -76,6 +82,7 @@ impl GuestServer {
             layout,
             init_state: Arc::new(Mutex::new(GuestInitState::default())),
             containers: Arc::new(Mutex::new(HashMap::new())),
+            initializing_containers: Arc::new(std::sync::Mutex::new(HashSet::new())),
             registry: ExecutionRegistry::new(),
             ssh_manager: Arc::new(crate::service::ssh::SshManager::default()),
             frozen_mounts: Mutex::new(Vec::new()),
@@ -250,20 +257,28 @@ async fn prepare_loopback() -> BoxliteResult<()> {
     Ok(())
 }
 
+async fn poll_or_spawn(fut: impl Future<Output = ()> + Send + 'static) {
+    let mut fut = Box::pin(fut);
+    // Initiate the connect before synchronous boot preparation, without
+    // yielding the boot task or waiting for the notification to complete.
+    if futures::poll!(&mut fut).is_pending() {
+        tokio::spawn(fut);
+    }
+}
+
 async fn serve_after_bind(
     serve: impl Future<Output = Result<(), tonic::transport::Error>>,
     notify_uri: Option<String>,
     layout: GuestLayout,
     loopback_ready: bool,
 ) -> BoxliteResult<()> {
-    if notify_uri.is_some() {
-        tokio::spawn(async move {
-            if let Err(e) = notify_host_ready(notify_uri).await {
+    if let Some(uri) = notify_uri {
+        poll_or_spawn(async move {
+            if let Err(e) = notify_host_ready(uri).await {
                 warn!("Failed to notify host: {e}");
             }
-        });
-        // Let the notification task initiate its connect before synchronous boot preparation.
-        tokio::task::yield_now().await;
+        })
+        .await;
     }
 
     crate::sysctl::apply_boot_hardening()?;
@@ -283,15 +298,7 @@ async fn serve_after_bind(
 /// Notify host that guest is ready by connecting to the notify URI.
 ///
 /// The connection itself is the signal - no data needs to be sent.
-async fn notify_host_ready(notify_uri: Option<String>) -> BoxliteResult<()> {
-    let uri = match notify_uri {
-        Some(uri) => uri,
-        None => {
-            debug!("No notify URI provided, skipping host notification");
-            return Ok(());
-        }
-    };
-
+async fn notify_host_ready(uri: String) -> BoxliteResult<()> {
     let transport = BoxTransport::from_uri(uri.as_str()).map_err(|e| {
         boxlite_shared::errors::BoxliteError::Internal(format!(
             "Invalid notify URI '{}': {}",
@@ -413,3 +420,7 @@ mod tests {
         assert_eq!(server.init_exit_code("c-sigkill").await, Some(137));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/server_ready.rs"]
+mod ready_tests;

@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::str::FromStr;
 
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "krun",
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) mod checkpoint;
 pub mod controller;
 pub mod engine;
 pub mod exit_info;
@@ -90,6 +99,56 @@ pub enum VmmKind {
     /// BoxLite's own VMM (`boxlite-vmm`), behind the `native` feature and the
     /// `native-vmm` experimental opt-in.
     Native,
+}
+
+#[allow(
+    dead_code,
+    reason = "used by memory checkpoint capability checks in subsequent PRs"
+)]
+impl VmmKind {
+    /// Stable lowercase identifier for checkpoint metadata and diagnostics.
+    pub(crate) fn as_checkpoint_engine_id(self) -> &'static str {
+        match self {
+            VmmKind::Libkrun => "libkrun",
+            VmmKind::Firecracker => "firecracker",
+            VmmKind::Native => "native",
+        }
+    }
+
+    /// Host checkpoint platform identifier when this engine supports full
+    /// memory checkpoints on the current host, or `None` otherwise.
+    ///
+    /// Fail-closed until libkrun checkpoint wiring is enabled in a later PR.
+    pub(crate) fn memory_checkpoint_platform(self) -> Option<&'static str> {
+        match self {
+            VmmKind::Libkrun | VmmKind::Firecracker | VmmKind::Native => None,
+        }
+    }
+
+    /// Validate that full memory checkpoint (`action` = `"export"` or `"restore"`)
+    /// is supported for this engine, host platform, and `nested_virtualization` flag.
+    pub(crate) fn validate_memory_checkpoint(
+        self,
+        action: &str,
+        nested_virtualization: bool,
+    ) -> BoxliteResult<&'static str> {
+        if self != VmmKind::Libkrun {
+            return Err(BoxliteError::Unsupported(format!(
+                "full memory checkpoint {action} requires the libkrun engine"
+            )));
+        }
+        let platform = self.memory_checkpoint_platform().ok_or_else(|| {
+            BoxliteError::Unsupported(format!(
+                "full memory checkpoint {action} is not enabled on this platform"
+            ))
+        })?;
+        if nested_virtualization {
+            return Err(BoxliteError::Unsupported(format!(
+                "full memory checkpoint {action} does not support nested virtualization"
+            )));
+        }
+        Ok(platform)
+    }
 }
 
 impl FromStr for VmmKind {
@@ -267,6 +326,9 @@ pub struct InstanceSpec {
     /// Whether the box should continue running when the parent process exits.
     /// When false, the shim detects parent death via watchdog pipe POLLHUP.
     pub detach: bool,
+    /// Optional path to a saved checkpoint file to restore from instead of cold booting.
+    #[serde(default)]
+    pub checkpoint_restore: Option<PathBuf>,
 }
 
 /// Entrypoint configuration that the guest should run.

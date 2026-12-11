@@ -103,7 +103,10 @@ export class RunnerController {
   @UseGuards(OrGuard([SystemActionGuard, ProxyGuard, RegionRunnerAccessGuard]))
   @RequiredApiRole([SystemRole.ADMIN])
   async getRunnerByIdFull(@Param('id', ParseUUIDPipe) id: string): Promise<RunnerFullDto> {
-    const runner = await this.runnerService.findOneOrFail(id)
+    // The full read must see this instant's row: a delete on another instance
+    // within the lookup cache's window would otherwise still answer 200 from
+    // the snapshot. The /me route reads uncached for the same reason.
+    const runner = await this.runnerService.findOneUncachedOrFail(id)
     return RunnerFullDto.fromRunner(runner)
   }
 

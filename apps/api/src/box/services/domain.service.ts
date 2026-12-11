@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BadRequestException, HttpException, Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, ConflictException, HttpException, Injectable, NotFoundException } from '@nestjs/common'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { DataSource, EntityManager } from 'typeorm'
 import { TypedConfigService } from '../../config/typed-config.service'
@@ -14,6 +14,8 @@ import { Box } from '../entities/box.entity'
 import { Domain, DomainTarget } from '../entities/domain.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
+import { noEffect } from '../../common/replay-no-effect'
 import { CUSTOM_DOMAIN_READY_SQL } from './custom-domain-policy'
 import { CustomDomainSubscriptionService, requireDomainSubscription } from './custom-domain-subscription.service'
 import {
@@ -210,6 +212,12 @@ export class DomainService {
       })
       if (!current || current.state === BoxState.DESTROYED || current.desiredState === BoxDesiredState.DESTROYED) {
         throw new NotFoundException(`Box ${box.id} not found`)
+      }
+      // A Box that has not cleared commercial admission is invisible to its
+      // tenant everywhere else; binding a domain to it would route data-plane
+      // traffic to a Box the tenant cannot use.
+      if (!isBoxCommerciallyAdmitted(current)) {
+        throw noEffect(new ConflictException('Box is not commercially admitted'))
       }
       await this.assertManagedDomain(manager, current.organizationId, hostname)
       await this.assertReachableFromPlatformProxy(current)

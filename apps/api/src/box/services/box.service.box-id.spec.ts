@@ -26,7 +26,9 @@ describe('BoxService public identity lookup', () => {
     const findOne = jest.fn().mockResolvedValueOnce(box)
     const service = createService(findOne)
 
-    await expect(service.findOneByIdOrName(box.id, organizationId)).resolves.toBe(box)
+    const found = await service.findOneByIdOrName(box.id, organizationId)
+    expect(found).toEqual(box)
+    expect(found).not.toBe(box)
 
     expect(findOne).toHaveBeenCalledTimes(1)
     expect(findOne).toHaveBeenCalledWith(

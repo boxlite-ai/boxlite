@@ -4,6 +4,7 @@
  */
 
 import { RequestHandler } from 'express'
+import type { Server } from 'node:http'
 
 export interface RequestTiming {
   requestedAt: Date
@@ -22,9 +23,18 @@ export function requestTiming(request?: object): RequestTiming {
   )
 }
 
+export function captureNodeRequestTiming(server: Server): void {
+  server.prependListener('request', (request) => {
+    const timed = request as TimedRequest
+    timed[REQUEST_TIMING] ??= { requestedAt: new Date(), monotonicStart: performance.now() }
+  })
+}
+
 /** Capture ingress before parsing and authentication; this performs no I/O. */
 export const captureRequestTiming: RequestHandler = (request, _response, next) => {
   const timed = request as TimedRequest
-  timed[REQUEST_TIMING] = requestTiming()
+  // The Node `'request'` listener may have stamped ingress already; keep that
+  // timestamp so the measured latency covers Node-to-Express dispatch too.
+  timed[REQUEST_TIMING] ??= requestTiming()
   next()
 }

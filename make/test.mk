@@ -332,17 +332,45 @@ export VMM_DISK_GROW_INIT
 VMM_BLK_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/blk-snapshot-init
 export VMM_BLK_SNAPSHOT_INIT
 
+# Freestanding guest that exercises virtio-fs across pause/export/resume/restore.
+VMM_FS_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/fs-snapshot-init
+export VMM_FS_SNAPSHOT_INIT
+
 # Freestanding virtio-mem grow and shrink scenario.
 VMM_HOTPLUG_INIT ?= $(CURDIR)/target/vmm/boot/hotplug-init
 export VMM_HOTPLUG_INIT
 
+# Freestanding guest that prints ticks through the virtio-console port.
+VMM_CONSOLE_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/console-snapshot-init
+export VMM_CONSOLE_SNAPSHOT_INIT
+
+# Freestanding guest that echoes ticks over UDP through gvproxy.
+VMM_NET_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/net-snapshot-init
+export VMM_NET_SNAPSHOT_INIT
+
+# One gvproxy network per VM for the virtio-net snapshot/restore E2E test.
+VMM_GVPROXY_E2E ?= $(CURDIR)/target/vmm/boot/gvproxy-e2e
+export VMM_GVPROXY_E2E
+
+# Freestanding guest that echoes ticks over one vsock flow.
+VMM_VSOCK_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/vsock-snapshot-init
+export VMM_VSOCK_SNAPSHOT_INIT
+
 $(VMM_BALLOON_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/balloon_init.c
 $(VMM_DISK_GROW_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/disk_grow_init.c
 $(VMM_BLK_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/blk_snapshot_init.c
+$(VMM_FS_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/fs_snapshot_init.c
 $(VMM_HOTPLUG_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/hotplug_init.c
-$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT):
+$(VMM_CONSOLE_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/console_snapshot_init.c
+$(VMM_NET_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/net_snapshot_init.c
+$(VMM_VSOCK_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/vsock_snapshot_init.c
+$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT):
 	@mkdir -p "$(@D)"
 	$(CC) -O2 -nostdlib -static -fno-pie -no-pie -fno-stack-protector -fno-builtin -Wl,--build-id=none "$<" -o "$@"
+
+$(VMM_GVPROXY_E2E): $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge/cmd/gvproxy-e2e/main.go
+	@mkdir -p "$(@D)"
+	cd $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge && go build -o "$@" ./cmd/gvproxy-e2e
 
 _ensure-vmm-kernel:
 	@test -r "$(VMM_KERNEL)" || { echo "VMM_KERNEL=$(VMM_KERNEL) is not readable; run make vmm:boot or set VMM_KERNEL" >&2; exit 1; }
@@ -361,7 +389,7 @@ VMM_BOOT_TESTS_TIMEOUT ?= 900s
 # Boot the real kernel on KVM and the legacy devices, on one and four vCPUs: up to its root-mount
 # panic, up to the panic when a generated init exits, and on a ttyS0 console until a generated
 # init restarts, once through the public Vm::new as the M1 smoke test.
-test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT)
+test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT) $(VMM_GVPROXY_E2E)
 	@cargo test -p boxlite-vmm --lib --no-run
 	@timeout $(VMM_BOOT_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 --nocapture boot::tests:: $(VMM_LINUX_SNAPSHOT_TESTS) --skip boot::tests::guest_mounts::
 

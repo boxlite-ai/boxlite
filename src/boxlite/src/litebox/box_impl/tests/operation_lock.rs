@@ -50,10 +50,9 @@ async fn outbound_update_does_not_block_stop_on_pending_container_start() {
         mode: NetworkMode::Disabled,
         ..Default::default()
     };
-    let mut update = Box::pin(bx.update_outbound(policy.clone()));
-    let updated = futures::poll!(&mut update);
+    let updated =
+        tokio::time::timeout(Duration::from_secs(1), bx.update_outbound(policy.clone())).await;
     let stopped = tokio::time::timeout(Duration::from_secs(1), bx.stop()).await;
-    drop(update);
     // Clean up the pending RPC even when the old implementation blocks stop.
     bx.shutdown_token.cancel();
     wait_for_background_starts(bx, 1).await;
@@ -62,7 +61,10 @@ async fn outbound_update_does_not_block_stop_on_pending_container_start() {
         matches!(stopped, Ok(Ok(()))),
         "outbound held the lifecycle lock while waiting for Container.Start: {stopped:?}"
     );
-    assert!(matches!(updated, std::task::Poll::Ready(Ok(()))));
+    assert!(
+        matches!(updated, Ok(Ok(()))),
+        "outbound update waited for Container.Start: {updated:?}"
+    );
     assert_eq!(backend.outbound().await.unwrap(), policy);
     assert_eq!(
         bx.runtime

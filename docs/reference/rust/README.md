@@ -412,13 +412,24 @@ For a local box, after VM and container startup each operation has a total
 communication and scheduling. Obtaining the SSH interface, connection setup,
 queueing, and the RPC consume this same budget, so delays can leave less than
 10 seconds for guest cleanup. Local runtime shutdown rejects new operations
-and cancels interface acquisition and RPCs. In-progress VM initialization
-finishes before cancellation is returned, preserving recovery of detached
-boxes; container startup retains its own cancellation.
+and cancels interface acquisition, container startup, and RPCs. For detached
+boxes, in-progress VM initialization finishes publishing `Running` before
+cancellation is returned, preserving recovery; non-detached auto-started boots
+are cancelled and rolled back.
 Operations are not retried. Cancellation/timeout cannot guarantee
 rollback. Invalidated handles return `Stopped`; drop all references to the old box
-and use `runtime.get()` to obtain a fresh handle for restart. Recovered stopped
-boxes with an explicit main command still require `start()` before `configure()`. Guest
+and obtain a fresh handle with `runtime.get()`. After a single-box `stop()`,
+call `runtime.get()` on the same runtime; after `runtime.shutdown()`, once any
+in-progress initialization finishes, drop the old `BoxliteRuntime` along with
+all of its clones, box handles, and SSH handles to release the home directory
+lock, then open a new `BoxliteRuntime` on the same home directory before calling
+`runtime.get()` to recover a detached box (handles from the shut-down runtime
+inherit its cancelled token). `BoxliteRuntime::default_runtime()` returns a
+`'static` singleton that retains the home directory lock until process exit, so
+reopening that home after `runtime.shutdown()` requires a new process; for
+same-process recovery, use an owned runtime from `BoxliteRuntime::new()` or
+`BoxliteRuntime::with_defaults()`. Recovered stopped boxes with an explicit main
+command still require `start()` before `configure()`. Guest
 `InvalidArgument`, `FailedPrecondition`, and `Unimplemented` map to `InvalidArgument`, `InvalidState`, and `Unsupported`; other RPC failures,
 including guest `DeadlineExceeded`, map to `BoxliteError::Rpc` and retain operation
 and gRPC status context. Missing response status is `Internal`.

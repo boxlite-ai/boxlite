@@ -13,12 +13,13 @@ pub(crate) mod migration;
 mod schema;
 pub(crate) mod snapshot;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -44,6 +45,7 @@ pub(crate) use db_err;
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    path: Arc<PathBuf>,
 }
 
 impl Database {
@@ -74,8 +76,13 @@ impl Database {
 
         Self::init_schema(&conn, db_path)?;
 
+        let path = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| db_path.to_path_buf(), PathBuf::from);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            path: Arc::new(path),
         })
     }
 
@@ -84,14 +91,22 @@ impl Database {
         self.conn.lock()
     }
 
+    pub(crate) fn open_separate(
+        &self,
+        flags: OpenFlags,
+        busy_timeout: Duration,
+    ) -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(self.path.as_path(), flags)?;
+        conn.busy_timeout(busy_timeout)?;
+        Ok(conn)
+    }
+
     /// Avoid running SQLite's normal busy wait inside a deadline-bound operation.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn try_operation<T>(
         &self,
         operation: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> BoxliteResult<T> {
-        use std::time::Duration;
-
         let conn = self.conn.try_lock().ok_or_else(|| {
             BoxliteError::Database("SQLite connection is busy; retry the same target".into())
         })?;

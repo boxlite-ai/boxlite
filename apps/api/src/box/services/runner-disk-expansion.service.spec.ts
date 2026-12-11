@@ -15,6 +15,7 @@ import { RunnerUnschedulableReason } from '../enums/runner-unschedulable-reason.
 import { RunnerDiskExpansionStatus } from '../enums/runner-disk-expansion-status.enum'
 import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 import { RedisLockProvider } from '../common/redis-lock.provider'
+import { RunnerService } from './runner.service'
 import { metrics, type Meter } from '@opentelemetry/api'
 import { TypedConfigService } from '../../config/typed-config.service'
 import {
@@ -234,6 +235,7 @@ function makeService(opts: {
 
   const dataSource = { query: jest.fn(), queryResultCache: undefined } as unknown as DataSource
   const eventEmitter = { emit: jest.fn() } as unknown as EventEmitter2
+  const runnerService = { invalidateRunnerCache: jest.fn() } as unknown as RunnerService
 
   const service = new RunnerDiskExpansionService(
     expansions as never,
@@ -244,8 +246,18 @@ function makeService(opts: {
     configService,
     dataSource,
     eventEmitter,
+    runnerService,
   )
-  return { service, expansions, samplesRepository, runnerRepository, gcpDiskClient, redisLockProvider, eventEmitter }
+  return {
+    service,
+    expansions,
+    samplesRepository,
+    runnerRepository,
+    gcpDiskClient,
+    redisLockProvider,
+    eventEmitter,
+    runnerService,
+  }
 }
 
 function gcpRunner(overrides: Partial<Runner> = {}): Runner {
@@ -451,7 +463,7 @@ describe('RunnerDiskExpansionService round', () => {
         currentDiskUsagePercentage: 50,
         currentAllocatedDiskGiB: 100, // recovered: 100 free, no new growth needed
       })
-      const { service, runnerRepository, gcpDiskClient } = makeService({
+      const { service, runnerRepository, gcpDiskClient, runnerService } = makeService({
         readyRunners: [runner],
         acceptedCount: 0,
       })
@@ -464,6 +476,7 @@ describe('RunnerDiskExpansionService round', () => {
         { id: runner.id, unschedulableReason: RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED },
         { unschedulable: false, unschedulableReason: null },
       )
+      expect(runnerService.invalidateRunnerCache).toHaveBeenCalledWith(runner.id)
       // The lifted runner is back in the pool and, having plenty of free
       // space, is not resized this round.
       expect(gcpDiskClient.resizeDisk).not.toHaveBeenCalled()
@@ -547,7 +560,7 @@ describe('RunnerDiskExpansionService round', () => {
       // comparison would leave the gate open and re-request the device's
       // current size — a GCP 400 — every round instead of marking exhausted.
       const runner = gcpRunner({ diskGiB: 200 * 0.979 })
-      const { service, runnerRepository, gcpDiskClient } = makeService({
+      const { service, runnerRepository, gcpDiskClient, runnerService } = makeService({
         readyRunners: [runner],
         expansion: { capGiB: 200 },
       })
@@ -559,6 +572,9 @@ describe('RunnerDiskExpansionService round', () => {
         { unschedulable: true, unschedulableReason: RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED },
       )
       expect(gcpDiskClient.resizeDisk).not.toHaveBeenCalled()
+      // The controller writes outside the entity subscriber, so the process-local
+      // snapshot and the shared query cache must drop through RunnerService.
+      expect(runnerService.invalidateRunnerCache).toHaveBeenCalledWith(runner.id)
     })
 
     it('holds the exhausted mark while the filesystem sits within the overhead zone of the cap', async () => {

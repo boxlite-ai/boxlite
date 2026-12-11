@@ -42,10 +42,12 @@ pub(crate) use crate::litebox::box_impl::LiveState;
 ///
 /// Retains `guard` (with the VMM handler still inside) until the caller finishes
 /// post-build persistence and calls [`Self::disarm_into_live_state`]. On a
-/// fresh start or restart, any failure or cancellation before that point drops
+/// fresh start or restart, any failure or early drop before that point drops
 /// the armed guard and stops the VM (including detached shims whose workload
-/// Bootstrap already started). On adoption of a `Running` box, `guard` is
-/// already disarmed so dropping `BuiltBox` leaves the live VM untouched.
+/// Bootstrap already started). Runtime shutdown aborts non-detached
+/// `auto_start` builds; detached builds complete persistence so
+/// `runtime.get()` can reattach later. On adoption of a `Running` box, `guard` is already
+/// disarmed so dropping `BuiltBox` leaves the live VM untouched.
 pub(crate) struct BuiltBox {
     guard: types::CleanupGuard,
     guest_session: crate::portal::GuestSession,
@@ -174,10 +176,12 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) use tasks::PortPublishTask;
 use tasks::{
-    BootAssetsTask, ContainerRootfsTask, FilesystemTask, GuestConnectTask, GuestInitTask,
-    GuestRootfsTask, InitCtx, VmmAttachTask, VmmSpawnTask,
+    BootAssetsTask, FilesystemTask, GuestConnectTask, GuestRootfsTask, InitCtx, VmmAttachTask,
 };
+pub(super) use tasks::{ContainerRootfsTask, GuestInitTask, VmmSpawnTask};
 pub(crate) use types::InitPipelineContext;
+#[cfg(test)]
+pub(super) use types::PreparedBootAssets;
 
 // ============================================================================
 // EXECUTION PLAN
@@ -276,7 +280,7 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 /// # Example
 ///
 /// ```ignore
-/// let inner = BoxBuilder::new(runtime, config, &state)
+/// let inner = BoxBuilder::new(runtime, config, state, None)?
 ///     .build(false, CancellationToken::new())
 ///     .await?;
 /// ```
@@ -284,6 +288,7 @@ pub(crate) struct BoxBuilder {
     runtime: SharedRuntimeImpl,
     config: BoxConfig,
     state: BoxState,
+    box_state: Option<Arc<parking_lot::RwLock<BoxState>>>,
 }
 
 fn validate_persisted_options(
@@ -306,10 +311,12 @@ impl BoxBuilder {
     /// * `runtime` - Runtime providing resources (layout, guest_rootfs, etc.)
     /// * `config` - Box configuration with any saved disk target applied
     /// * `state` - Current box state (determines init mode)
+    /// * `box_state` - Optional cached box state synced when `CleanupGuard` drops on failure
     pub(crate) fn new(
         runtime: SharedRuntimeImpl,
         config: BoxConfig,
         state: BoxState,
+        box_state: Option<Arc<parking_lot::RwLock<BoxState>>>,
     ) -> BoxliteResult<Self> {
         // External source paths were validated at create time. Persisted boxes
         // validate only their stored shape here; the boot-assets task reopens a
@@ -321,7 +328,69 @@ impl BoxBuilder {
             runtime,
             config,
             state,
+            box_state,
         })
+    }
+
+    /// Prepare the initialization pipeline context from persisted config and state.
+    pub(super) fn prepare_context(self) -> BoxliteResult<(BoxStatus, InitPipelineContext)> {
+        let BoxBuilder {
+            runtime,
+            mut config,
+            state,
+            box_state,
+        } = self;
+
+        let status = state.status;
+        let reuse_rootfs = status == BoxStatus::Stopped
+            || (status == BoxStatus::Failed
+                && runtime
+                    .layout
+                    .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
+                    .disk_path()
+                    .exists());
+        let skip_guest_wait = status == BoxStatus::Running;
+        // A new VM boots under the effective directory declarations. They are
+        // read here, under the lifecycle admission of this start, and every
+        // task of the pipeline then sees the same options.
+        let declared =
+            if status != BoxStatus::Running && config.engine_kind == crate::vmm::VmmKind::Native {
+                let declared = runtime.box_manager.store().mounts(config.id.as_str())?;
+                declared.apply_to_boot(&mut config.options)?;
+                Some(declared)
+            } else {
+                None
+            };
+
+        let mut ctx = InitPipelineContext::new(
+            config,
+            runtime.clone(),
+            reuse_rootfs,
+            skip_guest_wait,
+            state.resolved_image.clone(),
+        );
+        ctx.never_started = state.started_at.is_none();
+        ctx.declared = declared;
+        if let Some(box_state) = box_state {
+            ctx.guard.set_box_state(box_state);
+        }
+        if status == BoxStatus::Running {
+            // Adoption borrows an existing VM; a reconnect failure must not stop it
+            // or replace its Running state with an initialization failure.
+            ctx.guard.disarm();
+        }
+        ctx.outbound_policy = state.outbound_policy.clone();
+        if status != BoxStatus::Running {
+            ctx.outbound_revision = Some(
+                runtime
+                    .box_manager
+                    .outbound_control(&ctx.config.id)?
+                    .map_or_else(crate::net::OutboundRevision::initial, |control| {
+                        control.revision
+                    }),
+            );
+        }
+        Ok((status, ctx))
     }
 
     /// Build and initialize LiveState.
@@ -344,50 +413,17 @@ impl BoxBuilder {
 
         let total_start = Instant::now();
 
-        let BoxBuilder {
-            runtime,
-            mut config,
-            state,
-        } = self;
-
         // Guest init and host port publication run in parallel. With ports,
         // leave init staged until the pipeline has finished publishing them.
-        let auto_start = auto_start && config.options.ports.is_empty();
-        let status = state.status;
-        if status != BoxStatus::Running && auto_start && shutdown_token.is_cancelled() {
+        let auto_start = auto_start && self.config.options.ports.is_empty();
+        if self.state.status != BoxStatus::Running && auto_start && shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(format!(
                 "Container start cancelled for box {}",
-                config.id
+                self.config.id
             )));
         }
-        let reuse_rootfs = status == BoxStatus::Stopped;
-        let skip_guest_wait = status == BoxStatus::Running;
-        // A new VM boots under the effective directory declarations. They are
-        // read here, under the lifecycle admission of this start, and every
-        // task of the pipeline then sees the same options.
-        let declared =
-            if status != BoxStatus::Running && config.engine_kind == crate::vmm::VmmKind::Native {
-                let declared = runtime.box_manager.store().mounts(config.id.as_str())?;
-                declared.apply_to_boot(&mut config.options)?;
-                Some(declared)
-            } else {
-                None
-            };
 
-        let mut ctx = InitPipelineContext::new(
-            config,
-            runtime.clone(),
-            reuse_rootfs,
-            skip_guest_wait,
-            state.resolved_image.clone(),
-        );
-        ctx.declared = declared;
-        if status == BoxStatus::Running {
-            // Adoption borrows an existing VM; a reconnect failure must not stop it
-            // or replace its Running state with an initialization failure.
-            ctx.guard.disarm();
-        }
-        ctx.outbound_policy = state.outbound_policy.clone();
+        let (status, ctx) = self.prepare_context()?;
         let ctx = Arc::new(Mutex::new(ctx));
         let ctx_for_cleanup = Arc::clone(&ctx);
 
@@ -523,7 +559,8 @@ mod plan_tests {
                 state.status = status;
                 runtime.box_manager.add_box(&config, &state).unwrap();
                 let before = serde_json::to_value(&state).unwrap();
-                let builder = BoxBuilder::new(runtime.clone(), config.clone(), state).unwrap();
+                let builder =
+                    BoxBuilder::new(runtime.clone(), config.clone(), state, None).unwrap();
                 if status == BoxStatus::Running {
                     continue;
                 }
@@ -774,3 +811,7 @@ mod required_start_safety_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/build_rollback.rs"]
+mod build_rollback_tests;

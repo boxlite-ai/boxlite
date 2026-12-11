@@ -60,6 +60,7 @@ export interface RunnerAdapter {
     image: string,
     metadata?: { [key: string]: string },
     nestedVirtualization?: boolean,
+    fenceCommittedSnapshot?: boolean,
   ): Promise<StartBoxResponse | undefined>
   startBox(
     boxId: string,
@@ -68,7 +69,7 @@ export interface RunnerAdapter {
     skipStart?: boolean,
   ): Promise<StartBoxResponse | undefined>
   stopBox(boxId: string, force?: boolean): Promise<void>
-  destroyBox(boxId: string): Promise<void>
+  destroyBox(boxId: string, boxSnapshot?: Box): Promise<void>
 
   updateNetworkSettings(
     boxId: string,
