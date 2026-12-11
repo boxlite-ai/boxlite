@@ -82,6 +82,10 @@ After startup finishes, an explicit rollback checks the serving version and rele
 
 Two builds can report the same version. If the process still runs the previous build, validation requests enforcement. Enforcement replaces it and verifies the restarted executable against the selected archive before reporting success.
 
+Boot verifies the new archive before removing the previous OCI digest and replacing the executable. A release publishes its new digest after writing the installation record. A staged build clears the previous release digest as well.
+
+If the digest write fails, boot stops. Explicit rollback waits for successful startup and then fetches the selected release when its digest is missing. The host must verify the release and publish its digest before reporting success.
+
 If the installation record is missing or stale, the host verifies the selected archive and compares its executable with the disk file and the running systemd MainPID.
 
 Matching bytes and stable health and MainPID checks let the host repair the record without stopping the Runner. If the executable bytes differ, rollback uses the same verified archive for replacement. An unreadable process or a MainPID change during verification leaves the host unconfirmed.

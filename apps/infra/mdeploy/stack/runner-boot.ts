@@ -37,7 +37,7 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { liveIsNewer, verifiedInstalledVersion, registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
+import { liveIsNewer, verifiedInstalledVersion, registrySetup, runnerInstallLock, runnerDigestFile, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
@@ -140,6 +140,7 @@ boot_install_allowed() {
 if boot_install_allowed; then` : ''}
 ${binary.release ? registrySetup(binary.release) : ''}
 ${fetchVerifiedRunner(binary, 'boot', region)}
+rm -f ${runnerDigestFile}
 tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
 rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
 chmod +x /usr/local/bin/boxlite-runner

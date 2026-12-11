@@ -2,7 +2,7 @@ import { kernelDeployment } from '../stack/runner-kernel.ts'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
-import { renderRunnerBoot } from '../stack/runner-boot.ts'
+import { renderRunnerBoot, renderRunnerBootInstaller } from '../stack/runner-boot.ts'
 import { renderUpgradePayload, renderPolicyScripts, renderHostConvergence, upgradeTrigger } from '../stack/runner-upgrade.ts'
 
 import { createHash } from 'node:crypto'
@@ -87,6 +87,7 @@ test('fresh host verifies GHCR bytes without a Release attachment; a replaced di
   const end = boot.indexOf('tar -xzf /tmp/boxlite-runner.tar.gz', start)
   assert.ok(start >= 0 && end > start)
   const download = boot.slice(start, end).replaceAll('/tmp/boxlite-runner.', dir + '/download.')
+    .replaceAll(runnerDigestFile, join(dir, 'installed'))
   writeFileSync(join(dir, 'manifest'), manifest)
   writeFileSync(join(dir, 'bytes'), archive)
   const mock = `curl() {
@@ -237,18 +238,16 @@ test('an offline enrolled Runner accepts a forward repair only for its verified 
   assert.equal(onHost(validate).status, 1, 'a stale record cannot authorize a repair')
 })
 
-function healthyRunner(t: TestContext, source: 'release' | 'build') {
+function healthyRunner(t: TestContext, source: 'release' | 'build', bytes = 'verified release') {
   const dir = mkdtempSync(join(tmpdir(), 'runner-backfill-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const binary = join(dir, 'runner')
+  const binary = join(dir, 'boxlite-runner')
   const running = join(dir, 'proc/123/exe')
   mkdirSync(dirname(running), { recursive: true })
-  writeFileSync(binary, 'verified release', { mode: 0o755 })
+  writeFileSync(binary, bytes, { mode: 0o755 })
   linkSync(binary, running)
   writeFileSync(join(dir, 'unit'), '')
   const archive = join(dir, 'archive')
-  const pack = join(dir, 'boxlite-runner')
-  writeFileSync(pack, readFileSync(binary), { mode: 0o755 })
   execFileSync('tar', ['-czf', archive, '-C', dir, 'boxlite-runner'])
   const hash = (bytes: Buffer | string) => 'sha256:' + createHash('sha256').update(bytes).digest('hex')
   const layer = hash(readFileSync(archive))
@@ -286,7 +285,7 @@ function healthyRunner(t: TestContext, source: 'release' | 'build') {
     stop|daemon-reload|start)
       echo "$*" >> "$MUTATIONS"
       if [[ "$1" == start && ! -f "$DIR/keep-running-bytes" ]]; then
-        rm -f "$DIR/proc/123/exe" && ln "$DIR/runner" "$DIR/proc/123/exe"
+        rm -f "$DIR/proc/123/exe" && ln "$DIR/boxlite-runner" "$DIR/proc/123/exe"
       fi ;;
     *) return 1 ;;
   esac
@@ -306,8 +305,110 @@ export -f systemctl curl sleep gcloud`
     return spawnSync('bash', ['-c', mocks + '\n' + host], { encoding: 'utf8',
       env: { ...process.env, DIR: dir, HEALTHY: String(healthy), MUTATIONS: join(dir, 'mutations') } })
   }
-  return { dir, binary, running, current, next, hash, run }
+  const bootOn = (installedBinary: string) => {
+    const installer = renderRunnerBootInstaller(current.binary)
+      .replaceAll('/usr/local/bin/', dirname(installedBinary) + '/')
+      .replaceAll('/tmp/boxlite-runner.', join(dir, 'download.'))
+    return run('set -euo pipefail\n' + installer + '\necho CONTINUE_BOOT')
+  }
+  return { dir, binary, running, current, next, hash, run, bootOn }
 }
+
+test('boot receipt failure stops bootstrap and rollback restores the selected same-version build', t => {
+  const host = healthyRunner(t, 'release')
+  const rebuilt = healthyRunner(t, 'release', 'second build of 1.2.3')
+  rmSync(host.binary)
+  assert.equal(host.bootOn(host.binary).status, 0)
+  const digest = host.binary + '.oci-digest'
+  const originalDigest = readFileSync(digest, 'utf8')
+  const originalBytes = readFileSync(host.binary)
+  rmSync(join(host.dir, 'downloads'))
+
+  // A directory at the staging path makes the real receipt redirection fail, even when running as root.
+  mkdirSync(digest + '.new')
+  const interrupted = rebuilt.bootOn(host.binary)
+  const digestAfterBoot = existsSync(digest) ? readFileSync(digest, 'utf8') : null
+  assert.match(interrupted.stderr, /directory/i)
+  assert.deepEqual(readFileSync(host.binary), readFileSync(rebuilt.binary))
+  assert.equal(readFileSync(host.binary + '.installed-version', 'utf8').trim(),
+    host.current.identity + ' ' + host.hash(readFileSync(rebuilt.binary)).slice(7))
+
+  rmSync(digest + '.new', { recursive: true })
+  rmSync(host.running)
+  linkSync(host.binary, host.running)
+  const rollback = renderPolicyScripts({ ...host.current, allowDowngrade: true })
+  const validation = host.run(rollback.validate)
+  const enforcement = host.run(rollback.enforce)
+  assert.deepEqual({
+    bootFailed: interrupted.status !== 0, bootContinued: interrupted.stdout.includes('CONTINUE_BOOT'),
+    digestAfterBoot, validation: validation.status, enforcement: enforcement.status,
+    downloaded: existsSync(join(host.dir, 'downloads')), restored: readFileSync(host.running).equals(originalBytes),
+  }, {
+    bootFailed: true, bootContinued: false, digestAfterBoot: null, validation: 101, enforcement: 100,
+    downloaded: true, restored: true,
+  }, enforcement.stderr)
+  assert.equal(readFileSync(digest, 'utf8'), originalDigest)
+  assert.deepEqual(readFileSync(host.binary), originalBytes)
+  assert.equal(host.run(rollback.validate).status, 100)
+})
+
+test('boot receipt invalidation must succeed before extraction', t => {
+  const host = healthyRunner(t, 'release')
+  const rebuilt = healthyRunner(t, 'release', 'second build of 1.2.3')
+  rmSync(host.binary)
+  assert.equal(host.bootOn(host.binary).status, 0)
+  const bytes = readFileSync(host.binary)
+  const record = readFileSync(host.binary + '.installed-version')
+  const digest = host.binary + '.oci-digest'
+  rmSync(digest)
+  mkdirSync(digest)
+  const result = rebuilt.bootOn(host.binary)
+  assert.deepEqual(readFileSync(host.binary), bytes, 'failed removal must leave the installed bytes in place')
+  assert.deepEqual(readFileSync(host.binary + '.installed-version'), record)
+  assert.notEqual(result.status, 0)
+  assert.doesNotMatch(result.stdout, /CONTINUE_BOOT/)
+})
+
+test('boot receipt survives rejected staged bytes and is cleared when a staged build replaces a release', t => {
+  const host = healthyRunner(t, 'release')
+  const staged = healthyRunner(t, 'build', 'commit build')
+  rmSync(host.binary)
+  assert.equal(host.bootOn(host.binary).status, 0)
+  const digest = host.binary + '.oci-digest'
+  const originalDigest = readFileSync(digest)
+  const originalBytes = readFileSync(host.binary)
+  const archive = join(staged.dir, 'archive')
+  const verified = readFileSync(archive)
+  writeFileSync(archive, 'damaged download')
+  assert.notEqual(staged.bootOn(host.binary).status, 0)
+  assert.deepEqual(readFileSync(host.binary), originalBytes)
+  assert.deepEqual(readFileSync(digest), originalDigest)
+
+  writeFileSync(archive, verified)
+  const replaced = staged.bootOn(host.binary)
+  assert.equal(replaced.status, 0, replaced.stderr)
+  assert.deepEqual(readFileSync(host.binary), readFileSync(staged.binary))
+  assert.equal(existsSync(digest), false)
+})
+
+test('rollback receipt write failure withholds compliance until the digest can be published', t => {
+  const host = healthyRunner(t, 'release')
+  const digest = host.binary + '.oci-digest'
+  const expected = readFileSync(digest)
+  rmSync(digest)
+  mkdirSync(digest + '.new')
+  const policy = renderPolicyScripts({ ...host.current, allowDowngrade: true })
+  const failed = host.run(policy.enforce)
+  assert.notEqual(failed.status, 100, 'the verified archive was installed but its digest was not published')
+  assert.equal(existsSync(digest), false)
+  assert.equal(host.run(policy.validate).status, 101)
+
+  rmSync(digest + '.new', { recursive: true })
+  const retry = host.run(policy.enforce)
+  assert.equal(retry.status, 100, retry.stderr)
+  assert.deepEqual(readFileSync(digest), expected)
+  assert.equal(host.run(policy.validate).status, 100)
+})
 
 for (const source of ['release', 'build'] as const) test(`a healthy legacy ${source} Runner verifies its artifact before an offline upgrade`, (t) => {
   const { dir, binary, running, current, next, hash, run } = healthyRunner(t, source)
