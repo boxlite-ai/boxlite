@@ -27,7 +27,6 @@ function context(event: string, draft = false, selected = true) {
   const spec = workflow().jobs.changes.outputs
   const outputs = Object.fromEntries([...sdkSuites, 'api', 'setup'].map((suite) => [suite,
     String(evaluate(spec[suite], { github, steps: { filter: { outputs: filter } } }))]))
-  outputs['sdk-tests-enabled'] = String(evaluate(spec['sdk-tests-enabled'] ?? 'true', { github }))
   outputs.infra = String(selected)
   return { github, cancelled: () => false, needs: { changes: { result: 'success', outputs } } }
 }
@@ -44,17 +43,15 @@ test('PR lifecycle triggers include becoming ready and returning to draft', () =
   }
 })
 
-for (const [event, draft, expected] of [
-  ['pull_request', true, false], ['pull_request', false, true],
-  ['push', false, true], ['merge_group', false, true],
-  ['schedule', false, true], ['workflow_dispatch', false, true],
-] as const) {
-  test(`SDK jobs retain selection on ${event}, draft=${draft}`, () => {
+for (const event of ['pull_request', 'push', 'merge_group', 'schedule', 'workflow_dispatch']) {
+  test(`SDK jobs retain selection on ${event} when planning runs`, () => {
     const jobs = workflow().jobs
+    const selected = context(event)
+    assert.equal(evaluate(jobs.changes.if, selected), true)
     for (const suite of sdkSuites) {
-      assert.equal(evaluate(jobs[suite].if, context(event, draft)), expected, suite)
+      assert.equal(evaluate(jobs[suite].if, selected), true, suite)
       if (event !== 'schedule' && event !== 'workflow_dispatch') {
-        assert.equal(evaluate(jobs[suite].if, context(event, draft, false)), false, `${suite}: unchanged files`)
+        assert.equal(evaluate(jobs[suite].if, context(event, false, false)), false, `${suite}: unchanged files`)
       }
     }
   })
@@ -89,7 +86,6 @@ test('Go and Rust selection follows the artifacts each suite uses', () => {
   const native = Object.entries<any>(jobs).filter(([id]) => id.startsWith('build-test-') || id === 'go' || id.startsWith('go-'))
   for (const [id, job] of native) {
     assert.equal(evaluate(job.if, ctx), true, id)
-    assert.equal(evaluate(job.if, context('pull_request', true)), false, id)
   }
   ctx.needs.changes.outputs.rust = 'true'
   ctx.needs.changes.outputs.go = 'false'
@@ -128,7 +124,7 @@ test('a failed native producer blocks only tests that need its artifacts', () =>
   }
 })
 
-test('returning to draft cancels the same PR run instead of leaving the SDK matrix active', () => {
+test('returning to draft cancels the previous Test run for that PR', () => {
   const concurrency = workflow().concurrency
   const draft = context('pull_request', true)
   const ready = context('pull_request', false)
@@ -138,21 +134,19 @@ test('returning to draft cancels the same PR run instead of leaving the SDK matr
   assert.equal(evaluate(concurrency['cancel-in-progress'], draft), true)
 })
 
-test('drafts retain formatting, lint and API checks', () => {
+test('drafts retain formatting and lint checks', () => {
   const ctx = context('pull_request', true)
   Object.assign(ctx.needs.changes.outputs, { c: 'true', quality: 'true' })
   for (const job of ['rustfmt', 'clippy', 'python', 'node', 'c', 'go']) {
     assert.equal(evaluate(workflow('lint.yml').jobs[job].if, ctx), true, job)
   }
-  assert.equal(evaluate(workflow().jobs.api.if, ctx), true)
 })
 
-test('workflow and infrastructure changes run hosted regressions even on drafts', () => {
+test('workflow and infrastructure changes run hosted regressions on ready PRs', () => {
   const spec = workflow()
   const infra = spec.jobs.infra
-  assert.ok(infra, 'lightweight CI needs the infrastructure regression suite')
-  assert.equal(evaluate(infra.if, context('pull_request', true)), true)
-  assert.equal(evaluate(infra.if, context('pull_request', true, false)), false)
+  assert.equal(evaluate(infra.if, context('pull_request')), true)
+  assert.equal(evaluate(infra.if, context('pull_request', false, false)), false)
   assert.ok(infra.steps.some((step: any) => step.run === 'make coverage:infra'))
   assert.ok(!infra.steps.some((step: any) => step.uses === './.github/actions/setup-infra'),
     'regressions need no Pulumi CLI, stage configuration, or deployment setup')
@@ -171,11 +165,24 @@ test('workflow and infrastructure changes run hosted regressions even on drafts'
   }
 })
 
-test('deferring SDK coverage never substitutes a no-coverage-changes upload', () => {
-  const ctx = context('pull_request', true)
-  ctx.needs.changes.outputs.api = 'false'
-  for (const suite of sdkSuites) assert.equal(ctx.needs.changes.outputs[suite], 'true', suite)
-  assert.equal(evaluate(workflow().jobs['coverage-empty'].if, ctx), false)
+test('a draft PR defers every job without reporting a passing required Test check', () => {
+  const { jobs } = workflow()
+  const draft = context('pull_request', true)
+  assert.equal(evaluate(jobs.changes.if, draft), false, 'drafts skip test planning')
+  for (const [id, job] of Object.entries<any>(jobs)) {
+    if (id === 'changes' || id === 'test-conclusion') continue
+    assert.ok([job.needs].flat().includes('changes'), `${id} must depend on test planning`)
+    assert.doesNotMatch(job.if ?? '', /\b(?:always|cancelled|failure)\(/, id)
+  }
+
+  const conclusion = jobs['test-conclusion']
+  assert.equal(evaluate(conclusion.if, draft), false)
+  assert.equal(evaluate(conclusion.name, draft), 'Test (deferred until Ready)')
+  for (const event of ['pull_request', 'push', 'merge_group', 'schedule', 'workflow_dispatch']) {
+    const active = context(event)
+    assert.equal(evaluate(conclusion.if, active), true, event)
+    assert.equal(evaluate(conclusion.name, active), 'Test (conclusion)', event)
+  }
 })
 
 test('the required conclusion propagates infrastructure regression failures', () => {

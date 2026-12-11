@@ -404,7 +404,7 @@ function checkCoverageJob(suite: string, command: string, report: string) {
     expression.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), context, { timeout: 1000 })
   for (const event of ['pull_request', 'push', 'merge_group', 'schedule', 'workflow_dispatch']) {
     for (const selected of ['true', 'false']) {
-      const github = { event_name: event, event: { pull_request: { draft: true } } }
+      const github = { event_name: event, event: { pull_request: { draft: false } } }
       const output = String(evaluate(jobs.changes.outputs[suite], { github, steps: { filter: { outputs: { [suite]: selected } } } }))
       assert.equal(evaluate(job.if, { github, needs: { changes: { outputs: { [suite]: output } } } }),
         selected === 'true' || event === 'schedule' || event === 'workflow_dispatch')
@@ -434,7 +434,7 @@ for (const [suite, command, report] of [
   ['plugins', 'make plugin:boxlite:coverage', 'target/coverage/plugins/coverage.xml'],
   ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info,target/coverage/infra/runner.lcov'],
 ]) {
-  test(`${suite} coverage runs on drafts and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
+  test(`${suite} coverage runs when selected and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
 }
 
 function selectsEmptyCoverage(outputs: Record<string, string>, result = 'success', event = 'pull_request') {

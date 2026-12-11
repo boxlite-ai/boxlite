@@ -102,8 +102,9 @@ env:
   YARN_HTTP_RETRY: '3'
 
 jobs:
-  # Detect which files changed to conditionally run tests
+  # All test and coverage jobs depend on this plan and wait until the PR is ready.
   changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: boxlite
     permissions:
       contents: read
@@ -119,8 +120,6 @@ jobs:
       artifact-retention-days: ${{ steps.config.outputs.artifact-retention-days }}
       python-test-matrix: ${{ steps.native.outputs.python-test-matrix }}
       node-test-matrix: ${{ steps.native.outputs.node-test-matrix }}
-      # Keep file selection separate: deferred SDK coverage is not an empty diff.
-      sdk-tests-enabled: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
       rust: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
       python: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.python == 'true' }}
       node: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.node == 'true' }}
@@ -398,7 +397,7 @@ jobs:
   infra:
     name: Workflow and infrastructure checks
     needs: changes
-    if: ${{ needs.changes.outputs.infra == 'true' || (needs.changes.outputs['sdk-tests-enabled'] == 'true' && needs.changes.outputs.rust == 'true') }}
+    if: ${{ needs.changes.outputs.infra == 'true' || needs.changes.outputs.rust == 'true' }}
     runs-on: boxlite
     timeout-minutes: 10
     permissions:
@@ -436,7 +435,7 @@ jobs:
   build-test-guest:
     name: Build Linux guest (linux-x64-gnu)
     needs: changes
-    if: &native-x64-selected ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.go == 'true') }}
+    if: &native-x64-selected ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.go == 'true' }}
     runs-on: &native-runner ${{ matrix.platform.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.platform.os }}
     strategy: &linux-x64-platform
       matrix:
@@ -474,7 +473,7 @@ jobs:
   build-test-guest-arm64:
     name: Build Linux guest (linux-arm64-gnu)
     needs: changes
-    if: &go-selected ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.go == 'true' }}
+    if: &go-selected ${{ needs.changes.outputs.go == 'true' }}
     runs-on: *native-runner
     strategy: &linux-arm64-platform
       matrix:
@@ -579,7 +578,7 @@ jobs:
   rust:
     name: Rust Tests (${{ matrix.platform.target }})
     needs: changes
-    if: &rust-selected ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
+    if: &rust-selected ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
@@ -724,7 +723,7 @@ jobs:
     needs: changes
     if: >-
       ${{ needs.changes.outputs.is-release == 'true' ||
-          (github.event_name != 'merge_group' && needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true') }}
+          (github.event_name != 'merge_group' && needs.changes.outputs.rust == 'true') }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
       matrix:
@@ -769,7 +768,7 @@ jobs:
   serve-rest-e2e:
     name: REST Server E2E (Linux)
     needs: [changes, build-test-runtime]
-    if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: boxlite-4vcpu-16gbmem-64gbdisk
     timeout-minutes: 45
     permissions:
@@ -815,7 +814,7 @@ jobs:
   python:
     name: Python Tests (${{ matrix.platform.target }} / Python ${{ matrix.python-version }})
     needs: changes
-    if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.python == 'true' }}
+    if: ${{ needs.changes.outputs.python == 'true' }}
     runs-on: ${{ matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
     strategy:
       fail-fast: false
@@ -852,7 +851,7 @@ jobs:
   node:
     name: Node.js Tests (${{ matrix.platform.target }} / Node ${{ matrix.node-version }})
     needs: changes
-    if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.node == 'true' }}
+    if: ${{ needs.changes.outputs.node == 'true' }}
     runs-on: ${{ matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
     strategy:
       fail-fast: false
@@ -1061,7 +1060,7 @@ jobs:
     name: Go Tests (darwin-arm64)
     needs: [changes, build-test-guest-arm64]
     if: >-
-      ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.go == 'true' &&
+      ${{ needs.changes.outputs.go == 'true' &&
           (github.event_name != 'merge_group' || needs.changes.outputs.is-release == 'true') }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
@@ -1357,8 +1356,7 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
-  # A skipped test job cannot publish Codecov's separately required status.
-  # Validate the PR's changed files with Codecov instead of forcing a pass.
+  # Codecov validates changed files before reporting that a selected run needs no coverage.
   coverage-empty:
     name: Codecov (no coverage changes)
     needs: changes
@@ -1392,7 +1390,10 @@ jobs:
   # Report queue cancellations and require successful macOS tests for release entries.
   # NOTE: keep `needs` in sync with the jobs above when adding/removing jobs.
   test-conclusion:
-    name: Test (conclusion)
+    # GitHub treats a skipped job as passing. Use a different check name on drafts.
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.event.pull_request.draft &&
+          'Test (deferred until Ready)' || 'Test (conclusion)' }}
     needs:
       - changes
       - infra
@@ -1415,7 +1416,9 @@ jobs:
       - plugins
       - guest_artifacts
       - coverage-empty
-    if: ${{ !cancelled() || github.event_name == 'merge_group' }}
+    if: >-
+      ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+          (!cancelled() || github.event_name == 'merge_group') }}
     runs-on: boxlite
     permissions: {}
     steps:
