@@ -208,6 +208,172 @@ fn history(newest_first: Vec<Value>) -> String {
 }
 
 #[tokio::test]
+async fn opencode_controls_use_native_session_scope() {
+    let (session, requests) = scripted_session(vec![
+        ok(json!({ "data": {} })),
+        ok(json!({ "interrupted": false })),
+        respond("204 No Content", Value::Null),
+    ]);
+    let state = session.turn_state("msg_earlier", AgentTurnStatus::Completed, None);
+    let agent = Agent::new(session);
+    let turn = agent.turn(state);
+    let control = AgentControlOptions::default();
+
+    let receipt = turn
+        .steer("change direction", control.clone())
+        .await
+        .unwrap();
+    turn.interrupt(control.clone()).await.unwrap();
+    agent.close(control).await.unwrap();
+
+    assert_eq!(receipt.turn_id, "msg_earlier");
+    assert_eq!(receipt.status, AgentSteeringStatus::Accepted);
+    assert!(is_message_id(&receipt.id));
+    assert_eq!(
+        request_lines(&requests),
+        [
+            "POST /api/session/ses_test/prompt HTTP/1.1",
+            "POST /api/session/ses_test/interrupt HTTP/1.1",
+            "DELETE /api/session/ses_test HTTP/1.1",
+        ]
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        body_of(&requests[0]),
+        json!({ "id": receipt.id, "text": "change direction", "delivery": "steer" })
+    );
+    assert_eq!(body_of(&requests[1]), json!({}));
+}
+
+#[tokio::test]
+async fn opencode_replies_use_the_pending_request_owner_and_native_payload() {
+    for (id, request, reply, expected) in [
+        (
+            "per_own",
+            json!({ "source": {"messageID": "msg_step"} }),
+            AgentResponse::Permission { approved: true },
+            json!({ "decision": "once" }),
+        ),
+        (
+            "per_own",
+            json!({}),
+            AgentResponse::Permission { approved: false },
+            json!({ "decision": "reject" }),
+        ),
+        (
+            "frm_own",
+            json!({ "metadata": { "tool": { "messageID": "msg_step" } }, "fields": [{ "key": "q0", "type": "string" }] }),
+            AgentResponse::Answer {
+                text: "A".into(),
+                data: None,
+            },
+            json!({ "answer": { "q0": "A" } }),
+        ),
+        (
+            "frm_own",
+            json!({ "metadata": { "tool": { "messageID": "msg_step" } } }),
+            AgentResponse::Answer {
+                text: String::new(),
+                data: Some(
+                    serde_json::value::RawValue::from_string(r#"{"q0":["A"],"q1":false}"#.into())
+                        .unwrap(),
+                ),
+            },
+            json!({ "answer": { "q0": ["A"], "q1": false } }),
+        ),
+    ] {
+        let child = expected["decision"] == "reject";
+        let owner = if child { "ses_child" } else { "ses_test" };
+        let mut request = request;
+        request["id"] = json!(id);
+        request["sessionID"] = json!(owner);
+        let mut responses = vec![
+            ok(json!({ "data": [request] })),
+            history(vec![assistant("msg_step", "", None), user("msg_1", 10.0)]),
+        ];
+        if child {
+            responses.push(ok(
+                json!({ "data": { "parentID": "ses_test", "time": { "created": 11.0 } } }),
+            ));
+        }
+        responses.extend([
+            respond("204 No Content", Value::Null),
+            empty(),
+            history(vec![idle("succeeded"), user("msg_1", 10.0)]),
+        ]);
+        let (session, requests) = scripted_session(responses);
+        let session = Session::new(
+            session.server,
+            &json!({ "id": "ses_test", "location": { "directory": "/work/a &b+" } }),
+        )
+        .unwrap();
+        let turn = Agent::new(session)
+            .respond(id, reply, AgentControlOptions::default())
+            .await
+            .unwrap();
+        let snapshot = turn.state().unwrap();
+        assert_eq!(snapshot.id, "msg_1");
+        assert_eq!(snapshot.status, AgentTurnStatus::Completed);
+        let resource = if id.starts_with("per_") {
+            "permission"
+        } else {
+            "form"
+        };
+        let expected_list = if resource == "permission" {
+            "/api/permission/request"
+        } else {
+            "/api/form"
+        };
+        assert_eq!(
+            request_lines(&requests)[0],
+            format!("GET {expected_list}?location%5Bdirectory%5D=%2Fwork%2Fa%20%26b%2B HTTP/1.1")
+        );
+        let request = format!("POST /api/session/{owner}/{resource}/{id}/reply HTTP/1.1");
+        let requests = requests.lock().unwrap();
+        let posted = requests
+            .iter()
+            .find(|received| received.lines().next() == Some(&request))
+            .unwrap();
+        assert_eq!(body_of(posted), expected);
+    }
+}
+
+#[tokio::test]
+async fn opencode_rejects_replies_for_unrelated_sessions_and_mismatched_types() {
+    for (owner, is_not_found) in [("ses_sibling", true), ("ses_test", false)] {
+        let (session, requests) = scripted_session(vec![
+            ok(
+                json!({ "data": [{ "id": "per_own", "sessionID": owner, "source": { "messageID": "msg_step" } }] }),
+            ),
+            history(vec![
+                assistant("msg_step", "", None),
+                user("msg_1", 10.0),
+                idle("succeeded"),
+            ]),
+            ok(json!({ "data": {} })),
+        ]);
+        let reply = AgentResponse::Answer {
+            text: "yes".into(),
+            data: None,
+        };
+        let error = Agent::new(session)
+            .respond("per_own", reply, AgentControlOptions::default())
+            .await
+            .unwrap_err();
+        if is_not_found {
+            assert!(matches!(error, BoxliteError::NotFound(_)), "{error}");
+        } else {
+            assert!(matches!(error, BoxliteError::InvalidArgument(_)), "{error}");
+        }
+        assert!(
+            request_lines(&requests)
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+}
+
+#[tokio::test]
 async fn send_queues_text_under_a_minted_id_with_the_password() {
     // The extra byte makes the Basic credentials require Base64 padding.
     let password = format!("{}x", uuid::Uuid::new_v4());
@@ -1058,9 +1224,8 @@ fn session_request_mints_an_id_and_maps_model_and_directory() {
             { "action": "read", "resource": "*.env", "effect": "deny" },
             { "action": "read", "resource": "*.env.*", "effect": "deny" },
             { "action": "read", "resource": "*.env.example", "effect": "allow" },
-            { "action": "question", "resource": "*", "effect": "deny" },
         ]),
-        "asks nobody can answer are denied"
+        "secret files stay blocked even with question and permission replies enabled"
     );
 
     options.config.model = Some("model-without-provider".into());

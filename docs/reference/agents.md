@@ -123,6 +123,10 @@ read receives it. Plain `next()` has no per-read cancellation.
 | `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input |
 | `turn.wait` | Polls every 500 ms. A timeout, an `unknown` turn, or a completed, cancelled or failed turn without a recorded result returns `InvalidState`; it never interrupts |
 | `agent.events` | Live events of the session and of subagent sessions created while the stream is open; `cursor` is `None` and `after` is rejected. Events of the session itself that name an input in OpenCode's `inboxID` carry it as `turn_id`; subagent events have none. Opening the stream fails with `Network` after 30 s without a response. The stream ends with one error, after any events that arrived before it: `Network` when the native stream ends or fails, `Internal` for an event that is not UTF-8 JSON or a subagent session ID that OpenCode would not mint, `ResourceExhausted` for an event over 1 MiB or a 1,001st subagent session |
+| `agent.close` | Deletes the OpenCode session, its child sessions, and their history |
+| `turn.steer` | Submits an input to the session. The receipt confirms admission only |
+| `turn.interrupt` | Stops the session's current execution. An idle interruption succeeds |
+| `agent.respond` | Replies to a pending question or permission request. Permission approval applies once |
 | `agent.config`, `agent.capabilities` | The session model; the operations above, with unknown limits as `None` |
 
 BoxLite runs OpenCode's own managed service, the `opencode serve --service`
@@ -145,15 +149,18 @@ process that `opencode service start` launches, so OpenCode's recovery applies:
   tool call may run twice. Background shells end cancelled. A clone of a Box with a
   turn in flight resumes its own copy of that turn.
 
-Sessions deny reading `.env` and `.env.*` files (`.env.example` stays readable)
-and OpenCode's `question` tool. OpenCode's defaults would ask first, nobody can
-answer through BoxLite yet, and a pending ask holds every later input; denied, the
-tool call fails and the turn continues. A turn waiting on another permission, such
-as one asked in a subagent, lists it in its snapshot. A subagent's request belongs
-to the turn that created the subagent, or to a later turn that sends it a follow-up
-and is still waiting on it. Answering requests through
-BoxLite is not available yet; every other operation and option returns
-`Unsupported` before reaching OpenCode.
+Sessions deny reading `.env` and `.env.*` files (`.env.example` stays readable).
+A turn waiting on a question or permission lists it in its snapshot. A subagent's
+request belongs to its creating turn or a later turn waiting on a follow-up.
+
+The OpenCode adapter follows native session scope for steering and interruption.
+If a newer turn has started, either action may affect that turn.
+
+For a question with one string field, pass the answer as text. For other forms,
+pass an object keyed by the native field keys in the answer's `data`. A pending
+question holds the session until answered or interrupted. Create a new agent
+to test questions if the existing session was created with a question deny rule.
+Control operations reject explicit idempotency keys.
 
 Run [`agent_opencode.rs`](../../src/boxlite/examples/agent_opencode.rs) for a
 complete example.
