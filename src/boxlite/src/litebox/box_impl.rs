@@ -164,7 +164,8 @@ pub(crate) struct BoxImpl {
     live: OnceCell<LiveState>,
 
     /// Single-flights Container.Start across implicit and explicit callers.
-    /// Bootstrap and reattach pre-set the cell when init is already running.
+    /// Bootstrap, reattach, and checkpoint restore pre-set the cell when init
+    /// is already running or restored.
     container_start: Arc<OnceCell<()>>,
     /// Completion of the one background start scheduled by explicit callers.
     started_rx: Mutex<Option<oneshot::Receiver<()>>>,
@@ -487,7 +488,10 @@ impl BoxImpl {
     /// refused (docker refuses `exec` on a non-running container too); a stopped
     /// *box* is still woken up.
     fn ensure_usable_without_rerunning_main(&self, op: &str) -> BoxliteResult<()> {
-        let status = self.state.read().status;
+        let (status, pending_memory_restore) = {
+            let state = self.state.read();
+            (state.status, state.pending_memory_restore)
+        };
 
         // Already up: nothing to boot, nothing to re-run.
         if status == BoxStatus::Running {
@@ -515,7 +519,8 @@ impl BoxImpl {
         // A box with no command of its own boots the image's default — the
         // cloud's agent daemon, the SDK's boot-and-exec — and waking that is the
         // whole point of the implicit start, so it stays.
-        if self.has_user_main_command() {
+        // A memory restore resumes the existing init instead of running it anew.
+        if !pending_memory_restore && self.has_user_main_command() {
             let already = if status == BoxStatus::Stopped {
                 "its main command has already run, and starting the box again would run it \
                  a second time"
@@ -958,7 +963,7 @@ impl BoxImpl {
 
         // Publish the terminal state only after persistence succeeds, so a failed
         // write cannot make this run look like a stale handle on the next retry.
-        {
+        let (remove_checkpoint, row_exists) = {
             let mut current = self.state.write();
             let mut state = current.clone();
 
@@ -989,7 +994,12 @@ impl BoxImpl {
                 }
             }
 
-            if was_persisted {
+            let remove_checkpoint = !state.status.is_configured();
+            if remove_checkpoint {
+                state.pending_memory_restore = false;
+            }
+
+            let row_exists = if was_persisted {
                 // Box was persisted - sync to DB
                 // Note: If the box was already removed (e.g., by cleanup after init failure),
                 // this will return NotFound. We ignore that error since the box is already gone.
@@ -1002,22 +1012,36 @@ impl BoxImpl {
                     ),
                 };
                 match result {
-                    Ok(()) => {}
+                    Ok(()) => true,
                     Err(BoxliteError::NotFound(_)) => {
                         tracing::debug!(
                             box_id = %self.config.id,
                             "Box already removed from DB during stop (likely cleanup after init failure)"
                         );
-                        *current = state;
-                        return Ok(StopCommit::Settled);
+                        false
                     }
                     Err(e) => return Err(e),
                 }
             } else {
                 // Box was never started - persist now so it survives restarts
                 self.runtime.box_manager.add_box(&self.config, &state)?;
-            }
+                true
+            };
             *current = state;
+            (remove_checkpoint, row_exists)
+        };
+
+        if remove_checkpoint {
+            let path = self.layout.checkpoint_dir();
+            if let Err(error) = std::fs::remove_dir_all(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(box_id = %self.id(), path = %path.display(), %error,
+                    "Failed to remove checkpoint directory on stop");
+            }
+        }
+        if !row_exists {
+            return Ok(StopCommit::Settled);
         }
 
         // Invalidate cache so new handles get fresh BoxImpl
@@ -1404,8 +1428,9 @@ impl BoxImpl {
         self.container_start.initialized()
     }
 
-    /// Run the container's init exactly once. Bootstrap and reattach pre-set
-    /// the cell; otherwise it single-flights Container.Start.
+    /// Run the container's init exactly once. Bootstrap, reattach, and
+    /// checkpoint restore pre-set the cell; otherwise it single-flights
+    /// Container.Start.
     async fn ensure_container_started(&self, live: &LiveState) -> BoxliteResult<()> {
         if self.is_started() && !self.shutdown_token.is_cancelled() {
             return Ok(());
@@ -1472,6 +1497,70 @@ impl BoxImpl {
             .ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
     }
 
+    /// Called only after Running is persisted and the cleanup guard is disarmed.
+    fn finish_checkpoint_restore(&self) {
+        // The restored container has already started; do not send Container.Start.
+        let _ = self.container_start.set(());
+        for listener in &self.event_listeners {
+            listener.on_box_started(self.id());
+        }
+
+        // The VM still uses guest-rootfs.ext4. Reclaim all one-shot restore artifacts.
+        let checkpoint_dir = self.layout.checkpoint_dir();
+        let entries = match std::fs::read_dir(&checkpoint_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::warn!(
+                    box_id = %self.id(),
+                    path = %checkpoint_dir.display(),
+                    %error,
+                    "Failed to read staged checkpoint directory after restore"
+                );
+                return;
+            }
+        };
+        let guest_rootfs_name =
+            std::ffi::OsStr::new(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(
+                        box_id = %self.id(),
+                        path = %checkpoint_dir.display(),
+                        %error,
+                        "Failed to inspect staged checkpoint entry after restore"
+                    );
+                    continue;
+                }
+            };
+            if entry.file_name() == guest_rootfs_name {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = entry
+                .file_type()
+                .map(|file_type| file_type.is_dir())
+                .unwrap_or(false);
+            let remove_result = if is_dir {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(error) = remove_result
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    box_id = %self.id(),
+                    path = %path.display(),
+                    %error,
+                    "Failed to remove one-shot checkpoint artifact after restore"
+                );
+            }
+        }
+    }
+
     /// Return the cancellation token for VM/container bootstrap.
     ///
     /// Detached boxes ignore runtime shutdown during bootstrap so `runtime.get()`
@@ -1500,9 +1589,6 @@ impl BoxImpl {
         allow_start: bool,
         start_container: bool,
     ) -> BoxliteResult<(LiveState, bool)> {
-        use super::BoxBuilder;
-        use std::sync::Arc;
-
         let state = self.state.read().clone();
         if !allow_start && state.status != BoxStatus::Running {
             return Err(BoxliteError::InvalidState(format!(
@@ -1510,16 +1596,34 @@ impl BoxImpl {
                 self.config.id
             )));
         }
-        let is_first_start = state.status == BoxStatus::Configured;
-        // Reattaching to a live box: its init is already running, so mark the
-        // container-start done up front — `ensure_container_started` must not try
-        // to run it a second time.
         let adopting_running = state.status == BoxStatus::Running;
+        let result = self
+            .build_live_state(state, adopting_running, start_container)
+            .await;
+        if result.is_err() {
+            // Spawn or cleanup may have persisted a newer state (including consuming
+            // the pending restore). Read it after the build's cleanup guard drops.
+            let mut state = self.state.write();
+            if let Ok(persisted) = self.runtime.box_manager.update_box(self.id()) {
+                *state = persisted;
+            }
+        }
+        result
+    }
 
+    async fn build_live_state(
+        &self,
+        mut state: BoxState,
+        adopting_running: bool,
+        start_container: bool,
+    ) -> BoxliteResult<(LiveState, bool)> {
+        use super::BoxBuilder;
+        use std::sync::Arc;
+
+        let is_first_start = state.status == BoxStatus::Configured;
         // Build the box (lock is held)
         // New and restarted VMs remain guarded until DB persistence succeeds.
         // Running adoption disarms cleanup before reconnecting to the live VM.
-        let mut state = state;
         let persisted = self.runtime.box_manager.update_box(self.id())?;
         state.outbound_policy = persisted.outbound_policy;
         let mut config = self.config.clone();
@@ -1554,6 +1658,7 @@ impl BoxImpl {
         is_first_start: bool,
     ) -> BoxliteResult<(LiveState, bool)> {
         let container_started = built.container_started;
+        let mut restoring_checkpoint = false;
 
         let commit_result: BoxliteResult<()> = (|| {
             // If shutdown cancelled a non-detached box after Bootstrap(auto_start=true)
@@ -1562,7 +1667,7 @@ impl BoxImpl {
             // Detached boxes continue committing Running so runtime.get() can adopt them.
             if !adopting_running
                 && !self.config.options.detach
-                && container_started
+                && (container_started || built.restoring_checkpoint)
                 && self.shutdown_token.is_cancelled()
             {
                 return Err(BoxliteError::Stopped(format!(
@@ -1618,7 +1723,12 @@ impl BoxImpl {
             // exit file in Container.Init.
             next_state.exit_code = None;
 
+            restoring_checkpoint =
+                !adopting_running && (built.restoring_checkpoint || state.pending_memory_restore);
             next_state.record_resolved_image(built.resolved_image.take());
+            if restoring_checkpoint {
+                next_state.pending_memory_restore = false;
+            }
 
             // Initialize health status if health check is configured
             if self.config.options.advanced.health_check.is_some() {
@@ -1681,6 +1791,9 @@ impl BoxImpl {
         // All operations succeeded - disarm the cleanup guard and move the
         // handler into LiveState.
         let live_state = built.disarm_into_live_state();
+        if restoring_checkpoint {
+            self.finish_checkpoint_restore();
+        }
 
         // Archive any leftover crash artifact from a prior lifecycle so
         // the next attach preflight doesn't trip on stale evidence.
@@ -3489,3 +3602,7 @@ mod bootstrap_shutdown_tests;
 #[cfg(test)]
 #[path = "ssh_tests.rs"]
 mod ssh_tests;
+
+#[cfg(test)]
+#[path = "tests/checkpoint_restore_commit.rs"]
+mod checkpoint_restore_commit_tests;

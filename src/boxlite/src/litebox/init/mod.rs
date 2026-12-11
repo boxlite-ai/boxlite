@@ -67,7 +67,6 @@ pub(crate) struct BuiltBox {
     /// Whether Bootstrap also ran the container's init.
     pub(crate) container_started: bool,
     /// Whether this build restored a VM from a memory checkpoint.
-    #[allow(dead_code)]
     pub(crate) restoring_checkpoint: bool,
     /// Present when this build made a new disk from a registry image; see
     /// [`crate::litebox::state::BoxState::resolved_image`].
