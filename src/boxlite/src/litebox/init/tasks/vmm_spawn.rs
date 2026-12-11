@@ -27,8 +27,11 @@ use async_trait::async_trait;
 use boxlite_shared::BoxTransport;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
 
-pub struct VmmSpawnTask;
+pub struct VmmSpawnTask {
+    pub(crate) shutdown_token: CancellationToken,
+}
 
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
@@ -89,6 +92,12 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
+        if self.shutdown_token.is_cancelled() {
+            let err = BoxliteError::Stopped(format!("VMM spawn cancelled for box {box_id}"));
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
+
         // Gather all inputs from previous tasks, and the declared directories of this start
         let (inputs, declared) = {
             let mut ctx = ctx.lock().await;
@@ -100,6 +109,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             build_config(&box_id, &inputs, declared)
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+
+        if self.shutdown_token.is_cancelled() {
+            let err = BoxliteError::Stopped(format!(
+                "VMM spawn cancelled before starting shim for box {box_id}"
+            ));
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
 
         // Spawn VM
         let handler = spawn_vm(&box_id, &instance_spec, &inputs)

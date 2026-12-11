@@ -66,8 +66,12 @@ RPC all consume this budget; VM and container startup time is excluded.
 Connection or queueing delays can leave less than 10 seconds for guest cleanup.
 Local runtime shutdown rejects new SSH operations and cancels interface
 acquisition, container startup, and RPCs. For detached boxes, in-progress VM
-initialization finishes before cancellation is returned so they remain
-recoverable; non-detached auto-started boots are cancelled and rolled back.
+initialization gets a 30-second grace period: if it finishes within the grace
+period, it publishes `Running` so a new runtime can reattach via `runtime.get()`;
+if it exceeds 30 seconds (for example, a slow image pull or an unresponsive
+guest), initialization is aborted, `CleanupGuard` stops the VM, and the box
+persists as `Failed` (not `Running`). Non-detached auto-started boots are
+cancelled and rolled back immediately.
 Operations are not automatically retried.
 Timeout or cancellation does not undo changes the guest may already have
 applied.

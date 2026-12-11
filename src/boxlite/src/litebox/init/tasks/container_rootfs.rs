@@ -16,14 +16,25 @@ use crate::runtime::options::RootfsSpec;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+use tokio_util::sync::CancellationToken;
 
-pub struct ContainerRootfsTask;
+pub struct ContainerRootfsTask {
+    pub(crate) shutdown_token: CancellationToken,
+}
 
 #[async_trait]
 impl PipelineTask<InitCtx> for ContainerRootfsTask {
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
+
+        if self.shutdown_token.is_cancelled() {
+            let err = BoxliteError::Stopped(format!(
+                "Container rootfs preparation cancelled for box {box_id}"
+            ));
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
 
         let (
             rootfs_spec,
@@ -63,21 +74,29 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             )
         };
 
-        let (container_image_config, disk, resolved_image) = run_container_rootfs(
-            &rootfs_spec,
-            &env,
-            &runtime,
-            &layout,
-            reuse_rootfs,
-            disk_size_gb,
-            entrypoint_override.as_deref(),
-            cmd_override.as_deref(),
-            user_override.as_deref(),
-            working_dir_override.as_deref(),
-            built_from.as_ref(),
-        )
-        .await
-        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        let (container_image_config, disk, resolved_image) = tokio::select! {
+            biased;
+            _ = self.shutdown_token.cancelled() => {
+                let err = BoxliteError::Stopped(format!(
+                    "Container rootfs preparation cancelled for box {box_id}"
+                ));
+                log_task_error(&box_id, task_name, &err);
+                return Err(err);
+            }
+            result = run_container_rootfs(
+                &rootfs_spec,
+                &env,
+                &runtime,
+                &layout,
+                reuse_rootfs,
+                disk_size_gb,
+                entrypoint_override.as_deref(),
+                cmd_override.as_deref(),
+                user_override.as_deref(),
+                working_dir_override.as_deref(),
+                built_from.as_ref(),
+            ) => result.inspect_err(|e| log_task_error(&box_id, task_name, e))?,
+        };
 
         let mut ctx = ctx.lock().await;
         ctx.container_image_config = Some(container_image_config);
