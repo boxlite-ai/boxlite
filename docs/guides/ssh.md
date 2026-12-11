@@ -78,7 +78,11 @@ in-progress initialization finishes, drop the old `BoxliteRuntime` along with
 all of its clones, box handles, and SSH handles to release the home directory
 lock, then open a new `BoxliteRuntime` on the same home directory before calling
 `runtime.get()` to recover a detached box (handles from the shut-down runtime
-inherit its cancelled token). That handle can query SSH without restarting the
+inherit its cancelled token). `BoxliteRuntime::default_runtime()` returns a
+`'static` singleton that retains the home directory lock until process exit, so
+reopening that home after `runtime.shutdown()` requires a new process; for
+same-process recovery, use an owned runtime from `BoxliteRuntime::new()` or
+`BoxliteRuntime::with_defaults()`. That handle can query SSH without restarting the
 box; enable/disable require a running box. A stopped box with an explicit main
 command still requires `start()` before `configure()`.
 
