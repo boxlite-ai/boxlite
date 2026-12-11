@@ -310,6 +310,12 @@ const scenarios = [
   'keeps a queued job across an empty poll with spare capacity',
   'keeps a queued wake when a zero-capacity poll reports another job completed',
   'keeps a replacement job awake when the original job completes during its poll',
+  'provisions an assigned job first seen on the final inspection of an idle set',
+  'preserves an idle set when a queued notice commits before retirement',
+  'preserves an idle set when a scanned notice commits before retirement',
+  'retires an idle set when an unrelated label notice commits before retirement',
+  'wakes a recovered zero-capacity poll on an idle set',
+  'keeps the original name after a delayed deletion of an idle set',
   'retires an idle set once for two concurrent wakes',
   'retires an idle set and reconciles a lost reply on takeover',
   'retires an idle set and finds a replacement after its create reply is lost',
@@ -964,7 +970,9 @@ for (const storage of ['sqlite', 'postgres'])
             const late = scenario.includes('late DELETE')
             const lost = scenario.includes('lost reply')
             const parked = scenario.includes('parked until')
-            const redrain = scenario.includes('draining the original')
+            const delayedDelete = scenario.includes('after a delayed deletion')
+            const wakeRecovered = scenario.includes('recovered zero-capacity')
+            const redrain = scenario.includes('draining the original') || wakeRecovered
             const reserveDuringRead = scenario.includes('reserved during its last read')
             if (lost) fixture.labels = ['boxlite-1vcpu-1gbmem-10gbdisk']
             const job = (id: number, status: 'queued' | 'completed' = 'queued') => signedJob(id, status, fixture.labels)
@@ -981,7 +989,8 @@ for (const storage of ['sqlite', 'postgres'])
                 if (deleting && redrain) return fixture.fetch(input, options)
                 deleting = true
                 if (uncertain) fixture.target = 1
-                const response = uncertain || unknown || redrain ? undefined : await fixture.fetch(input, options)
+                const response =
+                  delayedDelete || uncertain || unknown || redrain ? undefined : await fixture.fetch(input, options)
                 await reply
                 if (lost || !response) throw Error('Lost DELETE response')
                 return response
@@ -1005,6 +1014,11 @@ for (const storage of ['sqlite', 'postgres'])
                 fixture.registrations.length === 2
               )
                 throw Error('Lost registration response')
+              if (delayedDelete && path === oldPath && deleting && result.status === 200) {
+                const old = await result.json()
+                old.statistics.totalAvailableJobs = 1
+                return Response.json(old)
+              }
               if (path === oldPath && scenario.includes('identity changes') && fixture.pollCapacities.includes(0)) {
                 return Response.json({ ...(await result.json()), runnerGroupId: 88 })
               }
@@ -1052,6 +1066,47 @@ for (const storage of ['sqlite', 'postgres'])
                 return commit(...args)
               })
             }
+            const unrelatedNotice = scenario.includes('unrelated label notice')
+            if (scenario.includes('notice commits before retirement')) {
+              const commit = state.commit.bind(state)
+              let inserted = false
+              jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+                const preparing = args[1].some(
+                  ({ key, payload }) =>
+                    key.startsWith('scale-set/') &&
+                    payload &&
+                    typeof payload === 'object' &&
+                    !Array.isArray(payload) &&
+                    payload.retiring === true,
+                )
+                if (preparing && !inserted) {
+                  inserted = true
+                  if (scenario.includes('scanned notice')) {
+                    const scans = state.scans()
+                    host.scan = async (claim) => ({
+                      queued: async () => [
+                        {
+                          repository: 21,
+                          run: 31,
+                          job: 902,
+                          status: 'queued',
+                          runner: null,
+                          labels: fixture.labels,
+                        },
+                      ],
+                      publish: (jobs) => scans.publish(claim, jobs, fixture.labels),
+                      close: async () => {},
+                    })
+                    await scans.synchronize(args[0], 'app', scope.binding, [scope])
+                    await until(async () => (await state.read(['notice/1/902'])).length === 1)
+                  } else if (unrelatedNotice) {
+                    fixture.backgroundLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
+                    expect(await receive(signedJob(902, 'queued', [fixture.backgroundLabel]))).toBe('stored')
+                  } else expect(await receive(job(902))).toBe('stored')
+                }
+                return commit(...args)
+              })
+            }
             let firstOwner: (() => Promise<void>) | undefined
             try {
               stop = start(false)
@@ -1059,6 +1114,7 @@ for (const storage of ['sqlite', 'postgres'])
               expect(await receive(first)).toBe('stored')
               expect(await receive(first)).toBe('duplicate')
               await until(() => fixture.pollCapacities.length > 0)
+              await registration()
               const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
               try {
                 await receive(job(901, 'completed'))
@@ -1080,6 +1136,29 @@ for (const storage of ['sqlite', 'postgres'])
                 fixture.publish(1, 0, [902])
                 await until(() => fixture.acknowledged.includes(1))
                 expect(fixture.acquired).toEqual([[902]])
+                expect(deleting).toBe(false)
+                return
+              }
+              if (scenario.includes('notice commits before retirement')) {
+                fixture.idle()
+                await until(() => deleting || fixture.pollCapacities.length > 2)
+                expect(deleting).toBe(unrelatedNotice)
+                expect(await state.read(['notice/1/902'])).toHaveLength(1)
+                if (unrelatedNotice) {
+                  release()
+                  await until(async () => (await registration()).set === null)
+                } else expect(await registration()).toMatchObject({ set: 9 })
+                return
+              }
+              if (scenario.includes('first seen on the final inspection')) {
+                fixture.target = 1
+                for (let i = 0; i < 4; i++) {
+                  const polls = fixture.pollCapacities.length
+                  fixture.idle()
+                  await until(() => fixture.pollCapacities.length > polls)
+                }
+                expect((await registration()).assigned).toBe(1)
+                await until(() => delivered.size === 1)
                 expect(deleting).toBe(false)
                 return
               }
@@ -1115,11 +1194,36 @@ for (const storage of ['sqlite', 'postgres'])
                 await until(async () => (await registration())?.set === null)
                 expect(fixture.registrations).toHaveLength(1)
               }
+              if (wakeRecovered) {
+                // The successor already knows about a job on this label before its zero-capacity poll.
+                expect(await receive(job(904))).toBe('stored')
+                release()
+                await stop()
+                stop = start(false)
+                await until(() => fixture.pollCapacities.length >= 3)
+                expect(fixture.pollCapacities.at(-1)).toBe(0)
+                const poll = fetch.mock.calls
+                  .filter(([url, opts]) => String(url) === fixture.queue && (opts?.method ?? 'GET') === 'GET')
+                  .at(-1)
+                const signal = poll?.[1]?.signal
+                const seen = jest.spyOn(ScaleSetController.prototype, 'observe')
+                try {
+                  expect(await receive(job(902))).toBe('stored')
+                  await until(() =>
+                    seen.mock.calls.some(([rows]) => rows.some(({ row }) => row.key === 'notice/1/902')),
+                  )
+                  expect(signal?.aborted).toBe(true)
+                  await until(() => fixture.pollCapacities.at(-1) === 2)
+                } finally {
+                  seen.mockRestore()
+                }
+                return
+              }
               const notices = ['notice/1/902', 'notice/1/903']
               expect(await Promise.all([receive(job(902)), receive(job(903))])).toEqual(['stored', 'stored'])
               expect((await state.read(notices)).map((row) => row.key).sort()).toEqual(notices)
               let previousErrors = errors.length
-              if (lost || uncertain || unknown || late || redrain) {
+              if (delayedDelete || lost || uncertain || unknown || late || redrain) {
                 firstOwner = stop
                 if (!late) {
                   release()
@@ -1139,6 +1243,19 @@ for (const storage of ['sqlite', 'postgres'])
                 return
               }
               await until(() => fixture.sessions.length === 2)
+              if (delayedDelete) {
+                await until(async () => (await registration()).retiring === false)
+                expect((await registration()).set).toBe(9)
+                expect(
+                  (await fixture.fetch(fixture.service + '/_apis/runtime/runnerscalesets/9', { method: 'DELETE' }))
+                    .status,
+                ).toBe(204)
+                fixture.rejectNextPoll = true
+                fixture.idle()
+                await until(() => fixture.registrations.length === 2)
+                expect(fixture.registrations[1].name).toBe(fixture.registrations[0].name)
+                return
+              }
               if (redrain) {
                 await until(() => fixture.pollCapacities.length > 2)
                 expect(fixture.pollCapacities.at(-1)).toBe(0)

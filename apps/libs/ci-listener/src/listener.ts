@@ -3,7 +3,6 @@ import { ScaleSetController, ScaleSetWork } from './scale-set-controller'
 import type { ScaleSetEvent, ScaleSetFailure } from './scale-set-diagnostics'
 import type { JobObservation } from './job-observation'
 import { ActionsScaleSets } from './scale-set-client'
-import { selectRunnerLabels } from './resource-labels'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ExecutionJournal } from './execution/journal'
@@ -12,7 +11,7 @@ import { DiscoveryRequest, DiscoverySnapshot } from './directory'
 import { PoolBackend, PoolSettings, WorkerEvent, WorkerPool } from './execution/pool'
 import { LeaseLost, StateConflict, StateCorrupt, StateRecord } from './state/database'
 import { ExecutionLease, ListenerState } from './state/store'
-import { matches, pendingJob, rejectQueuedJob, repositories } from './scheduling'
+import { matches, noticeLabel, pendingJob, rejectQueuedJob, repositories } from './scheduling'
 import { VerifiedWebhook } from './webhook'
 import type { AppDeliveryRecovery } from './replay/recovery'
 import { CapacityProvider, captureCapacity, closedCapacity } from './capacity'
@@ -488,12 +487,8 @@ export class Listener {
           for (const job of jobs) {
             if (!matches(scope, job)) continue
             const row = job.record
-            const labels = object(row.payload) ? row.payload.labels : undefined
-            const selection =
-              Array.isArray(labels) && labels.every((label): label is string => typeof label === 'string')
-                ? selectRunnerLabels(labels, this.worker.labels)
-                : undefined
-            if (selection) notices.push({ row, label: selection.label })
+            const label = noticeLabel(row, this.worker.labels)
+            if (label) notices.push({ row, label })
             else await this.settle(lease, row)
           }
         }

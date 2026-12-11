@@ -378,11 +378,14 @@ export class ActionsScaleSets {
       throw error
     }
   }
-  async isDrained(set: SetIdentity, labels: readonly string[], signal: AbortSignal) {
+  async inspectRetirement(set: SetIdentity, labels: readonly string[], signal: AbortSignal) {
     const found = await this.original(set.id, signal)
     setIdentity(found, set.name, set.group, labels, set.id)
     const stats = found.statistics
-    return object(stats) && drainCounters.every((key) => stats[key] === 0)
+    return {
+      drained: object(stats) && drainCounters.every((key) => stats[key] === 0),
+      assigned: object(stats) && natural(stats.totalAssignedJobs) ? stats.totalAssignedJobs : undefined,
+    }
   }
   async deleteSet(id: number, signal: AbortSignal) {
     if (!positive(id)) return invalid()

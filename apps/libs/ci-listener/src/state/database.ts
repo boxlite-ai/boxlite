@@ -12,7 +12,7 @@ export interface StateRecord {
 /** Internal storage port; transactions contain no GitHub or Box network calls. */
 export interface StateTransaction {
   /** Serialize a logical ingress target, including its first absent row. */
-  lock?(key: string): Promise<void>
+  lock?(key: string, mode?: 'shared'): Promise<void>
   now(): Promise<number>
   get(key: string, lock?: boolean): Promise<StateRecord | undefined>
   /** Hold an identity stable without excluding other guarded transactions. */
@@ -24,6 +24,12 @@ export interface StateTransaction {
   page(after: string, limit: number, prefix?: string, lock?: 'skip-locked'): Promise<StateRecord[]>
   put(record: StateRecord, expected: string | null): Promise<boolean>
   remove(key: string, expected: string): Promise<boolean>
+}
+
+/** Notice publishers can overlap; an idle-set decision needs a stable view through commit. */
+export async function lockNoticeQueue(tx: StateTransaction, prefix: string, mode?: 'shared') {
+  if (tx.lock) await tx.lock(prefix, mode)
+  else await tx.get('@anchor', true)
 }
 
 export interface StateDatabase {
