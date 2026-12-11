@@ -1,0 +1,28 @@
+name: Plan merge queue CI
+description: Always select release PRs and sample ordinary PRs for queue CI.
+outputs:
+  is-release:
+    description: Whether the queued PR has the release version title prefix.
+    value: ${{ steps.release.outputs.is-release }}
+  run-queue-ci:
+    description: Whether to run Test and Lint jobs for this queue entry.
+    value: ${{ steps.sample.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - id: release
+      uses: ./.github/actions/is-release-pr
+    - id: sample
+      uses: actions/github-script@v8
+      env:
+        PULL_NUMBER: ${{ steps.release.outputs.pull-number }}
+        IS_RELEASE: ${{ steps.release.outputs.is-release }}
+      with:
+        result-encoding: string
+        script: |
+          const { PULL_NUMBER: pullNumber, IS_RELEASE: isRelease } = process.env
+          if (!pullNumber || !isRelease) throw new Error('Missing merge queue PR classification')
+          if (isRelease === 'true') return true
+          const { createHash } = require('node:crypto')
+          const key = `${context.repo.owner}/${context.repo.repo}#${pullNumber}`
+          return createHash('sha256').update(key).digest().readUInt32BE(0) % 10 === 0
