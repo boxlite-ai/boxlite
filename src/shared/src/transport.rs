@@ -44,16 +44,32 @@ impl BoxTransport {
     }
 
     /// Parse a transport from a URI string.
+    ///
+    /// Accepted forms:
+    /// - `tcp://<host>:<port>` (including bracketed IPv6 hosts such as `tcp://[::1]:8080`)
+    /// - `unix://<non-empty-path>`
+    /// - `vsock://<port>`
     pub fn from_uri(uri: &str) -> Result<Self, String> {
         if let Some(rest) = uri.strip_prefix("tcp://") {
-            let port = rest
-                .split(':')
-                .nth(1)
-                .ok_or_else(|| format!("invalid TCP URI '{}': missing port", uri))?
+            let (host, port_str) = rest
+                .rsplit_once(':')
+                .ok_or_else(|| format!("invalid TCP URI '{}': missing port", uri))?;
+            let valid_host = if host.starts_with('[') {
+                host.ends_with(']') && host.len() > 2
+            } else {
+                !host.is_empty() && !host.contains(':')
+            };
+            if !valid_host {
+                return Err(format!("invalid TCP host in '{}'", uri));
+            }
+            let port = port_str
                 .parse::<u16>()
                 .map_err(|e| format!("invalid TCP port in '{}': {}", uri, e))?;
             Ok(Self::tcp(port))
         } else if let Some(path) = uri.strip_prefix("unix://") {
+            if path.is_empty() {
+                return Err(format!("invalid Unix URI '{}': missing socket path", uri));
+            }
             Ok(Self::unix(PathBuf::from(path)))
         } else if let Some(port_str) = uri.strip_prefix("vsock://") {
             let port = port_str
@@ -121,6 +137,17 @@ mod tests {
         assert!(BoxTransport::from_uri("tcp://127.0.0.1:").is_err()); // empty port
         assert!(BoxTransport::from_uri("tcp://h:70000").is_err()); // u16 overflow
         assert!(BoxTransport::from_uri("vsock://nope").is_err()); // non-numeric vsock
+        assert!(BoxTransport::from_uri("unix://").is_err()); // empty unix socket path
+        assert!(BoxTransport::from_uri("tcp://:8080").is_err()); // empty tcp host
+        assert!(BoxTransport::from_uri("tcp://127.0.0.1:8080:extra").is_err()); // trailing colon
+    }
+
+    #[test]
+    fn from_uri_parses_ipv6_tcp_uri() {
+        assert_eq!(
+            BoxTransport::from_uri("tcp://[::1]:8080").unwrap(),
+            BoxTransport::tcp(8080)
+        );
     }
 
     #[test]
