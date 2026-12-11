@@ -189,8 +189,32 @@ describe('AuditLogsView', () => {
     await render({ type: 'box', id: 'box-1' }, 0)
     await render({ type: 'box', id: 'box-1' }, 0)
     expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('button[aria-label="Refresh"]')).toBeNull()
     await render({ type: 'box', id: 'box-1' }, 1)
     await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
+  })
+
+  it('refetches the current page with active filters when Refresh is clicked', async () => {
+    await render()
+    await choose('Resource type', 'Box')
+    await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
+
+    const refreshButton = document.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')
+    expect(refreshButton).not.toBeNull()
+    await act(async () => refreshButton!.click())
+    await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(3)))
+    expect(state.getOrganizationAuditLogs).toHaveBeenLastCalledWith(
+      'org-1',
+      1,
+      25,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      'box',
+      undefined,
+      undefined,
+    )
   })
 
   it('labels the API key target filter as a name instead of an ID', async () => {

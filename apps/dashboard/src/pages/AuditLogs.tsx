@@ -6,7 +6,9 @@
 
 import { AuditLogTable } from '@/components/AuditLogTable'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
+import { Button } from '@/components/ui/button'
 import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-picker'
+import { RefreshCw } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
@@ -355,6 +357,21 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
             />
           )}
         </div>
+        {!target && (
+          <Button
+            variant="quiet"
+            size="icon"
+            type="button"
+            className="sm:ml-auto shrink-0"
+            onClick={() => void refetch()}
+            title="Refresh"
+            aria-label="Refresh"
+            disabled={isLoading || isRefetching}
+            aria-busy={isRefetching}
+          >
+            <RefreshCw className={isRefetching ? 'size-4 animate-spin' : 'size-4'} />
+          </Button>
+        )}
       </div>
 
       <AuditLogTable
