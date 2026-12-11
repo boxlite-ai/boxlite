@@ -56,34 +56,6 @@ fn log_task_error(box_id: &BoxID, task_name: &str, err: &BoxliteError) {
     tracing::error!(box_id = %box_id, task = %task_name, "Task failed: {}", err);
 }
 
-pub(super) async fn run_cancellable<T, F>(
-    shutdown_token: &tokio_util::sync::CancellationToken,
-    box_id: &BoxID,
-    task_name: &str,
-    future: F,
-) -> boxlite_shared::errors::BoxliteResult<T>
-where
-    F: std::future::Future<Output = boxlite_shared::errors::BoxliteResult<T>>,
-{
-    let result = if shutdown_token.is_cancelled() {
-        Err(BoxliteError::Stopped(format!(
-            "{task_name} cancelled for box {box_id}"
-        )))
-    } else {
-        tokio::select! {
-            biased;
-            _ = shutdown_token.cancelled() => Err(BoxliteError::Stopped(format!(
-                "{task_name} cancelled for box {box_id}"
-            ))),
-            result = future => result,
-        }
-    };
-    if let Err(err) = &result {
-        log_task_error(box_id, task_name, err);
-    }
-    result
-}
-
 pub use boot_assets::BootAssetsTask;
 pub use container_rootfs::ContainerRootfsTask;
 pub use filesystem::FilesystemTask;

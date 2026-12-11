@@ -45,8 +45,7 @@ pub(crate) use crate::litebox::box_impl::LiveState;
 /// fresh start or restart, any failure or early drop before that point drops
 /// the armed guard and stops the VM (including detached shims whose workload
 /// Bootstrap already started). Runtime shutdown aborts non-detached
-/// `auto_start` builds immediately; detached builds get a bounded grace
-/// period before aborting and rolling back, otherwise completing persistence so
+/// `auto_start` builds; detached builds complete persistence so
 /// `runtime.get()` can reattach later. On adoption of a `Running` box, `guard` is already
 /// disarmed so dropping `BuiltBox` leaves the live VM untouched.
 pub(crate) struct BuiltBox {
@@ -175,13 +174,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-pub(super) use tasks::GuestInitTask;
 pub(crate) use tasks::PortPublishTask;
 use tasks::{
-    BootAssetsTask, ContainerRootfsTask, FilesystemTask, GuestConnectTask, GuestRootfsTask,
-    InitCtx, VmmAttachTask, VmmSpawnTask,
+    BootAssetsTask, FilesystemTask, GuestConnectTask, GuestRootfsTask, InitCtx, VmmAttachTask,
 };
+pub(super) use tasks::{ContainerRootfsTask, GuestInitTask, VmmSpawnTask};
 pub(crate) use types::InitPipelineContext;
+#[cfg(test)]
+pub(super) use types::PreparedBootAssets;
 
 // ============================================================================
 // EXECUTION PLAN
@@ -332,26 +332,8 @@ impl BoxBuilder {
         })
     }
 
-    /// Build and initialize LiveState.
-    ///
-    /// Failed starts clean up automatically. Reattaching to a Running box leaves
-    /// its VM and persisted state intact if reconnecting fails. The caller must
-    /// disarm the returned guard after a successful start and DB persist.
-    pub(crate) async fn build(
-        self,
-        auto_start: bool,
-        shutdown_token: CancellationToken,
-    ) -> BoxliteResult<BuiltBox> {
-        use std::time::Instant;
-
-        // Reattach must remain available to stop a legacy shim. Only a new VM
-        // consumes stored headers to build its proxy configuration.
-        if self.state.status != BoxStatus::Running {
-            self.config.options.validate_secret_headers()?;
-        }
-
-        let total_start = Instant::now();
-
+    /// Prepare the initialization pipeline context from persisted config and state.
+    pub(super) fn prepare_context(self) -> BoxliteResult<(BoxStatus, InitPipelineContext)> {
         let BoxBuilder {
             runtime,
             mut config,
@@ -359,17 +341,14 @@ impl BoxBuilder {
             box_state,
         } = self;
 
-        // Guest init and host port publication run in parallel. With ports,
-        // leave init staged until the pipeline has finished publishing them.
-        let auto_start = auto_start && config.options.ports.is_empty();
         let status = state.status;
-        if status != BoxStatus::Running && shutdown_token.is_cancelled() {
-            return Err(BoxliteError::Stopped(format!(
-                "Container start cancelled for box {}",
-                config.id
-            )));
-        }
-        let reuse_rootfs = status == BoxStatus::Stopped;
+        let reuse_rootfs = status == BoxStatus::Stopped
+            || (status == BoxStatus::Failed
+                && runtime
+                    .layout
+                    .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
+                    .disk_path()
+                    .exists());
         let skip_guest_wait = status == BoxStatus::Running;
         // A new VM boots under the effective directory declarations. They are
         // read here, under the lifecycle admission of this start, and every
@@ -390,7 +369,7 @@ impl BoxBuilder {
             skip_guest_wait,
             state.resolved_image.clone(),
         );
-        ctx.shutdown_token = shutdown_token.clone();
+        ctx.never_started = state.started_at.is_none();
         ctx.declared = declared;
         if let Some(box_state) = box_state {
             ctx.guard.set_box_state(box_state);
@@ -411,6 +390,40 @@ impl BoxBuilder {
                     }),
             );
         }
+        Ok((status, ctx))
+    }
+
+    /// Build and initialize LiveState.
+    ///
+    /// Failed starts clean up automatically. Reattaching to a Running box leaves
+    /// its VM and persisted state intact if reconnecting fails. The caller must
+    /// disarm the returned guard after a successful start and DB persist.
+    pub(crate) async fn build(
+        self,
+        auto_start: bool,
+        shutdown_token: CancellationToken,
+    ) -> BoxliteResult<BuiltBox> {
+        use std::time::Instant;
+
+        // Reattach must remain available to stop a legacy shim. Only a new VM
+        // consumes stored headers to build its proxy configuration.
+        if self.state.status != BoxStatus::Running {
+            self.config.options.validate_secret_headers()?;
+        }
+
+        let total_start = Instant::now();
+
+        // Guest init and host port publication run in parallel. With ports,
+        // leave init staged until the pipeline has finished publishing them.
+        let auto_start = auto_start && self.config.options.ports.is_empty();
+        if self.state.status != BoxStatus::Running && auto_start && shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(format!(
+                "Container start cancelled for box {}",
+                self.config.id
+            )));
+        }
+
+        let (status, ctx) = self.prepare_context()?;
         let ctx = Arc::new(Mutex::new(ctx));
         let ctx_for_cleanup = Arc::clone(&ctx);
 

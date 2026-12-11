@@ -380,6 +380,7 @@ pub struct CleanupGuard {
     layout: Option<BoxFilesystemLayout>,
     handler: Option<SharedVmmHandler>,
     box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
+    resolved_image: Option<crate::images::ResolvedImage>,
     armed: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -396,6 +397,7 @@ impl CleanupGuard {
             layout: None,
             handler: None,
             box_state: None,
+            resolved_image: None,
             armed: true,
             last_error: None,
         }
@@ -426,6 +428,12 @@ impl CleanupGuard {
         state: std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>,
     ) {
         self.box_state = Some(state);
+    }
+
+    /// Record the resolved image provenance created for a fresh rootfs disk so
+    /// Drop preserves it when a later initialization stage fails.
+    pub fn set_resolved_image(&mut self, resolved_image: Option<crate::images::ResolvedImage>) {
+        self.resolved_image = resolved_image;
     }
 
     /// Hand the live state its controller while retaining rollback authority.
@@ -486,6 +494,7 @@ impl Drop for CleanupGuard {
         let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
                 state.mark_failed(reason);
+                state.record_resolved_image(self.resolved_image.take());
                 match self.runtime.box_manager.save_box(&self.box_id, &state) {
                     Ok(()) => Some(state),
                     Err(e) => {
@@ -531,9 +540,10 @@ pub struct InitPipelineContext {
     pub runtime: SharedRuntimeImpl,
     pub guard: CleanupGuard,
     pub reuse_rootfs: bool,
+    /// Whether this box has never reached `Running` (`state.started_at.is_none()`).
+    pub never_started: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
-    pub shutdown_token: tokio_util::sync::CancellationToken,
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
@@ -588,8 +598,8 @@ impl InitPipelineContext {
             runtime,
             guard,
             reuse_rootfs,
+            never_started: false,
             skip_guest_wait,
-            shutdown_token: tokio_util::sync::CancellationToken::new(),
             layout: None,
             boot_assets: None,
             container_image_config: None,

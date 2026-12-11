@@ -182,15 +182,17 @@ Tokio runtime leaves both the shim observer and the health connection running.
 
 The startup guard (`CleanupGuard`) keeps the VM controller until registration
 succeeds, so a registration error or failed/cancelled initialization stops the VM,
-persists `Failed`, and syncs the in-memory `BoxImpl.state`. Under
+persists `Failed` (preserving any `resolved_image` recorded when a fresh rootfs
+disk was created), and syncs the in-memory `BoxImpl.state`. Retrying a `Failed`
+box reuses its existing rootfs disk and pinned image provenance when the disk
+already exists (still resizing on the first successful boot if `started_at` is
+unset), and clears `error_reason` when transitioning back to `Running`. Under
 `runtime.shutdown()`, non-detached `Guest.Bootstrap(auto_start=true)` boots are
-cancelled and rolled back by `CleanupGuard`, whereas detached boots get a bounded
-post-shutdown grace period to finish publishing `Running` (rolling back via
-`CleanupGuard` if the guest hangs past the deadline) so, after dropping the old
-runtime and its handles (to release the home directory lock), a new
-`BoxliteRuntime` on the same home directory can recover them via `runtime.get()`
-while follow-up handle operations (such as `ssh.configure()` or `exec()`) return
-`Stopped`.
+cancelled and rolled back by `CleanupGuard`, whereas detached boots finish
+publishing `Running` so, after dropping the old runtime and its handles (to
+release the home directory lock), a new `BoxliteRuntime` on the same home
+directory can recover them via `runtime.get()` while follow-up handle operations
+(such as `ssh.configure()` or `exec()`) return `Stopped`.
 
 An explicit stop cancels handle operations immediately and cancels observation
 after it persists the stop. If the stop future is dropped or the write fails,
@@ -711,10 +713,9 @@ configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
 init for a fresh boot with no user main command or published ports
 (`auto_start=true`). Under `runtime.shutdown()`, non-detached auto-started boots
 are cancelled and rolled back by `CleanupGuard` (persisting `Failed` and syncing
-`BoxImpl.state`), whereas detached boots get a bounded post-shutdown grace period
-to finish publishing `Running` (rolling back via `CleanupGuard` on timeout) so,
-after dropping the old runtime and its handles (to release the home directory
-lock), a new `BoxliteRuntime` on the same home directory can recover them via
+`BoxImpl.state`), whereas detached boots finish publishing `Running` so, after
+dropping the old runtime and its handles (to release the home directory lock), a
+new `BoxliteRuntime` on the same home directory can recover them via
 `runtime.get()` while follow-up handle operations (such as `ssh.configure()` or
 `exec()`) return `Stopped`.
 Attach-before-start leaves init staged for a later `Container.Start`. The host

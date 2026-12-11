@@ -78,7 +78,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             (guest_session, ctx.config.container.id.as_str().to_owned())
         };
 
-        if self.shutdown_token.is_cancelled() {
+        if self.auto_start && self.shutdown_token.is_cancelled() {
             let err = BoxliteError::Stopped(format!(
                 "Container bootstrap cancelled for container {container_id}"
             ));
@@ -209,17 +209,21 @@ async fn run_guest_init_with_interface(
     shutdown_token: &CancellationToken,
 ) -> BoxliteResult<GuestInitOutcome> {
     let container_id = bootstrap.container.container_id.clone();
-    if shutdown_token.is_cancelled() {
-        return Err(BoxliteError::Stopped(format!(
-            "Container bootstrap cancelled for container {container_id}"
-        )));
-    }
-    tokio::select! {
-        biased;
-        _ = shutdown_token.cancelled() => Err(BoxliteError::Stopped(format!(
-            "Container bootstrap cancelled for container {container_id}"
-        ))),
-        result = run_guest_init_rpc(guest_session, guest_interface, bootstrap, auto_start) => result,
+    if auto_start {
+        if shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(format!(
+                "Container bootstrap cancelled for container {container_id}"
+            )));
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => Err(BoxliteError::Stopped(format!(
+                "Container bootstrap cancelled for container {container_id}"
+            ))),
+            result = run_guest_init_rpc(guest_session, guest_interface, bootstrap, auto_start) => result,
+        }
+    } else {
+        run_guest_init_rpc(guest_session, guest_interface, bootstrap, auto_start).await
     }
 }
 

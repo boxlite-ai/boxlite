@@ -4,7 +4,7 @@
 //! subprocess and returns a handler for runtime operations.
 
 use super::guest_entrypoint::GuestEntrypointBuilder;
-use super::{InitCtx, log_task_error, run_cancellable, task_start};
+use super::{InitCtx, log_task_error, task_start};
 use crate::disk::DiskFormat;
 use crate::images::ContainerImageConfig;
 use crate::litebox::init::types::{InitPipelineContext, resolve_user_volumes};
@@ -30,6 +30,17 @@ use std::path::PathBuf;
 
 pub struct VmmSpawnTask;
 
+#[cfg(test)]
+impl VmmSpawnTask {
+    pub(crate) async fn build_rootfs_init_for_test(
+        ctx: &InitPipelineContext,
+    ) -> BoxliteResult<crate::portal::interfaces::ContainerRootfsInitConfig> {
+        let inputs = VmmSpawnInputs::from_context(ctx)?;
+        let (_, _, rootfs_init, _, _, _) = build_config(&ctx.config.id, &inputs, None).await?;
+        Ok(rootfs_init)
+    }
+}
+
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     outbound_revision: Option<crate::net::OutboundRevision>,
@@ -42,6 +53,7 @@ struct VmmSpawnInputs {
     engine_kind: VmmKind,
     runtime: SharedRuntimeImpl,
     reuse_rootfs: bool,
+    never_started: bool,
 }
 
 impl VmmSpawnInputs {
@@ -79,6 +91,7 @@ impl VmmSpawnInputs {
             engine_kind: ctx.config.engine_kind,
             runtime: ctx.runtime.clone(),
             reuse_rootfs: ctx.reuse_rootfs,
+            never_started: ctx.never_started,
         })
     }
 }
@@ -90,37 +103,16 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let box_id = task_start(&ctx, task_name).await;
 
         // Gather all inputs from previous tasks, and the declared directories of this start
-        let (inputs, declared, shutdown_token) = {
+        let (inputs, declared) = {
             let mut ctx = ctx.lock().await;
-            if ctx.shutdown_token.is_cancelled() {
-                let err = BoxliteError::Stopped(format!("{task_name} cancelled for box {box_id}"));
-                log_task_error(&box_id, task_name, &err);
-                return Err(err);
-            }
-            (
-                VmmSpawnInputs::from_context(&ctx)?,
-                ctx.declared.take(),
-                ctx.shutdown_token.clone(),
-            )
+            (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
         };
 
         // Build config and get outputs
         let (instance_spec, volume_mgr, rootfs_init, container_mounts, network_backend, confirmed) =
-            run_cancellable(
-                &shutdown_token,
-                &box_id,
-                task_name,
-                build_config(&box_id, &inputs, declared),
-            )
-            .await?;
-
-        if shutdown_token.is_cancelled() {
-            let err = BoxliteError::Stopped(format!(
-                "VMM spawn cancelled before starting shim for box {box_id}"
-            ));
-            log_task_error(&box_id, task_name, &err);
-            return Err(err);
-        }
+            build_config(&box_id, &inputs, declared)
+                .await
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
         // Spawn VM
         let handler = spawn_vm(&box_id, &instance_spec, &inputs)
@@ -174,6 +166,7 @@ async fn build_config(
         engine_kind,
         runtime,
         reuse_rootfs,
+        never_started,
     } = inputs;
 
     // BoxTransport setup
@@ -198,10 +191,11 @@ async fn build_config(
     // 2. COW disk: QCOW2 overlay with copy-on-write semantics
     //    - Inherits formatted ext4 from base (need_format=false)
     //    - May have larger virtual size if disk_size_gb specified
-    // 3. Guest mount: Only resize on fresh start, not restart
-    //    - Fresh start with custom size: resize2fs expands filesystem
-    //    - Restart: filesystem already at correct size, skip resize
-    let need_resize = options.disk_size_gb.is_some() && !reuse_rootfs;
+    // 3. Guest mount: Resize on fresh start or when retrying a box that has
+    //    never reached Running yet (e.g. first start failed after creating disk)
+    //    - Fresh start / never-started retry with custom size: resize2fs expands filesystem
+    //    - Restart of a previously started box: filesystem already resized, skip resize
+    let need_resize = options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started);
     let rootfs_device = volume_mgr.add_block_device(
         container_disk_path,
         DiskFormat::Qcow2,

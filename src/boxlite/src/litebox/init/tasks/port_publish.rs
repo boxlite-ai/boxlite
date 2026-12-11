@@ -430,11 +430,6 @@ impl PipelineTask<InitCtx> for PortPublishTask {
 
         let (requested, pid_path, backend, mode) = {
             let mut ctx = ctx.lock().await;
-            if ctx.shutdown_token.is_cancelled() {
-                let err = BoxliteError::Stopped(format!("{task_name} cancelled for box {box_id}"));
-                log_task_error(&box_id, task_name, &err);
-                return Err(err);
-            }
             let layout = ctx
                 .layout
                 .as_ref()

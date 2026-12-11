@@ -6,7 +6,7 @@
 //!
 //! For restart (reuse_rootfs=true), opens existing COW disk instead of creating new.
 
-use super::{InitCtx, run_cancellable, task_start};
+use super::{InitCtx, log_task_error, task_start};
 use crate::disk::{BackingFormat, Disk, DiskFormat, Qcow2Helper};
 use crate::images::{ContainerImageConfig, ImageDiskManager, ImageManager, ResolvedImage};
 use crate::litebox::init::types::{ContainerRootfsPrepResult, USE_DISK_ROOTFS, USE_OVERLAYFS};
@@ -37,7 +37,6 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             user_override,
             working_dir_override,
             built_from,
-            shutdown_token,
         ) = {
             let ctx = ctx.lock().await;
             let layout = ctx
@@ -61,33 +60,29 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
                 ctx.config.options.user.clone(),
                 ctx.config.options.working_dir.clone(),
                 ctx.built_from.clone(),
-                ctx.shutdown_token.clone(),
             )
         };
 
-        let (container_image_config, disk, resolved_image) = run_cancellable(
-            &shutdown_token,
-            &box_id,
-            task_name,
-            run_container_rootfs(
-                &rootfs_spec,
-                &env,
-                &runtime,
-                &layout,
-                reuse_rootfs,
-                disk_size_gb,
-                entrypoint_override.as_deref(),
-                cmd_override.as_deref(),
-                user_override.as_deref(),
-                working_dir_override.as_deref(),
-                built_from.as_ref(),
-            ),
+        let (container_image_config, disk, resolved_image) = run_container_rootfs(
+            &rootfs_spec,
+            &env,
+            &runtime,
+            &layout,
+            reuse_rootfs,
+            disk_size_gb,
+            entrypoint_override.as_deref(),
+            cmd_override.as_deref(),
+            user_override.as_deref(),
+            working_dir_override.as_deref(),
+            built_from.as_ref(),
         )
-        .await?;
+        .await
+        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
         let mut ctx = ctx.lock().await;
         ctx.container_image_config = Some(container_image_config);
         ctx.container_disk = Some(disk);
+        ctx.guard.set_resolved_image(resolved_image.clone());
         ctx.resolved_image = resolved_image;
 
         Ok(())
