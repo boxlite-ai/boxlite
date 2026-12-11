@@ -91,6 +91,7 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
               }],
             },
             { id: 'runner-unit-env', mode: 'ENFORCEMENT' },
+            { id: 'runner-opencode', mode: 'ENFORCEMENT' },
           ],
         }),
       )
@@ -102,6 +103,7 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
           osPolicyCompliances: [
             { osPolicyId: args[4]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', complianceState: 'COMPLIANT' },
             { osPolicyId: 'runner-unit-env', complianceState: 'COMPLIANT' },
+            { osPolicyId: 'runner-opencode', complianceState: 'NON_COMPLIANT' },
           ],
         }),
       )
@@ -267,7 +269,7 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
     assert.equal(resources.at(-1).exec.enforce.script.includes('Cannot confirm the running Runner version'), !update[5]!.endsWith('-fleet'))
     assert.deepEqual(
       policy.osPolicies.map((item: any) => item.id),
-      [update[5]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', 'runner-unit-env'],
+      [update[5]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', 'runner-unit-env', 'runner-opencode'],
     )
   }
 

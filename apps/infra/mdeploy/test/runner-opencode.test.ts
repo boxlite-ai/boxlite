@@ -13,6 +13,13 @@ const installer = fileURLToPath(new URL('../runner-opencode/install-opencode.sh'
 const license = fileURLToPath(new URL('../runner-opencode/opencode.LICENSE', import.meta.url))
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 
+function requiresTools(...tools: string[]) {
+  const missing = tools.filter((tool) => !spawnSync(tool, ['--version'], { encoding: 'utf8' }).stdout?.includes('GNU coreutils'))
+  return missing.length ? { skip: `GNU coreutils required: ${missing.join(', ')}` } : {}
+}
+
+const checksumTools = requiresTools('sha256sum')
+
 const fixture = (t: TestContext) => {
   const root = mkdtempSync(join(tmpdir(), 'runner-opencode-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -45,7 +52,7 @@ const fixture = (t: TestContext) => {
   return { archive, bin, bytes, destination, executable, run }
 }
 
-test('the staged archive installs a read-only executable, receipt and license', (t) => {
+test('the staged archive installs a read-only executable, receipt and license', checksumTools, (t) => {
   const f = fixture(t)
   const build = f.run()
   assert.equal(build.status, 0, build.stderr)
@@ -68,7 +75,7 @@ for (const [variable, reason] of [
   ['OPENCODE_ARCHIVE_SHA256', 'archive'],
   ['OPENCODE_EXECUTABLE_SHA256', 'executable'],
 ] as const) {
-  test(`a mismatched ${reason} prevents installation`, (t) => {
+  test(`a mismatched ${reason} prevents installation`, checksumTools, (t) => {
     const f = fixture(t)
     const build = f.run({ [variable]: '0'.repeat(64) })
     assert.notEqual(build.status, 0)
@@ -77,7 +84,7 @@ for (const [variable, reason] of [
   })
 }
 
-test('dev host policy retries an unavailable archive and reuses the verified install', (t) => {
+test('dev host policy retries an unavailable archive and reuses the verified install', requiresTools('sha256sum', 'timeout'), (t) => {
   const f = fixture(t)
   const bucket = 'boxlite-dev-artifacts'
   const scripts = renderStagedOpenCodePolicy(bucket)

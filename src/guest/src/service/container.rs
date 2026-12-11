@@ -180,6 +180,9 @@ async fn attach_managed_opencode(container: &mut Container) -> BoxliteResult<()>
     let attacher = container.attacher();
     let mut attacher = attacher.write_owned().await;
     let destination = Path::new(managed_opencode::CONTAINER_DIRECTORY);
+    // An attach can publish the mount before its confirmation fails. Reserve
+    // the path for copy-in checks even if initialization continues on error.
+    container.record_mount_destination(destination.to_path_buf());
     tokio::task::spawn_blocking(move || {
         let source = Path::new("/run/boxlite/managed-opencode");
         crate::storage::VirtiofsMount::mount(mount_tags::OPENCODE, source, true)?;
@@ -191,7 +194,6 @@ async fn attach_managed_opencode(container: &mut Container) -> BoxliteResult<()>
     })
     .await
     .map_err(|error| BoxliteError::Internal(format!("OpenCode attach task failed: {error}")))??;
-    container.record_mount_destination(destination.to_path_buf());
     Ok(())
 }
 
@@ -797,11 +799,25 @@ impl ContainerService for GuestServer {
         );
         let init_argv = config.entrypoint.clone();
         let init_tty = config.tty;
-        let mount_managed_opencode = init_req.mount_managed_opencode
+        let mount_managed_opencode = if init_req.mount_managed_opencode
             && !readonly_paths.is_empty()
-            && check_managed_opencode_target(rootfs, &init_req.mounts)
-                .inspect_err(|error| warn!(%error, "managed OpenCode is unavailable"))
-                .is_ok();
+        {
+            let root = rootfs.to_path_buf();
+            let mounts = init_req.mounts;
+            match tokio::task::spawn_blocking(move || check_managed_opencode_target(&root, &mounts))
+                .await
+            {
+                Ok(result) => result
+                    .inspect_err(|error| warn!(%error, "managed OpenCode is unavailable"))
+                    .is_ok(),
+                Err(error) => {
+                    warn!(%error, "managed OpenCode target check failed");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         let init_started_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

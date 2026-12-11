@@ -59,8 +59,7 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(150);
 /// Resolve the login home inside the Box when the image omits it from exec's environment.
 const SERVICE_HOME: &str = r#"if [ -z "${HOME:-}" ]; then
-  uid=$(id -u) || exit
-  if [ -r /etc/passwd ]; then
+  if uid=$(id -u 2>/dev/null) && [ -r /etc/passwd ]; then
     while IFS=: read -r name password account_uid gid gecos home shell; do
       [ "$account_uid" = "$uid" ] || continue
       case "$home" in /*) export HOME="$home" ;; esac

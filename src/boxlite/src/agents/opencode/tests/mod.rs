@@ -1127,6 +1127,11 @@ fn service_shell_exports_the_box_users_home() {
     assert_eq!(output.status.code(), Some(78));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "missing-home\n");
 
+    std::fs::write(&id, "#!/bin/sh\nexit 1\n").unwrap();
+    let output = process.output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "missing-home\n");
+
     let output = process
         .env("XDG_STATE_HOME", "/workspace/state")
         .output()
