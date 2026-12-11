@@ -56,7 +56,7 @@ The guest attaches the share at `/opt/boxlite/opencode/2.2.2` before the workloa
 If the guest finds a conflicting path or cannot mount the share, ordinary Box startup continues.
 If the VM fails to boot with the optional share, the Runner stops the failed attempt and tries once without it.
 
-The first Agent call starts OpenCode inside that Box. An OpenCode 2.2.2 already available on the Box's PATH takes precedence.
+The first Agent call starts OpenCode inside that Box. An OpenCode 2.2.2 already available on the Box's PATH takes precedence. The CLI version probe accepts both `2.2.2` and `opencode v2.2.2`. A different version, including a prerelease, falls back to the managed copy when its read-only mount is present.
 The shared directory contains the executable and its license. Each Box stores its own configuration, sessions and workspace.
 
 ## Build and promote

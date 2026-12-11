@@ -417,39 +417,56 @@ async fn managed_opencode_directory(
 }
 
 fn verify_managed_opencode() -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
     let directory = PathBuf::from(boxlite_shared::constants::managed_opencode::HOST_DIRECTORY);
-    let trusted = |path: &std::path::Path, is_dir: bool| {
-        path.symlink_metadata().is_ok_and(|metadata| {
-            metadata.uid() == 0
-                && metadata.mode() & 0o022 == 0
-                && if is_dir {
-                    metadata.is_dir()
-                } else {
-                    metadata.is_file()
-                }
-        })
-    };
+    if !directory
+        .parent()?
+        .ancestors()
+        .all(|path| trusted_opencode_path(path, true, 0))
+    {
+        return None;
+    }
+    verify_opencode_files(&directory, 0).then_some(directory)
+}
+
+fn trusted_opencode_path(path: &std::path::Path, is_dir: bool, owner: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.symlink_metadata().is_ok_and(|metadata| {
+        metadata.uid() == owner
+            && metadata.mode() & 0o022 == 0
+            && if is_dir {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            }
+    })
+}
+
+fn verify_opencode_files(directory: &std::path::Path, owner: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let executable = directory.join("opencode");
     let checksum = directory.with_extension("sha256");
-    if !directory.ancestors().all(|path| trusted(path, true))
-        || !trusted(&executable, false)
+    if !trusted_opencode_path(directory, true, owner)
+        || !trusted_opencode_path(&executable, false, owner)
         || !executable
             .metadata()
             .ok()
             .is_some_and(|meta| meta.mode() & 0o111 != 0)
-        || !trusted(&checksum, false)
+        || !trusted_opencode_path(&checksum, false, owner)
         || !checksum
             .metadata()
             .ok()
             .is_some_and(|meta| meta.len() < 128)
     {
-        return None;
+        return false;
     }
-    let receipt = std::fs::read_to_string(checksum).ok()?;
-    let expected = receipt.strip_suffix("  linux-amd64/opencode\n")?;
-    let digest = crate::litebox::archive::sha256_file(&executable).ok()?;
-    (digest.strip_prefix("sha256:") == Some(expected)).then_some(directory)
+    let Ok(receipt) = std::fs::read_to_string(checksum) else {
+        return false;
+    };
+    let Some(expected) = receipt.strip_suffix("  linux-amd64/opencode\n") else {
+        return false;
+    };
+    crate::litebox::archive::sha256_file(&executable)
+        .is_ok_and(|digest| digest.strip_prefix("sha256:") == Some(expected))
 }
 
 fn needs_volume_preparation(declared: Option<&crate::db::Mounts>, options: &BoxOptions) -> bool {
@@ -687,6 +704,42 @@ mod tests {
     use super::*;
     use crate::images::ContainerImageConfig;
     use crate::runtime::options::{PortProtocol, PortSpec};
+
+    #[test]
+    fn managed_receipt_must_match_the_artifact_and_platform() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("linux-amd64");
+        std::fs::create_dir(&directory).unwrap();
+        let owner = directory.metadata().unwrap().uid();
+        let executable = directory.join("opencode");
+        let receipt = directory.with_extension("sha256");
+        let verified = || verify_opencode_files(&directory, owner);
+        std::fs::write(&executable, b"abc").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(!verified());
+        for (platform, accepted) in [("linux-arm64", false), ("linux-amd64", true)] {
+            std::fs::write(&receipt, format!("{digest}  {platform}/opencode\n")).unwrap();
+            assert_eq!(verified(), accepted);
+        }
+        assert!(!verify_opencode_files(&directory, owner.wrapping_add(1)));
+        for mode in [0o444, 0o777] {
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!verified());
+        }
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&executable, b"changed").unwrap();
+        assert!(!verified());
+        std::fs::remove_file(&executable).unwrap();
+        assert!(!verified());
+        let other = temp.path().join("other");
+        std::fs::write(&other, b"abc").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
+        symlink(other, executable).unwrap();
+        assert!(!verified());
+    }
 
     #[test]
     fn reports_only_exposed_tcp_ports_without_explicit_publication() {

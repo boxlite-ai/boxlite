@@ -170,7 +170,7 @@ fn check_managed_opencode_target(rootfs: &Path, mounts: &[BindMount]) -> Boxlite
     require_empty_target(rootfs, target)
 }
 
-async fn attach_managed_opencode(container: &mut Container) -> BoxliteResult<()> {
+async fn attach_managed_opencode(container: &mut Container, source: PathBuf) -> BoxliteResult<()> {
     container.ensure_runtime_mounts_supported()?;
     let target = Target::open(
         container
@@ -180,21 +180,26 @@ async fn attach_managed_opencode(container: &mut Container) -> BoxliteResult<()>
     let attacher = container.attacher();
     let mut attacher = attacher.write_owned().await;
     let destination = Path::new(managed_opencode::CONTAINER_DIRECTORY);
-    // An attach can publish the mount before its confirmation fails. Reserve
-    // the path for copy-in checks even if initialization continues on error.
-    container.record_mount_destination(destination.to_path_buf());
-    tokio::task::spawn_blocking(move || {
-        let source = Path::new("/run/boxlite/managed-opencode");
+    let attempt = tokio::task::spawn_blocking(move || {
+        let source = source.as_path();
         crate::storage::VirtiofsMount::mount(mount_tags::OPENCODE, source, true)?;
-        let result = attacher.attach(source, &target, destination, true);
+        let attached = attacher.attach(source, &target, destination, true);
         if let Err(error) = nix::mount::umount2(source, nix::mount::MntFlags::MNT_DETACH) {
             warn!(%error, "could not release the OpenCode source mount");
         }
-        result
+        Ok::<_, BoxliteError>(attached)
     })
-    .await
-    .map_err(|error| BoxliteError::Internal(format!("OpenCode attach task failed: {error}")))??;
-    Ok(())
+    .await;
+    // A source mount failure precedes publication. Once attachment starts (or
+    // the task is lost), copy-in must treat the destination as possibly mounted.
+    let confirmation = match attempt {
+        Ok(result) => result?,
+        Err(error) => Err(BoxliteError::Internal(format!(
+            "OpenCode attach task failed: {error}"
+        ))),
+    };
+    container.record_mount_destination(destination.to_path_buf());
+    confirmation
 }
 
 /// Whether the mount at `target`, applied at `position`, and the mount at
@@ -866,7 +871,12 @@ impl ContainerService for GuestServer {
                 }
 
                 if mount_managed_opencode {
-                    if let Err(error) = attach_managed_opencode(&mut container).await {
+                    if let Err(error) = attach_managed_opencode(
+                        &mut container,
+                        "/run/boxlite/managed-opencode".into(),
+                    )
+                    .await
+                    {
                         warn!(%error, "managed OpenCode is unavailable");
                     }
                 }
@@ -1620,6 +1630,24 @@ mod tests {
             Some(PathBuf::from("/share/work/other"))
         );
         assert_eq!(effective_target(Path::new("/data"), &earlier), None);
+    }
+
+    #[tokio::test]
+    async fn managed_source_mount_failure_leaves_the_container_destination_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut container =
+            Container::for_unit_test("box", temp.path().into(), temp.path().join("bundle"));
+        container.set_init_pid_for_unit_test(Some(nix::unistd::getpid()));
+        let source = temp.path().join("not-a-directory");
+        std::fs::write(&source, b"").unwrap();
+        let error = attach_managed_opencode(&mut container, source)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to create mount point"),
+            "{error}"
+        );
+        assert!(container.mount_destinations().is_empty());
     }
 
     #[tokio::test]

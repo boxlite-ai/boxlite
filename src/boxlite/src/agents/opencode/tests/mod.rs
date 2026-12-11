@@ -1071,6 +1071,64 @@ fn only_verified_versions_are_accepted() {
     }
 }
 
+#[tokio::test]
+async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cli() {
+    use boxlite_shared::constants::{managed_opencode::CONTAINER_DIRECTORY as DIR, mount_tags};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tools = tempfile::tempdir().unwrap();
+    let cli = tools.path().join("opencode");
+    std::fs::write(&cli, "#!/bin/sh\necho \"$VERSION\"\nexit \"$STATUS\"\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mountinfo = tools.path().join("mountinfo");
+    let tag = mount_tags::OPENCODE;
+    for (path, options, fs, source, version, status, expected) in [
+        (DIR, "ro", "virtiofs", tag, "opencode v2.2.2", "0", None),
+        (DIR, "ro", "virtiofs", tag, "2.2.2", "0", None),
+        (
+            DIR,
+            "ro",
+            "virtiofs",
+            tag,
+            "opencode v2.2.2-beta.1",
+            "0",
+            Some(DIR),
+        ),
+        (DIR, "ro", "virtiofs", tag, "2.2.2", "1", Some(DIR)),
+        (DIR, "rw", "virtiofs", tag, "old", "0", None),
+        (DIR, "ro", "virtiofs", "other", "old", "0", None),
+        (DIR, "ro", "tmpfs", tag, "old", "0", None),
+        ("/other", "ro", "virtiofs", tag, "old", "0", None),
+    ] {
+        std::fs::write(
+            &mountinfo,
+            format!("1 2 0:3 / {path} {options},relatime - {fs} {source} rw\n"),
+        )
+        .unwrap();
+        let selected = managed_binary_directory(async |command: BoxCommand| {
+            let script = command.args[1].replace("/proc/self/mountinfo", "\"$MOUNTINFO\"");
+            let output = std::process::Command::new(&command.command)
+                .args(["-c", &script])
+                .env("MOUNTINFO", &mountinfo)
+                .env("PATH", format!("{}:/bin", tools.path().display()))
+                .env("VERSION", version)
+                .env("STATUS", status)
+                .output()
+                .unwrap();
+            Ok((
+                output.status.code().unwrap(),
+                String::from_utf8(output.stdout).unwrap(),
+            ))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            selected, expected,
+            "{path} {options} {fs} {source} {version} {status}"
+        );
+    }
+}
+
 #[test]
 fn service_shell_exports_the_box_users_home() {
     use std::os::unix::fs::PermissionsExt;

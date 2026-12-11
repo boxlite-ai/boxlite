@@ -114,7 +114,7 @@ impl Server {
         let _setup = lock.lock().await;
         let bin_dir = match bin_dir {
             Some(directory) => Some(directory),
-            None => managed_binary_directory(box_backend.as_ref()).await?,
+            None => managed_binary_directory(|command| run(box_backend.as_ref(), command)).await?,
         };
         let shell = Shell { bin_dir };
         let (state, password) = setup(box_backend.as_ref(), &shell).await?;
@@ -990,15 +990,8 @@ enum ServiceState {
     Stopped,
 }
 
-/// Prepare the Box's OpenCode service and read its password.
-///
-/// A registration (URL, pid) outlives an unclean exit, and after a restart its
-/// pid can belong to another process, which `opencode service set` would
-/// signal. So a pid counts only while it runs `opencode serve --service`, and a
-/// stale registration is deleted before any setting changes. A live service at
-/// another address is left alone and reported.
 async fn managed_binary_directory(
-    box_backend: &dyn BoxBackend,
+    execute: impl AsyncFn(BoxCommand) -> BoxliteResult<(i32, String)>,
 ) -> BoxliteResult<Option<&'static str>> {
     use boxlite_shared::constants::{managed_opencode, mount_tags};
     let directory = managed_opencode::CONTAINER_DIRECTORY;
@@ -1012,8 +1005,7 @@ async fn managed_binary_directory(
 done </proc/self/mountinfo"#,
         tag = mount_tags::OPENCODE,
     );
-    let mount = run(
-        box_backend,
+    let mount = execute(
         BoxCommand::new("sh")
             .args(["-c", &script])
             .timeout(READY_TIMEOUT),
@@ -1022,19 +1014,28 @@ done </proc/self/mountinfo"#,
     if mount.0 != 0 || mount.1.trim() != "managed" {
         return Ok(None);
     }
-    let version = run(
-        box_backend,
+    let version = execute(
         BoxCommand::new("sh")
             .args(["-c", "opencode --version 2>/dev/null"])
             .timeout(READY_TIMEOUT),
     )
     .await;
-    if matches!(version, Ok((0, value)) if value.trim() == SUPPORTED_VERSION) {
-        return Ok(None);
+    if let Ok((0, output)) = version {
+        let version = output.trim();
+        if version.strip_prefix("opencode v").unwrap_or(version) == SUPPORTED_VERSION {
+            return Ok(None);
+        }
     }
     Ok(Some(directory))
 }
 
+/// Prepare the Box's OpenCode service and read its password.
+///
+/// A registration (URL, pid) outlives an unclean exit, and after a restart its
+/// pid can belong to another process, which `opencode service set` would
+/// signal. So a pid counts only while it runs `opencode serve --service`, and a
+/// stale registration is deleted before any setting changes. A live service at
+/// another address is left alone and reported.
 async fn setup(
     box_backend: &dyn BoxBackend,
     shell: &Shell<'_>,
