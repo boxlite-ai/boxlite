@@ -522,7 +522,11 @@ for (const storage of ['sqlite', 'postgres'])
           accept: (event) => inbox.receive(event),
         }
         const report = jest.spyOn(host, 'report')
-        let listener: Listener
+        let listener: Listener | undefined
+        const receive = (notice: ReturnType<typeof signedJob>) => {
+          if (!listener) throw Error('Start the listener before sending a job notice')
+          return listener.receive(notice)
+        }
         let maximum = 2
         let policyOwner: ExecutionLease | undefined
         let policyChecks: StateCheck[] | undefined
@@ -544,7 +548,7 @@ for (const storage of ['sqlite', 'postgres'])
         let started = false
         const start = (queued = true) => {
           const controller = new AbortController()
-          listener = new Listener({
+          const owner = new Listener({
             state,
             host,
             worker: { image: 'jitbox', cpus: 2, memoryMiB: 2048, labels: ['boxlite'] },
@@ -556,19 +560,20 @@ for (const storage of ['sqlite', 'postgres'])
             },
             timing: { tickMs: 5 },
           })
+          listener = owner
           const initial = !started
           started = true
           const task = (async () => {
             if (initial && queued && !fixture.discoverCustom) await seedNotice(99999, 'boxlite')
             if (!initial) {
-              // The previous listener has stopped. Allow the next owner to take over immediately.
+              // Expire the stored lease even if the previous owner still awaits a DELETE reply.
               await database.transaction('test', async (tx) => {
                 const lease = (await tx.get('@lease', true))!
                 const expired = { ...lease, version: randomUUID(), payload: { until: 0 } }
                 expect(await tx.put(expired, lease.version)).toBe(true)
               })
             }
-            await listener.run(controller.signal)
+            await owner.run(controller.signal)
           })()
           return async () => {
             controller.abort()
@@ -906,12 +911,12 @@ for (const storage of ['sqlite', 'postgres'])
               return fixture.fetch(input, options)
             })
             stop = start(false)
-            await listener!.receive(signedJob(904))
+            await receive(signedJob(904))
             await until(() => report.mock.calls.some(([, , context]) => context?.retryAt !== undefined))
             const deadline = report.mock.calls.find(([, , context]) => context?.retryAt !== undefined)![2]!.retryAt!
             const before = registrations
             expect(before).toBeGreaterThan(0)
-            await listener!.receive(signedJob(904, 'completed'))
+            await receive(signedJob(904, 'completed'))
             expect(await state.read(['notice/1/904'])).toEqual([])
             await until(() => Date.now() >= deadline + 100)
             expect(registrations).toBe(before)
@@ -921,11 +926,11 @@ for (const storage of ['sqlite', 'postgres'])
             const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
             try {
               stop = start(false)
-              await listener!.receive(signedJob(901))
+              await receive(signedJob(901))
               const polls = () => fixture.requests.filter((request) => request === 'GET /messages').length
               await until(() => polls() === 1)
-              await listener!.receive(signedJob(901, 'completed'))
-              await listener!.receive(signedJob(902))
+              await receive(signedJob(901, 'completed'))
+              await receive(signedJob(902))
               await until(() =>
                 observed.mock.calls.some(([notices]) => notices.length === 1 && notices[0].row.key === 'notice/1/902'),
               )
@@ -947,7 +952,8 @@ for (const storage of ['sqlite', 'postgres'])
             const oldPath = '/tenant/_apis/runtime/runnerscalesets/9'
             let key: string
             const registration = async () => {
-              key ??= (await state.scan(policyOwner!, { prefix: 'scale-set/' }))[0].key
+              if (!policyOwner) throw Error('Expected a lease after the first capacity poll')
+              key ??= (await state.scan(policyOwner, { prefix: 'scale-set/' }))[0].key
               const payload = (await state.read([key]))[0]?.payload
               if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error('Missing registration')
               return payload
@@ -977,8 +983,8 @@ for (const storage of ['sqlite', 'postgres'])
                 if (uncertain) fixture.target = 1
                 const response = uncertain || unknown || redrain ? undefined : await fixture.fetch(input, options)
                 await reply
-                if (lost || uncertain || unknown || redrain) throw Error('Lost DELETE response')
-                return response!
+                if (lost || !response) throw Error('Lost DELETE response')
+                return response
               }
               if (deleting && credential404 && path === '/actions/runner-registration') {
                 uncertainReads++
@@ -1003,9 +1009,10 @@ for (const storage of ['sqlite', 'postgres'])
                 return Response.json({ ...(await result.json()), runnerGroupId: 88 })
               }
               if (path === oldPath && reserveDuringRead && fixture.pollCapacities.includes(0)) {
-                const [scopeRow] = await state.scan(policyOwner!, { prefix: 'scope/' })
+                if (!policyOwner) throw Error('Expected a lease during retirement')
+                const [scopeRow] = await state.scan(policyOwner, { prefix: 'scope/' })
                 const slot = await journal.reserve(
-                  policyOwner!,
+                  policyOwner,
                   scopeRow.key,
                   null,
                   { limits: [{ maximum: 2, domain: 'organization' }] },
@@ -1017,7 +1024,8 @@ for (const storage of ['sqlite', 'postgres'])
             })
             const peerClaimsSlot = scenario.includes('another label claims')
             if (peerClaimsSlot) {
-              fixture.backgroundLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
+              const peerLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
+              fixture.backgroundLabel = peerLabel
               const commit = state.commit.bind(state)
               let interleaved = false
               jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
@@ -1037,7 +1045,7 @@ for (const storage of ['sqlite', 'postgres'])
                     scopeRow.key,
                     null,
                     { limits: [{ maximum: 2, domain: 'organization' }] },
-                    { labels: [fixture.backgroundLabel!], scaleSet: 8 },
+                    { labels: [peerLabel], scaleSet: 8 },
                   )
                   reservedSet = peer?.value.supply?.scaleSet
                 }
@@ -1048,12 +1056,12 @@ for (const storage of ['sqlite', 'postgres'])
             try {
               stop = start(false)
               const first = job(901)
-              expect(await listener!.receive(first)).toBe('stored')
-              expect(await listener!.receive(first)).toBe('duplicate')
+              expect(await receive(first)).toBe('stored')
+              expect(await receive(first)).toBe('duplicate')
               await until(() => fixture.pollCapacities.length > 0)
               const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
               try {
-                await listener!.receive(job(901, 'completed'))
+                await receive(job(901, 'completed'))
                 await until(() => observed.mock.calls.some(([notices]) => notices.length === 0))
               } finally {
                 observed.mockRestore()
@@ -1065,7 +1073,7 @@ for (const storage of ['sqlite', 'postgres'])
               expect(fixture.pollCapacities).toEqual([2, 0])
               if (scenario.includes('interrupts its drain') || scenario.includes('returns a job offer')) {
                 if (scenario.includes('interrupts its drain')) {
-                  await listener!.receive(job(902))
+                  await receive(job(902))
                   await until(() => fixture.pollCapacities.length > 2)
                   expect(fixture.pollCapacities.at(-1)).toBe(2)
                 }
@@ -1095,7 +1103,7 @@ for (const storage of ['sqlite', 'postgres'])
                 expect(reservedSet).toBe(8)
                 release()
                 await until(async () => (await registration()).set === null)
-                await listener!.receive(job(902))
+                await receive(job(902))
                 await until(() => fixture.sessions.length === 2)
                 expect(fixture.registrations[1]).toEqual({ ...fixture.registrations[0], id: 10 })
                 return
@@ -1108,10 +1116,7 @@ for (const storage of ['sqlite', 'postgres'])
                 expect(fixture.registrations).toHaveLength(1)
               }
               const notices = ['notice/1/902', 'notice/1/903']
-              expect(await Promise.all([listener!.receive(job(902)), listener!.receive(job(903))])).toEqual([
-                'stored',
-                'stored',
-              ])
+              expect(await Promise.all([receive(job(902)), receive(job(903))])).toEqual(['stored', 'stored'])
               expect((await state.read(notices)).map((row) => row.key).sort()).toEqual(notices)
               let previousErrors = errors.length
               if (lost || uncertain || unknown || late || redrain) {
@@ -1152,8 +1157,9 @@ for (const storage of ['sqlite', 'postgres'])
               fixture.publish(1, 0, [902, 903])
               await until(() => fixture.acknowledged.includes(1))
               if (late) {
+                if (!firstOwner) throw Error('Expected the original owner to be waiting for its DELETE reply')
                 release()
-                await firstOwner!()
+                await firstOwner()
                 firstOwner = undefined
               }
               expect(await registration()).toMatchObject({ set: 10, message: 1, session: fixture.sessions.at(-1) })
@@ -1492,7 +1498,7 @@ for (const storage of ['sqlite', 'postgres'])
             expect(fixture.defaultSet).toBeUndefined()
             expect(fixture.definition).toBeUndefined()
             const webhook = signedJob(51, 'queued', fixture.labels)
-            expect(await listener!.receive(webhook)).toBe('stored')
+            expect(await receive(webhook)).toBe('stored')
           }
           await until(() => fixture.sessions.length > 0)
           if (fixture.discoverCustom) expect(fixture.defaultSet).toBeUndefined()

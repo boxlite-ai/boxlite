@@ -992,9 +992,10 @@ test database snapshot because the lease can expire during shutdown. To test own
 turnover, commit the initial records under a valid lease, then expire it in test
 storage before checking renewal, takeover and recovery under the new owner.
 
-The scale-set integration tests run with the default execution lease. When a
-scenario restarts the Listener, the fixture waits for shutdown, then expires the
-stored lease so the next owner can take over immediately.
+The scale-set integration tests run with the default execution lease. On an ordinary restart,
+the fixture waits for shutdown and expires the stored lease. The takeover test withholds
+the DELETE reply through lease expiry and delivers it after the successor
+records the replacement.
 
 To check the backoff after two startup
 failures, advance the test clock to 1,999 ms and then 2,000 ms after failure.
