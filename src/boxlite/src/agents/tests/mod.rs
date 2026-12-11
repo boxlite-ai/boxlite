@@ -94,10 +94,16 @@ async fn unsupported_operations_fail_before_reaching_the_box() {
         steering: Vec::new(),
     });
     let expected = |operation: &str| format!("{operation} is not supported by OpenCode 2.2");
+    let unsupported_key = AgentControlOptions {
+        idempotency_key: Some("key".into()),
+    };
+    let expected_key = |operation: &str| {
+        format!("{operation} option idempotency_key is not supported by OpenCode 2.2")
+    };
 
     assert_eq!(
-        unsupported_message(agent.close(AgentControlOptions::default()).await),
-        expected("agent.close")
+        unsupported_message(agent.close(unsupported_key.clone()).await),
+        expected_key("agent.close")
     );
     assert_eq!(
         unsupported_message(agent.requests().await),
@@ -107,10 +113,10 @@ async fn unsupported_operations_fail_before_reaching_the_box() {
     assert_eq!(
         unsupported_message(
             agent
-                .respond("per_test", answer, AgentControlOptions::default())
+                .respond("per_test", answer, unsupported_key.clone())
                 .await
         ),
-        expected("agent.respond")
+        expected_key("agent.respond")
     );
     assert_eq!(unsupported_message(agent.state()), expected("agent.state"));
     assert_eq!(
@@ -118,12 +124,12 @@ async fn unsupported_operations_fail_before_reaching_the_box() {
         expected("turn.events")
     );
     assert_eq!(
-        unsupported_message(turn.steer("left", AgentControlOptions::default()).await),
-        expected("turn.steer")
+        unsupported_message(turn.steer("left", unsupported_key.clone()).await),
+        expected_key("turn.steer")
     );
     assert_eq!(
-        unsupported_message(turn.interrupt(AgentControlOptions::default()).await),
-        expected("turn.interrupt")
+        unsupported_message(turn.interrupt(unsupported_key).await),
+        expected_key("turn.interrupt")
     );
 
     for options in [
@@ -169,11 +175,23 @@ async fn reads_cached_config_capabilities_and_turn_state() {
     let agent = offline_agent();
     assert_eq!(agent.config().unwrap().model.as_deref(), Some("fake/model"));
     let capabilities = agent.capabilities().unwrap();
-    assert!(capabilities.operations.contains(&"agent.send".to_string()));
+    for operation in [
+        "agent.send",
+        "agent.close",
+        "agent.respond",
+        "turn.steer",
+        "turn.interrupt",
+    ] {
+        assert!(
+            capabilities.operations.iter().any(|name| name == operation),
+            "missing {operation}"
+        );
+    }
     assert!(
         !capabilities
             .operations
-            .contains(&"turn.interrupt".to_string())
+            .iter()
+            .any(|name| name == "agent.state")
     );
     assert_eq!(capabilities.max_queued_turns, None);
 

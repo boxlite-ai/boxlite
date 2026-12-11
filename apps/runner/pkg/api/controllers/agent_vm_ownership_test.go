@@ -52,7 +52,7 @@ func TestAgentVMResourceOwnership(t *testing.T) {
 		{"empty turn scope", "GET", vm.agentPath + "/events?turn_id=", "", 404, "not_found"},
 		{"missing box", "GET", "/v1/boxes/missingBox/agents/" + vm.agentID + turnPath, "", 404, "not_found"},
 		{"encoded slash in agent id", "GET", collection + "/agents/a%2Fb" + turnPath, "", 404, "not_found"},
-		{"request control unsupported", "POST", vm.agentPath + "/requests/r1/respond", `{"response":{"type":"answer","text":"yes"}}`, 400, "unsupported"},
+		{"missing request", "POST", vm.agentPath + "/requests/frm_missing/respond", `{"response":{"type":"answer","text":"yes"}}`, 404, "not_found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := vm.request(ctx, tc.method, tc.path, tc.body)

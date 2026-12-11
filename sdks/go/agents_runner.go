@@ -17,12 +17,20 @@ type (
 	AgentTurnStateWithPresence     = agentTurnStateWithPresence
 )
 
+// ID returns the session identity captured during handle adoption.
 func (a *Agent) ID() string {
-	return a.sessionID()
+	if a == nil {
+		return ""
+	}
+	return a.id
 }
 
+// Implementation returns the adapter name captured with the session ID.
 func (a *Agent) Implementation() string {
-	return a.adapterName()
+	if a == nil {
+		return ""
+	}
+	return a.implementation
 }
 
 func (a *Agents) CreateWithPresence(ctx context.Context, agent string, options AgentCreateOptionsWithPresence) (*Agent, error) {

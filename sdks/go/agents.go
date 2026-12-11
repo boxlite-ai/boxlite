@@ -256,22 +256,6 @@ type Agent struct {
 	implementation string
 }
 
-// sessionID returns the identity captured during handle adoption.
-func (a *Agent) sessionID() string {
-	if a == nil {
-		return ""
-	}
-	return a.id
-}
-
-// adapterName returns the adapter name captured with the session ID.
-func (a *Agent) adapterName() string {
-	if a == nil {
-		return ""
-	}
-	return a.implementation
-}
-
 // AgentTurn represents one submitted task. Pass the *AgentTurn returned by the SDK.
 // Do not copy the AgentTurn value.
 type AgentTurn struct{ native *agentTurnHandle }

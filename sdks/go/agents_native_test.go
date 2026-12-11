@@ -71,8 +71,8 @@ func TestAgentCallsAndGettersReachCore(t *testing.T) {
 	}
 	defer runtime.KeepAlive(adopted)
 	for _, handle := range []*Agent{agent, adopted} {
-		if handle.sessionID() != "agent-1" || handle.adapterName() != "test" {
-			t.Fatalf("adopted identity %q/%q", handle.adapterName(), handle.sessionID())
+		if handle.id != "agent-1" || handle.implementation != "test" {
+			t.Fatalf("adopted identity %q/%q", handle.implementation, handle.id)
 		}
 	}
 	state, err := adopted.State()
@@ -557,13 +557,8 @@ func TestAgentRuntimeCloseSerializesWithGetters(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
-	if agent.sessionID() != "agent-1" || agent.adapterName() != "test" {
+	if agent.id != "agent-1" || agent.implementation != "test" {
 		t.Fatal("identity lost after shutdown")
-	}
-	for _, handle := range []*Agent{nil, {}} {
-		if handle.sessionID() != "" || handle.adapterName() != "" {
-			t.Fatal("uninitialized identity must be empty")
-		}
 	}
 	state, err := agent.State()
 	if state != nil || !errors.Is(err, ErrRuntimeClosed) {
