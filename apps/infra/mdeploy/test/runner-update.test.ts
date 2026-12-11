@@ -503,6 +503,7 @@ test('manual rollback names a stopped canary with the wrong installed version an
       const steps = JSON.parse(args[3]!).flatMap((policy: any) => policy.resourceGroups ?? [])
         .flatMap((group: any) => group.resources)
       const script = steps.find((step: any) => step.id === 'swap-binary').exec.validate.script
+        .replaceAll('/run/lock/', dir + '/')
         .replaceAll('/usr/local/bin/boxlite-runner', executable)
         .replaceAll('/etc/systemd/system/boxlite-runner.service', unit)
       const systemctl = `systemctl() {
