@@ -290,6 +290,9 @@ pub struct BoxState {
     /// Serde default keeps existing DB rows readable without migration.
     #[serde(default)]
     pub resolved_image: Option<crate::images::ResolvedImage>,
+    /// Whether the next start should restore staged VM state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_memory_restore: bool,
 }
 
 /// Health status of a box.
@@ -393,6 +396,7 @@ impl BoxState {
             exit_code: None,
             started_at: None,
             resolved_image: None,
+            pending_memory_restore: false,
         }
     }
 
@@ -427,6 +431,7 @@ impl BoxState {
         if self.pid != Some(pid) {
             self.started_at = None;
         }
+        self.pending_memory_restore = false;
         self.set_pid(Some(pid));
         self.set_status(BoxStatus::Running);
     }
