@@ -279,6 +279,8 @@ impl VirtioDevice for VirtioConsole {
             SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
                 DeviceError::NeedsReset("virtio-console queue restore")
             }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            SnapshotError::Refused(_) => DeviceError::NeedsReset("virtio-console queue restore"),
         })?;
         self.activation = Some(ctx.into_activation(queues));
         self.broken = false;

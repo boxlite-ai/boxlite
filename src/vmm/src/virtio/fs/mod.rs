@@ -8,9 +8,12 @@
 //! stalls other device callbacks. The VM registers this device through the common
 //! MMIO transport and worker runtime.
 
-use std::sync::{Arc, LazyLock, Mutex};
+use std::{
+    fs::File,
+    sync::{Arc, LazyLock, Mutex},
+};
 
-use self::device::Fs;
+use self::{device::Fs, linux::passthrough::open_root};
 use super::{
     DeviceContext, VirtioDevice,
     mmio::{self, Slot},
@@ -26,9 +29,10 @@ pub(crate) mod descriptor;
 pub(crate) mod device;
 pub(crate) mod filesystem;
 pub(crate) mod fuse;
-mod linux;
+pub(crate) mod linux;
 mod multikey;
 pub(crate) mod server;
+pub(crate) mod state;
 
 pub use aggregate::{AggregateFs, Share};
 
@@ -80,6 +84,21 @@ pub fn remove_aggregate(tag: &str, filesystem: &AggregateFs) -> bool {
     }
 }
 
+/// Re-registers `tag` with `replacement` when the entry still points at
+/// `previous`, or when nothing is registered, and reports whether it did. A
+/// restore must not take over the registration of another device published
+/// under the same tag in the meantime.
+pub fn replace_aggregate(tag: &str, previous: &AggregateFs, replacement: Arc<AggregateFs>) -> bool {
+    let mut devices = mount_devices().lock().unwrap();
+    match devices.get(tag) {
+        Some(live) if !std::ptr::eq(live.as_ref(), previous) => false,
+        _ => {
+            devices.insert(tag.to_string(), replacement);
+            true
+        }
+    }
+}
+
 /// Adds the configured exports behind a virtio-mmio transport in `slot`,
 /// run by the VM's workers.
 pub(crate) fn add_filesystem(
@@ -98,6 +117,45 @@ pub(crate) fn add_filesystem(
         })
         .collect();
     let filesystem = Fs::new(&config.tag, shares).map_err(Error::Filesystem)?;
+    insert_aggregate(&config.tag, filesystem.filesystem());
+    let device: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(filesystem));
+    mmio::add_device(chipset, ctx, "virtio-fs", slot, device)
+}
+
+/// A directory the caller supplies for one export of a restored device.
+#[derive(Debug)]
+pub(crate) struct RestoreExport {
+    /// The export name the saved state lists.
+    pub(crate) name: String,
+    /// The exported directory.
+    pub(crate) directory: File,
+    /// Whether the export was saved read-only.
+    pub(crate) read_only: bool,
+}
+
+/// Adds the exports a cold restore reopens behind a virtio-mmio transport in
+/// `slot`: the share roots are opened with the boot flags and the device
+/// keeps them until the saved session names its exports.
+pub(crate) fn restore_filesystem(
+    chipset: &mut ChipsetBuilder,
+    ctx: &DeviceContext<'_>,
+    config: &FsConfig,
+    slot: Slot,
+) -> Result<()> {
+    let directories = config
+        .shares
+        .iter()
+        .map(|share| {
+            open_root(&share.path)
+                .map(|directory| RestoreExport {
+                    name: share.name.clone(),
+                    directory,
+                    read_only: share.read_only,
+                })
+                .map_err(Error::Filesystem)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let filesystem = Fs::restoring(&config.tag, directories).map_err(Error::Filesystem)?;
     insert_aggregate(&config.tag, filesystem.filesystem());
     let device: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(filesystem));
     mmio::add_device(chipset, ctx, "virtio-fs", slot, device)
