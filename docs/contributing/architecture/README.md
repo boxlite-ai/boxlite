@@ -185,9 +185,10 @@ succeeds, so a registration error or failed/cancelled initialization stops the V
 persists `Failed`, and syncs the in-memory `BoxImpl.state`. Under
 `runtime.shutdown()`, non-detached `Guest.Bootstrap(auto_start=true)` boots are
 cancelled and rolled back by `CleanupGuard`, whereas detached boots finish
-publishing `Running` so a new `BoxliteRuntime` on the same home directory can
-recover them via `runtime.get()` while follow-up handle operations (such as
-`ssh.configure()` or `exec()`) return `Stopped`.
+publishing `Running` so, after dropping the old runtime and its handles (to
+release the home directory lock), a new `BoxliteRuntime` on the same home
+directory can recover them via `runtime.get()` while follow-up handle operations
+(such as `ssh.configure()` or `exec()`) return `Stopped`.
 
 An explicit stop cancels handle operations immediately and cancels observation
 after it persists the stop. If the stop future is dropped or the write fails,
@@ -708,10 +709,11 @@ configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
 init for a fresh boot with no user main command or published ports
 (`auto_start=true`). Under `runtime.shutdown()`, non-detached auto-started boots
 are cancelled and rolled back by `CleanupGuard` (persisting `Failed` and syncing
-`BoxImpl.state`), whereas detached boots finish publishing `Running` so a new
-`BoxliteRuntime` on the same home directory can recover them via `runtime.get()`
-while follow-up handle operations (such as `ssh.configure()` or `exec()`) return
-`Stopped`.
+`BoxImpl.state`), whereas detached boots finish publishing `Running` so, after
+dropping the old runtime and its handles (to release the home directory lock), a
+new `BoxliteRuntime` on the same home directory can recover them via
+`runtime.get()` while follow-up handle operations (such as `ssh.configure()` or
+`exec()`) return `Stopped`.
 Attach-before-start leaves init staged for a later `Container.Start`. The host
 falls back to the separate `Guest.Init` and `Container.Init` RPCs only when
 `Guest.Bootstrap` returns `Unimplemented`; it uses `Ping` on that path only if

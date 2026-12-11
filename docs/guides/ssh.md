@@ -73,12 +73,14 @@ Timeout or cancellation does not undo changes the guest may already have
 applied.
 Invalidated handles return `Stopped`; drop all references to the old box and
 obtain a fresh handle with `runtime.get()`. After a single-box `stop()`, call
-`runtime.get()` on the same runtime; after `runtime.shutdown()`, open a new
-`BoxliteRuntime` on the same home directory before calling `runtime.get()` to
-recover a detached box (handles from the shut-down runtime inherit its cancelled
-token). That handle can query SSH without restarting the box; enable/disable
-require a running box. A stopped box with an explicit main command still requires
-`start()` before `configure()`.
+`runtime.get()` on the same runtime; after `runtime.shutdown()`, once any
+in-progress initialization finishes, drop the old `BoxliteRuntime` along with
+all of its clones, box handles, and SSH handles to release the home directory
+lock, then open a new `BoxliteRuntime` on the same home directory before calling
+`runtime.get()` to recover a detached box (handles from the shut-down runtime
+inherit its cancelled token). That handle can query SSH without restarting the
+box; enable/disable require a running box. A stopped box with an explicit main
+command still requires `start()` before `configure()`.
 
 ## CLI
 

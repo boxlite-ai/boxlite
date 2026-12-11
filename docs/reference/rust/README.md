@@ -418,11 +418,13 @@ preserving recovery; non-detached auto-started boots are cancelled and rolled ba
 Operations are not retried. Cancellation/timeout cannot guarantee
 rollback. Invalidated handles return `Stopped`; drop all references to the old box
 and obtain a fresh handle with `runtime.get()`. After a single-box `stop()`,
-call `runtime.get()` on the same runtime; after `runtime.shutdown()`, open a new
-`BoxliteRuntime` on the same home directory before calling `runtime.get()` to
-recover a detached box (handles from the shut-down runtime inherit its cancelled
-token). Recovered stopped boxes with an explicit main command still require
-`start()` before `configure()`. Guest
+call `runtime.get()` on the same runtime; after `runtime.shutdown()`, once any
+in-progress initialization finishes, drop the old `BoxliteRuntime` along with
+all of its clones, box handles, and SSH handles to release the home directory
+lock, then open a new `BoxliteRuntime` on the same home directory before calling
+`runtime.get()` to recover a detached box (handles from the shut-down runtime
+inherit its cancelled token). Recovered stopped boxes with an explicit main
+command still require `start()` before `configure()`. Guest
 `InvalidArgument`, `FailedPrecondition`, and `Unimplemented` map to `InvalidArgument`, `InvalidState`, and `Unsupported`; other RPC failures,
 including guest `DeadlineExceeded`, map to `BoxliteError::Rpc` and retain operation
 and gRPC status context. Missing response status is `Internal`.
