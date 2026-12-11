@@ -353,6 +353,7 @@ export class Listener {
     session.recoveryAfter = recovery.after
     signal.throwIfAborted()
     this.options.host.recovery?.step(lease, signal)
+    session.setWork.inboxRead++
     const records = await this.options.state.recover(lease, 100000, ['notice/', 'wake/'])
     const wakes = records.filter((row) => row.key.startsWith('wake/'))
     for (const row of wakes) this.validateWake(row)

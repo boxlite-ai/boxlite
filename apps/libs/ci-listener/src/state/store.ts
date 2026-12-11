@@ -1,15 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { randomUUID } from 'node:crypto'
-import {
-  Json,
-  LeaseLost,
-  lockNoticeQueue,
-  StateConflict,
-  StateCorrupt,
-  StateDatabase,
-  StateRecord,
-  StateTransaction,
-} from './database'
+import { Json, LeaseLost, StateConflict, StateCorrupt, StateDatabase, StateRecord, StateTransaction } from './database'
 import { RepositoryScanQueue } from '../compensation/queue'
 
 export interface ExecutionLease {
@@ -258,7 +249,6 @@ export class ListenerState {
     changes: StateChange[],
     checks: readonly StateCheck[] = [],
     refreshScopeActivity?: string,
-    idleQueue?: { installation: number; matches(row: StateRecord): boolean },
   ): Promise<StateRecord[]> {
     lease = { ...lease }
     const prepared: PreparedChange[] = this.prepare(changes)
@@ -285,17 +275,6 @@ export class ListenerState {
       throw new Error('Invalid Listener state checks')
     return this.database.transaction(this.namespace, async (tx) => {
       await this.assertLease(tx, lease)
-      if (idleQueue) {
-        const prefix = `notice/${idleQueue.installation}/`
-        await lockNoticeQueue(tx, prefix)
-        let after = ''
-        for (;;) {
-          const page = await tx.page(after, 100, prefix)
-          if (page.some(idleQueue.matches)) throw new StateConflict(prefix)
-          if (page.length < 100) break
-          after = page[page.length - 1].key
-        }
-      }
       // Hold policy rows through admission without changing their versions.
       for (const check of fences.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))) {
         const row = await tx.get(check.key, true)
@@ -419,14 +398,6 @@ export class ListenerState {
   private async apply(tx: StateTransaction, changes: PreparedChange[]): Promise<StateRecord[]> {
     const result: StateRecord[] = []
     const ordered = changes.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-    let lockedQueue = ''
-    for (const change of ordered) {
-      if (change.payload === undefined || !change.key.startsWith('notice/')) continue
-      const queue = /^(notice\/\d+\/)\d+$/.exec(change.key)?.[1]
-      if (!queue) continue
-      if (queue !== lockedQueue) await lockNoticeQueue(tx, queue, 'shared')
-      lockedQueue = queue
-    }
     for (let index = 0; index < ordered.length; index++) {
       let change = ordered[index]
       if (change.expected === undefined) {

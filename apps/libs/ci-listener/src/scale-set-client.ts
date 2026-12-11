@@ -384,12 +384,16 @@ export class ActionsScaleSets {
     const stats = found.statistics
     return {
       drained: object(stats) && drainCounters.every((key) => stats[key] === 0),
+      incomplete: !object(stats) || drainCounters.some((key) => !natural(stats[key])),
       assigned: object(stats) && natural(stats.totalAssignedJobs) ? stats.totalAssignedJobs : undefined,
     }
   }
-  async deleteSet(id: number, signal: AbortSignal) {
+  async deleteSetIfIdle(id: number, signal: AbortSignal, isIdle: () => boolean) {
     if (!positive(id)) return invalid()
-    await this.service(sets + '/' + id, { method: 'DELETE', signal })
+    const admin = await this.connection(signal)
+    if (!isIdle()) return false
+    await this.send(admin, sets + '/' + id, { method: 'DELETE', signal })
+    return true
   }
   async currentStatistics(id: number, signal: AbortSignal) {
     const raw = await this.service(sets + '/' + id, { signal })

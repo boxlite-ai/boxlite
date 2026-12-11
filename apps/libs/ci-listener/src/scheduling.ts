@@ -76,10 +76,10 @@ export async function rejectQueuedJob(
     lease,
   )
 }
-export function matches(scope: ExecutionScope, job: PendingJob, members?: ReadonlySet<number>): boolean {
+export function matches(scope: ExecutionScope, job: PendingJob): boolean {
   return (
     scope.installation.id === job.installation &&
     scope.installation.account.id === job.account &&
-    (members ? members.has(job.notice.repository) : repositories(scope).includes(job.notice.repository))
+    repositories(scope).includes(job.notice.repository)
   )
 }
