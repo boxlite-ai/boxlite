@@ -416,27 +416,51 @@ no configured limit. A new reservation checks current counter versions when it c
 
 A signed queued webhook or an authorized repository scan wakes its matching label. The inbox retains one record per installation and workflow job ID while that job is queued. Empty polls and scale-set acquisitions preserve those records across takeover.
 
-A signed job lifecycle event or an authorized job-status check clears its matching job. A newer notice arriving during a poll or session close gets its own poll.
+A signed job lifecycle event or an authorized job-status check clears its matching job. Two queued jobs for the same label wake one listener and retain separate inbox records.
 
-```mermaid
-sequenceDiagram
-    participant Inbox as Durable job notices
-    participant L as Listener
-    participant G as GitHub Actions
-    Inbox->>L: Queued notice A
-    L->>G: Poll for A
-    G-->>L: Empty response, keep A pending
-    G-->>Inbox: Job A completed
-    Inbox->>L: No remaining demand
-    L->>G: Close idle session
-    Inbox->>L: Queued notice B during close
-    G-->>L: Session closed
-    L->>G: Open and poll for B
+Each scope admits up to 64 concurrent sessions in waiting order. A session yielding to another label or closing during shutdown keeps its registration. When a label has no queued notices, assignments, acquisitions or surviving workers, an empty poll starts retirement.
+
+If GitHub reports an available job, an empty poll can still yield the slot to a waiting label.
+The original label rejoins the queue even without a webhook. When it reopens, the listener checks the original registration again and clears this demand on an explicit zero count.
+
+```text
+Listener                         GitHub Actions
+   │── poll with capacity 0 ────────▶│
+   │◀─ message or empty response ───│  A message resumes ordinary scheduling.
+   │   record intent in journal     │
+   │   check next inbox snapshot    │
+   │── read original numeric ID ────▶│
+   │◀─ identity and counters ───────│
+   │   confirm worker activity      │
+   │── DELETE original numeric ID ─▶│
+   │◀─ 204 ─────────────────────────│
+   │   clear ID and session cursor  │
+   ⋮                                ⋮
+   │── look up stable name ─────────▶│  First queued notice after retirement.
+   │── create if absent, then poll ─▶│
 ```
 
-Each scope admits up to 64 concurrent sessions in waiting order. After a poll reconciles outstanding work, the session advertises its updated capacity. An empty poll on an idle set can then close the session when no acquisition or worker, including a worker awaiting cleanup, remains.
+Each new matching job can interrupt the zero-capacity poll, including after owner takeover. Retirement requires the original ID, name, runner group and labels, plus seven explicit zero job and runner counters from GitHub. If this read finds assigned jobs, the listener saves the count and wakes worker scheduling immediately.
 
-Takeover restores saved assignments and acquisitions and the labels of outstanding workers.
+The listener records its intent and checks the next owner-wide inbox snapshot started after that commit. Each retiring label examines the demand in its own scope. Other repositories can publish notices throughout the check.
+
+Both retirement writes check the shared worker activity version and update only the retiring registration. Two idle labels in the same scope can retire together. If worker activity changes, the listener rechecks the original set for workers before retrying the write once.
+
+A matching notice observed before the listener sends DELETE keeps the registration active. After confirming worker activity and obtaining the credential for DELETE, the listener checks for a new notice again.
+
+On takeover, a matching job in the first inbox snapshot resumes normal polling on the original registration if it still exists. A successor also resumes the original registration if its predecessor stopped before confirming the inbox.
+
+If GitHub reports available jobs, the listener resumes ordinary capacity polling to acquire them, even when a runner counter is missing. An idle listener can yield its slot to another waiting label after an empty zero-capacity response.
+
+With incomplete statistics, no reported available or assigned jobs and no local work, the listener keeps the registration and retries in 50 seconds. Fresh demand wakes it sooner.
+
+The listener holds the drained session through deletion. After a lost reply or takeover, it checks the original numeric ID. An exact-ID 404 or JSON null clears the old ID and cursor while preserving the managed name.
+
+If the old set has work, the listener resumes it and remembers that its earlier DELETE may still take effect. A later confirmed disappearance therefore reuses the same name.
+
+An inconclusive lookup leaves the intent in the journal for another attempt. Notices that arrive during deletion wake one replacement for that label, and GitHub determines when each job is assigned.
+
+A registration already parked at rollout, or retained through shutdown, can reopen under its existing ID on the first wake. Its next completed idle retirement enables a fresh registration.
 
 An idle repository incurs no per-label capacity reads or Actions polls. Lease renewal, inbox discovery and bounded repository scans continue; a missed webhook can delay the first job until compensation finds it.
 
@@ -987,9 +1011,10 @@ test database snapshot because the lease can expire during shutdown. To test own
 turnover, commit the initial records under a valid lease, then expire it in test
 storage before checking renewal, takeover and recovery under the new owner.
 
-The scale-set integration tests run with the default execution lease. When a
-scenario restarts the Listener, the fixture waits for shutdown, then expires the
-stored lease so the next owner can take over immediately.
+The scale-set integration tests run with the default execution lease. On an ordinary restart,
+the fixture waits for shutdown and expires the stored lease. The takeover test withholds
+the DELETE reply through lease expiry and delivers it after the successor
+records the replacement.
 
 To check the backoff after two startup
 failures, advance the test clock to 1,999 ms and then 2,000 ms after failure.
@@ -1001,6 +1026,9 @@ Build and test from the repository root:
 make build:apps:ci-listener
 make test:apps:ci-listener
 ```
+
+The API compiles the listener source with its own TypeScript configuration.
+Run `make build:apps:api` to check that poll messages preserve the request ID types through acquisition in the hosted build.
 
 Run under Node 24. SQLite tests always run. PostgreSQL contracts follow other API
 tests: set `DB_HOST`, `DB_PORT` (default 5432), `DB_USERNAME`, `DB_PASSWORD` and

@@ -2,6 +2,7 @@
 import { ExecutionScope, object, positive } from './execution/model'
 import { StateCorrupt, StateRecord } from './state/database'
 import { JobNotice } from './jobs'
+import { selectRunnerLabels } from './resource-labels'
 import { JobRejection, jobObservationChanges } from './job-observation'
 import { ExecutionLease, ListenerState } from './state/store'
 
@@ -31,6 +32,11 @@ export function pendingJob(record: StateRecord): PendingJob {
     account: value.accountId,
     notice: { repository: value.repositoryId, job: value.job.id, run: value.job.runId },
   }
+}
+export function noticeLabel(row: StateRecord, supported: readonly string[]): string | undefined {
+  const labels = object(row.payload) ? row.payload.labels : undefined
+  if (!Array.isArray(labels) || !labels.every((label): label is string => typeof label === 'string')) return undefined
+  return selectRunnerLabels(labels, supported)?.label
 }
 export function repositories(scope: ExecutionScope): number[] {
   return scope.runners.kind === 'repository' ? [scope.runners.repository.id] : [...scope.runners.repositories]
