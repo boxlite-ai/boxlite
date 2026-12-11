@@ -30,9 +30,14 @@ pub mod socket_path;
 pub mod gvproxy;
 mod outbound;
 
+#[cfg(not(feature = "runner-outbound-control"))]
+pub(crate) use outbound::OutboundRecoveryStatus;
+#[cfg(feature = "runner-outbound-control")]
+#[doc(hidden)]
+pub use outbound::OutboundRecoveryStatus;
 pub use outbound::{
-    OutboundApplicationState, OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement,
-    OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
+    OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
+    OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
 };
 
 pub use gvproxy::GvproxyBackend;

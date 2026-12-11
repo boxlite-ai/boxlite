@@ -65,6 +65,8 @@ impl OutboundProcess {
 pub(super) enum OutboundWrite<'a> {
     Complete,
     Conditional(OutboundRevision),
+    // Only the Runner bridge constructs this variant outside the Runtime tests.
+    #[cfg_attr(not(any(test, feature = "runner-outbound-control")), allow(dead_code))]
     Recovery {
         expected: OutboundRevision,
         boot_id: &'a str,

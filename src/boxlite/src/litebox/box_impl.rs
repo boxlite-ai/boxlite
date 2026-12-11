@@ -2055,10 +2055,12 @@ impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
         self.persisted_outbound().await
     }
 
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn outbound_recovery_status(&self) -> BoxliteResult<crate::net::OutboundRecoveryStatus> {
         self.read_outbound_recovery_status().await
     }
 
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn recover_outbound_snapshot(
         &self,
         boot_id: &str,

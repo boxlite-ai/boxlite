@@ -52,13 +52,13 @@ func (c *Client) OutboundStatus(ctx context.Context, boxID string) (boxlite.Outb
 }
 
 // OutboundRecoveryStatus binds observed outbound state to the Box boot.
-func (c *Client) OutboundRecoveryStatus(ctx context.Context, boxID string) (boxlite.OutboundRecoveryStatus, error) {
+func (c *Client) OutboundRecoveryStatus(ctx context.Context, boxID string) (boxlite.RunnerOutboundStatus, error) {
 	network, err := c.outboundNetwork(ctx, boxID)
 	if err != nil {
-		return boxlite.OutboundRecoveryStatus{}, err
+		return boxlite.RunnerOutboundStatus{}, err
 	}
 	defer network.Close()
-	return network.OutboundRecoveryStatus(ctx)
+	return network.RunnerOutboundStatus(ctx)
 }
 
 // ReplaceOutboundSnapshot preserves the initiating coordinator's candidate ID.
@@ -94,7 +94,7 @@ func (c *Client) writeOutboundSnapshot(ctx context.Context, boxID, bootID, expec
 	}
 	defer network.Close()
 	if bootID != "" {
-		return network.RecoverOutboundSnapshot(ctx, bootID, expected, candidate)
+		return network.RunnerReplaceOutboundSnapshot(ctx, bootID, expected, candidate)
 	}
 	return network.ReplaceOutboundSnapshot(ctx, expected, candidate)
 }

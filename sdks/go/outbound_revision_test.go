@@ -130,7 +130,6 @@ func TestOutboundRevisionRefusalsCrossFFI(t *testing.T) {
 		})
 	}
 }
-
 func TestOutboundStatusDoesNotWaitForWriterCrossFFI(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -256,35 +255,5 @@ func TestOutboundRevisionTokenBoundariesCrossFFI(t *testing.T) {
 				t.Fatalf("boundary replacement: %s, %v; requests=%d", outcome, err, len(requests))
 			}
 		})
-	}
-}
-
-func TestOutboundRecoveryDoesNotFallBackOnRemoteBackend(t *testing.T) {
-	requests := make(chan string, 4)
-	network := outboundNetwork(t, func(w http.ResponseWriter, r *http.Request) {
-		requests <- r.Method + " " + r.URL.Path
-		http.Error(w, "unexpected request", http.StatusInternalServerError)
-	})
-	status, err := network.OutboundRecoveryStatus(t.Context())
-	if !networkErrorCode(err, ErrUnsupported) || status.BootID != "" {
-		t.Fatalf("remote recovery status: %+v, %v", status, err)
-	}
-	candidate := OutboundSnapshot{Revision: "rev-b", Policy: OutboundPolicy{Mode: NetworkModeEnabled}}
-	for _, tc := range []struct {
-		boot string
-		code ErrorCode
-	}{
-		{"invalid boot", ErrInvalidArgument},
-		{"boot-a", ErrUnsupported},
-	} {
-		outcome, err := network.RecoverOutboundSnapshot(t.Context(), tc.boot, "rev-a", candidate)
-		if !networkErrorCode(err, tc.code) || outcome != "" {
-			t.Fatalf("remote recovery with %q: %q, %v", tc.boot, outcome, err)
-		}
-	}
-	select {
-	case request := <-requests:
-		t.Fatalf("private recovery dispatched to the remote backend: %s", request)
-	default:
 	}
 }

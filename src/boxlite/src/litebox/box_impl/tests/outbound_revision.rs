@@ -1,7 +1,6 @@
 //! Controlled backend outcomes with the real Runtime lock and SQLite store.
 use super::*;
 use crate::litebox::box_impl::outbound::{OutboundControl, OutboundWrite};
-use crate::litebox::network::NetworkHandle;
 use crate::net::{
     OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
     OutboundSnapshot, OutboundSnapshotStatus,
@@ -244,10 +243,9 @@ fn set_fixture_boot(bx: &BoxImpl, started_at: chrono::DateTime<chrono::Utc>) {
 async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
     let (fixture, backend) = fixture(Reply::Ack).await;
     let bx = &fixture.box_impl;
-    let network = NetworkHandle::new(bx.clone());
     let started_at = chrono::Utc::now();
     set_fixture_boot(bx, started_at);
-    let earlier_boot = network
+    let earlier_boot = bx
         .outbound_recovery_status()
         .await
         .unwrap()
@@ -259,7 +257,7 @@ async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
         "initial"
     );
 
-    let result = network
+    let result = bx
         .recover_outbound_snapshot(
             &earlier_boot,
             replacement("initial", snapshot("rev-other-boot", NetworkMode::Disabled)),
@@ -269,7 +267,7 @@ async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
 
     assert_eq!(result, OutboundReplaceOutcome::PreconditionFailed);
     assert!(backend.calls.lock().unwrap().is_empty());
-    let current_boot = network
+    let current_boot = bx
         .outbound_recovery_status()
         .await
         .unwrap()
@@ -277,18 +275,86 @@ async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
         .unwrap();
     assert_ne!(current_boot, earlier_boot);
     assert_eq!(
-        network
-            .recover_outbound_snapshot(
-                &current_boot,
-                replacement(
-                    "initial",
-                    snapshot("rev-current-boot", NetworkMode::Disabled)
-                ),
+        bx.recover_outbound_snapshot(
+            &current_boot,
+            replacement(
+                "initial",
+                snapshot("rev-current-boot", NetworkMode::Disabled)
+            ),
+        )
+        .await
+        .unwrap(),
+        OutboundReplaceOutcome::Applied
+    );
+}
+
+#[cfg(feature = "runner-outbound-control")]
+#[tokio::test]
+async fn outbound_runner_bridge_reuses_only_the_exact_retained_attempt() {
+    let (fixture, backend) = fixture(Reply::BeforeApply).await;
+    let bx = &fixture.box_impl;
+    let bridge = crate::litebox::NetworkHandle::new(bx.clone());
+    set_fixture_boot(bx, chrono::Utc::now());
+    backend.bounded_retry.store(true, Ordering::SeqCst);
+    let ordinary = bridge.runner_outbound_status(false).await.unwrap();
+    let runner = bridge.runner_outbound_status(true).await.unwrap();
+    assert_eq!(ordinary.status, runner.status);
+    assert!(ordinary.boot_id.is_none());
+    let boot = runner.boot_id.as_deref().unwrap();
+
+    let candidate = snapshot("rev-pending", NetworkMode::Disabled);
+    let request = replacement("initial", candidate.clone());
+    assert!(
+        bridge
+            .runner_replace_outbound_snapshot(Some(boot), request.clone())
+            .await
+            .is_err()
+    );
+    let reserved = control(bx).unwrap().pending.unwrap();
+    assert_eq!(reserved.candidate, candidate);
+    assert!(
+        bridge
+            .runner_replace_outbound_snapshot(Some(boot), request.clone())
+            .await
+            .is_err()
+    );
+    let retained = control(bx).unwrap();
+    assert_eq!(retained.attempts().count(), 1);
+    assert_eq!(retained.pending.unwrap(), reserved);
+    {
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in calls.iter() {
+            assert_eq!(call.expected(), request.expected());
+            assert_eq!(call.candidate(), request.candidate());
+        }
+    }
+
+    let changed = snapshot("rev-other", NetworkMode::Disabled);
+    assert_eq!(
+        bridge
+            .runner_replace_outbound_snapshot(
+                Some(boot),
+                replacement("rev-other-predecessor", changed.clone()),
             )
             .await
             .unwrap(),
-        OutboundReplaceOutcome::Applied
+        OutboundReplaceOutcome::PreconditionFailed
     );
+    assert_eq!(backend.calls.lock().unwrap().len(), 2);
+    let changed_request = replacement("initial", changed.clone());
+    assert!(
+        bridge
+            .runner_replace_outbound_snapshot(Some(boot), changed_request.clone())
+            .await
+            .is_err()
+    );
+    let retained = control(bx).unwrap();
+    assert_eq!(retained.attempts().count(), 2);
+    assert_eq!(retained.pending.unwrap().candidate, changed);
+    let calls = backend.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].candidate(), changed_request.candidate());
 }
 
 #[tokio::test]

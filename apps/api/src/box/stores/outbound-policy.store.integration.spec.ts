@@ -72,6 +72,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   let rejectReplacement: boolean
   let runtimePhase: 'confirmed' | 'pending' | 'uncertain'
   let runtimeBoot: string | undefined
+  let advertiseRecoveryWithoutBoot: boolean
   let recoveryDispatches: string[]
   let coordinator: OutboundPolicyCoordinator
   let control: (box: Box) => Promise<RunnerOutboundControl>
@@ -143,6 +144,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     live = { revision: 'initial', policy: { mode: 'enabled', allow_net: [] } }
     writes = []
     runtimeBoot = undefined
+    advertiseRecoveryWithoutBoot = false
     recoveryDispatches = []
     beforeCompare = () => undefined
     beforeStatus = async () => undefined
@@ -164,7 +166,8 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
               observed: { ...live, application_state: runtimePhase },
               application_state: runtimePhase,
               ...(runtimePhase === 'pending' ? { pending_revision: live.revision } : {}),
-              capabilities: runtimeBoot ? ['revision-v1', 'revision-recovery-v1'] : ['revision-v1'],
+              capabilities:
+                runtimeBoot || advertiseRecoveryWithoutBoot ? ['revision-v1', 'revision-recovery-v1'] : ['revision-v1'],
               ...(runtimeBoot ? { boot_id: runtimeBoot } : {}),
             }),
           )
@@ -1715,6 +1718,21 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     const durable = await readBox()
     expect(persistedOutbound(durable)).toEqual(restored.candidate)
     expect(outboundRecord(durable).pending).toBeUndefined()
+  })
+
+  it('accepts recovery-capable status without a boot and refuses the write before dispatch', async () => {
+    advertiseRecoveryWithoutBoot = true
+    const outbound = await control(box)
+    const status = await outbound.status()
+    expect(status.recovery).toBe(true)
+    expect(status.boot_id).toBeUndefined()
+
+    await expect(coordinator.replace(box.id, org, candidate.policy)).rejects.toThrow(
+      'Runner has no current outbound boot identity',
+    )
+    expect(writes).toEqual([])
+    expect(recoveryDispatches).toEqual([])
+    expect(outboundRecord(await readBox()).pending).toBeUndefined()
   })
 
   it('retains the candidate when the assigned Runner cannot confirm it before restoration', async () => {

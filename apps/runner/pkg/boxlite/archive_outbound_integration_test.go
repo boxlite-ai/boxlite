@@ -51,7 +51,7 @@ func TestIntegrationOutboundRecoveryAfterReturnMove(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	read := func(runner *Client) sdk.OutboundRecoveryStatus {
+	read := func(runner *Client) sdk.RunnerOutboundStatus {
 		t.Helper()
 		status, err := runner.OutboundRecoveryStatus(ctx, boxID)
 		if err != nil || status.BootID == "" || status.ApplicationState != sdk.OutboundConfirmed ||

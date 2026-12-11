@@ -267,8 +267,9 @@ They cover exact request metadata, matching and rejected acknowledgements, old p
 
 ### Internal native revision boundary
 
-Go and Runner use the five native snapshot, status, replacement, and recovery functions declared in the Go module's internal FFI header.
-The C SDK build checks these declarations against the Rust signatures and generates the public `boxlite.h` for C SDK consumers.
+Go and Runner share three private native functions for snapshot, status, and replacement.
+The C SDK checks their declarations against the Rust signatures and omits them from the public `boxlite.h`.
+Status and replacement use versioned linker names, so Go and Runner must use a matching native archive.
 
 ```mermaid
 flowchart LR
@@ -281,10 +282,14 @@ flowchart LR
   c_client["C SDK consumer"] -->|includes| public_header
 ```
 
-Read calls allocate JSON strings owned by the caller; release them with `boxlite_free_string`.
-Their output pointer is initialized to NULL before validating other inputs.
+The status selector returns ordinary policy state at zero and requests boot-aware status at one.
+Read calls initialize the output pointer to NULL and allocate JSON on success.
+Release the returned string with `boxlite_free_string`.
 
 Replacement takes separate expected revision, fresh candidate revision, and complete policy JSON strings, borrowed for the blocking call.
+Only a NULL boot pointer selects ordinary replacement.
+A supplied boot token binds recovery to that boot and must be nonempty and valid.
+
 For example, expected `rev-a`, candidate `rev-b`, and `{"mode":"disabled"}` preserve the same identity through NetworkHandle and its selected local or REST backend.
 `Ok` with `out_applied=1` confirms application; `Ok` with `out_applied=0` reports a failed precondition.
 
@@ -303,6 +308,10 @@ Check both its error and `OutboundReplaceOutcome`: `OutboundPreconditionFailed` 
 
 `OutboundPolicy` supplies explicit wire field names without changing the existing `OutboundNetworkSpec` structure or setter request shapes.
 
+Default Go and Rust outbound status APIs expose policy state without an explicit `boot_id`.
+Runner builds select the boot-aware bridge, and the private C crate enables it in Rust.
+Public lifecycle metadata still includes the PID and start time, so local Rust clients can derive the identifier from those fields.
+
 Revision strings are validated before C-string conversion, including embedded NUL, length, and ASCII-token checks.
 Network calls retain a shared lifetime lock; Close takes the exclusive lock before freeing the C handle.
 Policy updates remain serialized by Runtime's Box operation lock, while a concurrent status read through the same Go Network handle remains available.
@@ -318,7 +327,7 @@ These tests exercise the new revision protocol; the existing unversioned setter'
 
 ### Runner control resources
 
-Runner exposes policy GET, status GET, and dedicated snapshot PUT under its existing bearer-authenticated Box network routes.
+Runner exposes policy GET, status GET, snapshot PUT, and recovery PUT under its existing bearer-authenticated Box network routes.
 Reads use request-owned Runtime handles without starting a VM; replacements require a running Box.
 
 The independent network handle retains its native ownership after the temporary Box wrapper closes.
@@ -329,8 +338,12 @@ Policy GET returns the policy body and persisted revision as a strong ETag.
 Snapshot PUT requires one strong expected revision and one fresh candidate header before acquiring a Runtime handle.
 A stale comparison returns 412; only the explicit `applied` outcome returns the matching policy and candidate ETag.
 
+Recovery PUT also requires a valid boot header before acquiring a Runtime handle.
+Runner status advertises the recovery capability and omits `boot_id` when no current boot is available.
+The Cloud coordinator accepts the status and refuses a boot-bound write before dispatch when the identifier is absent.
+
 Runner tests execute its production bearer and error middleware over HTTP.
-Missing, malformed, and wrong credentials cannot reach control lookup; the configured bearer can use all three resources.
+Missing, malformed, and wrong credentials cannot reach control lookup.
 A separate client test crosses the actual Go/C/Rust transport against a controlled Runtime peer, including stopped-Box reads and refused mutation.
 
 ### Public Serve control

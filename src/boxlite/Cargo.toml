@@ -28,6 +28,7 @@ krunfw = ["dep:libkrun-sys", "libkrun-sys/krunfw"]           # Download libkrunf
 krun = ["krunfw", "libkrun-sys/krun"]                        # Build + statically link libkrun.a (only for boxlite-shim)
 native = ["dep:boxlite-vmm"]                                 # BoxLite's own VMM as a box engine (only for boxlite-shim)
 rest = ["dep:hyper-rustls", "dep:reqwest", "dep:rustls", "dep:urlencoding", "dep:tokio-tungstenite"]  # REST API client backend
+runner-outbound-control = []                                 # Private native Runner bridge
 embedded-runtime = []                                        # Embed runtime binaries via include_bytes!
 test-support = []                                            # Expose internal constructors for cross-crate tests
 

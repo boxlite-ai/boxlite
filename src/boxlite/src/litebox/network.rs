@@ -422,22 +422,36 @@ impl NetworkHandle {
         self.network_backend.outbound_status().await
     }
 
-    /// Read the private Runner recovery snapshot and the boot that produced it.
-    pub async fn outbound_recovery_status(
+    #[cfg(feature = "runner-outbound-control")]
+    #[doc(hidden)]
+    pub async fn runner_outbound_status(
         &self,
+        include_boot: bool,
     ) -> BoxliteResult<crate::net::OutboundRecoveryStatus> {
-        self.network_backend.outbound_recovery_status().await
+        if include_boot {
+            return self.network_backend.outbound_recovery_status().await;
+        }
+        Ok(crate::net::OutboundRecoveryStatus {
+            status: self.outbound_status().await?,
+            boot_id: None,
+        })
     }
 
-    /// Recover a trusted reservation against the observed boot and live revision.
-    pub async fn recover_outbound_snapshot(
+    #[cfg(feature = "runner-outbound-control")]
+    #[doc(hidden)]
+    pub async fn runner_replace_outbound_snapshot(
         &self,
-        boot_id: &str,
+        boot_id: Option<&str>,
         replacement: crate::net::OutboundReplacement,
     ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
-        self.network_backend
-            .recover_outbound_snapshot(boot_id, replacement)
-            .await
+        match boot_id {
+            Some(boot_id) => {
+                self.network_backend
+                    .recover_outbound_snapshot(boot_id, replacement)
+                    .await
+            }
+            None => self.replace_outbound_snapshot(replacement).await,
+        }
     }
 
     /// Apply a trusted coordinator's complete candidate with a revision precondition.

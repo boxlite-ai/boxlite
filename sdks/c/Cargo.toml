@@ -16,7 +16,7 @@ default = []
 test-support = ["boxlite/test-support"]
 
 [dependencies]
-boxlite = { workspace = true, features = ["rest"] }
+boxlite = { workspace = true, features = ["rest", "runner-outbound-control"] }
 futures = "0.3"
 libc = "0.2"
 socket2 = "0.6"

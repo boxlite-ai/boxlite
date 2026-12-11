@@ -17,7 +17,7 @@ type outboundControl interface {
 }
 
 type outboundRecoveryControl interface {
-	OutboundRecoveryStatus(context.Context, string) (sdk.OutboundRecoveryStatus, error)
+	OutboundRecoveryStatus(context.Context, string) (sdk.RunnerOutboundStatus, error)
 	RecoverOutboundSnapshot(context.Context, string, string, string, sdk.OutboundSnapshot) (sdk.OutboundReplaceOutcome, error)
 }
 
@@ -73,7 +73,7 @@ func (h outboundRevisionHandlers) status(ctx *gin.Context) {
 		respondCopyError(ctx, err)
 		return
 	}
-	var status sdk.OutboundRecoveryStatus
+	var status sdk.RunnerOutboundStatus
 	capabilities := []string{"revision-v1"}
 	if recovery, supported := client.(outboundRecoveryControl); supported {
 		status, err = recovery.OutboundRecoveryStatus(ctx.Request.Context(), ctx.Param("boxId"))
@@ -86,7 +86,7 @@ func (h outboundRevisionHandlers) status(ctx *gin.Context) {
 		return
 	}
 	ctx.JSON(http.StatusOK, struct {
-		sdk.OutboundRecoveryStatus
+		sdk.RunnerOutboundStatus
 		Capabilities []string `json:"capabilities"`
 	}{status, capabilities})
 }

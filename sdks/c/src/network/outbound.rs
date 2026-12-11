@@ -26,91 +26,42 @@ pub unsafe extern "C" fn boxlite_network_outbound_snapshot(
 }
 
 /// Read durable/live status and pending evidence without changing policy or booting a VM.
+/// Set include_boot to 1 for boot-bound Runner status or 0 for ordinary status.
 /// On success, release *out_json with boxlite_free_string. On error it is NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_network_outbound_status(
+pub unsafe extern "C" fn boxlite_network_outbound_status_v2(
     network: *mut CBoxNetworkHandle,
+    include_boot: u8,
     out_json: *mut *mut c_char,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     unsafe {
         read_json(network, out_json, out_error, |network| {
-            network.tokio_rt.block_on(network.handle.outbound_status())
-        })
-    }
-}
-
-/// Read the private recovery snapshot and boot identity as JSON.
-/// On success, release *out_json with boxlite_free_string. On error it is NULL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_network_outbound_recovery_status(
-    network: *mut CBoxNetworkHandle,
-    out_json: *mut *mut c_char,
-    out_error: *mut CBoxliteError,
-) -> BoxliteErrorCode {
-    unsafe {
-        read_json(network, out_json, out_error, |network| {
+            let include_boot = match include_boot {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(BoxliteError::InvalidArgument(
+                        "include_boot must be 0 or 1".into(),
+                    ));
+                }
+            };
             network
                 .tokio_rt
-                .block_on(network.handle.outbound_recovery_status())
+                .block_on(network.handle.runner_outbound_status(include_boot))
         })
     }
 }
 
 /// Apply a trusted coordinator's complete policy and fresh candidate revision.
 /// Inputs are borrowed UTF-8 strings for the call; revisions are outside policy JSON.
+/// A NULL boot selects ordinary replacement. A supplied boot must be a valid token.
 /// Ok with *out_applied=1 means applied; Ok with 0 means the precondition failed.
-/// *out_applied is initialized to 0 before input validation. No legacy fallback occurs.
+/// *out_applied is initialized to 0 before input validation.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_network_replace_outbound_snapshot(
-    network: *mut CBoxNetworkHandle,
-    expected_revision: *const c_char,
-    candidate_revision: *const c_char,
-    policy_json: *const c_char,
-    out_applied: *mut u8,
-    out_error: *mut CBoxliteError,
-) -> BoxliteErrorCode {
-    unsafe {
-        write_snapshot(
-            network,
-            None,
-            expected_revision,
-            candidate_revision,
-            policy_json,
-            out_applied,
-            out_error,
-        )
-    }
-}
-
-/// Recover a trusted reservation against the supplied boot and live revision.
-/// The expected revision remains fixed across retries. *out_applied follows the snapshot ABI.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_network_recover_outbound_snapshot(
+pub unsafe extern "C" fn boxlite_network_replace_outbound_snapshot_v2(
     network: *mut CBoxNetworkHandle,
     boot_id: *const c_char,
-    expected_revision: *const c_char,
-    candidate_revision: *const c_char,
-    policy_json: *const c_char,
-    out_applied: *mut u8,
-    out_error: *mut CBoxliteError,
-) -> BoxliteErrorCode {
-    unsafe {
-        write_snapshot(
-            network,
-            Some(boot_id),
-            expected_revision,
-            candidate_revision,
-            policy_json,
-            out_applied,
-            out_error,
-        )
-    }
-}
-
-unsafe fn write_snapshot(
-    network: *mut CBoxNetworkHandle,
-    boot_id: Option<*const c_char>,
     expected_revision: *const c_char,
     candidate_revision: *const c_char,
     policy_json: *const c_char,
@@ -132,18 +83,18 @@ unsafe fn write_snapshot(
                 revision: unsafe { revision(candidate_revision, "candidate_revision") }?,
             },
         )?;
-        let outcome = if let Some(boot_id) = boot_id {
-            let boot_id = unsafe { revision(boot_id, "boot_id") }?;
-            network.tokio_rt.block_on(
-                network
-                    .handle
-                    .recover_outbound_snapshot(boot_id.as_str(), replacement),
-            )?
+        let boot_id = if boot_id.is_null() {
+            None
         } else {
+            Some(unsafe { revision(boot_id, "boot_id") }?)
+        };
+        let outcome =
             network
                 .tokio_rt
-                .block_on(network.handle.replace_outbound_snapshot(replacement))?
-        };
+                .block_on(network.handle.runner_replace_outbound_snapshot(
+                    boot_id.as_ref().map(OutboundRevision::as_str),
+                    replacement,
+                ))?;
         unsafe {
             *out_applied = u8::from(outcome == OutboundReplaceOutcome::Applied);
         }

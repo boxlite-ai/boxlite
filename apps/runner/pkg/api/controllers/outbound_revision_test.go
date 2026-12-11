@@ -28,11 +28,12 @@ type outboundControlStub struct {
 
 type outboundRecoveryStub struct {
 	outboundControlStub
-	bootID string
+	bootID       string
+	observedBoot string
 }
 
-func (s *outboundRecoveryStub) OutboundRecoveryStatus(context.Context, string) (sdk.OutboundRecoveryStatus, error) {
-	return sdk.OutboundRecoveryStatus{OutboundStatus: s.observed, BootID: "boot-a"}, nil
+func (s *outboundRecoveryStub) OutboundRecoveryStatus(context.Context, string) (sdk.RunnerOutboundStatus, error) {
+	return sdk.RunnerOutboundStatus{OutboundStatus: s.observed, BootID: s.observedBoot}, nil
 }
 
 func (s *outboundRecoveryStub) RecoverOutboundSnapshot(ctx context.Context, boxID, bootID, expected string, candidate sdk.OutboundSnapshot) (sdk.OutboundReplaceOutcome, error) {
@@ -64,7 +65,10 @@ func outboundRouter(client func() (outboundControl, error), middleware ...gin.Ha
 }
 
 func TestOutboundRecoveryHTTPBindsTheObservedBootAndCandidate(t *testing.T) {
-	control := &outboundRecoveryStub{outboundControlStub: outboundControlStub{outcome: sdk.OutboundApplied}}
+	control := &outboundRecoveryStub{
+		outboundControlStub: outboundControlStub{outcome: sdk.OutboundApplied},
+		observedBoot:        "boot-a",
+	}
 	router := outboundRouter(func() (outboundControl, error) { return control, nil })
 	status := httptest.NewRecorder()
 	router.ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/boxes/box1/network/outbound/status", nil))
@@ -79,6 +83,26 @@ func TestOutboundRecoveryHTTPBindsTheObservedBootAndCandidate(t *testing.T) {
 	router.ServeHTTP(response, request)
 	if response.Code != 200 || response.Header().Get("ETag") != `"rev-b"` || control.calls != 1 || control.bootID != "boot-a" || control.expected != "rev-a" || control.candidate.Revision != "rev-b" {
 		t.Fatalf("recovery response: %d %v %+v", response.Code, response.Header(), control)
+	}
+}
+
+func TestOutboundRecoveryHTTPOmitsUnavailableBoot(t *testing.T) {
+	control := &outboundRecoveryStub{}
+	router := outboundRouter(func() (outboundControl, error) { return control, nil })
+	status := httptest.NewRecorder()
+	router.ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/boxes/box1/network/outbound/status", nil))
+	var body map[string]json.RawMessage
+	if status.Code != http.StatusOK || json.Unmarshal(status.Body.Bytes(), &body) != nil ||
+		body["boot_id"] != nil || !strings.Contains(string(body["capabilities"]), `"revision-recovery-v1"`) {
+		t.Fatalf("recovery status: %d %s", status.Code, status.Body)
+	}
+	request := httptest.NewRequest(http.MethodPut, "/boxes/box1/network/outbound/recovery", strings.NewReader(`{"mode":"disabled"}`))
+	request.Header.Set("If-Match", `"rev-a"`)
+	request.Header.Set("X-Boxlite-Outbound-Revision", "rev-b")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || control.calls != 0 {
+		t.Fatalf("recovery without boot: %d, dispatches=%d", response.Code, control.calls)
 	}
 }
 

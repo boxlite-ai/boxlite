@@ -101,36 +101,29 @@ impl Drop for Peer {
 
 #[test]
 fn outbound_ffi_reads_owned_snapshot_and_status_json() {
-    type Read = unsafe extern "C" fn(
-        *mut CBoxNetworkHandle,
-        *mut *mut c_char,
-        *mut CBoxliteError,
-    ) -> BoxliteErrorCode;
-    for (read, suffix, body, expected) in [
+    for (suffix, body) in [
+        ("", r#"{"mode":"enabled"}"#),
         (
-            boxlite_network_outbound_snapshot as Read,
-            "",
-            r#"{"mode":"enabled"}"#,
-            "rev-a",
-        ),
-        (
-            boxlite_network_outbound_status as Read,
             "/status",
-            r#"{"persisted":{"policy":{"mode":"enabled"},"revision":"rev-a"},"observed":{"policy":{"mode":"enabled"},"revision":"rev-a","application_state":"confirmed"},"application_state":"confirmed"}"#,
-            "rev-a",
+            r#"{"persisted":{"policy":{"mode":"enabled"},"revision":"rev-a"},"observed":{"policy":{"mode":"enabled"},"revision":"rev-a","application_state":"confirmed"},"application_state":"confirmed","boot_id":"runner-boot"}"#,
         ),
     ] {
         let peer = Peer::new(200, "ETag: \"rev-a\"\r\n", body);
         let (_runtime, mut network) = network_at(&peer.url);
         let mut json = ptr::null_mut();
         let mut error = CBoxliteError::default();
-        assert_eq!(
-            unsafe { read(&mut network, &mut json, &mut error) },
-            BoxliteErrorCode::Ok
-        );
+        let code = unsafe {
+            if suffix.is_empty() {
+                boxlite_network_outbound_snapshot(&mut network, &mut json, &mut error)
+            } else {
+                boxlite_network_outbound_status_v2(&mut network, 0, &mut json, &mut error)
+            }
+        };
+        assert_eq!(code, BoxliteErrorCode::Ok);
         assert!(!json.is_null());
         let value: serde_json::Value =
             serde_json::from_slice(unsafe { CStr::from_ptr(json) }.to_bytes()).unwrap();
+        assert!(value.get("boot_id").is_none());
         unsafe {
             crate::util::boxlite_free_string(json);
         }
@@ -139,7 +132,7 @@ fn outbound_ffi_reads_owned_snapshot_and_status_json() {
         } else {
             &value["persisted"]["revision"]
         };
-        assert_eq!(revision, expected);
+        assert_eq!(revision, "rev-a");
         assert!(
             peer.request()
                 .0
@@ -160,8 +153,9 @@ fn outbound_ffi_distinguishes_applied_precondition_failure_and_uncertain_ack() {
         let (_runtime, mut network) = network_at(&peer.url);
         let (mut applied, mut error) = (99, CBoxliteError::default());
         let code = unsafe {
-            boxlite_network_replace_outbound_snapshot(
+            boxlite_network_replace_outbound_snapshot_v2(
                 &mut network,
+                ptr::null(),
                 c"rev-a".as_ptr(),
                 c"rev-b".as_ptr(),
                 c"{\"mode\":\"enabled\"}".as_ptr(),
@@ -207,8 +201,9 @@ fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs()
     ] {
         let (mut applied, mut error) = (99, CBoxliteError::default());
         let code = unsafe {
-            boxlite_network_replace_outbound_snapshot(
+            boxlite_network_replace_outbound_snapshot_v2(
                 &mut network,
+                ptr::null(),
                 expected,
                 candidate,
                 body,
@@ -222,20 +217,27 @@ fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs()
             crate::error::boxlite_error_free(&mut error);
         }
     }
+    for (handle, include_boot) in [
+        (ptr::null_mut(), 0),
+        (&mut network as *mut CBoxNetworkHandle, 2),
+    ] {
+        let mut json = std::ptr::dangling_mut();
+        let mut error = CBoxliteError::default();
+        assert_eq!(
+            unsafe {
+                boxlite_network_outbound_status_v2(handle, include_boot, &mut json, &mut error)
+            },
+            BoxliteErrorCode::InvalidArgument
+        );
+        assert!(json.is_null());
+        unsafe {
+            crate::error::boxlite_error_free(&mut error);
+        }
+    }
     assert!(matches!(
         peer.requests.try_recv(),
         Err(mpsc::TryRecvError::Empty)
     ));
-    let mut json = std::ptr::dangling_mut();
-    let mut error = CBoxliteError::default();
-    assert_eq!(
-        unsafe { boxlite_network_outbound_status(ptr::null_mut(), &mut json, &mut error) },
-        BoxliteErrorCode::InvalidArgument
-    );
-    assert!(json.is_null());
-    unsafe {
-        crate::error::boxlite_error_free(&mut error);
-    }
 }
 
 #[test]
@@ -245,7 +247,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
     let mut json = ptr::dangling_mut();
     let mut error = CBoxliteError::default();
     assert_eq!(
-        unsafe { boxlite_network_outbound_recovery_status(&mut network, &mut json, &mut error) },
+        unsafe { boxlite_network_outbound_status_v2(&mut network, 1, &mut json, &mut error) },
         BoxliteErrorCode::Unsupported
     );
     assert!(json.is_null());
@@ -253,14 +255,13 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
 
     let mut error = CBoxliteError::default();
     assert_eq!(
-        unsafe {
-            boxlite_network_outbound_recovery_status(&mut network, ptr::null_mut(), &mut error)
-        },
+        unsafe { boxlite_network_outbound_status_v2(&mut network, 1, ptr::null_mut(), &mut error) },
         BoxliteErrorCode::InvalidArgument
     );
     unsafe { crate::error::boxlite_error_free(&mut error) };
 
     for (boot, expected) in [
+        (c"", BoxliteErrorCode::InvalidArgument),
         (c"invalid boot", BoxliteErrorCode::InvalidArgument),
         (c"boot-a", BoxliteErrorCode::Unsupported),
     ] {
@@ -268,7 +269,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
         let mut error = CBoxliteError::default();
         assert_eq!(
             unsafe {
-                boxlite_network_recover_outbound_snapshot(
+                boxlite_network_replace_outbound_snapshot_v2(
                     &mut network,
                     boot.as_ptr(),
                     c"rev-a".as_ptr(),
@@ -287,7 +288,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
     let mut error = CBoxliteError::default();
     assert_eq!(
         unsafe {
-            boxlite_network_recover_outbound_snapshot(
+            boxlite_network_replace_outbound_snapshot_v2(
                 &mut network,
                 c"boot-a".as_ptr(),
                 c"rev-a".as_ptr(),
