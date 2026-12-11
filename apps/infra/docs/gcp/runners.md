@@ -72,9 +72,11 @@ It inventories assignments across the region to detect policies left behind by m
 
 Runner labels must be unique after normalization, and every zonal assignment must select its exact stage and runners.
 
-The command updates the canary first, then each fleet assignment in order.
+The command uses the same Pulumi stack as mdeploy to update the canary first, then each fleet assignment in order.
 For each rollout it waits up to 900 seconds for every targeted host to report every policy as `COMPLIANT` at the updated revision.
 A failed update, non-compliant policy, missing report or stale revision stops progression.
+
+After all batches pass, the stack writes the selected release to VM startup metadata in place. A completed manual rollback therefore selects the same version on the next boot. Direct console edits and older tools can bypass the stack lock.
 
 Repair a canary THP failure before retrying, even if the binary swap finished.
 The command refuses `--host`, and the next mdeploy reasserts the checkout's policy target.

@@ -57,8 +57,8 @@ const unwrap = (input: any): any =>
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
 const runnerState = (count: number, build = false, {
-  runnerZones, prior = [], targetStage = stage, installed, phase = 'full',
-}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; phase?: 'full' | 'full-policy' | 'api' | 'policy' | 'boot' | 'adopt' } = {}) => {
+  runnerZones, prior = [], targetStage = stage, installed, manualPolicy, phase = 'full',
+}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; phase?: 'full' | 'full-policy' | 'api' | 'policy' | 'boot' | 'adopt' } = {}) => {
   const prefix = `urn:pulumi:${targetStage}::${app}::`
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
@@ -97,7 +97,7 @@ const runnerState = (count: number, build = false, {
   })
   gcpRunnerProvider({
     project: scope.project!,
-    ...{ startup: { phase, resources: prior } },
+    ...{ startup: { phase, resources: prior, manualPolicy } },
     runnerZones,
     legacyFleetZone: legacyFleetZoneFromState(app, targetStage, prior),
     zone: scope.zone ?? `${scope.region}-a`,
@@ -947,7 +947,7 @@ test('build-to-release preview includes all checkpoint consumers needed to retir
     'Pulumi cannot preview grant removal while an old policy or VM still holds an untargeted edge')
 })
 
-test('a live assignment revision changed by runner:update stops boot publication', async () => {
+test('an out-of-band OS Config revision change stops boot publication', async () => {
   const resources = runnerState(1)
   const policy = resources.find(r => r.name === 'RunnerBinary')!
   Object.assign(policy, { outputs: { name: (policy.inputs as any).name,
@@ -1011,3 +1011,112 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
   for (const name of ['Runner', 'Runner-runner-2', 'Runner-runner-3']) assert.match(boot(checkpoint, name), /RUNNER_TAG=/)
   assert.ok(!checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
 })
+
+
+for (const outcome of ['success', 'intervening writer', 'stale preflight', 'canary failure'] as const) {
+  test(`manual GCP rollback through the existing stack: ${outcome}`, async t => {
+    const originalConfig = process.env.MSTAGE_CONFIG
+    process.env.MSTAGE_CONFIG = environment.MSTAGE_CONFIG
+    t.after(() => {
+      if (originalConfig === undefined) delete process.env.MSTAGE_CONFIG
+      else process.env.MSTAGE_CONFIG = originalConfig
+    })
+    const stageEnvironment: Record<string, string> = {
+      RUNNERS: '2', VERSION: '1.2.3', BOXLITE_IMAGE_TAG: 'b'.repeat(40), DEFAULT_RUNNER_NAME: 'default', STACK_DOMAIN: 'dev.example.test',
+      PROXY_DOMAIN: 'proxy.dev.example.test', PULUMI_CONFIG_PASSPHRASE: 'fixture',
+    }
+    for (const [group, keys] of Object.entries(config.envSelectGroup)) {
+      for (const key of keys.filter(k => !config.envOptional[group]?.includes(k))) {
+        stageEnvironment[key] ??= config.envSelectGroup.secret?.includes(key)
+          ? JSON.stringify({ address: `projects/${scope.project}/secrets/${key}/versions/1` }) : 'fixture'
+      }
+    }
+    let checkpoint = runnerState(2, true)
+    const binary = resolveRunnerBinary({ configRoot: config.root, environment: { VERSION: '1.2.1' } })
+    const assignments = checkpoint.filter(r => r.type.endsWith(':OsPolicyAssignment'))
+    let desired = checkpoint
+    let last = ''
+    const writes: string[] = []
+    const reports: string[] = []
+    const logs: string[] = []
+    const batches = assignments.map((policy, i) => ({
+      resourceName: policy.name, name: policy.outputs!.name!, zone: policy.outputs!.location!,
+      revision: outcome === 'stale preflight' && i === 1 ? 'another-revision' : policy.outputs!.revisionId!,
+      osPolicies: [{ id: 'manual-policy', mode: 'ENFORCEMENT', resourceGroups: [] }],
+      waitForCompliance: (revision: string) => {
+        assert.equal(revision, 'published-' + policy.name)
+        reports.push(policy.name)
+        if (outcome === 'intervening writer') last = 'competing mdeploy update'
+        if (outcome === 'canary failure') throw new Error('canary non-compliant')
+      },
+    }))
+    const result = await pulumiDeploy({
+      components: 'runner', config, scope, identity, state: { bucket: 'test-state' },
+      stageEnvironment, log: line => logs.push(line), manual: { binary, batches },
+      lookupPolicyRevision: (name, location) =>
+        checkpoint.find(r => r.outputs?.name === name && r.outputs?.location === location)!.outputs!.revisionId!,
+      programWith: options => async () => {
+        const prior = await options.readResources!()
+        return gcpProgram({
+          ...options,
+          loadModules: async () => ({
+            pulumi: { output, interpolate: undefined, jsonStringify: JSON.stringify, all: undefined, secret: output },
+            gcp: {}, random: {}, cloudflare: {}, command: {}, kubernetes: {},
+          }),
+          deployStackWith: ({ inputs }) => {
+            desired = runnerState(2, false, { prior, phase: options.phase, manualPolicy: options.manualPolicy,
+              installed: inputs.runnerBinary })
+            return {} as StackOutputs
+          },
+        })()
+      },
+      createStackWith: async ({ backendUrl, projectName, stackName, selectOnly, program }) => {
+        assert.deepEqual([backendUrl, projectName, stackName, selectOnly], ['gs://test-state', app, stage, true])
+        return {
+          info: async () => ({ message: last, result: 'succeeded' }), setAllConfig: async () => {},
+          exportStack: async () => ({ deployment: { resources: checkpoint } }),
+          up: async ({ target, message }) => {
+            await program()
+            for (const urn of target!) {
+              const name = urn.split('::').at(-1)!
+              if (urn.endsWith('*')) {
+                if (!desired.some(r => r.name === 'RunnerArtifactsRead')) checkpoint = checkpoint.filter(r => r.name !== 'RunnerArtifactsRead')
+                continue
+              }
+              const entry = desired.find(r => r.urn === urn)!
+              if (entry.outputs) {
+                entry.outputs.revisionId = 'published-' + name
+              }
+              checkpoint = checkpoint.map(r => r.urn === urn ? entry : r)
+              writes.push(name)
+            }
+            last = message!
+          },
+          preview: async () => assert.fail(), destroy: async () => assert.fail(), refresh: async () => assert.fail(),
+        }
+      },
+    })
+    const policyNames = assignments.map(r => r.name)
+    const vms = checkpoint.filter(r => r.type.endsWith(':Instance'))
+    if (outcome === 'success') {
+      assert.equal(result, 0, logs.join('\n'))
+      for (const batch of batches) {
+        const policy = checkpoint.find(r => r.name === batch.resourceName)!
+        assert.deepEqual((policy.inputs as any).osPolicies, batch.osPolicies)
+        assert.equal(policy.inputs?.description, 'BoxLite runner binary 1.2.1')
+      }
+      assert.deepEqual(reports, policyNames)
+      assert.deepEqual(writes, [...policyNames, ...vms.map(r => r.name).sort()])
+      for (const vm of vms) assert.match((vm.inputs?.metadata as any)['startup-script'], /RUNNER_TAG='v1\.2\.1'/)
+      assert.ok(!checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
+    } else {
+      assert.equal(result, 1, logs.join('\n'))
+      const reason = { 'stale preflight': /Preflight revision differs/, 'intervening writer': /Another stack update intervened/,
+        'canary failure': /canary non-compliant/ }[outcome]
+      assert.match(logs.join('\n'), reason)
+      assert.deepEqual(writes, outcome === 'stale preflight' ? [] : policyNames.slice(0, 1))
+      for (const vm of vms) assert.match((vm.inputs?.metadata as any)['startup-script'], /gs:\/\//)
+      assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
+    }
+  })
+}

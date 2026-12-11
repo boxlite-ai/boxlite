@@ -255,69 +255,23 @@ const upgradeOverSsm = ({
   return 0
 }
 
-/**
- * The policy channel: the fleet's declared state, rewritten and waited on.
- *
- * Not a per-host command. Each assignment a deploy created *is* the desired
- * state, so a hand roll edits that one rather than standing a second enforcer
- * beside it — two assignments over one fleet would each see the other's work as
- * drift and take turns undoing it.
- *
- * What this costs is written down where the CLI prints it: the roll lasts until
- * the next deploy, which re-asserts the identity the checkout declares. On the
- * ssh channel a hand-install survived, because the payload refused to replace
- * something newer; a declarative channel has no such asymmetry.
- *
- * The update waits for the rollout, including its observation window. Reports
- * then confirm every targeted host is compliant with that revision.
- */
-export const upgradeFleetOverPolicy = ({
-  targets,
-  identity,
-  project,
-  zone,
-  assignment,
-  osPolicies,
-  deadlineSeconds = 900,
-  run,
-  sleep,
-  log,
-  writeFile,
+/** Wait for every member of one Pulumi-published assignment before advancing the fleet. */
+export const waitForPolicyCompliance = ({
+  targets, identity, project, zone, assignment, osPolicies, revision,
+  deadlineSeconds = 900, run, sleep, log,
 }: {
-  /** Instance names, as the reports name them. */
   targets: string[]
   identity: string
   project: string
   zone: string
-  /** The assignment the deploy owns, by name. */
   assignment: string
   osPolicies: { id: string }[]
+  revision: string
   deadlineSeconds?: number
   run: RunCommand
   sleep: (seconds: number) => void
   log: (line: string) => void
-  writeFile: (contents: string) => string
 }): number => {
-  const file = writeFile(JSON.stringify({ osPolicies }, null, 2))
-  log(`==> declaring ${identity} on ${assignment}`)
-  const written = run('gcloud', [
-    'compute',
-    'os-config',
-    'os-policy-assignments',
-    'update',
-    assignment,
-    `--project=${project}`,
-    `--location=${zone}`,
-    `--file=${file}`,
-    '--quiet',
-    '--format=json',
-  ])
-  if (!written.ok) {
-    throw new Error(`could not rewrite ${assignment}: ${written.stderr || written.stdout || '(no output)'}`)
-  }
-  const revision = JSON.parse(written.stdout).revisionId
-  if (typeof revision !== 'string' || !revision) throw new Error(`${assignment}: update returned no revisionId`)
-
   /*
    * Compliance per host, polled to a deadline.
    *

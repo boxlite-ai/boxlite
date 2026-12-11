@@ -138,7 +138,7 @@ export const componentTargets = ({
 
 export type LookupPolicyRevision = (name: string, location: string) => string
 
-/** A manual runner:update writes OS Config directly, outside Pulumi history. */
+/** Check for OS Config changes made outside the stage stack. */
 export function verifyRunnerPolicyRevisions(input: ScopedStage, lookup: LookupPolicyRevision): void {
   const targets = new Set(componentTargets({ ...input, components: 'runner' }))
   for (const policy of input.resources.filter(r => !r.delete && r.type === POLICY && targets.has(r.urn))) {

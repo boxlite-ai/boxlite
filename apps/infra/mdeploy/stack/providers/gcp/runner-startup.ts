@@ -1,7 +1,16 @@
 import type { DeployedResource } from '../../../src/components.ts'
 
 export type RunnerPhase = 'api' | 'adopt' | 'policy' | 'boot' | 'full-policy' | 'full'
-export type StartupContext = { phase: RunnerPhase; resources: DeployedResource[]; preview?: boolean }
+export type ManualPolicy = {
+  resourceName: string
+  osPolicies: import('@pulumi/gcp/types/input.js').osconfig.OsPolicyAssignmentOsPolicy[]
+}
+export type StartupContext = {
+  phase: RunnerPhase
+  resources: DeployedResource[]
+  preview?: boolean
+  manualPolicy?: ManualPolicy
+}
 
 export const grantUrn = (app: string, stage: string) =>
   `urn:pulumi:${stage}::${app}::gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead`

@@ -22,10 +22,10 @@
  * credentials to deploy at all.
  */
 
-import type { RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import type { ManualPolicy, RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import type { Components } from '../src/components.ts'
 import { readStackEnvironment } from '../src/stack-env.ts'
-import { gcpRunnerArtifactsBucket, resolveRunnerBinary, type RunnerBinarySelector } from '../stack/runner-binary.ts'
+import { gcpRunnerArtifactsBucket, resolveRunnerBinary, type ResolvedRunnerBinary, type RunnerBinarySelector } from '../stack/runner-binary.ts'
 import type { deployStack } from '../stack/index.ts'
 
 export class PulumiProgramError extends Error {
@@ -157,6 +157,8 @@ export const installGlobals = ({
 export type ProgramInput = {
   phase?: RunnerPhase
   preview?: boolean
+  manualBinary?: ResolvedRunnerBinary
+  manualPolicy?: ManualPolicy
   installedRunner?: RunnerBinarySelector
   components: Components
   /** The app and stage this deploy is for. Both name the state it adopts. */
@@ -212,6 +214,8 @@ export const gcpProgram =
     cwd,
     loadModules: load = loadModules,
     deployStackWith,
+    manualBinary,
+    manualPolicy,
     installedRunner,
     phase = components === 'api' ? 'api' : 'full',
     preview = false,
@@ -263,7 +267,7 @@ export const gcpProgram =
      * binary on both clouds — a release over public HTTPS, or the object this
      * stage staged for one commit, which is `gs://` here and `s3://` there.
      */
-    const runnerBinary = resolveRunnerBinary({
+    const runnerBinary = manualBinary ?? resolveRunnerBinary({
       installed: installedRunner,
       environment,
       configRoot: config.root,
@@ -297,7 +301,7 @@ export const gcpProgram =
         // 30 characters and `mstage.env.json` is where that abbreviation lives.
         appShort: stageConfig.appShort,
         runnerZones,
-        startup: { phase, resources, preview },
+        startup: { phase, resources, preview, manualPolicy },
         legacyFleetZone: legacyFleetZoneFromState(app, stage, resources),
         zone,
         domain: stackEnvironment.domain,
