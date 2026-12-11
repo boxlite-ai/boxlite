@@ -1007,6 +1007,26 @@ and the shim controller:
   derives `VmmRuntimePaths` (`vmm_socket_path`, `box_tmp_dir`,
   `container_disk_path` from `vda`, and `guest_rootfs_path` from `vdb` with
   fallback to `Strategy::Disk`) from an `InstanceSpec`.
+- **Paused checkpoint capture orchestration (`src/boxlite/src/vmm/checkpoint.rs`):**
+  - `ensure_within_tmp()` validates that checkpoint output paths are absolute,
+    contain no parent traversal, resolve (via `O_DIRECTORY` + `F_GETPATH` on
+    macOS or `/proc/self/fd` on Linux) inside `box_tmp_dir`, and are not
+    symlinks.
+  - `ignore_sigxfsz_once()` installs a process-wide `SIG_IGN` handler for
+    `SIGXFSZ` via `std::sync::Once` so `RLIMIT_FSIZE` turns oversized writes
+    into `EFBIG` errors rather than terminating the shim.
+  - `run_paused_capture()` orchestrates VMM-agnostic capture: it validates
+    `vm_state_path` and `disk_dst_path` under `box_tmp_dir` (requiring distinct
+    paths and a configured `vda` disk), ignores `SIGXFSZ`, pauses the VM,
+    installs a `ResumeOnDrop` guard so panic unwinds still resume the VM,
+    saves VM state, flattens `vda` via `Qcow2Helper::flatten()`, stats the
+    vmstate file, disarms the guard, and delegates to
+    `finalize_capture_checkpoint()`.
+  - `finalize_capture_checkpoint()` resumes the VM on both success and
+    non-`ShimShutdown` capture failures, preserving the original capture error
+    unless `resume()` itself fails with `ControlError::ShimShutdown` (which
+    escalates). Until engine-specific wiring is enabled in a later PR,
+    `VmmKind::memory_checkpoint_platform()` remains fail-closed (`None`).
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
   carries an optional saved vmstate file path from the host launcher into
