@@ -419,6 +419,7 @@ pub(super) struct ServerCapabilities {
     pub volume_read_only_enabled: bool,
     pub typed_mounts_enabled: bool,
     pub runtime_mounts_enabled: bool,
+    pub file_upload_chunks_enabled: bool,
 }
 
 #[derive(Serialize)]
