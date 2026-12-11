@@ -161,7 +161,7 @@ test('review history paginates both connections and refuses partial or denied re
     await assert.rejects(reviewHistory(env, (...args) => args[0] === 'graphql' ? response : request(...args)))
 })
 
-test('only release test steps tolerate failure and the protected review gates both downstream paths', () => {
+test('only release test steps tolerate failure and the protected review gates production', () => {
   assert.equal(release.jobs.dev.with.allow_e2e_override, true)
   for (const definition of [rollout, e2e]) {
     assert.equal(definition.on.workflow_call.inputs.allow_e2e_override.default, false)
@@ -181,7 +181,6 @@ test('only release test steps tolerate failure and the protected review gates bo
     const condition = jobs[id].if.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")
     return Boolean(new Function('needs', 'github', 'cancelled', 'return (' + condition + ')')(needs, { ref: 'refs/heads/main', run_attempt: '2' }, () => cancelled))
   }
-  function downstream() { return ['prod', 'attach'].map(id => selected(id)) }
   assert.equal(selected('request-e2e-override'), true)
   assert.equal(selected('request-e2e-override', true), false)
   for (const key of ['failure_evidence_id', 'e2e_attempt']) {
@@ -198,19 +197,103 @@ test('only release test steps tolerate failure and the protected review gates bo
   needs.resolve.outputs.mode = 'release'
   for (const result of ['skipped', 'failure', 'cancelled']) {
     needs['e2e-override'].result = result
-    assert.deepEqual(downstream(), [false, false])
+    assert.equal(selected('prod'), false)
   }
   needs['e2e-override'].result = 'success'
-  assert.deepEqual(downstream(), [false, false])
+  assert.equal(selected('prod'), false)
   needs['e2e-override'].outputs.attempt = '2'
-  assert.deepEqual(downstream(), [true, true])
+  assert.equal(selected('prod'), true)
   needs.dev.result = 'failure'
   assert.equal(selected('request-e2e-override'), false)
-  assert.deepEqual(downstream(), [false, false])
+  assert.equal(selected('prod'), false)
   needs.dev.result = 'success'
   needs.dev.outputs.e2e_result = 'success'
   needs.dev.outputs.accepted_attempt = '2'
   needs['e2e-override'] = { result: 'skipped', outputs: { attempt: '' } }
   assert.equal(selected('request-e2e-override'), false)
-  assert.deepEqual(downstream(), [true, true])
+  assert.equal(selected('prod'), true)
+})
+
+test('a packaging retry reaches publication evidence verification with copied dev outputs empty', (t) => {
+  const needs = {
+    resolve: { outputs: {} },
+    distribution: { result: 'success' },
+    dev: { result: 'success', outputs: { accepted_attempt: '' } },
+    'e2e-override': { result: 'success', outputs: { attempt: '' } },
+    'build-go': { result: 'success' },
+    'build-go-other': { result: 'success' },
+    'accepted-candidate': { result: 'skipped' },
+  }
+  const condition = release.jobs.attach.if.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")
+  const gate = new Function('needs', 'github', 'inputs', 'cancelled', 'return (' + condition + ')')
+  const eligible = (buildOnly, cancelled) => gate(needs, { ref: 'refs/heads/main', run_attempt: '2' },
+    { command: 'publish', 'build-only': buildOnly }, () => cancelled)
+  assert.equal(eligible(true, false), false)
+  assert.equal(eligible(false, true), false)
+  assert.equal(eligible(false, false), true,
+    'verified distribution must reach the durable acceptance check after a packaging retry')
+  const tag = 'v1.2.3'
+  const digest = 'sha256:' + 'a'.repeat(64)
+  const dir = temporaryDirectory(t)
+  const platforms = JSON.parse(readFileSync(new URL('../../../.github/ci-config.json', import.meta.url))).platforms
+  mkdirSync(join(dir, '.github'))
+  writeFileSync(join(dir, '.github/ci-config.json'), JSON.stringify({ platforms }))
+  const api = 'repos/example/repo/actions/runs/10/attempts/2/jobs?per_page=100'
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh
+[ "$*" = "api --paginate --slurp ${api}" ] || exit 2
+cat pages.json
+`, { mode: 0o755 })
+  const publish = release.jobs.attach.steps.find(step => step.id === 'publication')
+  const script = fileURLToPath(new URL('../../../' + publish.run.split(' ')[1], import.meta.url))
+  const success = name => ({ name, conclusion: 'success', status: 'completed' })
+  const go = platforms.map(({ target }) => ({
+    ...success((target === 'linux-x64-gnu' ? 'build-go' : 'build-go-other') + ' / Test (' + target + ')'),
+    steps: [success('Test Go SDK')],
+  }))
+  function producer(steps, prefix, fields) {
+    const template = steps.find(step => step.name?.startsWith(prefix)).name
+    return success(template.replace(/\$\{\{ (.*?) \}\}/g, (_, key) => {
+      assert.ok(Object.hasOwn(fields, key), 'Unexpected producer field: ' + key)
+      return fields[key]
+    }))
+  }
+  const receipt = (verdict, attempt, id) => producer(e2e.jobs.e2e.steps, 'Release E2E receipt ', {
+    'steps.verdict.outputs.result': verdict, 'github.run_attempt': attempt, 'inputs.candidate_id': '7',
+    'inputs.candidate_digest': digest, 'steps.receipt.outputs.artifact-id': id,
+  })
+  const dev = { ...success('Dev deployment and acceptance / Dev release E2E / E2E suite (dev)'), steps: [receipt('success', '1', '51')] }
+  const waiver = {
+    ...success('Review failed dev E2E · ' + tag + ' · attempt 1'),
+    steps: [producer(release.jobs['e2e-override'].steps, 'Approved release E2E receipt ', {
+      'needs.dev.outputs.failure_evidence_id': '52', 'steps.approved.outputs.artifact-id': '53',
+    })],
+  }
+  function resolve(other, results = 'success skipped success success') {
+    writeFileSync(join(dir, 'pages.json'), JSON.stringify([{ jobs: go }, { jobs: other }]))
+    writeFileSync(join(dir, 'output'), '')
+    return spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', env: {
+      ...process.env, PATH: dir + ':' + process.env.PATH, GITHUB_REPOSITORY: 'example/repo', GITHUB_RUN_ID: '10',
+      GITHUB_RUN_ATTEMPT: '2', TAG: tag, GITHUB_OUTPUT: join(dir, 'output'), PREREQUISITE_RESULTS: results,
+    } })
+  }
+  function selected(other) {
+    const result = resolve(other)
+    assert.equal(result.status, 0, result.stderr)
+    const output = readFileSync(join(dir, 'output'), 'utf8').trim().split('\n')
+    return Object.fromEntries(output.map(line => line.split('=')))
+  }
+  assert.equal(selected([dev]).artifact_ids, '7,51')
+  dev.steps = [receipt('failure', '1', '52')]
+  const approved = selected([dev, waiver])
+  assert.equal(approved.artifact_ids, '7,53')
+  assert.equal(JSON.parse(approved.evidence).failure, '52')
+  assert.match(resolve([dev]).stderr, /Expected one effective release job/)
+  assert.match(resolve([dev, dev, waiver]).stderr, /Expected one effective release job/)
+  assert.match(resolve([dev, waiver], 'success cancelled success success').stderr, /prerequisite failed or was cancelled/)
+  dev.steps = [receipt('failure', '2', '60')]
+  assert.match(resolve([dev, waiver]).stderr, /attempt 2/)
+  waiver.name = 'Review failed dev E2E · ' + tag + ' · attempt 2'
+  assert.match(resolve([dev, waiver]).stderr, /different E2E failure/)
+  go[0].conclusion = 'failure'
+  assert.match(resolve([dev, waiver]).stderr, /Release job did not succeed/)
 })
