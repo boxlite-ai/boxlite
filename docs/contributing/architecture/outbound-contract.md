@@ -265,9 +265,22 @@ Revision control exchanges have a ten-second total bound, including response rea
 Socket-backed REST tests run requests through NetworkHandle and the real HTTP encoder/decoder.
 They cover exact request metadata, matching and rejected acknowledgements, old peers, invalid stored policy, and contradictory confirmed status.
 
-### Native C revision boundary
+### Internal native revision boundary
 
-The additive C ABI exposes `boxlite_network_outbound_snapshot`, `boxlite_network_outbound_status`, and `boxlite_network_replace_outbound_snapshot`.
+Go and Runner use the five native snapshot, status, replacement, and recovery functions declared in the Go module's internal FFI header.
+The C SDK build checks these declarations against the Rust signatures and generates the public `boxlite.h` for C SDK consumers.
+
+```mermaid
+flowchart LR
+  runner["Runner"] -->|calls| go_sdk["Go SDK"]
+  go_sdk -->|includes| private_header["Internal outbound header"]
+  go_sdk -->|links to| rust_ffi["Rust FFI definitions"]
+  private_header -->|checked prototypes| c_build["C SDK build"]
+  rust_ffi -->|reference signatures| c_build
+  c_build -->|generates| public_header["Public boxlite.h"]
+  c_client["C SDK consumer"] -->|includes| public_header
+```
+
 Read calls allocate JSON strings owned by the caller; release them with `boxlite_free_string`.
 Their output pointer is initialized to NULL before validating other inputs.
 

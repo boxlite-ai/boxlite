@@ -1,4 +1,4 @@
-//! Additive revision control ABI; existing policy setters and error codes stay stable.
+//! Internal revision control ABI for the Go coordinator and Runner.
 use super::*;
 use boxlite::net::{
     OutboundReplaceOutcome, OutboundReplacement, OutboundRevision, OutboundSnapshot,

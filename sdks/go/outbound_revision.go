@@ -4,6 +4,7 @@ package boxlite
 
 /*
 #include "bridge.h"
+#include "outbound_revision_ffi.h"
 #include <stdlib.h>
 */
 import "C"

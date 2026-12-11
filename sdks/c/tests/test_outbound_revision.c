@@ -1,4 +1,4 @@
-#include "boxlite.h"
+#include "../../go/outbound_revision_ffi.h"
 #include <assert.h>
 #include <stdint.h>
 
