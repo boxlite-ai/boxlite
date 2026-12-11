@@ -91,6 +91,9 @@ fn handle_control_op(
                 }
                 _ => ControlError::Failed(error.to_string()),
             }),
+        ControlOp::CaptureCheckpoint { .. } => Err(ControlError::Unsupported(
+            "checkpoint capture is not supported by the native engine".into(),
+        )),
         op => mounts
             .ok_or_else(|| ControlError::Unsupported("guest transport is unavailable".into()))?
             .request(

@@ -720,24 +720,36 @@ exercise the same restore paths under coverage.
   control thread (`src/boxlite/src/vmm/vmm_socket.rs`, exported across Unix hosts
   from `src/boxlite/src/vmm/mod.rs`). Server-side listener binding (`0o600`
   owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
-  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`, `answer`,
-  `check_request`, `handle_http`) validate each request before invoking the shim
-  handler; the macOS production shim does not yet wire `serve` (deferred to a
-  follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs` provides the
-  cross-platform Unix-domain transport: both Linux and macOS share the
-  `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path after
-  connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
+  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`,
+  `answer_with_shutdown`, `check_request`, `handle_http`) validate each request
+  before invoking the shim handler; the macOS production shim does not yet wire
+  `serve` (deferred to a follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs`
+  provides the cross-platform Unix-domain transport: both Linux and macOS share
+  the `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path
+  after connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
   `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`, and `SO_PEERCRED` (`same_user`), and macOS
   uses `SO_NOSIGPIPE` on the listener and client streams, `FD_CLOEXEC` via
   `fcntl` on received descriptors, and `getpeereid` (`same_user`). Both
   platforms can read the peer UID at the transport layer; at the route layer,
-  currently only Linux x86_64 `native` mount routes enforce same-UID peer
-  authorization (while `/v1/resize-disk` preserves its existing behavior of
-  ignoring peer UID). `POST /v1/resize-disk` routes a
+  Linux x86_64 `native` mount routes and `POST /v1/capture-checkpoint` enforce
+  same-UID peer authorization (while `/v1/resize-disk` preserves its existing
+  behavior of ignoring peer UID). `POST /v1/resize-disk` routes a
   target size by `block_id` through
   [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
   `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
   operations, with a directory descriptor attached when registering a mount.
+  `POST /v1/capture-checkpoint` (`ControlOp::CaptureCheckpoint { vm_state_path,
+  disk_dst_path }` -> `ControlReply::CheckpointCaptured { vm_state_bytes,
+  guest_rootfs_path }`) validates `version == 1` (returning HTTP 501
+  `ControlError::Unsupported` otherwise), rejects attached file descriptors,
+  and enforces same-UID peer authorization; `answer_with_shutdown` starts a
+  fresh `CHECKPOINT_WRITE_TIMEOUT` write window once capture finishes and, on
+  `ControlError::ShimShutdown`, flushes an HTTP 500 `ControlError::Failed`
+  reply before terminating the shim process. On the client side,
+  `vmm_socket::request` (backed by `exchange` and `exchange_blocking_http`)
+  sends `ControlOp` requests with a bounded whole-exchange deadline across
+  Unix platforms; `vmm/native/engine.rs` returns `ControlError::Unsupported` for
+  `CaptureCheckpoint` and `mount_control/registry.rs` returns `EOPNOTSUPP`.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,
