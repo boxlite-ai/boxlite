@@ -508,30 +508,39 @@ export class ScaleSetController {
     row: StateRecord,
     set: SetIdentity,
     signal: AbortSignal,
-  ): Promise<RetirementResult | { intent: StateRecord; activity: StateRecord }> {
+  ): Promise<RetirementResult | { row: StateRecord; activity: StateRecord }> {
     const registration = readRecord(row)
+    const activity = (await this.journal.scope(this.lease, scopeKey(this.scope))).activity
+    if ((await this.workerLabels()).has(set.id)) return { action: 'resume' }
+    if (this.waiting.size) return { action: 'yield' }
+    if (!registration.retiring && this.demand.has(lane.label)) return { action: 'resume' }
+    if (registration.retiring) return { row, activity }
+    signal.throwIfAborted()
+    return (await this.recordRetirement(row, activity, set.id, true)) ?? { action: 'resume' }
+  }
+  private async recordRetirement(row: StateRecord, activity: StateRecord, setId: number, checkingInbox: boolean) {
+    const payload = { ...readRecord(row), retiring: true, checkingInbox }
     for (let attempt = 0; attempt < 2; attempt++) {
-      const activity = (await this.journal.scope(this.lease, scopeKey(this.scope))).activity
-      if ((await this.workerLabels()).has(set.id)) return { action: 'resume' }
-      if (this.waiting.size) return { action: 'yield' }
-      if (!registration.retiring && this.demand.has(lane.label)) return { action: 'resume' }
-      if (registration.retiring) return { intent: row, activity }
-      signal.throwIfAborted()
+      if (attempt) {
+        activity = (await this.journal.scope(this.lease, scopeKey(this.scope))).activity
+        if ((await this.workerLabels()).has(setId)) return undefined
+      }
       try {
-        const [intent, fencedActivity] = await this.state.commit(this.lease, [
-          {
-            key: row.key,
-            expected: row.version,
-            payload: { ...registration, retiring: true, checkingInbox: true },
-          },
-          { key: activity.key, expected: activity.version, payload: activity.payload },
-        ])
-        return { intent, activity: fencedActivity }
+        // Lock the registration before its scope, as worker admission does.
+        const [saved] = await this.state.commit(
+          this.lease,
+          [{ key: row.key, expected: row.version, payload }],
+          [
+            { key: row.key, version: row.version },
+            { key: activity.key, version: activity.version },
+          ],
+        )
+        return { row: saved, activity }
       } catch (error) {
-        if (!(error instanceof StateConflict && error.writeKey === activity.key)) throw error
+        if (!(error instanceof StateConflict) || error.writeKey) throw error
       }
     }
-    return { action: 'resume' }
+    return undefined
   }
   private async retire(
     lane: Lane,
@@ -548,27 +557,16 @@ export class ScaleSetController {
     const inspection = await this.work.run(signal, () =>
       log.during('statistics', () => this.host.service.inspectRetirement(set, labels, signal)),
     )
-    if ('action' in prepared)
-      return inspection.assigned ? { action: 'resume', assigned: inspection.assigned } : prepared
-    const result: RetirementResult = { action: 'resume' }
-    if (inspection.assigned) result.assigned = inspection.assigned
-    else if (this.waiting.size) result.action = 'yield'
-    else if (idle && inspection.incomplete && !this.demand.has(lane.label)) result.action = 'backoff'
-    const { intent, activity } = prepared
-    let ready: StateRecord | undefined
-    if (idle && inspection.drained && !this.waiting.size && !lane.idlePoll?.signal.aborted) {
-      try {
-        const [confirmed] = await this.state.commit(this.lease, [
-          { key: row.key, expected: intent.version, payload: { ...registration, retiring: true } },
-          { key: activity.key, expected: activity.version, payload: activity.payload },
-        ])
-        ready = confirmed
-      } catch (error) {
-        if (!(error instanceof StateConflict && error.writeKey === activity.key)) throw error
-      }
-    }
+    const hasJobs = !!(inspection.assigned || inspection.available)
+    const result: RetirementResult = { action: 'resume', assigned: inspection.assigned }
+    if ('action' in prepared) return hasJobs ? result : prepared
+    if (!hasJobs && idle && inspection.incomplete && !this.demand.has(lane.label)) result.action = 'backoff'
+    const { row: intent, activity } = prepared
+    const ready =
+      idle && inspection.drained && !this.waiting.size && !lane.idlePoll?.signal.aborted
+        ? (await this.recordRetirement(intent, activity, set.id, false))?.row
+        : undefined
     if (ready) {
-      const confirmed = ready
       const deleted = await this.work.run(signal, async () => {
         await this.journal.check(this.lease)
         const removed = await log.during('retire', () =>
@@ -576,7 +574,7 @@ export class ScaleSetController {
         )
         if (!removed) return false
         await this.state.commit(this.lease, [
-          { key: row.key, expected: confirmed.version, payload: parkedRegistration(registration.name) },
+          { key: row.key, expected: ready.version, payload: parkedRegistration(registration.name) },
         ])
         return true
       })
@@ -588,7 +586,7 @@ export class ScaleSetController {
       ])
       result.row = active
     }
-    if (!inspection.assigned && this.waiting.size) result.action = 'yield'
+    if (!hasJobs && this.waiting.size) result.action = 'yield'
     return result
   }
   private async listen(lane: Lane, labels: string[], failures: number, log: ScaleSetDiagnostics) {

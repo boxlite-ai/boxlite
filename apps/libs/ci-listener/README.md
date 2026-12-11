@@ -441,9 +441,13 @@ Each new matching job can interrupt the zero-capacity poll, including after owne
 
 The listener records its intent and checks the next owner-wide inbox snapshot started after that commit. Each retiring label examines the demand in its own scope. Other repositories can publish notices throughout the check.
 
-A matching notice observed before the listener sends DELETE keeps the registration active. The listener checks again after confirming worker activity and obtaining the credential for the request. A successor resumes the original registration if its predecessor stopped before confirming the inbox.
+Both retirement writes check the shared worker activity version and update only the retiring registration. Two idle labels in the same scope can retire together. If worker activity changes, the listener rechecks the original set for workers before retrying the write once.
 
-When a different label is waiting for a session, an empty zero-capacity response lets an idle listener yield its slot immediately. With incomplete statistics and no local work, it keeps the registration and schedules a new check in 50 seconds. Fresh demand wakes it sooner.
+A matching notice observed before the listener sends DELETE keeps the registration active. After confirming worker activity and obtaining the credential for DELETE, the listener checks for a new notice again. A successor resumes the original registration if its predecessor stopped before confirming the inbox.
+
+If GitHub reports available jobs, the listener resumes ordinary capacity polling to acquire them, even when a runner counter is missing. An idle listener can yield its slot to another waiting label after an empty zero-capacity response.
+
+With incomplete statistics, no reported available or assigned jobs and no local work, the listener keeps the registration and retries in 50 seconds. Fresh demand wakes it sooner.
 
 The listener holds the drained session through deletion. After a lost reply or takeover, it checks the original numeric ID. An exact-ID 404 or JSON null clears the old ID and cursor while preserving the managed name.
 

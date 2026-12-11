@@ -385,6 +385,7 @@ export class ActionsScaleSets {
     return {
       drained: object(stats) && drainCounters.every((key) => stats[key] === 0),
       incomplete: !object(stats) || drainCounters.some((key) => !natural(stats[key])),
+      available: object(stats) && natural(stats.totalAvailableJobs) ? stats.totalAvailableJobs : undefined,
       assigned: object(stats) && natural(stats.totalAssignedJobs) ? stats.totalAssignedJobs : undefined,
     }
   }

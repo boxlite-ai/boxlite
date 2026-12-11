@@ -324,6 +324,8 @@ const scenarios = [
   'preserves an idle set when demand interrupts its drain',
   'preserves an idle set when the drain returns a job offer',
   'parks an idle set with incomplete service statistics until its retry',
+  'resumes an idle set with an available job despite incomplete statistics',
+  'retires an idle set alongside another drained label in the same scope',
   'yields an idle set after its zero-capacity response when a label waits',
   'admits an unrelated repository notice during an idle set inbox check',
   'keeps an idle set when its owner stops before confirming the inbox',
@@ -335,6 +337,7 @@ const scenarios = [
   'preserves an idle set when a provider counter is missing',
   'preserves an idle set when its identity changes',
   'preserves an idle set when a worker is reserved during its last read',
+  'keeps polling an idle set when a worker is reserved before its intent and statistics are incomplete',
   'retires an idle set after another label claims a slot during its journal commit',
   'retires an idle set after draining the original registration again on takeover',
   'preserves an idle set with assigned work after an uncertain DELETE',
@@ -981,6 +984,70 @@ for (const storage of ['sqlite', 'postgres'])
             }
             return
           }
+          if (scenario.includes('alongside another drained label')) {
+            const peer = new ActionsFixture('peer-')
+            const inspected = new Set<number>()
+            let release!: () => void
+            const bothInspected = new Promise<void>((resolve) => {
+              release = resolve
+            })
+            fetch.mockImplementation(async (input, options = {}) => {
+              if (String(input) === peer.queue) return peer.fetch(input, options)
+              const path = new URL(String(input)).pathname
+              if (path.endsWith('/10/sessions') && options.method === 'POST') {
+                const session = await fixture.fetch(input, options)
+                return Response.json({ ...(await session.json()), messageQueueUrl: peer.queue })
+              }
+              const exact = /\/runnerscalesets\/(9|10)$/.exec(path)
+              if (exact && options.method === 'GET') {
+                const id = Number(exact[1])
+                const broker = id === 9 ? fixture : peer
+                if (broker.pollCapacities.at(-1) === 0) {
+                  inspected.add(id)
+                  await bothInspected
+                }
+              }
+              return fixture.fetch(input, options)
+            })
+            const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
+            const removed = (id: number) =>
+              fixture.requests.includes('DELETE /tenant/_apis/runtime/runnerscalesets/' + id)
+            try {
+              stop = start(false)
+              const custom = ['boxlite-1vcpu-1gbmem-10gbdisk']
+              await receive(signedJob(901, 'queued'))
+              await until(() => fixture.pollCapacities.length === 1)
+              await receive(signedJob(902, 'queued', custom))
+              await until(() => peer.pollCapacities.length === 1)
+              observed.mockClear()
+              await receive(signedJob(901, 'completed'))
+              await receive(signedJob(902, 'completed', custom))
+              await until(() => observed.mock.calls.some(([rows]) => rows.length === 0))
+              for (const [id, broker] of [
+                [9, fixture],
+                [10, peer],
+              ] as const) {
+                broker.idle()
+                await until(() => broker.pollCapacities.at(-1) === 0)
+                broker.idle()
+                await until(() => inspected.has(id))
+              }
+              release()
+              await until(
+                () =>
+                  (removed(9) || fixture.pollCapacities.length > 2) && (removed(10) || peer.pollCapacities.length > 2),
+              )
+              expect([removed(9), removed(10)]).toEqual([true, true])
+              expect([fixture.pollCapacities, peer.pollCapacities]).toEqual([
+                [2, 0],
+                [2, 0],
+              ])
+            } finally {
+              release()
+              observed.mockRestore()
+            }
+            return
+          }
           if (checksSetRetirement) {
             const oldPath = '/tenant/_apis/runtime/runnerscalesets/9'
             let key: string
@@ -1109,6 +1176,17 @@ for (const storage of ['sqlite', 'postgres'])
               if (path === oldPath && scenario.includes('identity changes') && fixture.pollCapacities.includes(0)) {
                 return Response.json({ ...(await result.json()), runnerGroupId: 88 })
               }
+              if (
+                scenario.includes('with an available job') &&
+                path === oldPath &&
+                options.method === 'GET' &&
+                fixture.pollCapacities.includes(0)
+              ) {
+                const body = await result.json()
+                body.statistics.totalAvailableJobs = 1
+                delete body.statistics.totalIdleRunners
+                return Response.json(body)
+              }
               if (path === oldPath && reserveDuringRead && fixture.pollCapacities.includes(0)) {
                 if (!policyOwner) throw Error('Expected a lease during retirement')
                 const [scopeRow] = await state.scan(policyOwner, { prefix: 'scope/' })
@@ -1124,7 +1202,8 @@ for (const storage of ['sqlite', 'postgres'])
               return result
             })
             const peerClaimsSlot = scenario.includes('another label claims')
-            if (peerClaimsSlot) {
+            const ownReservation = scenario.includes('reserved before its intent')
+            if (peerClaimsSlot || ownReservation) {
               const peerLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
               fixture.backgroundLabel = peerLabel
               const commit = state.commit.bind(state)
@@ -1141,14 +1220,18 @@ for (const storage of ['sqlite', 'postgres'])
                 if (intent && !interleaved) {
                   interleaved = true
                   const [scopeRow] = await state.scan(args[0], { prefix: 'scope/' })
-                  const peer = await journal.reserve(
+                  const registration = (await state.read([intent.key]))[0]
+                  const slot = await journal.reserve(
                     args[0],
                     scopeRow.key,
                     null,
-                    { limits: [{ maximum: 2, domain: 'organization' }] },
-                    { labels: [peerLabel], scaleSet: 8 },
+                    {
+                      limits: [{ maximum: 2, domain: 'organization' }],
+                      checks: ownReservation ? [{ key: registration.key, version: registration.version }] : [],
+                    },
+                    ownReservation ? { labels: fixture.labels, scaleSet: 9 } : { labels: [peerLabel], scaleSet: 8 },
                   )
-                  reservedSet = peer?.value.supply?.scaleSet
+                  reservedSet = slot?.value.supply?.scaleSet
                 }
                 return commit(...args)
               })
@@ -1445,6 +1528,30 @@ for (const storage of ['sqlite', 'postgres'])
                   timers.mockRestore()
                   seen.mockRestore()
                 }
+                return
+              }
+              if (ownReservation) {
+                fixture.acquiredCount = undefined
+                fixture.idle()
+                const closed = () =>
+                  fixture.requests.some((request) => request.startsWith('DELETE ' + oldPath + '/sessions/'))
+                await until(() => closed() || fixture.pollCapacities.length > 2)
+                expect(reservedSet).toBe(9)
+                expect(closed()).toBe(false)
+                expect(fixture.pollCapacities[2]).toBeGreaterThan(0)
+                return
+              }
+              if (scenario.includes('with an available job')) {
+                fixture.idle()
+                const closed = () =>
+                  fixture.requests.some((request) => request.startsWith('DELETE ' + oldPath + '/sessions/'))
+                await until(() => closed() || fixture.pollCapacities.length > 2)
+                expect(fixture.pollCapacities).toEqual([2, 0, 2])
+                expect(closed()).toBe(false)
+                expect((await registration()).assigned).toBe(0)
+                fixture.publish(1, 0, [905])
+                await until(() => fixture.acknowledged.includes(1))
+                expect(fixture.acquired).toEqual([[905]])
                 return
               }
               if (scenario.includes('counter is missing')) {
