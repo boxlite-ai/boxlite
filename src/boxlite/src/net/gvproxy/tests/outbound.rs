@@ -80,6 +80,37 @@ fn replacement() -> OutboundReplacement {
     .unwrap()
 }
 
+#[test]
+fn outbound_revision_uses_shared_numeric_hostname_policy_cases() {
+    let input: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/outbound/contract-v1.json"
+    )))
+    .unwrap();
+    let cases = input["policy_cases"].as_array().unwrap();
+    for id in [
+        "numeric-host-wildcard-ipv4",
+        "numeric-host-wildcard-long-label",
+        "numeric-host-bare-long-label",
+        "hostname-and-ipv4",
+    ] {
+        let case = cases.iter().find(|case| case["id"] == id).unwrap();
+        let policy = serde_json::from_value(case["policy"].clone()).unwrap();
+        let replacement = OutboundReplacement::new(
+            OutboundRevision::parse("rev-a").unwrap(),
+            OutboundSnapshot {
+                revision: OutboundRevision::parse("rev-b").unwrap(),
+                policy,
+            },
+        );
+        assert_eq!(
+            replacement.is_ok(),
+            case["valid"].as_bool().unwrap(),
+            "{id}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn outbound_snapshot_propagates_shared_restoration_identity() {
     let fixture: Value = serde_json::from_str(include_str!(concat!(

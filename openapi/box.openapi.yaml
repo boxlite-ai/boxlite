@@ -1646,9 +1646,12 @@ paths:
         their policy. Disabled suspends NIC traffic, including DNS and inbound,
         while preserving the control channel for re-enabling.
 
-        Success confirms application and persistence. Timeouts or failed
-        rollback can leave live and stored policy different; retry the full
-        replacement. GET box reports the last persisted policy.
+        Success confirms application and persistence of the requested policy.
+        A later successful replacement can overwrite an earlier one. Use Box
+        details to read the persisted policy.
+
+        While Redis retains an unknown idempotency outcome, retrying that key
+        returns the existing outcome. Reusing an expired key starts a new write.
       tags: [Network]
       parameters:
         - $ref: "#/components/parameters/idempotencyKey"

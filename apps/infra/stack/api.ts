@@ -47,6 +47,7 @@ export interface ApiInputs {
 
 export async function buildApi(input: ApiInputs) {
   const { denyPublicInternalRoutes } = await import('mdeploy/internal-route-policy')
+  const { resolveApiRunMigrations } = await import('mdeploy/api-environment')
   const {
     foundation: { cluster, db, redis, storage },
     region: REGION,
@@ -164,7 +165,7 @@ export async function buildApi(input: ApiInputs) {
         NODE_ENV: 'production',
         PORT: String(PORTS.API),
         ENVIRONMENT: 'production',
-        RUN_MIGRATIONS: 'true',
+        RUN_MIGRATIONS: resolveApiRunMigrations(process.env),
         VERSION: releaseVersion,
         DEFAULT_REGION_ENFORCE_QUOTAS: 'false',
         DEFAULT_TEMPLATE: envOr('DEFAULT_TEMPLATE', 'boxlite/base'),

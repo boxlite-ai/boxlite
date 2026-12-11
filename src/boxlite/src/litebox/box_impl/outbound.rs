@@ -1,9 +1,10 @@
 //! Runtime ownership of revision publication and durable pending attempts.
 
 use super::*;
+use crate::net::constants::OUTBOUND_REQUIRES_RUNNING;
 use crate::net::{
-    OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
-    OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
+    OutboundApplicationState, OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement,
+    OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
 };
 use crate::runtime::options::OutboundNetworkConfig;
 
@@ -40,6 +41,36 @@ pub(crate) struct PendingOutbound {
 pub(crate) struct OutboundProcess {
     pid: u32,
     started_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl OutboundProcess {
+    fn running(state: &BoxState) -> Option<Self> {
+        if state.status != BoxStatus::Running {
+            return None;
+        }
+        let (pid, started_at) = state.pid.zip(state.started_at)?;
+        Some(Self { pid, started_at })
+    }
+
+    fn boot_id(self) -> String {
+        format!(
+            "{}_{}_{}",
+            self.pid,
+            self.started_at.timestamp(),
+            self.started_at.timestamp_subsec_nanos()
+        )
+    }
+}
+
+pub(super) enum OutboundWrite<'a> {
+    Complete,
+    Conditional(OutboundRevision),
+    // Only the Runner bridge constructs this variant outside the Runtime tests.
+    #[cfg_attr(not(any(test, feature = "runner-outbound-control")), allow(dead_code))]
+    Recovery {
+        expected: OutboundRevision,
+        boot_id: &'a str,
+    },
 }
 
 impl OutboundControl {
@@ -130,22 +161,20 @@ impl BoxImpl {
             })?
     }
 
-    async fn outbound_observation_is_current(&self, state: &BoxState) -> BoxliteResult<bool> {
+    async fn read_outbound_observation_state(
+        &self,
+        run: Option<BoxRun>,
+    ) -> BoxliteResult<Option<(BoxState, Option<OutboundControl>)>> {
         let runtime = self.runtime.clone();
         let id = self.config.id.clone();
-        let run = BoxRun::from_state(state);
-        let started_at = state.started_at;
-        let pid = state.pid;
         tokio::task::spawn_blocking(move || {
             let check = |exited| {
                 if exited {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 match runtime.box_manager.outbound_state(&id) {
-                    Ok((current, _)) => Ok(current.status == BoxStatus::Running
-                        && current.pid == pid
-                        && current.started_at == started_at),
-                    Err(BoxliteError::NotFound(_)) => Ok(false),
+                    Ok(current) => Ok(Some(current)),
+                    Err(BoxliteError::NotFound(_)) => Ok(None),
                     Err(error) => Err(error),
                 }
             };
@@ -174,19 +203,73 @@ impl BoxImpl {
     }
 
     pub(super) async fn read_outbound_status(&self) -> BoxliteResult<OutboundStatus> {
+        Ok(self.read_outbound_recovery_status().await?.status)
+    }
+
+    pub(super) async fn read_outbound_recovery_status(
+        &self,
+    ) -> BoxliteResult<OutboundRecoveryStatus> {
         // GET must remain readable while an updater owns the operation lock.
         // Policy/control come from one SQLite row version; no reconciliation occurs here.
         let (state, control) = self.read_committed_outbound().await?;
-        let mut status = OutboundStatus {
-            persisted: self.snapshot_from_state(&state, control.as_ref()),
+        let mut status = self
+            .observe_outbound_status(&state, control.as_ref())
+            .await?;
+        let boot = OutboundProcess::running(&state);
+        if status.observed.is_some() {
+            let Some((current, current_control)) = self
+                .read_outbound_observation_state(BoxRun::from_state(&state))
+                .await?
+            else {
+                status = self.durable_outbound_status(&state, control.as_ref());
+                status.observation_error = Some("box run ended during outbound observation".into());
+                return Ok(OutboundRecoveryStatus {
+                    status,
+                    boot_id: None,
+                });
+            };
+            if current.status != BoxStatus::Running
+                || current.pid != state.pid
+                || current.started_at != state.started_at
+                || control != current_control
+                || status.persisted != self.snapshot_from_state(&current, current_control.as_ref())
+            {
+                status = self.durable_outbound_status(&current, current_control.as_ref());
+                status.observation_error = Some("outbound state changed during observation".into());
+                return Ok(OutboundRecoveryStatus {
+                    status,
+                    boot_id: None,
+                });
+            }
+        }
+        Ok(OutboundRecoveryStatus {
+            status,
+            boot_id: boot.map(OutboundProcess::boot_id),
+        })
+    }
+
+    fn durable_outbound_status(
+        &self,
+        state: &BoxState,
+        control: Option<&OutboundControl>,
+    ) -> OutboundStatus {
+        OutboundStatus {
+            persisted: self.snapshot_from_state(state, control),
             pending_revision: control
-                .as_ref()
                 .and_then(|value| value.pending.as_ref())
                 .map(|pending| pending.candidate.revision.clone()),
             observed: None,
             application_state: OutboundApplicationState::Uncertain,
             observation_error: None,
-        };
+        }
+    }
+
+    async fn observe_outbound_status(
+        &self,
+        state: &BoxState,
+        control: Option<&OutboundControl>,
+    ) -> BoxliteResult<OutboundStatus> {
+        let mut status = self.durable_outbound_status(state, control);
         if state.status != BoxStatus::Running {
             status.observation_error = Some("box is not running".into());
             return Ok(status);
@@ -215,11 +298,6 @@ impl BoxImpl {
             Err(error @ BoxliteError::Unsupported(_)) => return Err(error),
             Err(error) => status.observation_error = Some(error.to_string()),
             Ok(observed) => {
-                if !self.outbound_observation_is_current(&state).await? {
-                    status.observation_error =
-                        Some("box run ended or changed during outbound observation".into());
-                    return Ok(status);
-                }
                 status.application_state = match observed.application_state {
                     OutboundApplicationState::Pending => OutboundApplicationState::Pending,
                     OutboundApplicationState::Confirmed
@@ -267,17 +345,17 @@ impl BoxImpl {
     pub(super) async fn replace_outbound_control(
         &self,
         candidate: OutboundSnapshot,
-        expected: Option<OutboundRevision>,
+        write: OutboundWrite<'_>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         candidate.policy.validate()?;
-        self.with_operation_lock(self.replace_outbound_locked(candidate, expected))
+        self.with_operation_lock(self.replace_outbound_locked(candidate, write))
             .await
     }
 
     async fn replace_outbound_locked(
         &self,
         candidate: OutboundSnapshot,
-        expected: Option<OutboundRevision>,
+        write: OutboundWrite<'_>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         let (state, mut stored) = self.read_committed_outbound().await?;
         self.refresh_cached_state(&state)?;
@@ -286,20 +364,22 @@ impl BoxImpl {
             || BoxRun::from_state(&state)
                 .is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run))
         {
-            return Err(BoxliteError::InvalidState(
-                "outbound policy updates require a running box".into(),
-            ));
+            return Err(BoxliteError::InvalidState(OUTBOUND_REQUIRES_RUNNING.into()));
+        }
+        let process = OutboundProcess::running(&state);
+        if let OutboundWrite::Recovery { boot_id, .. } = &write
+            && process.map(OutboundProcess::boot_id).as_deref() != Some(*boot_id)
+        {
+            return Ok(OutboundReplaceOutcome::PreconditionFailed);
         }
         let mut previous = self.snapshot_from_state(&state, stored.as_ref());
         let backend = self.running_outbound_backend(&previous)?;
         let backend = backend.as_ref();
-        let process = state
-            .pid
-            .zip(state.started_at)
-            .map(|(pid, started_at)| OutboundProcess { pid, started_at });
         let (mut observed, bounded_retry) = match backend.outbound_recovery_status().await {
             Ok(value) => value,
-            Err(BoxliteError::Unsupported(_)) if expected.is_none() && stored.is_none() => {
+            Err(BoxliteError::Unsupported(_))
+                if matches!(&write, OutboundWrite::Complete) && stored.is_none() =>
+            {
                 return self
                     .replace_legacy_outbound(backend, &candidate.policy)
                     .await;
@@ -332,7 +412,7 @@ impl BoxImpl {
             stored = Some(control.clone());
         }
 
-        if let Some(expected) = &expected {
+        if let OutboundWrite::Conditional(expected) = &write {
             if expected != &previous.revision {
                 return Ok(OutboundReplaceOutcome::PreconditionFailed);
             }
@@ -345,13 +425,26 @@ impl BoxImpl {
                 ));
             }
         }
+        let recovery = matches!(&write, OutboundWrite::Recovery { .. });
+        if let OutboundWrite::Recovery { expected, .. } = &write {
+            if observed.application_state == OutboundApplicationState::Confirmed
+                && observed.snapshot == candidate
+                && previous == candidate
+                && control.pending.is_none()
+            {
+                return Ok(OutboundReplaceOutcome::Applied);
+            }
+            if *expected != observed.snapshot.revision {
+                return Ok(OutboundReplaceOutcome::PreconditionFailed);
+            }
+        }
 
         if !outbound_policy_fits(&candidate.policy)? {
             return Err(BoxliteError::InvalidArgument(
                 "requested outbound policy exceeds gvproxy's replacement body limit".into(),
             ));
         }
-        let mut can_restore_locally = expected.is_none()
+        let mut can_restore_locally = matches!(&write, OutboundWrite::Complete)
             && observed.application_state == OutboundApplicationState::Confirmed
             && observed.snapshot == previous;
         let fence_pending = control.attempts().any(|attempt| attempt.fence);
@@ -360,7 +453,14 @@ impl BoxImpl {
             .filter(|attempt| attempt.candidate.revision != observed.snapshot.revision)
             .count();
         let mut retry = None;
-        if outstanding >= MAX_OUTBOUND_DISPATCHES && !fence_pending && bounded_retry {
+        if recovery && bounded_retry {
+            retry = control
+                .attempts()
+                .find(|attempt| {
+                    attempt.expected == observed.snapshot.revision && attempt.candidate == candidate
+                })
+                .cloned();
+        } else if outstanding >= MAX_OUTBOUND_DISPATCHES && !fence_pending && bounded_retry {
             retry = control
                 .pending
                 .as_ref()
@@ -371,6 +471,11 @@ impl BoxImpl {
                 .cloned();
         }
         if retry.is_none() && (outstanding >= MAX_OUTBOUND_DISPATCHES || fence_pending) {
+            if recovery {
+                return Err(BoxliteError::InvalidState(
+                    "outbound recovery has no room for a distinct reservation".into(),
+                ));
+            }
             observed = self
                 .advance_outbound_fence(
                     backend,

@@ -8,13 +8,13 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { load } from 'js-yaml'
-import { resolveRegistry } from 'mbuild/address'
-import { parseBuildConfig } from 'mbuild/config'
-import { AuditFailedError, publish, type RunOptions } from 'mbuild/publish'
+import { resolveRegistry } from '../src/address.ts'
+import { parseBuildConfig } from '../src/config.ts'
+import { AuditFailedError, publish, type RunOptions } from '../src/publish.ts'
 
-const root = fileURLToPath(new URL('../../../', import.meta.url))
+const root = fileURLToPath(new URL('../../../../', import.meta.url))
 const path = join(root, '.github/workflows/release-dependency-audit.yml')
-const workflow = (): any => existsSync(path) ? load(readFileSync(path, 'utf8')) : { on: {}, jobs: {} }
+const workflow = (): any => (existsSync(path) ? load(readFileSync(path, 'utf8')) : { on: {}, jobs: {} })
 const auditJob = () => {
   const job = workflow().jobs.audit
   assert.ok(job, 'release version PRs need a dependency audit job before publication')
@@ -36,11 +36,19 @@ async function classify(
   const step = classifier.runs.steps[0]
   assert.equal(classifier.outputs['is-release'].value, `\${{ steps.${step.id}.outputs.result }}`)
   assert.equal(step.with['result-encoding'], 'string')
-  return runInNewContext(`(async () => { ${step.with.script} })()`, {
-    core: { setOutput(name: string, value: boolean | string) { outputs[name] = value } },
-    context: { eventName, payload, repo: { owner: 'example', repo: 'boxlite' } },
-    github: { rest: { pulls: { get: lookup } } },
-  }, { timeout: 1000 })
+  return runInNewContext(
+    `(async () => { ${step.with.script} })()`,
+    {
+      core: {
+        setOutput(name: string, value: boolean | string) {
+          outputs[name] = value
+        },
+      },
+      context: { eventName, payload, repo: { owner: 'example', repo: 'boxlite' } },
+      github: { rest: { pulls: { get: lookup } } },
+    },
+    { timeout: 1000 },
+  )
 }
 
 test('release audit covers PR updates and title edits without changing Test triggers', () => {
@@ -71,8 +79,11 @@ test('Test and the release audit share release identification', async () => {
   assert.equal(planner.runs.steps[0].uses, sharedAction)
 
   for (const [title, expected] of [
-    [releaseTitle, true], [releaseTitle.toUpperCase(), true], ['fix: ' + releaseTitle, false],
-    ['chore(release): bump version to', false], ['chore: update release notes', false],
+    [releaseTitle, true],
+    [releaseTitle.toUpperCase(), true],
+    ['fix: ' + releaseTitle, false],
+    ['chore(release): bump version to', false],
+    ['chore: update release notes', false],
   ]) {
     const outputs: Record<string, boolean | string> = {}
     assert.equal(await classify('pull_request', { pull_request: { title, draft: true } }, undefined, outputs), expected)
@@ -85,16 +96,21 @@ test('the queue planner reuses the owning PR classification and samples consiste
   assert.equal(release.uses, sharedAction)
   assert.equal(planner.outputs['is-release'].value, `\${{ steps.${release.id}.outputs.is-release }}`)
   assert.equal(planner.outputs['run-queue-ci'].value, `\${{ steps.${sample.id}.outputs.result }}`)
-  assert.equal(classifier.outputs['pull-number'].value, `\${{ steps.${classifier.runs.steps[0].id}.outputs.pull-number }}`)
+  assert.equal(
+    classifier.outputs['pull-number'].value,
+    `\${{ steps.${classifier.runs.steps[0].id}.outputs.pull-number }}`,
+  )
   assert.deepEqual(sample.env, {
     PULL_NUMBER: `\${{ steps.${release.id}.outputs.pull-number }}`,
     IS_RELEASE: `\${{ steps.${release.id}.outputs.is-release }}`,
   })
   assert.equal(sample.with['result-encoding'], 'string')
-  const entry = (number: number, sha = 'a'.repeat(40)) => ({ merge_group: {
-    head_ref: `refs/heads/gh-readonly-queue/main/pr-${number}-${sha}`,
-    head_commit: { message: releaseTitle },
-  } })
+  const entry = (number: number, sha = 'a'.repeat(40)) => ({
+    merge_group: {
+      head_ref: `refs/heads/gh-readonly-queue/main/pr-${number}-${sha}`,
+      head_commit: { message: releaseTitle },
+    },
+  })
   const calls: number[] = []
   const lookup = (request: any) => {
     assert.equal(request.owner, 'example')
@@ -102,25 +118,41 @@ test('the queue planner reuses the owning PR classification and samples consiste
     calls.push(request.pull_number)
     return { data: { title: request.pull_number === 42 ? releaseTitle : 'fix: docs' } }
   }
-  for (const [number, isRelease, runCI] of [[42, true, true], [43, false, false], [50, false, true]] as const) {
+  for (const [number, isRelease, runCI] of [
+    [42, true, true],
+    [43, false, false],
+    [50, false, true],
+  ] as const) {
     for (const sha of ['a'.repeat(40), 'b'.repeat(40)]) {
       const output: Record<string, boolean | string> = {}
       const classified = await classify('merge_group', entry(number, sha), lookup, output)
       assert.equal(classified, isRelease)
       assert.equal(output['pull-number'], number)
       assert.equal(output.version, isRelease ? '0.11.2' : undefined)
-      const sampled = runInNewContext(`(() => { ${sample.with.script} })()`, {
-        require: createRequire(import.meta.url),
-        process: { env: { PULL_NUMBER: String(output['pull-number']), IS_RELEASE: String(classified) } },
-        context: { repo: { owner: 'example', repo: 'boxlite' } },
-      }, { timeout: 1000 })
+      const sampled = runInNewContext(
+        `(() => { ${sample.with.script} })()`,
+        {
+          require: createRequire(import.meta.url),
+          process: { env: { PULL_NUMBER: String(output['pull-number']), IS_RELEASE: String(classified) } },
+          context: { repo: { owner: 'example', repo: 'boxlite' } },
+        },
+        { timeout: 1000 },
+      )
       assert.equal(sampled, runCI)
     }
   }
   await assert.rejects(classify('merge_group', { merge_group: { head_ref: 'refs/heads/main' } }, lookup), /queue ref/)
   assert.deepEqual(calls, [42, 42, 43, 43, 50, 50])
-  await assert.rejects(classify('merge_group', entry(42), () => { throw Error('HTTP 403') }), /403/)
-  await assert.rejects(classify('merge_group', entry(42), () => ({ data: {} })), /title/)
+  await assert.rejects(
+    classify('merge_group', entry(42), () => {
+      throw Error('HTTP 403')
+    }),
+    /403/,
+  )
+  await assert.rejects(
+    classify('merge_group', entry(42), () => ({ data: {} })),
+    /title/,
+  )
 })
 
 test('release audit uses a bounded job with read-only checkout and skips app dependency installation', () => {
@@ -132,9 +164,18 @@ test('release audit uses a bounded job with read-only checkout and skips app dep
   assert.equal(job['runs-on'], 'boxlite')
   assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 5)
   assert.equal(job['continue-on-error'], undefined)
-  assert.equal(job.steps.find((step: any) => step.uses?.startsWith('actions/checkout@')).with['persist-credentials'], false)
-  assert.equal(String(job.steps.find((step: any) => step.uses?.startsWith('actions/setup-node@')).with['node-version']), '22')
-  assert.deepEqual(job.steps.filter((step: any) => step.run).map((step: any) => step.run), ['make audit:apps'])
+  assert.equal(
+    job.steps.find((step: any) => step.uses?.startsWith('actions/checkout@')).with['persist-credentials'],
+    false,
+  )
+  assert.equal(
+    String(job.steps.find((step: any) => step.uses?.startsWith('actions/setup-node@')).with['node-version']),
+    '22',
+  )
+  assert.deepEqual(
+    job.steps.filter((step: any) => step.run).map((step: any) => step.run),
+    ['make audit:apps'],
+  )
   assert.equal(job.steps.find((step: any) => step.run)['continue-on-error'], undefined)
   assert.equal(spec.concurrency['cancel-in-progress'], true)
   assert.match(spec.concurrency.group, /github\.ref/)
@@ -146,28 +187,35 @@ async function publicationAudit(): Promise<{ cwd: string | undefined; args: stri
     basePath,
     base: readFileSync(basePath, 'utf8'),
     stagePath: join(root, 'apps/infra/.mstage.config.json'),
-    stages: JSON.stringify({ stages: { dev: {
-      home: 'gcp',
-      registry: { kind: 'artifact-registry', repository: 'images', immutableTags: true, scanOnPush: true },
-      scan: { blockOn: 'DISABLED' },
-    } } }),
+    stages: JSON.stringify({
+      stages: {
+        dev: {
+          home: 'gcp',
+          registry: { kind: 'artifact-registry', repository: 'images', immutableTags: true, scanOnPush: true },
+          scan: { blockOn: 'DISABLED' },
+        },
+      },
+    }),
   })
   let observed: { cwd: string | undefined; args: string[] } | undefined
-  await assert.rejects(publish({
-    config,
-    stage: 'dev',
-    registry: resolveRegistry({ config, stage: 'dev', region: 'us-east1', project: 'audit-test' }),
-    tag: 'a'.repeat(40),
-    log: () => {},
-    run: async (file: string, args: string[], options?: RunOptions) => {
-      if (file === 'corepack') {
-        observed = { args, cwd: options?.cwd }
-        return { code: 1, stdout: 'audit probe', stderr: '' }
-      }
-      assert.equal(file, 'gcloud', 'a failed audit must precede image commands')
-      return { code: 0, stdout: args.includes('repositories') ? 'True' : '[]', stderr: '' }
-    },
-  }), AuditFailedError)
+  await assert.rejects(
+    publish({
+      config,
+      stage: 'dev',
+      registry: resolveRegistry({ config, stage: 'dev', region: 'us-east1', project: 'audit-test' }),
+      tag: 'a'.repeat(40),
+      log: () => {},
+      run: async (file: string, args: string[], options?: RunOptions) => {
+        if (file === 'corepack') {
+          observed = { args, cwd: options?.cwd }
+          return { code: 1, stdout: 'audit probe', stderr: '' }
+        }
+        assert.equal(file, 'gcloud', 'a failed audit must precede image commands')
+        return { code: 0, stdout: args.includes('repositories') ? 'True' : '[]', stderr: '' }
+      },
+    }),
+    AuditFailedError,
+  )
   assert.ok(observed, 'capture the audit invocation from real publication code')
   return observed
 }
@@ -177,16 +225,25 @@ for (const code of [0, 1]) {
     const directory = mkdtempSync(join(tmpdir(), 'boxlite-release-audit-'))
     t.after(() => rmSync(directory, { recursive: true, force: true }))
     const calls = join(directory, 'calls')
-    writeFileSync(join(directory, 'corepack'), `#!/bin/sh
+    writeFileSync(
+      join(directory, 'corepack'),
+      `#!/bin/sh
 printf '%s\\n' "$PWD" "$@" >> "$AUDIT_PROBE_CALLS"
 echo 'audit stdout'
 echo 'audit stderr' >&2
 exit "$AUDIT_PROBE_EXIT"
-`, { mode: 0o755 })
+`,
+      { mode: 0o755 },
+    )
     const step = auditJob().steps.find((candidate: any) => candidate.run)
     const result = spawnSync('bash', ['-eo', 'pipefail', '-c', step.run], {
       cwd: root,
-      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, AUDIT_PROBE_CALLS: calls, AUDIT_PROBE_EXIT: String(code) },
+      env: {
+        ...process.env,
+        PATH: `${directory}:${process.env.PATH}`,
+        AUDIT_PROBE_CALLS: calls,
+        AUDIT_PROBE_EXIT: String(code),
+      },
       encoding: 'utf8',
       timeout: 30_000,
     })

@@ -6,8 +6,6 @@ It does not advertise proxy, deny-rule, IPv6, or revision support before the cor
 The [design rationale](https://github.com/boxlite-ai/boxlite/issues/2715) explains the foundation.
 [Shared examples](../../../tests/fixtures/outbound/contract-v1.json) supply inputs for each implementation layer.
 
-The Cloud sections describe the contract implemented in [Cloud control #2825](https://github.com/boxlite-ai/boxlite/pull/2825). At the Runtime layer the hosted outbound PUT still forwards an unversioned request to Runner.
-
 ## Connection ownership
 
 Capture one immutable policy and route snapshot when a new guest flow enters the forwarding boundary, before resolution or dialing.
@@ -68,6 +66,9 @@ For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and st
 
 The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
 An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
+
+Cloud outbound PUT rejects four-label numeric hostnames such as `*.192.0.2.1` and `1234.0.2.1` before reading Runner status or reserving an update. IPv4 literals and CIDRs are accepted, and saved recovery attempts remain readable.
+
 This foundation preserves the current rule grammar and does not increase rule limits or enable IPv6 forwarding.
 
 Configuration contains user policy only.
@@ -99,17 +100,15 @@ Internal metadata does not become an extra field accepted by strict policy decod
 
 | Boundary | Contract |
 | --- | --- |
-| Public Cloud policy read | Read the saved policy from Box details. |
-| Public Cloud replacement | Submit a whole-policy PUT. A request with `If-Match` or an internal candidate header receives 400 before application. |
+| Public Cloud and Serve policy read | Read the saved policy from Box details. |
+| Public Cloud and Serve replacement | Submit a whole-policy PUT. A request with `If-Match` or an internal candidate header receives 400 before application. |
 | Runtime conditional replacement | Compare the expected revision with durable policy under the Box operation lock. Require matching, confirmed live and durable snapshots with no unresolved attempt before dispatch. |
 | Trusted Runtime recovery | Verify the current boot identity under the Box operation lock. Compare the expected revision with the observed active revision, which may be pending or uncertain. |
 | Applied acknowledgement | Identify the exact installed candidate; missing, malformed, stale, or mismatched identity is not success. |
 | Live status | Distinguish persisted revision, observed applied revision when available, and an explicit application state. |
 | Old backend | Return unsupported when the dedicated snapshot write resource is unavailable. Keep the versioned request off the legacy PUT path, where an old handler may ignore revision metadata. |
 
-The conditional cases in this shared contract describe callers that supply an expected revision.
-
-Where a status resource is exposed, use it for application metadata.
+Runner status resources expose application metadata.
 A stored policy or a successful HTTP status alone does not prove that the matching snapshot is live.
 Confirmed application describes the control-plane snapshot; it is not an Internet-connectivity probe.
 
@@ -127,7 +126,7 @@ Only the active reservation authorizes dispatch or initiates restoration. Retain
 
 Cloud commits the reservation before reacquiring the Box row lock in a second transaction. Under that lock, verify the exact reservation and assigned Runner before dispatch. Hold the lock through the remote CAS, any readback used to confirm application, and the transaction that writes the policy and revision.
 
-To authorize compensation, read the live predecessor through the assigned Runner under the dispatch lock before sending the CAS. Read the boot identity when the Runner reports it. Missing proof leaves compensation unavailable.
+To authorize later compensation, read the confirmed predecessor through the assigned Runner under the dispatch lock immediately before sending the CAS. Use the Runtime boot when the Runner reports it. For revision-only Runners, require a non-initial predecessor that matches the policy and revision committed in Cloud.
 
 Runtime can admit a trusted recovery write while the observed active snapshot is pending or uncertain. It passes the same expected revision to gvproxy for comparison under the backend lock. Confirm the outcome only after the exact candidate is live and durable.
 
@@ -247,9 +246,304 @@ A newly requested unconditional complete replacement may use the observed revisi
 The existing unconditional setter retains its old-backend path only while no versioned control metadata exists.
 A versioned call, or a Box already using versioned state, cannot silently fall back to that path.
 
+### Revision-aware REST transport
+
+The Rust REST backend carries `outbound_snapshot`, `outbound_status`, and conditional replacement through the same typed NetworkHandle API.
+The policy GET decodes user policy and one strong ETag; the separate status GET retains durable/live comparison and pending evidence.
+A response claiming confirmation must contain matching durable and completed live snapshots with no pending attempt.
+
+Both reads accept the installed policy forms understood by gvproxy and return the original rule spelling. For example, an installed `example.com.` survives a snapshot or status read. New writes still require the standard hostname form `example.com`.
+
+Internal replacement uses `PUT /boxes/{id}/network/outbound/snapshot`, one expected token in `If-Match`, and the candidate in `X-Boxlite-Outbound-Revision`.
+Only policy enters the JSON request body.
+HTTP 200 requires one strong matching ETag and the complete matching policy; 412 remains a distinct rejected-precondition outcome.
+
+Missing, weak, duplicated, malformed, or mismatched acknowledgements cannot establish application.
+Unsupported routes never trigger the old policy setter, whose unconditional request shape remains unchanged.
+Revision control exchanges have a ten-second total bound, including response reading.
+
+Socket-backed REST tests run requests through NetworkHandle and the real HTTP encoder/decoder.
+They cover exact request metadata, matching and rejected acknowledgements, old peers, invalid stored policy, and contradictory confirmed status.
+
+### Internal native revision boundary
+
+Go and Runner share three private native functions for snapshot, status, and replacement.
+The C SDK checks their declarations against the Rust signatures and omits them from the public `boxlite.h`.
+Build the Go SDK and Runner against the native archive from the same revision.
+
+```mermaid
+flowchart LR
+  runner["Runner"] -->|calls| go_sdk["Go SDK"]
+  go_sdk -->|includes| private_header["Internal outbound header"]
+  go_sdk -->|links to| rust_ffi["Rust FFI definitions"]
+  private_header -->|checked prototypes| c_build["C SDK build"]
+  rust_ffi -->|reference signatures| c_build
+  c_build -->|generates| public_header["Public boxlite.h"]
+  c_client["C SDK consumer"] -->|includes| public_header
+```
+
+The status selector returns ordinary policy state at zero and requests boot-aware status at one.
+Read calls initialize the output pointer to NULL and allocate JSON on success.
+Release the returned string with `boxlite_free_string`.
+
+Replacement takes separate expected revision, fresh candidate revision, and complete policy JSON strings, borrowed for the blocking call.
+Only a NULL boot pointer selects ordinary replacement.
+A supplied boot token binds recovery to that boot and must be nonempty and valid.
+
+For example, expected `rev-a`, candidate `rev-b`, and `{"mode":"disabled"}` preserve the same identity through NetworkHandle and its selected local or REST backend.
+`Ok` with `out_applied=1` confirms application; `Ok` with `out_applied=0` reports a failed precondition.
+
+Errors also initialize `out_applied` to zero and keep the existing error-code ABI.
+Malformed UTF-8, invalid tokens, repeated/reserved candidates, invalid policy, and null required pointers are rejected before dispatch.
+These are trusted-coordinator operations; the existing unconditional setters retain their signatures.
+
+The C boundary tests call the actual exported functions through a REST runtime and inspect the resulting HTTP requests.
+They free returned strings and check output initialization and rejection without dispatch.
+
+### Go coordinator API
+
+`Network.OutboundSnapshot` reads durable intent; `Network.OutboundStatus` reads the durable/live comparison and pending evidence.
+`ReplaceOutboundSnapshot(ctx, expected, candidate)` preserves the coordinator's fresh candidate across the C ABI and selected Runtime backend.
+Check both its error and `OutboundReplaceOutcome`: `OutboundPreconditionFailed` with a nil error is a rejected update, not application.
+
+`OutboundPolicy` supplies explicit wire field names without changing the existing `OutboundNetworkSpec` structure or setter request shapes.
+
+Default Go and Rust outbound status APIs expose policy state without an explicit `boot_id`.
+Runner builds select the boot-aware bridge, and the private C crate enables it in Rust.
+Public lifecycle metadata still includes the PID and start time, so local Rust clients can derive the identifier from those fields.
+
+Revision strings are validated before C-string conversion, including embedded NUL, length, and ASCII-token checks.
+Network calls retain a shared lifetime lock; Close takes the exclusive lock before freeing the C handle.
+Policy updates remain serialized by Runtime's Box operation lock, while a concurrent status read through the same Go Network handle remains available.
+
+As with the existing blocking setters, context cancellation is checked before entering the native call; it does not cancel an in-flight native update.
+
+Go tests use the actual Go/C/Rust stack against controlled HTTP peers, including a held update with concurrent status read.
+They cover precondition failure, malformed ACK, unsupported peers, and invalid or cancelled calls rejected before dispatch.
+
 Durable-control tests use the real Runtime operation lock and SQLite database with controlled backend replies.
 They cover lost ACKs, pending readback, late requests, competing writers, failed pending writes, fresh restoration identities, stale compensation, and restoration persistence failure.
 These tests exercise the new revision protocol; the existing unversioned setter's compatibility behavior is covered separately.
+
+### Runner control resources
+
+Runner exposes policy GET, status GET, snapshot PUT, and recovery PUT under its existing bearer-authenticated Box network routes.
+Reads use request-owned Runtime handles without starting a VM; replacements require a running Box.
+
+The independent network handle retains its native ownership after the temporary Box wrapper closes.
+Readback leaves borrowed lifecycle cache entries untouched.
+
+Policy GET returns the policy body and persisted revision as a strong ETag.
+
+Snapshot PUT requires one strong expected revision and one fresh candidate header before acquiring a Runtime handle.
+A stale comparison returns 412; only the explicit `applied` outcome returns the matching policy and candidate ETag.
+
+Recovery PUT also requires a valid boot header before acquiring a Runtime handle.
+Runner status advertises the recovery capability and omits `boot_id` when no current boot is available.
+The Cloud coordinator accepts the status and refuses a boot-bound write before dispatch when the identifier is absent.
+
+Runner tests execute its production bearer and error middleware over HTTP.
+Missing, malformed, and wrong credentials cannot reach control lookup.
+A separate client test crosses the actual Go/C/Rust transport against a controlled Runtime peer, including stopped-Box reads and refused mutation.
+
+### Public Serve control
+
+Read the saved outbound policy from `network.outbound` in Box details. Use the public outbound PUT to replace that policy. A response returns the policy body after application, without a policy ETag.
+
+A public PUT rejects `If-Match` and internal candidate headers. Version-aware REST clients report unsupported when pointed at Serve. The same private protocol continues to serve Runner control.
+
+A keyed PUT authorizes the caller and verifies the Box before looking up a replay. Serve records the reservation in its local SQLite file before dispatch.
+
+The configured administrator and its authorized browser sessions share a replay scope. Permissive loopback uses a separate scope.
+
+The same retained key and input replay a completed response. A mismatched request or an active dispatch returns 409. A dispatch with an unknown outcome returns 422 until its key expires.
+
+Expiry is measured from reservation time and cannot replace a still-active generation. Only the generation that reserved a key can store its completion.
+
+### Cloud-to-Runner control adapter
+
+`RunnerOutboundControl` uses the dedicated snapshot and status resources through the assigned Runner's existing control endpoint and bearer credential.
+It never retries a versioned operation through the unconditional policy route.
+
+```mermaid
+flowchart LR
+    C[Cloud coordinator] -->|Expected revision and full candidate| A[RunnerOutboundControl]
+    A -->|Authenticated snapshot PUT or status GET| R[Assigned Runner]
+    R -->|Revision-aware SDK and FFI| T[Runtime]
+    T -->|Snapshot or refusal| R
+    R -->|HTTP response| A
+    A -->|Verified result or classified failure| C
+```
+
+Only HTTP 200 with the exact strong candidate ETag and complete matching policy acknowledges replacement.
+HTTP 412 is a distinct precondition outcome; bare 404, 405, or 501 reports unsupported control.
+
+Status requires `revision-v1`, valid complete snapshots, and an explicit application phase.
+Runtime confirmation requires matching persisted and observed snapshots, a confirmed observation, and no pending revision or observation error.
+
+For example, a live `rev-b` with unfinished Runtime persistence remains pending or uncertain, even when its policy matches.
+This adapter validates Runtime completion; the Cloud coordinator must additionally compare its own durable state.
+
+Every HTTP call has a ten-second deadline including response-body consumption and a 64 KiB response limit.
+Redirects are rejected, and public errors omit endpoint credentials and upstream diagnostics.
+
+`make test:apps:api TEST_FILES=runner-adapter/outbound-control.spec` exercises actual loopback HTTP, including stalled bodies and invalid acknowledgements.
+The fixture models a Runner control peer; it does not boot a guest VM.
+
+### Cloud durable intent
+
+`OutboundPolicyStore` keeps private control metadata in the Box's nullable `outboundControl` JSONB column.
+Apply pre-deploy migration `AddOutboundControl1794888000000` before deploying callers; older records use revision `initial`.
+Ordinary entity reads omit the column.
+
+The pending record contains the expected Runtime revision, full candidate policy and revision, and assigned Runner identity.
+Policy and persisted revision change together when finalization clears pending.
+
+`OutboundPolicyCoordinator` reserves pending in one transaction before dispatch.
+A second transaction reacquires the same organization-scoped Box row lock and verifies that reservation and Runner still own the attempt.
+It holds the lock through matching acknowledgement or confirmed Runtime readback and final persistence.
+
+Five seconds bounds database lock acquisition; each Runner request independently has the adapter's ten-second deadline.
+The assigned Runner lookup uses the connection holding the Box row lock.
+An ambiguous result retains pending evidence. A conclusive refusal of a first dispatch can retire that candidate if readback identifies a different active revision and contains no evidence of the candidate. An unavailable live observation or a refusal during recovery leaves that attempt for reconciliation.
+
+Ordinary reservations are capped at 16. When all ordinary slots are in use, the current acknowledged attempt can reserve one restoration as the seventeenth entry if `BOXLITE_OUTBOUND_RESTORATION_OVERFLOW=true` is set for the API.
+
+Deploy compatible readers to every API replica before enabling this setting. While it is unset, failed publication at capacity keeps the acknowledged candidate in its existing slot for recovery. Disable new overflow writes and settle existing version 2 records with a compatible reader before rolling back to an older API.
+
+See the [application and recovery timing](#application-and-recovery-timing) for dispatch, confirmation and compensation under the row lock.
+
+`OutboundCommitUnknown` distinguishes an unacknowledged commit from an error inside the transaction callback.
+Recovery reads through a new primary transaction before deciding whether restoration is allowed.
+A matching durable candidate settles the operation. If publication failed, the same Runner must confirm the acknowledged candidate in both its live and persisted snapshots before Cloud reserves restoration. A boot-aware restoration uses the same Runtime boot as its original dispatch.
+
+PostgreSQL sends command completion after execution. TypeORM marks a transaction inactive after it receives the commit response. [PostgreSQL protocol](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-SIMPLE-QUERY) · [TypeORM QueryRunner](https://github.com/typeorm/typeorm/blob/0.3.31/src/driver/postgres/PostgresQueryRunner.ts#L180-L195)
+
+Proven failed persistence may reserve the previous policy with a fresh revision and apply it conditionally against the acknowledged candidate. A conclusive refusal with confirmed readback can retire the restoration reservation while preserving the original candidate. Ambiguous refusal retains both.
+
+After a confirmed restoration and a lost publication response, reread the primary under the Box row lock. Committed restoration returns the original update error. If publication is uncertain, preserve the recovery state so a later update can settle the exact confirmed restoration without dispatching it again.
+
+Box details shows the last committed Cloud policy. During replacement, the coordinator compares Runtime persistence and live backend state before it finalizes a pending candidate.
+
+A later whole-policy replacement can fence unresolved older requests through a fresh internal compare-and-swap.
+
+Cloud retains earlier reservations under the Box row lock. An earlier winner must match both Runner snapshots exactly and have no remaining successor that can apply against its revision. At capacity, Cloud reconciles through that readback, or returns 409 with the unresolved reservations intact.
+
+Migration completion records the target Runner beside the existing reservations. A Box with no control record starts at revision `initial`. While the imported Box is stopped, Box details continues to show the last committed Cloud policy.
+
+After the target starts, the first whole-policy replacement can settle a recognized imported policy at a fresh revision before applying the requested policy. A handoff with all 16 source reservations occupied can reserve one target attempt while retaining the source evidence. Exact target confirmation retires those reservations.
+
+If the target acknowledges import adoption and Cloud publication fails, primary readback determines whether the new revision committed. A failed publication keeps the adopted target policy active and preserves its reservation. A direct replacement during handoff can compensate only to the exact confirmed policy that preceded its dispatch on the target Runner.
+
+Runners that advertise `revision-recovery-v1` report the boot identity for the observed policy. Recovery binds the candidate to that boot and its original expected live revision. A restart may restore the same policy revision, but the old boot's request is refused by Runtime.
+
+```mermaid
+sequenceDiagram
+    participant M as Migration receiver
+    participant DB as Cloud Box row
+    participant C as Cloud coordinator
+    participant R as Target Runner and Runtime
+    M->>DB: Commit target Runner and handoff marker together
+    Note over DB: Keep source reservations until target confirmation
+    R->>R: Start imported Box with a new boot identity
+    C->>R: Read effective policy, revision and boot identity
+    C->>DB: Reserve target candidate against observed revision
+    C->>R: Recover candidate for the observed boot
+    alt The boot still matches the reservation
+        R-->>C: Confirm exact live and persistent policy
+        C->>DB: Commit target revision and retire source reservations
+    else Target restarted again before dispatch
+        R-->>C: Refuse the stale boot before applying policy
+        Note over C,DB: Retain evidence for reconciliation
+    end
+```
+
+When a Box returns to a former Runner with 17 reservations, the next replacement recovers in this order.
+
+| Step | Check or state change |
+| --- | --- |
+| Read target | Read the live and persisted policy, revision, and boot from the authenticated target. Both policy views must confirm the same snapshot. |
+| Fence dispatch | An attempt from another Runner or an identified prior boot cannot apply on the current boot. A current or unknown boot on this Runner cannot authorize slot reuse. |
+| Reuse the slot | Under the Box row lock, verify the imported policy against retained evidence and replace only the overflow reservation. Bind the new candidate to the current boot and observed revision. |
+| Confirm the import | Apply the imported policy at a fresh revision and confirm that exact result before clearing the other reservations. |
+| Recover publication | Read the primary after a lost COMMIT response. Preserve the target policy and adoption reservation if the publication failed. |
+| Apply the request | Reserve and apply the requested policy against the newly confirmed revision, then commit after confirmation. |
+
+An older `revision-v1` Runner can still apply a replacement against settled state. A recovery that requires an unresolved live revision on such a Runner returns a conflict. Upgrade the Runner pool before enabling Cloud writers that need recovery, and settle retained work before downgrading.
+
+Run `make test:apps:api TEST_FILES=outbound-policy.store.integration` with loopback `DB_HOST`, `DB_PORT`, `DB_USERNAME`, and `DB_DATABASE`.
+The suite owns a temporary schema and a PostgreSQL frame proxy that disconnects before forwarding COMMIT or before forwarding its server completion.
+
+It exercises the migration completion receiver with real transactions and a controlled Runner peer. Set `REDIS_HOST` and `REDIS_PORT` to exercise lost hosted replies and fresh keys through the Cloud controller and durable coordinator.
+
+Run `make test:integration:runner FILTER=TestIntegrationOutboundRecoveryAfterReturnMove` to exercise native export, import, and start across two local Runner runtimes. Both boots share the imported policy at revision `initial`, so the stale writer can only be rejected by the boot check.
+
+A real PostgreSQL trigger rejects final publication after the Runner ACK to exercise restoration and failed-restoration intent.
+Socket loss and pending/uncertain readback checks distinguish matching revisions from completed application.
+
+### Public Cloud control resources
+
+Read saved configuration from `GET /v1/boxes/{id}` in `network.outbound`. The response can lag live application while an update is unresolved.
+
+The PUT waits for the bounded Redis invalidation attempt before returning. An earlier candidate confirmed during reconciliation also invalidates the cache if a later replacement fails.
+
+```mermaid
+sequenceDiagram
+    participant U as Caller
+    participant A as Cloud API
+    participant P as PostgreSQL
+    participant C as Redis
+    A->>P: Commit the confirmed policy
+    P-->>A: COMMIT acknowledged
+    Note over A,P: Release the database connection
+    A->>C: Invalidate the Box lookup cache
+    Note over A,C: Wait for deletion or the Redis deadline
+    A-->>U: Return the confirmed policy
+```
+
+The preliminary Runner status read runs before taking the Box write lock. Cloud checks the assigned Runner, saved policy and complete reservation record under the lock. Settlement or pruning of unresolved work requires a fresh, bounded Runner readback.
+
+If a COMMIT acknowledgement is lost, Cloud checks the primary database through a fresh transaction before authorizing restoration. When the transaction attempted to publish a confirmed policy, Cloud invalidates the lookup cache after releasing the original connection and again after rechecking the primary. A lookup already in progress can refill the previous value until its cache entry expires.
+
+`PUT /v1/boxes/{id}/network/outbound` replaces the entire policy and returns the confirmed policy body without a policy ETag. Cloud rejects `If-Match` and caller-supplied internal candidate headers on this operation.
+
+When two callers read `[a.example]`, a successful replacement with `[a.example, c.example]` after a successful replacement with `[a.example, b.example]` leaves `[a.example, c.example]`. Internal revision checks fence delayed Runner writes against the observed runtime snapshot.
+
+For a disabled legacy Box, Cloud reads the effective policy as disabled with an empty `allow_net`, even if the stored row has old rules. New writes reject a nonempty list in disabled mode.
+
+The outbound PUT idempotency fingerprint includes its policy body. A matching retained response replays the body with no new application. A retained key with different input or a different fingerprint version returns 409.
+
+Replay records expire 24 hours after reservation. A retained unknown outcome returns `422 idempotency_outcome_unknown`; after expiry the same key starts a new replacement. To deliberately converge on a desired policy, submit a new PUT with a fresh key and use that write's result.
+
+```mermaid
+sequenceDiagram
+    participant U as Caller
+    participant A as Cloud API
+    participant R as Runner
+    U->>A: PUT policy A with key K
+    A->>R: Apply policy A
+    R-->>A: Application completes
+    Note over U,A: Reply is lost and outcome is recorded as unknown
+    U->>A: Retry policy A with retained K
+    A-->>U: Return 422
+    U->>A: PUT policy B with a fresh key
+    A->>R: Confirm and replace with policy B
+    Note over A: Replay record K expires
+    U->>A: PUT policy A with expired K
+    A->>R: Process a new replacement with policy A
+```
+
+Reads require organization membership; writes also require the existing Box write permission.
+MCP access to outbound replacement requires an API key under its OAuth default-deny policy.
+
+The HTTP authorization suite runs actual API-key and signed-JWT strategies and organization guards with controlled credential, membership, Redis, and Box storage.
+It checks canonical, organization-prefixed, and legacy paths; it does not boot the production Cloud application or guest VMs.
+
+At the handoff limit of 17 reservations, a verified import can reuse the overflow slot, including a slot previously held by a restoration on the source Runner. After reboot, the coordinator requires exact agreement between the imported policy, live state, and Runtime persistence.
+
+The replacement uses the observed revision as its expected value, including a revision assigned during Runtime compensation. Inconclusive readback leaves the reservation history intact.
+
+When a Box returns to a former Runner, reservations for a verified earlier boot can still identify the imported policy. The coordinator keeps their evidence and reuses the overflow slot only if every prior dispatch is fenced. A reservation for the current Runner with a current or unknown boot identity blocks slot reuse.
 
 ### Runtime readback and coordinator recovery
 
@@ -458,16 +752,20 @@ sequenceDiagram
                 C->>D: Read durable state under a fresh primary transaction and lock
                 alt Candidate already committed
                     Note over C,D: Keep committed candidate
-                else Failed publication with matching owner and confirmed predecessor
-                    Note over C,R: Require the predecessor evidence for this Runner protocol
+                else Failed publication with matching Runner and confirmed predecessor
+                    C->>R: Confirm the acknowledged candidate in both snapshots
                     C->>D: Commit fresh restoration intent and retain predecessor evidence
                     C->>D: Reacquire row lock and verify restoration and Runner
                     Note over C,D: Retain the lock through restore, readback, and persistence
-                    C->>R: Restore against the acknowledged revision, with boot identity when supported
+                    C->>R: Restore using the acknowledged revision and boot when supported
                     R->>T: Apply restoration through Runtime control
                     T->>S: Compare and apply restoration
                     C->>D: Finalize after exact restoration confirmation
-                else Required restoration proof is missing
+                    opt Publication response is lost
+                        C->>D: Read the primary before settling the restoration
+                        Note over C,D: Preserve pending intent if publication remains uncertain
+                    end
+                else Ownership, predecessor, or candidate proof is missing
                     Note over C,D: Preserve uncertainty
                 end
             end

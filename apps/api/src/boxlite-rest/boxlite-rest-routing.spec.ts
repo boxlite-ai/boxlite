@@ -34,6 +34,7 @@ import { RegistriesService } from '../registry/services/registries.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { BoxUsageService } from '../usage/services/box-usage.service'
 import { AUDIT_CONTEXT_KEY, AuditContext } from '../audit/decorators/audit.decorator'
+import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { RequestReplayPolicy } from './request-replay-policy'
 
 jest.mock('http-proxy-middleware', () => ({
@@ -56,6 +57,7 @@ describe('BoxLite REST routing', () => {
       Promise.resolve({
         outboundEnabled: policy.mode === 'enabled',
         outboundAllowNet: policy.allow_net,
+        outboundControl: { version: 1, revision: 'rev-b' },
       }),
     )
     await startApp(
@@ -133,6 +135,7 @@ describe('BoxLite REST routing', () => {
 
     app = moduleRef.createNestApplication()
     app.setGlobalPrefix('api')
+    app.useGlobalFilters(new AllExceptionsFilter({} as never))
     // As main.ts validates every body, so a DTO's rules hold on its route here.
     app.useGlobalPipes(new ValidationPipe({ transform: true }))
     await app.listen(0)
@@ -143,11 +146,11 @@ describe('BoxLite REST routing', () => {
     return fetch(`http://127.0.0.1:${address.port}${path}`)
   }
 
-  async function put(path: string, body: unknown): Promise<Response> {
+  async function put(path: string, body: unknown, headers: Record<string, string> = {}): Promise<Response> {
     const address = app.getHttpServer().address() as AddressInfo
     return fetch(`http://127.0.0.1:${address.port}${path}`, {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
     })
   }
@@ -270,6 +273,7 @@ describe('BoxLite REST routing', () => {
       const response = await put(path, { mode: 'enabled' })
       expect(response.status).toBe(200)
       expect(await response.json()).toEqual({ mode: 'enabled', allow_net: [] })
+      expect(response.headers.get('etag') ?? '').not.toMatch(/^"/)
       expect(setOutboundNetwork).toHaveBeenLastCalledWith('box-1', { mode: 'enabled', allow_net: [] }, 'org-123')
     }
   })
@@ -279,6 +283,38 @@ describe('BoxLite REST routing', () => {
     setOutboundNetwork.mockResolvedValueOnce({ outboundEnabled: false, outboundAllowNet: null })
     const response = await put('/api/v1/boxes/box-1/network/outbound', { mode: 'disabled' })
     expect(await response.json()).toEqual({ mode: 'disabled', allow_net: [] })
+  })
+
+  it('does not expose outbound read or status operations on hosted routes', async () => {
+    await startRoutingTestApp()
+    for (const prefix of ['/api/v1', '/api/v1/default']) {
+      for (const path of ['outbound', 'outbound/status']) {
+        const response = await get(`${prefix}/boxes/box-1/network/${path}`)
+        expect(response.status).toBe(404)
+        const body = await response.json()
+        expect(body).toMatchObject({ statusCode: 404 })
+        expect(body).not.toHaveProperty('code')
+      }
+    }
+    expect(setOutboundNetwork).not.toHaveBeenCalled()
+  })
+
+  it('rejects a hosted outbound write carrying the draft If-Match header', async () => {
+    await startRoutingTestApp()
+    const response = await put('/api/v1/boxes/box-1/network/outbound', { mode: 'enabled' }, { 'If-Match': '*' })
+    expect(response.status).toBe(400)
+    expect(setOutboundNetwork).not.toHaveBeenCalled()
+  })
+
+  it('rejects a public caller trying to choose an internal candidate', async () => {
+    await startRoutingTestApp()
+    const response = await put(
+      '/api/v1/boxes/box-1/network/outbound',
+      { mode: 'enabled' },
+      { 'X-Boxlite-Outbound-Revision': 'chosen' },
+    )
+    expect(response.status).toBe(400)
+    expect(setOutboundNetwork).not.toHaveBeenCalled()
   })
 
   it('audits only the outbound policy fields', () => {

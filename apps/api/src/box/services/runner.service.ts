@@ -16,7 +16,16 @@ import {
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { DataSource, FindOptionsWhere, In, MoreThanOrEqual, Not, Repository, UpdateResult } from 'typeorm'
+import {
+  DataSource,
+  EntityManager,
+  FindOptionsWhere,
+  In,
+  MoreThanOrEqual,
+  Not,
+  Repository,
+  UpdateResult,
+} from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Runner } from '../entities/runner.entity'
 import { CreateRunnerInternalDto } from '../dto/create-runner-internal.dto'
@@ -227,7 +236,8 @@ export class RunnerService {
   }
 
   @WithInstrumentation('box.runner_lookup')
-  async findOne(id: string): Promise<Runner | null> {
+  async findOne(id: string, manager?: EntityManager): Promise<Runner | null> {
+    if (manager) return manager.findOneBy(Runner, { id })
     const local = this.runnerLookupCache.get(id)
     if (local) return copyEntity(local)
 

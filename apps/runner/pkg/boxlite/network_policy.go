@@ -30,3 +30,86 @@ func (c *Client) SetOutboundNetwork(ctx context.Context, boxID string, policy bo
 	defer network.Close()
 	return network.UpdateOutbound(ctx, policy)
 }
+
+// OutboundSnapshot reads durable policy without booting a stopped box.
+func (c *Client) OutboundSnapshot(ctx context.Context, boxID string) (boxlite.OutboundSnapshot, error) {
+	network, err := c.outboundNetwork(ctx, boxID)
+	if err != nil {
+		return boxlite.OutboundSnapshot{}, err
+	}
+	defer network.Close()
+	return network.OutboundSnapshot(ctx)
+}
+
+// OutboundStatus compares durable and live state without changing either.
+func (c *Client) OutboundStatus(ctx context.Context, boxID string) (boxlite.OutboundStatus, error) {
+	network, err := c.outboundNetwork(ctx, boxID)
+	if err != nil {
+		return boxlite.OutboundStatus{}, err
+	}
+	defer network.Close()
+	return network.OutboundStatus(ctx)
+}
+
+// OutboundRecoveryStatus binds observed outbound state to the Box boot.
+func (c *Client) OutboundRecoveryStatus(ctx context.Context, boxID string) (boxlite.RunnerOutboundStatus, error) {
+	network, err := c.outboundNetwork(ctx, boxID)
+	if err != nil {
+		return boxlite.RunnerOutboundStatus{}, err
+	}
+	defer network.Close()
+	return network.RunnerOutboundStatus(ctx)
+}
+
+// ReplaceOutboundSnapshot preserves the initiating coordinator's candidate ID.
+func (c *Client) ReplaceOutboundSnapshot(ctx context.Context, boxID, expected string, candidate boxlite.OutboundSnapshot) (boxlite.OutboundReplaceOutcome, error) {
+	return c.writeOutboundSnapshot(ctx, boxID, "", expected, candidate)
+}
+
+// RecoverOutboundSnapshot resumes a reservation bound to a previous observation.
+func (c *Client) RecoverOutboundSnapshot(ctx context.Context, boxID, bootID, expected string, candidate boxlite.OutboundSnapshot) (boxlite.OutboundReplaceOutcome, error) {
+	if !boxlite.ValidOutboundRevision(bootID) {
+		return "", &boxlite.Error{Code: boxlite.ErrInvalidArgument, Message: "invalid outbound boot identity"}
+	}
+	return c.writeOutboundSnapshot(ctx, boxID, bootID, expected, candidate)
+}
+
+func (c *Client) writeOutboundSnapshot(ctx context.Context, boxID, bootID, expected string, candidate boxlite.OutboundSnapshot) (boxlite.OutboundReplaceOutcome, error) {
+	if !boxlite.ValidOutboundRevision(expected) || !boxlite.ValidOutboundRevision(candidate.Revision) || candidate.Revision == expected || candidate.Revision == "initial" {
+		return "", &boxlite.Error{Code: boxlite.ErrInvalidArgument, Message: "invalid outbound revision precondition or candidate"}
+	}
+	if err := (dto.OutboundNetworkPolicy{Mode: candidate.Policy.Mode, AllowNet: candidate.Policy.AllowNet}).Validate(); err != nil {
+		return "", err
+	}
+	info, err := c.nativeBoxInfo(ctx, boxID)
+	if err != nil {
+		return "", err
+	}
+	if !guestDialable(info.State) {
+		return "", &boxlite.Error{Code: boxlite.ErrInvalidState, Message: "outbound policy updates require a running box"}
+	}
+	network, err := c.outboundNetwork(ctx, boxID)
+	if err != nil {
+		return "", err
+	}
+	defer network.Close()
+	if bootID != "" {
+		return network.RunnerReplaceOutboundSnapshot(ctx, bootID, expected, candidate)
+	}
+	return network.ReplaceOutboundSnapshot(ctx, expected, candidate)
+}
+
+func (c *Client) outboundNetwork(ctx context.Context, boxID string) (*boxlite.Network, error) {
+	id, err := c.nativeBoxID(boxID)
+	if err != nil {
+		return nil, err
+	}
+	box, err := c.runtime.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// Network owns its native handle independently; this request owns only this
+	// Box wrapper, so releasing it cannot invalidate borrowed lifecycle handles.
+	defer box.Close()
+	return box.Network()
+}

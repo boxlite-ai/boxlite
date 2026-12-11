@@ -34,6 +34,9 @@ import { registryProxyHost } from '../../registry/utils/registry-proxy.util'
 import { matchingCredential } from '../../registry/utils/matching-credential'
 import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
+import { OutboundControl } from '../runner-adapter/outbound-control'
+import { OutboundPolicyCoordinator } from '../services/outbound-policy.coordinator'
+import { OutboundPolicyStore } from '../stores/outbound-policy.store'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
@@ -139,58 +142,15 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     })
   }
 
-  /** Serialize runtime application and persistence against concurrent box writes. */
+  /** Reserve durable intent before applying through the revision-required Runner channel. */
   async replaceOutbound(
     id: string,
     organizationId: string,
     policy: OutboundPolicy,
-    apply: (box: Box, policy: OutboundPolicy) => Promise<void>,
+    control: (box: Box, manager: EntityManager) => Promise<OutboundControl>,
   ): Promise<Box> {
-    const updated = await this.manager.transaction(async (manager) => {
-      await manager.query("SET LOCAL lock_timeout = '5s'")
-      const box = await manager.findOne(Box, {
-        where: { id, organizationId },
-        lock: { mode: 'pessimistic_write' },
-        loadEagerRelations: false,
-      })
-      if (!box) throw new NotFoundException('Box not found')
-      if (box.state !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED || !box.runnerId) {
-        throw new ConflictException('Outbound policy updates require a running box')
-      }
-      const previous: OutboundPolicy = {
-        mode: box.outboundEnabled ? 'enabled' : 'disabled',
-        allow_net: box.outboundAllowNet ?? [],
-      }
-      await apply(box, policy)
-      const update = {
-        outboundEnabled: policy.mode === 'enabled',
-        outboundAllowNet: policy.allow_net.length ? policy.allow_net : null,
-      }
-      try {
-        const stamped = await manager
-          .createQueryBuilder()
-          .update(Box)
-          .set({ ...update, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
-          .where('id = :id', { id })
-          .returning(['updatedAt'])
-          .execute()
-        const rawUpdatedAt = (stamped.raw as Array<{ updatedAt: Date }>)[0]?.updatedAt
-        if (rawUpdatedAt) box.updatedAt = rawUpdatedAt
-      } catch (error) {
-        try {
-          await apply(box, previous)
-        } catch {
-          throw new ConflictException(
-            'Outbound persistence and rollback failed; live policy is uncertain, retry the complete update',
-          )
-        }
-        throw error
-      }
-      Object.assign(box, update)
-      return box
-    })
-    await this.invalidateLookupCacheOnUpdate(updated, updated)
-    return updated
+    const store = new OutboundPolicyStore(this.dataSource, (box) => this.invalidateLookupCacheOnUpdate(box, box))
+    return new OutboundPolicyCoordinator(store, control).replace(id, organizationId, policy)
   }
 
   constructor(

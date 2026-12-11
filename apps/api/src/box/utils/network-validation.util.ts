@@ -68,6 +68,12 @@ export function isValidNetworkAllowEntry(entry: string): boolean {
   return isValidHostname(network)
 }
 
+export function normalizeOutboundRule(entry: string): string {
+  const slash = entry.indexOf('/')
+  if (slash === -1 || entry !== entry.trim() || !isValidNetworkAllowEntry(entry)) return entry
+  return entry.slice(0, slash + 1) + Number(entry.slice(slash + 1))
+}
+
 function isValidHostname(hostname: string): boolean {
   if (hostname.length === 0 || hostname.length > 253 || hostname.includes('..')) {
     return false

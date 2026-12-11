@@ -203,7 +203,11 @@ impl From<&NetworkInfo> for NetworkInfoResponse {
         Self {
             outbound: NetworkDirectionResponse {
                 mode: network.outbound.mode.clone(),
-                allow_net: network.outbound.allow_net.clone(),
+                allow_net: if network.outbound.mode == NetworkMode::Disabled {
+                    Vec::new()
+                } else {
+                    network.outbound.allow_net.clone()
+                },
             },
             inbound: NetworkDirectionResponse {
                 mode: network.inbound.mode.clone(),

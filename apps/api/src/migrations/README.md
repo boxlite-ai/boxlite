@@ -185,6 +185,38 @@ The new API should read from and write to `display_name` only. The trigger handl
 
 ## Migration Scripts
 
+API startup with `RUN_MIGRATIONS=true` and the migration CLI share the PostgreSQL
+session lock named `boxlite:typeorm:migrations`. A migrator holds one primary
+connection from acquiring the lock through the final journal write. A waiting
+migrator reads the journal only after acquiring the lock.
+
+```mermaid
+sequenceDiagram
+    participant A as API startup
+    participant P as PostgreSQL
+    participant B as Migration CLI
+    A->>P: Acquire the session lock and read the journal
+    A->>P: Run pending DDL
+    B->>P: Try the lock in a short autocommit query
+    P-->>B: Lock held by API startup
+    A->>P: Record completed migrations and release the lock
+    B->>P: Acquire the lock and reread the journal
+```
+
+Lock acquisition waits up to five minutes. Each lock query has a five-second client
+and server limit.
+
+The migrator closes its connection when it cannot confirm acquiring or releasing the
+lock. After the migration commits, a release failure emits a warning and preserves
+the successful result so a caller does not retry a completed revert.
+Use a direct or session-pooled PostgreSQL connection.
+
+Automatic startup migration is the deployment default. For a release with a pending
+post-deploy migration, configure `RUN_MIGRATIONS=false` before deploying.
+
+Run the phase commands from the release's `apps` workspace with the target database
+configuration. Apply the post-deploy phase after the old API replicas retire.
+
 ### `npm run migration:run:init`
 
 Runs **all migrations** from both pre-deploy and post-deploy folders. Use this for:
@@ -258,6 +290,21 @@ suite needs permission to create temporary databases. Run
 `make coverage:api FILTER='AddTenantScopes1792497600000|Admin organization storage'`.
 The suites clean their temporary databases or schemas and run in API CI.
 
+## Outbound control metadata
+
+`AddOutboundControl1794888000000` adds the nullable private `box.outboundControl` JSONB column before API deployment.
+Existing policies remain unchanged and acquire the documented `initial` revision when read by versioned coordination.
+
+Pending candidates and assigned Runner ownership survive coordinator restarts in the same row.
+Reverting drops this recovery evidence. Use a maintenance window for the following steps.
+
+1. Pause new outbound writes and Box migration intake. Drain both export and import jobs and their completion handlers, since an export can still queue an import.
+2. Reconcile all pending outbound attempts and import handoffs through the compatible API and Runner. Use the policy from the saved restoration candidate for an existing restoration. If a handoff Box is stopped, start it on the assigned Runner, verify the reconciled policy and cleared handoff, then return it to stopped.
+3. Stop all column readers and writers, including import receivers, and wait for their transactions to finish. Pause other migration entry points and wait for their in-flight migrations to finish.
+4. Check that no import-capable work, pending or earlier outbound attempts, or handoff markers remain, and that `AddOutboundControl1794888000000` is the last applied migration. Keep the column if any of these checks fails or the intended policy cannot be confirmed.
+5. Revert the migration while writers and other migrators remain paused. Resume with an API build compatible with the schema without this column.
+See the [outbound durability contract](../../../../docs/contributing/architecture/outbound-contract.md#cloud-durable-intent).
+
 ## Reverting Migrations
 
 CLI and application startup run pending migrations in `each` mode: each ordinary
@@ -281,14 +328,15 @@ npm run migration:revert -- --transaction none
 
 For example, `AddAdminUsageWindowIndexes1792470000000` and
 `AddBoxCreationQuotaIndex1795478400000` both drop their indexes concurrently.
-TypeORM 0.3.31 starts a transaction for `undoLastMigration` in `each` mode despite
-the migration's `transaction = false`. Use the default command for transactional
-migrations.
+TypeORM `0.3.31` starts a transaction for `undoLastMigration` in `each` mode even
+when the migration declares `transaction = false`. Concurrent index drops require
+`none`. Use the default transactional command for other migrations.
 
-Rerun an interrupted concurrent index build or drop. A retry keeps valid indexes,
-rebuilds invalid builds, and skips missing indexes on drop.
-Serialize migration runners; concurrent DDL still waits for older transactions and
-is not a production capacity guarantee.
+Rerun interrupted concurrent index builds or drops. A rerun retains valid indexes,
+rebuilds invalid indexes, and skips dropping indexes that are already absent.
+
+The migration lock serializes migration runners. Concurrent DDL can still wait for
+older application transactions. Account for those waits when planning production capacity.
 
 **Important behaviors:**
 

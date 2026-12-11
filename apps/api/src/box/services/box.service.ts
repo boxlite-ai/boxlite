@@ -80,6 +80,7 @@ import { RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
 import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
+  normalizeOutboundRule,
   validateNetworkAllowList,
 } from '../utils/network-validation.util'
 import { NetworkMode } from '../enums/network-mode.enum'
@@ -136,7 +137,8 @@ import {
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../utils/runner-volume-mount-options'
 import { SecretServerClient } from './secret-server-client'
-import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
+import { OutboundPolicy } from '../runner-adapter/network-policy'
+import { RunnerOutboundControl } from '../runner-adapter/outbound-control'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
 import {
   AUTO_DELETE_DISABLED,
@@ -1831,38 +1833,6 @@ export class BoxService {
     }
   }
 
-  async updateNetworkSettings(
-    boxIdOrName: string,
-    outboundEnabled?: boolean,
-    outboundAllowNet?: string[],
-    organizationId?: string,
-  ): Promise<Box> {
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-
-    const updateData: Partial<Box> = {}
-
-    if (outboundEnabled !== undefined) {
-      updateData.outboundEnabled = outboundEnabled
-    }
-
-    if (outboundAllowNet !== undefined) {
-      updateData.outboundAllowNet = this.resolveOutboundAllowNet(outboundAllowNet)
-    }
-
-    const updatedBox = await this.boxRepository.update(box.id, { updateData, entity: box })
-
-    // Update network settings on the runner
-    if (box.runnerId) {
-      const runner = await this.runnerService.findOne(box.runnerId)
-      if (runner) {
-        const runnerAdapter = await this.runnerAdapterFactory.create(runner)
-        await runnerAdapter.updateNetworkSettings(box.id, updateData.outboundEnabled, updateData.outboundAllowNet)
-      }
-    }
-
-    return updatedBox
-  }
-
   async setOutboundNetwork(boxIdOrName: string, policy: OutboundPolicy, organizationId: string): Promise<Box> {
     if (hasDisabledOutboundRules(policy.mode, policy.allow_net)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
@@ -1871,11 +1841,15 @@ export class BoxService {
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     this.assertCommerciallyAdmitted(box)
     const resolved = { ...policy, allow_net: allowNet }
-    return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
-      const runner = await this.runnerService.findOne(locked.runnerId)
-      if (!runner) throw new ConflictException('Box runner is unavailable')
-      await setRunnerOutbound(runner, locked.id, next)
-    })
+    return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, (locked, manager) =>
+      this.outboundControl(locked, manager),
+    )
+  }
+
+  private async outboundControl(box: Box, manager: EntityManager): Promise<RunnerOutboundControl> {
+    const runner = box.runnerId ? await this.runnerService.findOne(box.runnerId, manager) : null
+    if (!runner) throw new ConflictException('Box runner is unavailable')
+    return new RunnerOutboundControl(runner, box.id)
   }
 
   // used by internal services to update the state of a box to resolve domain and runner state mismatch
@@ -2109,7 +2083,10 @@ export class BoxService {
       throw new BadRequestError(error instanceof Error ? error.message : 'Invalid network allow list')
     }
 
-    const entries = allowNet.map((entry) => entry.trim()).filter(Boolean)
+    const entries = allowNet
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map(normalizeOutboundRule)
     return entries.length > 0 ? entries : undefined
   }
 
