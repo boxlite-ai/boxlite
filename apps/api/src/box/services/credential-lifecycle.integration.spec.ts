@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import http from 'node:http'
+import { AddressInfo } from 'node:net'
 import { DataSource } from 'typeorm'
 import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 import { SecretCredentialService } from './secret-credential.service'
@@ -7,7 +9,9 @@ import { JobService } from './job.service'
 import { Job } from '../entities/job.entity'
 import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
 import { JobType } from '../enums/job-type.enum'
+import { JobStatus } from '../enums/job-status.enum'
 import { ResourceType } from '../enums/resource-type.enum'
+import { RunnerState } from '../enums/runner-state.enum'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -51,7 +55,7 @@ import { BoxEvents } from '../constants/box-events.constants'
     repository = new BoxRepository(
       db,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
     )
     const qr = db.createQueryRunner()
     try {
@@ -271,6 +275,209 @@ import { BoxEvents } from '../constants/box-events.constants'
     )
     expect(await db.getRepository(Job).count()).toBe(1)
     expect(atNotification).toEqual({ jobs: 1, boxLocked: false })
+  })
+
+  it('directly dispatches a visible secret-bearing IN_PROGRESS job after releasing the Box lock', async () => {
+    let atDispatch: { jobs: number; boxLocked: boolean; directDispatching: boolean; listed: number } | undefined
+    let jobs: JobService
+    let dispatchedJob: any
+    let authorization: string | undefined
+    let dispatchError: unknown
+    const server = http.createServer((request, response) => {
+      void (async () => {
+        try {
+          authorization = request.headers.authorization
+          const chunks: Buffer[] = []
+          for await (const chunk of request) chunks.push(Buffer.from(chunk))
+          dispatchedJob = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          expect(request.method).toBe('POST')
+          expect(request.url).toMatch(/^\/internal\/jobs\/.+\/direct-create$/)
+
+          const observer = db.createQueryRunner()
+          await observer.startTransaction()
+          try {
+            const [{ count }] = await observer.query('SELECT count(*)::int FROM job')
+            let boxLocked = false
+            try {
+              await observer.query('SELECT id FROM box WHERE id = $1 FOR UPDATE NOWAIT', [box.id])
+            } catch (error) {
+              if (error.code !== '55P03') throw error
+              boxLocked = true
+            }
+            const [{ directDispatching }] = await observer.query('SELECT "directDispatching" FROM "job"')
+            // The POST is still in flight: the flag must keep the row out of the
+            // recovery listing, the startup replay's only data source.
+            const listed = await jobs.findJobsForRunner(binding.runnerId, JobStatus.IN_PROGRESS)
+            atDispatch = { jobs: count, boxLocked, directDispatching, listed: listed.total }
+          } finally {
+            await observer.rollbackTransaction()
+            await observer.release()
+          }
+          response.writeHead(202).end()
+        } catch (error) {
+          dispatchError = error
+          response.writeHead(500).end()
+        }
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const address = server.address() as AddressInfo
+      const lpush = jest.fn()
+      jobs = new JobService(
+        db.getRepository(Job),
+        {} as any,
+        { lpush } as any,
+        { handleJobCompletion: jest.fn().mockResolvedValue(undefined) } as any,
+      )
+      const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
+      Object.assign(adapter, {
+        config: {
+          get: (key: string) => key === 'secretServer.enabled' || key === 'runnerDirectCreate.enabled',
+        },
+        credentials,
+      })
+      await adapter.init({
+        id: binding.runnerId,
+        state: RunnerState.READY,
+        capabilities: ['direct-create-v1'],
+        apiUrl: `http://127.0.0.1:${address.port}`,
+        apiKey: 'runner-direct-key',
+      } as any)
+
+      await adapter.createBox({ ...box, secrets: [{ secretId: binding.secretIds[0], name: 'test' }] } as any, 'base')
+
+      expect(dispatchError).toBeUndefined()
+      expect(authorization).toBe('Bearer runner-direct-key')
+      expect(atDispatch).toEqual({ jobs: 1, boxLocked: false, directDispatching: true, listed: 0 })
+      expect(dispatchedJob).toEqual(
+        expect.objectContaining({
+          type: JobType.CREATE_BOX,
+          status: JobStatus.IN_PROGRESS,
+          resourceType: ResourceType.BOX,
+          resourceId: box.id,
+          createdAt: expect.any(String),
+          updatedAt: expect.any(String),
+        }),
+      )
+      expect(JSON.parse(dispatchedJob.payload).secretCredential).toBeDefined()
+      // The intake answered 202, so the row left the direct-dispatching state:
+      // a restart replays it like any other claimed IN_PROGRESS job.
+      expect(await db.getRepository(Job).findOneByOrFail({ id: dispatchedJob.id })).toEqual(
+        expect.objectContaining({
+          status: JobStatus.IN_PROGRESS,
+          startedAt: expect.any(Date),
+          directDispatching: false,
+        }),
+      )
+      // Back in the recovery listing, so a restart replays it.
+      expect(await jobs.findJobsForRunner(binding.runnerId, JobStatus.IN_PROGRESS)).toEqual(
+        expect.objectContaining({ total: 1 }),
+      )
+      expect(lpush).not.toHaveBeenCalled()
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+    }
+  })
+
+  async function directAdapter(port: number, lpush: jest.Mock) {
+    const jobs = new JobService(
+      db.getRepository(Job),
+      {} as any,
+      { lpush } as any,
+      { handleJobCompletion: jest.fn().mockResolvedValue(undefined) } as any,
+    )
+    const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
+    Object.assign(adapter, {
+      config: { get: (key: string) => key === 'runnerDirectCreate.enabled' },
+      credentials,
+    })
+    await adapter.init({
+      id: binding.runnerId,
+      state: RunnerState.READY,
+      capabilities: ['direct-create-v1'],
+      apiUrl: `http://127.0.0.1:${port}`,
+      apiKey: 'runner-direct-key',
+    } as any)
+    return adapter
+  }
+
+  async function withRunnerServer(
+    handler: http.RequestListener,
+    run: (adapter: RunnerAdapterV2, lpush: jest.Mock) => Promise<void>,
+  ) {
+    const server = http.createServer(handler)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const lpush = jest.fn()
+      await run(await directAdapter((server.address() as AddressInfo).port, lpush), lpush)
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+    }
+  }
+
+  it('returns a direct job to PENDING for the long-poll chain when the Runner answers 503', async () => {
+    await withRunnerServer(
+      (_request, response) => response.writeHead(503).end(),
+      async (adapter, lpush) => {
+        // The Runner refuses new work without registering the job, so the create
+        // resolves and the long-poll chain takes the job over. The requeue
+        // clears the direct-dispatching state along with the PENDING CAS.
+        await expect(adapter.createBox(box, 'base')).resolves.toBeUndefined()
+
+        expect(await db.getRepository(Job).findOneByOrFail({ resourceId: box.id })).toEqual(
+          expect.objectContaining({ status: JobStatus.PENDING, startedAt: null, directDispatching: false }),
+        )
+        expect(lpush).toHaveBeenCalledTimes(1)
+      },
+    )
+  })
+
+  it('fails a genuinely rejected direct job at once so the Box slot is released', async () => {
+    await withRunnerServer(
+      (_request, response) => response.writeHead(500).end(),
+      async (adapter, lpush) => {
+        const error = await adapter.createBox(box, 'base').catch((e: unknown) => e)
+        // The error reaches the tenant-visible box error reason: no internal ids.
+        expect((error as Error).message).toBe('Direct CREATE_BOX dispatch rejected by the runner')
+
+        // The Runner answered, so it provably did not accept the job: normal completion
+        // handling fails it immediately instead of leaving it to the stale-job sweep.
+        expect(await db.getRepository(Job).findOneByOrFail({ resourceId: box.id })).toEqual(
+          expect.objectContaining({
+            status: JobStatus.FAILED,
+            startedAt: expect.any(Date),
+            completedAt: expect.any(Date),
+            errorMessage: 'Runner returned HTTP 500',
+          }),
+        )
+        expect(await db.getRepository(Job).count()).toBe(1)
+        expect(lpush).not.toHaveBeenCalled()
+      },
+    )
+  })
+
+  it('keeps a direct job IN_PROGRESS when the dispatch outcome is unknown', async () => {
+    // The Runner takes the request and then drops the connection: it may already be
+    // executing, so the job must not be failed underneath it.
+    await withRunnerServer(
+      (request) => request.socket.destroy(),
+      async (adapter, lpush) => {
+        await expect(adapter.createBox(box, 'base')).resolves.toBeUndefined()
+
+        // The runner may already be executing: the row stays IN_PROGRESS but
+        // leaves the direct-dispatching state, so a restart replays it.
+        expect(await db.getRepository(Job).findOneByOrFail({ resourceId: box.id })).toEqual(
+          expect.objectContaining({
+            status: JobStatus.IN_PROGRESS,
+            startedAt: expect.any(Date),
+            completedAt: null,
+            directDispatching: false,
+          }),
+        )
+        expect(lpush).not.toHaveBeenCalled()
+      },
+    )
   })
 
   it('revokes by box_id without scanning unrelated credentials', async () => {

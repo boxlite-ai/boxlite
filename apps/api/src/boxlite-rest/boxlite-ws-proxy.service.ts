@@ -34,6 +34,7 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
 import { SystemRole } from '../user/enums/system-role.enum'
 import type { ApiKey } from '../api-key/api-key.entity'
 import { BoxService } from '../box/services/box.service'
+import { isBoxCommerciallyAdmitted } from '../box/utils/box-admission.util'
 import { RunnerService } from '../box/services/runner.service'
 import type { Runner } from '../box/entities/runner.entity'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
@@ -466,7 +467,16 @@ export class BoxliteWsProxyService {
         this.boxService.findOneByIdOrName(match.boxId, auth.organization.id),
       )
       if (socket.destroyed) return
-      if (!box) throw new NotFoundException('Box not found')
+      if (!box) throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
+      if (!isBoxCommerciallyAdmitted(box)) {
+        // Every sibling early-return finishes its spans; leaving them open
+        // here would strand the trace with an unended lookup.
+        const error = new Error('box not commercially admitted')
+        lookup.finish('error', error)
+        root.finish('error', error)
+        respondAndClose(socket, 409, { message: 'Box is not commercially admitted', code: 'invalid_state' })
+        return
+      }
       root.setAttributes({ box_id: box.id })
       lookup.setAttributes({ box_id: box.id })
       // A ticket names the box it was issued for, by id; the URL may use a name.

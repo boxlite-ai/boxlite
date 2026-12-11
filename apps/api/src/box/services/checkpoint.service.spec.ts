@@ -49,7 +49,7 @@ describe('CheckpointService cache projection', () => {
         return builder
       }),
     }
-    const cache = { invalidate: jest.fn() }
+    const cache = { invalidateAndWait: jest.fn() }
     const jobs = {
       createJob: jest.fn().mockResolvedValue({ id: 'job-1' }),
       notifyRunner: jest.fn().mockResolvedValue(undefined),
@@ -65,8 +65,8 @@ describe('CheckpointService cache projection', () => {
 
     await service.create('org-1', 'box-1')
 
-    expect(cache.invalidate).toHaveBeenCalledTimes(1)
-    expect(cache.invalidate).toHaveBeenCalledWith({
+    expect(cache.invalidateAndWait).toHaveBeenCalledTimes(1)
+    expect(cache.invalidateAndWait).toHaveBeenCalledWith({
       id: box.id,
       organizationId: box.organizationId,
       name: box.name,
@@ -76,18 +76,19 @@ describe('CheckpointService cache projection', () => {
       pending: true,
       autoResume: box.autoResume,
       autoStop: box.autoStop,
+      creationAdmission: box.creationAdmission,
       updatedAt: expect.any(Date),
     })
     // The snapshot must land before the runner is notified: a notification
     // failure must not leave the committed pending state unwritten.
-    expect(cache.invalidate.mock.invocationCallOrder[0]).toBeLessThan(jobs.notifyRunner.mock.invocationCallOrder[0])
+    expect(cache.invalidateAndWait.mock.invocationCallOrder[0]).toBeLessThan(jobs.notifyRunner.mock.invocationCallOrder[0])
     expect(box.pending).toBe(true)
     // The write-through carries the DB-monotonic stamp returned by the committed
     // update, not a client-side clock.
     const builder = manager.createQueryBuilder.mock.results[0].value
     expect(builder.set).toHaveBeenCalledWith({ pending: true, updatedAt: expect.any(Function) })
     expect(String(builder.set.mock.calls[0][0].updatedAt())).toContain('clock_timestamp()')
-    expect(cache.invalidate.mock.calls[0][0].updatedAt).toEqual(new Date('2026-12-09T00:00:00Z'))
+    expect(cache.invalidateAndWait.mock.calls[0][0].updatedAt).toEqual(new Date('2026-12-09T00:00:00Z'))
   })
 })
 

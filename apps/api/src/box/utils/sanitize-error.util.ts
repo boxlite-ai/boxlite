@@ -26,15 +26,21 @@ function withoutFilestoreMountTarget(errorReason: string): string {
  * the upstream image the tenant asked for instead, and never the proxy's
  * address. Filestore preparation errors likewise keep resolved NFS targets
  * out of the public reason while retaining their stable code and logical IDs.
+ *
+ * `runnerReported` says whose words these are: a runner's own failure report
+ * travels shaped `{ recoverable, errorReason }`, and everything else — the
+ * transport, store, or lookup error the control plane hit while reaching the
+ * runner — is this API's failure, not the box's.
  */
 export function sanitizeBoxError(error: any): BoxFailure {
-  const { recoverable, errorReason, code } = parseBoxError(error)
+  const { recoverable, errorReason, code, runnerReported } = parseBoxError(error)
   // JSON a runner did not write can carry anything as its reason.
   return {
     recoverable,
     errorReason:
       typeof errorReason === 'string' ? withoutFilestoreMountTarget(withoutRegistryProxy(errorReason)) : errorReason,
     code,
+    runnerReported,
   }
 }
 
@@ -52,23 +58,53 @@ export function failureCodeOf(
   )
 }
 
-type BoxFailure = { recoverable: boolean; errorReason: string; code?: string }
+type BoxFailure = { recoverable: boolean; errorReason: string; code?: string; runnerReported: boolean }
 
 function parseBoxError(error: any): BoxFailure {
   if (typeof error === 'string') {
     try {
-      const errObj = JSON.parse(error) as { recoverable: boolean; errorReason: string; code?: unknown }
-      return { recoverable: errObj.recoverable, errorReason: errObj.errorReason, code: reportedCode(errObj.code) }
+      const errObj = JSON.parse(error) as Record<string, unknown> | null
+      // A runner's own report travels shaped `{ recoverable, errorReason }`.
+      // Any other JSON the transport handed over — a gateway's
+      // `{"error":"bad gateway"}` — is this control plane's words, not the
+      // runner's, and keeps the raw body as its reason.
+      if (
+        errObj !== null &&
+        typeof errObj === 'object' &&
+        typeof errObj.recoverable === 'boolean' &&
+        typeof errObj.errorReason === 'string'
+      ) {
+        return {
+          recoverable: errObj.recoverable,
+          errorReason: errObj.errorReason,
+          code: reportedCode(errObj.code),
+          runnerReported: true,
+        }
+      }
     } catch {
-      return { recoverable: false, errorReason: error }
+      // Not JSON: the plain-error path below records the string as sent.
     }
-  } else if (typeof error === 'object' && error !== null && 'recoverable' in error && 'errorReason' in error) {
-    return { recoverable: error.recoverable, errorReason: error.errorReason, code: reportedCode(error.code) }
-  } else if (typeof error === 'object' && error.message) {
+    return { recoverable: false, errorReason: error, runnerReported: false }
+  } else if (
+    error !== null &&
+    typeof error === 'object' &&
+    typeof error.recoverable === 'boolean' &&
+    typeof error.errorReason === 'string'
+  ) {
+    // The in-process shape is the same report without the JSON envelope, so
+    // the marker fields must carry the same types before the words count as
+    // the runner's — a half-written object keeps the plain path below.
+    return {
+      recoverable: error.recoverable,
+      errorReason: error.errorReason,
+      code: reportedCode(error.code),
+      runnerReported: true,
+    }
+  } else if (typeof error === 'object' && error !== null && error.message) {
     return parseBoxError(error.message)
   }
 
-  return { recoverable: false, errorReason: String(error) }
+  return { recoverable: false, errorReason: String(error), runnerReported: false }
 }
 
 function reportedCode(code: unknown): string | undefined {

@@ -6,7 +6,7 @@
 
 import 'reflect-metadata'
 import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
-import { BadRequestException, CallHandler, ExecutionContext, ValidationPipe } from '@nestjs/common'
+import { BadRequestException, CallHandler, ExecutionContext, HttpException, ValidationPipe } from '@nestjs/common'
 import { PIPES_METADATA } from '@nestjs/common/constants'
 import { Reflector } from '@nestjs/core'
 import { ConfigService } from '@nestjs/config'
@@ -14,12 +14,16 @@ import { firstValueFrom, of } from 'rxjs'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { AuditInterceptor } from '../audit/interceptors/audit.interceptor'
+import { BoxConflictError } from '../box/errors/box-conflict.error'
+import { BoxReadinessError } from '../box/errors/box-readiness.error'
+import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { BoxliteBoxController } from './boxlite-box.controller'
 import { Context } from '../common/context/context'
 import { CreateBoxDto } from './dto/create-box.dto'
 import { Box } from '../box/entities/box.entity'
+import { BoxState } from '../box/enums/box-state.enum'
 import { Organization } from '../organization/entities/organization.entity'
 
 describe('BoxliteBoxController existing box lookup', () => {
@@ -395,6 +399,154 @@ describe('BoxliteBoxController creation diagnostics', () => {
       'Box creation failed',
     )
     expect(log.mock.calls[0][0]).not.toHaveProperty('err')
+  })
+})
+
+// Both settled outcomes can be artifacts of the deferred-admission race: the
+// abort of a startup failure, and the admitted guard's 409. When they pair up
+// — whichever settles first — the answer must come from the row's persisted
+// verdict, not from the race's own 409.
+describe('BoxliteBoxController deferred admission race', () => {
+  afterEach(() => jest.restoreAllMocks())
+
+  function makeDeferredHarness({
+    finalize,
+    waitForStarted,
+    persistedRow,
+  }: {
+    finalize: () => Promise<never>
+    waitForStarted: () => Promise<unknown>
+    persistedRow?: { state: BoxState; errorReason?: string }
+  }) {
+    const speculativeWork = {
+      maxCreatedBoxes: Promise.resolve(10),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn().mockResolvedValue(speculativeWork),
+      finalize: jest.fn(finalize),
+      reject: jest.fn().mockResolvedValue(undefined),
+    }
+    const boxService = {
+      create: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING, cpu: 1, memory: 1, disk: 1 }),
+      findOneByIdOrName: jest.fn().mockResolvedValue(persistedRow),
+    }
+    const boxStateWaiter = { waitForStarted: jest.fn(waitForStarted) }
+    const controller = new BoxliteBoxController(
+      boxService as any,
+      boxStateWaiter as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      undefined,
+      speculativeAdmission as any,
+    )
+    jest.spyOn((controller as any).logger, 'error').mockImplementation(() => undefined)
+    const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+    return {
+      boxService,
+      create: () => controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user()),
+    }
+  }
+
+  // The admission rejects on a macrotask, so the abort artifact of the startup
+  // failure always wins the race; the admitted guard's 409 lands second.
+  const deferredConflict = (conflict: BoxConflictError) => (): Promise<never> =>
+    new Promise<never>((_, reject) => setTimeout(() => reject(conflict), 0))
+  const abortFailure = () => {
+    const abort = new Error('Box create aborted')
+    abort.name = 'AbortError'
+    return Promise.reject(abort)
+  }
+
+  it('reports the persisted failure when an abort artifact lands before the admitted guard 409', async () => {
+    const { create, boxService } = makeDeferredHarness({
+      finalize: deferredConflict(new BoxConflictError()),
+      waitForStarted: abortFailure,
+      persistedRow: { state: BoxState.ERROR, errorReason: 'runner exploded during pull' },
+    })
+
+    const error = (await create().catch((failure: unknown) => failure)) as HttpException
+
+    expect(error).toBeInstanceOf(BoxReadinessError)
+    expect(error).not.toBeInstanceOf(BoxConflictError)
+    expect(error.getResponse()).toMatchObject({
+      message: 'Box state transition failed: runner exploded during pull',
+      code: 'internal',
+      boxId: 'box-1',
+    })
+    // The artifact pair pays its one error-path read, cache-off.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+  })
+
+  it('reports the persisted failure when the admitted guard 409 lands beside a committed startup', async () => {
+    const { create, boxService } = makeDeferredHarness({
+      finalize: deferredConflict(new BoxConflictError()),
+      waitForStarted: () => Promise.resolve({ id: 'box-1', state: BoxState.STARTED }),
+      persistedRow: { state: BoxState.ERROR, errorReason: 'runner exploded after commit' },
+    })
+
+    const error = (await create().catch((failure: unknown) => failure)) as HttpException
+
+    expect(error).toBeInstanceOf(BoxReadinessError)
+    expect(error).not.toBeInstanceOf(BoxConflictError)
+    expect(error.getResponse()).toMatchObject({
+      message: 'Box state transition failed: runner exploded after commit',
+      code: 'internal',
+      boxId: 'box-1',
+    })
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+  })
+
+  // The abort artifact reads the row once for the persisted verdict; when the
+  // row carries none but the admission settled the admitted guard's 409, the
+  // 409 itself is the honest fallback — the AbortError would surface as a 500.
+  it('keeps the admitted guard 409 as the fallback when the row carries no verdict', async () => {
+    const { create, boxService } = makeDeferredHarness({
+      finalize: deferredConflict(new BoxConflictError()),
+      waitForStarted: abortFailure,
+      persistedRow: { state: BoxState.STARTING },
+    })
+
+    const error = (await create().catch((failure: unknown) => failure)) as HttpException
+
+    expect(error).toBeInstanceOf(BoxConflictError)
+    expect(error).not.toBeInstanceOf(BoxReadinessError)
+    // The one error-path read answered with a live row, so the admission's
+    // own artifact is what the caller sees.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+  })
+
+  // The diagnostic read shares the wait lane this request already found
+  // hanging; a read that never settles must not hold the response past the
+  // failure it explains — the deadline settles the fallback instead.
+  it('settles on the fallback when the persisted-failure read never answers', async () => {
+    jest.useFakeTimers()
+    try {
+      const abort = new Error('Box create aborted')
+      abort.name = 'AbortError'
+      const { create, boxService } = makeDeferredHarness({
+        finalize: () => Promise.reject(abort),
+        waitForStarted: () => new Promise(() => undefined),
+        persistedRow: { state: BoxState.STARTING },
+      })
+      boxService.findOneByIdOrName.mockImplementation(() => new Promise(() => undefined))
+
+      const pending = create().catch((failure: unknown) => failure)
+      await jest.advanceTimersByTimeAsync(0) // the admission settles; the race reports its artifact
+      await jest.advanceTimersByTimeAsync(2_000) // the diagnostic read's deadline passes
+
+      const error = (await pending) as Error
+      // The fallback is the admission artifact that won the race, not a hang
+      // and not a substituted error.
+      expect(error.name).toBe('AbortError')
+      expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 })
 

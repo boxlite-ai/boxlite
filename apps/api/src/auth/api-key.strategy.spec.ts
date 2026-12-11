@@ -20,7 +20,11 @@ import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { ApiKeyStrategy } from './api-key.strategy'
 import { CombinedAuthGuard } from './combined-auth.guard'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
-import { generateApiKeyHash } from '../common/utils/api-key'
+import {
+  apiKeyUserChangedCacheKey,
+  generateApiKeyHash,
+  SET_API_KEY_USER_IF_NOT_USER_CHANGED,
+} from '../common/utils/api-key'
 
 const jwtToken = 'eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJib3hsaXRlIn0.signature'
 
@@ -28,6 +32,7 @@ function createStrategy() {
   const redis = {
     get: jest.fn().mockResolvedValue(null),
     setex: jest.fn(),
+    eval: jest.fn().mockResolvedValue(1),
   }
   const apiKeyService = {
     getApiKeyByValue: jest.fn().mockRejectedValue(new NotFoundException('API key not found')),
@@ -67,12 +72,15 @@ describe('ApiKeyStrategy', () => {
     jest.mocked(recordApiModuleCacheAccess).mockClear()
   })
 
-  it('translates historical cached grants without separating the revocation cache', async () => {
+  it('serves a bare historical grant under the v2 key and ignores entries left by the pre-v2 name', async () => {
     const { strategy, mocks } = createStrategy()
-    const key = `api-key:validation:${generateApiKeyHash('cached-key')}`
+    const keyHash = generateApiKeyHash('cached-key')
+    // Entries written before the wrapped format keep the bare key shape, and
+    // reads consult the v2 name only: the pre-v2 key name is written for the
+    // previous release's replicas and never read here.
     const cache = new Map([
       [
-        key,
+        `api-key:validation:v2:${keyHash}`,
         JSON.stringify({
           userId: 'owner',
           organizationId: 'org-1',
@@ -80,6 +88,7 @@ describe('ApiKeyStrategy', () => {
           permissions: ['read:tenant', 'write:tenant', 'write:boxes', 'read:runners', 'write:regions'],
         }),
       ],
+      [`api-key:validation:${keyHash}`, JSON.stringify({ userId: 'owner', organizationId: 'org-1', name: 'key' })],
     ])
     mocks.redis.get.mockImplementation(async (name: string) => cache.get(name) ?? null)
     mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
@@ -87,10 +96,29 @@ describe('ApiKeyStrategy', () => {
     expect(principal).toMatchObject({ apiKey: { permissions: ['read:members', 'write:members', 'write:boxes'] } })
     expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
 
-    // The unchanged invalidation key is also used by old API and identity-link instances.
-    cache.delete(key)
-    await expect(strategy.validate('cached-key')).resolves.toBeNull()
-    expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('cached-key')
+    const fresh = createStrategy()
+    fresh.mocks.redis.get.mockImplementation(async (name: string) => cache.get(name) ?? null)
+    fresh.mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      userId: 'owner',
+      organizationId: 'org-1',
+      name: 'key',
+      permissions: [],
+    })
+    fresh.mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+    cache.delete(`api-key:validation:v2:${keyHash}`)
+    await expect(fresh.strategy.validate('cached-key')).resolves.toMatchObject({ userId: 'owner' })
+    expect(fresh.mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('cached-key')
+
+    // The refill targets the versioned key and doubles into the previous
+    // release's flat name with the same TTL: the flat key-only payload is
+    // what replicas on the pre-v2 shape can read. The user fill runs after
+    // the key-only one, so its arguments carry the wrapped shape.
+    const fillCalls = fresh.mocks.redis.eval.mock.calls
+    const call = fillCalls[fillCalls.length - 1]
+    expect(call[2]).toBe(`api-key:validation:v2:${keyHash}`)
+    expect(call[6]).toBe(`api-key:validation:${keyHash}`)
+    expect(JSON.parse(call[7] as string)).toMatchObject({ apiKey: { userId: 'owner' }, user: { userId: 'owner' } })
+    expect(JSON.parse(call[9] as string)).toMatchObject({ userId: 'owner' })
   })
 
   it('caches runner authentication before the user API-key lookup', async () => {
@@ -222,7 +250,7 @@ describe('ApiKeyStrategy', () => {
 
   it('rejects a cached key that expired since it was cached', async () => {
     const { strategy, mocks } = createStrategy()
-    const key = `api-key:validation:${generateApiKeyHash('stale-key')}`
+    const key = `api-key:validation:v2:${generateApiKeyHash('stale-key')}`
     mocks.redis.get.mockImplementation(async (name: string) =>
       name === key
         ? JSON.stringify({
@@ -368,5 +396,214 @@ describe('ApiKeyStrategy', () => {
     await expect(strategy.validate('not-the-billing-secret')).resolves.toBeNull()
 
     expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('not-the-billing-secret')
+  })
+
+  it('serves the full principal from local and shared caches without API-key or User loaders', async () => {
+    const { strategy, mocks } = createStrategy()
+    const keyHash = generateApiKeyHash('principal-key')
+    const cached = JSON.stringify({
+      apiKey: {
+        userId: 'owner',
+        organizationId: 'org-1',
+        name: 'key',
+        permissions: ['write:boxes'],
+        expiresAt: null,
+      },
+      user: { userId: 'owner', role: 'user', email: 'owner@example.com' },
+    })
+    mocks.redis.get.mockImplementation(async (key: string) =>
+      key === `api-key:validation:v2:${keyHash}` ? cached : null,
+    )
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      await expect(strategy.validate('principal-key')).resolves.toMatchObject({
+        userId: 'owner',
+        organizationId: 'org-1',
+      })
+      await strategy.validate('principal-key')
+      expect(mocks.redis.get).toHaveBeenCalledTimes(1)
+
+      now.mockReturnValue(61_000)
+      await strategy.validate('principal-key')
+      expect(mocks.redis.get).toHaveBeenCalledTimes(2)
+      expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+      expect(mocks.userService.findOne).not.toHaveBeenCalled()
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('promotes a Redis validation hit to the local principal cache only for the entry’s own TTL', async () => {
+    const { strategy, mocks } = createStrategy()
+    const keyHash = generateApiKeyHash('rollout-key')
+    const cached = JSON.stringify({
+      apiKey: {
+        userId: 'owner',
+        organizationId: 'org-1',
+        name: 'key',
+        permissions: ['write:boxes'],
+        expiresAt: null,
+      },
+      user: { userId: 'owner', role: 'user', email: 'owner@example.com' },
+    })
+    mocks.configService.get.mockImplementation((key: string) =>
+      key === 'apiKey.validationCacheTtlSeconds' ? 10 : undefined,
+    )
+    mocks.redis.get.mockImplementation(async (key: string) =>
+      key === `api-key:validation:v2:${keyHash}` ? cached : null,
+    )
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      await expect(strategy.validate('rollout-key')).resolves.toMatchObject({ userId: 'owner' })
+
+      // Just inside the shared entry's 10-second TTL the local promotion still
+      // answers, and one Redis read served both requests.
+      now.mockReturnValue(10_999)
+      await strategy.validate('rollout-key')
+      expect(mocks.redis.get).toHaveBeenCalledTimes(1)
+
+      // At the entry's own TTL the local promotion expires: the rollout's
+      // short validation TTL must not be outlived by a 60-second local layer.
+      now.mockReturnValue(11_000)
+      await strategy.validate('rollout-key')
+      expect(mocks.redis.get).toHaveBeenCalledTimes(2)
+      expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('skips the user-cache fill while a user-change tombstone stands and fills once it lapses', async () => {
+    const { strategy, mocks } = createStrategy()
+    const values = new Map<string, string>()
+    mocks.redis.eval.mockImplementation(
+      async (script: string, numKeys: number, firstKey: string, secondKey: string, ...args: string[]) => {
+        if (script !== SET_API_KEY_USER_IF_NOT_USER_CHANGED) return 1
+        expect(numKeys).toBe(2)
+        expect(firstKey).toBe('api-key:user:owner')
+        expect(secondKey).toBe(apiKeyUserChangedCacheKey('owner'))
+        if (values.has(secondKey)) return 0
+        values.set(firstKey, args[1] as string)
+        return 1
+      },
+    )
+    mocks.redis.get.mockImplementation(async (name: string) => values.get(name) ?? null)
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+    values.set(apiKeyUserChangedCacheKey('owner'), '1')
+
+    // The tombstone rejects the fill, so the request keeps its fresh database
+    // answer uncached and the next lookup reads the user again.
+    await expect(strategy.findUser('owner')).resolves.toMatchObject({ role: 'user' })
+    expect(values.has('api-key:user:owner')).toBe(false)
+    await strategy.findUser('owner')
+    expect(mocks.userService.findOne).toHaveBeenCalledTimes(2)
+
+    values.delete(apiKeyUserChangedCacheKey('owner'))
+    await strategy.findUser('owner')
+    expect(values.get('api-key:user:owner')).toContain('"role":"user"')
+    await strategy.findUser('owner')
+    expect(mocks.userService.findOne).toHaveBeenCalledTimes(3)
+  })
+
+  it('caps the shared validation TTL at the API key expiry', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.configService.get.mockImplementation((key: string) =>
+      key === 'apiKey.validationCacheTtlSeconds' ? 10_800 : undefined,
+    )
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'owner',
+      name: 'user-key',
+      expiresAt: new Date(Date.now() + 60_000),
+    })
+
+    await strategy.findApiKey('user-key')
+
+    const ttlMs = mocks.redis.eval.mock.calls[0][8] as number
+    expect(ttlMs).toBeGreaterThan(50_000)
+    expect(ttlMs).toBeLessThanOrEqual(55_000)
+  })
+
+  it('does not fill validation cache for a deleted organization', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.redis.eval.mockResolvedValue(0)
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'deleted-org',
+      userId: 'owner',
+      name: 'user-key',
+      expiresAt: null,
+    })
+
+    await expect(strategy.findApiKey('user-key')).rejects.toThrow('no longer active')
+  })
+
+  it('guards the cache fill with the revocation, user-change, and legacy keys', async () => {
+    const { strategy, mocks } = createStrategy()
+    const keyHash = generateApiKeyHash('user-key')
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'owner',
+      name: 'user-key',
+      expiresAt: null,
+    })
+
+    await strategy.findApiKey('user-key')
+
+    const call = mocks.redis.eval.mock.calls[0]
+    const [
+      ,
+      keyCount,
+      validationKey,
+      orgBlockedKey,
+      revokedKey,
+      userChangedKey,
+      legacyKey,
+      payload,
+      ttlMs,
+      legacyPayload,
+    ] = call
+    expect(keyCount).toBe(5)
+    expect(validationKey).toBe(`api-key:validation:v2:${keyHash}`)
+    expect(orgBlockedKey).toBe('api-key:org-blocked:org-1')
+    expect(revokedKey).toBe(`api-key:revoked:${keyHash}`)
+    expect(userChangedKey).toBe('api-key:user-changed:owner')
+    expect(legacyKey).toBe(`api-key:validation:${keyHash}`)
+    // A key-only fill writes the same flat payload under both names.
+    expect(payload).toBe(
+      JSON.stringify({ organizationId: 'org-1', userId: 'owner', name: 'user-key', expiresAt: null }),
+    )
+    expect(legacyPayload).toBe(payload)
+    expect(ttlMs).toBeGreaterThan(0)
+  })
+
+  it('skips the refill while a user-change tombstone stands and keeps the request authenticated', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.redis.eval.mockResolvedValue(2)
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'owner',
+      name: 'user-key',
+      expiresAt: null,
+    })
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+
+    // The fill guard skipped the write, but the fresh database read above
+    // already answered the request.
+    await expect(strategy.validate('user-key')).resolves.toMatchObject({ userId: 'owner', role: 'user' })
+
+    // Nothing landed in the local principal layer, so the next request takes
+    // the database path again instead of serving a skipped fill locally.
+    await strategy.validate('user-key')
+    expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledTimes(2)
+    expect(mocks.userService.findOne).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a database-validated key available when the Redis cache fill fails', async () => {
+    const { strategy, mocks } = createStrategy()
+    const apiKey = { organizationId: 'org-1', userId: 'owner', name: 'user-key', expiresAt: null }
+    mocks.redis.eval.mockRejectedValue(new Error('Redis unavailable'))
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue(apiKey)
+
+    await expect(strategy.findApiKey('user-key')).resolves.toBe(apiKey)
   })
 })

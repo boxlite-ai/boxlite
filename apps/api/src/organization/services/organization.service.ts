@@ -56,7 +56,10 @@ import {
   canonicalOrganizationId,
   invalidateMembershipAccessCache,
   invalidateOrganizationAccessCache,
+  OrganizationAccessCache,
 } from './organization-access-cache.service'
+import { ApiKey } from '../../api-key/api-key.entity'
+import { apiKeyOrganizationBlockedCacheKey, apiKeyValidationCacheKey, apiKeyValidationCacheKeyLegacy } from '../../common/utils/api-key'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 
@@ -71,6 +74,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   private defaultBoxLimitedNetworkEgress: boolean
   private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 60_000)
   private readonly nestedVirtualizationSingleflight = new Singleflight()
+  private organizationAccessCache?: OrganizationAccessCache
 
   constructor(
     @InjectRepository(Organization)
@@ -122,7 +126,11 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     })
   }
 
-  async findOne(organizationId: string): Promise<Organization | null> {
+  async findOne(organizationId: string, useAccessCache = false): Promise<Organization | null> {
+    if (useAccessCache) {
+      this.organizationAccessCache ??= new OrganizationAccessCache(this.redis)
+      return this.organizationAccessCache.getOrganization(organizationId, () => this.findOne(organizationId))
+    }
     return this.organizationRepository.findOne({
       where: { id: organizationId },
     })
@@ -275,8 +283,34 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
 
-    await this.removeWithEntityManager(this.organizationRepository.manager, organization)
-    await invalidateOrganizationAccessCache(this.redis, organizationId)
+    const keyHashes = await this.removeWithEntityManager(this.organizationRepository.manager, organization)
+    // `organization.id` is the canonical database id; invalidation keys are
+    // read back under that form, so a mixed-case or braced request argument
+    // must not leak into the block marker.
+    await invalidateOrganizationAccessCache(this.redis, organization.id)
+    await this.invalidateDeletedOrganizationApiKeys(organization.id, keyHashes)
+  }
+
+  private async invalidateDeletedOrganizationApiKeys(organizationId: string, keyHashes: string[]): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.redis.set(apiKeyOrganizationBlockedCacheKey(organizationId), '1', 'PX', 7 * 24 * 60 * 60 * 1000)
+        if (keyHashes.length)
+          await this.redis.del(
+            ...keyHashes.flatMap((keyHash) => [
+              apiKeyValidationCacheKey(keyHash),
+              apiKeyValidationCacheKeyLegacy(keyHash),
+            ]),
+          )
+        return
+      } catch (error) {
+        if (attempt === 2) {
+          this.logger.error(`Failed to invalidate deleted organization API keys for ${organizationId}: ${error}`)
+          return
+        }
+        await setTimeout(100 * 2 ** attempt)
+      }
+    }
   }
 
   async updateName(organizationId: string, name: string): Promise<Organization> {
@@ -555,8 +589,8 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     entityManager: EntityManager,
     organization: Organization,
     force = false,
-  ): Promise<void> {
-    await entityManager.transaction(async (manager) => {
+  ): Promise<string[]> {
+    return entityManager.transaction(async (manager) => {
       // Claims lock this same row, so no new name can arrive between domain
       // cleanup and organization removal. A failed removal restores both.
       const current = await manager.findOne(Organization, {
@@ -583,7 +617,11 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
         [organization.id],
       )
       await manager.delete(Domain, { organizationId: organization.id })
+      const apiKeys = await manager.find(ApiKey, { where: { organizationId: organization.id } })
+      const keyHashes = apiKeys.map((apiKey) => apiKey.keyHash)
+      await manager.remove(apiKeys)
       await manager.remove(current)
+      return keyHashes
     })
   }
 
@@ -752,8 +790,11 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     })
 
     if (membersCount <= 1) {
-      await this.removeWithEntityManager(payload.entityManager, organization, true)
-      payload.afterCommit(() => invalidateOrganizationAccessCache(this.redis, organization.id))
+      const keyHashes = await this.removeWithEntityManager(payload.entityManager, organization, true)
+      payload.afterCommit(async () => {
+        await invalidateOrganizationAccessCache(this.redis, organization.id)
+        await this.invalidateDeletedOrganizationApiKeys(organization.id, keyHashes)
+      })
       return
     }
 

@@ -29,6 +29,7 @@ async function classify(eventName: string, payload: object, lookup?: (request: a
   assert.equal(classifier.outputs['is-release'].value, `\${{ steps.${step.id}.outputs.result }}`)
   assert.equal(step.with['result-encoding'], 'string')
   return runInNewContext(`(async () => { ${step.with.script} })()`, {
+    core: { setOutput() {} },
     context: { eventName, payload, repo: { owner: 'example', repo: 'boxlite' } },
     github: { rest: { pulls: { get: lookup } } },
   }, { timeout: 1000 })

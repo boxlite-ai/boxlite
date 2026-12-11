@@ -9,6 +9,7 @@ import { SystemRole } from '../../user/enums/system-role.enum'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationAccessGuard } from '../guards/organization-access.guard'
 import { OrganizationService } from './organization.service'
+import { organizationAccessLocalCache } from './organization-access-cache.service'
 
 const organization = (overrides: Partial<Organization> = {}): Organization =>
   Object.assign(new Organization(), {
@@ -29,7 +30,12 @@ const makeService = (found: Organization | null) => {
     update: jest.fn().mockResolvedValue({ affected: 1 }),
   }
   const configService = { getOrThrow: jest.fn().mockReturnValue(false), get: jest.fn() }
-  const redis = { eval: jest.fn().mockResolvedValue(1) }
+  const redis = {
+    eval: jest.fn().mockResolvedValue(1),
+    get: jest.fn().mockResolvedValue(null),
+    set: jest.fn().mockResolvedValue('OK'),
+    del: jest.fn().mockResolvedValue(1),
+  }
 
   const service = new OrganizationService(
     organizationRepository as any,
@@ -103,6 +109,29 @@ describe('OrganizationService nested virtualization cache', () => {
   })
 })
 
+describe('OrganizationService dispatch metadata cache', () => {
+  it('reuses the shared access cache for explicit cached reads', async () => {
+    const { service, organizationRepository, redis } = makeService(organization())
+
+    await service.findOne('org-1', true)
+    redis.get.mockImplementation(async (key: string) =>
+      key === 'organization:org-1' ? JSON.stringify(organization()) : null,
+    )
+    await service.findOne('org-1', true)
+
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps ordinary reads uncached', async () => {
+    const { service, organizationRepository } = makeService(organization())
+
+    await service.findOne('org-1')
+    await service.findOne('org-1')
+
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('OrganizationService.unsuspend', () => {
   it('unsuspends unconditionally when no ifReason is given', async () => {
     const { service, organizationRepository } = makeService(
@@ -160,7 +189,7 @@ describe('OrganizationService.unsuspend', () => {
       const { service, redis } = makeService(organization())
       jest.spyOn(service as unknown as { removeWithEntityManager: () => Promise<void> }, 'removeWithEntityManager')
       const removal = (service as unknown as { removeWithEntityManager: jest.Mock }).removeWithEntityManager
-      removal.mockResolvedValue(undefined)
+      removal.mockResolvedValue([])
 
       await service.delete('org-1')
 
@@ -321,6 +350,10 @@ describe('OrganizationService.handleUserEmailVerifiedEvent', () => {
 })
 
 describe('OrganizationService.assertOrganizationIsNotSuspended', () => {
+  beforeEach(() => {
+    organizationAccessLocalCache.clear()
+  })
+
   it('does not throw for an active organization', () => {
     const { service } = makeService(organization())
 

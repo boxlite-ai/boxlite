@@ -50,6 +50,10 @@ export class ImagePullFailureService {
    * recording that a box failed, and that has to land even when the catalog
    * cannot be read.
    */
+  isImageRelatedFailure(box: PulledBox, reason: string): boolean {
+    return Boolean(pullFailureOf(reason) && box.image && boxImageIsOrgOwned(box))
+  }
+
   async reasonFor(box: PulledBox, reason: string): Promise<string> {
     const failure = pullFailureOf(reason)
     if (!failure || !box.image || !boxImageIsOrgOwned(box)) {

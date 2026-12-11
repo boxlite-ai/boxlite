@@ -16,6 +16,8 @@ import { isUUID } from 'class-validator'
 import { Box } from '../entities/box.entity'
 import { memoryMibOf } from '../utils/memory-allocation'
 import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
+import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
+import { noEffect } from '../../common/replay-no-effect'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Checkpoint, CheckpointEnvironment, CheckpointKind } from '../entities/checkpoint.entity'
 import { Runner } from '../entities/runner.entity'
@@ -88,6 +90,17 @@ export class CheckpointService {
             lock: { mode: 'pessimistic_write' },
           }))
         if (!box) throw new NotFoundException('Source box not found')
+        // A Box that has not cleared commercial admission is invisible to its
+        // tenant everywhere else; checkpointing it would leak its contents.
+        // Refused before any effect, so a keyed request may retry it.
+        if (!isBoxCommerciallyAdmitted(box)) {
+          throw noEffect(
+            new ConflictException({
+              message: 'Source box is not commercially admitted',
+              code: 'not_admitted',
+            }),
+          )
+        }
         billingAdmission.assertAllowed(box.organizationId)
         // The parent lock also serializes first use, when no coordination row exists yet.
         const checkpointState =
@@ -190,7 +203,7 @@ export class CheckpointService {
         // complete before notifyRunner settles, and a notification failure
         // must not leave the committed pending:true projection unwritten.
         sourceBox.pending = true
-        await this.cache.invalidate({
+        await this.cache.invalidateAndWait({
           id: sourceBox.id,
           organizationId: sourceBox.organizationId,
           name: sourceBox.name,
@@ -200,6 +213,7 @@ export class CheckpointService {
           pending: true,
           autoResume: sourceBox.autoResume,
           autoStop: sourceBox.autoStop,
+          creationAdmission: sourceBox.creationAdmission,
           // The DB-monotonic stamp returned by the committed update: the
           // snapshot guard orders write-throughs by it.
           updatedAt: sourceBox.updatedAt,

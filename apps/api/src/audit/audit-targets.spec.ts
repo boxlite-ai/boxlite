@@ -15,13 +15,20 @@ import { BoxUsageService } from '../usage/services/box-usage.service'
 import { Box } from '../box/entities/box.entity'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 
 describe('audit targets at HTTP boundaries', () => {
   let app: INestApplication
   let base: string
   let box: Box
   let audit: { createLog: jest.Mock; updateLog: jest.Mock }
-  let boxes: Record<string, jest.Mock>
+  let boxes: {
+    create: jest.Mock
+    findOneByIdOrName: jest.Mock
+    start: jest.Mock
+    toBoxDto: jest.Mock
+    assertCommerciallyAdmitted: BoxService['assertCommerciallyAdmitted']
+  }
   let waitForStarted: jest.Mock
   let createFromCheckpoint: jest.Mock
 
@@ -35,6 +42,7 @@ describe('audit targets at HTTP boundaries', () => {
       findOneByIdOrName: jest.fn().mockResolvedValue(box),
       start: jest.fn().mockResolvedValue(box),
       toBoxDto: jest.fn().mockResolvedValue(box),
+      assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
     }
     waitForStarted = jest
       .fn()
@@ -235,6 +243,21 @@ describe('audit targets at HTTP boundaries', () => {
     expect(res.status).toBe(400)
     expect(waitForStarted).not.toHaveBeenCalled()
     expect(audit.updateLog).toHaveBeenCalledWith('audit', expect.objectContaining({ targetId: box.id }), 5000)
+  })
+
+  it('keeps the resolved ID when admission refuses an in-progress start', async () => {
+    box.state = BoxState.STARTING
+    box.desiredState = BoxDesiredState.STARTED
+    box.creationAdmission = BoxCreationAdmission.PENDING
+    const res = await fetch(base + '/v1/boxes/friendly-name/start', { method: 'POST' })
+    expect(res.status).toBe(409)
+    expect(waitForStarted).not.toHaveBeenCalled()
+    expect(boxes.start).not.toHaveBeenCalled()
+    expect(audit.updateLog).toHaveBeenCalledWith(
+      'audit',
+      expect.objectContaining({ statusCode: 409, targetId: box.id, errorMessage: 'Box is not commercially admitted' }),
+      5000,
+    )
   })
 
   it('does not invent a resolved ID when the authorized lookup fails', async () => {

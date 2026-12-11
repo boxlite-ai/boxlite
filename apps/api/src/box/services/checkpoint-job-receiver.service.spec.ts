@@ -43,7 +43,7 @@ function makeHarness() {
       return builder
     }),
   }
-  const cache = { invalidate: jest.fn().mockResolvedValue(undefined) }
+  const cache = { invalidateAndWait: jest.fn().mockResolvedValue(undefined) }
   const redis = { lpush: jest.fn().mockResolvedValue(1) }
   const service = new CheckpointJobReceiver(
     { transaction: async (callback: (manager: never) => Promise<unknown>) => callback(manager as never) } as any,
@@ -112,8 +112,8 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     const builder = manager.createQueryBuilder.mock.results[0].value
     expect(builder.set).toHaveBeenCalledWith({ pending: false, updatedAt: expect.any(Function) })
     expect(builder.where).toHaveBeenCalledWith('id = :id', { id: source.id })
-    expect(cache.invalidate).toHaveBeenCalledTimes(1)
-    expect(cache.invalidate).toHaveBeenCalledWith({
+    expect(cache.invalidateAndWait).toHaveBeenCalledTimes(1)
+    expect(cache.invalidateAndWait).toHaveBeenCalledWith({
       id: source.id,
       organizationId: source.organizationId,
       name: source.name,
@@ -123,11 +123,12 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
       pending: false,
       autoResume: source.autoResume,
       autoStop: source.autoStop,
+      creationAdmission: source.creationAdmission,
       updatedAt: new Date('2026-12-09T00:00:00Z'),
     })
     // The projection must land before the runner notification: the LPUSH await
     // is the window where a concurrent STOP write-through would land.
-    expect(cache.invalidate.mock.invocationCallOrder[0]).toBeLessThan(redis.lpush.mock.invocationCallOrder[0])
+    expect(cache.invalidateAndWait.mock.invocationCallOrder[0]).toBeLessThan(redis.lpush.mock.invocationCallOrder[0])
   })
 
   it('skips the box snapshot when the box row was not modified', async () => {
@@ -147,7 +148,7 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     // Production writes the box through createQueryBuilder now; the stale
     // manager.update assertion would pass vacuously.
     expect(manager.createQueryBuilder).not.toHaveBeenCalled()
-    expect(cache.invalidate).not.toHaveBeenCalled()
+    expect(cache.invalidateAndWait).not.toHaveBeenCalled()
   })
 
   it('skips the box snapshot when the source box is missing', async () => {
@@ -163,7 +164,7 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
 
     await service.handleJobCompletion(job)
 
-    expect(cache.invalidate).not.toHaveBeenCalled()
+    expect(cache.invalidateAndWait).not.toHaveBeenCalled()
   })
 })
 

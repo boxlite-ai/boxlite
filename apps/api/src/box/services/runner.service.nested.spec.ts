@@ -21,6 +21,7 @@ describe('Runner nesting reports', () => {
       expect.objectContaining({
         nestedVirtualizationEnabled: value === true,
       }),
+      expect.anything(),
     )
   })
 

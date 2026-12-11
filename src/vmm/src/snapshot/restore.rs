@@ -15,8 +15,9 @@ use crate::{
     Error, RestoreConfig, Result, Vm,
     cpu_features::X86MemoryCaps,
     devices::{
-        add_restorable_devices,
+        add_restorable_devices, add_slot_device,
         console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
+        virtio_console,
     },
     memory::{GuestRam, X86_LAYOUT},
 };
@@ -121,13 +122,28 @@ where
     if let Some((config, console)) = devices {
         let (writer, worker) =
             ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;
+        // The chipset matches device snapshots by name, so the saved device list
+        // decides which optional devices the restored chipset gets.
+        let snapshot_has_console = machine
+            .devices
+            .iter()
+            .any(|device| device.name == virtio_console::NAME);
         Vm::with_restored_ram_with_devices(
             ram,
             machine,
             create,
             Some(worker),
             |chipset, mut ctx, _| {
-                add_restorable_devices(chipset, &mut ctx, &config.disks, writer)?;
+                let (mut slots, mut used) =
+                    add_restorable_devices(chipset, &mut ctx, &config.disks, writer.clone())?;
+                if snapshot_has_console {
+                    // The slot `add_all` gives the port when the source held no
+                    // filesystem, vsock or network device: those reject pause, so
+                    // no snapshot carries one beside a console port.
+                    add_slot_device(&mut slots, &mut used, |slot| {
+                        virtio_console::add(chipset, &ctx, slot, writer)
+                    })?;
+                }
                 Ok(())
             },
         )

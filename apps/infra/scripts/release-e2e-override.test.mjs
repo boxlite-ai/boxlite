@@ -75,7 +75,7 @@ test('the review authorizes only the candidate, run and immutable failure artifa
   writeFileSync(join(cwd, 'release-candidate.json'), JSON.stringify(pins))
   writeFileSync(join(cwd, 'tested-clients.json'), JSON.stringify(clients))
   const env = { ...process.env, TAG: tag, SHA: sha, CANDIDATE: '12', DIGEST: digest, PINS: JSON.stringify(pins),
-    EVIDENCE_ID: '55', GITHUB_RUN_ID: '83', DEPLOYMENT_ATTEMPT: '2' }
+    EVIDENCE_ID: '55', GITHUB_RUN_ID: '83', DEPLOYMENT_ATTEMPT: '1', E2E_ATTEMPT: '2' }
   const writer = e2e.jobs.e2e.steps.find(step => step.name === 'Record the deployed pins and tested client hashes')
   execFileSync('bash', ['-eu', '-c', writer.run], { cwd, env: { ...env, GITHUB_RUN_ATTEMPT: '2', RELEASE_TAG: tag, RELEASE_ASSET_DIR: cwd, DECISION: 'failed' } })
   const evidence = JSON.parse(readFileSync(join(cwd, 'acceptance.json'), 'utf8'))
@@ -86,13 +86,13 @@ test('the review authorizes only the candidate, run and immutable failure artifa
   const reviewers = [{ type: 'User', reviewer: { node_id: 'U1' } }]
   const approve = (data, reviews, binding, current = env) =>
     approveFailedTests(data, { environment: 'E', reviewers, reviews }, current, binding)
-  const first = { ...env, DEPLOYMENT_ATTEMPT: '1', GITHUB_RUN_ATTEMPT: '1', EVIDENCE_ID: '54' }
+  const first = { ...env, E2E_ATTEMPT: '1', GITHUB_RUN_ATTEMPT: '1', EVIDENCE_ID: '54' }
   const one = { environment: 'E', subject: subject(first), reviewIds: [] }
   assert.equal(approve({ ...evidence, attempt: 1 }, [prior], one, first).approval.review_id, 'A')
   const two = { environment: 'E', subject: subject(env), reviewIds: ['A'] }
   assert.throws(() => approve(evidence, [prior], two), /exactly one/)
   assert.throws(() => approve(evidence, [prior, review], one), /another request/)
-  assert.throws(() => subject({ ...env, GITHUB_RUN_ATTEMPT: '3' }), /Re-run all/)
+  assert.throws(() => subject({ ...env, GITHUB_RUN_ATTEMPT: '3' }), /current attempt/)
   assert.deepEqual(approve(evidence, [prior, review], two), { ...evidence, status: 'waived', approval: {
     reviewer: 'reviewer', reason: 'incident #123', evidence_id: '55', review_id: 'B',
   } })
@@ -173,23 +173,26 @@ test('only release test steps tolerate failure and the protected review gates bo
   assert.deepEqual(jobs['e2e-override'].permissions, { contents: 'read', actions: 'read', deployments: 'read' })
   assert.equal(jobs['e2e-override'].steps.find(step => step.uses?.startsWith('actions/download-artifact')).with['artifact-ids'], '${{ needs.dev.outputs.failure_evidence_id }}')
   const needs = {
-    resolve: { outputs: { mode: 'release' } }, dev: { result: 'success', outputs: { e2e_result: 'failure', failure_evidence_id: '55', deployment_attempt: '2', accepted_attempt: '' } },
+    resolve: { outputs: { mode: 'release' } }, dev: { result: 'success', outputs: { e2e_result: 'failure', failure_evidence_id: '55', deployment_attempt: '1', e2e_attempt: '2', accepted_attempt: '' } },
     'request-e2e-override': { result: 'success' }, 'e2e-override': { result: 'skipped', outputs: { attempt: '' } },
     distribution: { result: 'success' }, 'build-go': { result: 'success' }, 'build-go-other': { result: 'success' }, 'accepted-candidate': { result: 'skipped' },
   }
   function selected(id, cancelled = false) {
     const condition = jobs[id].if.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")
-    return Boolean(new Function('needs', 'github', 'cancelled', 'return (' + condition + ')')(needs, { ref: 'refs/heads/main' }, () => cancelled))
+    return Boolean(new Function('needs', 'github', 'cancelled', 'return (' + condition + ')')(needs, { ref: 'refs/heads/main', run_attempt: '2' }, () => cancelled))
   }
   function downstream() { return ['prod', 'attach'].map(id => selected(id)) }
   assert.equal(selected('request-e2e-override'), true)
   assert.equal(selected('request-e2e-override', true), false)
-  for (const key of ['failure_evidence_id', 'deployment_attempt']) {
+  for (const key of ['failure_evidence_id', 'e2e_attempt']) {
     const value = needs.dev.outputs[key]
     needs.dev.outputs[key] = ''
     assert.equal(selected('request-e2e-override'), false)
     needs.dev.outputs[key] = value
   }
+  needs.dev.outputs.e2e_attempt = '1'
+  assert.equal(selected('request-e2e-override'), false)
+  needs.dev.outputs.e2e_attempt = '2'
   needs.resolve.outputs.mode = 'component'
   assert.equal(selected('request-e2e-override'), false)
   needs.resolve.outputs.mode = 'release'

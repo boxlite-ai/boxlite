@@ -172,11 +172,32 @@ floor × maximum instance count, plus the worker, which is always forced to `DB_
 `DB_POOL_IDLE_TIMEOUT_MS` defaults to 30 seconds and bounds how long an idle connection above
 the floor is retained.
 
-For example, run this from `apps/infra` to store a warm floor of 20 for prod. The API reads the
-value on its next deployment.
+`DB_POOL_AGGRESSIVE_WARMUP_ENABLED` goes further: the API holds every connection up to `DB_POOL_MAX`
+for the life of the process, not only the floor, so the idle timeout no longer applies. The deploy
+decides the default from the stage name, because every deployed stage reports `ENVIRONMENT=production`:
+`stage` and `prod` get `true`, every other stage gets `false`, and an explicit value in the stage store
+wins; a blank one counts as unset. Size `DB_POOL_MAX` first: the database must cover the API's maximum instance count times
+`DB_POOL_MAX`, twice over while a rollout runs two revisions. The worker never runs it; both providers
+force `false` for the worker alongside its `DB_POOL_MIN=0`.
+
+Every ten seconds the API proves up to five of the longest-idle connections with `SELECT 1`, cycling
+through the whole pool. One that does not answer within two seconds is discarded and replaced.
+
+With the warmup off, keep `DB_POOL_IDLE_TIMEOUT_MS` positive and at or below five minutes on a traffic-bearing
+stage: pg-pool installs no eviction timer at `0`. The network forgets an idle flow after 350 seconds on current AWS instance types and after ten
+minutes in a GCP VPC; a connection that outlives that stays open on the API but its replies are
+dropped, so the next request fails where a fresh connection would have succeeded. The `DB_POOL_MIN`
+floor sits outside that timeout — pg-pool retains the floor past `DB_POOL_IDLE_TIMEOUT_MS`, and with
+the warmup off its sockets get no TCP keepalive — so a floor connection that outlives the forgetting
+window goes stale exactly the same way. Set `DB_POOL_MIN=0` on a stage where every connection must
+age out on the timeout.
+
+For example, run this from `apps/infra` to store a warm floor of 20 for prod. While the warmup is on
+the floor is `DB_POOL_MAX`, so the command switches it off. The API reads the value on its next
+deployment.
 
 ```bash
-npm run mstage env set -- DB_POOL_MIN=20 --stage prod
+npm run mstage env set -- DB_POOL_MIN=20 DB_POOL_AGGRESSIVE_WARMUP_ENABLED=false --stage prod
 ```
 
 ## PostHog consent backlog
@@ -259,7 +280,8 @@ it is an ECS service with one task. The worker starts after the API, shares its 
 cache and secret configuration, and runs with `RUN_MIGRATIONS=false`; the API role applies
 schema migrations. Deployment work, schedules and cleanup belong to the worker role.
 CPU and memory use the same provider defaults as the API; there is no separate worker sizing.
-The worker polls lazily, so both providers force `DB_POOL_MIN=0` for it after the inherited
+The worker polls lazily, so both providers force `DB_POOL_MIN=0` and
+`DB_POOL_AGGRESSIVE_WARMUP_ENABLED=false` for it after the inherited
 stage environment: the API's retained 20-connection floor is sized for the API's request
 front segment, and a second retained floor in the worker would double steady-state pool usage
 against the same database and exhaust small Cloud SQL tiers.

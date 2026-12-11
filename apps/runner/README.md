@@ -100,8 +100,8 @@ If you want the formal API schema, see
 │                              CLIENT SIDE                                  │
 │                                                                          │
 │   Python / Node / Rust SDKs            NestJS API (control plane)        │
-│   • interactive boxes                  • issues jobs to runner via       │
-│   • /attach WebSockets                   v2 long-poll                    │
+│   • interactive boxes                  • issues jobs by v2 poll/direct │
+│   • /attach WebSockets                   and the direct-create route   │
 │   • file I/O, artifact ops, metrics    • collects healthchecks          │
 └─────────────────────┬───────────────────────────────────┬────────────────┘
                       │                                   │
@@ -1005,8 +1005,33 @@ extracted from the job's `traceContext` map so the runner's spans chain
 under the API-side trace.
 
 This is the production path. The HTTP routes under `/boxes/` and
-`/artifacts/` exist for direct/SDK use; v2 turns those into pull-based
-job execution.
+`/artifacts/` exist for direct/SDK use; v2 executes their work through jobs.
+
+#### Direct CREATE_BOX dispatch
+
+A v2 runner also declares `direct-create-v1`. When the API's `RUNNER_DIRECT_CREATE_ENABLED`
+is on, it can send a fresh `IN_PROGRESS` CREATE_BOX job to the authenticated internal
+`POST /internal/jobs/:jobId/direct-create` route. The route accepts only a CREATE_BOX whose
+body ID matches the path, atomically registers the job ID, and returns 202 without waiting
+for native Create or Start. Execution uses the same Executor, per-box lock, payload decoding,
+trace extraction and terminal callback as polled work. The accepted context is detached from
+request cancellation with `context.WithoutCancel`, so returning 202 does not cancel preparation.
+
+The direct job cache defaults to a 300-second TTL and 1,024 entries. Registration is atomic
+under concurrency, running work never expires, and completed entries are evicted under TTL or
+capacity pressure. A running duplicate does not execute again. A completed duplicate whose
+callback was confirmed does nothing; if confirmation failed, it retries only the saved
+status/result/error callback. Entries do not retain the job or its secret payload. A full
+cache with no evictable completed entry rejects new direct work with 503. This is
+process-local duplicate suppression, not persistent execution storage: after a restart the
+existing `IN_PROGRESS` ListJobs replay and runtime GetOrCreate remain the recovery
+mechanism, and the PENDING poller still enters through the ordinary Executor path. The
+startup replay registers through the same cache, and the HTTP listener binds before the
+replay begins, so a dispatch the intake accepted during startup is never re-executed or
+secret-killed by the replay; a replayed job the intake never saw runs through the ordinary
+Executor path. Once shutdown has begun the route answers 503 without registering the job,
+because the HTTP listener outlives the poller's intake and a direct request must not start
+native work while the runtime is going down.
 
 #### Secret credentials on CREATE_BOX
 
@@ -1243,6 +1268,7 @@ the Swagger UI (development only).
 | `POST`   | `/v1/boxes/:boxId/ssh/enable`                | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots   |
 | `GET`    | `/v1/boxes/:boxId/ssh`                       | Guest SSH status; never boots                                                         |
 | `DELETE` | `/v1/boxes/:boxId/ssh`                       | Disable guest SSH on a running box; otherwise `409`; never boots                      |
+| `POST`   | `/internal/jobs/:jobId/direct-create`        | Register an `IN_PROGRESS` CREATE_BOX and return 202 before native execution (v2 only) |
 
 ---
 
@@ -1291,6 +1317,13 @@ request per running-box call, and preserve every returned status field.
 requires a working VM runtime and OpenSSH: it reconnects after enable using the
 original trusted host key and account key. HTTP fixtures alone do not verify
 that the guest listener restarts.
+
+Startup order is guarded at one gate:
+`make test:apps:runner FILTER=TestStartAfterIntakeReady` fails if `startAfterIntakeReady`
+can run the healthcheck loop or the job poller before the runner's HTTP listener is
+bound — the order a direct CREATE_BOX dispatch relies on. It covers that gate, not
+`run()`'s wiring, so both services must keep starting through the call. It needs no
+VM runtime.
 
 ```bash
 # All runner tests

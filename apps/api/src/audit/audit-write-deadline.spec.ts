@@ -160,21 +160,14 @@ describe('audit write deadlines', () => {
     expect(runner.query).toHaveBeenCalledWith(expect.stringContaining('statement_timeout'), ['30ms', '30ms'])
   })
 
-  it.each([
-    ['[R107]', 'insert'],
-    ['[R170]', 'lease'],
-  ])('%s bounds pre-handler %s by a shared five-second deadline', async (_row, stage) => {
+  // A synchronous audit row carries its first lease in its INSERT: a stalled
+  // INSERT is the pre-handler write the shared deadline bounds.
+  it('[R107] [R170] bounds the pre-handler INSERT by a shared five-second deadline', async () => {
     const { service, repo } = setup()
     const gate = deferred()
-    if (stage === 'insert') repo.insert.mockImplementation(() => gate.promise)
-    else {
-      repo.insert.mockImplementation(() => new Promise((resolve) => setTimeout(resolve, 4000)))
-      repo.query.mockImplementation(async () => {
-        await gate.promise
-        return [[{ id: 'audit' }], 1]
-      })
-    }
-    const { response, next, result } = request(service, stage === 'insert' ? 'handler' : 'response')
+    repo.insert.mockImplementation(() => gate.promise)
+
+    const { response, next, result } = request(service, 'handler')
     let failure: unknown
     const work = result.catch((error) => {
       failure = error

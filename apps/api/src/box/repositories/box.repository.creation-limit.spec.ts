@@ -104,7 +104,7 @@ describe('BoxRepository creation admission', () => {
     await expect(
       boxRepository.update(box().id, {
         updateData: { organizationId: box().organizationId },
-        claimWarmPoolBox: true,
+        whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
       }),
     ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
   })
@@ -116,7 +116,7 @@ describe('BoxRepository creation admission', () => {
     await expect(
       boxRepository.update(box().id, {
         updateData: { organizationId: 'another-organization' },
-        claimWarmPoolBox: true,
+        whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
       }),
     ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
     expect(transaction).not.toHaveBeenCalled()

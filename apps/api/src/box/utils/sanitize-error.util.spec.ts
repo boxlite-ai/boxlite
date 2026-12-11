@@ -61,7 +61,63 @@ describe('sanitizeBoxError', () => {
     expect(sanitizeBoxError(reported)).toEqual({
       recoverable: true,
       errorReason: 'pulling docker.io/library/alpine:3.20: no space left on device',
+      runnerReported: true,
     })
+  })
+
+  // A gateway's error body parses as JSON but is nobody's runner report: the
+  // recovery markers must keep it on the control plane's side of the line, or
+  // the completion cold path would read it as the runner's own failure.
+  it('treats JSON without the runner shape as control-plane words', () => {
+    expect(sanitizeBoxError('{"error":"bad gateway"}')).toEqual({
+      recoverable: false,
+      errorReason: '{"error":"bad gateway"}',
+      runnerReported: false,
+    })
+  })
+
+  it('marks a report runner-reported only when both marker fields carry their types', () => {
+    expect(sanitizeBoxError(JSON.stringify({ recoverable: true, errorReason: 'disk full' }))).toEqual({
+      recoverable: true,
+      errorReason: 'disk full',
+      runnerReported: true,
+    })
+    expect(sanitizeBoxError(JSON.stringify({ recoverable: false, errorReason: 'denied' }))).toEqual({
+      recoverable: false,
+      errorReason: 'denied',
+      runnerReported: true,
+    })
+    // Half a report is not a report.
+    expect(sanitizeBoxError('{"recoverable":true}')).toEqual({
+      recoverable: false,
+      errorReason: '{"recoverable":true}',
+      runnerReported: false,
+    })
+  })
+
+  // The report also travels as an object in process, and its marker fields
+  // must carry their types there too: nobody typed the shape a transport
+  // invented, and wrong-typed markers are control-plane words like any other.
+  it('marks an object report runner-reported only when its fields carry their types', () => {
+    expect(sanitizeBoxError({ recoverable: true, errorReason: 'disk full' })).toEqual({
+      recoverable: true,
+      errorReason: 'disk full',
+      runnerReported: true,
+    })
+    expect(sanitizeBoxError({ recoverable: 'yes', errorReason: 'disk full' })).toEqual({
+      recoverable: false,
+      errorReason: '[object Object]',
+      runnerReported: false,
+    })
+    expect(sanitizeBoxError({ recoverable: true })).toEqual({
+      recoverable: false,
+      errorReason: '[object Object]',
+      runnerReported: false,
+    })
+  })
+
+  it('handles a null error as control-plane words', () => {
+    expect(sanitizeBoxError(null)).toEqual({ recoverable: false, errorReason: 'null', runnerReported: false })
   })
 
   it('keeps Filestore mount targets out of public error reasons', () => {

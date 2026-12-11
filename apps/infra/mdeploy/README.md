@@ -34,7 +34,7 @@ AWS bootstrap and mdeploy currently use different app names; read the
 | Cloud, region/project, registry and resource sizing | Ignored `.mstage.config.json`                                       |
 | Domains, fleet count, secrets and feature settings  | Encrypted stage environment                                         |
 | Container identity                                  | Invocation's `BOXLITE_IMAGE_TAG`                                    |
-| Runner release                                      | Workspace `Cargo.toml`, or invocation's `VERSION`                   |
+| Runner release                                      | Invocation’s `VERSION`, otherwise `workspace.package.version` from Cargo.toml                   |
 | Runner commit build                                 | `RUNNER_ARTIFACT_SOURCE=build` and `RUNNER_ARTIFACT_REF=<full-sha>` |
 
 See [configuration](../docs/configuration.md) for writing and verifying each input.

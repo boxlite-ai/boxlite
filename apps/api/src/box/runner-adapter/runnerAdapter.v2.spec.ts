@@ -4,6 +4,8 @@
  */
 
 import { JobType } from '../enums/job-type.enum'
+import { JobStatus } from '../enums/job-status.enum'
+import { Job } from '../entities/job.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { BoxStateWaiterService } from '../services/box-state-waiter.service'
@@ -11,6 +13,26 @@ import { sanitizeBoxError } from '../utils/sanitize-error.util'
 import { RunnerAdapterV2 } from './runnerAdapter.v2'
 
 describe('RunnerAdapterV2 createBox', () => {
+  it('passes a committed Box snapshot into the conditional CREATE_BOX insert', async () => {
+    const jobService = { createJob: jest.fn().mockResolvedValue({}) } as any
+    const adapter = new RunnerAdapterV2({} as any, {} as any, jobService)
+    Object.assign(adapter, { config: { get: () => false } })
+    await adapter.init({ id: 'runner-1' } as any)
+    const box = { id: 'box-snapshot', state: 'unknown', desiredState: 'started', pending: true }
+
+    await adapter.createBox(box as any, 'base', undefined, false, true)
+
+    expect(jobService.createJob).toHaveBeenCalledWith(
+      null,
+      JobType.CREATE_BOX,
+      'runner-1',
+      ResourceType.BOX,
+      'box-snapshot',
+      expect.anything(),
+      { boxSnapshot: box },
+    )
+  })
+
   it.each([0.125, 0.126, 1.001, 1.5, 16])('preserves %s CPUs in the create job', async (cpu) => {
     const jobService = { createJob: jest.fn().mockResolvedValue(undefined) } as any
     const adapter = new RunnerAdapterV2({} as any, {} as any, jobService)
@@ -365,5 +387,56 @@ describe('RunnerAdapterV2 createBox', () => {
       expect.objectContaining({ outboundEnabled: true, outboundAllowNet: ['api.openai.com'] }),
     )
     expect(jobService.createJob.mock.calls[0][5]).not.toHaveProperty('networkBlockAll')
+  })
+})
+
+describe('RunnerAdapterV2 boxInfo', () => {
+  const job = (status: JobStatus) =>
+    new Job({
+      id: 'job-1',
+      type: JobType.CREATE_BOX,
+      status,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+    })
+
+  function makeAdapter(boxState: BoxState, incompleteJob: Job | null, latestJob: Job | null) {
+    const boxRepository = { findOne: jest.fn().mockResolvedValue({ id: 'box-1', state: boxState }) }
+    // boxInfo reads the box's incomplete job first, then its latest job when
+    // the first read answers null.
+    const jobRepository = {
+      findOne: jest
+        .fn()
+        .mockResolvedValueOnce(incompleteJob)
+        .mockImplementation(() => latestJob),
+    }
+    const adapter = new RunnerAdapterV2(boxRepository as any, jobRepository as any, {} as any)
+    adapter.init({ id: 'runner-1' } as any)
+    return { adapter, boxRepository, jobRepository }
+  }
+
+  // A terminal FAILED create reports the box row's own state: the verdict is
+  // durable in the job row, so the row is the source of truth. Fabricating
+  // CREATING here parks a failed create in the start wait loop until the
+  // fifteen-minute activity timeout buries the runner's real failure reason.
+  it('reports the box row state for a terminal FAILED CREATE_BOX job', async () => {
+    const { adapter } = makeAdapter(BoxState.ERROR, null, job(JobStatus.FAILED))
+
+    await expect(adapter.boxInfo('box-1')).resolves.toMatchObject({ state: BoxState.ERROR })
+  })
+
+  it('keeps the box row transitional state while a FAILED create write is still landing', async () => {
+    const { adapter } = makeAdapter(BoxState.CREATING, null, job(JobStatus.FAILED))
+
+    await expect(adapter.boxInfo('box-1')).resolves.toMatchObject({ state: BoxState.CREATING })
+  })
+
+  it('keeps STARTED for a COMPLETED create and CREATING for an in-flight one', async () => {
+    const completed = makeAdapter(BoxState.CREATING, null, job(JobStatus.COMPLETED))
+    await expect(completed.adapter.boxInfo('box-1')).resolves.toMatchObject({ state: BoxState.STARTED })
+
+    const inFlight = makeAdapter(BoxState.CREATING, job(JobStatus.IN_PROGRESS), null)
+    await expect(inFlight.adapter.boxInfo('box-1')).resolves.toMatchObject({ state: BoxState.CREATING })
   })
 })

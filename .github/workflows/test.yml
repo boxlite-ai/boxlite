@@ -36,6 +36,7 @@ on:
       - '.gitmodules'
       - 'scripts/setup/**'
       - 'scripts/build/**'
+      - 'scripts/release/select-release.sh'
       - 'scripts/*.sh'
       - 'scripts/ci/**'
       - 'scripts/test/coverage-bindings.sh'
@@ -356,6 +357,7 @@ jobs:
               - 'tests/scripts/**'
               - 'scripts/ci/**/!(*.md)'
               - 'scripts/build/download-archive.sh'
+              - 'scripts/release/select-release.sh'
               - 'scripts/build/retry-fetch.sh'
               - 'scripts/build/install-apk.sh'
               - 'scripts/build/build-libseccomp.sh'
@@ -415,7 +417,7 @@ jobs:
         if: needs.changes.outputs.infra == 'true'
         uses: codecov/codecov-action@v5
         with:
-          files: target/coverage/infra/lcov.info
+          files: target/coverage/infra/lcov.info,target/coverage/infra/runner.lcov
           flags: infra
           use_oidc: true
           disable_search: true
@@ -593,7 +595,7 @@ jobs:
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 jq libseccomp-dev protobuf-compiler util-linux
+        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 bubblewrap jq libseccomp-dev protobuf-compiler util-linux
 
       # SSH guest tests need user/mount namespaces; Ubuntu's AppArmor blocks
       # them by default. This setting lasts only for the disposable runner.
@@ -650,6 +652,23 @@ jobs:
         if: matrix.platform.target == 'linux-x64-gnu'
         timeout-minutes: 5
         run: make coverage:vmm:kvm
+
+      - name: Run delegated cgroup no-fork spawn tests with coverage
+        if: matrix.platform.target == 'linux-x64-gnu'
+        timeout-minutes: 5
+        env:
+          BOXLITE_DEPS_STUB: "1"
+        run: |
+          uid="$(id -u)"
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf >/dev/null
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl restart "user@${uid}.service"
+          XDG_RUNTIME_DIR="/run/user/${uid}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+            systemd-run --user --scope -p Delegate=yes -- \
+            env "PATH=$PATH" "BOXLITE_DEPS_STUB=1" make coverage:jailer:cgroup
 
       - name: Prepare real-guest test toolchain
         if: matrix.platform.target == 'linux-x64-gnu'

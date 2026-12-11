@@ -11,12 +11,22 @@ import type { IncomingMessage } from 'http'
 import { EventEmitter, once } from 'node:events'
 import { createServer, request } from 'node:http'
 import { connect, createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net'
+import { context, SpanStatusCode, trace } from '@opentelemetry/api'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
 import { ApiKeyStrategy } from '../auth/api-key.strategy'
-import { apiKeyValidationCacheKey, generateApiKeyHash } from '../common/utils/api-key'
-import { organizationMembershipCacheKey } from '../organization/services/organization-access-cache.service'
+import {
+  apiKeyValidationCacheKey,
+  generateApiKeyHash,
+  SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE,
+} from '../common/utils/api-key'
+import {
+  organizationAccessLocalCache,
+  organizationMembershipCacheKey,
+} from '../organization/services/organization-access-cache.service'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
 import { AttachAuditSession } from './attach-audit-session'
 import { NotFoundException } from '@nestjs/common'
@@ -47,15 +57,25 @@ function fakeRedis() {
       values.delete(key)
       return value
     },
-    eval: async (_script: string, _keyCount: number, generationKey: string, valueKey: string, ...args: string[]) => {
+    eval: async (script: string, _keyCount: number, firstKey: string, secondKey: string, ...args: string[]) => {
+      if (script === SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE) {
+        // KEYS: [validation, orgBlocked, revoked, userChanged?, legacy?];
+        // ARGV: [payload, ttl, legacyPayload?].
+        const [revokedKey, userChangedKey, legacyKey, value, , legacyValue] = args
+        if (values.has(secondKey) || values.has(revokedKey)) return 0
+        if (userChangedKey && values.has(userChangedKey)) return 2
+        values.set(firstKey, value)
+        if (legacyKey && legacyValue !== undefined) values.set(legacyKey, legacyValue)
+        return 1
+      }
       if (args.length === 0) {
-        generations.set(generationKey, (generations.get(generationKey) ?? 0) + 1)
-        values.delete(valueKey)
+        generations.set(firstKey, (generations.get(firstKey) ?? 0) + 1)
+        values.delete(secondKey)
         return 1
       }
       const [expectedGeneration, value] = args
-      if ((generations.get(generationKey) ?? 0).toString() !== expectedGeneration) return 0
-      values.set(valueKey, value)
+      if ((generations.get(firstKey) ?? 0).toString() !== expectedGeneration) return 0
+      values.set(secondKey, value)
       return 1
     },
   }
@@ -88,9 +108,23 @@ function expectRefusal(socket: { end: jest.Mock; write: jest.Mock }, status: num
   expect(JSON.parse(body)).toMatchObject({ message: expect.any(String), code })
 }
 
+// The proxy's spans go through the global OTel API, so a spec-local provider
+// captures them for the early-return assertions below.
+const spanExporter = new InMemorySpanExporter()
+
 describe('BoxliteWsProxyService', () => {
   beforeEach(() => {
+    organizationAccessLocalCache.clear()
+  })
+
+  beforeAll(() => {
+    trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] }))
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager())
+  })
+
+  beforeEach(() => {
     jest.clearAllMocks()
+    spanExporter.reset()
   })
 
   function authRequest(token: string, url = '/api/v1/org-1/boxes/public-box/executions/exec-1/attach') {
@@ -261,6 +295,46 @@ describe('BoxliteWsProxyService', () => {
     } finally {
       billingAdmission.replace([])
     }
+  })
+
+  it.each(['pending', 'rejected'])('refuses a %s Box before WebSocket runner effects', async (creationAdmission) => {
+    const harness = buildAuthHarness()
+    harness.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'user-1',
+      expiresAt: null,
+      permissions: [OrganizationResourcePermission.WRITE_BOXES],
+    })
+    harness.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
+    harness.boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-uuid',
+      runnerId: 'runner-1',
+      autoResume: true,
+      creationAdmission,
+    })
+    const socket = fakeSocket()
+    const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
+
+    await (harness.service as unknown as BoxliteWsProxyService).upgrade(
+      authRequest('blk_live_test'),
+      socket as never,
+      Buffer.alloc(0),
+    )
+
+    expectRefusal(socket, 409, 'invalid_state')
+    expect(harness.autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(harness.audit.createLog).not.toHaveBeenCalled()
+    expect(proxyHandler.upgrade).not.toHaveBeenCalled()
+    // The refusal ends its spans with the actual cause, ahead of the socket
+    // close handler's generic "closed during handshake" fallback.
+    const finished = spanExporter.getFinishedSpans()
+    expect(finished.map((span) => span.name)).toEqual(expect.arrayContaining(['box.exec.ws_lookup', 'box.exec.ws']))
+    const lookup = finished.find((span) => span.name === 'box.exec.ws_lookup')
+    expect(lookup?.status.code).toBe(SpanStatusCode.ERROR)
+    expect(lookup?.status.message).toBe('box not commercially admitted')
+    const root = finished.find((span) => span.name === 'box.exec.ws')
+    expect(root?.status.code).toBe(SpanStatusCode.ERROR)
+    expect(root?.status.message).toBe('box not commercially admitted')
   })
 
   it('does not upgrade the websocket when strict AutoResume fails', async () => {

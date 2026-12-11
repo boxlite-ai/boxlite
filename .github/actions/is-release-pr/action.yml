@@ -4,6 +4,9 @@ outputs:
   is-release:
     description: Whether the PR has the release version title prefix.
     value: ${{ steps.classify.outputs.result }}
+  version:
+    description: Full text after the matching title prefix.
+    value: ${{ steps.classify.outputs.version }}
 runs:
   using: composite
   steps:
@@ -13,7 +16,7 @@ runs:
         result-encoding: string
         script: |
           let title
-          if (context.eventName === 'pull_request') {
+          if (context.eventName === 'pull_request' || context.eventName === 'pull_request_target') {
             title = context.payload.pull_request.title
           } else if (context.eventName === 'merge_group') {
             const ref = context.payload.merge_group.head_ref
@@ -23,4 +26,7 @@ runs:
             title = data.title
           }
           if (typeof title !== 'string' || !title.length) throw new Error('Missing pull request title')
-          return title.toLowerCase().startsWith('chore(release): bump version to ')
+          const prefix = 'chore(release): bump version to '
+          if (!title.toLowerCase().startsWith(prefix)) return false
+          core.setOutput('version', title.slice(prefix.length))
+          return true

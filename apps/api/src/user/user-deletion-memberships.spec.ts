@@ -133,6 +133,10 @@ async function createServices(sharedDefault: boolean) {
       {
         provide: getRedisConnectionToken(),
         useValue: {
+          set: async (key: string) => {
+            timeline.push(`set ${key}`)
+            return 'OK'
+          },
           del: async (key: string) => {
             timeline.push(`del ${key}`)
             return 1
@@ -186,17 +190,23 @@ describe('review regressions: account deletion', () => {
         expect(state.timeline[0]).toBe('commit')
         expect(state.timeline.slice(1).sort()).toEqual(
           [
-            'del api-key:validation:default-deleted',
-            'del api-key:validation:invited-deleted',
+            'del api-key:validation:v2:default-deleted',
+            'del api-key:validation:v2:invited-deleted',
             // The deleted user's cached profile must not outlive the account.
             'del api-key:user:deleted',
             'eval organization-user:default:deleted',
             'eval organization-user:invited:deleted',
             // A shared default keeps its organization and promotes a remaining
             // member; an unshared one is removed with the account.
-            ...(sharedDefault ? ['eval organization-user:default:remaining'] : ['eval organization:default']),
+            ...(sharedDefault
+              ? ['eval organization-user:default:remaining']
+              : ['eval organization:default', 'set api-key:org-blocked:default']),
             'leave default:deleted',
             'leave invited:deleted',
+            // Revocation tombstones now precede the validation-entry DELs so a
+            // fill that raced the delete cannot refill them.
+            'set api-key:revoked:default-deleted',
+            'set api-key:revoked:invited-deleted',
           ].sort(),
         )
       } finally {

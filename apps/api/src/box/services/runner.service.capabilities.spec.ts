@@ -7,6 +7,8 @@ import { validateSync } from 'class-validator'
 import { RunnerService } from './runner.service'
 import { RunnerHealthcheckDto } from '../dto/runner-health.dto'
 import { RunnerState } from '../enums/runner-state.enum'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import type { Runner } from '../entities/runner.entity'
 
 describe('RunnerService.findAvailableRunners capability filtering', () => {
@@ -16,7 +18,14 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
 
   function serviceWithRunners(runners: Pick<Runner, 'id' | 'availabilityScore' | 'capabilities'>[]): RunnerService {
     const service = Object.create(RunnerService.prototype) as RunnerService
-    return Object.assign(service, { runnerRepository: { find: jest.fn().mockResolvedValue(runners) } })
+    // Object.create skips the constructor, so the candidate cache and its
+    // singleflight are supplied by hand for the top-score fast path.
+    return Object.assign(service, {
+      runnerRepository: { find: jest.fn().mockResolvedValue(runners) },
+      topScoreRunnersCache: new TtlLruCache<string, Runner[]>(1_000, 1_000),
+      lookupSingleflight: new Singleflight(),
+      logger: { warn: jest.fn() },
+    })
   }
 
   it('excludes runners with no declaration or without the required capability', async () => {
@@ -86,6 +95,7 @@ describe('Runner capability declarations', () => {
         expect.objectContaining({
           capabilities: capabilities ?? null,
         }),
+        expect.anything(),
       )
     },
   )

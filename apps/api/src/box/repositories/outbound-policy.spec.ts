@@ -35,7 +35,11 @@ function fixture() {
     createQueryBuilder: jest.fn(() => builder),
   }
   const transaction = jest.fn(async (fn) => fn(manager))
-  const cache = { invalidate: jest.fn() }
+  const cache = {
+    invalidate: jest.fn(),
+    invalidateAndWait: jest.fn().mockResolvedValue(undefined),
+    invalidateAuthToken: jest.fn(),
+  }
   const repository = new BoxRepository(
     {
       getRepository: () => ({ manager: { transaction } }),
