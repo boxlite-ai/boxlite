@@ -152,7 +152,7 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
       boxRepository: new BoxRepository(
         creatorDb,
         { emit: jest.fn() } as never,
-        { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+        { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as never,
       ),
       eventEmitter: { emitAsync: jest.fn().mockResolvedValue(undefined) },
       toBoxDto: jest.fn((box) => box),

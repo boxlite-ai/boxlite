@@ -14,6 +14,7 @@ import (
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/storage"
+	"github.com/boxlite-ai/runner/pkg/validutil"
 )
 
 // The five migration jobs, in the order a migration runs them. The control
@@ -76,7 +77,11 @@ func (e *Executor) importBox(ctx context.Context, job *apiclient.Job) (any, erro
 		return nil, fmt.Errorf("failed to create migration directory %s: %w", e.migrateWorkDir, err)
 	}
 
-	archivePath := filepath.Join(e.migrateWorkDir, job.ResourceId+migrateArchiveSuffix)
+	boxID, err := validutil.SafePathElement(job.ResourceId)
+	if err != nil {
+		return nil, fmt.Errorf("invalid box id %q for migration archive: %w", job.ResourceId, err)
+	}
+	archivePath := filepath.Join(e.migrateWorkDir, boxID+migrateArchiveSuffix)
 	if err := store.Download(ctx, payload.ArcPath, archivePath); err != nil {
 		return nil, err
 	}

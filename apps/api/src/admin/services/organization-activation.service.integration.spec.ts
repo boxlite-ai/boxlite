@@ -109,7 +109,7 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
     boxes = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as never,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as never,
       { get: () => false } as never,
     )
     organizations = new OrganizationService(
@@ -400,7 +400,7 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
     const asyncBoxes = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as never,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as never,
       { get: (key: string) => (key === 'boxSync.organizationActivityAsync' ? true : undefined) } as never,
     )
     const insert = async (organizationId: string, createdAt: string) => {
@@ -433,7 +433,7 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
     const asyncBoxes = new BoxRepository(
       dataSource,
       { emit: jest.fn() } as never,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as never,
       { get: (key: string) => (key === 'boxSync.organizationActivityAsync' ? true : undefined) } as never,
     )
     const insert = async (organizationId: string) => {

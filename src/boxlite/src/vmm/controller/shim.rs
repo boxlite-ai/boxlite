@@ -263,6 +263,7 @@ pub struct ShimController {
     options: crate::runtime::options::BoxOptions,
     /// Box filesystem layout (provides paths for stderr, sockets, etc.)
     layout: BoxFilesystemLayout,
+    outbound_revision: Option<crate::net::OutboundRevision>,
 }
 
 impl ShimController {
@@ -299,13 +300,91 @@ impl ShimController {
             box_id,
             options,
             layout,
+            outbound_revision: None,
         })
     }
+
+    pub(crate) fn with_outbound_revision(
+        mut self,
+        revision: Option<crate::net::OutboundRevision>,
+    ) -> Self {
+        self.outbound_revision = revision;
+        self
+    }
+}
+
+fn serialize_shim_config(
+    config: &InstanceSpec,
+    revision: Option<&crate::net::OutboundRevision>,
+) -> BoxliteResult<String> {
+    #[derive(serde::Serialize)]
+    struct Launch<'a> {
+        #[serde(flatten)]
+        config: &'a InstanceSpec,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outbound_revision: Option<&'a crate::net::OutboundRevision>,
+    }
+    serde_json::to_string(&Launch {
+        config,
+        outbound_revision: revision,
+    })
+    .map_err(|e| BoxliteError::Engine(format!("Failed to serialize shim config: {e}")))
+}
+
+fn build_serializable_config(
+    engine: VmmKind,
+    box_id: &BoxID,
+    security: &crate::jailer::SecurityOptions,
+    config: &InstanceSpec,
+    guest_entrypoint: crate::vmm::Entrypoint,
+) -> InstanceSpec {
+    InstanceSpec {
+        engine,
+        box_id: box_id.to_string(),
+        security: security.clone(),
+        nested_virtualization: config.nested_virtualization,
+        cpus: config.cpus,
+        memory_mib: config.memory_mib,
+        kernel: config.kernel.clone(),
+        fs_shares: config.fs_shares.clone(),
+        volume_access: Vec::new(),
+        block_devices: config.block_devices.clone(),
+        guest_entrypoint,
+        transport: config.transport.clone(),
+        ready_transport: config.ready_transport.clone(),
+        guest_rootfs: config.guest_rootfs.clone(),
+        network_backend_spec: config.network_backend_spec.clone(),
+        network_backend_endpoint: None,
+        disable_network: config.disable_network,
+        home_dir: config.home_dir.clone(),
+        console_output: config.console_output.clone(),
+        exit_file: config.exit_file.clone(),
+        detach: config.detach,
+        checkpoint_restore: config.checkpoint_restore.clone(),
+    }
+}
+
+fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(ref checkpoint_path) = config.checkpoint_restore {
+        paths.push(checkpoint_path.clone());
+        for device in config.block_devices.devices() {
+            if device.read_only && !paths.contains(&device.disk_path) {
+                paths.push(device.disk_path.clone());
+            }
+        }
+    }
+    paths
 }
 
 #[async_trait::async_trait]
 impl VmmController for ShimController {
     async fn start(&mut self, config: &InstanceSpec) -> BoxliteResult<Box<dyn VmmHandlerTrait>> {
+        if config.checkpoint_restore.is_some() {
+            self.engine_type
+                .validate_memory_checkpoint("restore", config.nested_virtualization)?;
+        }
+
         tracing::debug!(
             "Preparing config: entrypoint.executable={}, entrypoint.args={:?}",
             config.guest_entrypoint.executable,
@@ -324,35 +403,17 @@ impl VmmController for ShimController {
         let mut guest_entrypoint = config.guest_entrypoint.clone();
         guest_entrypoint.env = env; // Use the modified env with RUST_LOG
 
-        let serializable_config = InstanceSpec {
-            engine: self.engine_type,
-            // Box identification and security (from ShimController)
-            box_id: self.box_id.to_string(),
-            security: self.options.advanced.security.clone(),
-            nested_virtualization: config.nested_virtualization,
-            // VM configuration
-            cpus: config.cpus,
-            memory_mib: config.memory_mib,
-            kernel: config.kernel.clone(),
-            fs_shares: config.fs_shares.clone(),
-            volume_access: Vec::new(),
-            block_devices: config.block_devices.clone(),
+        let serializable_config = build_serializable_config(
+            self.engine_type,
+            &self.box_id,
+            &self.options.advanced.security,
+            config,
             guest_entrypoint,
-            transport: config.transport.clone(),
-            ready_transport: config.ready_transport.clone(),
-            guest_rootfs: config.guest_rootfs.clone(),
-            network_backend_spec: config.network_backend_spec.clone(), // provisioning spec passed to the shim (stands up gvproxy)
-            network_backend_endpoint: None, // Will be populated by shim (not serialized)
-            disable_network: config.disable_network,
-            home_dir: config.home_dir.clone(),
-            console_output: config.console_output.clone(),
-            exit_file: config.exit_file.clone(),
-            detach: config.detach,
-        };
+        );
 
         // Serialize the config for passing to subprocess
-        let config_json = serde_json::to_string(&serializable_config)
-            .map_err(|e| BoxliteError::Engine(format!("Failed to serialize config: {}", e)))?;
+        let config_json =
+            serialize_shim_config(&serializable_config, self.outbound_revision.as_ref())?;
 
         // Clean up stale socket file if it exists (defense in depth)
         // Only relevant for Unix sockets
@@ -402,8 +463,9 @@ impl VmmController for ShimController {
         .with_shim_cache_dir(shim_cache_dir)
         .with_staged_shim(staged_shim)
         .with_nested_virtualization(config.nested_virtualization)
-        .with_volume_access(config.volume_access.clone());
-        let spawned = spawner.spawn(&config_json, config.detach)?;
+        .with_volume_access(config.volume_access.clone())
+        .with_extra_ro_paths(collect_extra_ro_paths(config));
+        let spawned = spawner.spawn_async(&config_json, config.detach).await?;
         // spawn_duration: time to create Box subprocess
         let shim_spawn_duration = shim_spawn_start.elapsed();
 
@@ -432,6 +494,10 @@ impl VmmController for ShimController {
         Ok(Box::new(handler))
     }
 }
+
+#[cfg(test)]
+#[path = "tests/outbound_bootstrap.rs"]
+mod outbound_bootstrap_tests;
 
 #[cfg(test)]
 mod tests {
@@ -588,3 +654,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/shim_checkpoint.rs"]
+mod checkpoint_tests;

@@ -60,6 +60,22 @@ describeDatabase('Cloud App PostgreSQL repository', () => {
     expect((await a.apps()).map((row) => row.id)).toEqual(['app_a'])
   })
 
+  test('recordActivity answers with the id of the row it inserted', async () => {
+    await app(a, 'app_a')
+    // The db proxy updates the row it inserted. A lookup by "latest of this
+    // app" would hand two concurrent runs the same row.
+    const first = await a.recordActivity('app_a', 'main', 'actor', 'test.first', { attempt: 1 })
+    const second = await a.recordActivity('app_a', 'main', 'actor', 'test.second')
+
+    expect(second).toBeGreaterThan(first)
+    expect(
+      await a.all('SELECT id, app_id, action FROM activity WHERE id IN (?, ?) ORDER BY id', first, second),
+    ).toEqual([
+      { id: first, app_id: 'app_a', action: 'test.first' },
+      { id: second, app_id: 'app_a', action: 'test.second' },
+    ])
+  })
+
   test('nested asynchronous repository work rolls back together', async () => {
     await expect(
       a.tx(async () => {

@@ -693,8 +693,25 @@ exercise the same restore paths under coverage.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
-  control thread. `POST /v1/resize-disk` routes a target size by `block_id`
-  through [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
+  control thread (`src/boxlite/src/vmm/vmm_socket.rs`, exported across Unix hosts
+  from `src/boxlite/src/vmm/mod.rs`). Server-side listener binding (`0o600`
+  owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
+  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`, `answer`,
+  `check_request`, `handle_http`) validate each request before invoking the shim
+  handler; the macOS production shim does not yet wire `serve` (deferred to a
+  follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs` provides the
+  cross-platform Unix-domain transport: both Linux and macOS share the
+  `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path after
+  connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
+  `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`, and `SO_PEERCRED` (`same_user`), and macOS
+  uses `SO_NOSIGPIPE` on the listener and client streams, `FD_CLOEXEC` via
+  `fcntl` on received descriptors, and `getpeereid` (`same_user`). Both
+  platforms can read the peer UID at the transport layer; at the route layer,
+  currently only Linux x86_64 `native` mount routes enforce same-UID peer
+  authorization (while `/v1/resize-disk` preserves its existing behavior of
+  ignoring peer UID). `POST /v1/resize-disk` routes a
+  target size by `block_id` through
+  [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
   `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
   operations, with a directory descriptor attached when registering a mount.
 
@@ -931,6 +948,42 @@ The kernel then boots itself (Linux v6.12):
     and QEMU pauses the VM on it (`target/i386/whpx/whpx-all.c:2684-2694`).
     KVM instead reports an x86 triple fault as `KVM_EXIT_SHUTDOWN`, which the
     backend maps to `Reset`. M10 decides whether WHP matches KVM.
+
+## VMM Checkpoint Contract and Shim RO Path Forwarding
+
+To keep VMM-agnostic checkpoint plumbing independent of hypervisor-specific
+capture/restore wiring, `boxlite` defines a shared capability and launch
+contract in [`src/boxlite/src/vmm/mod.rs`](../../../../src/boxlite/src/vmm/mod.rs),
+[`src/boxlite/src/vmm/checkpoint.rs`](../../../../src/boxlite/src/vmm/checkpoint.rs),
+and the shim controller:
+
+- **Stable engine IDs and fail-closed capability gate:** `VmmKind::as_checkpoint_engine_id()`
+  maps each engine to a stable lowercase metadata identifier (`"libkrun"`,
+  `"firecracker"`, `"native"`). `VmmKind::memory_checkpoint_platform()` and
+  `VmmKind::validate_memory_checkpoint()` separate *metadata compatibility* from
+  *runtime enablement*: until an engine's checkpoint capture/restore wiring is
+  landed and enabled, `memory_checkpoint_platform()` returns `None` (fail-closed)
+  for all engines so export/restore requests fail with `BoxliteError::Unsupported`
+  rather than silently proceeding.
+- **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
+  and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
+  per-box `checkpoint/` staging directory. `vmm::checkpoint::resolve_vmm_paths()`
+  derives `VmmRuntimePaths` (`vmm_socket_path`, `box_tmp_dir`,
+  `container_disk_path` from `vda`, and `guest_rootfs_path` from `vdb` with
+  fallback to `Strategy::Disk`) from an `InstanceSpec`.
+- **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
+  `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
+  carries an optional saved vmstate file path from the host launcher into
+  `boxlite-shim` via `build_serializable_config()`. `ShimController::start()`
+  enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
+  before spawning the shim so unsupported/unenabled engines fail closed with
+  `BoxliteError::Unsupported`, and engines that do not support checkpoint
+  restore (such as `Native`) also reject `checkpoint_restore.is_some()` in
+  `unsupported_requests()`. When `checkpoint_restore` is enabled and set,
+  `ShimController` collects the vmstate path and any read-only `BlockDevice`
+  paths via `collect_extra_ro_paths()` and passes them to
+  `ShimSpawner::with_extra_ro_paths()`, which grants deduplicated read-only
+  `PathAccess` entries in the shim sandbox without widening cold-boot boxes.
 
 ## References
 

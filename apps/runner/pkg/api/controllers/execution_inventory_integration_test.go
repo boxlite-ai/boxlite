@@ -62,8 +62,11 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	manager := withFreshExecManager(t)
 	t.Cleanup(manager.Stop)
 	previous := getExecutionBox
+	// Runtime.Get re-opens a closed box from storage and its handle does not
+	// carry the configured name, so the override keys on the stable name the
+	// box was created with rather than the reopened handle's empty one.
 	getExecutionBox = func(_ *gin.Context, id string) (*sdk.Box, error) {
-		if id != box.Name() {
+		if id != "e2e-api-box" {
 			return nil, &sdk.Error{Code: sdk.ErrNotFound, Message: "box not found"}
 		}
 		return box, nil

@@ -46,6 +46,10 @@ async function createServices(membership: OrganizationUser, apiKeys: StoredApiKe
   // Records when the transaction commits relative to each cache clear.
   const timeline: string[] = []
   const redis = {
+    set: jest.fn(async (key: string) => {
+      timeline.push(`set ${key}`)
+      return 'OK'
+    }),
     del: jest.fn(async (key: string) => {
       timeline.push(`del ${key}`)
       return 1
@@ -113,7 +117,15 @@ describe('OrganizationUserService.delete', () => {
     await expect(service.delete('org-1', 'user-2')).resolves.toBeUndefined()
 
     expect(timeline[0]).toBe('commit')
-    expect(timeline.slice(1).sort()).toEqual(['del api-key:validation:hash-ci', 'eval organization-user:org-1:user-2'])
+    // The tombstone is attempted once; the delete is retried, and the
+    // membership invalidation still runs after every failed attempt.
+    expect(timeline.slice(1).sort()).toEqual([
+      'del api-key:validation:v2:hash-ci',
+      'del api-key:validation:v2:hash-ci',
+      'del api-key:validation:v2:hash-ci',
+      'eval organization-user:org-1:user-2',
+      'set api-key:revoked:hash-ci',
+    ])
   })
 
   it("revokes the removed member's API keys in that organization and nothing else", async () => {
@@ -138,7 +150,11 @@ describe('OrganizationUserService.delete', () => {
     await service.delete('org-1', 'user-2')
 
     expect(timeline[0]).toBe('commit')
-    expect(timeline.slice(1).sort()).toEqual(['del api-key:validation:hash-ci', 'eval organization-user:org-1:user-2'])
+    expect(timeline.slice(1).sort()).toEqual([
+      'del api-key:validation:v2:hash-ci',
+      'eval organization-user:org-1:user-2',
+      'set api-key:revoked:hash-ci',
+    ])
   })
 })
 
@@ -158,6 +174,13 @@ describe('OrganizationUserService.updateAccess', () => {
 
     await service.updateAccess('org-1', 'user-2', OrganizationMemberRole.MEMBER, [])
 
-    expect(timeline).toEqual(['commit', 'del api-key:validation:hash-ci', 'eval organization-user:org-1:user-2'])
+    expect(timeline).toEqual([
+      'commit',
+      // The revocation tombstone precedes the validation-entry DEL so a fill
+      // that raced the removal cannot refill it.
+      'set api-key:revoked:hash-ci',
+      'del api-key:validation:v2:hash-ci',
+      'eval organization-user:org-1:user-2',
+    ])
   })
 })
