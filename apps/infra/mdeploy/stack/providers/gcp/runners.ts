@@ -243,7 +243,9 @@ const isThpOptInEnabled = (raw?: string): boolean => {
 export const gcpRunnerProvider =
   ({
     project,
-    zone,
+    zone: stageZone,
+    runnerZones,
+    legacyFleetZone,
     placement,
     artifactsBucket,
     volumePrefix,
@@ -254,6 +256,8 @@ export const gcpRunnerProvider =
     project: string
     /** A zone. An instance is zonal even where its subnet is not. */
     zone: string
+    runnerZones?: ReadonlyMap<string, string>
+    legacyFleetZone?: string
     placement: Extract<Placement, { cloud: 'gcp' }>
     /** Where a build-mode binary is staged. Read-only, and only under `runner/`. */
     artifactsBucket: string
@@ -280,8 +284,8 @@ export const gcpRunnerProvider =
       installVolumeMount: `# gcsfuse, which is what mounts a box volume here.
 curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
 echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt gcsfuse-noble main" > /etc/apt/sources.list.d/gcsfuse.list
-apt-get update
-apt-get install -y gcsfuse`,
+apt_with_lock_retry update
+apt_with_lock_retry install -y gcsfuse`,
       /*
        * What `scripts/deploy/gcp/setup-kvm.sh` does, made part of the boot.
        *
@@ -334,16 +338,8 @@ udevadm trigger --name-match=kvm || true`,
          * grants below are for.
          */
         VOLUME_STORAGE_BACKEND: VOLUME_BACKEND,
-        /*
-         * The identity of the disks the control plane grows online, written at
-         * boot beside the rest of the unit environment. The stage-level pair
-         * travels here; the per-host disk name joins in the instance loop
-         * below, because only the instance knows which host it is. The OS
-         * policy below converges the same three onto the hosts whose boot
-         * script predates them.
-         */
+        // Each host's disk name and zone are set when rendering its boot script.
         GCP_PROJECT_ID: project,
-        GCP_ZONE: zone,
       },
     }
 
@@ -457,9 +453,11 @@ udevadm trigger --name-match=kvm || true`,
       })
     }
 
-    const assignments = request.fleet
+    const assignments = request.fleet.map(assignment => ({
+      ...assignment, zone: runnerZones?.get(assignment.slot.resourceName) ?? stageZone,
+    }))
 
-    const instances = assignments.map(({ slot, token }) => {
+    const instances = assignments.map(({ slot, token, zone }) => {
       const userData = $resolve([
         request.apiUrl,
         request.otlpUrl,
@@ -509,7 +507,11 @@ udevadm trigger --name-match=kvm || true`,
             // store delivered. Every host but the first has its own.
             [RUNNER_TOKEN_VARIABLE]: hostToken as string,
           },
-          platform: { ...platform, startWrapper: startWrapper(secrets, Boolean(request.deploySecretFetch)) },
+          platform: {
+            ...platform,
+            unitEnvironment: { ...platform.unitEnvironment, GCP_ZONE: zone },
+            startWrapper: startWrapper(secrets, Boolean(request.deploySecretFetch)),
+          },
         })
       })
 
@@ -649,6 +651,7 @@ udevadm trigger --name-match=kvm || true`,
           create: REGISTER_RUNNERS_COMMAND,
           update: REGISTER_RUNNERS_COMMAND,
           environment: {
+            REGISTRATION_CLOUD: 'gcp',
             API_URL: request.apiUrl,
             // Sealed in state rather than handed over plain. `local.Command`
             // marks nothing on this resource secret, so an admin-scoped
@@ -679,7 +682,8 @@ udevadm trigger --name-match=kvm || true`,
       // Full apply reads both live identities: a same-name VM or its API row may have been replaced.
       // A managed command keeps API calls out of previews and untargeted component updates.
       const lookup = 'node scripts/resolve-gcp-runner-registry.mjs'
-      const identities = assignments.map(({ slot, token }) => ({
+      const identities = assignments.map(({ slot, token, zone }) => ({
+        zone,
         name: slot.controlPlaneRunnerName,
         token,
         vmName: slot.nameTag,
@@ -693,7 +697,7 @@ udevadm trigger --name-match=kvm || true`,
           triggers: [randomUUID()],
           logging: 'none',
           addPreviousOutputInEnv: false,
-          environment: { API_URL: request.apiUrl, GCP_PROJECT: project, GCP_ZONE: zone },
+          environment: { API_URL: request.apiUrl, GCP_PROJECT: project, GCP_ZONE: stageZone },
           stdin: $util.secret($jsonStringify(identities)),
         },
         { dependsOn: registered },
@@ -724,45 +728,47 @@ udevadm trigger --name-match=kvm || true`,
     // slot. Resolved together and not cast, for the reason the boot script above
     // records: an unresolved Output renders as Pulumi's `[toString]` refusal
     // text, and this one would converge the whole fleet onto it.
-    const unitEnvPolicy = $resolve([
-      request.apiUrl,
-      request.otlpUrl,
-      request.registryProxyHost ?? '',
-      request.environment.BOXLITE_RUNNER_ENV ?? '',
-      fetchUrl ?? null,
-      enrolledIds ?? null,
-    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl, secretFetchInstanceIds]) =>
-      renderUnitEnvironmentPolicyScripts({
-        apiUrl: apiUrl as string,
-        otlpUrl: otlpUrl as string,
-        volumeBackend: VOLUME_BACKEND,
-        registryProxyHost: (proxyHost as string) || null,
-        runnerEnv: runnerEnv as string,
-        secretServerUrl,
-        secretFetchInstanceIds,
-        // The disks the control plane grows online are named here and
-        // nowhere else: the policy derives each host's from the same
-        // function the disk resource below creates under, so a grant or a
-        // report spelling the name a second time cannot drift from it.
-        dataDiskIdentity: {
-          app: $app.name,
-          stage: $app.stage,
-          project,
-          zone,
-          hosts: assignments.map(({ slot }) => slot.nameTag),
+    const environmentFor = (zone: string, hosts: string[]) => {
+      const unitEnvPolicy = $resolve([
+        request.apiUrl,
+        request.otlpUrl,
+        request.registryProxyHost ?? '',
+        request.environment.BOXLITE_RUNNER_ENV ?? '',
+        fetchUrl ?? null,
+        enrolledIds ?? null,
+      ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl, secretFetchInstanceIds]) =>
+        renderUnitEnvironmentPolicyScripts({
+          apiUrl: apiUrl as string,
+          otlpUrl: otlpUrl as string,
+          volumeBackend: VOLUME_BACKEND,
+          registryProxyHost: (proxyHost as string) || null,
+          runnerEnv: runnerEnv as string,
+          secretServerUrl,
+          secretFetchInstanceIds,
+          // The disks the control plane grows online are named here and
+          // nowhere else: the policy derives each host's from the same
+          // function the disk resource below creates under, so a grant or a
+          // report spelling the name a second time cannot drift from it.
+          dataDiskIdentity: {
+            app: $app.name,
+            stage: $app.stage,
+            project,
+            zone,
+            hosts,
+          },
+        }),
+      )
+      const unitEnvScripts = {
+        validate: unitEnvPolicy.apply((rendered: { validate: string }) => rendered.validate),
+        enforce: unitEnvPolicy.apply((rendered: { enforce: string }) => rendered.enforce),
+      }
+      return {
+        id: 'converge-unit-environment',
+        exec: {
+          validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
+          enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
         },
-      }),
-    )
-    const unitEnvScripts = {
-      validate: unitEnvPolicy.apply((rendered: { validate: string }) => rendered.validate),
-      enforce: unitEnvPolicy.apply((rendered: { enforce: string }) => rendered.enforce),
-    }
-    const environmentStep = {
-      id: 'converge-unit-environment',
-      exec: {
-        validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
-        enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
-      },
+      }
     }
     const scripts = renderPolicyScripts({
       identity: request.binary.identity,
@@ -793,21 +799,27 @@ udevadm trigger --name-match=kvm || true`,
     // still leaves that policy non-compliant: runner:update polls canary
     // compliance for 900s and stops before the fleet assignment until repaired,
     // whereas mdeploy only awaits the canary assignment rollout LRO.
-    const enrolledResources = thpOptIn.apply((optIn: boolean) =>
-      optIn ? [thpStep, environmentStep, swapBinaryStep] : [environmentStep, swapBinaryStep, thpStep],
-    )
-    const unitEnvResources = thpOptIn.apply((optIn: boolean) =>
-      optIn ? [thpStep, environmentStep] : [environmentStep, thpStep],
-    )
+    const resourcesByZone = new Map(Array.from(new Set(assignments.map(host => host.zone)), zone => {
+      const hosts = assignments.filter(host => host.zone === zone).map(({ slot }) => slot.nameTag)
+      const environmentStep = environmentFor(zone, hosts)
+      const enrolledResources = thpOptIn.apply((optIn: boolean) =>
+        optIn ? [thpStep, environmentStep, swapBinaryStep] : [environmentStep, swapBinaryStep, thpStep],
+      )
+      const unitEnvResources = thpOptIn.apply((optIn: boolean) =>
+        optIn ? [thpStep, environmentStep] : [environmentStep, thpStep],
+      )
+      return [zone, { enrolledResources, unitEnvResources }] as const
+    }))
     let previousBatch: any
-    for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
+    for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
+      const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
           name: batch.name,
           project,
           // Zonal, like the hosts it selects.
-          location: zone,
+          location: batch.zone,
           description: `BoxLite runner binary ${request.binary.identity}`,
           instanceFilter: {
             // AND stage and runner within each entry; entries themselves are ORed.
@@ -855,6 +867,7 @@ udevadm trigger --name-match=kvm || true`,
           skipAwaitRollout: false,
         },
         {
+          aliases: batch.zone === legacyFleetZone && batch.resourceName !== 'RunnerBinary' ? [{ name: 'RunnerBinaryFleet' }] : [],
           // Scoped updates skip the VM resources, so artifact access is also a direct prerequisite.
           dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
           customTimeouts: { create: '40m', update: '40m' },

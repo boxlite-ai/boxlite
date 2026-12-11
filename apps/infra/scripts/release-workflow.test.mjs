@@ -36,13 +36,63 @@ test('each component can reach the draft before dev acceptance; the manifest wai
     const id = 'draft-' + component
     const job = release.jobs[id]
     assert.ok(job, 'Missing early draft upload for ' + component)
-    assert.deepEqual(job.needs, ['resolve', ...producer])
+    assert.deepEqual(job.needs, ['resolve', 'reuse', ...producer])
     assert.ok(release.jobs.distribution.needs.includes(id))
     assert.ok(!release.jobs.dev.needs.includes(id))
   }
   assert.ok(release.jobs.distribution.steps.some(step => step.run?.includes('release-candidate.mjs draft-manifest')))
   assert.ok(release.jobs.attach.needs.includes('dev'))
   assert.ok(release.jobs.finalize.needs.includes('attach'))
+})
+
+test('the publisher checks the tagged workspace before the startup notice and reports failed checks', () => {
+  const { steps, outputs } = release.jobs.resolve
+  const check = steps.findIndex(step => step.id === 'workspace_version')
+  const notice = steps[check + 1]
+  assert.ok(steps.findIndex(step => step.id === 'ref') < check)
+  assert.equal(notice.run, 'node apps/infra/scripts/release-pipeline.mjs started')
+  assert.equal(notice.if, "steps.workspace_version.outcome == 'success'")
+  assert.equal(notice.env.SLACK_WEBHOOK_URL, '${{ secrets.SLACK_WEBHOOK_URL }}')
+  assert.equal(notice['continue-on-error'], true)
+  const failed = new Function('steps', 'return ' + expression(outputs.version_failed))
+  for (const failing of ['version', 'ref', 'workspace_version', undefined]) {
+    const results = Object.fromEntries(['version', 'ref', 'workspace_version'].map(id => [id, { outcome: id === failing ? 'failure' : 'success' }]))
+    assert.equal(failed(results), Boolean(failing))
+  }
+})
+
+test('both release workflow steps read the same TOML value from the pinned commit', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-version-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+  git('init', '-q')
+  writeFileSync(join(dir, 'gh'), '#!/bin/sh\nset -eu\ngit show "${4##*ref=}:Cargo.toml"\n', { mode: 0o755 })
+  const prepare = readWorkflow('start-product-release').jobs.start.steps.find(step => step.id === 'version')
+  const publish = release.jobs.resolve.steps.find(step => step.id === 'workspace_version')
+  for (const [entry, expected] of [
+    ['version = "1.2.3"', 0], ["version = '1.2.3'", 0], ['version="1.2.3"', 0],
+    ['version = "1.2.4"', 1], ['version = 1.2', 1], ['version =', 1],
+  ]) {
+    writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\n' + entry + '\n')
+    git('add', 'Cargo.toml')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Version fixture')
+    const sha = git('rev-parse', 'HEAD')
+    writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "9.9.9"\n')
+    const env = { ...process.env, PATH: dir + ':' + process.env.PATH, GITHUB_WORKSPACE: workspace,
+      MERGE_SHA: sha, SHA: sha, VERSION: '1.2.3', TAG: 'v1.2.3', GITHUB_REPOSITORY: 'example/boxlite',
+      GITHUB_OUTPUT: join(dir, 'output') }
+    for (const step of [prepare, publish]) {
+      writeFileSync(env.GITHUB_OUTPUT, '')
+      const result = spawnSync('bash', ['-c', step.run], { cwd: dir, encoding: 'utf8', env })
+      assert.equal(result.status, expected, [step.id, entry, result.stderr].join('\n'))
+      assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim(), expected === 0 ? 'tag=v1.2.3' : '')
+    }
+  }
+  assert.equal(release.jobs.resolve.outputs.verified_tag, '${{ steps.workspace_version.outputs.tag }}')
+  for (const job of ['build-runtime', 'build-runtime-other', 'build-c', 'build-c-other', 'build-runner-binary']) {
+    const inputs = release.jobs[job].with
+    assert.equal(inputs.tag ?? inputs.release_tag, '${{ needs.resolve.outputs.verified_tag }}', job)
+  }
 })
 
 test('release dev approval uses only the release webhook', () => {
@@ -56,6 +106,12 @@ test('release dev approval uses only the release webhook', () => {
 })
 
 const expression = (value) => value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+
+function evaluate(value, context) {
+  const tokens = new Lexer(expression(value)).lex().tokens
+  const ast = new Parser(tokens, Object.keys(context), []).parse()
+  return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().value
+}
 
 test('deploy-infra selectable-source builds receive read-only Actions cache access', () => {
   const manual = readWorkflow('deploy-infra')
@@ -72,7 +128,7 @@ test('mbuild selectable-source builds receive read-only Actions cache access', (
   assert.equal(caller.with.ref, '${{ needs.resolve.outputs.source_sha }}')
   assert.equal(release.jobs.resolve.outputs.source_sha, '${{ steps.source.outputs.sha }}')
   for (const [id, job] of Object.entries(release.jobs)) {
-    if (job.with?.build_plan !== '${{ needs.resolve.outputs.build_plan }}') continue
+    if (!job.with?.build_plan || !job.uses?.startsWith('./.github/workflows/build-')) continue
     assert.equal(job.with.ref, '${{ needs.resolve.outputs.sha }}', id)
     assert.equal(job['cache-mode'] ?? release['cache-mode'] ?? 'write', 'write', id)
   }
@@ -82,11 +138,6 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
   const sha = 'a'.repeat(40)
   const callee = readWorkflow('build-c').jobs.build
   const platforms = JSON.parse(readFileSync(new URL('../../../.github/ci-config.json', import.meta.url))).platforms
-  function evaluate(value, context) {
-    const tokens = new Lexer(expression(value)).lex().tokens
-    const ast = new Parser(tokens, Object.keys(context), []).parse()
-    return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().value
-  }
   for (const [command, buildOnly, source, linuxX64] of [
     ['publish', false, '', 'boxlite-4vcpu-16gbmem-64gbdisk'],
     ['publish', true, '', 'ubuntu-latest'],
@@ -109,14 +160,13 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
   }
 })
 
-test('only a full retry can restore, while fresh and selected jobs build and upload', () => {
+test('full publications can restore, while selected components build and upload', () => {
   const action = load(readFileSync(new URL('../../../.github/actions/release-build-cache/action.yml', import.meta.url)))
   assert.equal(action.runs.steps.find(step => step.id === 'select').if, "inputs.mode == 'restore'")
-  assert.equal(action.runs.steps.find(step => step.id === 'restore').if, "steps.select.outputs.key != ''")
+  assert.match(action.runs.steps.find(step => step.id === 'restore').if, /steps\.select\.outputs\.key != ''/)
   const producers = [
     ...[['runtime','build'],['node','build'],['c','build'],['wheels','build_wheels'],['runner-binary','build']].map(
       ([file, id]) => readWorkflow('build-' + file).jobs[id]),
-    release.jobs.publish, release.jobs['publish-runner'],
   ]
   for (const producer of producers) {
     const cache = producer.steps.find(step => step.id === 'cache')
@@ -214,7 +264,9 @@ test('release admission checks caller, tag, reviewers and deployment attempt bef
   const e2eGuard = cloud.jobs.e2e.steps.find((step) => step.env?.DEPLOYMENT_ATTEMPT)
   for (const [attempt, sha, expected] of [
     ['2', base.RELEASE_SHA, 0],
-    ['1', base.RELEASE_SHA, 1],
+    ['1', base.RELEASE_SHA, 0],
+    ['3', base.RELEASE_SHA, 1],
+    ['invalid', base.RELEASE_SHA, 1],
     ['2', 'b'.repeat(40), 1],
   ]) {
     assert.equal(
@@ -284,7 +336,7 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
       const result = spawnSync('bash', ['-c', guard.run], { env, encoding: 'utf8' })
       assert.equal(result.status === 0, expected === 0, 'receipt ' + JSON.stringify(changed) + ' ' + result.stderr)
     }
-    const waived = { ...accepted, ...JSON.parse(env.PINS), status: 'waived', approval: { reviewer: 'operator', reason: 'known failure', evidence_id: '34' } }
+    const waived = { ...accepted, ...JSON.parse(env.PINS), status: 'waived', approval: { reviewer: 'operator', reason: 'known failure', evidence_id: '34', review_id: 'DR_34' } }
     for (const [changes, allowed] of [[{}, true], [{ status: 'passed' }, false], [{ approval: {} }, false], [{ images: {} }, false], [{ runner: {} }, false]]) {
       writeFileSync(env.RECEIPT, JSON.stringify({ ...waived, ...changes }))
       const result = spawnSync('bash', ['-c', guard.run], { env: { ...env, E2E_WAIVED: 'true' } })
@@ -420,9 +472,9 @@ test('build-only never enters deployment, checks, or reporting; failed E2E canno
     assert.equal(
       stamp({
         plan: { result: 'success', outputs: { deployment_attempt: '2' } },
-        e2e: { outputs: { release_result: result } },
+        e2e: { outputs: { release_result: result, e2e_attempt: '3' } },
       }),
-      result === 'success' ? '2' : '',
+      result === 'success' ? '3' : '',
     )
   }
   assert.equal(outputs.e2e_result.value, '${{ jobs.e2e.outputs.release_result }}')
@@ -624,7 +676,8 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
   git('-c', 'user.name=Fixture', '-c', 'user.email=ci@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'different')
   const other = git('rev-parse', 'HEAD')
   git('push', 'origin', other + ':refs/heads/other')
-  for (const path of ['apps/infra/scripts/release-candidate.mjs', '.github/ci-config.json']) {
+  for (const path of ['apps/infra/scripts/release-candidate.mjs', '.github/ci-config.json',
+    '.github/actions/release-build-cache/record.mjs', '.github/actions/release-build-cache/wheels.mjs']) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     copyFileSync(new URL(path, root), join(dir, path))
   }
@@ -742,9 +795,13 @@ test('single components select their producers and bypass rollout, including wit
         const deps = [job.needs || []].flat()
         const condition = expression(job.if).replaceAll('needs.*.result', 'results').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")
         const statuses = deps.map(dep => state[dep].result)
-        if (!condition.includes('cancelled()') && statuses.some(result => result !== 'success')) return false
+        const succeeded = dep => state[dep].result === 'success' && [jobs[dep].needs || []].flat().every(succeeded)
+        if (!condition.includes('cancelled()') && !deps.every(succeeded)) return false
         const evaluate = new Function('needs','results','inputs','github','contains','fromJSON','cancelled','return ' + condition)
         return Boolean(evaluate(state, statuses, inputs, { ref: 'refs/heads/main' }, (a,b) => a.includes(b), JSON.parse, () => false))
+      }
+      for (const id of ['reuse', 'reuse-other']) {
+        assert.equal(allows(id), false, command + ' scheduled ' + id)
       }
       const enabled = []
       assert.equal(allows('standalone-build'), buildOnly)
@@ -774,6 +831,19 @@ test('single components select their producers and bypass rollout, including wit
         if (component === 'go') expected.push('tag-go-module')
       }
       assert.deepEqual(enabled, expected, command + ' build-only=' + buildOnly)
+      if (!buildOnly) {
+        for (const result of ['skipped', 'failure', 'cancelled']) {
+          for (const [input, dependent] of [['build-c', 'build-go'], ['build-c', 'build-runner-binary'], ['build-runner-binary', 'publish-runner']]) {
+            if (!enabled.includes(dependent)) continue
+            needs[input].result = result
+            assert.equal(allows(dependent), false, dependent + ' after ' + input + ' ' + result)
+            needs[input].result = 'success'
+          }
+          needs.resolve.result = result
+          assert.equal(allows(expected[0]), false, command + ' after resolve ' + result)
+          needs.resolve.result = 'success'
+        }
+      }
       if (!buildOnly && group) {
         needs[selection.producer].result = 'failure'
         assert.equal(allows('distribution'), false, 'failed ' + component + ' must block publication')
@@ -796,4 +866,144 @@ test('the installer and its smoke test use the release source checkout', () => {
   const checkout = steps.filter(step => step.uses?.startsWith('actions/checkout@'))
     .find(step => script.startsWith((step.with.path ? step.with.path + '/' : '') + 'scripts/'))
   assert.equal(checkout.with.ref, steps.find(step => step.uses?.startsWith('actions/checkout@')).with.ref)
+})
+
+test('Linux, other platforms and image lookup start from independent release lanes', () => {
+  const jobs = release.jobs
+  const ancestors = id => new Set([].concat(jobs[id].needs || []).flatMap(dep => [dep, ...ancestors(dep)]))
+  assert.equal(jobs.resolve.steps.some(step => step.uses === './.github/actions/stage-release-draft'), false,
+    'draft downloads in resolve block every build lane')
+  assert.equal(jobs.resolve.permissions.contents, 'write', 'GitHub filters drafts for read-only callers')
+  assert.equal(jobs['reuse-other'].permissions.contents, 'write', 'draft downloads need push access')
+  for (const [id, inventory] of [['reuse', 'linux_drafts'], ['reuse-other', 'other_drafts']]) {
+    const job = jobs[id]
+    assert.deepEqual([...ancestors(id)], ['resolve'])
+    assert.equal(job['runs-on'], 'boxlite-2vcpu-4gbmem-30gbdisk')
+    assert.equal(job.concurrency, undefined, 'the two draft readers must run in parallel')
+    const stage = job.steps.find(step => step.uses === './.github/actions/stage-release-draft')
+    assert.equal(stage['continue-on-error'], true)
+    assert.equal(job.env.DRAFT_FILES, '${{ needs.resolve.outputs.' + inventory + ' }}')
+    for (const files of ['', '{"runner":{}}'])
+      assert.equal(evaluate(stage.if, { env: { DRAFT_FILES: files }, steps: { node: { outcome: 'success' } } }), Boolean(files))
+  }
+  for (const component of ['c', 'runtime', 'wheels', 'node', 'go']) {
+    assert.ok(ancestors('build-' + component).has('reuse'))
+    assert.ok(!ancestors('build-' + component).has('reuse-other'))
+    assert.ok(ancestors('build-' + component + '-other').has('reuse-other'))
+    assert.ok(!ancestors('build-' + component + '-other').has('reuse'))
+  }
+  assert.deepEqual([...ancestors('publish')], ['resolve'])
+  assert.ok(!ancestors('dev').has('reuse-other'))
+  const testJob = readWorkflow('build-node').jobs.test
+  assert.equal(evaluate(testJob.if.replace('!cancelled()', 'true'), { needs: { config: { result: 'success', outputs: { 'build-platforms': '[]' } },
+    build: { result: 'skipped' } } }), true)
+  assert.equal(evaluate(testJob.if.replace('!cancelled()', 'true'), { needs: { config: { result: 'success' }, build: { result: 'failure' } } }), false)
+})
+
+for (const assignment of ["version = '1.2.3'", 'version="1.2.3"']) {
+  for (const [component, name, stepName, archive] of [
+    ['Runtime', 'build-runtime', 'Build and package runtime (Linux)', 'boxlite-runtime-v1.2.3-linux-x64-gnu.tar.gz'],
+    ['CLI', 'build-runtime', 'Package CLI binary', 'boxlite-cli-v1.2.3-x86_64-unknown-linux-gnu.tar.gz'],
+    ['C SDK', 'build-c', 'Package C SDK archive', 'boxlite-c-v1.2.3-linux-x64-gnu.tar.gz'],
+    ['Runner', 'build-runner-binary', 'Resolve artifact identity', 'boxlite-runner-v1.2.3-linux-amd64.tar.gz'],
+  ]) {
+    test(`${component} packages the workspace version from ${assignment}`, t => {
+      const dir = mkdtempSync(join(tmpdir(), 'boxlite-version-'))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const write = (path, data = 'fixture') => {
+        mkdirSync(dirname(join(dir, path)), { recursive: true })
+        writeFileSync(join(dir, path), data, { mode: 0o755 })
+      }
+      write('Cargo.toml', `[workspace.package]\n${assignment}\n[workspace.dependencies.dep]\nversion = "9.9.9"\n`)
+      write('target/release/boxlite')
+      write('target/release/libboxlite.a')
+      write('sdks/c/include/boxlite.h')
+      for (const binary of ['boxlite-shim', 'boxlite-guest', 'guest-mke2fs', 'guest-resize2fs']) write('runtime/' + binary)
+      for (const tools of ['', '.release-ci/']) {
+        write(tools + 'scripts/build/cargo-runtime-dir.sh', 'echo "$PWD/runtime"\n')
+        copyFileSync(join(workspace, 'scripts/build/package-runtime.sh'), join(dir, tools, 'scripts/build/package-runtime.sh'))
+      }
+      symlinkSync(join(workspace, 'apps'), join(dir, '.release-ci/apps'), 'dir')
+      symlinkSync(workspace, join(dir, '.ci-tools'), 'dir')
+      const output = join(dir, 'github-output')
+      const env = { ...process.env, TAG: 'v1.2.3', RELEASE_TAG: 'v1.2.3', INPUT_SOURCE: 'artifact',
+        TARGET: 'linux-x64-gnu', BOXLITE_CI_TARGET: 'linux-x64-gnu', RUST_TARGET: 'x86_64-unknown-linux-gnu',
+        BUILD_SHA: 'a'.repeat(40), GITHUB_OUTPUT: output }
+      const steps = readWorkflow(name).jobs.build.steps
+      const pack = steps.find(step => step.name === stepName)
+      const commands = []
+      if (name === 'build-runtime') commands.push(steps.find(step => step.name === 'Resolve package version').run)
+      commands.push(pack.run ?? pack.with.script)
+      for (const shell of commands) {
+        const result = spawnSync('bash', ['-eo', 'pipefail', '-c', shell], { cwd: dir, env, encoding: 'utf8' })
+        assert.equal(result.status, 0, result.stderr)
+      }
+      if (component === 'Runner') {
+        assert.ok(readFileSync(output, 'utf8').split('\n').includes('archive=' + archive))
+      } else {
+        assert.deepEqual(readdirSync(dir).filter(path => path.endsWith('.tar.gz')), [archive])
+      }
+    })
+  }
+}
+
+test('draft lookup distinguishes an API failure from an absent tag', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-read-'))
+  t.after(() => rmSync(dir, {recursive:true,force:true}))
+  writeFileSync(join(dir, 'gh'), '#!/bin/sh\nexit 42\n', { mode: 0o755 })
+  const step = release.jobs.resolve.steps.find(s => s.id === 'draft')
+  const run = spawnSync('bash', ['-ec', step.run], { cwd: dir, encoding:'utf8', env: {
+    ...process.env, PATH: dir + ':' + process.env.PATH, TAG: 'v0.16.3', COMMAND: 'publish', GH_REPO: 'org/repo',
+    GITHUB_REPOSITORY: 'org/repo', GITHUB_WORKSPACE: workspace, GITHUB_OUTPUT: join(dir, 'outputs'),
+  } })
+  assert.notEqual(run.status, 0, 'an API error must stop the release before draft creation')
+})
+
+test('tag-only draft creation works without a git checkout and can be retried', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-open-'))
+  t.after(() => rmSync(dir, {recursive:true,force:true}))
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh
+set -eu
+case "$*" in
+  api*) if test -f release.json; then cat release.json; fi ;;
+  "release create "*) test "$GH_REPO" = org/repo; test ! -f release.json; jq -nc --arg tag "$TAG" --arg sha "$SHA" '{id:7,tag_name:$tag,target_commitish:$sha,draft:true}' > release.json ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 })
+  const step = release.jobs.reuse.steps.find(s => s.id === 'draft')
+  const environment = { ...process.env, GITHUB_REPOSITORY: 'org/repo', GITHUB_WORKSPACE: workspace, GITHUB_OUTPUT: join(dir,'outputs'),
+    COMMAND: 'publish', TAG:'v0.16.3', SHA:'a'.repeat(40), PATH:dir + ':' + process.env.PATH }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    writeFileSync(environment.GITHUB_OUTPUT,'')
+    const declared = step.env.GH_REPO ?? release.env.GH_REPO
+    const env = { ...environment, GH_REPO: declared === '${{ github.repository }}' ? 'org/repo' : '' }
+    const run = spawnSync('bash', ['-ec', step.run], {cwd:dir,encoding:'utf8',env})
+    assert.equal(run.status, 0, run.stderr)
+    assert.match(readFileSync(environment.GITHUB_OUTPUT,'utf8'), /^id=7$/m)
+  }
+})
+
+test('optional draft recovery setup failures allow builds; opening a missing draft remains required', () => {
+  for (const [id, releaseId, failure, expected] of [
+    ['reuse', '7', 'checkout', 'success'], ['reuse-other', '7', 'checkout', 'success'],
+    ['reuse', '7', 'setup-node', 'success'], ['reuse-other', '7', 'setup-node', 'success'],
+    ['reuse', '', 'checkout', 'failure'], ['reuse', '', 'draft', 'failure'],
+  ]) {
+    const ctx = { env: { DRAFT_FILES: releaseId ? '{"runner":{}}' : '' },
+      needs: { resolve: { outputs: { release_id: releaseId } } }, steps: {} }
+    let status = 'success'
+    const ran = []
+    for (const step of release.jobs[id].steps) {
+      if (status !== 'success' || (step.if && !evaluate(step.if, ctx))) continue
+      const action = step.uses?.split('/').at(-1).split('@')[0] ?? step.id
+      ran.push(action)
+      const outcome = action === failure ? 'failure' : 'success'
+      if (step.id) ctx.steps[step.id] = { outcome }
+      const optional = step['continue-on-error']
+      if (outcome === 'failure' && !(typeof optional === 'string' ? evaluate(optional, ctx) : optional)) status = 'failure'
+    }
+    assert.ok(ran.includes(failure))
+    assert.equal(status, expected, id + ' ' + failure)
+    assert.ok(!ran.includes('stage-release-draft'))
+  }
 })

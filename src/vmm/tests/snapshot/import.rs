@@ -61,6 +61,7 @@ fn machine(count: u8) -> MachineState {
             pit: Some(Default::default()),
             clock: Default::default(),
         },
+        devices: vec![],
     }
 }
 
@@ -180,7 +181,8 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
     let (valid, _) = snapshot(2, &payload);
     for (offset, value) in [
         (0, 0),   // magic
-        (8, 2),   // version
+        (8, 1),   // legacy v1 version rejected
+        (8, 3),   // unknown future version
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -230,6 +232,33 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
             io::ErrorKind::InvalidData
         );
     }
+}
+
+#[test]
+fn v1_snapshot_is_rejected_with_version_mismatch_before_machine_decode() {
+    #[derive(serde::Serialize)]
+    struct V1MachineState<'a> {
+        vcpus: &'a [VcpuRecord],
+        platform: &'a X86VmState,
+    }
+
+    let state = machine(1);
+    let v1_payload = postcard::to_allocvec(&V1MachineState {
+        vcpus: &state.vcpus,
+        platform: &state.platform,
+    })
+    .unwrap();
+    let mut v1_file = Vec::with_capacity(image::HEADER_LEN + v1_payload.len());
+    v1_file.extend_from_slice(image::MAGIC);
+    v1_file.extend_from_slice(&1u32.to_le_bytes());
+    v1_file.extend_from_slice(&1u32.to_le_bytes());
+    v1_file.extend_from_slice(&(PAGE as u64).to_le_bytes());
+    v1_file.extend_from_slice(&(v1_payload.len() as u64).to_le_bytes());
+    v1_file.extend_from_slice(&v1_payload);
+
+    let error = reject_before_host_prepare(v1_file.as_slice());
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "unknown snapshot magic or version");
 }
 
 #[test]
@@ -284,6 +313,87 @@ fn machine_import_rejects_duplicate_irqchip_ids() {
     ));
 }
 
+/// A device record with a zeroed payload of `payload_len` bytes.
+fn dev(name: &str, payload_len: usize) -> crate::bus::NamedDeviceSnapshot {
+    crate::bus::NamedDeviceSnapshot {
+        name: name.to_owned(),
+        state: crate::bus::DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload: vec![0; payload_len],
+        },
+    }
+}
+
+#[test]
+fn machine_import_rejects_invalid_device_snapshots() {
+    // > 32 devices
+    let mut too_many = machine(1);
+    too_many.devices = (0..33).map(|i| dev(&format!("dev-{i}"), 0)).collect();
+    let (bytes, _) = snapshot(1, &too_many.encode().unwrap());
+    assert_eq!(
+        reject_before_host_prepare(bytes.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // empty name
+    let mut empty_name = machine(1);
+    empty_name.devices = vec![dev("", 4)];
+    let (bytes, _) = snapshot(1, &empty_name.encode().unwrap());
+    assert_eq!(
+        reject_before_host_prepare(bytes.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // duplicate name
+    let mut dup_name = machine(1);
+    dup_name.devices = vec![dev("serial0", 4), dev("serial0", 4)];
+    let (bytes, _) = snapshot(1, &dup_name.encode().unwrap());
+    assert_eq!(
+        reject_before_host_prepare(bytes.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // A virtio-fs record between the old 64 KiB cap and the shared per-record
+    // bound decodes; the reader no longer rejects what the device accepts.
+    let mut large = machine(1);
+    large.devices = vec![dev("virtio-fs", 64 * 1024 + 1)];
+    let bytes = postcard::to_allocvec(&large).unwrap();
+    let decoded = state::MachineState::decode(&bytes, 1).unwrap();
+    assert_eq!(decoded.devices[0].state.payload.len(), 64 * 1024 + 1);
+
+    // A record above the shared bound is refused before any device restores.
+    let mut oversized = machine(1);
+    oversized.devices = vec![dev("virtio-fs", state::MAX_DEVICE_PAYLOAD_BYTES + 1)];
+    let bytes = postcard::to_allocvec(&oversized).unwrap();
+    let error = state::MachineState::decode(&bytes, 1).unwrap_err();
+    assert!(
+        matches!(&error, Error::Snapshot(io_err) if io_err.kind() == io::ErrorKind::InvalidData),
+        "{error}"
+    );
+}
+
+#[test]
+fn machine_state_above_the_file_bound_fails_to_encode() {
+    let mut oversized = machine(1);
+    let bound = crate::snapshot::image::MAX_MACHINE_STATE_LEN as usize;
+    oversized.devices = vec![dev("virtio-fs", bound)];
+    let error = oversized.encode().unwrap_err();
+    assert!(
+        matches!(&error, Error::Snapshot(io_err) if io_err.kind() == io::ErrorKind::InvalidData),
+        "{error}"
+    );
+
+    // The device record adds 16 bytes around its payload: the name, the
+    // format and version, and the devices-sequence prefix.
+    let base = machine(1).encode().unwrap().len();
+    let mut fitting = machine(1);
+    fitting.devices = vec![dev("virtio-fs", bound - base - 16)];
+    assert!(fitting.encode().is_ok());
+    fitting.devices[0].state.payload.push(0);
+    assert!(fitting.encode().is_err());
+}
+
 #[test]
 fn file_import_rejects_truncated_or_trailing_state_bytes() {
     let dir = tempfile::tempdir().unwrap();
@@ -294,13 +404,13 @@ fn file_import_rejects_truncated_or_trailing_state_bytes() {
     state.push(0);
     fs::write(&state_path, &state).unwrap();
     assert!(matches!(
-        Vm::from_state(&state_path, &memory_path),
+        Vm::from_state_device_less(&state_path, &memory_path),
         Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::InvalidData
     ));
 
     fs::write(&state_path, &state[..state.len() - 2]).unwrap();
     assert!(matches!(
-        Vm::from_state(&state_path, &memory_path),
+        Vm::from_state_device_less(&state_path, &memory_path),
         Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::UnexpectedEof
     ));
 }
@@ -316,7 +426,7 @@ fn file_import_rejects_either_missing_file() {
     fs::write(&memory_path, memory).unwrap();
     for (state_path, memory_path) in [(&state_path, &missing_path), (&missing_path, &memory_path)] {
         assert!(matches!(
-            Vm::from_state(state_path, memory_path),
+            Vm::from_state_device_less(state_path, memory_path),
             Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::NotFound
         ));
     }
@@ -336,7 +446,7 @@ fn file_import_rejects_short_or_long_memory_before_host_creation() {
     ] {
         fs::write(&path, &memory[..length]).unwrap();
         assert!(matches!(
-            Vm::from_state(&state_path, &path),
+            Vm::from_state_device_less(&state_path, &path),
             Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::InvalidData
         ));
 

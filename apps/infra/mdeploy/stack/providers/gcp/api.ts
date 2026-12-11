@@ -128,7 +128,7 @@ const bindingsFor = ({
   capability,
   index,
   project,
-  zone,
+  diskZones,
   member,
   bucketName,
 }: {
@@ -136,7 +136,7 @@ const bindingsFor = ({
   index: number
   project: string
   /** The zone the runner data disks live in, which the disk grant's prefix names. */
-  zone: string
+  diskZones: string[]
   member: $util.Output<string>
   bucketName: $util.Output<string>
 }): any[] => {
@@ -303,6 +303,8 @@ const bindingsFor = ({
         title: `Read runner disk operations (${$app.stage})`,
         permissions: ['compute.zoneOperations.get'],
       })
+      const diskPrefix = runnerDataDiskPrefix({ app: $app.name, stage: $app.stage })
+      const matches = diskZones.map(zone => `resource.name.startsWith("projects/${project}/zones/${zone}/disks/${diskPrefix}")`)
       return [
         resizer,
         operations,
@@ -313,7 +315,7 @@ const bindingsFor = ({
           condition: {
             title: 'runner-data-disks-only',
             description: `Disks named ${runnerDataDiskPrefix({ app: $app.name, stage: $app.stage })}*`,
-            expression: `resource.type == "compute.googleapis.com/Disk" && resource.name.startsWith("projects/${project}/zones/${zone}/disks/${runnerDataDiskPrefix({ app: $app.name, stage: $app.stage })}")`,
+            expression: `resource.type == "compute.googleapis.com/Disk" && ${matches.length === 1 ? matches[0] : `(${matches.join(' || ')})`}`,
           },
         }),
         new gcp.projects.IAMMember(`ApiCapability${index}DiskOperations`, {
@@ -332,6 +334,7 @@ export const gcpApiProvider =
     project,
     region,
     zone,
+    diskZones,
     domain,
     dashboardDomain,
     callers,
@@ -344,6 +347,7 @@ export const gcpApiProvider =
     region: string
     /** The zone the runner data disks live in, which the disk grant is bounded to. */
     zone: string
+    diskZones?: string[]
     /** The stage's own domain. `api.<domain>` is where this answers. */
     domain: string
     /** Where the dashboard is served, or null for the stage domain itself. */
@@ -645,7 +649,7 @@ export const gcpApiProvider =
         capability,
         index,
         project,
-        zone,
+        diskZones: diskZones?.length ? diskZones : [zone],
         member: placement.serviceAccount,
         bucketName: dependencies.storage.name,
       }),
@@ -665,7 +669,21 @@ export const gcpApiProvider =
             ...container,
             resources: { ...container.resources, cpuIdle: false },
             envs: containerEnvironment({
-              values: { ...request.environment, CLOUD_APP_PROCESS_ROLE: 'worker', RUN_MIGRATIONS: 'false' },
+              // The worker inherits the API's environment wholesale, stage
+              // config included. It polls lazily, so the API's retained
+              // 20-connection floor would double steady-state pool usage
+              // against the same database (40 connections per Api+worker
+              // pair) and exhaust small Cloud SQL tiers on boot; force the
+              // floor off rather than trusting every stage to unset
+              // DB_POOL_MIN for this service. The aggressive warmup, which
+              // would hold the worker's whole ceiling, goes with it.
+              values: {
+                ...request.environment,
+                CLOUD_APP_PROCESS_ROLE: 'worker',
+                RUN_MIGRATIONS: 'false',
+                DB_POOL_MIN: '0',
+                DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false',
+              },
               addresses,
             }),
           })),
@@ -695,6 +713,19 @@ export const gcpApiProvider =
           action: 'deny(403)',
           match: {
             expr: { expression: "request.path.urlDecode().lower().matches('^(?:/api)?/internal(?:/|$)')" },
+          },
+        },
+        {
+          priority: 110,
+          action: 'throttle',
+          match: {
+            expr: { expression: "request.path.urlDecode().lower().matches('^(?:/api)?/apps/auth(?:/|$)')" },
+          },
+          rateLimitOptions: {
+            conformAction: 'allow',
+            enforceOnKey: 'IP',
+            exceedAction: 'deny(429)',
+            rateLimitThreshold: { count: 120, intervalSec: 60 },
           },
         },
         {

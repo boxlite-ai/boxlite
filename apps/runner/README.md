@@ -71,7 +71,7 @@ Cloud stages deliver process settings through
 
 ## SSH authentication evidence
 
-Runner builds set the Go build tag `boxlite_runner` to read accepted SSH sessions through a private native bridge. The collector polls running Cloud boxes and drains the Guest's bounded memory queue using the Runtime's existing session. Empty or stopped boxes stay stopped. Each observation contains only a stable event ID and timestamp.
+Runner builds use the Go build tag `boxlite_runner` to subscribe to accepted SSH authentications through a private native bridge. Each observation carries a stable event ID and timestamp. Collection uses an existing guest session and never boots a box.
 
 ## Regenerating the runner client
 
@@ -126,8 +126,8 @@ If you want the formal API schema, see
 │                              CLIENT SIDE                                  │
 │                                                                          │
 │   Python / Node / Rust SDKs            NestJS API (control plane)        │
-│   • interactive boxes                  • issues jobs to runner via       │
-│   • /attach WebSockets                   v2 long-poll                    │
+│   • interactive boxes                  • issues jobs by v2 poll/direct │
+│   • /attach WebSockets                   and the direct-create route   │
 │   • file I/O, artifact ops, metrics    • collects healthchecks          │
 └─────────────────────┬───────────────────────────────────┬────────────────┘
                       │                                   │
@@ -303,7 +303,7 @@ process inside a VM. The endpoints below split create / status / kill
 
 | Method   | Path                    | Controller              | Purpose                                                         |
 | -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
-| `POST`   | `exec`                  | `BoxliteExec`           | Create execution; returns `{execution_id}`                      |
+| `POST`   | `exec`                  | `BoxliteExec`           | Async execution (`201 {execution_id}`) or synchronous (`sync: true` → `200 SyncExecResponse`) |
 | `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
 | `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
 | `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
@@ -332,7 +332,8 @@ handle. Indentation = "calls".
 ```
 pkg/api/controllers/boxlite_exec.go
 ├─ BoxliteExec(ctx)                           POST /exec
-│  └─ ExecManager.Start(ctx, bx, ...)         spawns process + Wait goroutine
+│  ├─ (sync: false / default)                 ExecManager.Start(ctx, bx, ...) → 201 {execution_id}
+│  └─ (sync: true)                            validateSyncExec → Go SDK Cmd{Sync: true}.Exec → 200 SyncExecResponse (bypasses ExecManager)
 ├─ BoxliteGetExecution(ctx)                   GET /executions/:id (status)
 │  └─ ExecManager.Resolve(ctx, bx, id, boxID)  recover control; select on Done
 ├─ BoxliteExecKill(ctx)                       DELETE /executions/:id
@@ -374,6 +375,49 @@ pkg/boxlite/exec_manager.go
 ├─ execHandle (interface)                     Signal | Kill | ResizeTTY | Wait | Close
 └─ sdkExec (struct)                           adapter → *boxlite.Execution (FFI to Rust)
 ```
+
+When `POST /exec` sets `"sync": true`, `BoxliteExec` bypasses `ExecManager` and
+stream broadcasters altogether: it validates `command` (non-empty), `tty: false`,
+`stdin == nil`, `timeout_seconds` (`0.1`–`300.0`, default `30s`), and
+`max_output_bytes` (`1024`–`10485760`, default `1048576`) up front (`400`
+`InvalidArgumentError`), then executes `bx.Command(...)` with `Cmd{Sync: true}`
+directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
+signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
+`TimeoutError` (`timeout`), stopped boxes return `409` `StoppedError` (`stopped`),
+invalid-state boxes return `409` `InvalidStateError` (`invalid_state`), missing
+boxes return `404` `NotFoundError` (`not_found`), and all other SDK error codes
+map via the standard OpenAPI `ErrorModel` (`respondCopyError`, e.g., `400`
+`InvalidArgumentError`, `503` `UpstreamUnavailableError`, `500` `InternalError`).
+
+#### Timing spans
+
+The runner emits OpenTelemetry spans at the real job and SDK seams, without adding
+success-path logs or per-output-frame telemetry:
+
+| Span | Start → end | Attributes |
+| --- | --- | --- |
+| `job` | Accepted job execution → completion report returns | `job.id`, `job.type`, `box_id` for box jobs |
+| `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
+| `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
+| `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
+| `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
+| `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
+| `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
+| `box.exec.start_execution` | Immediately around `Box.StartExecution`, not map registration | `box_id`, `execution_id` |
+| `box.exec.ws_resolve` | Attach execution lookup/adoption → resolution outcome | `box_id`, `execution_id` |
+| `box.exec.ws_accept` | Single-attach claim and WebSocket Upgrade → 101 or rejection | `box_id`, `execution_id` |
+| `box.exec.attach_output` | Immediately around the SDK output-reader attach | `box_id`, `execution_id` |
+| `box.exec.wait` | Execution `Wait` start → process exit/error | `box_id`, `execution_id`, `exit_code` |
+| `box.exec.exit_frame` | Exit JSON write start → WebSocket write outcome | `box_id`, `execution_id`, `exit_code` |
+
+`job` is the parent of job execution and `update_job_status`. `backend.Create` remains under `execute_CREATE_BOX`; only secret resolution uses the shorter `job.prepare` context. The `Wait` goroutine uses a
+context explicitly captured from `StartExecution`, so returning the execution ID does not
+detach its lifetime from the trace. `box.exec.wait` measures process completion; the API's
+`box.exec.http` histogram measures execution acceptance through the API response finishing,
+not command completion. Job execution failures set span error status without copying runner error text into attributes
+or events; the existing log and status report retain the detail, with the trace ID available for correlation. No Rust/VMM change
+or new metric reader is required: durations come from the existing tracing pipeline and
+are stored in `otel_traces` when the collector exports to ClickHouse.
 
 #### Execution lifecycle
 
@@ -970,8 +1014,33 @@ extracted from the job's `traceContext` map so the runner's spans chain
 under the API-side trace.
 
 This is the production path. The HTTP routes under `/boxes/` and
-`/artifacts/` exist for direct/SDK use; v2 turns those into pull-based
-job execution.
+`/artifacts/` exist for direct/SDK use; v2 executes their work through jobs.
+
+#### Direct CREATE_BOX dispatch
+
+A v2 runner also declares `direct-create-v1`. When the API's `RUNNER_DIRECT_CREATE_ENABLED`
+is on, it can send a fresh `IN_PROGRESS` CREATE_BOX job to the authenticated internal
+`POST /internal/jobs/:jobId/direct-create` route. The route accepts only a CREATE_BOX whose
+body ID matches the path, atomically registers the job ID, and returns 202 without waiting
+for native Create or Start. Execution uses the same Executor, per-box lock, payload decoding,
+trace extraction and terminal callback as polled work. The accepted context is detached from
+request cancellation with `context.WithoutCancel`, so returning 202 does not cancel preparation.
+
+The direct job cache defaults to a 300-second TTL and 1,024 entries. Registration is atomic
+under concurrency, running work never expires, and completed entries are evicted under TTL or
+capacity pressure. A running duplicate does not execute again. A completed duplicate whose
+callback was confirmed does nothing; if confirmation failed, it retries only the saved
+status/result/error callback. Entries do not retain the job or its secret payload. A full
+cache with no evictable completed entry rejects new direct work with 503. This is
+process-local duplicate suppression, not persistent execution storage: after a restart the
+existing `IN_PROGRESS` ListJobs replay and runtime GetOrCreate remain the recovery
+mechanism, and the PENDING poller still enters through the ordinary Executor path. The
+startup replay registers through the same cache, and the HTTP listener binds before the
+replay begins, so a dispatch the intake accepted during startup is never re-executed or
+secret-killed by the replay; a replayed job the intake never saw runs through the ordinary
+Executor path. Once shutdown has begun the route answers 503 without registering the job,
+because the HTTP listener outlives the poller's intake and a direct request must not start
+native work while the runtime is going down.
 
 #### Secret credentials on CREATE_BOX
 
@@ -1194,7 +1263,7 @@ the Swagger UI (development only).
 | `POST`   | `/artifacts/tag`                             | Re-tag (deprecated)                                                                 |
 | `POST`   | `/artifacts/inspect`                         | Remote digest + size                                                                |
 | `GET`    | `/artifacts/logs`                            | Stream build log (`follow=true` polls until image exists)                           |
-| `POST`   | `/v1/boxes/:boxId/exec`                      | Create execution                                                                    |
+| `POST`   | `/v1/boxes/:boxId/exec`                      | Create async execution (`201`) or run synchronous execution with `sync: true` (`200`) |
 | `GET`    | `/v1/boxes/:boxId/executions`                | Live guest inventory (including main), without booting                              |
 | `GET`    | `/v1/boxes/:boxId/executions/:execId`        | Execution status                                                                    |
 | `DELETE` | `/v1/boxes/:boxId/executions/:execId`        | Kill + evict                                                                        |
@@ -1208,6 +1277,7 @@ the Swagger UI (development only).
 | `POST`   | `/v1/boxes/:boxId/ssh/enable`                | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots |
 | `GET`    | `/v1/boxes/:boxId/ssh`                       | Guest SSH status; never boots                                                       |
 | `DELETE` | `/v1/boxes/:boxId/ssh`                       | Disable guest SSH on a running box; otherwise `409`; never boots                    |
+| `POST`   | `/internal/jobs/:jobId/direct-create`         | Register an `IN_PROGRESS` CREATE_BOX and return 202 before native execution (v2 only) |
 
 ---
 
@@ -1256,6 +1326,13 @@ request per running-box call, and preserve every returned status field.
 requires a working VM runtime and OpenSSH: it reconnects after enable using the
 original trusted host key and account key. HTTP fixtures alone do not verify
 that the guest listener restarts.
+
+Startup order is guarded at one gate:
+`make test:apps:runner FILTER=TestStartAfterIntakeReady` fails if `startAfterIntakeReady`
+can run the healthcheck loop or the job poller before the runner's HTTP listener is
+bound — the order a direct CREATE_BOX dispatch relies on. It covers that gate, not
+`run()`'s wiring, so both services must keep starting through the call. It needs no
+VM runtime.
 
 ```bash
 # All runner tests
@@ -1329,10 +1406,18 @@ Upgrade all Runners and matching native libraries before enabling fractional cre
 SSH usage collection is disabled by default. Set `BOXLITE_SSH_USAGE_ENABLED=true` to enable
 collection and reporting at Runner startup. The setting applies only to usage telemetry.
 
-When enabled, Runner drains accepted SSH authentication evidence only from running Cloud Boxes, using an independent native handle per read.
-Its background collector polls every five seconds, reads at most 64 Boxes per round with four workers,
-and applies a one-second deadline to each read. Larger inventories rotate between rounds.
-No read starts a VM. Older Guests are skipped with a diagnostic; the local SDK never uploads analytics automatically.
+The Go adapter is built with the `boxlite_runner` tag. Its private C reader calls
+the hidden Rust method `SshHandle::runner_watch_usage()` and receives a stream of `SshUsageBatch` values.
+
+BoxSync supplies its initial local inventory and subsequent successful snapshots. Runner opens one gRPC subscription per running Cloud box, using its public name for reporting. Repeated snapshots reuse the stream while the native ID, PID and start time match.
+
+The guest first sends buffered authentications and then wakes the stream when new evidence arrives. For example, with 64 idle boxes, 64 subscriptions wait without timed SSH reads. Guest memory holds up to 128 pending events; overflow, contention, a disconnected drain or guest exit can lose evidence.
+
+Subscriptions reconnect with bounded exponential backoff. A guest that lacks the streaming RPC is skipped for that run. The local SDK never uploads analytics automatically.
+
+Runner cancels streams on inventory removal, run replacement and shutdown.
+If a native ID reappears while its reader is closing, the replacement waits for that reader to return.
+Runner accepts a final batch from the retiring reader when the latest snapshot identifies the same run.
 
 The shared reporter uses the existing API URL and Runner token. It enqueues locally without waiting,
 then sends batches over its own HTTP transport. Full queues drop observations; shutdown cancels collection

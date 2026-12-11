@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { otelSdk } from './tracing'
+import './tracing'
 import { SECRET_CREDENTIAL_PATH } from './box/controllers/secret-credential.controller'
 import { installCiWebhookBodyParser } from './ci/ci-webhook-body'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -32,6 +32,7 @@ import { OrganizationService } from './organization/services/organization.servic
 import { MicroserviceOptions, Transport } from '@nestjs/microservices'
 import { Partitioners } from 'kafkajs'
 import { isApiEnabled, isWorkerEnabled } from './common/utils/app-mode'
+import { DatabasePoolWarmup, POOL_WARMUP_TIMEOUT_MS } from './common/utils/database-pool-warmup'
 import cluster from 'node:cluster'
 import type { IncomingMessage } from 'http'
 import type { Socket } from 'net'
@@ -47,9 +48,10 @@ import { CiListenerService } from './ci/ci-listener.service'
 import { RequestReplayInterceptor } from './boxlite-rest/request-replay.interceptor'
 import { RequestReplayPolicy } from './boxlite-rest/request-replay-policy'
 import { ReplayValidationPipe } from './common/replay-validation.pipe'
-import { captureRequestTiming } from './common/utils/request-timing.util'
+import { captureNodeRequestTiming, captureRequestTiming } from './common/utils/request-timing.util'
 import { CloudAppService } from './cloud-app/cloud-app.service'
 import { CloudAppWebsocket } from './cloud-app/cloud-app-websocket'
+import { withRequestInstrumentation } from './common/decorators/otel.decorator'
 
 // https options
 const httpsEnabled = process.env.CERT_PATH && process.env.CERT_KEY_PATH
@@ -58,10 +60,33 @@ const httpsOptions: HttpsOptions = {
   key: process.env.CERT_KEY_PATH ? readFileSync(process.env.CERT_KEY_PATH) : undefined,
 }
 
-async function bootstrap() {
-  if (process.env.OTEL_ENABLED === 'true') {
-    await otelSdk.start()
+async function warmDatabasePool(app: INestApplication): Promise<void> {
+  const config = app.get(TypedConfigService)
+  // With the datasource left uninitialized there is nothing to warm, and every
+  // probe would just reject.
+  if (config.get('skipConnections')) return
+  // The aggressive warmup fills to the ceiling and holds each connection while
+  // it is proven, so it opens in rounds; the floor below fits in one.
+  if (config.get('database.pool.warmup.enabled')) return app.get(DatabasePoolWarmup).warmAtBoot()
+  const minimum = Math.max(0, config.get('database.pool.min') ?? 0)
+  if (minimum === 0) return
+  const dataSource = app.get(DataSource)
+  const warmup = Promise.allSettled(Array.from({ length: minimum }, () => dataSource.query('SELECT 1')))
+  let expire: NodeJS.Timeout
+  const deadline = new Promise<'timeout'>((resolve) => {
+    expire = setTimeout(() => resolve('timeout'), POOL_WARMUP_TIMEOUT_MS)
+  })
+  const outcome = await Promise.race([warmup, deadline])
+  clearTimeout(expire)
+  if (outcome === 'timeout') {
+    Logger.warn(`PG pool warmup exceeded ${POOL_WARMUP_TIMEOUT_MS}ms; continuing startup`, 'Bootstrap')
+    return
   }
+  const failed = outcome.filter((result) => result.status === 'rejected').length
+  if (failed > 0) Logger.warn(`PG pool warmup: ${failed}/${minimum} connections failed`, 'Bootstrap')
+}
+
+async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bufferLogs: true,
     rawBody: true,
@@ -70,7 +95,9 @@ async function bootstrap() {
     // after authentication.
     bodyParser: false,
   })
+  captureNodeRequestTiming(app.getHttpServer())
   app.use(captureRequestTiming)
+  if (process.env.OTEL_ENABLED === 'true') app.use(withRequestInstrumentation)
   installCiWebhookBodyParser(app)
   app.useLogger(app.get(PinoLogger))
   app.flushLogs()
@@ -200,6 +227,7 @@ async function bootstrap() {
     // MCP tools come from the v1 specs (bundled as assets) and the dashboard document,
     // limited to the routes this app registered, so init() runs first.
     await app.init()
+    await warmDatabasePool(app)
     const openapi = (name: string) => parseYaml(readFileSync(join(specDirectory, name), 'utf8'))
     const wsProxy = app.get(BoxliteWsProxyService)
     app.get(McpTools).register({

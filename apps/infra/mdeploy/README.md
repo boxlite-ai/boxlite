@@ -34,7 +34,7 @@ AWS bootstrap and mdeploy currently use different app names; read the
 | Cloud, region/project, registry and resource sizing | Ignored `.mstage.config.json`                                       |
 | Domains, fleet count, secrets and feature settings  | Encrypted stage environment                                         |
 | Container identity                                  | Invocation's `BOXLITE_IMAGE_TAG`                                    |
-| Runner release                                      | Workspace `Cargo.toml`, or invocation's `VERSION`                   |
+| Runner release                                      | Invocation’s `VERSION`, otherwise `workspace.package.version` from Cargo.toml                   |
 | Runner commit build                                 | `RUNNER_ARTIFACT_SOURCE=build` and `RUNNER_ARTIFACT_REF=<full-sha>` |
 
 See [configuration](../docs/configuration.md) for writing and verifying each input.
@@ -205,7 +205,7 @@ exist in GHCR; the workflow imports their digests into the target stage's AR/ECR
 enforces that stage's scan policy before deployment. Missing GHCR images stop the run and print
 a manual `mbuild-release` dispatch command. Deployment never starts a release build.
 GCP imports and scans use `GCP_IMAGE_PUBLISHER`; the job restores `GCP_DEPLOYER` before image verification and apply.
-It is the public rollout entrypoint; the internal CLI receives the same `components` selection for preview and apply.
+The workflow uses the CLI default for a full preview or apply and passes an explicit component for a scoped deployment.
 
 | Selection | GCP deployment scope |
 | --- | --- |
@@ -215,11 +215,16 @@ It is the public rollout entrypoint; the internal CLI receives the same `compone
 
 AWS/SST supports only `api+runner`; individual API/Runner selection fails before artifact preparation.
 GCP scoped updates require an existing workload and do not bootstrap a new stack.
+
 The first Cloud Apps deployment requires `api+runner` to create its worker and source-storage grants.
 Runner selection refuses changed host counts, labels or policy membership; reconcile those through a full deployment.
+
 Component routing handles each selection explicitly and checks exhaustiveness at compile time.
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.
 VMs, disks, proxy, database and other shared resources are outside the individual component targets.
+
+On GCP, API-only updates skip runner placement checks. Runner-only and full updates require any pending runner VM or disk operations to be reconciled.
+
 The API and Runner keep their existing environment groups and assembly; changing a store value alone does not update a running workload.
 For a configuration-only change, select its component and reuse the deployed artifact ref.
 
@@ -227,21 +232,25 @@ Pulumi still evaluates the full inline program and validates its inputs, using r
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
 On GCP, a Runner-only release plan validates the Runner manifest and archive digests and targets the Runner OS policies and artifact access grant.
-It can use a release that predates the Secret Server image. API and full GCP release plans require a digest for each image deployed in the selected stage.
-For example, `dev2` uses four images. GCP `dev`, `stage` and `prod` also require the Secret Server digest.
+It can use a release that predates the Secret Server image. API-only checks the API digest. A full deployment checks all images selected for its stage and cloud before the mstage callback.
+
+For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
 On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
-For a commit or stage tag, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
+For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
 For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 
-A commit or open PR merge commit is accepted for `dev` and `stage`; both may use candidate workflow branches.
-`prod` requires a published release; release dispatches run from `main`.
-Stage resolves stable tags to their commits and uses SHA-tagged images and a commit Runner build.
+Dev and stage accept a full SHA, an open mergeable PR into `main`, or `HEAD` (the workflow commit). Commit deployments run infrastructure and build the selected components at that resolved SHA. A stable version uses the workflow commit for infrastructure and pinned release artifacts in every stage. Prod requires the workflow on `main` and a release commit reachable from `main`. Dev and stage also admit custom workflow branches.
+
 The Runner archive version comes from the same commit as the build, including when the deployment workflow runs from another branch.
-Dev/prod release deployments import the existing version-qualified images from GHCR.
-Commit images and Runner artifacts each have a parallel plan/build matrix leg with isolated checkout and cloud credentials.
-Review both pending preparation jobs as one target Environment batch; commit deployment requires a separate approval.
-Published releases verify, import and deploy within one protected job, requiring one approval.
+Release deployments import the existing version-qualified images from GHCR.
+When the target GitHub Environment requires reviewers, a commit or PR has two approval stages.
+
+1. **Approve the selected builds.** Images and Runner artifacts have separate parallel jobs. When both are selected, wait until both jobs are pending to approve them together.
+2. **Approve deployment after all selected builds succeed.** The final job calls Backoffice to prepare mstage only after approval, then runs preview or apply.
+
+A failed build or a rejected or cancelled final approval prevents the mstage callback. A stable tag uses one protected deployment job and one target Environment approval for verification, import and deployment.
+
 The shared image and deployment actions preserve the same artifact and apply checks. Check actual environment reviewers and branch protections separately: source
 configuration is not evidence of the live GitHub settings.
 
@@ -359,11 +368,17 @@ and high successful fetch counts.
 The default volume threshold is 100 successful requests for one Runner in five minutes, summed across revisions.
 `SECRET_SERVER_FETCH_LIMIT` overrides that count. Fetch-side metrics start receiving events when the fetch handler is deployed.
 
+### Extra Runner registration
+
+Registration accepts HTTP 201 and 409. On GCP, every registration POST that returns 401 triggers a retry, including failures caused by an invalid admin key.
+AWS registration fails immediately on 401. Both providers fail immediately on 403.
+
+Retries wait 5, 10, then 20 seconds, followed by 30-second intervals. The five-minute deadline starts at the first POST for each Runner.
+Network errors, 429s and server errors share a four-attempt budget.
+
 ### Verify a rollout
 
-1. For dev infrastructure changes, dispatch from an upstream task branch at the exact deployment PR head, targeting a PR based on `main`.
-   For stage, dispatch from `main` and select a stable tag. A full deployment uses that tag's infrastructure.
-   A scoped rollback uses the dispatch commit's deployment tool and the tag's application or Runner code.
+1. Select the workflow branch and candidate ref. For a PR, review the resolved merge commit. For a stable release, review the workflow commit and the published artifact digests.
    Every stage API-only candidate (tag, SHA or PR merge commit) must support the worker role and register CloudAppWorker.
    The workflow checks the selected commit before building images. For example, `v0.16.1` passes and `v0.16.0` is refused.
    For prod in Backoffice, select

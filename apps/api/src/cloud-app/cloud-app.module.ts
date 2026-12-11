@@ -13,6 +13,7 @@ import { CloudAppCredentials } from './cloud-app-credentials'
 import { CloudAppDomains } from './cloud-app-domains'
 import { CloudAppController } from './cloud-app.controller'
 import { CloudAppInternalController } from './cloud-app-internal.controller'
+import { CloudAppAuthController } from './cloud-app-auth.controller'
 import { CloudAppWorker } from './cloud-app-worker'
 import { CloudAppWebsocket } from './cloud-app-websocket'
 
@@ -27,7 +28,7 @@ import { CloudAppWebsocket } from './cloud-app-websocket'
     CloudAppWorker,
     CloudAppWebsocket,
   ],
-  controllers: [CloudAppController, CloudAppInternalController],
+  controllers: [CloudAppController, CloudAppAuthController, CloudAppInternalController],
   exports: [CloudAppService, CloudAppWebsocket],
 })
 export class CloudAppModule {}

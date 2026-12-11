@@ -1,6 +1,10 @@
 //! ShimController and ShimHandler - Universal process management for all Box engines.
 
-use std::{path::PathBuf, process::Child, sync::Mutex, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use crate::{
     BoxID,
@@ -13,7 +17,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use super::watchdog;
 use super::{
     VmmController, VmmHandler as VmmHandlerTrait, VmmMetrics,
-    spawn::{ShimSpawner, SpawnedShim},
+    spawn::{ShimSpawner, SpawnedChild, SpawnedShim},
 };
 
 // ============================================================================
@@ -29,9 +33,11 @@ pub struct ShimHandler {
     #[allow(dead_code)]
     box_id: BoxID,
     /// Child process handle for proper lifecycle management.
-    /// When we spawn the process, we keep the Child to properly wait() on stop.
+    /// When we spawn the process, we keep the handle to properly wait() on stop.
     /// When we attach to an existing process, this is None.
-    process: Option<Child>,
+    process: Option<SpawnedChild>,
+    // A failed state write can retry stop on this handler after its PID was released.
+    stopped: bool,
     /// Watchdog keepalive. Dropping closes the pipe write end, delivering
     /// POLLHUP to the shim and triggering graceful shutdown.
     /// Defense-in-depth: even if `stop()` is never called, dropping the
@@ -55,6 +61,7 @@ impl ShimHandler {
             pid,
             box_id,
             process: Some(spawned.child),
+            stopped: false,
             keepalive: spawned.keepalive,
             metrics_sys: Mutex::new(sysinfo::System::new()),
         }
@@ -73,6 +80,7 @@ impl ShimHandler {
             pid,
             box_id,
             process: None,
+            stopped: false,
             keepalive: None,
             metrics_sys: Mutex::new(sysinfo::System::new()),
         }
@@ -87,82 +95,78 @@ impl ShimHandler {
         // Graceful shutdown: SIGTERM first, wait, then SIGKILL if needed.
         // This gives libkrun time to flush its virtio-blk buffers to disk,
         // preventing qcow2 corruption.
-        const GRACEFUL_SHUTDOWN_TIMEOUT_MS: u64 = 2000;
+        let timeout = Duration::from_secs(2);
 
-        if let Some(mut process) = self.process.take() {
-            // Step 1: Send SIGTERM for graceful shutdown
-            let pid = process.id();
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-
-            // Step 2: Wait with timeout for process to exit
-            let start = std::time::Instant::now();
-            loop {
-                match process.try_wait() {
-                    Ok(Some(_)) => {
-                        // Process exited gracefully
-                        return Ok(());
-                    }
-                    Ok(None) => {
-                        // Still running, check timeout
-                        if start.elapsed().as_millis() > GRACEFUL_SHUTDOWN_TIMEOUT_MS as u128 {
-                            // Timeout - force kill
-                            let _ = process.kill();
-                            let _ = process.wait();
-                            return Ok(());
-                        }
-                        // Brief sleep before checking again
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    Err(_) => {
-                        // Error checking status - try to kill anyway
-                        let _ = process.kill();
-                        let _ = process.wait();
-                        return Ok(());
-                    }
-                }
-            }
-        } else {
-            // Attached mode: use SIGTERM then SIGKILL with polling
-            // We don't have a Child handle, so we use waitpid/kill directly
-            unsafe {
-                libc::kill(self.pid as i32, libc::SIGTERM);
-            }
-
-            // Poll for exit with timeout
-            let start = std::time::Instant::now();
-            loop {
-                let mut status: i32 = 0;
-                let result = unsafe { libc::waitpid(self.pid as i32, &mut status, libc::WNOHANG) };
-
-                if result > 0 {
-                    // Process exited gracefully (we reaped it)
-                    return Ok(());
-                }
-                if result < 0 {
-                    // Error - process may not be our child (common in attached mode)
-                    // Fall back to checking if process still exists
-                    let exists = crate::util::is_process_alive(self.pid);
-                    if !exists {
-                        return Ok(()); // Already dead
-                    }
-                }
-                // result == 0 means still running
-
-                if start.elapsed().as_millis() > GRACEFUL_SHUTDOWN_TIMEOUT_MS as u128 {
-                    // Timeout - force kill
-                    unsafe {
-                        libc::kill(self.pid as i32, libc::SIGKILL);
-                    }
-                    return Ok(());
-                }
-
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+        if self.stopped {
+            return Ok(());
         }
+        if let Some(child) = self.process.as_mut() {
+            let pid = child.id() as libc::pid_t;
+            Self::stop_spawned_child(child, timeout).or_else(|error| {
+                // A host can consume the child's wait status. Signal zero checks
+                // whether the recorded PID is absent without signalling a new owner.
+                if error.raw_os_error() == Some(libc::ECHILD)
+                    && unsafe { libc::kill(pid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                }
+            })
+        } else {
+            // A reattached shim can still be our child. Both signal phases
+            // wait for its exit status, including after escalation.
+            let pid = i32::try_from(self.pid)
+                .ok()
+                .filter(|pid| *pid > 0)
+                .ok_or_else(|| {
+                    BoxliteError::InvalidArgument(format!("invalid shim PID {}", self.pid))
+                })?;
+            let monitor = crate::util::ProcessMonitor::new(self.pid);
+            for signal in [libc::SIGTERM, libc::SIGKILL] {
+                if unsafe { libc::kill(pid, signal) } < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(error.into());
+                    }
+                }
+                let deadline = Instant::now() + timeout;
+                loop {
+                    if monitor.try_reap_or_gone()? {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            Err(BoxliteError::Engine(format!(
+                "shim {pid} did not exit after SIGKILL"
+            )))
+        }
+    }
 
-        #[allow(unreachable_code)]
+    fn stop_spawned_child(child: &mut SpawnedChild, timeout: Duration) -> std::io::Result<()> {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        // SAFETY: the PID comes from a successfully spawned child.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + timeout;
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                if let Err(error) = child.kill()
+                    && error.raw_os_error() != Some(libc::ESRCH)
+                {
+                    return Err(error);
+                }
+                child.wait()?;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         Ok(())
     }
 }
@@ -182,6 +186,7 @@ impl VmmHandlerTrait for ShimHandler {
         // buffers first (a cgroup kill is a hard kill; reaping mid-flush risks
         // qcow2 corruption). Best-effort and idempotent.
         let result = self.graceful_stop();
+        self.stopped = result.is_ok();
         crate::jailer::reap_box(&self.box_id);
         result
     }
@@ -258,6 +263,7 @@ pub struct ShimController {
     options: crate::runtime::options::BoxOptions,
     /// Box filesystem layout (provides paths for stderr, sockets, etc.)
     layout: BoxFilesystemLayout,
+    outbound_revision: Option<crate::net::OutboundRevision>,
 }
 
 impl ShimController {
@@ -294,13 +300,91 @@ impl ShimController {
             box_id,
             options,
             layout,
+            outbound_revision: None,
         })
     }
+
+    pub(crate) fn with_outbound_revision(
+        mut self,
+        revision: Option<crate::net::OutboundRevision>,
+    ) -> Self {
+        self.outbound_revision = revision;
+        self
+    }
+}
+
+fn serialize_shim_config(
+    config: &InstanceSpec,
+    revision: Option<&crate::net::OutboundRevision>,
+) -> BoxliteResult<String> {
+    #[derive(serde::Serialize)]
+    struct Launch<'a> {
+        #[serde(flatten)]
+        config: &'a InstanceSpec,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outbound_revision: Option<&'a crate::net::OutboundRevision>,
+    }
+    serde_json::to_string(&Launch {
+        config,
+        outbound_revision: revision,
+    })
+    .map_err(|e| BoxliteError::Engine(format!("Failed to serialize shim config: {e}")))
+}
+
+fn build_serializable_config(
+    engine: VmmKind,
+    box_id: &BoxID,
+    security: &crate::jailer::SecurityOptions,
+    config: &InstanceSpec,
+    guest_entrypoint: crate::vmm::Entrypoint,
+) -> InstanceSpec {
+    InstanceSpec {
+        engine,
+        box_id: box_id.to_string(),
+        security: security.clone(),
+        nested_virtualization: config.nested_virtualization,
+        cpus: config.cpus,
+        memory_mib: config.memory_mib,
+        kernel: config.kernel.clone(),
+        fs_shares: config.fs_shares.clone(),
+        volume_access: Vec::new(),
+        block_devices: config.block_devices.clone(),
+        guest_entrypoint,
+        transport: config.transport.clone(),
+        ready_transport: config.ready_transport.clone(),
+        guest_rootfs: config.guest_rootfs.clone(),
+        network_backend_spec: config.network_backend_spec.clone(),
+        network_backend_endpoint: None,
+        disable_network: config.disable_network,
+        home_dir: config.home_dir.clone(),
+        console_output: config.console_output.clone(),
+        exit_file: config.exit_file.clone(),
+        detach: config.detach,
+        checkpoint_restore: config.checkpoint_restore.clone(),
+    }
+}
+
+fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(ref checkpoint_path) = config.checkpoint_restore {
+        paths.push(checkpoint_path.clone());
+        for device in config.block_devices.devices() {
+            if device.read_only && !paths.contains(&device.disk_path) {
+                paths.push(device.disk_path.clone());
+            }
+        }
+    }
+    paths
 }
 
 #[async_trait::async_trait]
 impl VmmController for ShimController {
     async fn start(&mut self, config: &InstanceSpec) -> BoxliteResult<Box<dyn VmmHandlerTrait>> {
+        if config.checkpoint_restore.is_some() {
+            self.engine_type
+                .validate_memory_checkpoint("restore", config.nested_virtualization)?;
+        }
+
         tracing::debug!(
             "Preparing config: entrypoint.executable={}, entrypoint.args={:?}",
             config.guest_entrypoint.executable,
@@ -319,35 +403,17 @@ impl VmmController for ShimController {
         let mut guest_entrypoint = config.guest_entrypoint.clone();
         guest_entrypoint.env = env; // Use the modified env with RUST_LOG
 
-        let serializable_config = InstanceSpec {
-            engine: self.engine_type,
-            // Box identification and security (from ShimController)
-            box_id: self.box_id.to_string(),
-            security: self.options.advanced.security.clone(),
-            nested_virtualization: config.nested_virtualization,
-            // VM configuration
-            cpus: config.cpus,
-            memory_mib: config.memory_mib,
-            kernel: config.kernel.clone(),
-            fs_shares: config.fs_shares.clone(),
-            volume_access: Vec::new(),
-            block_devices: config.block_devices.clone(),
+        let serializable_config = build_serializable_config(
+            self.engine_type,
+            &self.box_id,
+            &self.options.advanced.security,
+            config,
             guest_entrypoint,
-            transport: config.transport.clone(),
-            ready_transport: config.ready_transport.clone(),
-            guest_rootfs: config.guest_rootfs.clone(),
-            network_backend_spec: config.network_backend_spec.clone(), // provisioning spec passed to the shim (stands up gvproxy)
-            network_backend_endpoint: None, // Will be populated by shim (not serialized)
-            disable_network: config.disable_network,
-            home_dir: config.home_dir.clone(),
-            console_output: config.console_output.clone(),
-            exit_file: config.exit_file.clone(),
-            detach: config.detach,
-        };
+        );
 
         // Serialize the config for passing to subprocess
-        let config_json = serde_json::to_string(&serializable_config)
-            .map_err(|e| BoxliteError::Engine(format!("Failed to serialize config: {}", e)))?;
+        let config_json =
+            serialize_shim_config(&serializable_config, self.outbound_revision.as_ref())?;
 
         // Clean up stale socket file if it exists (defense in depth)
         // Only relevant for Unix sockets
@@ -370,19 +436,16 @@ impl VmmController for ShimController {
         // Measure subprocess spawn time
         let shim_spawn_start = Instant::now();
         let shim_cache_dir = FilesystemLayout::shims_dir_for(&config.home_dir);
-        // Stage the shim off the Tokio worker thread; keep `cmd.spawn()` on the
+        // Reuse an already-staged shim directly on the caller; only cold misses
+        // enter `spawn_blocking` via singleflight. Keep `cmd.spawn()` on the
         // caller thread so Linux `--die-with-parent` isn't tied to a transient
         // blocking-pool thread and cancelled starts cannot spawn orphaned shims.
         let staged_shim = if self.options.advanced.security.jailer_enabled {
-            let binary_path = self.binary_path.clone();
-            let cache_dir = shim_cache_dir.clone();
-            match tokio::task::spawn_blocking(move || {
-                crate::jailer::shim_cache::stage_shim(&binary_path, &cache_dir)
-            })
-            .await
-            .map_err(|e| BoxliteError::Engine(format!("Failed to join shim staging task: {}", e)))?
+            match crate::jailer::shim_cache::stage_shim_async(&self.binary_path, &shim_cache_dir)
+                .await
             {
                 Ok(staged) => crate::jailer::StagedShim::Staged(staged),
+                Err(err @ BoxliteError::Engine(_)) => return Err(err),
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to stage shim, using original");
                     crate::jailer::StagedShim::Fallback
@@ -400,8 +463,9 @@ impl VmmController for ShimController {
         .with_shim_cache_dir(shim_cache_dir)
         .with_staged_shim(staged_shim)
         .with_nested_virtualization(config.nested_virtualization)
-        .with_volume_access(config.volume_access.clone());
-        let spawned = spawner.spawn(&config_json, config.detach)?;
+        .with_volume_access(config.volume_access.clone())
+        .with_extra_ro_paths(collect_extra_ro_paths(config));
+        let spawned = spawner.spawn_async(&config_json, config.detach).await?;
         // spawn_duration: time to create Box subprocess
         let shim_spawn_duration = shim_spawn_start.elapsed();
 
@@ -430,6 +494,10 @@ impl VmmController for ShimController {
         Ok(Box::new(handler))
     }
 }
+
+#[cfg(test)]
+#[path = "tests/outbound_bootstrap.rs"]
+mod outbound_bootstrap_tests;
 
 #[cfg(test)]
 mod tests {
@@ -586,3 +654,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/shim_checkpoint.rs"]
+mod checkpoint_tests;

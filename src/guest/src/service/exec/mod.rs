@@ -36,9 +36,10 @@ use crate::service::exec::registry::ExecutionLookup;
 use crate::service::exec::state::ExecutionExit;
 use crate::service::server::GuestServer;
 use boxlite_shared::{
-    constants::executor as executor_const, AttachRequest, ExecError, ExecOutput, ExecRequest,
-    ExecResponse, ExecStdin, Execution, KillRequest, KillResponse, ResizeTtyRequest,
-    ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
+    constants::executor as executor_const, exec_stream_response::Event as ExecStreamEvent,
+    AttachRequest, ExecError, ExecOutput, ExecRequest, ExecResponse, ExecStdin,
+    ExecStreamOutputFinished, ExecStreamResponse, Execution, KillRequest, KillResponse,
+    ResizeTtyRequest, ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
 };
 use futures::stream::{Stream, StreamExt as _};
 use std::future::Future;
@@ -121,12 +122,7 @@ impl GuestServer {
         exec_id: &str,
     ) -> Result<ExecutionExit, ExecutionError> {
         debug!(execution_id = %exec_id, "wait request");
-        match self.execution_lookup(exec_id).await? {
-            ExecutionLookup::Live(state) => Ok(state.wait_exit(exec_id).await),
-            ExecutionLookup::Retained { snapshot, .. } | ExecutionLookup::Tombstone(snapshot) => {
-                Ok(snapshot.exit)
-            }
-        }
+        Ok(wait_for_execution(self.execution_lookup(exec_id).await?, exec_id).await)
     }
 
     /// Signal the execution. `false` means the process had already exited.
@@ -219,6 +215,29 @@ impl Execution for GuestServer {
         Ok(Response::new(start_execution(self, req, None).await))
     }
 
+    type ExecStreamStream =
+        Pin<Box<dyn Stream<Item = Result<ExecStreamResponse, Status>> + Send + 'static>>;
+
+    async fn exec_stream(
+        &self,
+        request: Request<ExecRequest>,
+    ) -> Result<Response<Self::ExecStreamStream>, Status> {
+        let started = start_execution(self, request.into_inner(), None).await;
+        if started.error.is_some() {
+            return Ok(Response::new(Box::pin(futures::stream::iter([Ok(
+                exec_stream_frame(ExecStreamEvent::Started(started)),
+            )]))));
+        }
+
+        let id = started.execution_id.clone();
+        let lookup = self.execution_lookup(&id).await;
+        let output = self.attach_execution(&id).await;
+        let exit = async move { Ok(wait_for_execution(lookup?, &id).await.into()) };
+        Ok(Response::new(Box::pin(execution_frames(
+            started, output, exit,
+        ))))
+    }
+
     async fn list_executions(
         &self,
         _request: Request<boxlite_shared::ListExecutionsRequest>,
@@ -267,13 +286,7 @@ impl Execution for GuestServer {
         let exit = self
             .wait_execution(&request.into_inner().execution_id)
             .await?;
-        Ok(Response::new(WaitResponse {
-            exit_code: exit.exit_code,
-            signal: exit.signal,
-            timed_out: false,
-            duration_ms: 0,
-            error_message: exit.error_message,
-        }))
+        Ok(Response::new(exit.into()))
     }
 
     async fn kill(&self, request: Request<KillRequest>) -> Result<Response<KillResponse>, Status> {
@@ -311,6 +324,85 @@ impl Execution for GuestServer {
                 error: Some(reason.to_string()),
             },
         }))
+    }
+}
+
+async fn wait_for_execution(lookup: ExecutionLookup, exec_id: &str) -> ExecutionExit {
+    match lookup {
+        ExecutionLookup::Live(state) => state.wait_exit(exec_id).await,
+        ExecutionLookup::Retained { snapshot, .. } | ExecutionLookup::Tombstone(snapshot) => {
+            snapshot.exit
+        }
+    }
+}
+
+impl From<ExecutionExit> for WaitResponse {
+    fn from(exit: ExecutionExit) -> Self {
+        Self {
+            exit_code: exit.exit_code,
+            signal: exit.signal,
+            timed_out: false,
+            duration_ms: 0,
+            error_message: exit.error_message,
+        }
+    }
+}
+
+fn exec_stream_frame(event: ExecStreamEvent) -> ExecStreamResponse {
+    ExecStreamResponse { event: Some(event) }
+}
+
+fn execution_frames(
+    started: ExecResponse,
+    output: Result<mpsc::Receiver<Result<ExecOutput, Status>>, ExecutionError>,
+    exit: impl Future<Output = Result<WaitResponse, Status>> + Send,
+) -> impl Stream<Item = Result<ExecStreamResponse, Status>> + Send {
+    async_stream::stream! {
+        yield Ok(exec_stream_frame(ExecStreamEvent::Started(started)));
+        tokio::pin!(exit);
+        let mut exited = None;
+        let diagnostic = match output {
+            Ok(mut output) => loop {
+                tokio::select! {
+                    biased;
+                    result = &mut exit, if exited.is_none() => {
+                        let status = match result {
+                            Ok(status) => status,
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        };
+                        // Keep Wait independent of EOF, which a descendant
+                        // can hold open indefinitely. No early frame is needed
+                        // if the output receiver is already drained.
+                        if !(output.is_closed() && output.is_empty()) {
+                            yield Ok(exec_stream_frame(ExecStreamEvent::ProcessExited(status.clone())));
+                        }
+                        exited = Some(status);
+                    }
+                    next = output.recv() => match next {
+                        Some(Ok(event)) => yield Ok(exec_stream_frame(ExecStreamEvent::Output(event))),
+                        Some(Err(error)) => break format!("Attach stream error: {error}"),
+                        None => break String::new(),
+                    },
+                }
+            },
+            Err(error) => format!("Attach failed: {}", Status::from(error)),
+        };
+        // If exit was already reported, a clean final frame can also close
+        // the output channels. Send a separate marker when EOF comes first
+        // or when a diagnostic must be delivered.
+        if exited.is_none() || !diagnostic.is_empty() {
+            yield Ok(exec_stream_frame(ExecStreamEvent::OutputFinished(
+                ExecStreamOutputFinished { diagnostic },
+            )));
+        }
+        let status = match exited {
+            Some(status) => Ok(status),
+            None => exit.await,
+        };
+        yield status.map(|status| exec_stream_frame(ExecStreamEvent::Exit(status)));
     }
 }
 
@@ -758,13 +850,13 @@ async fn spawn_with_executor(
 /// One revival attempt for a failed exec spawn.
 ///
 /// Retries via `spawn_again` only when the container is provably not running:
-/// a non-running container can never have spawned the command (libcontainer
-/// refuses to build into Created), so the first failure was the Created-window
+/// a Created container can never have spawned the command (the runner refuses
+/// to build into Created), so the first failure was the Created-window
 /// build error and one retry after run_init is safe. A *running* container
-/// must NOT be retried: `spawn_request` can fail in Phase 2 (the PTY console
-/// handshake) after Phase 1 already spawned the process, and a retry would
-/// execute the user's command twice. A Stopped container fails run_init and
-/// the original error is returned unchanged.
+/// must NOT be retried: `spawn_request` can fail while constructing the PTY
+/// handle after spawning the process, and a retry would execute the user's
+/// command twice. A Stopped container fails run_init and the original error
+/// is returned unchanged.
 async fn revive_and_retry<F, Fut, E>(
     container_ref: &std::sync::Arc<tokio::sync::Mutex<crate::container::Container>>,
     spawn_again: F,
@@ -811,7 +903,7 @@ mod container_id_path_tests {
     use nix::unistd::{pipe, write, Pid};
 
     /// The retry gate must not re-spawn when the container is already running:
-    /// `spawn_request` can fail after spawning (the PTY console handshake), and
+    /// `spawn_request` can fail after spawning (PTY handle construction), and
     /// a retry would execute the user's command twice. With the old
     /// `is_running() || run_init()` condition the assertion below fails:
     /// "a running container must not be retried — the command may already have
@@ -819,34 +911,14 @@ mod container_id_path_tests {
     #[tokio::test]
     async fn failed_spawn_on_a_running_container_is_not_retried() {
         use crate::container::Container;
-        use libcontainer::container::{ContainerStatus, State};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use tokio::sync::Mutex;
 
-        // Running state with our own (alive) pid — the same trick as
-        // `run_init_is_noop_when_init_already_running` in lifecycle.rs.
         let dir = tempfile::TempDir::new().expect("create temp dir");
-        let state_root = dir
-            .path()
-            .parent()
-            .expect("temp dir has a parent")
-            .to_path_buf();
-        let id = dir
-            .path()
-            .file_name()
-            .expect("temp dir has a name")
-            .to_string_lossy()
-            .to_string();
-        let state = State::new(
-            &id,
-            ContainerStatus::Running,
-            Some(i32::try_from(std::process::id()).expect("current pid fits in i32")),
-            dir.path().to_path_buf(),
-        );
-        state.save(dir.path()).expect("save libcontainer state");
-
-        let container = Container::for_unit_test(&id, state_root, dir.path().join("bundle"));
+        let mut container =
+            Container::for_unit_test("running", dir.path().into(), dir.path().join("bundle"));
+        container.mark_running_for_unit_test();
         let container_ref = Arc::new(Mutex::new(container));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_closure = Arc::clone(&calls);
@@ -1437,3 +1509,7 @@ mod container_id_path_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/exec_stream.rs"]
+mod exec_stream_tests;

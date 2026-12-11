@@ -9,20 +9,26 @@
 pub(crate) mod mounts;
 
 use chrono::Utc;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Duration;
+use tokio::time::{Instant, sleep_until};
 
 use crate::BaseDiskID;
+use crate::litebox::box_impl::outbound::{MAX_OUTBOUND_RECORDS, OutboundControl};
 use crate::litebox::config::BoxConfig;
 use crate::runtime::id::BoxID;
 use crate::runtime::types::BoxState;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::{Database, db_err};
+
+const OUTBOUND_WRITE_BUDGET: Duration = Duration::from_millis(100);
+const OUTBOUND_WRITE_BACKOFF: Duration = Duration::from_millis(5);
 
 /// Box storage wrapping Database.
 ///
@@ -148,6 +154,22 @@ impl BoxStore {
         Self::write_state(&self.db.conn(), box_id, state, None)
     }
 
+    /// The exit watcher retries after releasing lifecycle admission. A busy
+    /// writer must therefore yield here without holding the SDK connection.
+    pub(crate) fn try_write_exit(
+        db_path: &std::path::Path,
+        box_id: &str,
+        state: &BoxState,
+    ) -> BoxliteResult<()> {
+        let conn = db_err!(rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        ))?;
+        db_err!(conn.busy_timeout(std::time::Duration::ZERO))?;
+        db_err!(conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?;
+        Self::write_state(&conn, box_id, state, None)
+    }
+
     /// Write the lifecycle state, keeping what the row holds besides it: the
     /// runtime overrides, and the directory mounts unless `mounts` replaces
     /// them. A handle that read an older state cannot replace them with its
@@ -165,6 +187,7 @@ impl BoxStore {
             "UPDATE box_state SET status = ?1, pid = ?2, \
              json = json_set(?3, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
+                 '$.outbound_control', json_extract(json, '$.outbound_control'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
              WHERE id = ?4",
@@ -187,7 +210,8 @@ impl BoxStore {
     ) -> BoxliteResult<()> {
         let body = serde_json::to_string(policy)
             .map_err(|error| BoxliteError::Database(error.to_string()))?;
-        let changed = db_err!(self.db.conn().execute(
+        let conn = db_err!(self.outbound_writer())?;
+        let changed = db_err!(conn.execute(
             "UPDATE box_state SET json = json_set(json, '$.outbound_policy', json(?1)) WHERE id = ?2",
             params![body, box_id],
         ))?;
@@ -215,6 +239,108 @@ impl BoxStore {
     // ========================================================================
     // Combined operations
     // ========================================================================
+
+    pub(crate) fn outbound_control(&self, box_id: &str) -> BoxliteResult<Option<OutboundControl>> {
+        let body: Option<String> =
+            db_err!(self.db.conn().query_row(
+            "SELECT json_extract(json, '$.outbound_control') FROM box_state WHERE id = ?1",
+            params![box_id], |row| row.get(0),
+        ).optional())?
+            .ok_or_else(|| BoxliteError::NotFound(box_id.into()))?;
+        body.map(|body| {
+            let control: OutboundControl = serde_json::from_str(&body).map_err(|e| {
+                BoxliteError::Database(format!("invalid outbound control for {box_id}: {e}"))
+            })?;
+            validate_outbound_control(box_id, control)
+        })
+        .transpose()
+    }
+
+    /// Read policy, lifecycle identity and control metadata from one row version.
+    pub(crate) fn outbound_state(
+        &self,
+        box_id: &str,
+    ) -> BoxliteResult<(BoxState, Option<OutboundControl>)> {
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            #[serde(flatten)]
+            state: BoxState,
+            #[serde(default)]
+            outbound_control: Option<OutboundControl>,
+        }
+        let conn = db_err!(
+            self.db
+                .open_separate(OpenFlags::SQLITE_OPEN_READ_ONLY, Duration::from_millis(100))
+        )?;
+        let body: String = db_err!(
+            conn.query_row(
+                "SELECT json FROM box_state WHERE id = ?1",
+                params![box_id],
+                |row| row.get(0),
+            )
+            .optional()
+        )?
+        .ok_or_else(|| BoxliteError::NotFound(box_id.into()))?;
+        let stored: Stored = serde_json::from_str(&body).map_err(|e| {
+            BoxliteError::Database(format!("invalid outbound state for {box_id}: {e}"))
+        })?;
+        let control = stored
+            .outbound_control
+            .map(|value| validate_outbound_control(box_id, value))
+            .transpose()?;
+        Ok((stored.state, control))
+    }
+
+    pub(crate) async fn save_outbound_control(
+        &self,
+        box_id: &str,
+        control: Option<&OutboundControl>,
+        policy: Option<&crate::runtime::options::OutboundNetworkConfig>,
+    ) -> BoxliteResult<()> {
+        let control =
+            serde_json::to_string(&control).map_err(|e| BoxliteError::Database(e.to_string()))?;
+        let policy = policy
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| BoxliteError::Database(e.to_string()))?;
+        let deadline = Instant::now() + OUTBOUND_WRITE_BUDGET;
+        let changed = loop {
+            let result = self.outbound_writer().and_then(|conn| {
+                conn.execute(
+                    "UPDATE box_state SET json = json_set(\
+                     CASE WHEN ?1 IS NULL THEN json ELSE json_set(json, '$.outbound_policy', json(?1)) END, \
+                     '$.outbound_control', json(?2)) WHERE id = ?3",
+                    params![policy, control, box_id],
+                )
+            });
+            match result {
+                Ok(changed) => break changed,
+                Err(error) => {
+                    if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+                        sleep_until((Instant::now() + OUTBOUND_WRITE_BACKOFF).min(deadline)).await;
+                        if Instant::now() < deadline {
+                            continue;
+                        }
+                    }
+                    return Err(BoxliteError::Database(error.to_string()));
+                }
+            }
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.into()));
+        }
+        Ok(())
+    }
+
+    fn outbound_writer(&self) -> rusqlite::Result<Connection> {
+        // Keep the SQLite statement within Box admission without waiting for a
+        // competing writer on the caller's executor thread.
+        let conn = self
+            .db
+            .open_separate(OpenFlags::SQLITE_OPEN_READ_WRITE, Duration::ZERO)?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        Ok(conn)
+    }
 
     /// Save both config and initial state atomically.
     ///
@@ -440,6 +566,35 @@ impl BoxStore {
     }
 }
 
+fn validate_outbound_control(
+    box_id: &str,
+    control: OutboundControl,
+) -> BoxliteResult<OutboundControl> {
+    if control.attempts().count() > MAX_OUTBOUND_RECORDS
+        || (control.pending.is_none() && !control.earlier.is_empty())
+        || control.attempts().filter(|attempt| attempt.fence).count() > 1
+    {
+        return Err(BoxliteError::Database(format!(
+            "invalid outbound control history for {box_id}"
+        )));
+    }
+    let mut revisions = std::collections::HashSet::new();
+    for pending in control.attempts() {
+        if !revisions.insert(pending.candidate.revision.as_str()) {
+            return Err(BoxliteError::Database(format!(
+                "duplicate outbound candidate revision for {box_id}"
+            )));
+        }
+        crate::net::OutboundReplacement::new(pending.expected.clone(), pending.candidate.clone())
+            .map_err(|e| {
+            BoxliteError::Database(format!(
+                "invalid pending outbound control for {box_id}: {e}"
+            ))
+        })?;
+    }
+    Ok(control)
+}
+
 /// Get system boot ID (unique per boot).
 ///
 /// On macOS: Uses kern.bootsessionuuid
@@ -497,6 +652,8 @@ mod tests {
                         source: "/srv/data".into(),
                         target: target.into(),
                         read_only: true,
+                        managed_volume: None,
+                        sub_path: None,
                     });
                     Ok(())
                 })
@@ -534,10 +691,12 @@ mod tests {
             if typed {
                 let mut mount = MountSpec::bind_mount(dir.path().to_str().unwrap(), "//work/./");
                 mount.read_only = true;
+                let mut volume = MountSpec::volume_mount("volume-id", "/managed");
+                volume.sub_path = Some("team/backend".to_string());
                 config.options.mounts = vec![
                     mount,
                     MountSpec::bind_mount(file.to_str().unwrap(), "/file"),
-                    MountSpec::volume_mount("volume-id", "/managed"),
+                    volume,
                 ];
             } else {
                 let mut volume = VolumeSpec::bind_mount(dir.path().to_str().unwrap(), "//work/./");
@@ -553,16 +712,23 @@ mod tests {
             // A row without the mounts field reads as its creation options.
             let reopened = BoxStore::new(Database::open(&path).unwrap());
             let mounts = reopened.mounts(TEST_ID_1).unwrap();
+            let managed = mounts.lookup("/managed").unwrap();
+            assert_eq!(managed.managed_volume.as_deref(), Some("volume-id"));
+            assert_eq!(managed.sub_path.as_deref(), typed.then_some("team/backend"));
+            let mut visible = mounts.visible();
+            assert_eq!(visible.remove(0), managed);
             assert_eq!(
-                mounts.visible(),
+                visible,
                 vec![crate::MountInfo {
                     source: dir.path().into(),
                     target: "/work".into(),
                     read_only: true,
+                    managed_volume: None,
+                    sub_path: None,
                     state: crate::MountState::Configured,
                 }]
             );
-            assert!(mounts.occupied("/managed") && mounts.occupied("/file"));
+            assert!(mounts.occupied("/file"));
             reopened
                 .update_mounts(TEST_ID_1, |mounts| {
                     mounts.forget("/work");
@@ -570,6 +736,15 @@ mod tests {
                         source: "/srv/data".into(),
                         target: "/late".into(),
                         read_only: false,
+                        managed_volume: None,
+                        sub_path: None,
+                    });
+                    mounts.declare(crate::MountOptions {
+                        source: PathBuf::new(),
+                        target: "/new-volume".into(),
+                        read_only: false,
+                        managed_volume: Some("new-volume-id".into()),
+                        sub_path: None,
                     });
                     Ok(())
                 })
@@ -578,14 +753,21 @@ mod tests {
             let reopened = BoxStore::new(Database::open(&path).unwrap());
             let mounts = reopened.mounts(TEST_ID_1).unwrap();
             let mut options = reopened.load_config(TEST_ID_1).unwrap().unwrap().options;
-            mounts.apply_to_boot(&mut options);
+            mounts.apply_to_boot(&mut options).unwrap();
             let targets: Vec<_> = options
                 .volumes
                 .iter()
                 .map(|volume| volume.guest_path.as_str())
                 .chain(options.mounts.iter().map(|mount| mount.target.as_str()))
                 .collect();
-            assert_eq!(targets, ["/file", "/managed", "/late"]);
+            assert_eq!(targets, ["/file", "/managed", "/late", "/new-volume"]);
+
+            let volume = if typed {
+                options.mounts.last().unwrap().source.as_deref()
+            } else {
+                options.volumes.last().unwrap().managed_volume.as_deref()
+            };
+            assert_eq!(volume, Some("new-volume-id"));
             assert!(!mounts.occupied("/work") && mounts.is_added("/late"));
 
             // A file bind whose file is gone reads as a directory, so the box
@@ -609,6 +791,21 @@ mod tests {
             std::fs::write(&file, b"static").unwrap();
             let mounts = reopened.mounts(TEST_ID_1).unwrap();
             assert!(!mounts.occupied("/file") && mounts.lookup("/file").is_none());
+            reopened
+                .db
+                .conn()
+                .execute("DELETE FROM box_state WHERE id = ?1", [TEST_ID_1])
+                .unwrap();
+            assert!(
+                reopened
+                    .declares_volume(TEST_ID_1, &config.options, "volume-id")
+                    .unwrap()
+            );
+            assert!(
+                !reopened
+                    .declares_volume(TEST_ID_1, &config.options, "free")
+                    .unwrap()
+            );
         }
     }
 

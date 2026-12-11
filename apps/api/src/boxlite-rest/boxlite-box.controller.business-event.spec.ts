@@ -5,6 +5,7 @@
 
 import { BoxliteBoxController } from './boxlite-box.controller'
 import { BoxState } from '../box/enums/box-state.enum'
+import { BoxService } from '../box/services/box.service'
 import { Context } from '../common/context/context'
 import { subscribeBusinessEvents } from '../common/utils/business-event.util'
 
@@ -29,6 +30,7 @@ function makeController() {
     start: jest.fn().mockResolvedValue(startedBox),
     stop: jest.fn().mockResolvedValue(startedBox),
     toBoxDto: jest.fn().mockResolvedValue(startedBox),
+    assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
   }
   const commerceBoxLimitService = { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(3) }
   const controller = new BoxliteBoxController(

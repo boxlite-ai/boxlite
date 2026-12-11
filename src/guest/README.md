@@ -43,7 +43,8 @@ host export's permission policy. A retry must match the incarnation's source,
 mode, destination, and actual mounted tree.
 
 A `BindMount` with a `record_key` on `Container.Init` is mounted by the container
-runtime like any whole-directory bind. Once the container is created, before
+runtime like any mount of its kind: a whole directory, or the pinned
+sub-directory of a managed volume. Once the container is created, before
 init runs, the agent records that mount under the key: it resolves the
 destination through init's `/proc/<pid>/root` the way the runtime did, keeps an
 `O_PATH` descriptor on the mount point, and reads the mount ID. It also notes
@@ -55,13 +56,13 @@ directory may sit below an earlier mount and have later ones below it, but it
 must not cover an earlier mount, and no later mount may cover it. Its owner is
 not remapped. `Ping` advertises this with `records_boot_mounts`, which is set
 only where the kernel identifies a mount namespace. A guest without it
-receives the directories created with the box as plain binds.
+receives the mounts created with the box as declared, without a record.
 
 Two recorded mounts that resolve to one mount, through an image link between
 their destinations or two spellings of one target, fail `Container.Init`:
-neither could be detached alone. `Detach` also refuses a recorded directory
-that has one of the runtime's other mounts at or below it, files and volumes
-included, because a lazy detach would take that mount along.
+neither could be detached alone. `Detach` also refuses a recorded mount that
+has one of the runtime's other mounts at or below it, files included, because
+a lazy detach would take that mount along.
 
 The incarnation record retains the original cloned-tree descriptor. This pins
 the mounted tree rather than the directory underneath it, preventing mount-ID
@@ -112,7 +113,8 @@ unit suite also covers root publication rollback and OCI bookkeeping.
 | --- | --- | --- |
 | System mounts, hostname, agent limits | Agent bootstrap | `init.krun` |
 | Writable `/tmp`, `/var/tmp`, `/run` | Before the zygote fork | Existing async startup |
-| Sysctl hardening and zygote | Before Tokio | Before Tokio |
+| Zygote | Before Tokio | Before Tokio |
+| Sysctl hardening | `serve_after_bind` (after listener bind) | `serve_after_bind` (after listener bind) |
 | Reaper, loopback and RPC listener | Agent | Agent |
 | Fatal startup error, help, or panic | Sync and restart | Conventional process exit |
 
@@ -134,7 +136,7 @@ PID 1 uses `HOSTNAME`, defaulting to `localhost`, and matches libkrun's agent li
 `NPROC=4096/8192` and `NOFILE=1048576/1048576` (soft/hard).
 OCI workload limits remain independent.
 
-Loopback comes up before the RPC listener, including when external networking is disabled.
+Sysctl hardening and loopback configuration run in `serve_after_bind` after the RPC listener is bound and before RPCs are served, except for TCP listeners on `127.0.0.1`, which bring up loopback before binding; loopback is configured even when external networking is disabled.
 The zygote resets its inherited panic hook before creating container PID namespaces, so a child panic cannot acquire the guest-init reset policy.
 Failed fatal diagnostics do not abort the reset path; a rejected reset parks init for host cleanup.
 Successful container exit and host-driven Shutdown keep their existing exit-record and RPC ordering.
@@ -145,8 +147,8 @@ Successful container exit and host-driven Shutdown keep their existing exit-reco
 
 - `SIGTERM` (signal 15, bit 14 / `0x4000`) is delivered to container PID 1 (`SIGNAL_UNKILLABLE` in its PID namespace) only when `SigCgt` or `SigBlk` has bit 14 set.
 - When neither `SigCgt` nor `SigBlk` handles `SIGTERM` (for example `SIG_DFL` or `SIG_IGN`), or when `timeout_ms == 0`, `Container::shutdown` skips `SIGTERM` and its polling loop and sends `SIGKILL` immediately.
-- `LibContainer::load` marks containers without a PID as `Stopped` (`!container.can_kill()`), so `Container::shutdown` returns `Ok(())` without signaling; if `/proc/<pid>/status` cannot be read or parsed for a running init, shutdown falls back conservatively to sending `SIGTERM` and waiting up to `timeout_ms`.
-- This check is based on container PID 1's signal disposition (after `ExecutionRegistry::shutdown_all` has already stopped managed exec processes); when `SIGTERM` is skipped, `Container::shutdown` sends `SIGKILL` directly to the container cgroup, so unmanaged descendants under a non-`exec` shell wrapper do not receive `SIGTERM`.
+- Only containers in `Status::Running` enter the `SIGTERM` check and polling loop; `Created` or `Stopped` containers skip `SIGTERM` and proceed directly to zygote force-kill/cgroup cleanup. If `/proc/<pid>/status` cannot be read or parsed for a running init, shutdown falls back conservatively to sending `SIGTERM` and waiting up to `timeout_ms`.
+- This check is based on container PID 1's signal disposition (after `ExecutionRegistry::shutdown_all` has already stopped managed exec processes); when `SIGTERM` is skipped, `Container::shutdown` sends `SIGKILL` directly to container init and its cgroup, so unmanaged descendants under a non-`exec` shell wrapper do not receive `SIGTERM`.
 - Guest `Shutdown` Step 2b (`exit_slot` -> `exit_file`, yielding exit code `137` on `SIGKILL`) and Step 3 (`sync()`) remain unchanged.
 
 Run `make test:unit:guest FILTER=container::lifecycle::shutdown_tests` on Linux to verify `/proc/<pid>/status` parsing and real-process shutdown behavior.

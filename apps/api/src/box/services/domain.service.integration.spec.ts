@@ -318,6 +318,10 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     return box
   }
 
+  function publicPreviewTarget(box: Box, port: number) {
+    return { boxId: box.id, port, organizationId: box.organizationId, activityExtendsLifetime: true }
+  }
+
   function setLimit(organizationId: string, limit: number) {
     return dataSource.query(`UPDATE "${schemaName}"."organization" SET "domain_count_limit" = $1 WHERE "id" = $2`, [
       limit,
@@ -482,7 +486,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
 
     await tunnels.prepare(box.id, 3000)
 
-    await expect(preview.resolveDomain(`demo1.${APP_DOMAIN}`)).resolves.toEqual({ boxId: box.id, port: 3000 })
+    await expect(preview.resolveDomain(`demo1.${APP_DOMAIN}`)).resolves.toEqual(publicPreviewTarget(box, 3000))
   })
 
   it('keeps a private tunnel private when a domain is bound to its port', async () => {
@@ -496,7 +500,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
 
     await tunnels.revoke(box.id, 3000)
     await tunnels.prepare(box.id, 3000)
-    await expect(preview.resolveDomain(`demo1.${APP_DOMAIN}`)).resolves.toEqual({ boxId: box.id, port: 3000 })
+    await expect(preview.resolveDomain(`demo1.${APP_DOMAIN}`)).resolves.toEqual(publicPreviewTarget(box, 3000))
   })
 
   it('routes several names to one port', async () => {
@@ -509,8 +513,8 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     await service.claim(box.organizationId, 'second')
     await service.bind(box, 3000, `second.${APP_DOMAIN}`)
 
-    await expect(preview.resolveDomain(`first1.${APP_DOMAIN}`)).resolves.toEqual({ boxId: box.id, port: 3000 })
-    await expect(preview.resolveDomain(`second.${APP_DOMAIN}`)).resolves.toEqual({ boxId: box.id, port: 3000 })
+    await expect(preview.resolveDomain(`first1.${APP_DOMAIN}`)).resolves.toEqual(publicPreviewTarget(box, 3000))
+    await expect(preview.resolveDomain(`second.${APP_DOMAIN}`)).resolves.toEqual(publicPreviewTarget(box, 3000))
     expect(await heldNames(ORG)).toEqual([
       { hostname: `first1.${APP_DOMAIN}`, box_id: box.id, port: 3000 },
       { hostname: `second.${APP_DOMAIN}`, box_id: box.id, port: 3000 },
@@ -718,7 +722,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
 
     await tunnels.prepare(box.id, 3000)
 
-    await expect(preview.resolveDomain(`demo1.${APP_DOMAIN}`)).resolves.toEqual({ boxId: box.id, port: 3000 })
+    await expect(preview.resolveDomain(`demo1.${APP_DOMAIN}`)).resolves.toEqual(publicPreviewTarget(box, 3000))
   })
 
   it('domain retention: a destroy event keeps every target until explicit unbind', async () => {

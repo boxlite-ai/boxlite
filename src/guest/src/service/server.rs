@@ -1,13 +1,14 @@
 use crate::container::Container;
 use crate::layout::GuestLayout;
 use crate::service::exec::registry::ExecutionRegistry;
-use boxlite_shared::{BoxTransport, BoxliteResult};
-use std::collections::HashMap;
+use boxlite_shared::{BoxTransport, BoxliteError, BoxliteResult};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tonic::transport::Server;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 /// Guest initialization state.
 ///
@@ -36,11 +37,17 @@ pub(crate) struct GuestServer {
     /// Container registry: container_id -> Container
     pub containers: Arc<Mutex<HashMap<String, Arc<Mutex<Container>>>>>,
 
+    /// Container IDs currently undergoing `Container.Init` before insertion
+    /// into `containers`. Reserving an ID here before `prepare_rootfs` ensures
+    /// duplicate or concurrent `Init` calls never touch an existing or
+    /// in-flight container's bundle.
+    pub initializing_containers: Arc<std::sync::Mutex<HashSet<String>>>,
+
     /// Execution registry for tracking running executions
     pub registry: ExecutionRegistry,
 
     /// Independently reconfigurable embedded SSH listener.
-    pub ssh_manager: crate::service::ssh::SshManager,
+    pub ssh_manager: Arc<crate::service::ssh::SshManager>,
 
     /// Mount points frozen by Quiesce RPC, thawed by Thaw RPC.
     pub frozen_mounts: Mutex<Vec<PathBuf>>,
@@ -75,8 +82,9 @@ impl GuestServer {
             layout,
             init_state: Arc::new(Mutex::new(GuestInitState::default())),
             containers: Arc::new(Mutex::new(HashMap::new())),
+            initializing_containers: Arc::new(std::sync::Mutex::new(HashSet::new())),
             registry: ExecutionRegistry::new(),
-            ssh_manager: crate::service::ssh::SshManager::default(),
+            ssh_manager: Arc::new(crate::service::ssh::SshManager::default()),
             frozen_mounts: Mutex::new(Vec::new()),
             allow_clock_sync: false,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -104,13 +112,13 @@ impl GuestServer {
     /// all guest gRPC services on a single port.
     ///
     /// If `notify_uri` is provided, connects to that URI after the server
-    /// is ready to serve, signaling readiness to the host.
+    /// binds, signaling the host while boot preparation finishes.
     pub async fn run(
         mut self,
         listen_uri: String,
         notify_uri: Option<String>,
     ) -> BoxliteResult<()> {
-        info!("Starting tonic gRPC server");
+        debug!("Starting tonic gRPC server");
 
         // Parse the listen URI to determine transport type
         let transport = BoxTransport::from_uri(&listen_uri).map_err(|e| {
@@ -120,10 +128,21 @@ impl GuestServer {
             ))
         })?;
 
-        info!("Parsed transport from URI: {:?}", transport);
+        debug!("Parsed transport from URI: {:?}", transport);
 
         // Only the vsock listener verifies the host CID before serving RPCs.
         self.allow_clock_sync = matches!(&transport, BoxTransport::Vsock { .. });
+
+        // TCP on 127.0.0.1 needs loopback before binding or notifying.
+        let loopback_ready = matches!(&transport, BoxTransport::Tcp { .. })
+            || notify_uri
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with("tcp://"));
+        if loopback_ready {
+            prepare_loopback().await?;
+        }
+
+        let boot_layout = self.layout.clone();
 
         // Wrap self in Arc for sharing across services
         let server = Arc::new(self);
@@ -141,7 +160,7 @@ impl GuestServer {
                 use tokio_stream::StreamExt as _;
                 use tokio_vsock::{VsockAddr, VsockListener, VMADDR_CID_ANY};
 
-                info!("Binding to vsock port {}", port);
+                debug!("Binding to vsock port {}", port);
                 let addr = VsockAddr::new(VMADDR_CID_ANY, port);
                 let listener = VsockListener::bind(addr).map_err(|e| {
                     boxlite_shared::errors::BoxliteError::Internal(format!(
@@ -149,12 +168,8 @@ impl GuestServer {
                         e
                     ))
                 })?;
-                info!("Listening on vsock://{}:{}", VMADDR_CID_ANY, port);
-                eprintln!(
-                    "[guest] T+{}ms: server bound (vsock:{})",
-                    crate::boot_elapsed_ms(),
-                    port
-                );
+                debug!("Listening on vsock://{}:{}", VMADDR_CID_ANY, port);
+                crate::boot_timing_log(format_args!("server bound (vsock:{port})"));
 
                 // AF_VSOCK is not a trust boundary by itself: a tenant process
                 // can make a loopback vsock connection from inside the VM. All
@@ -177,21 +192,13 @@ impl GuestServer {
                         Err(error) => Some(Err(error)),
                     });
 
-                tokio::spawn(async move {
-                    if let Err(e) = notify_host_ready(notify_uri).await {
-                        warn!("Failed to notify host: {}", e);
-                    }
-                });
-
-                server_builder
-                    .serve_with_incoming(incoming)
-                    .await
-                    .map_err(|e| {
-                        boxlite_shared::errors::BoxliteError::Internal(format!(
-                            "Server error: {}",
-                            e
-                        ))
-                    })?;
+                serve_after_bind(
+                    server_builder.serve_with_incoming(incoming),
+                    notify_uri,
+                    boot_layout,
+                    loopback_ready,
+                )
+                .await?;
             }
 
             BoxTransport::Unix { socket_path } => {
@@ -207,63 +214,36 @@ impl GuestServer {
                     std::fs::create_dir_all(parent)?;
                 }
 
-                info!("Binding to Unix socket: {}", socket_path.display());
+                debug!("Binding to Unix socket: {}", socket_path.display());
                 let listener = tokio::net::UnixListener::bind(&socket_path)?;
-                info!("Listening on unix://{}", socket_path.display());
-                eprintln!(
-                    "[guest] T+{}ms: server bound (unix)",
-                    crate::boot_elapsed_ms()
-                );
+                debug!("Listening on unix://{}", socket_path.display());
+                crate::boot_timing_log("server bound (unix)");
 
-                let incoming = UnixListenerStream::new(listener);
-
-                tokio::spawn(async move {
-                    if let Err(e) = notify_host_ready(notify_uri).await {
-                        warn!("Failed to notify host: {}", e);
-                    }
-                });
-
-                server_builder
-                    .serve_with_incoming(incoming)
-                    .await
-                    .map_err(|e| {
-                        boxlite_shared::errors::BoxliteError::Internal(format!(
-                            "Server error: {}",
-                            e
-                        ))
-                    })?;
+                serve_after_bind(
+                    server_builder.serve_with_incoming(UnixListenerStream::new(listener)),
+                    notify_uri,
+                    boot_layout,
+                    loopback_ready,
+                )
+                .await?;
             }
 
             BoxTransport::Tcp { port } => {
                 use tokio_stream::wrappers::TcpListenerStream;
 
                 let addr = format!("127.0.0.1:{}", port);
-                info!("Binding to TCP address: {}", addr);
+                debug!("Binding to TCP address: {}", addr);
                 let listener = tokio::net::TcpListener::bind(&addr).await?;
-                info!("Listening on tcp://{}", addr);
-                eprintln!(
-                    "[guest] T+{}ms: server bound (tcp:{})",
-                    crate::boot_elapsed_ms(),
-                    port
-                );
+                debug!("Listening on tcp://{}", addr);
+                crate::boot_timing_log(format_args!("server bound (tcp:{port})"));
 
-                let incoming = TcpListenerStream::new(listener);
-
-                tokio::spawn(async move {
-                    if let Err(e) = notify_host_ready(notify_uri).await {
-                        warn!("Failed to notify host: {}", e);
-                    }
-                });
-
-                server_builder
-                    .serve_with_incoming(incoming)
-                    .await
-                    .map_err(|e| {
-                        boxlite_shared::errors::BoxliteError::Internal(format!(
-                            "Server error: {}",
-                            e
-                        ))
-                    })?;
+                serve_after_bind(
+                    server_builder.serve_with_incoming(TcpListenerStream::new(listener)),
+                    notify_uri,
+                    boot_layout,
+                    loopback_ready,
+                )
+                .await?;
             }
         }
 
@@ -271,18 +251,54 @@ impl GuestServer {
     }
 }
 
+async fn prepare_loopback() -> BoxliteResult<()> {
+    crate::network::configure_loopback().await?;
+    crate::boot_timing_log("loopback ready");
+    Ok(())
+}
+
+async fn poll_or_spawn(fut: impl Future<Output = ()> + Send + 'static) {
+    let mut fut = Box::pin(fut);
+    // Initiate the connect before synchronous boot preparation, without
+    // yielding the boot task or waiting for the notification to complete.
+    if futures::poll!(&mut fut).is_pending() {
+        tokio::spawn(fut);
+    }
+}
+
+async fn serve_after_bind(
+    serve: impl Future<Output = Result<(), tonic::transport::Error>>,
+    notify_uri: Option<String>,
+    layout: GuestLayout,
+    loopback_ready: bool,
+) -> BoxliteResult<()> {
+    if let Some(uri) = notify_uri {
+        poll_or_spawn(async move {
+            if let Err(e) = notify_host_ready(uri).await {
+                warn!("Failed to notify host: {e}");
+            }
+        })
+        .await;
+    }
+
+    crate::sysctl::apply_boot_hardening()?;
+    crate::boot_timing_log("kernel hardening applied");
+    if !loopback_ready {
+        prepare_loopback().await?;
+    }
+    debug!("Preparing guest layout at {}", layout.base().display());
+    layout.prepare_base()?;
+
+    // RPCs are only served after boot preparation completes.
+    serve
+        .await
+        .map_err(|e| BoxliteError::Internal(format!("Server error: {e}")))
+}
+
 /// Notify host that guest is ready by connecting to the notify URI.
 ///
 /// The connection itself is the signal - no data needs to be sent.
-async fn notify_host_ready(notify_uri: Option<String>) -> BoxliteResult<()> {
-    let uri = match notify_uri {
-        Some(uri) => uri,
-        None => {
-            info!("No notify URI provided, skipping host notification");
-            return Ok(());
-        }
-    };
-
+async fn notify_host_ready(uri: String) -> BoxliteResult<()> {
     let transport = BoxTransport::from_uri(uri.as_str()).map_err(|e| {
         boxlite_shared::errors::BoxliteError::Internal(format!(
             "Invalid notify URI '{}': {}",
@@ -294,7 +310,7 @@ async fn notify_host_ready(notify_uri: Option<String>) -> BoxliteResult<()> {
         BoxTransport::Vsock { port } => {
             use tokio_vsock::{VsockAddr, VsockStream, VMADDR_CID_HOST};
 
-            info!("Notifying host via vsock:{}", port);
+            debug!("Notifying host via vsock:{}", port);
             let addr = VsockAddr::new(VMADDR_CID_HOST, port);
             let _stream = VsockStream::connect(addr).await.map_err(|e| {
                 boxlite_shared::errors::BoxliteError::Internal(format!(
@@ -302,16 +318,12 @@ async fn notify_host_ready(notify_uri: Option<String>) -> BoxliteResult<()> {
                     e
                 ))
             })?;
-            eprintln!(
-                "[guest] T+{}ms: host notified (vsock:{})",
-                crate::boot_elapsed_ms(),
-                port
-            );
-            info!("Host notified successfully");
+            crate::boot_timing_log(format_args!("host notified (vsock:{port})"));
+            debug!("Host notified successfully");
             // Connection itself signals readiness, drop immediately
         }
         BoxTransport::Unix { socket_path } => {
-            info!("Notifying host via unix:{}", socket_path.display());
+            debug!("Notifying host via unix:{}", socket_path.display());
             let _stream = tokio::net::UnixStream::connect(&socket_path)
                 .await
                 .map_err(|e| {
@@ -320,14 +332,11 @@ async fn notify_host_ready(notify_uri: Option<String>) -> BoxliteResult<()> {
                         e
                     ))
                 })?;
-            eprintln!(
-                "[guest] T+{}ms: host notified (unix)",
-                crate::boot_elapsed_ms()
-            );
-            info!("Host notified successfully");
+            crate::boot_timing_log("host notified (unix)");
+            debug!("Host notified successfully");
         }
         BoxTransport::Tcp { port } => {
-            info!("Notifying host via tcp:127.0.0.1:{}", port);
+            debug!("Notifying host via tcp:127.0.0.1:{}", port);
             let _stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
                 .await
                 .map_err(|e| {
@@ -336,12 +345,8 @@ async fn notify_host_ready(notify_uri: Option<String>) -> BoxliteResult<()> {
                         e
                     ))
                 })?;
-            eprintln!(
-                "[guest] T+{}ms: host notified (tcp:{})",
-                crate::boot_elapsed_ms(),
-                port
-            );
-            info!("Host notified successfully");
+            crate::boot_timing_log(format_args!("host notified (tcp:{port})"));
+            debug!("Host notified successfully");
         }
     }
 
@@ -415,3 +420,7 @@ mod tests {
         assert_eq!(server.init_exit_code("c-sigkill").await, Some(137));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/server_ready.rs"]
+mod ready_tests;

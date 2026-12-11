@@ -9,9 +9,16 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type startErrorBackend struct {
@@ -25,9 +32,96 @@ func (b *startErrorBackend) Start(_ context.Context, _ string, _ *string, metada
 	return "", b.err
 }
 
-func TestStartBoxJobReportsFilestorePreparationFailure(t *testing.T) {
+type createSuccessBackend struct {
+	*fakeBackend
+	createParent trace.SpanContext
+}
+
+func (b *createSuccessBackend) Create(ctx context.Context, _ dto.CreateBoxDTO) (string, string, error) {
+	b.createParent = trace.SpanFromContext(ctx).SpanContext()
+	return "box-1", "boxlite", nil
+}
+
+func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer func() {
+		otel.SetTracerProvider(previous)
+		_ = provider.Shutdown(context.Background())
+	}()
+
 	h := newHarness(t, nil)
-	backend := &startErrorBackend{fakeBackend: h.backend, err: errors.New("filestore ml-scratch mount target mismatch")}
+	backend := &createSuccessBackend{fakeBackend: h.backend}
+	h.executor.backend = backend
+	job := apiclient.NewJob(testJobId, apiclient.JOBTYPE_CREATE_BOX, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", testBoxId, time.Now().Add(-time.Second).Format(time.RFC3339Nano))
+	job.SetPayload(`{"id":"box-1","image":"base"}`)
+
+	h.executor.Execute(context.Background(), job)
+	assertCompleted(t, h.lastReport(t))
+
+	ended := make(map[string]sdktrace.ReadOnlySpan)
+	for _, span := range recorder.Ended() {
+		ended[span.Name()] = span
+	}
+	for _, name := range []string{"job", "job.wait", "job.prepare", "execute_CREATE_BOX", "update_job_status"} {
+		if ended[name] == nil {
+			t.Errorf("missing %s span; ended spans = %v", name, recorder.Ended())
+		}
+	}
+	if ended["execute_CREATE_BOX"] != nil && backend.createParent.SpanID() != ended["execute_CREATE_BOX"].SpanContext().SpanID() {
+		t.Errorf("backend.Create parent = %v, want execute_CREATE_BOX %v", backend.createParent, ended["execute_CREATE_BOX"].SpanContext())
+	}
+	if ended["job.wait"] != nil && time.Since(ended["job.wait"].StartTime()) < 500*time.Millisecond {
+		t.Errorf("job.wait did not start at the job creation timestamp: %v", ended["job.wait"].StartTime())
+	}
+	if ended["job.wait"] != nil {
+		attributes := make(map[string]string)
+		for _, item := range ended["job.wait"].Attributes() {
+			attributes[string(item.Key)] = item.Value.AsString()
+		}
+		if attributes["job.type"] != string(apiclient.JOBTYPE_CREATE_BOX) {
+			t.Errorf("job.wait job.type = %q", attributes["job.type"])
+		}
+		for _, name := range []string{"job.id", "box_id", "job.enqueued_at"} {
+			if _, present := attributes[name]; present {
+				t.Errorf("job.wait repeats high-cardinality attribute %s: %v", name, attributes)
+			}
+		}
+	}
+	if ended["job"] != nil && ended["job.wait"] != nil && ended["job"].StartTime().After(ended["job.wait"].StartTime()) {
+		t.Errorf("job parent starts after job.wait: job=%v wait=%v", ended["job"].StartTime(), ended["job.wait"].StartTime())
+	}
+	if ended["update_job_status"] != nil && ended["job"] != nil && ended["update_job_status"].Parent().SpanID() != ended["job"].SpanContext().SpanID() {
+		t.Error("completion report is not a child of the job span")
+	}
+}
+
+func TestJobWaitStartedAtRejectsInvalidAndFutureValues(t *testing.T) {
+	now := time.Now()
+	for _, value := range []string{"not-a-time", now.Add(time.Hour).Format(time.RFC3339Nano)} {
+		if _, ok := jobWaitStartedAt(value, now); ok {
+			t.Errorf("jobWaitStartedAt(%q) accepted an invalid wait start", value)
+		}
+	}
+	if started, ok := jobWaitStartedAt(now.Add(-time.Second).Format(time.RFC3339Nano), now); !ok || !started.Equal(now.Add(-time.Second)) {
+		t.Fatalf("valid job wait start = %v, %v", started, ok)
+	}
+}
+
+func TestStartBoxJobReportsFilestorePreparationFailure(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer func() {
+		otel.SetTracerProvider(previous)
+		_ = provider.Shutdown(context.Background())
+	}()
+
+	h := newHarness(t, nil)
+	backend := &startErrorBackend{fakeBackend: h.backend, err: errors.New("filestore ml-scratch mount target mismatch; credential=super-secret")}
 	h.executor.backend = backend
 	metadata := map[string]string{
 		"volumes": `[{"volumeId":"vol-a","mountPath":"/data","filestore":{"instance":"ml-scratch","server":"10.0.0.8","export":"/vol2"}}]`,
@@ -47,5 +141,22 @@ func TestStartBoxJobReportsFilestorePreparationFailure(t *testing.T) {
 	}
 	if backend.metadata["volumes"] != metadata["volumes"] {
 		t.Fatalf("Start metadata = %v, want %v", backend.metadata, metadata)
+	}
+	for _, span := range recorder.Ended() {
+		if span.Name() == "job" && span.Status().Code != codes.Error {
+			t.Errorf("job span status = %v, want error", span.Status())
+		}
+		for _, attr := range span.Attributes() {
+			if strings.Contains(attr.Value.AsString(), "super-secret") {
+				t.Errorf("%s exports a sensitive job error attribute: %v", span.Name(), span.Attributes())
+			}
+		}
+		for _, event := range span.Events() {
+			for _, attr := range event.Attributes {
+				if strings.Contains(attr.Value.AsString(), "super-secret") {
+					t.Errorf("%s exports a sensitive job error event: %v", span.Name(), event.Attributes)
+				}
+			}
+		}
 	}
 }

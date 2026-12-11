@@ -10,9 +10,90 @@
 //! 4. `DYLD_LIBRARY_PATH` (macOS) / `LD_LIBRARY_PATH` (Linux) - User-specified runtime location
 //! 5. dladdr-based detection - For packaged/installed scenarios
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+use parking_lot::RwLock;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryCacheKey {
+    binary_name: String,
+    runtime_dir: Option<String>,
+    #[cfg(target_os = "macos")]
+    dyld_library_path: Option<String>,
+    #[cfg(target_os = "macos")]
+    dyld_fallback_library_path: Option<String>,
+    #[cfg(target_os = "linux")]
+    ld_library_path: Option<String>,
+}
+
+impl BinaryCacheKey {
+    fn from_env(binary_name: &str) -> Self {
+        Self::from_lookup(binary_name, |name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(binary_name: &str, mut env: impl FnMut(&str) -> Option<String>) -> Self {
+        Self {
+            binary_name: binary_name.to_owned(),
+            runtime_dir: env("BOXLITE_RUNTIME_DIR"),
+            #[cfg(target_os = "macos")]
+            dyld_library_path: env("DYLD_LIBRARY_PATH"),
+            #[cfg(target_os = "macos")]
+            dyld_fallback_library_path: env("DYLD_FALLBACK_LIBRARY_PATH"),
+            #[cfg(target_os = "linux")]
+            ld_library_path: env("LD_LIBRARY_PATH"),
+        }
+    }
+}
+
+/// Process-wide env-keyed cache of resolved runtime binary paths.
+#[derive(Default)]
+struct BinaryPathCache {
+    entries: RwLock<HashMap<BinaryCacheKey, PathBuf>>,
+}
+
+impl BinaryPathCache {
+    fn get_or_resolve(&self, binary_name: &str) -> BoxliteResult<PathBuf> {
+        let key = BinaryCacheKey::from_env(binary_name);
+        let finder_key = key.clone();
+        self.get_or_resolve_with(key, || {
+            RuntimeBinaryFinder::from_cache_key(&finder_key).find(binary_name)
+        })
+    }
+
+    fn get_or_resolve_with(
+        &self,
+        key: BinaryCacheKey,
+        resolver: impl FnOnce() -> BoxliteResult<PathBuf>,
+    ) -> BoxliteResult<PathBuf> {
+        let cached = self.entries.read().get(&key).cloned();
+        if let Some(cached_path) = cached.as_ref()
+            && cached_path.exists()
+        {
+            return Ok(cached_path.clone());
+        }
+
+        match resolver() {
+            Ok(resolved) => {
+                self.entries.write().insert(key, resolved.clone());
+                Ok(resolved)
+            }
+            Err(err) => {
+                if let Some(stale) = cached {
+                    let mut entries = self.entries.write();
+                    if entries.get(&key) == Some(&stale) {
+                        entries.remove(&key);
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+static BINARY_PATH_CACHE: LazyLock<BinaryPathCache> = LazyLock::new(BinaryPathCache::default);
 
 /// Builder for configuring [`RuntimeBinaryFinder`] with custom search paths.
 ///
@@ -78,9 +159,16 @@ impl RuntimeBinaryFinder {
     /// 4. `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` (user-specified runtime location)
     /// 5. dladdr-based detection (for packaged scenarios)
     pub fn from_env() -> Self {
+        Self::from_cache_key(&BinaryCacheKey::from_env(""))
+    }
+
+    fn from_cache_key(key: &BinaryCacheKey) -> Self {
         let mut builder = Self::builder();
 
-        for path in configured_runtime_dirs() {
+        for path in runtime_dirs_from(
+            key.runtime_dir.as_deref(),
+            option_env!("BOXLITE_DEFAULT_RUNTIME_DIR"),
+        ) {
             builder = builder.with_path(path);
         }
 
@@ -93,12 +181,12 @@ impl RuntimeBinaryFinder {
         // 3. Library path environment variables
         #[cfg(target_os = "macos")]
         {
-            if let Ok(dyld_path) = std::env::var("DYLD_LIBRARY_PATH") {
+            if let Some(dyld_path) = key.dyld_library_path.as_deref() {
                 for path in dyld_path.split(':').filter(|s| !s.is_empty()) {
                     builder = builder.with_path(path);
                 }
             }
-            if let Ok(dyld_fallback) = std::env::var("DYLD_FALLBACK_LIBRARY_PATH") {
+            if let Some(dyld_fallback) = key.dyld_fallback_library_path.as_deref() {
                 for path in dyld_fallback.split(':').filter(|s| !s.is_empty()) {
                     builder = builder.with_path(path);
                 }
@@ -107,7 +195,7 @@ impl RuntimeBinaryFinder {
 
         #[cfg(target_os = "linux")]
         {
-            if let Ok(ld_path) = std::env::var("LD_LIBRARY_PATH") {
+            if let Some(ld_path) = key.ld_library_path.as_deref() {
                 for path in ld_path.split(':').filter(|s| !s.is_empty()) {
                     builder = builder.with_path(path);
                 }
@@ -155,6 +243,11 @@ impl RuntimeBinaryFinder {
 /// Find a runtime binary by name using the default search configuration.
 ///
 /// This is a convenience wrapper around [`RuntimeBinaryFinder::from_env`].
+/// Resolved paths are cached process-wide keyed by `binary_name`, `BOXLITE_RUNTIME_DIR`,
+/// and the platform library path environment variables (`DYLD_LIBRARY_PATH` /
+/// `DYLD_FALLBACK_LIBRARY_PATH` on macOS, `LD_LIBRARY_PATH` on Linux). Cache hits
+/// verify `exists()` and automatically re-resolve if the cached file was removed;
+/// lookup failures are never cached.
 ///
 /// # Example
 ///
@@ -162,7 +255,7 @@ impl RuntimeBinaryFinder {
 /// let shim_path = find_binary("boxlite-shim")?;
 /// ```
 pub fn find_binary(binary_name: &str) -> BoxliteResult<PathBuf> {
-    RuntimeBinaryFinder::from_env().find(binary_name)
+    BINARY_PATH_CACHE.get_or_resolve(binary_name)
 }
 
 /// Directories from `BOXLITE_RUNTIME_DIR`, else the debug non-embed compile-time path.
@@ -279,3 +372,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/binary_finder.rs"]
+mod cache_tests;

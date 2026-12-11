@@ -103,13 +103,14 @@ function makeWriteRecorder() {
         Object.assign(recorded.params, params)
         return builder
       },
+      returning: () => builder,
       execute: async () => {
         if (removing) {
           deletes.push({ table: recorded.table, params: recorded.params })
         } else {
           writes.push(recorded)
         }
-        return { affected: 1 }
+        return { affected: 1, raw: [{ updatedAt: STAMPED }] }
       },
     }
     return builder
@@ -142,7 +143,7 @@ function makeHarness(row?: { box?: Box | null; migration?: BoxMigration | null; 
     unlock: jest.fn().mockResolvedValue(undefined),
   } as any
   const boxLookupCacheInvalidationService = {
-    invalidate: jest.fn(),
+    invalidateAndWait: jest.fn(),
   } as any
 
   return {
@@ -281,7 +282,7 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
     expect(h.writes).toEqual([
       {
         table: 'box',
-        values: { runnerId: TARGET_RUNNER },
+        values: { runnerId: TARGET_RUNNER, updatedAt: expect.any(Function) },
         params: { id: BOX_ID },
       },
       {
@@ -298,11 +299,15 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
 
     await h.receiver.handleJobCompletion(makeJob(JobType.IMPORT_BOX))
 
-    expect(h.boxLookupCacheInvalidationService.invalidate).toHaveBeenCalledWith({
-      id: BOX_ID,
-      organizationId: ORG_ID,
-      name: 'box-one',
-    })
+    expect(h.boxLookupCacheInvalidationService.invalidateAndWait).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: BOX_ID,
+        organizationId: ORG_ID,
+        name: 'box-one',
+        runnerId: TARGET_RUNNER,
+        updatedAt: STAMPED,
+      }),
+    )
   })
 
   // Only the export drops its migration on failure; every other leg still has
@@ -335,7 +340,7 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
         params: { boxId: BOX_ID, expected: BoxMigrationState.PENDING_IMPORT },
       },
     ])
-    expect(h.boxLookupCacheInvalidationService.invalidate).not.toHaveBeenCalled()
+    expect(h.boxLookupCacheInvalidationService.invalidateAndWait).not.toHaveBeenCalled()
   })
 
   // The copy the drain asked for is already made, so a drain called off while
@@ -352,7 +357,7 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
     expect(h.writes).toEqual([
       {
         table: 'box',
-        values: { runnerId: TARGET_RUNNER },
+        values: { runnerId: TARGET_RUNNER, updatedAt: expect.any(Function) },
         params: { id: BOX_ID },
       },
       {
@@ -361,7 +366,7 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
         params: { boxId: BOX_ID, expected: BoxMigrationState.PENDING_IMPORT },
       },
     ])
-    expect(h.boxLookupCacheInvalidationService.invalidate).toHaveBeenCalled()
+    expect(h.boxLookupCacheInvalidationService.invalidateAndWait).toHaveBeenCalled()
   })
 })
 

@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1370,6 +1370,8 @@ test('reusable Runner builds link the selected C artifact or published library',
   const step = workflow.jobs.build.steps.find((step: any) => step.name === 'Resolve artifact identity')
   const fixture = mkdtempSync(join(tmpdir(), 'boxlite-runner-source-'))
   try {
+    symlinkSync(REPO_ROOT, join(fixture, '.ci-tools'), 'dir')
+    symlinkSync(join(REPO_ROOT, 'Cargo.toml'), join(fixture, 'Cargo.toml'))
     for (const [event, inputSource, expected] of [
       ['workflow_dispatch', 'artifact', 'artifact'],
       ['workflow_dispatch', 'release', 'release'],
@@ -1378,7 +1380,7 @@ test('reusable Runner builds link the selected C artifact or published library',
       const context = { github: { event_name: event }, inputs: { libboxlite_source: inputSource } }
       const source = workflowExpression(step.env.INPUT_SOURCE, context) ?? ''
       const result = spawnSync('bash', ['-euo', 'pipefail', '-c', step.run], {
-        cwd: REPO_ROOT,
+        cwd: fixture,
         env: { ...process.env, BUILD_SHA: 'a'.repeat(40), RELEASE_TAG: '', INPUT_SOURCE: source, GITHUB_OUTPUT: output },
         encoding: 'utf8',
       })
@@ -1460,7 +1462,7 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   assert.equal(identity.env.BOXLITE_E2E_READONLY_PROFILE, 'p2_readonly')
   assert.equal(identity.env.BOXLITE_E2E_FOREIGN_PROFILE, 'p1')
   assert.equal(identity.env.BOXLITE_E2E_REQUIRE_IDENTITIES, '1')
-  assertShellLine(identity.run, /make test:rest:e2e.*FILTER=preview_private_identity_permissions/)
+  assertShellLine(identity.run, /make test:rest:e2e.*FILTER='preview_private_identity_permissions or named_secret_cloud'/)
   assertShellLine(identity.run, /unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX/)
   assert.equal(
     identity['continue-on-error'],
@@ -1483,7 +1485,7 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   )
   const main = steps.find((step: any) => step.name === 'Run E2E suite')
   assert.equal(main.env.BOXLITE_E2E_PROFILE, 'p1')
-  assertShellLine(main.run, /not preview_private_identity_permissions/)
+  assertShellLine(main.run, /not \(preview_private_identity_permissions or named_secret_cloud\)/)
   assertShellLine(main.run, /-m smoke/)
   assert.ok(steps.indexOf(identity) < steps.indexOf(main))
   const upload = steps.find((step: any) => step.name === 'Upload pytest junit XML')
@@ -1772,7 +1774,6 @@ test('every reusable workflow is called with the inputs it declares', () => {
       checked += 1
     }
   }
-  // Three configuration calls, four deploy-infra calls, fourteen release calls, six standalone build calls and one mdeploy-all E2E call.
   assert.equal(checked, 38, `expected every reusable-workflow call swept, saw ${checked}`)
 })
 
@@ -1878,7 +1879,7 @@ test('every workflow that selects a deployment Environment does so from an allow
  * `runner-update.ts`), and pinning the set is what makes a sixth one a reviewed
  * addition rather than one that appeared.
  */
-const SESSION_CHECKING = /npm run (?:--silent )?(?:mstage login|mdeploy|runner:build|runner:promote|runner:update)\b/
+const SESSION_CHECKING = /(?:npm run (?:--silent )?(?:mstage login|mdeploy|runner:build|runner:promote|runner:update)\b|verified-mdeploy\.mjs)/
 
 test('every workflow and composite session-checking step receives its caller token', () => {
   const workflowDirectory = join(REPO_ROOT, '.github/workflows')
@@ -1912,7 +1913,7 @@ test('every workflow and composite session-checking step receives its caller tok
   }
   // Plan read; grouped image check; Runner check/build; two apply callers;
   // and the reusable image wrapper's session check.
-  assert.equal(checked, 9, `expected every session-checking step swept, saw ${checked}`)
+  assert.equal(checked, 11, `expected every session-checking step swept, saw ${checked}`)
 })
 
 test('API publishing builds once and promotes that exact image without rebuilding', () => {

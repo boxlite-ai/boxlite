@@ -152,7 +152,7 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
       boxRepository: new BoxRepository(
         creatorDb,
         { emit: jest.fn() } as never,
-        { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+        { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as never,
       ),
       eventEmitter: { emitAsync: jest.fn().mockResolvedValue(undefined) },
       toBoxDto: jest.fn((box) => box),
@@ -425,6 +425,14 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
           manager.insert = async (target, entity) => {
             const result = await insert(target, entity)
             if (target === Box) await gate.pause()
+            return result
+          }
+          // A callback-free insert writes the Box and its activity marker as one
+          // CTE through query(), so the barrier must sit on that statement too.
+          const query = manager.query.bind(manager)
+          manager.query = async (sql: unknown, ...parameters: unknown[]) => {
+            const result = await query(sql, ...parameters)
+            if (typeof sql === 'string' && sql.includes('INSERT INTO box_last_activity')) await gate.pause()
             return result
           }
           return persist(manager)

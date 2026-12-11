@@ -279,6 +279,18 @@ mounts = await box.mount.list()
 await box.mount.remove("/workspace")
 ```
 
+For a local managed volume, set `managed_volume` to its name or id instead of `source`:
+`await box.mount.add(MountOptions(managed_volume="my-data", target="/data"))`.
+Exactly one source is required; the runtime rejects both or neither.
+To mount one directory of a volume, add `sub_path`, which must name an existing relative
+directory without `..` or a symbolic link:
+`MountOptions(managed_volume="my-data", sub_path="team/backend", target="/work")`.
+`sub_path` is refused without `managed_volume`.
+Returned entries expose `source`, `target`, `read_only`, `state`, `managed_volume`, and
+`sub_path`. A volume entry has an empty `source` and its canonical id in `managed_volume`;
+`sub_path` identifies the mounted subdirectory. Both optional fields are
+`None` when absent. A runtime addition mounts a volume at most once, whatever `sub_path` it uses.
+
 No mount operation starts the Box: `add` saves a stopped Box's mount for its next start as
 `configured`, and returns `mounted` on a running Box after guest confirmation. `get` and
 `list` include saved mounts. `remove` drops a saved declaration or lazily detaches a live
@@ -288,7 +300,7 @@ The four states are described in the [CLI reference](../../docs/reference/cli/RE
 `SyncBox.mount` provides the same calls without `await`; construct its runtime with
 `SyncBoxlite(Options(), experimental_features=...)`. `SimpleBox.mount` and `SyncSimpleBox.mount`
 forward to their existing Box and raise `RuntimeError` before that Box exists.
-For REST, enable the feature on the server; source paths refer to that server's filesystem.
+For REST, enable the feature on the server; source paths and managed volumes refer to that server's filesystem and local volume store.
 Cancelling an await only stops waiting, so inspect with `get` or `list` before retrying.
 
 ### Remote BoxLite server (REST)
@@ -364,6 +376,7 @@ Configuration options for creating a box.
 - `env: List[Tuple[str, str]]` - Environment variables as (key, value) pairs
 - `volumes: List[Tuple | Dict]` - Volume mounts; a tuple is a host bind, a dict takes `managed_volume` (id or name) or `host_path`
   - `read_only` is a bool and defaults to `False`
+  - A managed-volume dict may set `sub_path` to a relative directory; it uses the typed mount contract and requires `typed_mounts_enabled`
 - `network: NetworkSpec | None` - Structured network configuration
 - `ports: List[Tuple | Dict]` - Local TCP forwarding; omit `host_port` in a dict for automatic allocation
   - Protocol: `"tcp"`; UDP is rejected
@@ -458,6 +471,12 @@ Handle to a running or stopped box.
 
 - `exec(command, args=None, env=None, tty=False, user=None, timeout_secs=None, cwd=None) -> Execution`
   Execute a command in the box (async); `args` is a list
+
+- `exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult`
+  Execute a non-interactive command synchronously and return bounded output (async).
+  - `timeout_secs`: Execution timeout in seconds (`0.1..=300.0`, default: `30.0`)
+  - `max_output_bytes`: Per-stream capture limit in bytes (`1024..=10485760`, default: `1048576`)
+  - Returns `SyncExecResult(exit_code, stdout, stderr, stdout_truncated, stderr_truncated, error_message)`
 
 - `stop() -> None`
   Stop the box gracefully (async)
@@ -589,12 +608,15 @@ Context manager for basic execution with automatic cleanup.
 
 **Methods:**
 
-- `exec(cmd, *args, env=None, user=None, timeout=None, cwd=None) -> ExecResult`
+- `exec(cmd, *args, env=None, user=None, timeout=None, cwd=None, sync=False, max_output_bytes=None) -> ExecResult`
   Execute command and wait for result
   - `env`: Dict of environment variables (e.g., `{"FOO": "bar"}`)
   - `user`: Run as user (format: `name` or `uid:gid`, like `docker exec --user`)
-  - `timeout`: Timeout in seconds (default: no timeout)
+  - `timeout`: Timeout in seconds (default: no timeout for streaming; `0.1..=300.0`, default `30.0` when `sync=True`)
   - `cwd`: Working directory inside the container
+  - `sync`: If `True`, use the synchronous non-interactive fast path (default: `False`)
+  - `max_output_bytes`: Per-stream capture limit in bytes when `sync=True` (`1024..=10485760`, default: `1048576`; raises `ValueError` if set when `sync=False`)
+  - Low-level bounded synchronous execution is also available via `Box.exec_sync(...)` and `SyncBox.exec_sync(...)`
 
 **Example:**
 

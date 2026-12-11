@@ -13,12 +13,13 @@ pub(crate) mod migration;
 mod schema;
 pub(crate) mod snapshot;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -44,6 +45,7 @@ pub(crate) use db_err;
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    path: Arc<PathBuf>,
 }
 
 impl Database {
@@ -60,13 +62,13 @@ impl Database {
 
         // SQLite configuration (matches Podman patterns)
         // - WAL mode: Better concurrent read performance
-        // - FULL sync: Maximum durability (fsync after each transaction)
+        // - NORMAL sync: Avoids syncing the WAL on every commit
         // - Foreign keys: Referential integrity
         // - Busy timeout: 100s to handle long operations (Podman uses 100s)
         db_err!(conn.execute_batch(
             "
             PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=FULL;
+            PRAGMA synchronous=NORMAL;
             PRAGMA foreign_keys=ON;
             PRAGMA busy_timeout=100000;
             "
@@ -74,14 +76,29 @@ impl Database {
 
         Self::init_schema(&conn, db_path)?;
 
+        let path = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| db_path.to_path_buf(), PathBuf::from);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            path: Arc::new(path),
         })
     }
 
     /// Acquire the database connection.
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+
+    pub(crate) fn open_separate(
+        &self,
+        flags: OpenFlags,
+        busy_timeout: Duration,
+    ) -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(self.path.as_path(), flags)?;
+        conn.busy_timeout(busy_timeout)?;
+        Ok(conn)
     }
 
     /// Initialize database schema.
@@ -169,7 +186,17 @@ mod tests {
     fn test_db_open() {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("test.db");
-        let _db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn();
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let synchronous: i32 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(synchronous, 1);
     }
 
     #[test]

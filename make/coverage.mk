@@ -1,4 +1,4 @@
-PHONY_TARGETS += coverage\:cli coverage codecov coverage\:go\:checkpoint
+PHONY_TARGETS += coverage\:cli coverage codecov coverage\:go\:checkpoint coverage\:jailer\:cgroup
 
 # Match Codecov's exclusions locally: production guest and SDK code must not
 # disappear from the denominator just because their tests run separately.
@@ -42,7 +42,9 @@ coverage\:lcov:
 
 coverage\:cli:
 	@bash "$(SCRIPT_DIR)/test/with-cli-binary.sh" --coverage \
-		cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) -p boxlite-cli --bins --test auth --test ssh_cloud --test custom_kernel_rc --test checkpoint $(NEXTEST_FILTER) -- --skip ::vm_install::
+		cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) -p boxlite-cli --bins \
+		--test auth --test ssh_cloud --test custom_kernel_rc --test checkpoint --test api --test app_manage --test app_workload \
+		$(NEXTEST_FILTER) -- --skip ::vm_install::
 
 coverage\:runtime:
 	@cargo llvm-cov nextest --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) \
@@ -82,9 +84,16 @@ coverage\:vmm\:kvm: _ensure-kvm
 # Add the real-kernel boots of VMM_KERNEL to the same profiles, listed the same way.
 # CI runs it only when the vmm path filter matches.
 coverage\:vmm\:boot: export VMM_GUEST_MOUNT_INIT := $(PROJECT_ROOT)/target/vmm/guest-mount/x86_64-unknown-linux-musl/release/boxlite-guest
-coverage\:vmm\:boot: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT) vmm\:guest-mount-init
+coverage\:vmm\:boot: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT) $(VMM_GVPROXY_E2E) vmm\:guest-mount-init
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile ci --retries 0 --status-level pass \
 		-p boxlite-vmm --lib --run-ignored only --test-threads=1 -E 'test(boot::tests::) | test($(VMM_LINUX_SNAPSHOT_TESTS))'
+	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
+
+# Add Linux delegated-cgroup no-fork spawn tests to the unit profiles before CI upload.
+coverage\:jailer\:cgroup:
+	@cargo llvm-cov nextest --no-report --no-tests=fail --profile ci --retries 0 --status-level pass \
+		$(RUST_UNIT_CORE_ARGS) --run-ignored only --test-threads=1 \
+		-E 'test(no_fork_spawn_tests::cgroup_restart_after_reap_box_succeeds) | test(no_fork_spawn_tests::cgroup_persistent_ebusy_prevents_spawn) | test(no_fork_spawn_tests::cgroup_cancelled_spawn_async_stops_before_removal)'
 	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
 
 GO_SDK_COVERAGE_TAGS ?= boxlite_runner
@@ -163,6 +172,12 @@ coverage\:infra: _ensure-infra-deps
 		--exclude='**/*.test.*' --exclude='**/*.d.ts' \
 		--reporter=lcov --reporter=text-summary --reports-dir=target/coverage/infra \
 		$(MAKE) test:apps:infra
+	# The infra suite also loads a bundled copy of the Runner resolver. Collect
+	# its existing tests against native TypeScript for accurate source line numbers.
+	@node --conditions=development --experimental-test-coverage \
+		--test-coverage-include='**/mdeploy/stack/runner-binary.ts' \
+		--test-reporter=lcov --test apps/infra/mdeploy/test/runner-binary.test.ts \
+		> target/coverage/infra/runner.lcov
 
 coverage\:python\:integration: dev\:python _local-registry
 	@mkdir -p target/coverage/python

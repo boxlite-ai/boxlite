@@ -15,13 +15,20 @@ import { BoxUsageService } from '../usage/services/box-usage.service'
 import { Box } from '../box/entities/box.entity'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 
 describe('audit targets at HTTP boundaries', () => {
   let app: INestApplication
   let base: string
   let box: Box
   let audit: { createLog: jest.Mock; updateLog: jest.Mock }
-  let boxes: Record<string, jest.Mock>
+  let boxes: {
+    create: jest.Mock
+    findOneByIdOrName: jest.Mock
+    start: jest.Mock
+    toBoxDto: jest.Mock
+    assertCommerciallyAdmitted: BoxService['assertCommerciallyAdmitted']
+  }
   let waitForStarted: jest.Mock
   let createFromCheckpoint: jest.Mock
 
@@ -35,6 +42,7 @@ describe('audit targets at HTTP boundaries', () => {
       findOneByIdOrName: jest.fn().mockResolvedValue(box),
       start: jest.fn().mockResolvedValue(box),
       toBoxDto: jest.fn().mockResolvedValue(box),
+      assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
     }
     waitForStarted = jest
       .fn()
@@ -107,7 +115,12 @@ describe('audit targets at HTTP boundaries', () => {
       } else {
         expect(boxes.create).toHaveBeenCalledTimes(1)
         expect(boxes.create.mock.calls[0][0]).toMatchObject({ cmd, entrypoint })
-        if (outcome === 'timeout') expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function))
+        if (outcome === 'timeout')
+          expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function), {
+            id: box.id,
+            state: box.state,
+            errorReason: box.errorReason,
+          })
         else expect(waitForStarted).not.toHaveBeenCalled()
       }
     })
@@ -122,7 +135,11 @@ describe('audit targets at HTTP boundaries', () => {
     expect(res.status).toBe(408)
     expect(await res.json()).toMatchObject({ boxId: box.id })
     expect(boxes.create).toHaveBeenCalledTimes(1)
-    expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function))
+    expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function), {
+      id: box.id,
+      state: box.state,
+      errorReason: box.errorReason,
+    })
     expect(audit.updateLog).toHaveBeenCalledWith(
       'audit',
       expect.objectContaining({ statusCode: 408, targetId: box.id }),
@@ -159,7 +176,8 @@ describe('audit targets at HTTP boundaries', () => {
     })
     expect(res.status).toBe(408)
     expect(await res.json()).toMatchObject({ boxId: box.id })
-    expect(createFromCheckpoint).toHaveBeenCalledWith({ id: 'org' }, 'base', 'worker', 10)
+    expect(createFromCheckpoint).toHaveBeenCalledWith({ id: 'org' }, 'base', 'worker', expect.any(Function))
+    await expect(createFromCheckpoint.mock.calls[0][3]()).resolves.toBe(10)
     expect(boxes.create).not.toHaveBeenCalled()
     expect(audit.createLog.mock.calls[0][0].metadata.body).toMatchObject({ checkpoint_id: 'base', name: 'worker' })
     expect(audit.updateLog).toHaveBeenCalledWith(
@@ -223,6 +241,21 @@ describe('audit targets at HTTP boundaries', () => {
     expect(res.status).toBe(400)
     expect(waitForStarted).not.toHaveBeenCalled()
     expect(audit.updateLog).toHaveBeenCalledWith('audit', expect.objectContaining({ targetId: box.id }), 5000)
+  })
+
+  it('keeps the resolved ID when admission refuses an in-progress start', async () => {
+    box.state = BoxState.STARTING
+    box.desiredState = BoxDesiredState.STARTED
+    box.creationAdmission = BoxCreationAdmission.PENDING
+    const res = await fetch(base + '/v1/boxes/friendly-name/start', { method: 'POST' })
+    expect(res.status).toBe(409)
+    expect(waitForStarted).not.toHaveBeenCalled()
+    expect(boxes.start).not.toHaveBeenCalled()
+    expect(audit.updateLog).toHaveBeenCalledWith(
+      'audit',
+      expect.objectContaining({ statusCode: 409, targetId: box.id, errorMessage: 'Box is not commercially admitted' }),
+      5000,
+    )
   })
 
   it('does not invent a resolved ID when the authorized lookup fails', async () => {

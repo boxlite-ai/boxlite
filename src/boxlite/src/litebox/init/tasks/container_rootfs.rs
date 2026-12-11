@@ -82,6 +82,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
         let mut ctx = ctx.lock().await;
         ctx.container_image_config = Some(container_image_config);
         ctx.container_disk = Some(disk);
+        ctx.guard.set_resolved_image(resolved_image.clone());
         ctx.resolved_image = resolved_image;
 
         Ok(())
@@ -147,7 +148,7 @@ async fn run_container_rootfs(
             }
             RootfsSpec::Checkpoint(_) => return Err(checkpoint_unsupported()),
         };
-        let image_config = image.load_config().await?;
+        let image_config = image.load_config_shared().await?;
         let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
         if !env.is_empty() {
             container_image_config.merge_env(env.to_vec());
@@ -199,7 +200,7 @@ async fn run_container_rootfs(
         ));
     };
 
-    let image_config = image.load_config().await?;
+    let image_config = image.load_config_shared().await?;
     let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
 
     if !env.is_empty() {
@@ -213,7 +214,13 @@ async fn run_container_rootfs(
         working_dir_override,
     );
 
-    let disk = create_cow_disk(&rootfs_result, layout, disk_size_gb)?;
+    let layout_clone = layout.clone();
+    let span = tracing::Span::current();
+    let disk = tokio::task::spawn_blocking(move || {
+        span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))
+    })
+    .await
+    .map_err(|e| BoxliteError::Internal(format!("COW disk creation task failed: {e}")))??;
 
     Ok((
         container_image_config,
@@ -248,16 +255,14 @@ fn create_cow_disk(
             };
 
             let cow_disk_path = layout.disk_path();
-            let temp_disk = Qcow2Helper::create_cow_child_disk(
+            let temp_disk = Qcow2Helper::create_cow_child_disk_unsynced(
                 base_disk_path,
                 BackingFormat::Raw,
                 &cow_disk_path,
                 target_disk_size,
             )?;
 
-            // Make disk persistent so it survives stop/restart
-            // create_cow_child_disk returns non-persistent disk, but we want to preserve
-            // COW disks across box restarts (only delete on remove)
+            // Keep the COW disk across box restarts; delete it only when the box is removed.
             let disk_path = temp_disk.leak(); // Prevent cleanup
             let disk = Disk::new(disk_path, DiskFormat::Qcow2, true); // persistent=true
 
@@ -456,18 +461,9 @@ async fn prepare_disk_rootfs(
     image_disk_mgr: &ImageDiskManager,
     image: &crate::images::ImageObject,
 ) -> BoxliteResult<ContainerRootfsPrepResult> {
-    let disk = image_disk_mgr.get_or_create(image).await?;
-
-    let disk_path = disk.path().to_path_buf();
-    let disk_size = std::fs::metadata(&disk_path)
-        .map(|m| m.len())
-        .unwrap_or(64 * 1024 * 1024);
-
-    // Ownership stays with cache — prevent drop cleanup
-    let _ = disk.leak();
-
+    let (base_disk_path, disk_size) = image_disk_mgr.get_or_create_info(image).await?;
     Ok(ContainerRootfsPrepResult::DiskImage {
-        base_disk_path: disk_path,
+        base_disk_path,
         disk_size,
     })
 }
@@ -819,3 +815,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/container_rootfs_cow.rs"]
+mod cow_tests;

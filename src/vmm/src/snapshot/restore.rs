@@ -3,7 +3,7 @@
 
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -12,14 +12,19 @@ use vm_memory::GuestAddress;
 
 use super::image::{Header, expect_eof};
 use crate::{
-    Error, Result, Vm,
+    Error, RestoreConfig, Result, Vm,
     cpu_features::X86MemoryCaps,
+    devices::{
+        Filesystem, add_restorable_devices, add_slot_device,
+        console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
+        virtio_console,
+    },
     memory::{GuestRam, X86_LAYOUT},
 };
 
-pub(crate) fn from_paths(state_path: &Path, memory_path: &Path) -> Result<Vm<KvmVm>> {
+fn open_snapshot(state_path: &Path, memory_path: &Path) -> Result<(Header, File, File)> {
     let mut state = File::open(state_path).map_err(Error::Snapshot)?;
-    let mut memory = File::open(memory_path).map_err(Error::Snapshot)?;
+    let memory = File::open(memory_path).map_err(Error::Snapshot)?;
     let header = Header::read(&mut state)?;
     let meta = memory.metadata().map_err(Error::Snapshot)?;
     if meta.is_file() && meta.len() != header.ram_len {
@@ -28,7 +33,29 @@ pub(crate) fn from_paths(state_path: &Path, memory_path: &Path) -> Result<Vm<Kvm
             "snapshot memory file length does not match the header",
         )));
     }
-    from_header(header, &mut state, &mut memory, prepare_kvm)
+    Ok((header, state, memory))
+}
+
+pub(crate) fn from_paths(
+    state_path: &Path,
+    memory_path: &Path,
+    config: RestoreConfig,
+    console: Box<dyn Write + Send>,
+) -> Result<Vm<KvmVm>> {
+    let (header, mut state, mut memory) = open_snapshot(state_path, memory_path)?;
+    from_header_with_devices(
+        header,
+        &mut state,
+        &mut memory,
+        prepare_kvm,
+        Some((&config, console)),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn from_paths_device_less(state_path: &Path, memory_path: &Path) -> Result<Vm<KvmVm>> {
+    let (header, mut state, mut memory) = open_snapshot(state_path, memory_path)?;
+    from_header_with_devices(header, &mut state, &mut memory, prepare_kvm, None)
 }
 
 fn prepare_kvm(
@@ -67,14 +94,15 @@ where
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
     let header = Header::read(state_reader)?;
-    from_header(header, state_reader, memory_reader, prepare)
+    from_header_with_devices(header, state_reader, memory_reader, prepare, None)
 }
 
-fn from_header<H, C>(
+fn from_header_with_devices<H, C>(
     header: Header,
     state_reader: &mut impl Read,
     memory_reader: &mut impl Read,
     prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
+    devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
 ) -> Result<Vm<H>>
 where
     H: X86Vm + 'static,
@@ -84,9 +112,46 @@ where
         .ranges(header.ram_len)
         .map_err(|error| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, error)))?;
     let machine = header.read_machine(state_reader)?;
+    if let Some((config, _)) = &devices {
+        config.validate()?;
+    }
     let create = prepare(&ranges)?;
     let ram = GuestRam::new(&ranges)?;
     ram.read_image(memory_reader)?;
     expect_eof(memory_reader, "trailing bytes in snapshot memory file")?;
-    Vm::with_restored_ram(ram, machine, create)
+    if let Some((config, console)) = devices {
+        let (writer, worker) =
+            ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;
+        // The chipset matches device snapshots by name, so the saved device list
+        // decides which optional devices the restored chipset gets.
+        let snapshot_has_console = machine
+            .devices
+            .iter()
+            .any(|device| device.name == virtio_console::NAME);
+        Vm::with_restored_ram_with_devices(
+            ram,
+            machine,
+            create,
+            Some(worker),
+            |chipset, mut ctx, _| {
+                let (mut slots, mut used) = add_restorable_devices(
+                    chipset,
+                    &mut ctx,
+                    &config.disks,
+                    config.filesystem.as_ref().map(Filesystem::Restored),
+                    writer.clone(),
+                    config.vsock.as_ref(),
+                    config.network.as_ref(),
+                )?;
+                if snapshot_has_console {
+                    add_slot_device(&mut slots, &mut used, |slot| {
+                        virtio_console::add(chipset, &ctx, slot, writer)
+                    })?;
+                }
+                Ok(())
+            },
+        )
+    } else {
+        Vm::with_restored_ram(ram, machine, create)
+    }
 }

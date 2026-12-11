@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -24,6 +24,7 @@ import { RunnerService } from '../box/services/runner.service'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { TunnelService } from '../box/services/tunnel.service'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { BoxRequestReplayService } from './box-request-replay.service'
 import { RequestReplayInterceptor } from './request-replay.interceptor'
 import { HttpAdapterHost } from '@nestjs/core'
@@ -49,11 +50,13 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
   let redis: Redis
   let app: INestApplication
   let runner: Server
+  let proxyAgents: RunnerProxyAgents
   let base: string
   let reply: (req: IncomingMessage, res: ServerResponse) => void
   let dispatcher: McpDispatcher | undefined
   let runnerCalls = 0
   const boxService = {
+    findStartedExecAdmissionById: jest.fn(async () => null),
     findOneByIdOrName: jest.fn(async (id: string) => ({
       id,
       organizationId,
@@ -84,6 +87,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
     runner.listen(0, '127.0.0.1')
     await once(runner, 'listening')
     const runnerUrl = `http://127.0.0.1:${(runner.address() as AddressInfo).port}`
+    proxyAgents = new RunnerProxyAgents()
     const module = await Test.createTestingModule({
       controllers: [BoxliteProxyController],
       providers: [
@@ -94,6 +98,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
         { provide: RunnerService, useValue: { findOne: async () => ({ apiUrl: runnerUrl, apiKey: 'runner-secret' }) } },
         { provide: BoxAutoResumeService, useValue: autoResume },
         { provide: TunnelService, useValue: {} },
+        { provide: RunnerProxyAgents, useValue: proxyAgents },
       ],
     })
       .useMocker(() => ({}))
@@ -128,6 +133,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
   afterAll(async () => {
     await dispatcher?.onModuleDestroy()
     await app?.close()
+    proxyAgents?.onModuleDestroy()
     if (runner) {
       runner.closeAllConnections()
       const closed = once(runner, 'close')
@@ -247,6 +253,32 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
     }
   })
 
+  it('keeps a pre-dispatch admission refusal retryable', async () => {
+    // A pending Box refuses the keyed exec before resume or runner dispatch.
+    // That refusal proves nothing happened, so the same key must still execute
+    // once the Box is admitted instead of meeting the unknown fence.
+    reply = (_req, res) => res.writeHead(201).end('{ "execution_id": "after-admission" }\n')
+    const boxId = randomUUID()
+    const key = randomUUID()
+    const body = { command: '/bin/echo', args: ['hello'] }
+    boxService.findOneByIdOrName.mockResolvedValueOnce({
+      id: boxId,
+      organizationId,
+      runnerId: 'runner',
+      autoResume: false,
+      state: 'started',
+      desiredState: 'started',
+      creationAdmission: 'pending',
+    } as never)
+
+    const refusal = await send('POST', `${boxId}/exec`, key, body)
+    expect(refusal.status).toBe(409)
+
+    const retry = await send('POST', `${boxId}/exec`, key, body)
+    expect(retry.status).toBe(201)
+    expect(runnerCalls).toBe(1)
+  })
+
   it('rejects keyed file downloads before runner dispatch', async () => {
     const response = await send('GET', `${randomUUID()}/files?path=/tmp/file`, randomUUID())
     expect(response.status).toBe(400)
@@ -267,12 +299,12 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       boxService as never,
       dependency as never,
       autoResume as never,
-      dependency as never,
       undefined,
       dependency as never,
       dependency as never,
+      dependency as never,
     )
-    const socket = { write: jest.fn(), destroy: jest.fn() }
+    const socket = Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
     const request = {
       url: `/api/v1/organizations/boxes/${randomUUID()}/executions/e1/attach?ticket=unused`,
       headers: { 'idempotency-key': randomUUID() },

@@ -167,6 +167,7 @@ export type ProgramInput = {
    * first. Declared per stage in `mstage.config.json`, beside the region.
    */
   zone?: string | null
+  readResources?: () => Promise<import('../src/components.ts').DeployedResource[]>
   /**
    * The stage's configuration, handed in rather than read from `process.env`.
    * An inline Pulumi program runs inside the driver's own process, so reading
@@ -201,6 +202,7 @@ export const gcpProgram =
     region,
     project,
     zone = null,
+    readResources = async () => [],
     components,
     environment,
     cwd,
@@ -221,7 +223,7 @@ export const gcpProgram =
     const { loadConfig: loadStageConfig } = await import('mstage/config')
     const { deployStack: realDeployStack } = await import('../stack/index.ts')
     const deployStack = deployStackWith ?? realDeployStack
-    const { gcpStackProviders } = await import('../stack/providers/gcp/index.ts')
+    const { gcpStackProviders, zoneIn } = await import('../stack/providers/gcp/index.ts')
 
     const config = loadDeployConfig({ cwd, stage })
     const stageConfig = loadStageConfig({ cwd })
@@ -260,9 +262,17 @@ export const gcpProgram =
       staging: { cloud: 'gcp', bucket: artifactsBucket },
     })
 
+    const { legacyFleetZoneFromState, runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
+    const resources = components === 'api' ? undefined : await readResources()
+    const runnerZones = resources && runnerZonesFromState({
+      app, stage, region, fleet: stackEnvironment.runnerFleet,
+      defaultZone: config.runners.runnerZone ?? zoneIn(region, zone),
+      resources,
+    })
     const outputs = deployStack({
       providers: gcpStackProviders({
         // A Runner-only update targets OS policies and their grant. Those resources consume the Runner archive.
+        apiOnly: components === 'api',
         releaseImageManifest: components === 'runner' ? undefined : environment.BOXLITE_RELEASE_DIGESTS,
         stage,
         region,
@@ -270,6 +280,8 @@ export const gcpProgram =
         // The declaration, not `app` shortened here: a service account id takes
         // 30 characters and `mstage.env.json` is where that abbreviation lives.
         appShort: stageConfig.appShort,
+        runnerZones,
+        legacyFleetZone: resources && legacyFleetZoneFromState(app, stage, resources),
         zone,
         domain: stackEnvironment.domain,
         dashboardDomain: stackEnvironment.dashboardDomain,

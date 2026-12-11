@@ -124,7 +124,7 @@ func newFakeAPI(t *testing.T, runner *fakeRunner, ensureStatus int) *fakeAPI {
 			}
 			writer.WriteHeader(api.ensureStatus)
 		case "/preview/" + wakeTestBoxID + "/tunnels/3000/access":
-			_ = json.NewEncoder(writer).Encode(tunnelGrant{ID: "tunnel-1", BoxID: wakeTestBoxID, Port: 3000, IsPublic: true, Generation: 1})
+			_ = json.NewEncoder(writer).Encode(tunnelAccessGrant{tunnelGrant{ID: "tunnel-1", BoxID: wakeTestBoxID, Port: 3000, IsPublic: true, Generation: 1}, boxBillingOwner{OrganizationID: "org-1"}})
 		default:
 			writer.WriteHeader(http.StatusCreated) // activity renewals
 		}

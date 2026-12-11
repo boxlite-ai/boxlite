@@ -228,7 +228,7 @@ Configuration options for creating a box.
 | `disk_size_gb` | `int \| None` | `None` | Container disk size in GiB, never smaller than the image (None = image size) |
 | `working_dir` | `str` | `"/root"` | Working directory inside container |
 | `env` | `List[Tuple[str, str]]` | `[]` | Environment variables as (key, value) pairs |
-| `volumes` | `List[Tuple \| Dict]` | `[]` | Volume mounts; tuple = host bind, dict = `managed_volume` or `host_path` |
+| `volumes` | `List[Tuple \| Dict]` | `[]` | Volume mounts; tuple = host bind, dict = `managed_volume` or `host_path`; managed dicts may add `sub_path` |
 | `network` | `NetworkSpec \| None` | `None` | Structured network configuration. Omit for default enabled networking. |
 | `ports` | `List[Tuple \| Dict]` | `[]` | Local TCP forwarding; omit `host_port` in a dict for automatic allocation |
 | `secrets` | `list` | `[]` | Inline `Secret` objects and hosted organization references such as `{"secret": "openai"}` for outbound HTTPS headers |
@@ -294,13 +294,21 @@ name, the server resolves either — or `host_path`, never both:
 ```python
 volumes=[
     {"managed_volume": "my-data", "guest_path": "/data"},
-    {"managed_volume": "vol_01K2EXAMPLE", "guest_path": "/cache"},
+    {
+        "managed_volume": "vol_01K2EXAMPLE",
+        "guest_path": "/workspace",
+        "read_only": True,
+        "sub_path": "team/backend",
+    },
     {"host_path": "/host/config", "guest_path": "/etc/app/config"},
 ]
 ```
 
 Managed volumes require a REST runtime; host binds are local-runtime only.
-`read_only` is rejected on a managed mount - only host binds may be read-only.
+`sub_path` promotes a managed mount to the typed mount contract and requires the
+server to advertise `typed_mounts_enabled`; read-only managed mounts require
+`volume_read_only_enabled`. An empty `sub_path` is rejected rather than treated
+as whole-volume.
 
 #### Port forwarding format
 
@@ -364,6 +372,7 @@ Handle to a running or stopped box.
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `exec()` | `(cmd, args, env, tty) -> Execution` | Execute command (async) |
+| `exec_sync()` | `(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` | Execute non-interactive command synchronously with bounded output (async) |
 | `attach()` | `(execution_id=None, stdin=True) -> Execution` | Follow a running session (async) |
 | `executions()` | `() -> Executions` | Live session inventory and recovery; never boots a box |
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
@@ -704,12 +713,25 @@ Result of a completed execution.
 |-------|------|-------------|
 | `exit_code` | `int` | Process exit code (0 = success) |
 
-**Note:** For higher-level APIs (`SimpleBox.exec()`), the result also includes `stdout` and `stderr` strings.
+**Note:** For higher-level APIs (`SimpleBox.exec()` and `SyncSimpleBox.exec()`), the result also includes `stdout`, `stderr`, `error_message`, `stdout_truncated`, and `stderr_truncated`.
 
 `SimpleBox.exec()` and `SyncSimpleBox.exec()` close stdin before collecting output.
 Commands that read stdin therefore receive EOF. To send input, use the
 lower-level `Box.exec()` or `SyncBox.exec()` and write through
 `Execution.stdin()` before closing it.
+
+### `boxlite.SyncExecResult`
+
+Result of a low-level synchronous, non-interactive command execution (`Box.exec_sync()`, `SyncBox.exec_sync()`).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `exit_code` | `int` | Process exit code (`0` = success) |
+| `stdout` | `str` | Captured standard output |
+| `stderr` | `str` | Captured standard error |
+| `stdout_truncated` | `bool` | `True` if `stdout` exceeded `max_output_bytes` (`1024..=10485760`, default `1048576`) or guest output buffering dropped data; UTF-8 replacement or multi-byte boundary adjustment may make the returned text slightly longer in bytes than `max_output_bytes` |
+| `stderr_truncated` | `bool` | `True` if `stderr` exceeded `max_output_bytes` (`1024..=10485760`, default `1048576`) or guest output buffering dropped data; UTF-8 replacement or multi-byte boundary adjustment may make the returned text slightly longer in bytes than `max_output_bytes` |
+| `error_message` | `str \| None` | Diagnostic message if execution failed or was terminated |
 
 ---
 
@@ -758,7 +780,7 @@ SimpleBox(
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `start()` | `() -> Self` | Explicitly start the box (async) |
-| `exec()` | `(cmd, *args, env=None, user=None, timeout=None, cwd=None) -> ExecResult` | Execute command and wait (async) |
+| `exec()` | `(cmd, *args, env=None, user=None, timeout=None, cwd=None, sync=False, max_output_bytes=None) -> ExecResult` | Execute command and wait (async); set `sync=True` for bounded synchronous fast path |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `shutdown()` | `() -> None` | Shutdown and release resources |
 
@@ -1025,6 +1047,9 @@ InteractiveBox(
 | `True` | Force TTY mode with I/O forwarding |
 | `False` | No I/O forwarding (programmatic control) |
 
+Stdout/stderr forwarding failures are logged at `ERROR` level by the
+`boxlite.interactivebox` logger.
+
 #### Methods
 
 | Method | Signature | Description |
@@ -1108,7 +1133,12 @@ from boxlite import SyncSimpleBox
 with SyncSimpleBox(image="python:slim") as box:
     result = box.exec("python", "-c", "print('Hello!')")
     print(result.stdout)
+
+    sync_res = box.exec("echo", "Hello!", timeout=10.0, sync=True, max_output_bytes=4096)
+    print(sync_res.exit_code, sync_res.stdout)
 ```
+
+`SyncSimpleBox.exec(..., sync=True, max_output_bytes=...) -> ExecResult` and `SyncBox.exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` provide bounded synchronous execution (`timeout_secs`/`timeout` in `0.1..=300.0`, default `30.0`; `max_output_bytes` in `1024..=10485760`, default `1048576`).
 
 #### `SyncCodeBox`
 
@@ -1183,6 +1213,7 @@ answers the same failure with the same `code`. Every class is also a
 | `UnsupportedError` | `unsupported` | The operation is not available on this runtime |
 | `ResourceExhaustedError` | `resource_exhausted` | A limit was reached |
 | `StoppedError` | `stopped` | The box has stopped |
+| `InsufficientBalanceError` | `insufficient_balance` | The hosted organization must top up |
 | `SessionReapedError` | `session_reaped` | The session was reaped |
 | `ImageError` | `image_pull_failed` | An image could not be pulled or read |
 | `ExecutionError` | `execution_failed` | A process could not be run |

@@ -50,7 +50,8 @@
 # and the credential step says so by name.
 #
 # The main suite reads [profiles.p1]. Dev and stage additionally test private access
-# with p2 as owner, p2_readonly in the same org, and p1 in a different org.
+# and named secrets with p2 as owner and p1 in a different org.
+# Private access also uses p2_readonly in p2's org.
 # The image catalog lane also uses p2, isolating its quota from the main suite.
 # Profiles are written to ~/.boxlite/credentials.toml and every request is
 # `Authorization: Bearer <token>` (apps/e2e/lib/e2e_auth.py).
@@ -122,6 +123,12 @@ run-name: E2E cloud against ${{ inputs.stage || 'dev' }}${{ inputs.tag && format
 on:
   workflow_call:
     outputs:
+      e2e_attempt:
+        description: Attempt that uploaded this acceptance receipt
+        value: ${{ jobs.e2e.outputs.e2e_attempt }}
+      failure_job_id:
+        description: Check run containing the failed E2E logs
+        value: ${{ jobs.e2e.outputs.failure_job_id }}
       failure_evidence_id:
         description: Immutable artifact recording verified clients and a failed release test
         value: ${{ jobs.e2e.outputs.failure_evidence_id }}
@@ -277,7 +284,9 @@ jobs:
     timeout-minutes: 45
     cache-mode: read
     outputs:
+      e2e_attempt: ${{ steps.receipt.outputs.artifact-id && github.run_attempt || '' }}
       release_result: ${{ steps.acceptance.outputs.result }}
+      failure_job_id: ${{ steps.verdict.outputs.result == 'failure' && job.check_run_id || '' }}
       failure_evidence_id: ${{ steps.verdict.outputs.result == 'failure' && steps.receipt.outputs.artifact-id || '' }}
     env:
       # Precedence: a dispatch input overrides for one run; otherwise the
@@ -358,8 +367,8 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] ||
             { echo '::error::GitHub did not return a full release commit SHA'; exit 1; }
           if [[ -n "$DEPLOYMENT_ATTEMPT" ]]; then
-            [[ "$DEPLOYMENT_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] ||
-              { echo '::error::Repeat dev deployment before rerunning release E2E'; exit 1; }
+            [[ "$DEPLOYMENT_ATTEMPT" =~ ^[1-9][0-9]*$ && "$DEPLOYMENT_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT" ]] ||
+              { echo '::error::Invalid dev deployment attempt'; exit 1; }
             [[ "$sha" == "$RELEASE_SHA" ]] ||
               { echo '::error::Release tag differs from the dev deployment'; exit 1; }
           fi
@@ -565,7 +574,7 @@ jobs:
         id: identity
         continue-on-error: &capture-release-e2e ${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}
         if: ${{ (inputs.stage || 'dev') == 'dev' || inputs.stage == 'stage' }}
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-identities.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
@@ -579,7 +588,7 @@ jobs:
             --junit-xml=${{ github.workspace }}/pytest-identities.xml
         run: |
           unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX
-          make test:rest:e2e AUTH=api-key FILTER=preview_private_identity_permissions
+          make test:rest:e2e AUTH=api-key FILTER='preview_private_identity_permissions or named_secret_cloud'
 
       # Catalog lifecycle tests must reach the registry even if the main
       # suite's organization has exhausted its image slots. Reuse the SDK
@@ -622,7 +631,7 @@ jobs:
             --junit-xml=${{ github.workspace }}/pytest-junit.xml
         run: |
           set -euo pipefail
-          selection='not preview_private_identity_permissions'
+          selection='not (preview_private_identity_permissions or named_secret_cloud)'
           if [ "$STAGE" = prod ]; then
             export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -m smoke"
             selection=''

@@ -5,12 +5,18 @@
  */
 
 import { Injectable, CanActivate, ExecutionContext, NotFoundException, ForbiddenException } from '@nestjs/common'
+import type { Request } from 'express'
+import type { Box } from '../entities/box.entity'
 import { BoxService } from '../services/box.service'
 import { OrganizationAuthContext, BaseAuthContext } from '../../common/interfaces/auth-context.interface'
 import { isRunnerContext, RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { SystemRole } from '../../user/enums/system-role.enum'
 import { isProxyContext } from '../../common/interfaces/proxy-context.interface'
 import { isRegionProxyContext, RegionProxyContext } from '../../common/interfaces/region-proxy.interface'
+
+export const ACTIVITY_BOX = Symbol('activityBox')
+export type ActivityRequest = Request & { [ACTIVITY_BOX]?: Pick<Box, 'organizationId' | 'autoStop' | 'autoDelete'> }
+export const BOX_ACCESS_SNAPSHOT = Symbol('box-access-snapshot')
 
 @Injectable()
 export class BoxAccessGuard implements CanActivate {
@@ -30,10 +36,11 @@ export class BoxAccessGuard implements CanActivate {
         case isRunnerContext(authContext): {
           // For runner authentication, verify that the runner ID matches the box's runner ID
           const runnerContext = authContext as RunnerContext
-          const boxRunnerId = await this.boxService.getRunnerId(boxIdOrName)
-          if (boxRunnerId !== runnerContext.runnerId) {
+          const box = await this.boxService.findOneByIdOrName(boxIdOrName, undefined, true, undefined, false)
+          if (box.runnerId !== runnerContext.runnerId) {
             throw new ForbiddenException('Runner ID does not match box runner ID')
           }
+          request[BOX_ACCESS_SNAPSHOT] = box
           break
         }
         case isRegionProxyContext(authContext): {
@@ -50,7 +57,13 @@ export class BoxAccessGuard implements CanActivate {
         default: {
           // For user/organization authentication, check organization access
           const orgAuthContext = authContext as OrganizationAuthContext
-          const boxOrganizationId = await this.boxService.getOrganizationId(boxIdOrName, orgAuthContext.organizationId)
+          const activity = Reflect.getMetadata(ACTIVITY_BOX, context.getHandler()) === true
+          const box = activity
+            ? await this.boxService.findOneByIdOrName(boxIdOrName, orgAuthContext.organizationId)
+            : undefined
+          const boxOrganizationId =
+            box?.organizationId ?? (await this.boxService.getOrganizationId(boxIdOrName, orgAuthContext.organizationId))
+          if (box) request[ACTIVITY_BOX] = box
           if (orgAuthContext.role !== SystemRole.ADMIN && boxOrganizationId !== orgAuthContext.organizationId) {
             throw new ForbiddenException('Request organization ID does not match resource organization ID')
           }

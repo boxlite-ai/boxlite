@@ -124,6 +124,51 @@ const cliHarness = (t) => {
   }
 }
 
+test('release notifications reject invalid identities and commands before contacting Slack', t => {
+  const cli = cliHarness(t)
+  for (const [command, environment, expected] of [
+    ['tag-failed', { TAG: 'latest', MERGE_SHA: 'a'.repeat(40) }, 'Expected a verified tag and merge SHA'],
+    ['tag-failed', { MERGE_SHA: 'bad' }, 'Expected a verified tag and merge SHA'],
+    ['started', { TAG: 'v1.2.3-rc.1' }, 'Expected a verified release tag'],
+    ['unknown-command', {}, 'Unknown release pipeline command'],
+  ]) {
+    const result = cli(command, environment)
+    assert.equal(result.status, 1)
+    assert.ok(result.stderr.includes(expected), result.stderr)
+    assert.deepEqual(result.requests, [])
+  }
+})
+
+test('release Slack links to the created draft or the run that verified or rejected the version', t => {
+  const cli = cliHarness(t)
+  const runUrl = 'https://github.com/' + repo + '/actions/runs/10'
+  const draftUrl = 'https://github.com/' + repo + '/releases/tag/untagged-example'
+  const mergeSha = 'b'.repeat(40)
+  for (const [command, headline, button, url] of [
+    ['draft-created', tag + ' tag pushed · draft release created', 'View draft release', draftUrl],
+    ['started', tag + ' version verified · mbuild-release started', 'View run', runUrl],
+    ['tag-failed', tag + ' tag creation failed', 'View run logs', runUrl],
+    ['version-failed', 'Release PR version check failed', 'View run logs', runUrl],
+    ['report', tag + ': Version check — failure', 'View run logs', runUrl],
+  ]) {
+    const result = cli(command, { DRAFT_URL: draftUrl, MERGE_SHA: mergeSha,
+      RELEASE_RESULTS: JSON.stringify({ resolve: { result: 'failure', outputs: { version_failed: 'true' } } }),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const [notification] = result.requests.filter(r => r.url === webhook)
+    assert.equal(notification.body.text, headline)
+    if (command === 'tag-failed') {
+      assert.ok(notification.body.blocks.some(block => block.text?.text === 'Expected merge commit: ' + mergeSha))
+    }
+    const action = notification.body.blocks.at(-1).elements[0]
+    assert.equal(action.text.text, button)
+    assert.equal(action.url, url)
+  }
+  assert.equal(cli('started', { SLACK_WEBHOOK_URL: '' }).requests.length, 0)
+  assert.notEqual(cli('started', { SLACK_TEST_STATUS: '500' }).status, 0)
+  assert.notEqual(cli('draft-created', { DRAFT_URL: 'https://example.org' }).status, 0)
+})
+
 test('deployment CLI identifies the sender, approval batch and current run', (t) => {
   const cli = cliHarness(t)
   const env = {
@@ -221,6 +266,37 @@ test('the failure notification identifies the failed packaging job', () => {
     assert.equal(phase, name)
     assert.match(payload.text, /failure/)
   }
+})
+
+test('release Slack identifies the stopped restore job and keeps skipped builds in the details', t => {
+  const cli = cliHarness(t)
+  const { jobs } = load(readFileSync(new URL('.github/workflows/mbuild-release.yml', root), 'utf8'))
+  for (const [lane, build, state] of [
+    ['reuse', 'build-runtime', 'failure'], ['reuse-other', 'build-runtime-other', 'failure'],
+    ['reuse', 'build-runtime', 'cancelled'], ['reuse-other', 'build-runtime-other', 'cancelled'],
+  ]) {
+    const results = Object.fromEntries(jobs.report.needs.map(job => [job, { result: 'skipped' }]))
+    results.resolve.result = 'success'
+    results[lane].result = state
+    assert.ok(jobs[build].needs.includes(lane))
+    const report = cli('report', { RELEASE_RESULTS: JSON.stringify(results) })
+    assert.equal(report.status, 0, report.stderr)
+    const message = report.requests.find(request => request.url === webhook).body
+    const label = jobs[lane].name
+    assert.equal(message.text, tag + ': ' + label + ' — ' + state)
+    assert.equal(message.blocks[0].text.text, message.text)
+    assert.ok(message.blocks.flatMap(block => block.fields ?? []).some(field => field.text === 'Phase\n' + label))
+    assert.ok(report.summary.includes('| ' + build + ' | skipped |'))
+    assert.ok(report.summary.includes('| ' + label + ' | ' + state + ' |'))
+  }
+})
+
+test('release failure headlines prefer a failure to cancellation and never blame a skipped job', () => {
+  const report = results => releaseReport({ repo, tag, runId: '10', results })
+  const failed = report({ 'build-node': { result: 'cancelled' }, 'draft-node': { result: 'failure' } })
+  assert.equal(failed.payload.text, tag + ': draft-node — failure')
+  const skipped = report({ resolve: { result: 'success' }, 'build-node': { result: 'skipped' } })
+  assert.equal(skipped.payload.text, tag + ': Release — stopped')
 })
 
 test('Slack payloads are JSON, while HTTP and transport failures do not expose webhook secrets', async () => {
@@ -333,14 +409,19 @@ test('asset preflight rejects an invalid webhook before reading GitHub and works
 
 test('release webhook links the failed attempt and its approval with a candidate-specific instruction', t => {
   const cli = cliHarness(t)
-  const request = cli('override-request', { EVIDENCE_ID: '809', DEPLOYMENT_ATTEMPT: '2' })
+  const request = cli('override-request', { EVIDENCE_ID: '809', DEPLOYMENT_ATTEMPT: '1', E2E_ATTEMPT: '2', FAILURE_JOB_ID: '91' })
   assert.equal(request.status, 0, request.stderr)
   const notice = request.requests.find(r => r.url === webhook).body
-  assert.match(JSON.stringify(notice), /waive 809/)
+  assert.match(JSON.stringify(notice), /attempt 2/)
+  assert.match(JSON.stringify(notice), /artifacts\/809/)
   assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.text.text), ['View failed E2E logs', 'Review E2E waiver'])
   const run = 'https://github.com/' + repo + '/actions/runs/10'
-  assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.url), [run + '/attempts/2', run])
-  assert.match(request.summary, /waive 809 <reason>/)
+  assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.url), [run + '/job/91', run])
+  assert.match(request.summary, /Review deployments → release-e2e-override, enter your reason/)
+  const waived = cli('report', { RELEASE_RESULTS: JSON.stringify({
+    dev: { result: 'success', outputs: { e2e_result: 'failure' } }, 'e2e-override': { result: 'success' },
+  }) })
+  assert.match(waived.summary, /dev E2E 失败，已人工豁免/)
   const rejected = cli('report', { RELEASE_RESULTS: JSON.stringify({
     dev: { result: 'success', outputs: { e2e_result: 'failure' } }, 'e2e-override': { result: 'failure' },
   }) })

@@ -25,6 +25,7 @@ import { ResourceType } from '../enums/resource-type.enum'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
+import { BOX_MONOTONIC_UPDATED_AT_SQL, EXEC_SNAPSHOT_PROJECTION } from '../utils/box-monotonic-updated-at'
 
 export function isCheckpointJobType(type: JobType): boolean {
   return type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT || type === JobType.IMPORT_CHECKPOINT
@@ -47,6 +48,7 @@ export class CheckpointJobReceiver {
       return
     }
     let source: Box | null = null
+    let boxPendingCleared = false
     let queuedUpload: Job | null = null
     const ready = await this.dataSource.transaction(async (manager) => {
       // The persisted job is authoritative. A delayed caller must not replace
@@ -81,7 +83,18 @@ export class CheckpointJobReceiver {
               source.state === checkpoint.sourceState && String(source.desiredState) === String(checkpoint.sourceState)
             checkpointState.activeJobId = null
             await manager.save(BoxCheckpointState, checkpointState)
-            if (unchanged) await manager.update(Box, { id: source.id }, { pending: false })
+            if (unchanged) {
+              const stamped = await manager
+                .createQueryBuilder()
+                .update(Box)
+                .set({ pending: false, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+                .where('id = :id', { id: source.id })
+                .returning(['updatedAt'])
+                .execute()
+              source.pending = false
+              source.updatedAt = (stamped.raw as Array<{ updatedAt: Date }>)[0]?.updatedAt ?? source.updatedAt
+              boxPendingCleared = true
+            }
           }
         }
       } else if (job.resourceType !== ResourceType.CHECKPOINT || job.resourceId !== checkpoint.id) return
@@ -132,6 +145,28 @@ export class CheckpointJobReceiver {
         ready.checkpoint.sourceBoxId,
         'archive_ready',
       )
+    // Write the pending:false projection through before the runner
+    // notification: an await in between (LPUSH) is exactly the window where a
+    // concurrent STOP/DELETE write-through would land, and the snapshot guard
+    // orders by the committed DB-monotonic timestamps, so the projection must
+    // carry the stamp returned by the box write itself.
+    // Only the committed pending:false write must reach the snapshot; an
+    // unchanged Box row is already represented by whoever wrote it last.
+    if (source && boxPendingCleared) {
+      await this.cache.invalidateAndWait({
+        id: source.id,
+        organizationId: source.organizationId,
+        name: source.name,
+        runnerId: source.runnerId,
+        state: source.state,
+        desiredState: source.desiredState,
+        pending: false,
+        autoResume: source.autoResume,
+        autoStop: source.autoStop,
+        creationAdmission: source.creationAdmission,
+        updatedAt: source.updatedAt,
+      })
+    }
     if (queuedUpload) {
       try {
         await this.redis.lpush(runnerJobQueueKey(queuedUpload.runnerId), queuedUpload.id)
@@ -140,7 +175,6 @@ export class CheckpointJobReceiver {
         this.logger.warn(`Failed to notify runner about checkpoint upload ${queuedUpload.id}: ${error.message}`)
       }
     }
-    if (source) this.cache.invalidate(source)
   }
 
   // Only committed job receipts supply both the occurrence time and a replay-stable identity.
@@ -216,6 +250,7 @@ export class CheckpointJobReceiver {
         typeof result?.nativeId === 'string' &&
         /^[A-Za-z0-9_-]{1,128}$/.test(result.nativeId)
       const previousState = box.state
+      let setValues: Record<string, unknown>
       if (accepted) {
         checkpointState.activeJobId = null
         await manager.save(BoxCheckpointState, checkpointState)
@@ -227,19 +262,48 @@ export class CheckpointJobReceiver {
           recoverable: false,
         })
         box.assertValid()
-        box.enforceInvariants()
+        const invariantChanges = box.enforceInvariants()
+        setValues = {
+          ...operation.environment,
+          memoryMib: memoryMibOf(operation.environment),
+          ...invariantChanges,
+        }
         operation.state = 'completed'
         operation.nativeId = result.nativeId as string
         operation.errorReason = null
       } else {
         // Keep the use reservation and ownership until the Box is deleted.
+        // Deliberately no invariant enforcement here: pending must stay true
+        // so the failed import keeps its reservation.
         operation.state = 'failed'
         operation.errorReason = 'Checkpoint import failed; delete the Box and create another from the checkpoint'
         box.state = BoxState.ERROR
         box.errorReason = operation.errorReason
         box.recoverable = false
+        setValues = {}
       }
-      await manager.save(Box, box)
+      // One statement instead of save()+re-stamp: save() would first overwrite
+      // the row's monotonic watermark with a client clock and the follow-up
+      // GREATEST floor would then read that clobbered value.
+      setValues = {
+        ...setValues,
+        state: box.state,
+        pending: box.pending,
+        errorReason: box.errorReason,
+        recoverable: box.recoverable,
+      }
+      for (const key of Object.keys(setValues)) {
+        if (setValues[key] === undefined) delete setValues[key]
+      }
+      const stamped = await manager
+        .createQueryBuilder()
+        .update(Box)
+        .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
+        .where('id = :id', { id: box.id })
+        .returning(EXEC_SNAPSHOT_PROJECTION)
+        .execute()
+      const stampedRow = stamped.raw?.[0] as Partial<Box> | undefined
+      if (stampedRow) Object.assign(box, stampedRow)
       await manager.save(CheckpointOperation, operation)
       return { box, previousState, outcome: accepted ? JobStatus.COMPLETED : JobStatus.FAILED, job }
     })
@@ -247,7 +311,19 @@ export class CheckpointJobReceiver {
       recordBoxJobOutcome('box.create', changed.outcome, changed.box, changed.job)
       if (changed.outcome === JobStatus.COMPLETED)
         this.recordCheckpointUse(changed.job, changed.box.organizationId, changed.box.id, 'box_restored')
-      this.cache.invalidate(changed.box)
+      await this.cache.invalidateAndWait({
+        id: changed.box.id,
+        organizationId: changed.box.organizationId,
+        name: changed.box.name,
+        runnerId: changed.box.runnerId,
+        state: changed.box.state,
+        desiredState: changed.box.desiredState,
+        pending: changed.box.pending,
+        autoResume: changed.box.autoResume,
+        autoStop: changed.box.autoStop,
+        creationAdmission: changed.box.creationAdmission,
+        updatedAt: changed.box.updatedAt,
+      })
       if (changed.previousState !== changed.box.state)
         this.events?.emit(
           BoxEvents.STATE_UPDATED,

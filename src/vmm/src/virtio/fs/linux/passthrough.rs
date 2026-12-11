@@ -10,7 +10,8 @@
 
 //! Per-share Linux backend adapted from libkrun e12b9b3. O_PATH descriptors
 //! anchor object identity; data descriptors belong to independently released
-//! handles. Requests never change host credentials, capabilities, or umask.
+//! handles. Requests keep host credentials and umask; flagged writes scope the
+//! calling thread's effective CAP_FSETID as in libkrun.
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -23,10 +24,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::super::filesystem::{
-    Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
-    OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
+    BACKEND_OPTIONS, Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply,
+    ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::state::{FileHandle, MAX_HANDLE_BYTES, NodeLocation};
+
+use caps::{CapSet, Capability};
 
 const ROOT: u64 = 1;
 
@@ -39,6 +43,32 @@ fn cvt(result: i32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+struct ScopedFsetid;
+
+impl ScopedFsetid {
+    fn new() -> io::Result<Option<Self>> {
+        let effective = caps::has_cap(None, CapSet::Effective, Capability::CAP_FSETID)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if !effective {
+            return Ok(None);
+        }
+        caps::drop(None, CapSet::Effective, Capability::CAP_FSETID)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Some(Self))
+    }
+}
+
+impl Drop for ScopedFsetid {
+    fn drop(&mut self) {
+        if let Err(error) = caps::raise(None, CapSet::Effective, Capability::CAP_FSETID) {
+            // The shared worker catches panics and can serve other devices.
+            // It must never continue with a changed capability set.
+            tracing::error!(%error, "could not restore CAP_FSETID after filesystem write");
+            std::process::abort();
+        }
     }
 }
 
@@ -128,6 +158,97 @@ fn statx(file: &File) -> io::Result<(libc::stat64, u64)> {
     Ok((st, stx.stx_mnt_id))
 }
 
+/// Where this process sees the `O_PATH` descriptor `file`, as `readlink` on
+/// its proc entry reports it.
+fn fd_path(proc_self_fd: &File, file: &File) -> io::Result<Vec<u8>> {
+    let name = PassthroughFs::proc_name(file)?;
+    let mut path = vec![0_u8; libc::PATH_MAX as usize];
+    // SAFETY: name is NUL-terminated and the buffer is writable for its whole
+    // length; readlinkat writes no more than that and appends no NUL.
+    let length = unsafe {
+        libc::readlinkat(
+            proc_self_fd.as_raw_fd(),
+            name.as_ptr(),
+            path.as_mut_ptr().cast(),
+            path.len(),
+        )
+    };
+    if length < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let length = length as usize;
+    if length >= path.len() {
+        return Err(errno(libc::ENAMETOOLONG));
+    }
+    path.truncate(length);
+    Ok(path)
+}
+
+/// The components of `path` below `prefix`, or `None` when `path` lies elsewhere.
+/// Both are absolute, resolved paths. An equal path yields no components.
+fn path_beneath(prefix: &[u8], path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if path == prefix {
+        return Some(Vec::new());
+    }
+    let root = prefix.strip_suffix(b"/").unwrap_or(prefix);
+    let rest = path.strip_prefix(root)?.strip_prefix(b"/")?;
+    (!rest.is_empty()).then(|| {
+        rest.split(|byte| *byte == b'/')
+            .map(<[u8]>::to_vec)
+            .collect()
+    })
+}
+
+/// The file handle of the `O_PATH` descriptor `file`, or `None` on a file
+/// system that does not provide one. Every other failure is reported.
+pub(crate) fn file_handle(file: &File) -> io::Result<Option<FileHandle>> {
+    // Keeping the kernel header and payload in one `repr(C)` struct gives the
+    // header its native alignment instead of casting from a byte array.
+    #[repr(C)]
+    struct FileHandleBuffer {
+        header: libc::file_handle,
+        bytes: [u8; MAX_HANDLE_BYTES],
+    }
+    const _: () =
+        assert!(mem::size_of::<libc::file_handle>() == mem::offset_of!(FileHandleBuffer, bytes));
+    let mut buffer = FileHandleBuffer {
+        header: libc::file_handle {
+            handle_bytes: MAX_HANDLE_BYTES as libc::c_uint,
+            handle_type: 0,
+            f_handle: [],
+        },
+        bytes: [0_u8; MAX_HANDLE_BYTES],
+    };
+    let mut mount_id: libc::c_int = 0;
+    // SAFETY: the empty path addresses the owned descriptor. The pointer to the
+    // whole buffer allows the kernel to write both the header and its trailing bytes.
+    let result = unsafe {
+        libc::name_to_handle_at(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            (&raw mut buffer).cast::<libc::file_handle>(),
+            &mut mount_id,
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    match cvt(result) {
+        Ok(()) => {}
+        // EOPNOTSUPP and ENOSYS: the file system does not export file handles.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    let len = buffer.header.handle_bytes as usize;
+    if len > MAX_HANDLE_BYTES {
+        return Err(errno(libc::EIO));
+    }
+    Ok(Some(FileHandle {
+        handle_type: buffer.header.handle_type,
+        handle: buffer.bytes[..len].to_vec(),
+    }))
+}
+
 #[derive(Clone, PartialOrd, Ord, PartialEq, Eq)]
 pub(crate) struct InodeAltKey {
     ino: u64,
@@ -143,6 +264,30 @@ impl InodeAltKey {
             mnt_id,
         }
     }
+
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        let (attr, mount) = statx(file)?;
+        Ok(Self::new(&attr, mount))
+    }
+
+    /// The identity as a snapshot records it: `(dev, ino, mnt_id)`.
+    pub(crate) fn parts(&self) -> (u64, u64, u64) {
+        (self.dev, self.ino, self.mnt_id)
+    }
+
+    /// The identity a snapshot recorded as `(dev, ino, mnt_id)`.
+    pub(crate) fn from_parts((dev, ino, mnt_id): (u64, u64, u64)) -> Self {
+        Self { ino, dev, mnt_id }
+    }
+}
+
+/// One backend inode as a snapshot lists it.
+pub(crate) struct ExportedInode {
+    pub(crate) location: NodeLocation,
+    /// `(dev, ino, mnt_id)` of the host file.
+    pub(crate) key: (u64, u64, u64),
+    /// The file handle, when the file system provides one.
+    pub(crate) handle: io::Result<Option<FileHandle>>,
 }
 
 struct InodeData {
@@ -163,6 +308,8 @@ struct HandleData {
     file: File,
     directory: bool,
     writable: bool,
+    append_open: bool,
+    forced_append: bool,
     position: Mutex<()>,
 }
 
@@ -177,6 +324,11 @@ struct State {
 pub(crate) struct PassthroughFs {
     root: Arc<InodeData>,
     root_key: InodeAltKey,
+    /// Persistent readable descriptor kept across `syncfs(2)` calls so
+    /// `errseq_t` writeback errors are sampled from export lifetime rather
+    /// than reset by reopening per request; initialized lazily when the root
+    /// is readable.
+    sync_root: Mutex<Option<File>>,
     proc_self_fd: File,
     my_uid: libc::uid_t,
     my_gid: libc::gid_t,
@@ -272,14 +424,7 @@ fn checked_range(offset: u64, size: u32) -> io::Result<()> {
 
 impl PassthroughFs {
     pub(crate) fn new(root: PathBuf) -> io::Result<Self> {
-        let path = CString::new(root.as_os_str().as_bytes()).map_err(|_| errno(libc::EINVAL))?;
-        let file = openat(
-            libc::AT_FDCWD,
-            &path,
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            0,
-        )?;
-        Self::from_dir_fd(file)
+        Self::from_dir_fd(open_root(&root)?)
     }
 
     /// Builds a backend over a directory descriptor the runtime already holds.
@@ -290,6 +435,13 @@ impl PassthroughFs {
         if attr.st_mode & libc::S_IFMT != libc::S_IFDIR {
             return Err(errno(libc::ENOTDIR));
         }
+        let proc_self_fd = openat(
+            libc::AT_FDCWD,
+            c"/proc/self/fd",
+            libc::O_PATH | libc::O_DIRECTORY,
+            0,
+        )?;
+        let sync_root = Self::open_sync_root(&proc_self_fd, &file).ok();
         let fs = Self {
             root: Arc::new(InodeData {
                 inode: ROOT,
@@ -297,12 +449,8 @@ impl PassthroughFs {
                 file,
             }),
             root_key: InodeAltKey::new(&attr, mount),
-            proc_self_fd: openat(
-                libc::AT_FDCWD,
-                c"/proc/self/fd",
-                libc::O_PATH | libc::O_DIRECTORY,
-                0,
-            )?,
+            sync_root: Mutex::new(sync_root),
+            proc_self_fd,
             // SAFETY: these syscalls always succeed and change no credentials.
             my_uid: unsafe { libc::getuid() },
             my_gid: unsafe { libc::getgid() },
@@ -321,6 +469,16 @@ impl PassthroughFs {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn open_sync_root(proc_self_fd: &File, root: &File) -> io::Result<File> {
+        let name = Self::proc_name(root)?;
+        openat(
+            proc_self_fd.as_raw_fd(),
+            &name,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
     }
 
     fn install_root(&self) {
@@ -361,6 +519,169 @@ impl PassthroughFs {
                 .checked_add(1)
                 .ok_or_else(|| errno(libc::EOVERFLOW))?;
         }
+        Ok(())
+    }
+
+    /// Captures a pinned inode using its cached identity. The path is resolved
+    /// before asking for a file handle, since an unreachable file cannot be reopened.
+    pub(crate) fn export_inode(&self, inode: u64, root_path: &[u8]) -> io::Result<ExportedInode> {
+        let data = self
+            .state()
+            .inodes
+            .get(&inode)
+            .map(|record| record.data.clone())
+            .ok_or_else(|| errno(libc::EBADF))?;
+        let path = fd_path(&self.proc_self_fd, &data.file)
+            .ok()
+            .and_then(|path| path_beneath(root_path, &path))
+            .filter(|components| !self.looks_deleted(components, &data));
+        let (location, handle) = match path {
+            Some(path) => (NodeLocation::Path(path), file_handle(&data.file)),
+            None => (NodeLocation::Invalid, Ok(None)),
+        };
+        Ok(ExportedInode {
+            location,
+            key: data.identity.parts(),
+            handle,
+        })
+    }
+
+    /// Distinguishes the kernel's ` (deleted)` procfs marker from a live host
+    /// file whose real name ends with ` (deleted)`. Only probes when the final
+    /// component carries that suffix.
+    fn looks_deleted(&self, components: &[Vec<u8>], data: &InodeData) -> bool {
+        let Some(last) = components.last() else {
+            return false;
+        };
+        if !last.ends_with(b" (deleted)") {
+            return false;
+        }
+        let Ok(reopened) = self.open_beneath(components) else {
+            return true;
+        };
+        let Ok(key) = InodeAltKey::of(&reopened) else {
+            return true;
+        };
+        key != data.identity
+    }
+
+    /// Where this process sees the export root.
+    pub(crate) fn root_path(&self) -> io::Result<Vec<u8>> {
+        fd_path(&self.proc_self_fd, &self.root.file)
+    }
+
+    /// The export root's identity as a snapshot records it: `(dev, ino, mnt_id)`.
+    pub(crate) fn root_key(&self) -> (u64, u64, u64) {
+        self.root_key.parts()
+    }
+
+    /// The export root's file handle, when the file system provides one.
+    pub(crate) fn root_handle(&self) -> io::Result<Option<FileHandle>> {
+        file_handle(&self.root.file)
+    }
+
+    /// The inode and handle allocators, to be restored as they were.
+    pub(crate) fn allocators(&self) -> (u64, u64) {
+        let state = self.state();
+        (state.next_inode, state.next_handle)
+    }
+
+    /// Opens `path` strictly below the export root in one `openat2` call with
+    /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. The kernel confines the entire
+    /// walk to `self.root` even if the host renames an intermediate directory
+    /// concurrently, while `O_PATH | O_NOFOLLOW` still opens a trailing symlink.
+    pub(crate) fn open_beneath(&self, path: &[Vec<u8>]) -> io::Result<File> {
+        if path.is_empty() {
+            return Err(errno(libc::EINVAL));
+        }
+        let mut joined = Vec::new();
+        for (index, bytes) in path.iter().enumerate() {
+            if bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0) {
+                return Err(errno(libc::EINVAL));
+            }
+            if index > 0 {
+                joined.push(b'/');
+            }
+            joined.extend_from_slice(bytes);
+        }
+        let name = CString::new(joined).map_err(|_| errno(libc::EINVAL))?;
+        // SAFETY: open_how is a plain integer struct and non-exhaustive; zeroed
+        // padding is the valid initializer the kernel expects.
+        let mut how: libc::open_how = unsafe { mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: name is NUL-terminated and root owns the directory FD during the call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root.file.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat2 returned a new owned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd as i32) })
+    }
+
+    /// Registers the verified descriptor under its saved number and lookup count.
+    pub(crate) fn restore_inode(
+        &self,
+        inode: u64,
+        file: File,
+        key: InodeAltKey,
+        lookups: u64,
+    ) -> io::Result<()> {
+        let data = Arc::new(InodeData {
+            inode,
+            identity: key.clone(),
+            file,
+        });
+        let mut state = self.state();
+        // insert refuses a repeated inode number and a repeated host identity alike.
+        if !state.inodes.insert(
+            inode,
+            key,
+            InodeRecord {
+                data,
+                lookups,
+                opens: 0,
+                inflight: 0,
+            },
+        ) {
+            return Err(errno(libc::EEXIST));
+        }
+        Ok(())
+    }
+
+    /// Restores the allocators as saved. The state's reader has checked that
+    /// they exceed every number in use.
+    pub(crate) fn restore_allocators(&self, next_inode: u64, next_handle: u64) {
+        let mut state = self.state();
+        state.next_inode = next_inode;
+        state.next_handle = next_handle;
+    }
+
+    /// Reopens a handle on backend inode `inode` under the number `handle` it
+    /// had when its state was saved. `open_flags` are the saved POSIX flags.
+    pub(crate) fn restore_handle(
+        &self,
+        inode: u64,
+        handle: u64,
+        open_flags: u32,
+        directory: bool,
+    ) -> io::Result<()> {
+        // The file is the one that was verified: reopening neither creates nor truncates it.
+        const CREATING: i32 = libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC;
+        self.open_handle(
+            inode,
+            flags(open_flags)? & !CREATING,
+            directory,
+            Some(handle),
+        )?;
         Ok(())
     }
 
@@ -507,6 +828,38 @@ impl PassthroughFs {
         Ok(found)
     }
 
+    /// Resolves a directory's parent only while it belongs to this export.
+    pub(crate) fn parent_entry(&self, inode: u64) -> io::Result<Entry> {
+        let node = self.inode(inode)?;
+        let parent = openat(
+            node.data.file.as_raw_fd(),
+            c"..",
+            libc::O_PATH | libc::O_DIRECTORY,
+            0,
+        )?;
+        let mut ancestor = parent.try_clone()?;
+        // Bound work even if concurrent host renames keep changing the walk.
+        for _ in 0..256 {
+            let (attr, mount) = statx(&ancestor)?;
+            let key = InodeAltKey::new(&attr, mount);
+            if key == self.root_key {
+                return self.register(parent).map(|(found, _held)| found);
+            }
+            let upper = openat(
+                ancestor.as_raw_fd(),
+                c"..",
+                libc::O_PATH | libc::O_DIRECTORY,
+                0,
+            )?;
+            let (attr, mount) = statx(&upper)?;
+            if InodeAltKey::new(&attr, mount) == key {
+                return Err(errno(libc::EPERM));
+            }
+            ancestor = upper;
+        }
+        Err(errno(libc::ELOOP))
+    }
+
     fn proc_name(file: &File) -> io::Result<CString> {
         CString::new(file.as_raw_fd().to_string()).map_err(|_| errno(libc::EINVAL))
     }
@@ -524,6 +877,20 @@ impl PassthroughFs {
             flags & !libc::O_NOFOLLOW,
             0,
         )
+    }
+
+    /// Reopens the `O_PATH` descriptor `file` for `flags`, after checking
+    /// that it is the regular file or directory the handle kind requires.
+    fn reopen_as(&self, file: &File, flags: i32, directory: bool) -> io::Result<File> {
+        match stat(file)?.st_mode & libc::S_IFMT {
+            libc::S_IFREG if !directory => {}
+            libc::S_IFDIR if directory => {}
+            libc::S_IFREG => return Err(errno(libc::ENOTDIR)),
+            libc::S_IFDIR => return Err(errno(libc::EISDIR)),
+            libc::S_IFLNK => return Err(errno(libc::ELOOP)),
+            _ => return Err(errno(libc::EOPNOTSUPP)),
+        }
+        self.reopen(file, flags | if directory { libc::O_DIRECTORY } else { 0 })
     }
 
     fn xattr_file(&self, inode: u64) -> io::Result<(File, InodeRef<'_>)> {
@@ -560,6 +927,36 @@ impl PassthroughFs {
         Ok((path, node))
     }
 
+    fn has_default_acl(&self, parent: &File) -> io::Result<bool> {
+        if stat(parent)?.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(errno(libc::ENOTDIR));
+        }
+        let path = CString::new(format!(
+            "/proc/self/fd/{}/{}",
+            self.proc_self_fd.as_raw_fd(),
+            parent.as_raw_fd(),
+        ))
+        .map_err(|_| errno(libc::EINVAL))?;
+        // No data-open permission is needed to query the parent's system ACL.
+        // SAFETY: the pinned path and NUL-terminated xattr name outlive the call.
+        let size = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                c"system.posix_acl_default".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if size >= 0 {
+            return Ok(size > 0);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
+            _ => Err(error),
+        }
+    }
+
     fn creation_credentials(&self, ctx: Context) -> io::Result<()> {
         // Port only libkrun's nonprivileged set_creds branch: each ID is
         // independently root or the host ID; no guest impersonation is allowed.
@@ -582,15 +979,72 @@ impl PassthroughFs {
         })
     }
 
+    /// Reopens backend inode `inode` for the validated `flags` and registers
+    /// the handle: under `restored`, or under the next number.
+    fn open_handle(
+        &self,
+        inode: u64,
+        flags: i32,
+        directory: bool,
+        restored: Option<u64>,
+    ) -> io::Result<u64> {
+        let node = self.inode(inode)?;
+        let file = self.reopen_as(&node.data.file, flags, directory)?;
+        self.add_handle(
+            &node,
+            file,
+            directory,
+            flags & libc::O_ACCMODE != libc::O_RDONLY,
+            restored,
+        )
+    }
+
+    /// Registers `file` as a handle on `node`. A new handle takes the next
+    /// number; a restored one keeps `restored`.
     fn add_handle(
         &self,
         node: &InodeRef<'_>,
         file: File,
         directory: bool,
         writable: bool,
+        restored: Option<u64>,
     ) -> io::Result<u64> {
+        // Each handle owns an independently opened description. Normalize it once
+        // before publication so cached writes can use their file offsets.
+        // SAFETY: file owns this descriptor throughout both fcntl calls.
+        let open_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if open_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let append_open = open_flags & libc::O_APPEND != 0;
+        let mut forced_append = false;
+        if append_open {
+            // SAFETY: preserve every status flag except O_APPEND on this private FD.
+            if unsafe {
+                libc::fcntl(
+                    file.as_raw_fd(),
+                    libc::F_SETFL,
+                    open_flags & !libc::O_APPEND,
+                )
+            } < 0
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EPERM) {
+                    return Err(error);
+                }
+                forced_append = true;
+            }
+        }
         let mut state = self.state();
-        let handle = next(&mut state.next_handle)?;
+        let handle = match restored {
+            Some(handle) => {
+                if state.handles.contains_key(&handle) {
+                    return Err(errno(libc::EEXIST));
+                }
+                handle
+            }
+            None => next(&mut state.next_handle)?,
+        };
         let record = state
             .inodes
             .get_mut(&node.data.inode)
@@ -606,6 +1060,8 @@ impl PassthroughFs {
                 file,
                 directory,
                 writable,
+                append_open,
+                forced_append,
                 position: Mutex::new(()),
             }),
         );
@@ -626,25 +1082,7 @@ impl PassthroughFs {
         if flags & (libc::O_CREAT | libc::O_EXCL) != 0 {
             return Err(errno(libc::EINVAL));
         }
-        let node = self.inode(inode)?;
-        match stat(&node.data.file)?.st_mode & libc::S_IFMT {
-            libc::S_IFREG if !directory => {}
-            libc::S_IFDIR if directory => {}
-            libc::S_IFREG => return Err(errno(libc::ENOTDIR)),
-            libc::S_IFDIR => return Err(errno(libc::EISDIR)),
-            libc::S_IFLNK => return Err(errno(libc::ELOOP)),
-            _ => return Err(errno(libc::EOPNOTSUPP)),
-        }
-        let file = self.reopen(
-            &node.data.file,
-            flags | if directory { libc::O_DIRECTORY } else { 0 },
-        )?;
-        let handle = self.add_handle(
-            &node,
-            file,
-            directory,
-            flags & libc::O_ACCMODE != libc::O_RDONLY,
-        )?;
+        let handle = self.open_handle(inode, flags, directory, None)?;
         Ok((
             Some(handle),
             if directory {
@@ -739,7 +1177,7 @@ impl PassthroughFs {
             }
             let name =
                 CStr::from_bytes_until_nul(&remaining[19..length]).map_err(|_| errno(libc::EIO))?;
-            // The kernel adds dot entries; never expose a host parent above root.
+            // AggregateFs emits dot entries after checking the export boundary.
             if name != c"."
                 && name != c".."
                 && add(
@@ -761,14 +1199,27 @@ impl PassthroughFs {
     }
 }
 
+/// Opens the export root `path` as an `O_PATH` directory descriptor. The
+/// descriptor anchors every lookup and reopen beneath the export; a symlink
+/// at the root or a non-directory is refused.
+pub(crate) fn open_root(path: &std::path::Path) -> io::Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| errno(libc::EINVAL))?;
+    openat(
+        libc::AT_FDCWD,
+        &path,
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )
+}
+
 impl FileSystem for PassthroughFs {
     type Inode = u64;
     type Handle = u64;
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         self.install_root();
-        // No writeback, security contexts, killpriv handling, locks, or DAX.
-        Ok(capable & (FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO))
+        // No writeback, security contexts, negotiated killpriv, locks, or DAX.
+        Ok(capable & BACKEND_OPTIONS)
     }
 
     fn destroy(&self) {
@@ -870,6 +1321,7 @@ impl FileSystem for PassthroughFs {
         }
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
+        let inherit_acl = self.has_default_acl(&parent.data.file)?;
         // O_EXCL pins a new regular file. Existing names are first opened with
         // O_PATH so CREATE cannot block on a FIFO or open a device or symlink.
         let file = match openat_beneath(
@@ -879,9 +1331,11 @@ impl FileSystem for PassthroughFs {
             mode,
         ) {
             Ok(file) => {
-                // Restore guest mode without changing the process-wide umask.
-                // SAFETY: this is the new regular file returned by O_EXCL.
-                cvt(unsafe { libc::fchmod(file.as_raw_fd(), mode) })?;
+                if !inherit_acl {
+                    // Restore guest mode without changing the process-wide umask.
+                    // SAFETY: this is the new regular file returned by O_EXCL.
+                    cvt(unsafe { libc::fchmod(file.as_raw_fd(), mode) })?;
+                }
                 file
             }
             Err(error)
@@ -911,6 +1365,7 @@ impl FileSystem for PassthroughFs {
             file,
             false,
             flags & libc::O_ACCMODE != libc::O_RDONLY,
+            None,
         ) {
             Ok(handle) => handle,
             Err(error) => {
@@ -935,6 +1390,7 @@ impl FileSystem for PassthroughFs {
         self.creation_credentials(ctx)?;
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
+        let inherit_acl = self.has_default_acl(&parent.data.file)?;
         // SAFETY: the parent descriptor and component remain alive.
         cvt(unsafe { libc::mkdirat(parent.data.file.as_raw_fd(), name.as_ptr(), mode) })?;
         let file = openat_beneath(
@@ -943,7 +1399,9 @@ impl FileSystem for PassthroughFs {
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
             0,
         )?;
-        self.chmod(&file, mode)?;
+        if !inherit_acl {
+            self.chmod(&file, mode)?;
+        }
         // Failed post-create work leaves the host object in place; deleting by
         // name could remove a concurrent replacement. No lookup was published.
         self.register(file).map(|(found, _held)| found)
@@ -962,30 +1420,30 @@ impl FileSystem for PassthroughFs {
         component(name, true)?;
         extension(&extensions)?;
         self.creation_credentials(ctx)?;
-        if !matches!(mode & libc::S_IFMT, 0 | libc::S_IFREG) || rdev != 0 {
+        let kind = mode & libc::S_IFMT;
+        // The guest kernel sends rdev 0 for a regular file, FIFO or socket;
+        // any other value would name a host device.
+        if rdev != 0 || !matches!(kind, libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK) {
             return Err(errno(libc::EOPNOTSUPP));
         }
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
-        // SAFETY: this creates only an ordinary regular file, never a special node.
-        cvt(unsafe {
-            libc::mknodat(
-                parent.data.file.as_raw_fd(),
-                name.as_ptr(),
-                libc::S_IFREG | mode,
-                0,
-            )
-        })?;
+        let inherit_acl = self.has_default_acl(&parent.data.file)?;
+        // SAFETY: this creates only a regular file, FIFO or socket, never a
+        // device node, so the device number stays zero.
+        cvt(unsafe { libc::mknodat(parent.data.file.as_raw_fd(), name.as_ptr(), kind | mode, 0) })?;
         let file = openat_beneath(
             parent.data.file.as_raw_fd(),
             name,
             libc::O_PATH | libc::O_NOFOLLOW,
             0,
         )?;
-        if stat(&file)?.st_mode & libc::S_IFMT != libc::S_IFREG {
+        if stat(&file)?.st_mode & libc::S_IFMT != kind {
             return Err(errno(libc::EOPNOTSUPP));
         }
-        self.chmod(&file, mode)?;
+        if !inherit_acl {
+            self.chmod(&file, mode)?;
+        }
         self.register(file).map(|(found, _held)| found)
     }
 
@@ -1065,7 +1523,7 @@ impl FileSystem for PassthroughFs {
 
     fn rename(
         &self,
-        _ctx: Context,
+        ctx: Context,
         olddir: u64,
         oldname: &CStr,
         newdir: u64,
@@ -1074,10 +1532,15 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<()> {
         component(oldname, true)?;
         component(newname, true)?;
-        if flags & !(libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE) != 0
-            || flags == (libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE)
+        // Mirror the guest VFS: RENAME_EXCHANGE combines with no other flag.
+        let allowed = libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE | libc::RENAME_WHITEOUT;
+        if flags & !allowed != 0
+            || (flags & libc::RENAME_EXCHANGE != 0 && flags != libc::RENAME_EXCHANGE)
         {
             return Err(errno(libc::EINVAL));
+        }
+        if flags & libc::RENAME_WHITEOUT != 0 {
+            self.creation_credentials(ctx)?;
         }
         let old = self.inode(olddir)?;
         let new = self.inode(newdir)?;
@@ -1118,16 +1581,24 @@ impl FileSystem for PassthroughFs {
         size: u32,
         offset: u64,
         _lock_owner: Option<u64>,
-        _delayed_write: bool,
+        delayed_write: bool,
         kill_priv: bool,
-        _flags: u32,
+        flags: u32,
     ) -> io::Result<usize> {
         checked_range(offset, size)?;
-        if kill_priv {
-            return Err(errno(libc::EOPNOTSUPP));
-        }
+        // Writeback arrives without the faulting process's credentials, so it
+        // clears privileges exactly like a kernel-flagged write.
+        let _killpriv_guard = if kill_priv || delayed_write {
+            ScopedFsetid::new()?
+        } else {
+            None
+        };
         let data = self.handle(inode, handle, Some(false))?;
-        reader.read_to(&data.file, size as usize, offset)
+        let append = flags & libc::O_APPEND as u32 != 0 && !delayed_write;
+        if data.forced_append && !append && size != 0 {
+            return Err(errno(libc::EPERM));
+        }
+        reader.read_to(&data.file, size as usize, offset, append)
     }
 
     fn readdir<F>(
@@ -1203,6 +1674,22 @@ impl FileSystem for PassthroughFs {
         }
     }
 
+    fn syncfs(&self) -> io::Result<()> {
+        // Keep one readable descriptor across calls so errseq_t writeback
+        // errors remain observable to the guest even after another process
+        // syncs the same host filesystem.
+        let mut guard = self
+            .sync_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(Self::open_sync_root(&self.proc_self_fd, &self.root.file)?);
+        }
+        let fd = guard.as_ref().expect("sync_root populated").as_raw_fd();
+        // SAFETY: the guard holds the readable root descriptor open for the call.
+        cvt(unsafe { libc::syncfs(fd) })
+    }
+
     fn setattr(
         &self,
         _ctx: Context,
@@ -1215,16 +1702,25 @@ impl FileSystem for PassthroughFs {
             .map(|handle| self.handle(inode, handle, None))
             .transpose()?;
         let node = self.inode(inode)?;
-        if valid.intersects(SetattrValid::CTIME | SetattrValid::KILL_SUIDGID)
+        // FIFO, socket and whiteout nodes take metadata changes only; symlinks
+        // and other device nodes stay unsupported. A whiteout is the character
+        // device with device number 0:0 that RENAME_WHITEOUT leaves behind.
+        let metadata = stat(&node.data.file)?;
+        let kind = metadata.st_mode & libc::S_IFMT;
+        let whiteout = kind == libc::S_IFCHR && metadata.st_rdev == 0;
+        let supported = whiteout
+            || matches!(
+                kind,
+                libc::S_IFREG | libc::S_IFDIR | libc::S_IFIFO | libc::S_IFSOCK
+            );
+        if !supported
+            || valid.intersects(SetattrValid::CTIME | SetattrValid::KILL_SUIDGID)
             || valid.bits() & !SetattrValid::all().bits() != 0
-            || !matches!(
-                stat(&node.data.file)?.st_mode & libc::S_IFMT,
-                libc::S_IFREG | libc::S_IFDIR
-            )
         {
             return Err(errno(libc::EOPNOTSUPP));
         }
-        if valid.contains(SetattrValid::SIZE) && attr.st_size < 0 {
+        // Only a regular file resizes; a FIFO would block on the reopen.
+        if valid.contains(SetattrValid::SIZE) && (attr.st_size < 0 || kind != libc::S_IFREG) {
             return Err(errno(libc::EINVAL));
         }
         for (set, now, nanos) in [
@@ -1367,12 +1863,13 @@ impl FileSystem for PassthroughFs {
         let path = Self::proc_name(&node.data.file)?;
         // SAFETY: this internal path addresses the pinned object, not a guest path.
         cvt(unsafe {
-            libc::faccessat(
+            libc::syscall(
+                libc::SYS_faccessat2,
                 self.proc_self_fd.as_raw_fd(),
                 path.as_ptr(),
-                mask as i32,
+                mask as libc::c_int,
                 libc::AT_EACCESS,
-            )
+            ) as libc::c_int
         })
     }
 
@@ -1412,7 +1909,9 @@ impl FileSystem for PassthroughFs {
         offset: u64,
         whence: u32,
     ) -> io::Result<u64> {
-        let offset = i64::try_from(offset).map_err(|_| errno(libc::EINVAL))?;
+        // The wire offset is a signed off_t: SEEK_DATA and SEEK_HOLE hand
+        // negative values to the host and report its errno.
+        let offset = offset as i64;
         let whence = i32::try_from(whence).map_err(|_| errno(libc::EINVAL))?;
         if !matches!(
             whence,
@@ -1456,6 +1955,9 @@ impl FileSystem for PassthroughFs {
         let length = usize::try_from(len).map_err(|_| errno(libc::EINVAL))?;
         let source = self.handle(inode_in, handle_in, Some(false))?;
         let target = self.handle(inode_out, handle_out, Some(false))?;
+        if target.append_open {
+            return Err(errno(libc::EBADF));
+        }
         let mut input = offset_in as i64;
         let mut output = offset_out as i64;
         // SAFETY: both descriptors and initialized offset pointers remain alive.

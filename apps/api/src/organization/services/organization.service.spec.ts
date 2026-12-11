@@ -9,6 +9,7 @@ import { SystemRole } from '../../user/enums/system-role.enum'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationAccessGuard } from '../guards/organization-access.guard'
 import { OrganizationService } from './organization.service'
+import { organizationAccessLocalCache } from './organization-access-cache.service'
 
 const organization = (overrides: Partial<Organization> = {}): Organization =>
   Object.assign(new Organization(), {
@@ -26,8 +27,15 @@ const makeService = (found: Organization | null) => {
   const organizationRepository = {
     findOne: jest.fn().mockResolvedValue(found),
     save: jest.fn().mockImplementation((org: Organization) => Promise.resolve(org)),
+    update: jest.fn().mockResolvedValue({ affected: 1 }),
   }
   const configService = { getOrThrow: jest.fn().mockReturnValue(false), get: jest.fn() }
+  const redis = {
+    eval: jest.fn().mockResolvedValue(1),
+    get: jest.fn().mockResolvedValue(null),
+    set: jest.fn().mockResolvedValue('OK'),
+    del: jest.fn().mockResolvedValue(1),
+  }
 
   const service = new OrganizationService(
     organizationRepository as any,
@@ -39,8 +47,81 @@ const makeService = (found: Organization | null) => {
     {} as any,
   )
 
-  return { service, organizationRepository }
+  ;(service as any).redis = redis
+  return { service, organizationRepository, configService, redis }
 }
+
+describe('OrganizationService nested virtualization cache', () => {
+  it.each([true, false])('uses the 60-second cache only when enabled=%s', async (cacheEnabled) => {
+    const { service, organizationRepository, configService } = makeService(
+      organization({ nestedVirtualizationEnabled: true }),
+    )
+    configService.get.mockImplementation((key: string) => (key === 'apiModuleCache.enabled' ? cacheEnabled : undefined))
+
+    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
+    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
+
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(cacheEnabled ? 1 : 2)
+  })
+
+  it('reads the dispatch-time policy from the database even when the cache is enabled', async () => {
+    const { service, organizationRepository, configService } = makeService(
+      organization({ nestedVirtualizationEnabled: false }),
+    )
+    configService.get.mockImplementation((key: string) => key === 'apiModuleCache.enabled')
+    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
+
+    organizationRepository.findOne.mockResolvedValue(organization({ nestedVirtualizationEnabled: true }))
+    // An administrator's disable must reach the next dispatch on this replica at once.
+    await expect(service.readNestedVirtualizationPolicy('org-1')).resolves.toBe(true)
+    await expect(service.readNestedVirtualizationPolicy('org-1')).resolves.toBe(true)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+
+    // The dispatch read never feeds the admission cache.
+    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+  })
+
+  it('coalesces concurrent cache misses', async () => {
+    const { service, organizationRepository, configService } = makeService(
+      organization({ nestedVirtualizationEnabled: true }),
+    )
+    configService.get.mockReturnValue(true)
+    let release!: (value: Organization | null) => void
+    organizationRepository.findOne.mockReturnValue(new Promise<Organization | null>((resolve) => (release = resolve)))
+
+    const first = service.isNestedVirtualizationEnabled('org-1')
+    const second = service.isNestedVirtualizationEnabled('org-1')
+    await Promise.resolve()
+    release(organization({ nestedVirtualizationEnabled: true }))
+
+    await expect(Promise.all([first, second])).resolves.toEqual([true, true])
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('OrganizationService dispatch metadata cache', () => {
+  it('reuses the shared access cache for explicit cached reads', async () => {
+    const { service, organizationRepository, redis } = makeService(organization())
+
+    await service.findOne('org-1', true)
+    redis.get.mockImplementation(async (key: string) =>
+      key === 'organization:org-1' ? JSON.stringify(organization()) : null,
+    )
+    await service.findOne('org-1', true)
+
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps ordinary reads uncached', async () => {
+    const { service, organizationRepository } = makeService(organization())
+
+    await service.findOne('org-1')
+    await service.findOne('org-1')
+
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
+  })
+})
 
 describe('OrganizationService.unsuspend', () => {
   it('unsuspends unconditionally when no ifReason is given', async () => {
@@ -63,6 +144,113 @@ describe('OrganizationService.unsuspend', () => {
     await service.unsuspend('org-1', 'abuse')
 
     expect(organizationRepository.save).toHaveBeenCalledWith(expect.objectContaining({ suspended: false }))
+  })
+
+  it('invalidates the organization access cache after unsuspending', async () => {
+    const { service, redis } = makeService(organization({ suspended: true, suspensionReason: 'abuse' }))
+
+    await service.unsuspend('org-1')
+
+    expect(redis.eval).toHaveBeenCalledWith(
+      expect.any(String),
+      2,
+      'organization-access:generation:organization:org-1',
+      'organization:org-1',
+    )
+  })
+
+  describe('OrganizationService organization access cache invalidation', () => {
+    const expectOrganizationInvalidated = (redis: { eval: jest.Mock }) =>
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.any(String),
+        2,
+        'organization-access:generation:organization:org-1',
+        'organization:org-1',
+      )
+
+    it('invalidates the organization entry after suspending', async () => {
+      const { service, redis } = makeService(organization())
+
+      await service.suspend('org-1', 'abuse')
+
+      expectOrganizationInvalidated(redis)
+    })
+
+    it('invalidates the organization entry after deleting the organization', async () => {
+      const { service, redis } = makeService(organization())
+      jest.spyOn(service as unknown as { removeWithEntityManager: () => Promise<void> }, 'removeWithEntityManager')
+      const removal = (service as unknown as { removeWithEntityManager: jest.Mock }).removeWithEntityManager
+      removal.mockResolvedValue([])
+
+      await service.delete('org-1')
+
+      expect(removal).toHaveBeenCalledTimes(1)
+      expect(removal.mock.calls[0][1]).toMatchObject({ id: 'org-1' })
+      expectOrganizationInvalidated(redis)
+    })
+
+    it('invalidates the organization entry after renaming', async () => {
+      const { service, redis } = makeService(organization())
+
+      await service.updateName('org-1', 'Renamed')
+
+      expectOrganizationInvalidated(redis)
+    })
+
+    it('invalidates the organization entry after changing the default network egress', async () => {
+      const { service, redis } = makeService(organization())
+
+      await service.updateBoxDefaultLimitedNetworkEgress('org-1', true)
+
+      expectOrganizationInvalidated(redis)
+    })
+
+    it('invalidates the organization entry after setting the default region', async () => {
+      const { service, redis } = makeService(organization({ defaultRegionId: null }))
+      ;(service as any).validateOrganizationDefaultRegion = jest.fn().mockResolvedValue(undefined)
+
+      await service.setDefaultRegion('org-1', 'region-1')
+
+      expectOrganizationInvalidated(redis)
+    })
+
+    it('invalidates the organization entry after clearing the experimental config', async () => {
+      const { service, redis } = makeService(organization())
+
+      await service.updateExperimentalConfig('org-1', null)
+
+      expectOrganizationInvalidated(redis)
+    })
+
+    it('drops the local nested-policy entry and the shared organization entry after a policy change', async () => {
+      const { service, organizationRepository, configService, redis } = makeService(
+        organization({ nestedVirtualizationEnabled: false }),
+      )
+      configService.get.mockImplementation((key: string) => key === 'apiModuleCache.enabled')
+      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
+
+      organizationRepository.findOne.mockResolvedValue(organization({ nestedVirtualizationEnabled: true }))
+      await service.setNestedVirtualizationEnabled('org-1', true)
+
+      expectOrganizationInvalidated(redis)
+      // The next read observes the new policy rather than the cached one.
+      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
+    })
+
+    // A write endpoint receives the identifier as typed in the URL; PostgreSQL matches the
+    // uuid either way, so the eviction must reach the entry its canonical form filled.
+    it('drops the local nested-policy entry when the policy change arrives with a mixed-case id', async () => {
+      const { service, organizationRepository, configService } = makeService(
+        organization({ nestedVirtualizationEnabled: false }),
+      )
+      configService.get.mockImplementation((key: string) => key === 'apiModuleCache.enabled')
+      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
+
+      organizationRepository.findOne.mockResolvedValue(organization({ nestedVirtualizationEnabled: true }))
+      await service.setNestedVirtualizationEnabled('ORG-1', true)
+
+      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
+    })
   })
 
   // An admin may have re-suspended for a different reason after a credit hold
@@ -111,7 +299,11 @@ describe('OrganizationService.handleUserEmailVerifiedEvent', () => {
       save: jest.fn().mockImplementation((org: Organization) => Promise.resolve(org)),
     }
     const { service } = makeService(null)
-    return { service, entityManager, payload: { entityManager, userId: 'user-1' } as any }
+    return {
+      service,
+      entityManager,
+      payload: { entityManager, userId: 'user-1', afterCommit: jest.fn() } as any,
+    }
   }
 
   it('clears the default organization suspension created by email verification', async () => {
@@ -126,6 +318,7 @@ describe('OrganizationService.handleUserEmailVerifiedEvent', () => {
       Organization,
       expect.objectContaining({ suspended: false, suspensionReason: null, suspendedAt: null }),
     )
+    expect(payload.afterCommit).toHaveBeenCalledWith(expect.any(Function))
   })
 
   it('preserves an unrelated administrator or billing suspension', async () => {
@@ -148,6 +341,10 @@ describe('OrganizationService.handleUserEmailVerifiedEvent', () => {
 })
 
 describe('OrganizationService.assertOrganizationIsNotSuspended', () => {
+  beforeEach(() => {
+    organizationAccessLocalCache.clear()
+  })
+
   it('does not throw for an active organization', () => {
     const { service } = makeService(organization())
 
@@ -170,6 +367,14 @@ describe('OrganizationService.assertOrganizationIsNotSuspended', () => {
       ;(guard as any).redis = {
         get: async (key: string) => cache.get(key) ?? null,
         set: async (key: string, value: string) => cache.set(key, value),
+        eval: async (_script: string, _count: number, _generationKey: string, key: string, ...args: string[]) => {
+          if (args.length === 0) {
+            cache.delete(key)
+            return 1
+          }
+          cache.set(key, args[1])
+          return 1
+        },
       }
 
       for (let read = 0; read < 2; read++) {

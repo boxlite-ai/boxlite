@@ -15,9 +15,13 @@ use std::sync::{
 use std::time::Duration;
 
 use crate::virtio::fs::filesystem::{
-    Context, Extensions, FileSystem, FsOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
+    Context, DirEntry, Extensions, FileSystem, FsOptions, SetattrValid, ZeroCopyReader,
+    ZeroCopyWriter,
 };
-use crate::virtio::fs::{AggregateFs, Share, insert_aggregate, lookup_aggregate, remove_aggregate};
+use crate::virtio::fs::{
+    AggregateFs, RestoreExport, Share, insert_aggregate, lookup_aggregate, remove_aggregate, state,
+};
+use crate::virtio::queue::QueueSnapshot;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Directory(PathBuf);
@@ -93,11 +97,35 @@ impl Read for Input {
     }
 }
 impl ZeroCopyReader for Input {
-    fn read_to(&mut self, file: &File, count: usize, off: u64) -> io::Result<usize> {
+    fn read_to(&mut self, file: &File, count: usize, off: u64, append: bool) -> io::Result<usize> {
         let start = self.0.position() as usize;
         let bytes = self.0.get_ref();
         let length = count.min(bytes.len().saturating_sub(start));
-        let written = file.write_at(&bytes[start..start + length], off)?;
+        let written = if append {
+            use std::os::fd::AsRawFd;
+            let iovec = libc::iovec {
+                iov_base: bytes[start..start + length].as_ptr().cast_mut().cast(),
+                iov_len: length,
+            };
+            // SAFETY: the cursor bytes and descriptor remain alive during append.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pwritev2,
+                    file.as_raw_fd(),
+                    &iovec,
+                    1,
+                    0 as libc::c_long,
+                    0 as libc::c_long,
+                    libc::RWF_APPEND as libc::c_long,
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            result as usize
+        } else {
+            file.write_at(&bytes[start..start + length], off)?
+        };
         self.0.set_position((start + written) as u64);
         Ok(written)
     }
@@ -163,6 +191,130 @@ fn create(fs: &AggregateFs, parent: u64, name: &CStr) -> (u64, u64) {
 }
 
 #[test]
+fn append_handle_rejects_positioned_writes_when_setfl_is_denied() {
+    let (done, completion) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let dir = Directory::new();
+        let path = dir.0.join("file");
+        fs::write(&path, b"before").unwrap();
+        let fs = dir.backend();
+        let (rw, _, _) = roots(&fs);
+        let inode = lookup(&fs, rw, c"file");
+        // Only this disposable thread denies fcntl(F_SETFL); all other calls
+        // retain their real host behavior. No TSYNC or process-wide filter.
+        let mut instructions = [
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 3,
+                k: libc::SYS_fcntl as u32,
+            },
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 24,
+            },
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: libc::F_SETFL as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            },
+        ];
+        let program = libc::sock_fprog {
+            len: instructions.len() as u16,
+            filter: instructions.as_mut_ptr(),
+        };
+        // SAFETY: the filter reads syscall number and argument 1 from seccomp_data;
+        // its program remains alive through installation and affects this thread.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    0,
+                    &program
+                ),
+                0
+            );
+        }
+        let handle = open(&fs, inode, libc::O_RDWR | libc::O_APPEND);
+        let mut input = Input(Cursor::new(b"!".to_vec()));
+        assert_eq!(
+            fs.write(
+                ctx(),
+                inode,
+                handle,
+                &mut input,
+                1,
+                0,
+                None,
+                false,
+                false,
+                libc::O_APPEND as u32
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"before!");
+        for (delayed, flags) in [(false, 0), (true, libc::O_APPEND as u32)] {
+            let mut input = Input(Cursor::new(b"bad".to_vec()));
+            error(
+                fs.write(
+                    ctx(),
+                    inode,
+                    handle,
+                    &mut input,
+                    3,
+                    0,
+                    None,
+                    delayed,
+                    false,
+                    flags,
+                ),
+                libc::EPERM,
+            );
+            assert_eq!(
+                input.0.position(),
+                0,
+                "rejection must not consume the reader"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"before!");
+            assert_eq!(fs::metadata(&path).unwrap().len(), 7);
+        }
+        fs.release(ctx(), inode, 0, handle, false, false, None)
+            .unwrap();
+        drop(fs);
+        drop(dir);
+        done.send(()).unwrap();
+    });
+    completion
+        .recv_timeout(Duration::from_secs(5))
+        .expect("filtered thread must finish");
+    worker.join().unwrap();
+}
+
+#[test]
 fn read_write_fsync_and_open_handle_survive_rename_unlink() {
     let dir = Directory::new();
     let fs = dir.backend();
@@ -183,6 +335,35 @@ fn read_write_fsync_and_open_handle_survive_rename_unlink() {
         .unwrap();
     error(fs.getattr(ctx(), inode, None), libc::EBADF);
     error(read(&fs, inode, handle), libc::EBADF);
+}
+
+#[test]
+fn negative_seek_data_and_hole_offsets_follow_the_host() {
+    use std::os::fd::AsRawFd;
+    let dir = Directory::new();
+    fs::write(dir.0.join("file"), b"payload").unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let inode = lookup(&fs, rw, c"file");
+    let handle = open(&fs, inode, libc::O_RDONLY);
+    let host = File::open(dir.0.join("file")).unwrap();
+    for whence in [libc::SEEK_DATA, libc::SEEK_HOLE] {
+        // SAFETY: the descriptor is owned by this test.
+        assert!(unsafe { libc::lseek64(host.as_raw_fd(), -1, whence) } < 0);
+        let expected = io::Error::last_os_error().raw_os_error().unwrap();
+        error(
+            fs.lseek(ctx(), inode, handle, (-1_i64) as u64, whence as u32),
+            expected,
+        );
+    }
+    error(fs.lseek(ctx(), inode, handle, 0, u32::MAX), libc::EINVAL);
+    assert_eq!(
+        fs.lseek(ctx(), inode, handle, 0, libc::SEEK_HOLE as u32)
+            .unwrap(),
+        7
+    );
+    fs.release(ctx(), inode, 0, handle, false, false, None)
+        .unwrap();
 }
 
 #[test]
@@ -221,6 +402,18 @@ fn cold_readdir_preserves_hardlink_identity_without_lookup_references() {
     let readonly = fs.lookup(ctx(), ro, c"a").unwrap();
     assert_ne!(readonly.attr.st_ino, entries[0]);
     fs.forget(ctx(), readonly.inode, 1);
+}
+
+#[test]
+fn syncfs_synchronizes_every_export_and_reports_an_unreadable_export_root() {
+    let dir = Directory::new();
+    let fs = dir.backend();
+    fs.syncfs().unwrap();
+    let unreadable_dir = Directory::new();
+    let _cleanup = SearchableOnDrop(unreadable_dir.0.clone());
+    fs::set_permissions(&unreadable_dir.0, fs::Permissions::from_mode(0o333)).unwrap();
+    let unreadable = unreadable_dir.backend();
+    error(unreadable.syncfs(), libc::EACCES);
 }
 
 #[test]
@@ -327,6 +520,39 @@ fn readonly_policy_isolated_even_for_identical_host_objects() {
 }
 
 #[test]
+fn aggregate_tag_root_stays_read_only() {
+    let dir = Directory::new();
+    let fs = dir.backend();
+    let _ = roots(&fs);
+    // The mounted tag root lists exports only; writable access goes through one.
+    error(
+        fs.mkdir(ctx(), 1, c"new", 0o700, 0, Extensions::default()),
+        libc::EROFS,
+    );
+    error(
+        fs.create(ctx(), 1, c"new", 0o600, false, 0, 0, Extensions::default()),
+        libc::EROFS,
+    );
+    error(
+        fs.mknod(
+            ctx(),
+            1,
+            c"new",
+            libc::S_IFIFO | 0o600,
+            0,
+            0,
+            Extensions::default(),
+        ),
+        libc::EROFS,
+    );
+    error(
+        fs.symlink(ctx(), c"target", 1, c"new", Extensions::default()),
+        libc::EROFS,
+    );
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+}
+
+#[test]
 fn invalid_operands_and_handle_associations_never_mutate_host() {
     let dir = Directory::new();
     fs::write(dir.0.join("a"), b"untouched").unwrap();
@@ -350,7 +576,14 @@ fn invalid_operands_and_handle_associations_never_mutate_host() {
     error(write(&fs, a, hb, b"bad"), libc::EBADF);
     error(fs.release(ctx(), a, 0, hb, false, false, None), libc::EBADF);
     error(
-        fs.rename(ctx(), rw, c"a", rw, c"b", libc::RENAME_WHITEOUT),
+        fs.rename(
+            ctx(),
+            rw,
+            c"a",
+            rw,
+            c"b",
+            libc::RENAME_WHITEOUT | libc::RENAME_EXCHANGE,
+        ),
         libc::EINVAL,
     );
     error(
@@ -810,6 +1043,34 @@ fn rename_noreplace_and_exchange_preserve_host_semantics() {
 }
 
 #[test]
+fn rename_whiteout_leaves_a_character_device_placeholder() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("a"), b"payload").unwrap();
+    let fs = dir.backend();
+    let (rw, ro, _) = roots(&fs);
+    fs.rename(ctx(), rw, c"a", rw, c"b", libc::RENAME_WHITEOUT)
+        .unwrap();
+    assert_eq!(fs::read(dir.0.join("b")).unwrap(), b"payload");
+    let placeholder = lookup(&fs, rw, c"a");
+    let (mut attr, _) = fs.getattr(ctx(), placeholder, None).unwrap();
+    assert_eq!(attr.st_mode & libc::S_IFMT, libc::S_IFCHR);
+    assert_eq!(attr.st_rdev, 0);
+    // Whiteouts are device nodes, so their metadata still changes.
+    attr.st_mode = libc::S_IFCHR | 0o600;
+    fs.setattr(ctx(), placeholder, attr, None, SetattrValid::MODE)
+        .unwrap();
+    // The placeholder is a device node, so its data cannot be opened.
+    error(
+        fs.open(ctx(), placeholder, false, libc::O_RDONLY as u32),
+        libc::EOPNOTSUPP,
+    );
+    error(
+        fs.rename(ctx(), ro, c"b", ro, c"c", libc::RENAME_WHITEOUT),
+        libc::EROFS,
+    );
+}
+
+#[test]
 fn create_existing_file_uses_opened_identity_and_rejects_special_files() {
     let dir = Directory::new();
     fs::write(dir.0.join("existing"), b"old").unwrap();
@@ -833,8 +1094,9 @@ fn create_existing_file_uses_opened_identity_and_rejects_special_files() {
         ),
         libc::EEXIST,
     );
-    error(
-        fs.mknod(
+    // MKNOD reaches the host for FIFOs; data opens stay unsupported.
+    let fifo = fs
+        .mknod(
             ctx(),
             rw,
             c"fifo",
@@ -842,15 +1104,11 @@ fn create_existing_file_uses_opened_identity_and_rejects_special_files() {
             0,
             0,
             Extensions::default(),
-        ),
-        libc::EOPNOTSUPP,
-    );
-    assert!(!dir.0.join("fifo").exists());
-    // Preexisting host FIFOs must also be rejected without blocking open.
-    let fifo_path = CString::new(dir.0.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: the fixture path is NUL-terminated and points inside its owned directory.
-    assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
-    let fifo = fs.lookup(ctx(), rw, c"fifo").unwrap();
+        )
+        .unwrap();
+    assert_eq!(fifo.attr.st_mode & libc::S_IFMT, libc::S_IFIFO);
+    assert!(dir.0.join("fifo").exists());
+    // Opening a FIFO, guest-made or preexisting, must not block the VMM.
     error(
         fs.open(ctx(), fifo.inode, false, libc::O_RDWR as u32),
         libc::EOPNOTSUPP,
@@ -994,6 +1252,489 @@ fn readdirplus_dot_entries_do_not_pin_forgotten_directories() {
     fs.rmdir(ctx(), rw, c"parent").unwrap();
     fs.forget(ctx(), parent, 1);
     error(fs.getattr(ctx(), parent, None), libc::EBADF);
+}
+
+fn parity_nested_directory_entries(plus: bool) {
+    let dir = Directory::new();
+    fs::create_dir_all(dir.0.join("parent/child")).unwrap();
+    fs::write(dir.0.join("parent/child/payload"), b"bytes").unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let parent = lookup(&fs, rw, c"parent");
+    let child = lookup(&fs, parent, c"child");
+    let handle = fs.opendir(ctx(), child, 0).unwrap().0.unwrap();
+    let list = |offset, limit| {
+        let mut entries = Vec::new();
+        let mut add = |entry: DirEntry<'_>| {
+            if entries.len() == limit {
+                return Ok(0);
+            }
+            entries.push((entry.name.to_vec(), entry.ino, entry.offset));
+            Ok(if plus { 160 } else { 32 })
+        };
+        let size = if plus { 160 } else { 32 } * limit as u32;
+        if plus {
+            fs.readdirplus(ctx(), child, handle, size, offset, |dirent, entry| {
+                assert_eq!(dirent.ino, entry.inode);
+                assert_eq!(dirent.ino, entry.attr.st_ino);
+                add(dirent)
+            })
+            .unwrap();
+        } else {
+            fs.readdir(ctx(), child, handle, size, offset, add).unwrap();
+        }
+        entries
+    };
+    let all = list(0, 8);
+    let mut names: Vec<_> = all.iter().map(|entry| entry.0.as_slice()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [b".".as_slice(), b"..".as_slice(), b"payload".as_slice()]
+    );
+    assert_eq!(all[0], (b".".to_vec(), child, 1));
+    assert_eq!(all[1], (b"..".to_vec(), parent, 2));
+    assert_eq!(list(0, 1), all[..1]);
+    assert_eq!(list(1, 1), all[1..2]);
+    assert_eq!(list(2, 1), all[2..]);
+    assert!(all[2].2 > 2);
+    assert!(list(all[2].2, 1).is_empty());
+    fs.releasedir(ctx(), child, 0, handle).unwrap();
+}
+
+#[test]
+fn parity_nested_readdir_includes_guest_parent_and_resumes_after_dot_cookies() {
+    parity_nested_directory_entries(false);
+}
+
+#[test]
+fn parity_nested_readdirplus_includes_guest_parent_and_resumes_after_dot_cookies() {
+    parity_nested_directory_entries(true);
+}
+
+#[test]
+fn parity_nonsearchable_directory_omits_unverifiable_parent_without_failing() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    const CHILD: &str = "BOXLITE_FS_PARITY_NONSEARCH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1");
+        if ctx().uid == 0 {
+            command.gid(65534).uid(65534);
+        }
+        assert!(command.status().unwrap().success(), "non-root child failed");
+        return;
+    }
+    assert_ne!(ctx().uid, 0, "permission check requires a non-root process");
+    let dir = Directory::new();
+    let path = dir.0.join("child");
+    fs::create_dir(&path).unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let child = lookup(&fs, rw, c"child");
+    let handle = fs.opendir(ctx(), child, 0).unwrap().0.unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut plain = Vec::new();
+    let result = fs.readdir(ctx(), child, handle, 4096, 0, |entry| {
+        plain.push(entry.name.to_vec());
+        Ok(1)
+    });
+    let mut plus = Vec::new();
+    let plus_result = fs.readdirplus(ctx(), child, handle, 4096, 0, |entry, _| {
+        plus.push(entry.name.to_vec());
+        Ok(1)
+    });
+    // Restore search permission even when the operation under test failed.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    plus_result.unwrap();
+    assert_eq!(plain, [b".".to_vec()]);
+    assert_eq!(plus, [b".".to_vec()]);
+    fs.releasedir(ctx(), child, 0, handle).unwrap();
+}
+
+use std::os::unix::fs::PermissionsExt;
+
+struct SearchableOnDrop(PathBuf);
+impl Drop for SearchableOnDrop {
+    fn drop(&mut self) {
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+fn parity_acl(mask: u16) -> Vec<u8> {
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    // Linux POSIX ACL xattr v2: tag:u16, permissions:u16, id:u32.
+    for (tag, permissions, id) in [
+        (0x01_u16, 7_u16, u32::MAX),
+        (0x02, 5, ctx().uid.checked_add(1).unwrap()),
+        (0x04, 5, u32::MAX),
+        (0x10, mask, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&permissions.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    acl
+}
+
+fn parity_inherited_acl(create: impl Fn(&AggregateFs, u64, &CStr, u32) -> libc::stat64) {
+    use std::os::unix::ffi::OsStrExt;
+    for parent_mode in [0o755, 0o333] {
+        let dir = Directory::new();
+        let parent_path = dir.0.join("parent");
+        fs::create_dir(&parent_path).unwrap();
+        let _cleanup = SearchableOnDrop(parent_path.clone());
+        let acl = parity_acl(5);
+        let path = c(parent_path.as_os_str().as_bytes());
+        // SAFETY: both C strings and the ACL bytes remain valid for the syscall.
+        let result = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                c"system.posix_acl_default".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "install default ACL: {}",
+            io::Error::last_os_error()
+        );
+        let fs = dir.backend();
+        let (rw, _, _) = roots(&fs);
+        let parent = lookup(&fs, rw, c"parent");
+        fs::set_permissions(&parent_path, fs::Permissions::from_mode(parent_mode)).unwrap();
+        for (name, umask, expected_mode, acl_mask) in
+            [(c"mask022", 0o022, 0o750, 5), (c"mask077", 0o077, 0o700, 0)]
+        {
+            let attr = create(&fs, parent, name, umask);
+            assert_eq!(attr.st_mode & 0o777, expected_mode);
+            let child_path = parent_path.join(name.to_str().unwrap());
+            assert_eq!(
+                fs::metadata(&child_path).unwrap().permissions().mode() & 0o777,
+                expected_mode
+            );
+            let child_path = c(child_path.as_os_str().as_bytes());
+            let mut inherited = [0_u8; 128];
+            // SAFETY: the C strings and writable output buffer outlive the syscall.
+            let length = unsafe {
+                libc::getxattr(
+                    child_path.as_ptr(),
+                    c"system.posix_acl_access".as_ptr(),
+                    inherited.as_mut_ptr().cast(),
+                    inherited.len(),
+                )
+            };
+            assert!(
+                length >= 0,
+                "read inherited ACL: {}",
+                io::Error::last_os_error()
+            );
+            assert_eq!(&inherited[..length as usize], parity_acl(acl_mask));
+        }
+    }
+}
+
+#[test]
+fn parity_create_preserves_default_acl_and_applies_guest_umask() {
+    parity_inherited_acl(|fs, parent, name, umask| {
+        let (entry, handle, _) = fs
+            .create(
+                ctx(),
+                parent,
+                name,
+                0o777,
+                false,
+                libc::O_RDWR as u32,
+                umask,
+                Extensions::default(),
+            )
+            .unwrap();
+        fs.release(ctx(), entry.inode, 0, handle.unwrap(), false, false, None)
+            .unwrap();
+        entry.attr
+    });
+}
+
+#[test]
+fn parity_mkdir_preserves_default_acl_and_applies_guest_umask() {
+    parity_inherited_acl(|fs, parent, name, umask| {
+        fs.mkdir(ctx(), parent, name, 0o777, umask, Extensions::default())
+            .unwrap()
+            .attr
+    });
+}
+
+#[test]
+fn parity_mknod_preserves_default_acl_and_applies_guest_umask() {
+    parity_inherited_acl(|fs, parent, name, umask| {
+        fs.mknod(
+            ctx(),
+            parent,
+            name,
+            libc::S_IFREG | 0o777,
+            0,
+            umask,
+            Extensions::default(),
+        )
+        .unwrap()
+        .attr
+    });
+}
+
+#[test]
+fn parity_mknod_fifo_preserves_default_acl_and_applies_guest_umask() {
+    parity_inherited_acl(|fs, parent, name, umask| {
+        fs.mknod(
+            ctx(),
+            parent,
+            name,
+            libc::S_IFIFO | 0o777,
+            0,
+            umask,
+            Extensions::default(),
+        )
+        .unwrap()
+        .attr
+    });
+}
+
+fn parity_thread_caps() -> u64 {
+    let status = fs::read_to_string("/proc/thread-self/status").unwrap();
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:\t"))
+        .expect("thread status includes CapEff");
+    u64::from_str_radix(effective.trim(), 16).unwrap()
+}
+
+#[test]
+fn parity_privilege_clearing_write_changes_bytes_clears_setuid_and_restores_thread_caps() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Directory::new();
+    let path = dir.0.join("file");
+    fs::write(&path, b"before").unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let inode = lookup(&fs, rw, c"file");
+    let handle = open(&fs, inode, libc::O_RDWR);
+    let caps = parity_thread_caps();
+    // A kernel privilege-clearing flag and a writeback carry the same duty.
+    for (delayed_write, kill_priv) in [(false, true), (true, false)] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o4755)).unwrap();
+        let result = fs.write(
+            ctx(),
+            inode,
+            handle,
+            Input(Cursor::new(b"after!".to_vec())),
+            6,
+            0,
+            None,
+            delayed_write,
+            kill_priv,
+            0,
+        );
+        assert_eq!(parity_thread_caps(), caps);
+        assert_eq!(result.unwrap(), 6);
+        assert_eq!(fs::read(&path).unwrap(), b"after!");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o4000,
+            0
+        );
+    }
+    fs.release(ctx(), inode, 0, handle, false, false, None)
+        .unwrap();
+}
+
+#[test]
+fn parity_privilege_clearing_write_drops_fsetid_through_io_and_restores_on_error_in_user_namespace()
+{
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "BOXLITE_FS_PARITY_FSETID_CHILD";
+    const CAP_FSETID: u64 = 1 << 4;
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new("unshare")
+            .arg("-Ur")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .expect("start isolated user namespace");
+        assert!(
+            status.success(),
+            "user namespace setup or test failed: {status}"
+        );
+        return;
+    }
+    let caps = parity_thread_caps();
+    assert_ne!(
+        caps & CAP_FSETID,
+        0,
+        "namespace must grant actual CAP_FSETID"
+    );
+    struct RacingInput<'a> {
+        input: Input,
+        path: &'a std::path::Path,
+        readonly: Option<&'a File>,
+        entered: &'a mut bool,
+    }
+    impl Read for RacingInput<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.input.read(bytes)
+        }
+    }
+    impl ZeroCopyReader for RacingInput<'_> {
+        fn read_to(
+            &mut self,
+            file: &File,
+            count: usize,
+            offset: u64,
+            append: bool,
+        ) -> io::Result<usize> {
+            *self.entered = true;
+            assert_eq!(parity_thread_caps() & CAP_FSETID, 0);
+            // Reintroduce setuid inside the write interval: pre-write chmod alone
+            // cannot clear this bit. The real write must run without CAP_FSETID.
+            fs::set_permissions(self.path, fs::Permissions::from_mode(0o4755))?;
+            self.input
+                .read_to(self.readonly.unwrap_or(file), count, offset, append)
+        }
+    }
+    let dir = Directory::new();
+    let path = dir.0.join("file");
+    fs::write(&path, b"before").unwrap();
+    let readonly = File::open(&path).unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let inode = lookup(&fs, rw, c"file");
+    let handle = open(&fs, inode, libc::O_RDWR);
+    // A writeback carries no caller credentials, so it clears privileges like
+    // a kernel-flagged write does.
+    for (delayed_write, kill_priv) in [(false, true), (true, false)] {
+        for fail in [false, true] {
+            let mut entered = false;
+            let result = fs.write(
+                ctx(),
+                inode,
+                handle,
+                RacingInput {
+                    input: Input(Cursor::new(b"after!".to_vec())),
+                    path: &path,
+                    readonly: fail.then_some(&readonly),
+                    entered: &mut entered,
+                },
+                6,
+                0,
+                None,
+                delayed_write,
+                kill_priv,
+                0,
+            );
+            assert_eq!(
+                parity_thread_caps(),
+                caps,
+                "restore all effective capabilities"
+            );
+            if fail {
+                error(result, libc::EBADF);
+            } else {
+                assert_eq!(result.unwrap(), 6);
+                assert_eq!(fs::read(&path).unwrap(), b"after!");
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o4000,
+                    0
+                );
+            }
+            assert!(
+                entered,
+                "privilege-clearing request must reach actual file I/O"
+            );
+        }
+    }
+    fs.release(ctx(), inode, 0, handle, false, false, None)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires root or subordinate UID/GID ranges and newuidmap/newgidmap"]
+fn parity_foreign_owned_setuid_write_without_fowner() {
+    use caps::{CapSet, Capability};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    if ctx().uid != 0 {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new("unshare")
+            .args(["--map-auto", "--map-root-user"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture"])
+            .status()
+            .expect("start a user namespace with multiple mapped owners");
+        assert!(status.success(), "foreign-owner test failed: {status}");
+        return;
+    }
+
+    let dir = Directory::new();
+    let path = dir.0.join("foreign");
+    fs::write(&path, b"before").unwrap();
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    // Both identities are mapped, so ownership and capability checks exercise
+    // a foreign inode rather than the unmapped overflow identity.
+    // SAFETY: file owns a valid descriptor, and uid/gid 1 are mapped by unshare.
+    assert_eq!(unsafe { libc::fchown(file.as_raw_fd(), 1, 1) }, 0);
+    assert_eq!(fs::metadata(&path).unwrap().uid(), 1);
+    assert_eq!(ctx().uid, 0);
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let inode = lookup(&fs, rw, c"foreign");
+    let original = caps::read(None, CapSet::Effective).unwrap();
+    let writer_caps = std::collections::HashSet::from([Capability::CAP_FSETID]);
+
+    for (delayed_write, kill_priv) in [(false, true), (true, false)] {
+        // Setup retains CAP_FOWNER; the backend gets only CAP_FSETID and must
+        // let the host write clear setuid without a chmod of the foreign file.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o4777)).unwrap();
+        caps::set(None, CapSet::Effective, &writer_caps).unwrap();
+        let handle = open(&fs, inode, libc::O_RDWR);
+        assert_eq!(caps::read(None, CapSet::Effective).unwrap(), writer_caps);
+        assert_eq!(
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o4777))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        let result = fs.write(
+            ctx(),
+            inode,
+            handle,
+            Input(Cursor::new(b"after!".to_vec())),
+            6,
+            0,
+            None,
+            delayed_write,
+            kill_priv,
+            0,
+        );
+        let restored = caps::read(None, CapSet::Effective).unwrap();
+        caps::set(None, CapSet::Effective, &original).unwrap();
+        assert_eq!(restored, writer_caps);
+        assert_eq!(result.unwrap(), 6);
+        assert_eq!(fs::read(&path).unwrap(), b"after!");
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.uid(), 1);
+        assert_eq!(metadata.mode() & 0o4000, 0);
+        fs.release(ctx(), inode, 0, handle, false, false, None)
+            .unwrap();
+    }
 }
 
 #[test]
@@ -1267,6 +2008,13 @@ fn removed_export_keeps_open_references_until_released() {
     // proving the write reached the host file through the old handle.
     write(&fs, entry.inode, handle, b"!").unwrap();
     assert_eq!(fs::read(dir.0.join("data")).unwrap(), b"!ayload");
+    super::linux_tests::reset_syncfs_calls();
+    fs.syncfs().unwrap();
+    assert_eq!(
+        super::linux_tests::syncfs_calls(),
+        1,
+        "retired export with live handles must still be synced"
+    );
     let mut names = Vec::new();
     fs.readdir(ctx(), root, dir_handle, 4096, 0, |dirent| {
         names.push(dirent.name.to_vec());
@@ -1450,6 +2198,281 @@ fn register_fd_publishes_a_delivered_directory_descriptor() {
         libc::EACCES,
     );
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn snapshot_skips_the_identities_of_a_removed_export() {
+    if !super::linux_tests::in_unprivileged_child() {
+        return;
+    }
+    let dir = Directory::new();
+    fs::write(dir.0.join("note"), b"fd").unwrap();
+    let fs = dir.backend();
+    fs.register_fd("late".into(), File::open(&dir.0).unwrap(), false)
+        .unwrap();
+    let root = lookup(&fs, 1, c"late");
+    fs.forget(ctx(), lookup(&fs, root, c"note"), 1);
+    fs.forget(ctx(), root, 1);
+    fs.remove("late").unwrap();
+    fs.freeze();
+    let session = fs
+        .export_state("snapshot", (true, FsOptions::DO_READDIRPLUS.bits()))
+        .unwrap();
+    state::encode(&state::FsSnapshot {
+        session: session.clone(),
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+    assert!(
+        session
+            .identities
+            .iter()
+            .all(|identity| identity.export_root != root)
+    );
+}
+
+#[test]
+fn snapshot_accepts_a_new_mount_identity_after_cold_restore() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("child"), b"data").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: dir.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let child = fs.lookup(ctx(), root, c"child").unwrap();
+    fs.forget(ctx(), child.inode, 1);
+    fs.freeze();
+    let mut saved = fs.export_state("snapshot", (true, 0)).unwrap();
+    let remembered = &mut saved.identities[0];
+    assert_eq!(remembered.identity, child.attr.st_ino);
+    // Model a snapshot from another mount without requiring mount privileges.
+    remembered.mount_id += 1;
+    let first = state::encode(&state::FsSnapshot {
+        session: saved,
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+    let saved = state::decode(&first, "snapshot").unwrap();
+    let restored = AggregateFs::restore(
+        &saved.session,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dir.0).unwrap(),
+            read_only: false,
+        }],
+    )
+    .unwrap();
+    let reopened = restored.lookup(ctx(), root, c"child").unwrap();
+    assert_ne!(reopened.attr.st_ino, child.attr.st_ino);
+    restored.freeze();
+    let session = restored.export_state("snapshot", (true, 0)).unwrap();
+    state::encode(&state::FsSnapshot { session, ..saved }).unwrap();
+}
+
+#[test]
+fn second_snapshot_preserves_stale_and_live_nodes_for_a_renamed_file() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("old"), b"data").unwrap();
+    let fs = AggregateFs::new(teardown_share(&dir.0)).unwrap();
+    let root = lookup(&fs, 1, c"seed");
+    let old = fs.lookup(ctx(), root, c"old").unwrap();
+    let handle = open(&fs, old.inode, libc::O_RDONLY);
+    fs.freeze();
+    let first = state::encode(&state::FsSnapshot {
+        session: fs.export_state("snapshot", (true, 0)).unwrap(),
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+
+    fs::rename(dir.0.join("old"), dir.0.join("new")).unwrap();
+    let saved = state::decode(&first, "snapshot").unwrap();
+    let restored = AggregateFs::restore(
+        &saved.session,
+        vec![RestoreExport {
+            name: "seed".into(),
+            directory: File::open(&dir.0).unwrap(),
+            read_only: false,
+        }],
+    )
+    .unwrap();
+    error(read(&restored, old.inode, handle), libc::ESTALE);
+    let new = restored.lookup(ctx(), root, c"new").unwrap();
+    assert_ne!(new.inode, old.inode);
+    assert_eq!(new.attr.st_ino, old.attr.st_ino);
+
+    restored.freeze();
+    let session = restored.export_state("snapshot", (true, 0)).unwrap();
+    state::encode(&state::FsSnapshot { session, ..saved }).unwrap();
+}
+
+#[test]
+fn second_snapshot_preserves_live_aliases_after_mount_ids_change() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("mount-a"), b"data").unwrap();
+    fs::hard_link(dir.0.join("mount-a"), dir.0.join("mount-b")).unwrap();
+    super::linux_tests::set_mount_ids([("mount-a", 100), ("mount-b", 101)]);
+    let fs = AggregateFs::new(teardown_share(&dir.0)).unwrap();
+    let root = lookup(&fs, 1, c"seed");
+    let a = fs.lookup(ctx(), root, c"mount-a").unwrap();
+    let b = fs.lookup(ctx(), root, c"mount-b").unwrap();
+    assert_ne!(a.attr.st_ino, b.attr.st_ino);
+    fs.freeze();
+    let first = state::encode(&state::FsSnapshot {
+        session: fs.export_state("snapshot", (true, 0)).unwrap(),
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+    let saved = state::decode(&first, "snapshot").unwrap();
+
+    for mount_b in [102, 100] {
+        super::linux_tests::set_mount_ids([("mount-a", 101), ("mount-b", mount_b)]);
+        let restored = AggregateFs::restore(
+            &saved.session,
+            vec![RestoreExport {
+                name: "seed".into(),
+                directory: File::open(&dir.0).unwrap(),
+                read_only: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            restored.getattr(ctx(), a.inode, None).unwrap().0.st_ino,
+            a.attr.st_ino
+        );
+        assert_eq!(
+            restored.getattr(ctx(), b.inode, None).unwrap().0.st_ino,
+            b.attr.st_ino
+        );
+        restored.freeze();
+        let session = restored.export_state("snapshot", (true, 0)).unwrap();
+        state::encode(&state::FsSnapshot {
+            session,
+            queues: saved.queues.clone(),
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn snapshot_rejects_duplicate_visible_inodes_without_identity_rows() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("first"), b"first").unwrap();
+    fs::write(dir.0.join("second"), b"second").unwrap();
+    let fs = dir.backend();
+    let (root, other, _) = roots(&fs);
+    let first = fs.lookup(ctx(), root, c"first").unwrap();
+    let second = fs.lookup(ctx(), root, c"second").unwrap();
+    fs.freeze();
+    let mut session = fs.export_state("snapshot", (true, 0)).unwrap();
+    session.identities.clear();
+    let valid = state::FsSnapshot {
+        session,
+        queues: vec![QueueSnapshot::default(); 2],
+    };
+    let envelope = state::encode(&valid).unwrap();
+    let root_identity = fs.getattr(ctx(), root, None).unwrap().0.st_ino;
+    let mut accepted = Vec::new();
+    for (node_number, duplicate, export_root, case) in [
+        (second.inode, first.attr.st_ino, false, "two files"),
+        (second.inode, root_identity, false, "a file and an export"),
+        (other, root_identity, true, "two exports"),
+    ] {
+        let mut invalid = valid.clone();
+        invalid
+            .session
+            .nodes
+            .iter_mut()
+            .find(|node| node.node == node_number)
+            .unwrap()
+            .identity = duplicate;
+        if export_root {
+            invalid
+                .session
+                .exports
+                .iter_mut()
+                .find(|export| export.root == node_number)
+                .unwrap()
+                .identity = duplicate;
+        }
+        let snapshot = crate::virtio::DeviceSnapshot {
+            payload: postcard::to_allocvec(&invalid).unwrap(),
+            ..envelope.clone()
+        };
+        if state::decode(&snapshot, "snapshot").is_ok() {
+            accepted.push(case);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "duplicate identities accepted for {accepted:?}"
+    );
+}
+
+#[test]
+fn snapshot_rejects_diverged_queue_cursors() {
+    let fs = AggregateFs::new(Vec::new()).unwrap();
+    fs.freeze();
+    let mut saved = state::FsSnapshot {
+        session: fs.export_state("snapshot", (true, 0)).unwrap(),
+        queues: vec![QueueSnapshot::default(); 2],
+    };
+    let valid = state::encode(&saved).unwrap();
+    saved.queues[1].next_avail += 1;
+    let invalid = crate::virtio::DeviceSnapshot {
+        payload: postcard::to_allocvec(&saved).unwrap(),
+        ..valid
+    };
+    assert!(state::decode(&invalid, "snapshot").is_err());
+}
+
+#[test]
+fn snapshot_restore_replaces_a_saved_identity_key_with_the_reopened_one() {
+    if !super::linux_tests::in_unprivileged_child() {
+        return;
+    }
+    let dir = Directory::new();
+    fs::write(dir.0.join("child"), b"data").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: dir.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let child = fs.lookup(ctx(), root, c"child").unwrap();
+    let handshake = (true, FsOptions::DO_READDIRPLUS.bits());
+    fs.freeze();
+    let mut saved = fs.export_state("snapshot", handshake).unwrap();
+    saved
+        .identities
+        .iter_mut()
+        .find(|identity| identity.identity == child.attr.st_ino)
+        .unwrap()
+        .mount_id += 1;
+    let directories = vec![RestoreExport {
+        name: "share".into(),
+        directory: File::open(&dir.0).unwrap(),
+        read_only: false,
+    }];
+    let restored = AggregateFs::restore(&saved, directories).unwrap();
+    restored.freeze();
+    let session = restored.export_state("snapshot", handshake).unwrap();
+    state::encode(&state::FsSnapshot {
+        session: session.clone(),
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+    assert_eq!(
+        session
+            .identities
+            .iter()
+            .filter(|identity| identity.identity == child.attr.st_ino)
+            .count(),
+        1
+    );
 }
 
 #[test]

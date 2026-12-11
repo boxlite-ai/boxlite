@@ -31,7 +31,7 @@ use crate::{
     mock_vm::{Call, MockVm},
     virtio::{
         DeviceContext, DeviceError, VirtioDevice, VirtioInterrupt, WorkerContext,
-        worker::{ShutdownError, SlotId, VirtioWorkers, WorkerRuntime},
+        worker::{PauseError, ShutdownError, SlotId, VirtioWorkers, WorkerRuntime},
     },
 };
 
@@ -671,6 +671,14 @@ impl WorkerRuntime for StuckRuntime {
         Err(ShutdownError::Join(io::Error::from(
             io::ErrorKind::TimedOut,
         )))
+    }
+
+    fn pause(&self) -> Result<(), PauseError> {
+        Err(PauseError::InvalidState("stuck"))
+    }
+
+    fn resume(&self) -> Result<(), PauseError> {
+        Err(PauseError::InvalidState("stuck"))
     }
 }
 
@@ -1875,7 +1883,11 @@ fn dropping_vm_closes_disk_control_senders_while_stop_handle_remains() {
                     .register(source.as_source(), Token(index), Interest::READABLE)
                     .unwrap();
                 sources.push(source);
-                let device = Arc::new(Mutex::new(VirtioBlk::new(Box::new(backend), controls)));
+                let device = Arc::new(Mutex::new(VirtioBlk::new(
+                    disk.block_id.clone(),
+                    Box::new(backend),
+                    controls,
+                )));
                 mmio::add_device(
                     chipset,
                     &ctx,

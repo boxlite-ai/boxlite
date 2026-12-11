@@ -50,10 +50,9 @@ async fn outbound_update_does_not_block_stop_on_pending_container_start() {
         mode: NetworkMode::Disabled,
         ..Default::default()
     };
-    let mut update = Box::pin(bx.update_outbound(policy.clone()));
-    let updated = futures::poll!(&mut update);
+    let updated =
+        tokio::time::timeout(Duration::from_secs(1), bx.update_outbound(policy.clone())).await;
     let stopped = tokio::time::timeout(Duration::from_secs(1), bx.stop()).await;
-    drop(update);
     // Clean up the pending RPC even when the old implementation blocks stop.
     bx.shutdown_token.cancel();
     wait_for_background_starts(bx, 1).await;
@@ -62,7 +61,10 @@ async fn outbound_update_does_not_block_stop_on_pending_container_start() {
         matches!(stopped, Ok(Ok(()))),
         "outbound held the lifecycle lock while waiting for Container.Start: {stopped:?}"
     );
-    assert!(matches!(updated, std::task::Poll::Ready(Ok(()))));
+    assert!(
+        matches!(updated, Ok(Ok(()))),
+        "outbound update waited for Container.Start: {updated:?}"
+    );
     assert_eq!(backend.outbound().await.unwrap(), policy);
     assert_eq!(
         bx.runtime
@@ -760,10 +762,12 @@ async fn disk_lock_natural_exit_auto_delete_waits_for_disk_and_completes() {
             .join(disk.id().to_string()),
     ];
     let guard = LockGuard::new_async(disk.as_ref()).await;
+    let lifecycle = bx.runtime.lock_manager.retrieve(disk.id()).unwrap();
     let mut observation = Box::pin(bx.apply_observation(
         run,
         BoxEvent::Exited {
             health_checked: false,
+            admission: LockGuard::new_async(lifecycle.as_ref()).await,
         },
     ));
     let initial = futures::poll!(&mut observation);
@@ -776,7 +780,6 @@ async fn disk_lock_natural_exit_auto_delete_waits_for_disk_and_completes() {
     assert!(paths.iter().all(|path| path.is_file()));
     assert!(!bx.auto_removed.load(Ordering::Acquire));
     // Waiting for disk admission must not retain lifecycle admission.
-    let lifecycle = bx.runtime.lock_manager.retrieve(disk.id()).unwrap();
     assert!(LockGuard::try_new(lifecycle.as_ref()).is_some());
     drop(guard);
 
@@ -1808,8 +1811,10 @@ async fn disk_admission_rejects_missing_identity_and_exit_cleanup_rechecks_statu
         .lock_manager
         .retrieve(bx.state.read().lock_id.unwrap())
         .unwrap();
-    let held = LockGuard::new(lifecycle.as_ref());
-    let mut cleanup = Box::pin(bx.complete_exit_cleanup());
+    // A competing operation opens its own descriptor for the same lock file.
+    let competing = runtime.lock_manager.retrieve(lifecycle.id()).unwrap();
+    let held = LockGuard::new(competing.as_ref());
+    let mut cleanup = Box::pin(bx.complete_exit_cleanup(lifecycle.as_ref()));
     assert!(futures::poll!(&mut cleanup).is_pending());
     assert!(LockGuard::try_new(bx.disk_locker().unwrap().as_ref()).is_none());
     let mut no_longer_stopped = runtime.box_manager.update_box(bx.id()).unwrap();
@@ -1842,7 +1847,8 @@ async fn disk_admission_rejects_missing_identity_and_exit_cleanup_rechecks_statu
         bx.apply_observation(
             run,
             BoxEvent::Exited {
-                health_checked: false
+                health_checked: false,
+                admission: LockGuard::new_async(lifecycle.as_ref()).await,
             }
         )
         .await

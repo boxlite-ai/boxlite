@@ -326,7 +326,7 @@ test('the runner is told to mount with the tool its host was actually given', ()
    * every box that asks for a volume fails on a missing executable.
    */
   const source = sourceOf('runners')
-  assert.match(source, /apt-get install -y gcsfuse/, 'the host is not given gcsfuse')
+  assert.match(source, /apt_with_lock_retry install -y gcsfuse/, 'the host is not given gcsfuse')
   assert.match(source, /const VOLUME_BACKEND = 'gcs'/, 'the backend this cloud mounts with is not named')
   assert.match(source, /VOLUME_STORAGE_BACKEND: VOLUME_BACKEND/, 'the runner is not told to use it')
   /*
@@ -1985,7 +1985,7 @@ test('the disk grant is derived from the names the disks are created under', () 
   const resize = grantNamed('`ApiCapability${index}DiskResize`')
   assert.match(
     resize,
-    /expression: `resource\.type == "compute\.googleapis\.com\/Disk" && resource\.name\.startsWith\("projects\/\$\{project\}\/zones\/\$\{zone\}\/disks\/\$\{runnerDataDiskPrefix\(\{ app: \$app\.name, stage: \$app\.stage \}\)\}"\)`/,
+    /expression: `resource\.type == "compute\.googleapis\.com\/Disk" && \$\{matches/,
     'the CEL prefix must spell the one derivation, scoped to the disks the fleet creates',
   )
 
@@ -2050,13 +2050,7 @@ test('every host the policy names is a host the fleet created', () => {
   // policy naming a host outside the fleet would be a row no metadata name
   // ever selects — and every runner would report no disk at all.
   const runners = sourceOf('runners')
-  const policy = runners.slice(runners.indexOf('const unitEnvPolicy'), runners.indexOf('const scripts'))
-  assert.match(
-    policy,
-    /dataDiskIdentity: \{[^}]*hosts: assignments\.map\(\(\{ slot \}\) => slot\.nameTag\)/,
-    'the fleet table must be the fleet the instances were created from',
-  )
-
+  assert.match(runners, /const hosts = assignments\.filter\(host => host.zone === zone\)\.map\(\(\{ slot \}\) => slot.nameTag\)/)
   /*
    * And the identity travels the same two channels the volume backend does:
    * the boot script writes it for a new host, and the policy converges it
@@ -2064,7 +2058,8 @@ test('every host the policy names is a host the fleet created', () => {
    * the boot script would make every fresh host non-compliant forever, each
    * deploy restarting its unit to the same missing line.
    */
-  assert.match(runners, /GCP_PROJECT_ID: project,\s*GCP_ZONE: zone,/, 'the boot script must write the stage-level pair')
+  assert.match(runners, /GCP_PROJECT_ID: project,/)
+  assert.match(runners, /unitEnvironment: \{ \.\.\.platform.unitEnvironment, GCP_ZONE: zone \}/)
   assert.match(
     runners,
     /RUNNER_DATA_DISK_NAME: runnerDataDiskNameFor\(\{ app: \$app\.name, stage: \$app\.stage, host: slot\.nameTag \}\)/,

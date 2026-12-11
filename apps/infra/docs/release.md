@@ -1,17 +1,39 @@
 ## TL;DR
 
-Start `mbuild-release` on `main` to build a draft release, test its files on dev and publish the verified version.
+Merge the version PR to build a draft release, test its files on dev and publish the verified version.
 
 ## Release runbook
 
-Merge the version bump and tag its commit on `main`. The tag must match the stable workspace version in `Cargo.toml`.
+Merge a PR titled `chore(release): bump version to X.Y.Z` into `main`. **Start product release** compares the full title suffix with the stable workspace version in the merged commit’s `Cargo.toml`. It creates `vX.Y.Z` at that commit and opens a GitHub Release draft with generated notes.
+
+The merger posts the tag and draft link to `#release`, then dispatches `mbuild-release` on `main` with the tag. Automatic and manual full releases for the same tag share one queue.
+
+A failed tag write stops before draft creation and dispatch. The `#release` alert includes the tag, the expected merge commit and a **View run logs** button. Check the remote tag and the merged PR before recovery, since a failed response can follow a successful write.
+
+Before repairing the tag or manually dispatching, wait for every [Start product release](https://github.com/boxlite-ai/boxlite/actions/workflows/start-product-release.yml) attempt for this version to finish. A failed attempt can alert while another attempt is still preparing its dispatch.
+
+Inspect **Start publication on main** in each attempt and check the [release runs](https://github.com/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml) for `publish vX.Y.Z`. After a successful dispatch, wait for its run to appear and follow it, including when queued. If a response was lost, verify whether GitHub accepted the dispatch before issuing another request.
+
+| Remote tag | Recovery |
+|---|---|
+| Missing | Verify the merged PR's commit SHA and Cargo version. Use authorized release credentials to create the tag at that exact SHA, then follow the matching-tag checks below. |
+| Points to the expected commit | Follow any existing publication run. Dispatch manually only after confirming that the version is unpublished and no startup attempt or operator submitted a publication request. |
+| Points to another commit | Stop and investigate the conflicting tag before publishing. |
+
+A manual dispatch can create a missing draft or reuse an existing one. Both entry points parse `workspace.package.version` as TOML at the pinned commit. Runtime, CLI, C SDK and Runner use the verified value for their archive names.
+
+Standalone Runtime packaging gets the CLI version from Cargo.
+
+For dev deployment, the explicit release version selects the Runner and its candidate digests. Source-only deployments read `workspace.package.version` from the infrastructure checkout.
 
 ```bash
 TAG=v0.15.0
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"
 ```
 
-The run creates the draft or selects the existing draft for that tag. Configure the package trusted publisher for PyPI and each npm package with `mbuild-release.yml` as the workflow filename. The prod GitHub Environment needs required reviewers.
+After checking the tag, its commit on main and the Cargo workspace version, `mbuild-release` posts a **View run** button to `#release`. A version check failure in either workflow stops publication and sends a link to its logs. Slack delivery failures leave the release jobs free to continue.
+
+Configure the package trusted publisher for PyPI and each npm package with `mbuild-release.yml` as the workflow filename. The prod GitHub Environment needs required reviewers.
 
 ### What runs
 
@@ -20,7 +42,7 @@ The run creates the draft or selects the existing draft for that tag. Configure 
 | Build | Runtime and CLI, wheels, npm packages and C SDK archives build in parallel and enter Actions Artifacts. Go tests and the Linux Runner build link the C archives from this run. |
 | Fill the draft | Each completed Runtime, wheels, Node, C or Runner component uploads its verified assets to the draft. The complete distribution job checks all asset digests and writes `release-candidate.json` last. |
 | Prepare dev | `mbuild publish` pushes the declared images to GHCR. The Runner job uploads the original tarball as an OCI layer. Once the GHCR producers and Linux x64 Runtime, C, wheel and Node jobs finish, dev preparation verifies the image and Runner digests, saves the deployment candidate and requests approval. A failed prerequisite stops dev before it acquires the stage lock. |
-| Dev approval and E2E | Approve the dev Environment in the run. The cloud suite reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
+| Dev approval and E2E | Approve the dev Environment in the run. The cloud suite starts once the release plan succeeds and records a successful dev apply in this run. It reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
 | Publish | A passing dev E2E or a recorded [waiver](#review-a-failed-dev-e2e) opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
@@ -30,23 +52,65 @@ The C SDK and Runner workflows each load CI configuration and validate the build
 
 The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous pulls from hosts. First boot and in-place upgrade verify the OCI manifest against the release tag, source commit and archive digest before extracting the binary. Dev and prod receive those pins from the candidate. A version-only manual rollout reads the same pins from the published `release-candidate.json`.
 
+### Prepare the environment for preview or apply
+
+Both entry points prepare the selected GitHub Environment while holding the stage lock. A preview can write the approved mstage configuration. Confirm a protected stage before requesting preview or apply.
+
+For a commit or PR, the selected image and Runner builds must succeed before the final deployment job requests Environment approval. That job prepares mstage after approval. If a build fails or the final approval is rejected or cancelled, the callback never starts.
+
+A stable tag checks the release manifest against the images selected for the stage, cloud and component scope before calling Backoffice. The same protected job imports those images and deploys with the workflow commit’s CLI.
+
+For a GCP single-component request, the workflow checks the resolved CLI with the requested component and preview/apply flags before the callback. The check stops before cloud target creation.
+
+Set the Actions variable `BACKOFFICE_ADMIN_API_URL` on each deployment GitHub Environment to its Backoffice console’s HTTPS admin API base, including `/api/admin`. The callback appends `/v1/environment/release`. If the variable is missing or invalid, the job skips token issuance, sends the usual Slack advisory and continues with latest.
+
+The callback job name records the stage, canonical selector and pinned infrastructure SHA. It uses the workflow checkout to obtain a stage-scoped OIDC token and sends an empty POST to Backoffice. An independent deployment selects the most recently approved exact-name application in that stage. A Backoffice dispatch can acknowledge its prepared version with `already_set`.
+
+The deploy process reads the receipt’s `mstageVersion` once. It verifies the candidate’s declared digest and selects the deploy and service groups from that same in-memory snapshot. A concurrent change to latest cannot change those inputs.
+
+A request timeout before a status arrives, a timeout reading a success receipt, or HTTP 504 permits up to three retries with the same bearer. Once a terminal error status such as 404 or 409 arrives, a stalled error body only omits the optional Backoffice error code. A terminal callback failure sends one Slack advisory with the HTTP status when available, identifies an uncertain write, and continues with latest.
+
+An unreadable pinned version or latest-only tool also sends one advisory and reads latest once. A digest mismatch, missing required group value or unreadable latest blocks the engine. Slack delivery failure does not block deployment.
+
 ### Review a failed dev E2E
 
 During a full release on `main`, all three dev test lanes must produce JUnit results. If a test fails, the release webhook sends **View failed E2E logs** and **Review E2E waiver** to Release Slack. A deployment failure, missing client, missing report, pytest setup error or cancellation stops the release.
 
 1. Inspect the failed attempt, then open **Review deployments → release-e2e-override** in the same run.
-2. To proceed, enter `waive <evidence-ID> <reason>` in the review comment and approve. Copy the evidence ID from Slack or the run summary, for example `waive 809 known failure tracked in #123`. Rejecting the request blocks automatic publication and prod.
-3. The workflow records the GitHub reviewer and reason against the tested artifacts, then starts publication and requests the separate prod approval. The prod webhook reports **dev E2E failed · waived**.
+2. Check the tag, commit, attempt, failure evidence and E2E logs in the run summary. Enter the reason in the review comment and approve. Publication resumes and production still requires its own Environment approval.
+3. The release summary records **dev E2E 失败，已人工豁免 (dev E2E failed, manually waived)**. The acceptance receipt retains the candidate ID and digest, tag, SHA, attempt, failed artifact ID, GitHub review ID, reviewer and reason.
 
-The waiver Environment requires reviewers, allows the `main` branch only, and has no cloud credentials. The dev deployment lock is free while reviewers decide. To retest, cancel the waiting run and choose **Re-run all jobs** so the same attempt deploys and tests the candidate.
+Before the protected job becomes eligible, its prerequisite binds the run and attempt to the candidate and immutable evidence artifact. It records every existing waiver review ID. After approval the job verifies the same binding and requires exactly one new approved review by a user configured as a required reviewer, with a nonblank reason. Rejection, ambiguity or incomplete GitHub history blocks the release.
 
-A new failure artifact needs its own approval. Standalone E2E runs keep their normal failure behavior.
+To retry dev cloud E2E, confirm that shared dev still serves the candidate from the successful apply and stays on it throughout the test. If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
+
+Re-run the dev E2E job in the same release run. The new test receipt carries its own attempt, and an eligible failure requires a fresh protected review for that evidence.
+
+The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
+
+### Release workflow verification
+
+The [read-only Actions check](https://github.com/boxlite-ai/boxlite/actions/runs/47512699539) retrieved three distinct waiver review IDs from the historical release run using the same token permissions as the waiver jobs. The cross-attempt regression reuses the tag and SHA and requires a new approval for the second evidence artifact.
+
+Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests and two skips. Local HTTP tests verify the callback bytes and retry count. All 12 snapshot tests also passed against the `v0.16.1` deployment code with a simulated cloud store and Pulumi engine. The same workflow arguments exercised the full preview and apply paths on the historical `v0.13.1` checkout. The snapshot tests check that a receipt for V2 still supplies V2 to preview and apply after latest advances to V3, and that an invalid digest results in zero Pulumi calls.
 
 ### Retries
 
-**Re-run all jobs** checks the original producer's successful job record for this run, tag and source commit. Each platform restores its files from Actions Cache, verifies the recorded file set and SHA-256 digests, and uploads fresh Actions Artifacts for this attempt. A missing cache, changed file or failed producer rebuilds that platform.
+A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. A component and platform group is eligible when the draft has every expected filename in the uploaded state with a positive size. Each downloaded input must match its GitHub release asset SHA-256 before extraction or upload. A missing or invalid group tries this run’s Actions Cache when available, then builds.
 
-Each successful producer records its release scope, platform, attempt, check ID and digests as JSON. Retry selection matches the unit name case-sensitively and uses the SHA-256 of that record as its cache key. The ARM64 wheel uses the cache unit `wheels-linux-arm64-gnu` and uploads the Actions Artifact `wheels-ubuntu-24.04-arm`.
+The planner and both transfer jobs use a token with push access to see drafts. Only a successful release listing can establish that a tag needs a new draft. Draft reuse works before the release candidate manifest is written. If checkout or Node setup for an existing draft fails, native builds proceed. A tag-only release must open its draft successfully before it can proceed.
+
+After `resolve` reads the inventory, `reuse` downloads Linux x64 and Runner groups by asset ID while `reuse-other` handles Linux arm64 and macOS. A transfer marks its platform ready after uploading all its standard Actions artifacts. Failed transfers schedule the affected producer.
+
+The ordinary GHCR matrix can start as soon as `resolve` finishes. Linux x64 builds and dev acceptance can proceed while `reuse-other` is still downloading. For a manual full release started with a tag alone, `reuse` opens the draft before the component upload jobs use it.
+
+A first release with no draft files and a single-component publication skip transfer. Native builds run for missing units, while Node smoke tests, Go tests and dev E2E still run for reused artifacts. A targeted rerun executes the selected build with a fresh attempt.
+
+A GHCR publisher resolves the version-and-source tag while holding the component’s publication lock. A live tag supplies its manifest digest for this run, even if the earlier run or its Actions Cache is unavailable. If the image is missing or lookup fails, the publisher builds and pushes it.
+
+A reused draft group or image writes a producer record for this run and attempt. A new run builds its own candidate, requests dev acceptance and follows the usual approvals.
+
+Native build cache entries are specific to the run and the successful job. A later failed targeted rebuild supersedes an older cache receipt. The draft continues to supply the currently uploaded files until a successful publication replaces them.
 
 Each Runtime matrix job uploads the original tarball from the build directory after verifying that exactly one Runtime archive exists and matches its platform. The host runner needs only read access to the container-built archive.
 
@@ -54,9 +118,15 @@ The C SDK upload stages the exact archive and its `producer.json` together. A mi
 
 A partial rerun can copy an earlier job’s execution timeline under a new check ID. The planner keeps the original receipt, while a later build or failure supersedes it.
 
-The Runner build also checks the input C library digest. Each GHCR publisher checks the live tag against the cached manifest while holding its publication lock. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
+When restoring a draft Runner, `reuse` compares the downloaded archive’s SHA-256 with the digest GitHub recorded for that release asset. A match regenerates the `.sha256` file and stages both files as `runner-linux-amd64` for the draft upload, GHCR check and release candidate. A missing or mismatched digest leaves the Runner on its normal build path while other components can still be reused.
 
-**Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. Starting a new release run or a standalone component publication builds fresh outputs.
+The Runner publisher checks the OCI artifact type, version, source revision, and single gzip layer against the host installer contract. It reuses the manifest only when the layer digest also matches the local archive SHA-256. A repacked archive with different bytes is pushed under the component lock. When the Runner build restores its own Actions Cache, it checks the input C library digest. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
+
+Draft components for the same release tag and source SHA can be reused independently. Rebuilding the Linux x64 C SDK at that SHA leaves the existing Runner eligible for reuse. To ship a Runner linked against the rebuilt library, also rebuild the Runner.
+
+One successful Node smoke test per platform records the SHA-256 of its JavaScript loader. Before assembling the npm distribution, packaging verifies that every platform tested the loader shipped in the final main package.
+
+**Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. A standalone component publication builds fresh outputs. A new full release can reuse files and images by name and source SHA.
 
 For a failed production job, use **Re-run failed jobs** in the original release run. Before requesting approval and after approval, production checks the saved dev acceptance against the run ID, accepted attempt, candidate artifact ID, manifest digest, tag and source commit. A different candidate needs its own dev E2E.
 
@@ -150,5 +220,7 @@ Approve each cloud Environment in the parent run. The dev deployment and E2E sha
 | Release dev deployment, acceptance failure, prod approval and rollout results | Release Slack |
 | Standalone dev and stage rollout results | Dev Slack |
 | Standalone prod approval and rollout result | Release Slack |
+
+A release failure alert names the failed job, or a cancelled job if none failed. For draft recovery, the alert identifies **Restore Linux x64 and Runner** or **Restore Linux arm64 and macOS**. Skipped builds remain visible in the run summary.
 
 Deployment results include a button to the originating run. The prod approval message shows whether dev E2E passed or a reviewer waived the failure. For standalone deployments, use the [deployment runbook](deployment.md#deploy-through-github-actions).

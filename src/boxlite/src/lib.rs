@@ -50,7 +50,9 @@ pub use runtime::{
 };
 
 pub use boxlite_shared::BoxByteStream;
-pub use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+pub use boxlite_shared::errors::{
+    BoxliteError, BoxliteResult, INSUFFICIENT_BALANCE_MESSAGE, INSUFFICIENT_BALANCE_NEXT,
+};
 pub use disk::DiskInfo;
 pub use event_listener::{AuditEvent, AuditEventKind, AuditEventListener, EventListener};
 pub use images::ResolvedImage;

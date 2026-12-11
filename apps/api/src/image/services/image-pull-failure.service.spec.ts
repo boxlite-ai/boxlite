@@ -6,6 +6,15 @@
 import { ImagePullFailureService } from './image-pull-failure.service'
 
 describe('ImagePullFailureService', () => {
+  it('classifies image-related failures without matching strings in the job handler', () => {
+    const service = new ImagePullFailureService({} as never, {} as never)
+    const box = { organizationId: 'org-1', image: 'quay.io/acme/app:v1', imageIsOrgOwned: true }
+    const pullFailure = 'failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown'
+
+    expect(service.isImageRelatedFailure(box, pullFailure)).toBe(true)
+    expect(service.isImageRelatedFailure(box, 'VM exited unexpectedly')).toBe(false)
+    expect(service.isImageRelatedFailure({ ...box, imageIsOrgOwned: false }, pullFailure)).toBe(false)
+  })
   /**
    * Every caller is in the middle of recording that a box failed. A catalog
    * that cannot be read must cost the explanation, not the failure: the box

@@ -10,7 +10,7 @@ from ._agents import SyncAgents
 from ._mounts import SyncMountHandle
 
 if TYPE_CHECKING:
-    from ..boxlite import Box, BoxMetrics, TunnelOptions
+    from ..boxlite import Box, BoxMetrics, SyncExecResult, TunnelOptions
     from ._boxlite import SyncBoxlite
     from ._execution import SyncExecution
     from ._executions import SyncExecutions
@@ -144,6 +144,45 @@ class SyncBox:
         # Run the async exec and get the Execution handle
         execution = self._sync(self._box.exec(cmd, args, env, tty))
         return SyncExecution(self._runtime, execution)
+
+    def exec_sync(
+        self,
+        command: str,
+        args: list[str] | None = None,
+        env: list[tuple[str, str]] | None = None,
+        user: str | None = None,
+        timeout_secs: float | None = None,
+        cwd: str | None = None,
+        max_output_bytes: int | None = None,
+    ) -> "SyncExecResult":
+        """
+        Execute a non-interactive command synchronously and return bounded output.
+
+        Args:
+            command: Command to run
+            args: Command arguments as list
+            env: Environment variables as list of (key, value) tuples
+            user: User to run as
+            timeout_secs: Execution timeout in seconds (0.1..=300.0, default: 30.0)
+            cwd: Working directory inside the container
+            max_output_bytes: Per-stream capture limit in bytes (1024..=10485760, default: 1 MiB)
+
+        Returns:
+            SyncExecResult with exit_code, stdout, stderr, truncation flags, and error_message.
+        """
+
+        async def _exec_sync():
+            return await self._box.exec_sync(
+                command,
+                args=args,
+                env=env,
+                user=user,
+                timeout_secs=timeout_secs,
+                cwd=cwd,
+                max_output_bytes=max_output_bytes,
+            )
+
+        return self._sync(_exec_sync())
 
     def stop(self) -> None:
         """Stop the box (preserves state for potential restart)."""

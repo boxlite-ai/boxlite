@@ -328,16 +328,49 @@ export VMM_BALLOON_INIT
 VMM_DISK_GROW_INIT ?= $(CURDIR)/target/vmm/boot/disk-grow-init
 export VMM_DISK_GROW_INIT
 
+# Freestanding guest that exercises virtio-blk across pause/export/resume/restore.
+VMM_BLK_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/blk-snapshot-init
+export VMM_BLK_SNAPSHOT_INIT
+
+# Freestanding guest that exercises virtio-fs across pause/export/resume/restore.
+VMM_FS_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/fs-snapshot-init
+export VMM_FS_SNAPSHOT_INIT
+
 # Freestanding virtio-mem grow and shrink scenario.
 VMM_HOTPLUG_INIT ?= $(CURDIR)/target/vmm/boot/hotplug-init
 export VMM_HOTPLUG_INIT
 
+# Freestanding guest that prints ticks through the virtio-console port.
+VMM_CONSOLE_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/console-snapshot-init
+export VMM_CONSOLE_SNAPSHOT_INIT
+
+# Freestanding guest that echoes ticks over UDP through gvproxy.
+VMM_NET_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/net-snapshot-init
+export VMM_NET_SNAPSHOT_INIT
+
+# One gvproxy network per VM for the virtio-net snapshot/restore E2E test.
+VMM_GVPROXY_E2E ?= $(CURDIR)/target/vmm/boot/gvproxy-e2e
+export VMM_GVPROXY_E2E
+
+# Freestanding guest that echoes ticks over one vsock flow.
+VMM_VSOCK_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/vsock-snapshot-init
+export VMM_VSOCK_SNAPSHOT_INIT
+
 $(VMM_BALLOON_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/balloon_init.c
 $(VMM_DISK_GROW_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/disk_grow_init.c
+$(VMM_BLK_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/blk_snapshot_init.c
+$(VMM_FS_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/fs_snapshot_init.c
 $(VMM_HOTPLUG_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/hotplug_init.c
-$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT):
+$(VMM_CONSOLE_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/console_snapshot_init.c
+$(VMM_NET_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/net_snapshot_init.c
+$(VMM_VSOCK_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/vsock_snapshot_init.c
+$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT):
 	@mkdir -p "$(@D)"
 	$(CC) -O2 -nostdlib -static -fno-pie -no-pie -fno-stack-protector -fno-builtin -Wl,--build-id=none "$<" -o "$@"
+
+$(VMM_GVPROXY_E2E): $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge/cmd/gvproxy-e2e/main.go
+	@mkdir -p "$(@D)"
+	cd $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge && go build -o "$@" ./cmd/gvproxy-e2e
 
 _ensure-vmm-kernel:
 	@test -r "$(VMM_KERNEL)" || { echo "VMM_KERNEL=$(VMM_KERNEL) is not readable; run make vmm:boot or set VMM_KERNEL" >&2; exit 1; }
@@ -356,7 +389,7 @@ VMM_BOOT_TESTS_TIMEOUT ?= 900s
 # Boot the real kernel on KVM and the legacy devices, on one and four vCPUs: up to its root-mount
 # panic, up to the panic when a generated init exits, and on a ttyS0 console until a generated
 # init restarts, once through the public Vm::new as the M1 smoke test.
-test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT)
+test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT) $(VMM_GVPROXY_E2E)
 	@cargo test -p boxlite-vmm --lib --no-run
 	@timeout $(VMM_BOOT_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 --nocapture boot::tests:: $(VMM_LINUX_SNAPSHOT_TESTS) --skip boot::tests::guest_mounts::
 
@@ -1030,10 +1063,11 @@ PHONY_TARGETS += test\:integration\:vmm\:m3 test\:integration\:vmm\:m3\:run test
 M2_TEST_SUITES := lifecycle shutdown detach recovery exec_options exec_user run_main_command resize_tty zygote_integration copy snapshot clone_export_import network gvproxy_backend network_spec copy_ownership execution_shutdown
 M3_TEST_SUITES := copy_ownership mount_security secret_substitution security_enforcement network_spec volume_matrix container_cgroup_limits
 ENGINE ?= native
+# Runtime mount scenarios assert the native engine, so they join M3 only under ENGINE=native.
 test\:integration\:vmm\:m2: MATRIX = m2
 test\:integration\:vmm\:m3: MATRIX = m3
 test\:integration\:vmm\:m2 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m2\:list: MATRIX_TEST_SUITES = $(M2_TEST_SUITES)
-test\:integration\:vmm\:m3 test\:integration\:vmm\:m3\:run test\:integration\:vmm\:m3\:list: MATRIX_TEST_SUITES = $(M3_TEST_SUITES)
+test\:integration\:vmm\:m3 test\:integration\:vmm\:m3\:run test\:integration\:vmm\:m3\:list: MATRIX_TEST_SUITES = $(M3_TEST_SUITES) $(if $(filter native,$(ENGINE)),runtime_mounts)
 MATRIX_TEST_ARGS = -p boxlite --features krun,gvproxy,native $(foreach suite,$(MATRIX_TEST_SUITES),--test $(suite)) --run-ignored all --profile vm $(NEXTEST_FILTER)
 
 test\:integration\:vmm\:m2 test\:integration\:vmm\:m3: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)

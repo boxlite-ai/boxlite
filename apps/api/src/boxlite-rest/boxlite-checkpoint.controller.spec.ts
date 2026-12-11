@@ -4,6 +4,7 @@
 import {
   BadRequestException,
   ConflictException,
+  NotFoundException,
   RequestTimeoutException,
   ServiceUnavailableException,
   UnauthorizedException,
@@ -14,6 +15,7 @@ import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { PassportModule } from '@nestjs/passport'
 import { Test } from '@nestjs/testing'
 import type { AddressInfo } from 'node:net'
+import { randomUUID } from 'node:crypto'
 import { ApiKeyStrategy } from '../auth/api-key.strategy'
 import { JwtStrategy } from '../auth/jwt.strategy'
 import { CheckpointService } from '../box/services/checkpoint.service'
@@ -31,20 +33,40 @@ import { BoxUsageService } from '../usage/services/box-usage.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { BoxliteBoxController } from './boxlite-box.controller'
 import { BoxService } from '../box/services/box.service'
+import { BoxController } from '../box/controllers/box.controller'
+import { AttachTicketService } from '../box/services/attach-ticket.service'
+import { RunnerService } from '../box/services/runner.service'
+import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
+import { TunnelService } from '../box/services/tunnel.service'
+import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { MetricsInterceptor } from '../interceptors/metrics.interceptor'
 import { McpDelegation, MCP_DELEGATION_HEADER } from '../auth/mcp-delegation'
+import { billingAdmission } from '../box/services/billing-admission'
+import { RequestReplayInterceptor } from './request-replay.interceptor'
+
+jest.mock('http-proxy-middleware', () => ({ createProxyMiddleware: jest.fn(), fixRequestBody: jest.fn() }))
 
 // Real HTTP, Passport API-key validation and organization permission guards;
 // credential storage, membership, Redis and checkpoint persistence are fixtures.
-describe('Checkpoint REST authentication and request admission', () => {
+describe('Hosted Box and Checkpoint REST authentication and request admission', () => {
   let app: INestApplication
   const organizationId = 'checkpoint-org'
+  const secondOrg = 'second-member-org'
   const capture = jest.fn()
   const checkpoints = { create: jest.fn(), list: jest.fn(), get: jest.fn(), remove: jest.fn() }
   const recovery = { createBox: jest.fn() }
-  const boxes = { create: jest.fn() }
+  const boxes = {
+    create: jest.fn(),
+    findOneByIdOrName: jest.fn(),
+    getOrganizationId: jest.fn(),
+    start: jest.fn(),
+    toBoxDto: jest.fn(),
+    assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
+  }
   const waiter = { waitForStarted: jest.fn() }
   const limits = { resolveMaxCreatedBoxes: jest.fn() }
+  const replay = { session: jest.fn() }
   const created = { id: 'target-id', name: 'target', state: BoxState.STARTED, cpu: 4, memory: 8 }
   const record = {
     id: 'checkpoint-id',
@@ -60,6 +82,7 @@ describe('Checkpoint REST authentication and request admission', () => {
   beforeAll(async () => {
     const entries = new Map<string, string>()
     const redis = {
+      duplicate: () => ({ subscribe: jest.fn(), on: jest.fn() }),
       get: async (key: string) => entries.get(key) ?? null,
       set: async (key: string, value: string) => {
         entries.set(key, value)
@@ -84,6 +107,7 @@ describe('Checkpoint REST authentication and request admission', () => {
         if (
           ![
             'checkpoint-write-key',
+            'second-org-write-key',
             'checkpoint-read-key',
             'checkpoint-write-only-key',
             'checkpoint-expired-key',
@@ -97,7 +121,7 @@ describe('Checkpoint REST authentication and request admission', () => {
               ? [Permission.WRITE_BOXES]
               : [Permission.WRITE_BOXES]
         return {
-          organizationId,
+          organizationId: token === 'second-org-write-key' ? secondOrg : organizationId,
           userId: 'owner',
           name: token,
           permissions,
@@ -108,11 +132,16 @@ describe('Checkpoint REST authentication and request admission', () => {
     }
     const module = await Test.createTestingModule({
       imports: [PassportModule.register({ session: false })],
-      controllers: [BoxliteCheckpointController, BoxliteBoxController],
+      controllers: [BoxliteCheckpointController, BoxliteBoxController, BoxliteProxyController, BoxController],
       providers: [
         { provide: CheckpointService, useValue: checkpoints },
         { provide: CheckpointRecoverService, useValue: recovery },
         { provide: BoxService, useValue: boxes },
+        { provide: RunnerService, useValue: {} },
+        { provide: BoxAutoResumeService, useValue: {} },
+        { provide: TunnelService, useValue: {} },
+        RunnerProxyAgents,
+        { provide: AttachTicketService, useValue: {} },
         { provide: BoxStateWaiterService, useValue: waiter },
         { provide: CommerceBoxLimitService, useValue: limits },
         { provide: BoxUsageService, useValue: {} },
@@ -122,7 +151,9 @@ describe('Checkpoint REST authentication and request admission', () => {
           provide: OrganizationUserService,
           useValue: {
             findOneCached: async (org: string, userId: string) =>
-              org === organizationId ? { organizationId: org, userId, role: OrganizationMemberRole.OWNER } : null,
+              [organizationId, secondOrg].includes(org)
+                ? { organizationId: org, userId, role: OrganizationMemberRole.OWNER }
+                : null,
           },
         },
         {
@@ -155,6 +186,7 @@ describe('Checkpoint REST authentication and request admission', () => {
     app = module.createNestApplication()
     app.setGlobalPrefix('api')
     app.useGlobalInterceptors(
+      new RequestReplayInterceptor(replay as never),
       new MetricsInterceptor(
         { getOrThrow: () => 'test', get: () => undefined } as never,
         { enabled: true, capture } as never,
@@ -167,6 +199,7 @@ describe('Checkpoint REST authentication and request admission', () => {
   afterAll(async () => {
     await app?.close()
   })
+  afterEach(() => billingAdmission.replace([]))
   beforeEach(() => {
     jest.clearAllMocks()
     checkpoints.create.mockResolvedValue(record)
@@ -175,6 +208,12 @@ describe('Checkpoint REST authentication and request admission', () => {
     recovery.createBox.mockReset().mockResolvedValue({ id: 'target-id' })
     waiter.waitForStarted.mockReset().mockResolvedValue(created)
     limits.resolveMaxCreatedBoxes.mockReset().mockResolvedValue(2)
+    replay.session.mockReset().mockResolvedValue({
+      heartbeat: async () => undefined,
+      complete: async () => undefined,
+      markRetryable: async () => undefined,
+      markUnknown: async () => undefined,
+    })
   })
 
   function request(path: string, token?: string, body?: unknown, method?: string, headers?: Record<string, string>) {
@@ -188,6 +227,99 @@ describe('Checkpoint REST authentication and request admission', () => {
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   }
+
+  it.each([
+    ['POST', '/v1/boxes/missing/start', undefined],
+    ['POST', '/v1/boxes/missing/exec', { cmd: ['true'] }],
+    ['GET', '/v1/boxes/missing/files', undefined],
+    ['PUT', '/v1/boxes/missing/files', undefined],
+    ['POST', '/v1/checkpoints', { source_box_id: 'missing' }],
+    ['POST', '/box/missing/recover', undefined],
+  ] as const)('refuses %s %s before resolving the target', async (method, path, body) => {
+    billingAdmission.replace([organizationId])
+    const missing = new NotFoundException('Box not found')
+    boxes.findOneByIdOrName.mockRejectedValue(missing)
+    boxes.getOrganizationId.mockRejectedValue(missing)
+    checkpoints.create.mockRejectedValue(missing)
+    const response = await request(path, 'checkpoint-write-key', body, method)
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    })
+    expect(boxes.findOneByIdOrName).not.toHaveBeenCalled()
+    expect(boxes.getOrganizationId).not.toHaveBeenCalled()
+    expect(checkpoints.create).not.toHaveBeenCalled()
+  })
+
+  it('admits the same member in a funded organization and keeps Box lookups scoped to it', async () => {
+    billingAdmission.replace([organizationId])
+    const box = { ...created, organizationId: secondOrg }
+    boxes.findOneByIdOrName.mockImplementation(async (id, org) => {
+      if (id === box.id && org === secondOrg) return box
+      throw new NotFoundException('Box not found')
+    })
+    boxes.start.mockResolvedValue(box)
+    boxes.toBoxDto.mockResolvedValue(box)
+    const start = (org: string, id: string, key: string) =>
+      request(`/v1/${org}/boxes/${id}/start`, key, undefined, 'POST', { 'Idempotency-Key': randomUUID() })
+
+    for (const id of [box.id, 'missing']) {
+      const denied = await start(organizationId, id, 'checkpoint-write-key')
+      expect(denied.status).toBe(403)
+      expect(await denied.json()).toMatchObject({ code: 'insufficient_balance' })
+    }
+    expect(boxes.findOneByIdOrName).not.toHaveBeenCalled()
+    expect(replay.session).not.toHaveBeenCalled()
+
+    const wrongKey = await start(secondOrg, box.id, 'checkpoint-write-key')
+    expect(wrongKey.status).toBe(403)
+    expect((await wrongKey.json()).code).not.toBe('insufficient_balance')
+    const accepted = await start(secondOrg, box.id, 'second-org-write-key')
+    expect(accepted.status).toBe(201)
+    expect(await accepted.json()).toMatchObject({ box_id: box.id })
+    expect(boxes.findOneByIdOrName).toHaveBeenCalledWith(box.id, secondOrg)
+    expect((await start(secondOrg, 'first-org-box', 'second-org-write-key')).status).toBe(404)
+  })
+
+  it.each([
+    ['/v1/boxes/box/start', {}],
+    ['/v1/boxes/box/exec', { cmd: ['true'] }],
+    ['/v1/checkpoints', { source_box_id: 'box' }],
+  ] as const)('checks the balance before returning a cached success for %s', async (path, body) => {
+    replay.session.mockImplementationOnce(async () => {
+      billingAdmission.replace([organizationId])
+      return { response: { status: 201, body: '{}' } }
+    })
+    const response = await request(path, 'checkpoint-write-key', body, 'POST', {
+      'Idempotency-Key': randomUUID(),
+    })
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({ code: 'insufficient_balance' })
+    expect(replay.session).toHaveBeenCalledTimes(1)
+    expect(boxes.findOneByIdOrName).not.toHaveBeenCalled()
+    expect(checkpoints.create).not.toHaveBeenCalled()
+  })
+
+  it('refuses parallel Box creation before quota and dispatch and admits it after recovery', async () => {
+    billingAdmission.replace([organizationId])
+    const send = () => request('/v1/boxes', 'checkpoint-write-key', { image: 'alpine' })
+    const responses = await Promise.all(Array.from({ length: 20 }, send))
+    for (const response of responses) {
+      expect(response.status).toBe(403)
+      expect(await response.json()).toMatchObject({
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      })
+    }
+    expect(limits.resolveMaxCreatedBoxes).not.toHaveBeenCalled()
+    expect(boxes.create).not.toHaveBeenCalled()
+    billingAdmission.replace([])
+    boxes.create.mockResolvedValueOnce(created)
+    expect((await send()).status).toBe(201)
+    expect(limits.resolveMaxCreatedBoxes).toHaveBeenCalledTimes(1)
+    expect(boxes.create).toHaveBeenCalledTimes(1)
+  })
 
   it.each([
     ['/v1/checkpoints', 'sdk', 'sdk'],
@@ -427,16 +559,26 @@ describe('Checkpoint REST authentication and request admission', () => {
       expect(await result.json()).toMatchObject({ box_id: 'target-id', status: 'running', cpus: 4, memory_mib: 8192 })
     }
     expect(recovery.createBox.mock.calls).toEqual(
-      Array.from({ length: 3 }, () => [{ id: organizationId }, 'base', 'new-target', 2]),
+      Array.from({ length: 3 }, () => [{ id: organizationId }, 'base', 'new-target', expect.any(Function)]),
     )
-    expect(waiter.waitForStarted).toHaveBeenCalledWith('target-id', organizationId, 30, expect.any(Function))
+    expect(limits.resolveMaxCreatedBoxes).not.toHaveBeenCalled()
+    for (const [, , , resolveLimit] of recovery.createBox.mock.calls) {
+      await expect(resolveLimit()).resolves.toBe(2)
+    }
+    expect(limits.resolveMaxCreatedBoxes.mock.calls).toEqual([[organizationId], [organizationId], [organizationId]])
+    expect(waiter.waitForStarted).toHaveBeenCalledWith('target-id', organizationId, 30, expect.any(Function), {
+      id: 'target-id',
+      state: undefined,
+      errorReason: undefined,
+    })
     expect(boxes.create).not.toHaveBeenCalled()
   })
 
   it('lets the checkpoint path assign a name when none is given', async () => {
     const result = await request('/v1/boxes', 'checkpoint-write-key', { checkpoint_id: 'base' })
     expect(result.status).toBe(201)
-    expect(recovery.createBox).toHaveBeenCalledWith({ id: organizationId }, 'base', undefined, 2)
+    expect(recovery.createBox).toHaveBeenCalledWith({ id: organizationId }, 'base', undefined, expect.any(Function))
+    await expect(recovery.createBox.mock.calls[0][3]()).resolves.toBe(2)
   })
 
   it('keeps ordinary creation on the image path', async () => {
@@ -482,6 +624,57 @@ describe('Checkpoint REST authentication and request admission', () => {
     expect(boxes.create).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['/v1/boxes', false],
+    ['/v1/boxes', true],
+    [`/v1/${organizationId}/boxes`, false],
+    [`/v1/${organizationId}/boxes`, true],
+  ] as const)('checks the calling tenant before a foreign checkpoint at %s (keyed=%s)', async (path, keyed) => {
+    recovery.createBox.mockRejectedValue(new NotFoundException('Checkpoint not found'))
+    const headers = keyed ? { 'Idempotency-Key': randomUUID() } : undefined
+    const send = () => request(path, 'checkpoint-write-key', { checkpoint_id: 'foreign' }, 'POST', headers)
+    billingAdmission.replace([organizationId])
+    const refused = await send()
+    expect(refused.status).toBe(403)
+    expect(await refused.json()).toMatchObject({
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    })
+    expect(recovery.createBox).not.toHaveBeenCalled()
+    expect(replay.session).not.toHaveBeenCalled()
+    billingAdmission.replace([])
+    expect((await send()).status).toBe(404)
+    expect(recovery.createBox).toHaveBeenCalledWith(
+      expect.objectContaining({ id: organizationId }),
+      'foreign',
+      undefined,
+      expect.any(Function),
+    )
+  })
+
+  it.each([false, true])('checks Box and managed-volume permissions before billing (keyed=%s)', async (keyed) => {
+    billingAdmission.replace([organizationId])
+    const headers = keyed ? { 'Idempotency-Key': randomUUID() } : undefined
+    for (const [path, token, body, status] of [
+      ['/v1/boxes', undefined, { checkpoint_id: 'base' }, 401],
+      ['/v1/boxes', 'checkpoint-read-key', { checkpoint_id: 'base' }, 403],
+      ['/v1/other-org/boxes', 'checkpoint-write-key', { checkpoint_id: 'base' }, 403],
+      [
+        '/v1/boxes',
+        'checkpoint-write-key',
+        { image: 'alpine', volumes: [{ managed_volume: 'vol', guest_path: '/data' }] },
+        403,
+      ],
+    ] as const) {
+      const response = await request(path, token, body, 'POST', headers)
+      expect(response.status).toBe(status)
+      expect((await response.json()).code).not.toBe('insufficient_balance')
+    }
+    expect(recovery.createBox).not.toHaveBeenCalled()
+    expect(boxes.create).not.toHaveBeenCalled()
+    expect(replay.session).not.toHaveBeenCalled()
+  })
+
   it('enforces credentials, Box write scope and tenant isolation before checkpoint admission', async () => {
     for (const [token, status] of [
       [undefined, 401],
@@ -525,6 +718,7 @@ describe('Checkpoint REST authentication and request admission', () => {
     const result = await request('/v1/boxes', 'checkpoint-write-key', { checkpoint_id: 'base' })
     expect(result.status).toBe(400)
     expect(await result.json()).not.toHaveProperty('boxId')
+    expect(limits.resolveMaxCreatedBoxes).not.toHaveBeenCalled()
     expect(waiter.waitForStarted).not.toHaveBeenCalled()
   })
 

@@ -16,11 +16,14 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/common-go/pkg/log"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/validutil"
 )
 
 const volumeMountPrefix = "boxlite-volume-"
@@ -37,7 +40,7 @@ const volumeMountTimeout = 90 * time.Second
 
 // Bound for the local mount probes and teardown. A wedged FUSE mount blocks
 // stat and umount indefinitely, which is exactly the state these run in.
-const volumeProbeTimeout = 10 * time.Second
+var volumeProbeTimeout = 10 * time.Second
 
 // Bound for the readiness loop as a whole. It has to be a deadline rather than
 // a retry count: each probe can now burn volumeProbeTimeout against a wedged
@@ -54,6 +57,8 @@ type volumeCleanupConfig struct {
 type volumeMount struct {
 	hostPath  string
 	mountPath string
+	subPath   string
+	readOnly  bool
 	rootPath  string
 	// backend labels what mounts rootPath; "s3"/"gcs" for object storage, and
 	// "filestore" for an NFS mount. Records keep the label for humans and for
@@ -64,6 +69,21 @@ type volumeMount struct {
 	// destroy (destroy unbinds, never deletes data).
 	dataDir           string
 	filestoreInstance string
+}
+
+// bindMountOption picks the persisted mount shape for one prepared cloud
+// volume. A whole-volume read-write mount keeps the plain bind form the
+// pre-mount-options runtime wrote: its semantics are identical on both sides,
+// so a rolled-back runner must still be able to restart the box. The typed
+// cloud form only behaves differently across a rollback when a subPath
+// narrows the view or readOnly changes writability — exactly the mounts whose
+// persisted marker makes an old runtime refuse to start rather than silently
+// mount the whole root writable.
+func bindMountOption(vol volumeMount) boxlite.BoxOption {
+	if vol.subPath == "" && !vol.readOnly {
+		return boxlite.WithBindMount(vol.hostPath, vol.mountPath)
+	}
+	return boxlite.WithBindMountSubPath(vol.hostPath, vol.mountPath, vol.subPath, vol.readOnly)
 }
 
 // boxVolumeMountEntry is one volume of one box in the box's mount record.
@@ -138,6 +158,18 @@ func getVolumeMountBasePath() string {
 func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dto.VolumeDTO) ([]volumeMount, error) {
 	volumeMounts := make([]volumeMount, 0, len(volumes))
 
+	// Validate syntax for every volume before mounting any backend. A bad
+	// trailing volume must not leave backend roots or records from earlier
+	// volumes in the same Box request. Normalize first because one trailing
+	// slash was accepted by the original join and must keep restarting.
+	for i, volume := range volumes {
+		volume.Subpath = normalizeLegacySubPath(volume.Subpath)
+		volumes[i] = volume
+		if err := validateVolumeDTOShape(volume); err != nil {
+			return nil, err
+		}
+	}
+
 	fuseMountedVolumes := make(map[string]bool)
 	// Per-call dedup remembers the verified target so two volumes on one
 	// Filestore instance cannot silently select different shares.
@@ -147,12 +179,19 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 		if vol.Filestore != nil {
 			mount, err := c.filestoreVolumeMount(ctx, boxID, vol, filestoreEnsured)
 			if err != nil {
+				subpath := ""
+				if vol.Subpath != nil {
+					subpath = *vol.Subpath
+				}
 				attrs := []any{
 					"code", "FILESTORE_VOLUME_PREPARE_FAILED",
 					"boxId", boxID,
 					"volumeId", vol.VolumeId,
+					"backend", volumeBackendFilestore,
 					"instance", vol.Filestore.Instance,
 					"mountPath", vol.MountPath,
+					"subpath", subpath,
+					"readOnly", vol.ReadOnly,
 					"error", err,
 				}
 				var exitError *exec.ExitError
@@ -169,7 +208,13 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 			continue
 		}
 
-		volumeIdPrefixed := fmt.Sprintf("%s%s", volumeMountPrefix, vol.VolumeId)
+		// FUSE mounts derive on-disk paths from the control-plane id; the
+		// validated copy is what reaches every path below.
+		volumeID, err := validutil.SafePathElement(vol.VolumeId)
+		if err != nil {
+			return nil, fmt.Errorf("invalid volume id %q: %w", vol.VolumeId, err)
+		}
+		volumeIdPrefixed := volumeMountPrefix + volumeID
 		baseMountPath := filepath.Join(getVolumeMountBasePath(), volumeIdPrefixed)
 
 		subpathStr := ""
@@ -178,29 +223,29 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 		}
 
 		if !fuseMountedVolumes[volumeIdPrefixed] {
-			err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath)
-			if err != nil {
+			if err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath); err != nil {
 				return nil, err
 			}
 			fuseMountedVolumes[volumeIdPrefixed] = true
 		}
 
-		bindSource := baseMountPath
-		if vol.Subpath != nil && *vol.Subpath != "" {
-			bindSource = filepath.Join(baseMountPath, *vol.Subpath)
-			if !strings.HasPrefix(filepath.Clean(bindSource), filepath.Clean(baseMountPath)) {
-				return nil, fmt.Errorf("invalid subpath %q: resolves outside volume mount", *vol.Subpath)
-			}
-			err := os.MkdirAll(bindSource, 0755)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create subpath directory %s: %s", bindSource, err)
-			}
-		}
-
-		c.logger.DebugContext(ctx, "binding volume subpath", "volumeId", volumeIdPrefixed, "subpath", subpathStr, "mountPath", vol.MountPath)
+		// ensureVolumeFuseMounted owns the mountpoint's defenses — the
+		// pre-mount lstat, the bounded probe, and the re-check before the
+		// mount exec — and its mounted verdict is authoritative here. Runner
+		// never joins subpath into hostPath: read-write creation is
+		// guest-side and descriptor-based.
+		c.logger.DebugContext(
+			ctx, "planning volume mount",
+			"volumeId", volumeIdPrefixed,
+			"subpath", subpathStr,
+			"readOnly", vol.ReadOnly,
+			"mountPath", vol.MountPath,
+		)
 		volumeMounts = append(volumeMounts, volumeMount{
-			hostPath:  bindSource,
+			hostPath:  baseMountPath,
 			mountPath: vol.MountPath,
+			subPath:   subpathStr,
+			readOnly:  vol.ReadOnly,
 			rootPath:  baseMountPath,
 			backend:   c.volumeBackend,
 		})
@@ -229,11 +274,9 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 	// before any path is derived. An empty id is refused outright because
 	// filestoreDataDir(root, "") would name the mount root itself, putting
 	// every volume of the instance behind one box's bind mount.
-	if vol.VolumeId == "" || vol.VolumeId == "." || strings.ContainsAny(vol.VolumeId, "/\\") || strings.Contains(vol.VolumeId, "..") {
-		return volumeMount{}, fmt.Errorf(
-			"invalid filestore volume id %q: must be a bare identifier without path separators or '..'",
-			vol.VolumeId,
-		)
+	volumeID, err := validutil.SafePathElement(vol.VolumeId)
+	if err != nil {
+		return volumeMount{}, fmt.Errorf("invalid filestore volume id %q: must be a bare identifier without path separators or '..'", vol.VolumeId)
 	}
 	ref := vol.Filestore
 	if !filestoreInstanceNamePattern.MatchString(ref.Instance) {
@@ -242,8 +285,9 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 	if err := validateFilestoreTarget(ref); err != nil {
 		return volumeMount{}, err
 	}
-	if vol.Subpath != nil && *vol.Subpath != "" {
-		return volumeMount{}, fmt.Errorf("subpath is not supported for filestore volumes")
+	subpath := ""
+	if vol.Subpath != nil {
+		subpath = *vol.Subpath
 	}
 
 	rootPath := filepath.Join(getVolumeMountBasePath(), filestoreMountPrefix+ref.Instance)
@@ -268,7 +312,32 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 		ensured[ref.Instance] = target
 	}
 
-	dataDir := filestoreDataDir(rootPath, vol.VolumeId)
+	dataDir := filestoreDataDir(rootPath, volumeID)
+
+	// This check happens before preparation writes. For read-only mounts it is
+	// the zero-write gate: missing, symlinked, or non-directory roots fail
+	// without MkdirAll or Chmod. A valid existing read-write root is reused.
+	info, err := lstatBounded(ctx, dataDir)
+	if err == nil {
+		if !info.IsDir() {
+			return volumeMount{}, fmt.Errorf(
+				"VOLUME_SUBPATH_INVALID: filestore volume root %s is a symlink or not a directory",
+				dataDir,
+			)
+		}
+	} else if os.IsNotExist(err) {
+		if vol.ReadOnly {
+			return volumeMount{}, fmt.Errorf(
+				"VOLUME_SUBPATH_NOT_FOUND: read-only filestore volume root %s does not exist",
+				dataDir,
+			)
+		}
+	} else {
+		return volumeMount{}, fmt.Errorf(
+			"VOLUME_SUBPATH_INVALID: cannot inspect filestore volume root %s: %w",
+			dataDir, err,
+		)
+	}
 
 	// NFS permissions are real (unlike the FUSE backends' --dir-mode
 	// fakes), so the directory needs an explicit chmod after mkdir — plain
@@ -280,7 +349,22 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 			if err := os.MkdirAll(dataDir, 0777); err != nil {
 				return fmt.Errorf("failed to create filestore data directory %s: %s", dataDir, err)
 			}
-			if err := os.Chmod(dataDir, 0777); err != nil {
+			// Chmod through a no-follow descriptor. A path-based Chmod would
+			// follow a symlink swapped in after the Lstat above and could change
+			// permissions outside the volume root.
+			dir, err := os.OpenFile(dataDir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			if err != nil {
+				return fmt.Errorf("failed to open filestore data directory %s: %s", dataDir, err)
+			}
+			defer dir.Close()
+			info, err := dir.Stat()
+			if err != nil {
+				return fmt.Errorf("failed to stat filestore data directory %s: %s", dataDir, err)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("VOLUME_ROOT_INVALID: filestore data directory %s is not a directory", dataDir)
+			}
+			if err := dir.Chmod(0777); err != nil {
 				return fmt.Errorf("failed to chmod filestore data directory %s: %s", dataDir, err)
 			}
 			return nil
@@ -288,7 +372,14 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 	}
 	prepareCtx, cancelPrepare := context.WithTimeout(ctx, volumeProbeTimeout)
 	defer cancelPrepare()
-	if _, err := c.runBoundedVolumeOperation(prepareCtx, mountKey, func() error { return prepare(dataDir) }, func() {
+	if _, err := c.runBoundedVolumeOperation(prepareCtx, mountKey, func() error {
+		if vol.ReadOnly {
+			// The lstat above already proved the root exists. Skip preparation
+			// so an RO mount cannot chmod or otherwise mutate the volume root.
+			return nil
+		}
+		return prepare(dataDir)
+	}, func() {
 		c.reclaimFilestoreMount(context.Background(), rootPath)
 	}); err != nil {
 		return volumeMount{}, err
@@ -297,6 +388,8 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 	mount := volumeMount{
 		hostPath:          dataDir,
 		mountPath:         vol.MountPath,
+		subPath:           subpath,
+		readOnly:          vol.ReadOnly,
 		rootPath:          rootPath,
 		backend:           volumeBackendFilestore,
 		dataDir:           dataDir,
@@ -318,9 +411,251 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 	return mount, nil
 }
 
+// preflightRecoveryVolumes checks deterministic mount failures before a
+// recovery destroys the old Box. Every volume passes the shared shape
+// validation — getVolumeMounts' side-effect-free pass — before any mount work
+// begins, so a malformed trailing volume leaves no backend mounts at all. The
+// mount pass may establish shared backend mounts, which live outside the
+// mounted volume, but it never writes volume data or records.
+func (c *Client) preflightRecoveryVolumes(ctx context.Context, volumes []dto.VolumeDTO) error {
+	// Validate syntax for every volume before mounting any backend: a bad
+	// trailing volume must not leave backend mounts from earlier volumes in
+	// the same recovery. Normalize first because one trailing slash was
+	// accepted by the original join and must keep restarting.
+	for i, vol := range volumes {
+		vol.Subpath = normalizeLegacySubPath(vol.Subpath)
+		volumes[i] = vol
+		if err := validateVolumeDTOShape(vol); err != nil {
+			return err
+		}
+	}
+
+	for _, vol := range volumes {
+		// The validated copy is what reaches every path below — the same
+		// posture the create-path sinks enforce: recovery derives mount paths
+		// from the id only after SafePathElement accepted it.
+		volumeID, err := validutil.SafePathElement(vol.VolumeId)
+		if err != nil {
+			return err
+		}
+		subpath := ""
+		if vol.Subpath != nil {
+			subpath = *vol.Subpath
+		}
+		if vol.Filestore == nil {
+			volumeIdPrefixed := volumeMountPrefix + volumeID
+			baseMountPath := filepath.Join(getVolumeMountBasePath(), volumeIdPrefixed)
+			if err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath); err != nil {
+				return err
+			}
+			if err := ensureCloudVolumeRoot(ctx, baseMountPath, "object storage volume root"); err != nil {
+				return err
+			}
+			if err := preflightVolumeSubPath(ctx, baseMountPath, subpath, vol.ReadOnly); err != nil {
+				return err
+			}
+			continue
+		}
+
+		ref := vol.Filestore
+		rootPath := filepath.Join(getVolumeMountBasePath(), filestoreMountPrefix+ref.Instance)
+		mountKey := filestoreMountPrefix + ref.Instance
+		mutex := c.volumeMutexFor(mountKey)
+		mutex.Lock()
+		if err := c.checkVolumeOperation(mountKey); err != nil {
+			mutex.Unlock()
+			return err
+		}
+		err = c.ensureFilestoreMounted(ctx, ref, rootPath, mountKey)
+		mutex.Unlock()
+		if err != nil {
+			return err
+		}
+
+		dataDir := filestoreDataDir(rootPath, volumeID)
+		info, err := lstatBounded(ctx, dataDir)
+		if err != nil {
+			if os.IsNotExist(err) && !vol.ReadOnly {
+				// RW preparation creates the data directory after Create.
+				continue
+			}
+			if os.IsNotExist(err) {
+				return fmt.Errorf("VOLUME_SUBPATH_NOT_FOUND: read-only filestore volume root %s does not exist", dataDir)
+			}
+			return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect filestore volume root %s: %w", dataDir, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("VOLUME_ROOT_INVALID: filestore volume root %s is a symlink or not a directory", dataDir)
+		}
+		if err := preflightVolumeSubPath(ctx, dataDir, subpath, vol.ReadOnly); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func preflightVolumeSubPath(ctx context.Context, root, subPath string, readOnly bool) error {
+	if subPath == "" {
+		info, err := lstatBounded(ctx, root)
+		if err != nil {
+			if os.IsNotExist(err) && readOnly {
+				return fmt.Errorf("VOLUME_SUBPATH_NOT_FOUND: volume root %s does not exist", root)
+			}
+			return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect volume root %s: %w", root, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("VOLUME_ROOT_INVALID: volume root %s is a symlink or not a directory", root)
+		}
+		return nil
+	}
+	current := root
+	for _, component := range strings.Split(subPath, "/") {
+		current = filepath.Join(current, component)
+		info, err := lstatBounded(ctx, current)
+		if err != nil {
+			if os.IsNotExist(err) && !readOnly {
+				// RW may create the remainder after Create.
+				return nil
+			}
+			if os.IsNotExist(err) {
+				return fmt.Errorf("VOLUME_SUBPATH_NOT_FOUND: volume subpath %q does not exist", subPath)
+			}
+			return fmt.Errorf("VOLUME_SUBPATH_INVALID: cannot inspect volume subpath %q: %w", subPath, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("VOLUME_SUBPATH_INVALID: volume subpath %q contains a symlink or non-directory component", subPath)
+		}
+	}
+	return nil
+}
+
+// validateVolumeDTOShape runs the side-effect-free checks for every backend
+// before any FUSE/NFS mount or record write. Backend-specific mount checks still
+// happen later, but malformed later entries can no longer leave earlier mounts.
+// The volume id check includes the SafePathElement posture the filesystem
+// sinks (mount preparation, filestore data dirs) enforce, so the recovery
+// preflight refuses an id Create would refuse — before recovery destroys the
+// old Box and Create then fails on it.
+func validateVolumeDTOShape(vol dto.VolumeDTO) error {
+	subpath := ""
+	if vol.Subpath != nil {
+		subpath = *vol.Subpath
+	}
+	if err := validateCloudSubPath(subpath); err != nil {
+		return err
+	}
+	if vol.VolumeId == "" || vol.VolumeId == "." || strings.ContainsAny(vol.VolumeId, "/\\") || strings.Contains(vol.VolumeId, "..") {
+		return fmt.Errorf("invalid volume id %q: must be a bare identifier without path separators or '..'", vol.VolumeId)
+	}
+	if _, err := validutil.SafePathElement(vol.VolumeId); err != nil {
+		return fmt.Errorf("invalid volume id %q: %w", vol.VolumeId, err)
+	}
+	if vol.Filestore == nil {
+		return nil
+	}
+	if !filestoreInstanceNamePattern.MatchString(vol.Filestore.Instance) {
+		return fmt.Errorf("invalid filestore instance %q: must match %s", vol.Filestore.Instance, filestoreInstanceNamePattern)
+	}
+	return validateFilestoreTarget(vol.Filestore)
+}
+
+func validateCloudSubPath(subPath string) error {
+	if subPath == "" {
+		return nil
+	}
+	if strings.ContainsRune(subPath, 0) ||
+		strings.HasPrefix(subPath, "/") ||
+		strings.HasSuffix(subPath, "/") ||
+		len(subPath) > 4096 {
+		return fmt.Errorf("VOLUME_SUBPATH_INVALID: invalid subpath %q", subPath)
+	}
+	for _, component := range strings.Split(subPath, "/") {
+		if component == "" || component == "." || component == ".." || len(component) > 255 {
+			return fmt.Errorf("VOLUME_SUBPATH_INVALID: invalid subpath %q", subPath)
+		}
+	}
+	return nil
+}
+
+func ensureCloudVolumeRoot(ctx context.Context, path string, label string) error {
+	info, err := lstatBounded(ctx, path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("VOLUME_ROOT_NOT_FOUND: %s %s does not exist", label, path)
+		}
+		return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect %s %s: %w", label, path, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("VOLUME_ROOT_INVALID: %s %s is a symlink or not a directory", label, path)
+	}
+	return nil
+}
+
 func filestoreTarget(ref *dto.FilestoreRef) string {
 	return ref.Server + ":" + ref.Export
 }
+
+// normalizeLegacySubPath accepts spellings the old filepath.Join-based mount
+// accepted and stores their equivalent clean relative path. One trailing slash
+// was ignored; "." components were removed by Join. "a//b" and "a//" keep
+// their empty components so validation still rejects them, and ".." is never
+// normalized here because the old API rejected it before dispatch.
+func normalizeLegacySubPath(subPath *string) *string {
+	if subPath == nil || *subPath == "" ||
+		strings.HasPrefix(*subPath, "/") ||
+		strings.HasSuffix(*subPath, "//") {
+		return subPath
+	}
+
+	value := *subPath
+	if strings.HasSuffix(value, "/") {
+		value = value[:len(value)-1]
+	}
+	parts := strings.Split(value, "/")
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "." {
+			continue
+		}
+		cleaned = append(cleaned, part)
+	}
+	clean := strings.Join(cleaned, "/")
+	return &clean
+}
+
+// lstatBounded gives cloud-backed paths the same bound as mount probes. The
+// syscall itself is uninterruptible on a wedged FUSE/NFS mount, so the caller
+// returns on the deadline while a leaked goroutine finishes whenever the
+// kernel releases it. That is still better than parking every operation for
+// the same Filestore instance behind one hung stat.
+func lstatBounded(ctx context.Context, path string) (os.FileInfo, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, volumeProbeTimeout)
+	defer cancel()
+
+	type lstatResult struct {
+		info os.FileInfo
+		err  error
+	}
+	done := make(chan lstatResult, 1)
+	go func() {
+		info, err := lstatPath(path)
+		done <- lstatResult{info: info, err: err}
+	}()
+
+	select {
+	case result := <-done:
+		return result.info, result.err
+	case <-probeCtx.Done():
+		err := probeCtx.Err()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("VOLUME_PROBE_TIMEOUT: cannot inspect %s within %s", path, volumeProbeTimeout)
+		}
+		return nil, fmt.Errorf("VOLUME_PROBE_CANCELLED: cannot inspect %s: %w", path, err)
+	}
+}
+
+// Replaced only by tests that inject a wedged backend path.
+var lstatPath = os.Lstat
 
 // filestoreDataDir derives the volume's data directory inside an instance's
 // NFS export: {mount root}/{volume_id}. Volumes are shared resources — boxes
@@ -406,6 +741,17 @@ func (c *Client) ensureVolumeFuseMounted(ctx context.Context, volumeId string, m
 	volumeMutex.Lock()
 	defer volumeMutex.Unlock()
 
+	// Check the mountpoint itself before probing or mounting through it. A
+	// pre-existing symlink must not become the volume boundary. The path may
+	// already be behind a cloud backend, so this probe must not run unbounded.
+	info, err := lstatBounded(ctx, mountPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect volume mount point %s: %w", mountPath, err)
+	}
+	if info != nil && !info.IsDir() {
+		return fmt.Errorf("VOLUME_SUBPATH_INVALID: volume mount point %s is a symlink or not a directory", mountPath)
+	}
+
 	mounted, err := c.probeMounted(ctx, mountPath)
 	if err != nil {
 		// Guessing here is what makes a stale mount look absent: we would mount
@@ -422,6 +768,17 @@ func (c *Client) ensureVolumeFuseMounted(ctx context.Context, volumeId string, m
 
 	if err = os.MkdirAll(mountPath, 0755); err != nil {
 		return fmt.Errorf("failed to create mount directory %s: %s", mountPath, err)
+	}
+	// Re-check immediately before the external mount command. This narrows the
+	// replacement window; a symlink swapped in after MkdirAll must not become
+	// the mount target.
+	info, err = lstatBounded(ctx, mountPath)
+	if err != nil || !info.IsDir() {
+		c.cleanUpFailedMount(ctx, mountPath, dirExisted)
+		if err != nil {
+			return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect volume mount point %s: %w", mountPath, err)
+		}
+		return fmt.Errorf("VOLUME_ROOT_INVALID: volume mount point %s is a symlink or not a directory", mountPath)
 	}
 
 	c.logger.InfoContext(ctx, "mounting volume", "volumeId", volumeId, "mountPath", mountPath, "backend", c.volumeBackend)
@@ -468,6 +825,16 @@ func (c *Client) ensureFilestoreMounted(ctx context.Context, ref *dto.FilestoreR
 		return err
 	}
 
+	// The mount root may already be a live NFS mount, so this probe must share
+	// the bounded deadline used by the mount and readiness probes.
+	info, err := lstatBounded(ctx, mountRoot)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect filestore mount root %s: %w", mountRoot, err)
+	}
+	if info != nil && !info.IsDir() {
+		return fmt.Errorf("VOLUME_ROOT_INVALID: filestore mount root %s is a symlink or not a directory", mountRoot)
+	}
+
 	mounted, err := c.probeMounted(ctx, mountRoot)
 	if err != nil {
 		// Same reasoning as the FUSE twin: guessing here is what makes a stale
@@ -487,6 +854,14 @@ func (c *Client) ensureFilestoreMounted(ctx context.Context, ref *dto.FilestoreR
 
 	if err = os.MkdirAll(mountRoot, 0755); err != nil {
 		return fmt.Errorf("failed to create filestore mount root %s: %s", mountRoot, err)
+	}
+	info, err = lstatBounded(ctx, mountRoot)
+	if err != nil || !info.IsDir() {
+		c.cleanUpFailedMount(ctx, mountRoot, dirExisted)
+		if err != nil {
+			return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect filestore mount root %s: %w", mountRoot, err)
+		}
+		return fmt.Errorf("VOLUME_ROOT_INVALID: filestore mount root %s is a symlink or not a directory", mountRoot)
 	}
 
 	// Establish the ownership boundary before the mount starts. If the caller

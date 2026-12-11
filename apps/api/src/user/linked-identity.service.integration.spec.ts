@@ -36,6 +36,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
   const cache = new Map<string, string>()
   const redis = {
     del: jest.fn(async (...keys: string[]) => keys.filter((key) => cache.delete(key)).length),
+    eval: jest.fn(async () => 1),
   }
 
   beforeAll(async () => {
@@ -69,6 +70,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
   beforeEach(async () => {
     cache.clear()
     redis.del.mockClear()
+    redis.eval.mockClear()
     for (const table of ['api_key', 'organization_role_assignment', 'organization_user', 'organization_role']) {
       await dataSource.query(`DELETE FROM "${table}"`)
     }
@@ -117,17 +119,33 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     )
   }
 
-  async function apiKey(organizationId: string, userId: string, name: string): Promise<string> {
+  async function apiKey(
+    organizationId: string,
+    userId: string,
+    name: string,
+    permissions: string[] = [],
+  ): Promise<string> {
     const keyHash = randomUUID()
     await dataSource.getRepository(ApiKey).insert({
       organizationId,
       userId,
       name,
       keyHash,
-      permissions: [],
+      permissions: permissions as ApiKey['permissions'],
       createdAt: new Date(),
     })
     return keyHash
+  }
+
+  function realRedis() {
+    return new Redis({
+      host: process.env.REDIS_HOST ?? '127.0.0.1',
+      port: Number(process.env.REDIS_PORT ?? 6379),
+      keyPrefix: schemaName + ':',
+      lazyConnect: true,
+      maxRetriesPerRequest: 0,
+      commandTimeout: 1000,
+    })
   }
 
   function membershipsOf(userId: string): Promise<OrganizationUser[]> {
@@ -314,22 +332,75 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     expect(names.sort()).toEqual(['ci', 'ci (google-oauth2 2)', 'ci (google-oauth2)'])
   })
 
-  it('drops the cached owner of every moved key, and only theirs', async () => {
+  // The reseed runs in one EVAL with the drop, fenced on the entry's owner: a
+  // stale fill (or the pre-move cache) still owned by the folded account is
+  // replaced by the bare entry, and the primary's own key — whose entry the
+  // move never touches — keeps whatever the cache holds.
+  it('replaces a folded-owner entry with the bare reseed and leaves other keys alone', async () => {
     await user(PRIMARY)
     await user(SOCIAL)
     const shared = await organization(PRIMARY, 'shared')
     await member(shared, PRIMARY, OrganizationMemberRole.OWNER, true)
     await member(shared, SOCIAL, OrganizationMemberRole.MEMBER, true)
     const own = await apiKey(shared, PRIMARY, 'ci')
-    const moved = [await apiKey(shared, SOCIAL, 'ci'), await apiKey(shared, SOCIAL, 'deploy')]
-    for (const keyHash of [own, ...moved]) {
-      cache.set(apiKeyValidationCacheKey(keyHash), JSON.stringify({ userId: SOCIAL }))
+    const moved = await apiKey(shared, SOCIAL, 'deploy', ['write:boxes'])
+    const client = realRedis()
+    try {
+      await client.connect()
+      const ownEntry = JSON.stringify({ userId: SOCIAL })
+      const staleEntry = JSON.stringify({
+        apiKey: { userId: SOCIAL, permissions: ['write:boxes'] },
+        user: { userId: SOCIAL, role: 'user', email: 'ada@example.com' },
+      })
+      await client.set(apiKeyValidationCacheKey(own), ownEntry)
+      await client.set(apiKeyValidationCacheKey(moved), staleEntry)
+
+      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+
+      expect(await client.get(apiKeyValidationCacheKey(own))).toBe(ownEntry)
+      const reseededJson = await client.get(apiKeyValidationCacheKey(moved))
+      expect(reseededJson).not.toBeNull()
+      const reseeded = JSON.parse(reseededJson as string)
+      expect(reseeded.user).toBeUndefined()
+      expect(reseeded.userId).toBe(PRIMARY)
+      // The moved key's permissions must survive as a real array: the entity
+      // load applies the column transformer, while a raw read of the enum[]
+      // column hands back the stored `"{write:boxes}"` string, which the
+      // strategy's permission mapping dereferences as an array — a TypeError
+      // that turned every authentication of a moved key into a 401 for the
+      // entry's whole lifetime.
+      expect(Array.isArray(reseeded.permissions)).toBe(true)
+      expect(reseeded.permissions).toEqual(['write:boxes'])
+    } finally {
+      client.disconnect()
     }
+  }, 20_000)
 
-    await service.adopt(PRIMARY, SOCIAL)
+  // A fill that resolved the owner after the move committed outranks the
+  // reseed: overwriting it with the bare entry would only cost another owner
+  // lookup, and clobbering it could drop a fresher answer.
+  it('keeps the fresh entry a post-move fill upgraded to over the reseed', async () => {
+    await user(PRIMARY)
+    await user(SOCIAL)
+    const org = await organization(SOCIAL, 'social org')
+    await member(org, SOCIAL, OrganizationMemberRole.OWNER, true)
+    const keyHash = await apiKey(org, SOCIAL, 'ci')
+    const client = realRedis()
+    try {
+      await client.connect()
+      const fresh = JSON.stringify({
+        apiKey: { userId: PRIMARY, permissions: ['write:boxes'] },
+        user: { userId: PRIMARY, role: 'user', email: 'ada@example.com' },
+      })
+      await client.set(apiKeyValidationCacheKey(keyHash), fresh)
 
-    expect([...cache.keys()]).toEqual([apiKeyValidationCacheKey(own)])
-  })
+      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+
+      expect(await client.get(apiKeyValidationCacheKey(keyHash))).toBe(fresh)
+    } finally {
+      client.disconnect()
+    }
+  }, 20_000)
 
   it('keeps the move when the cache cannot be reached', async () => {
     await user(SOCIAL)

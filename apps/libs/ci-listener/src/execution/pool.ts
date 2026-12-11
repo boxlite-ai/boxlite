@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { randomUUID } from 'node:crypto'
 import { JobNotice } from '../jobs'
+import type { JobRejection } from '../job-observation'
 import type { ScaleTarget } from '../scale-set-controller'
 import { JitRegistration, RunnerEffect, RunnerIdentity } from '../runners'
 import { ExecutionLease, StateCheck } from '../state/store'
@@ -30,6 +31,7 @@ export interface RunnerSession {
 }
 /** Hosts enforce authority again at actual Box/GitHub effects, including native onPersist. */
 export interface PoolBackend {
+  creationRejection?(): JobRejection | undefined
   retire?(name: string): Promise<void>
   workers: WorkerExecutor
   admit(signal?: AbortSignal): Promise<void>
@@ -81,6 +83,8 @@ export interface WorkerEvent {
   exitCode?: number | null
   errorType?: string
   reason?: ConfirmedWorkerCreationRejected['reason']
+  code?: string
+  message?: string
   platformStatus?: number
   queueWaitMs?: number
   durationMs?: number
@@ -244,8 +248,13 @@ export class WorkerPool {
     let activity = scope.activity
     const snapshot = await this.journal.scope(lease, this.scopeKey)
     if (activity.version !== snapshot.activity.version || rows.length !== snapshot.active) throw new StateConflict()
+    const rejectedReservations = new Set<string>()
     for (const row of rows) {
-      if (row.value.supply?.scaleSet && drain && row.value.box.phase === 'none' && !row.value.closing) {
+      const rejection = backend.creationRejection?.()
+      if (rejection && row.value.supply?.scaleSet && row.value.box.phase === 'none' && !row.value.closing) {
+        await this.rejectReservation(lease, row, scope.scope, rejection)
+        rejectedReservations.add(row.record.key)
+      } else if (row.value.supply?.scaleSet && drain && row.value.box.phase === 'none' && !row.value.closing) {
         Object.assign(
           row,
           await this.journal.advance(lease, row.record.key, row.record.version, { closing: true }, [drain]),
@@ -254,9 +263,11 @@ export class WorkerPool {
     }
     this.setCharges.clear()
     for (const row of rows) {
+      if (rejectedReservations.has(row.record.key)) continue
       const set = row.value.supply?.scaleSet
       if (set && row.value.box.phase !== 'absent') this.setCharges.set(set, this.chargedInSet(set) + 1)
     }
+    if (rejectedReservations.size) return
     const checks = new Map<number, StateCheck[]>()
     let admissionFailure: { cause: unknown } | undefined
     const waitingForAssignment = new Set<string>()
@@ -287,7 +298,7 @@ export class WorkerPool {
         this.trackSupply(target, row.record.key)
       }
       if (!undispatched.length) fullyDispatched.add(target)
-      const ready = this.creationReady(selection.label)
+      const ready = !backend.creationRejection?.() && this.creationReady(selection.label)
       const remaining = target.assigned - (delivery.offline ? (delivery.spent ?? 0) : 0)
       const grants = ready ? Math.max(0, remaining - (original.length - undispatched.length)) : 0
       for (const row of undispatched.slice(grants)) waitingForAssignment.add(row.record.key)
@@ -326,6 +337,7 @@ export class WorkerPool {
           admissionFailure = { cause: error }
           break
         }
+        if (backend.creationRejection?.()) break
         const row = await this.journal.reserve(
           lease,
           this.scopeKey,
@@ -406,6 +418,16 @@ export class WorkerPool {
   }
   creationReady(label: string): boolean {
     return (this.creationFailures.get(label)?.retryAt ?? 0) <= Date.now()
+  }
+  private async rejectReservation(
+    lease: ExecutionLease,
+    row: AllocationRow,
+    scope: ExecutionScope,
+    rejection: JobRejection,
+  ) {
+    await this.journal.rejectCreation(lease, row.record.key, row.record.version, null, rejection)
+    this.releaseSupply(row)
+    this.event(scope, row, 'ci-worker-create-rejected', 'warn', { reason: 'admission', ...rejection })
   }
   private creationRejected(label: string): void {
     const attempts = (this.creationFailures.get(label)?.attempts ?? 0) + 1
@@ -623,6 +645,11 @@ export class WorkerPool {
     try {
       if (row.value.box.phase === 'none' && !row.value.closing) {
         await admit()
+        const rejection = backend.creationRejection?.()
+        if (rejection) {
+          await this.rejectReservation(lease, row, scope, rejection)
+          return
+        }
         const selected = select()
         if (selected) {
           if (row.value.supply?.scaleSet && !this.creationReady(selected.label)) return
@@ -655,14 +682,24 @@ export class WorkerPool {
       }
     } catch (error) {
       if (!(error instanceof ConfirmedWorkerCreationRejected)) throw error
-      await this.journal.rejectCreation(lease, row.record.key, row.record.version, error.rejectedCreationEffect)
-      this.releaseSupply(row)
-      this.creationRejected(
-        selectRunnerLabels(row.value.supply?.labels ?? selection?.labels ?? this.settings.labels, this.settings.labels)!
-          .label,
+      await this.journal.rejectCreation(
+        lease,
+        row.record.key,
+        row.record.version,
+        error.rejectedCreationEffect,
+        error.rejection,
       )
+      this.releaseSupply(row)
+      if (!error.rejection)
+        this.creationRejected(
+          selectRunnerLabels(
+            row.value.supply?.labels ?? selection?.labels ?? this.settings.labels,
+            this.settings.labels,
+          )!.label,
+        )
       this.event(scope, row, 'ci-worker-create-rejected', 'warn', {
         reason: error.reason,
+        ...error.rejection,
         ...(error.platformStatus === undefined ? {} : { platformStatus: error.platformStatus }),
       })
       return
@@ -690,7 +727,7 @@ export class WorkerPool {
               // The host sealed this delivery before the runner could start. Count the shortfall when quota returns.
               if (row.value.supply?.scaleSet && !this.abandonedJit.has(row.record.key)) {
                 this.abandonedJit.add(row.record.key)
-                this.creationRejected(select().label)
+                if (!backend.creationRejection?.()) this.creationRejected(select().label)
               }
               await update({ closing: true })
             }
@@ -783,6 +820,14 @@ export class WorkerPool {
           this.declinedRetirements.set(set, declined)
         }
       }
+    }
+    const dispatchDenial =
+      !row.value.closing && row.value.box.phase === 'known' && row.value.delivery === 'none'
+        ? backend.creationRejection?.()
+        : undefined
+    if (dispatchDenial) {
+      row = await this.journal.rejectDispatch(lease, row, dispatchDenial)
+      this.event(scope, row, 'ci-worker-create-rejected', 'warn', { reason: 'admission', ...dispatchDenial })
     }
     if (!row.value.closing && status === 'running' && row.value.runner.phase === 'none') {
       if (selection === undefined) select()

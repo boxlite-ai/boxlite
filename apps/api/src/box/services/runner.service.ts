@@ -26,6 +26,7 @@ import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
+import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
@@ -45,15 +46,44 @@ import { runnerLookupCacheKeyById, RUNNER_LOOKUP_CACHE_TTL_MS } from '../utils/r
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
+import { Singleflight } from '../../common/utils/singleflight.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { copyEntity } from '../../common/utils/entity-copy.util'
 
 /** Disk usage at or above this percentage is logged as critical pressure. */
 const RUNNER_DISK_CRITICAL_THRESHOLD = 90
+
+export class GetRunnerParams {
+  regions?: string[]
+  boxClass?: BoxClass
+  excludedRunnerIds?: string[]
+  availabilityScoreThreshold?: number
+  requiresPrivileged?: boolean
+  requiredCapability?: string
+}
 
 @Injectable()
 export class RunnerService {
   private readonly logger = new Logger(RunnerService.name)
   private readonly serviceStartTime = new Date()
   private readonly scoreConfig: AvailabilityScoreConfig
+  private readonly lookupSingleflight = new Singleflight()
+  // Local reads avoid Redis round trips while retaining a short bound for
+  // runner health and scheduling fields written by other API instances.
+  private readonly runnerLookupCache = new TtlLruCache<string, Runner>(10_000, 3_000)
+  // apiVersion is read on hot dispatch paths and almost never changes, so it
+  // keeps a one-hour process-local read-through layer on top of the shared
+  // query cache. Invalidating it is per-writer-instance (see
+  // invalidateRunnerCache) — the accepted tradeoff for never paying a shared
+  // read on the hot path.
+  private readonly runnerApiVersionCache = new TtlLruCache<string, string>(10_000, 60 * 60 * 1000)
+  // Candidate snapshots may serve scheduling for one second. Eligibility writes
+  // clear them; score and health changes become visible when the TTL expires.
+  private readonly topScoreRunnersCache = new TtlLruCache<string, Runner[]>(1_000, 1_000)
+  private runnerSelectionGeneration = 0
+  // A global epoch bounds memory and prevents any invalidated in-flight read
+  // from repopulating a local cache. Unrelated loads may merely lose one fill.
+  private runnerLookupGeneration = 0
 
   constructor(
     @InjectRepository(Runner)
@@ -123,7 +153,7 @@ export class RunnerService {
 
     try {
       const savedRunner = await this.runnerRepository.save(runner)
-      this.invalidateRunnerCache(savedRunner.id)
+      this.invalidateRunnerCache(savedRunner.id, false, true)
       return { runner: savedRunner, apiKey }
     } catch (error) {
       if (error.code === '23505') {
@@ -196,14 +226,31 @@ export class RunnerService {
     })
   }
 
+  @WithInstrumentation('box.runner_lookup')
   async findOne(id: string): Promise<Runner | null> {
-    return this.runnerRepository.findOne({
-      where: { id },
-      cache: {
-        id: runnerLookupCacheKeyById(id),
-        milliseconds: RUNNER_LOOKUP_CACHE_TTL_MS,
-      },
+    const local = this.runnerLookupCache.get(id)
+    if (local) return copyEntity(local)
+
+    // The generation is captured before the lane key is built: callers that
+    // arrive after an invalidation must open their own query rather than join
+    // the one in flight from before it, whose stale answer they would then
+    // receive and persist. The fill guard below only protects the cache.
+    const generation = this.runnerLookupGeneration
+    const runner = await this.lookupSingleflight.run(`runner:lookup:${generation}:${id}`, async () => {
+      const runner = await this.runnerRepository.findOne({
+        where: { id },
+        cache: {
+          id: runnerLookupCacheKeyById(id),
+          milliseconds: RUNNER_LOOKUP_CACHE_TTL_MS,
+        },
+      })
+      if (runner && this.runnerLookupGeneration === generation) {
+        this.runnerLookupCache.set(id, runner)
+        this.runnerApiVersionCache.set(id, runner.apiVersion)
+      }
+      return runner
     })
+    return runner ? copyEntity(runner) : null
   }
 
   async findOneOrFail(id: string): Promise<Runner> {
@@ -224,6 +271,14 @@ export class RunnerService {
 
   async findOneFullOrFail(id: string): Promise<RunnerFullDto> {
     const runner = await this.findOneOrFail(id)
+    const region = await this.regionService.findOne(runner.region)
+
+    return RunnerFullDto.fromRunner(runner, region?.regionType)
+  }
+
+  /** The row as stored now, for a caller that compares credentials instead of trusting a cached copy. */
+  async findOneFullUncachedOrFail(id: string): Promise<RunnerFullDto> {
+    const runner = await this.findOneUncachedOrFail(id)
     const region = await this.regionService.findOne(runner.region)
 
     return RunnerFullDto.fromRunner(runner, region?.regionType)
@@ -308,15 +363,29 @@ export class RunnerService {
       runnerFilter.supportsPrivileged = true
     }
 
-    const runners = await this.runnerRepository.find({
-      where: runnerFilter,
-    })
+    const cacheKey = `available:${JSON.stringify(params)}`
+    const cached = this.topScoreRunnersCache.get(cacheKey)
+    if (cached) return cached.map((runner) => copyEntity(runner))
 
-    const { requiredCapability } = params
-    return runners
-      .filter((runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability))
-      .sort((a, b) => b.availabilityScore - a.availabilityScore)
-      .slice(0, 10)
+    const generation = this.runnerSelectionGeneration
+    const runners = await this.lookupSingleflight.run(`runner:available:${generation}:${cacheKey}`, async () => {
+      const candidates = await this.runnerRepository.find({ where: runnerFilter })
+      const { requiredCapability } = params
+      const eligible = candidates.filter(
+        (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
+      )
+      if (requiredCapability !== undefined && eligible.length === 0 && candidates.length > 0) {
+        this.logger.warn(
+          `No runner advertises ${requiredCapability}; ${candidates.length} otherwise eligible runner(s) were filtered`,
+        )
+      }
+      const topScored = eligible.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
+      if (topScored.length > 0 && generation === this.runnerSelectionGeneration) {
+        this.topScoreRunnersCache.set(cacheKey, topScored)
+      }
+      return topScored
+    })
+    return runners.map((runner) => copyEntity(runner))
   }
 
   /**
@@ -325,10 +394,9 @@ export class RunnerService {
    * @throws {HttpException} If the runner has boxes associated with it.
    */
   async remove(id: string): Promise<void> {
-    const runner = await this.findOne(id)
-    if (!runner) {
-      throw new NotFoundException('Runner not found')
-    }
+    // The unschedulable precondition reads the database, not the L1: a stale
+    // cached snapshot must not be able to pass or bypass the delete guard.
+    const runner = await this.findOneUncachedOrFail(id)
 
     if (!runner.unschedulable) {
       throw new HttpException(
@@ -351,7 +419,7 @@ export class RunnerService {
       await em.delete(Runner, id)
       await this.eventEmitter.emitAsync(RunnerEvents.DELETED, new RunnerDeletedEvent(em, id))
     })
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, true, true)
   }
 
   async updateRunnerHealth(
@@ -492,7 +560,9 @@ export class RunnerService {
       })
     }
 
-    if (!(await this.updateRunnerUnlessDecommissioned(runnerId, updateData))) {
+    // The row as it was read tells the cache whether this heartbeat changed
+    // anything the candidate selection reads (see changesRunnerSelection).
+    if (!(await this.updateRunnerUnlessDecommissioned(runnerId, updateData, runner))) {
       return
     }
     this.logger.debug(
@@ -621,6 +691,7 @@ export class RunnerService {
                       signal: abortController.signal,
                       infoFailed: runnerInfoFailed,
                       nestedVirtualizationEnabled: runnerInfo?.nestedVirtualizationEnabled,
+                      capabilities: runnerInfo?.capabilities,
                     },
                   )
                 })(),
@@ -792,7 +863,7 @@ export class RunnerService {
                   await this.redis.del(redisKey)
                 }
                 if (decommissioned === 'decommissioned') {
-                  this.invalidateRunnerCache(runner.id)
+                  this.invalidateRunnerCache(runner.id, false, true)
                   this.logger.log(`Runner ${runner.id} has been decommissioned after 3 successful draining checks`)
                 }
               } else {
@@ -811,9 +882,24 @@ export class RunnerService {
   }
 
   async updateSchedulingStatus(id: string, unschedulable: boolean): Promise<Runner> {
-    const runner = await this.findOneOrFail(id)
-    runner.unschedulable = unschedulable
-    await this.runnerRepository.save(runner)
+    // FOR UPDATE against the L1 snapshot and concurrent replicas: the save
+    // below writes the whole entity, so reading through the three-second cache
+    // could write stale draining/state/health fields back over newer values —
+    // and a deleted row would pass save's existence check and be re-inserted.
+    const runner = await this.dataSource.transaction(async (entityManager) => {
+      const current = await entityManager.findOne(Runner, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+        loadEagerRelations: false,
+      })
+      if (!current) {
+        throw new NotFoundException(`Runner with ID ${id} not found`)
+      }
+      current.unschedulable = unschedulable
+      return entityManager.save(Runner, current)
+    })
+
+    this.invalidateRunnerCache(id, false, true)
     return runner
   }
 
@@ -839,10 +925,11 @@ export class RunnerService {
     })
 
     await this.redis.del(`runner:draining-check:${id}`)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, false, true)
     return runner
   }
 
+  @WithInstrumentation('box.runner_select')
   async getRandomAvailableRunner(params: GetRunnerParams): Promise<Runner> {
     const availableRunners = await this.findAvailableRunners(params)
 
@@ -857,44 +944,98 @@ export class RunnerService {
   }
 
   async getRunnerApiVersion(runnerId: string): Promise<string> {
-    const result = await this.runnerRepository.findOneOrFail({
-      select: ['apiVersion'],
-      where: { id: runnerId },
-      cache: {
-        id: `runner:apiVersion:${runnerId}`,
-        milliseconds: 60 * 60 * 1000, // Cache for 1 hour
-      },
-    })
+    // The one-hour process-local layer answers the hot path without a shared
+    // read; a miss falls through to the generation-laned loader, whose fill is
+    // guarded so an invalidated in-flight read cannot repopulate a stale
+    // version.
+    const cached = this.runnerApiVersionCache.get(runnerId)
+    if (cached !== undefined) return cached
 
-    return result.apiVersion
+    const generation = this.runnerLookupGeneration
+    return this.lookupSingleflight.run(`runner:apiVersion:${generation}:${runnerId}`, async () => {
+      const result = await this.runnerRepository.findOneOrFail({
+        select: ['apiVersion'],
+        where: { id: runnerId },
+        cache: {
+          id: `runner:apiVersion:${runnerId}`,
+          milliseconds: 60 * 60 * 1000,
+        },
+      })
+      if (this.runnerLookupGeneration === generation) this.runnerApiVersionCache.set(runnerId, result.apiVersion)
+      return result.apiVersion
+    })
   }
 
   private async updateRunner(
     id: string,
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
+    previous?: Runner,
   ): Promise<UpdateResult> {
     const result = await this.runnerRepository.update(id, data)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, 'apiVersion' in data, this.changesRunnerSelection(data, previous))
     return result
   }
 
   private async updateRunnerUnlessDecommissioned(
     id: string,
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
+    previous?: Runner,
   ): Promise<boolean> {
     const result = await this.runnerRepository.update({ id, state: Not(RunnerState.DECOMMISSIONED) }, data)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, 'apiVersion' in data, this.changesRunnerSelection(data, previous))
     return (result.affected ?? 0) > 0
   }
 
-  private invalidateRunnerCache(runnerId: string): void {
-    const cache = this.dataSource.queryResultCache
-    if (!cache) {
-      return
+  /**
+   * Whether the write moves a field the candidate selection reads. Without the
+   * row as it was read, a selection field's presence in the payload is the
+   * signal. With it — the heartbeat path — a write that rewrites the same
+   * values (every healthy heartbeat carries `state: READY`) is not a change:
+   * clearing the candidate cache and bumping its generation would throw away
+   * the 1s cache the selection exists to use.
+   */
+  private changesRunnerSelection(data: Partial<Runner>, previous?: Runner): boolean {
+    const changed = (field: keyof Runner): boolean => {
+      if (!(field in data)) return false
+      if (!previous) return true
+      return !this.selectionValueEquals(data[field], previous[field])
     }
+    return (
+      changed('state') ||
+      changed('unschedulable') ||
+      changed('draining') ||
+      changed('class') ||
+      changed('region') ||
+      changed('supportsPrivileged') ||
+      changed('capabilities')
+    )
+  }
 
+  // `capabilities` is an array: a structural compare via JSON, with null and
+  // undefined treated as the same empty value. An ordering difference still
+  // counts as a change, which only over-invalidates — the safe direction.
+  private selectionValueEquals(next: unknown, previous: unknown): boolean {
+    return JSON.stringify(next ?? null) === JSON.stringify(previous ?? null)
+  }
+
+  // Public so controllers that write runners outside the entity subscriber
+  // (the disk-expansion controller) can clear this instance's snapshot and the
+  // shared query cache without a RunnerService write path of their own.
+  invalidateRunnerCache(runnerId: string, includeApiVersion = false, includeCandidates = false): void {
+    this.runnerLookupGeneration += 1
+    this.runnerLookupCache.delete(runnerId)
+    if (includeCandidates) {
+      this.runnerSelectionGeneration += 1
+      this.topScoreRunnersCache.clear()
+    }
+    if (includeApiVersion) this.runnerApiVersionCache.delete(runnerId)
+    const cache = this.dataSource.queryResultCache
+    if (!cache) return
+
+    const cacheIds = [runnerLookupCacheKeyById(runnerId)]
+    if (includeApiVersion) cacheIds.push(`runner:apiVersion:${runnerId}`)
     cache
-      .remove([runnerLookupCacheKeyById(runnerId)])
+      .remove(cacheIds)
       .then(() => this.logger.debug(`Invalidated runner lookup cache for ${runnerId}`))
       .catch((error) =>
         this.logger.warn(
@@ -1045,16 +1186,7 @@ export class RunnerService {
  * condition, and must not re-spell the string to recognise it.
  */
 export const NO_AVAILABLE_RUNNERS = 'No available runners'
-
-export class GetRunnerParams {
-  regions?: string[]
-  boxClass?: BoxClass
-  excludedRunnerIds?: string[]
-  availabilityScoreThreshold?: number
-  requiresPrivileged?: boolean
-  requiredCapability?: string
-}
-
+export { VOLUME_MOUNT_OPTIONS_CAPABILITY }
 interface AvailabilityScoreParams {
   cpuLoadAverage: number
   cpuUsage: number

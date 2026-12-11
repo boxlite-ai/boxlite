@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 BoxLite AI
 
+import { linuxAcceptanceWheel, selectWheels, wheelPlatform } from '../../../.github/actions/release-build-cache/wheels.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -90,7 +91,7 @@ export function linuxClients(tag) {
   return {
     'cli-linux-x64-gnu': ['boxlite-cli-' + tag + '-x86_64-unknown-linux-gnu.tar.gz'],
     'c-sdk-linux-x64-gnu': ['boxlite-c-' + tag + '-linux-x64-gnu.tar.gz'],
-    'wheels-ubuntu-latest': ['boxlite-' + version + '-cp312-cp312-manylinux_2_28_x86_64.whl'],
+    'wheels-ubuntu-latest': [linuxAcceptanceWheel(tag)],
     'npm-linux-x64-gnu': [
       'boxlite-ai-boxlite-' + version + '.tgz',
       'boxlite-ai-boxlite-linux-x64-gnu-' + version + '.tgz',
@@ -292,6 +293,46 @@ async function syncDraft(candidate, releaseId, manifestOnly) {
   verify(inventory(), expected)
 }
 
+export function draftUnits({ tag, platforms, assets, wheels }) {
+  const inventory = new Map(assets
+    .filter(({ state, size, id, name }) => state === 'uploaded' && Number.isSafeInteger(size) && size > 0
+      && Number.isSafeInteger(id) && id > 0 && assetName.test(name))
+    .map(({ name, id, digest }) => [name, { name, id, digest }]))
+  const units = {}
+  function add(unit, names) {
+    if (names.length && names.every(name => inventory.has(name)))
+      units[unit] = { files: names.map(name => inventory.get(name)) }
+  }
+  const version = tag.slice(1)
+  const main = 'boxlite-ai-boxlite-' + version + '.tgz'
+  for (const { target, rust_target } of platforms) {
+    assert.match(target, /^[a-z0-9-]+$/)
+    add('c-' + target, [cArchiveName(tag, target)])
+    add('runtime-' + target, ['boxlite-runtime-' + tag + '-' + target + '.tar.gz', 'boxlite-cli-' + tag + '-' + rust_target + '.tar.gz'])
+    const native = 'boxlite-ai-boxlite-' + target + '-' + version + '.tgz'
+    add('node-' + target, [main, native])
+    const unit = 'wheels-' + target
+    add(unit, selectWheels(tag, unit, wheels[unit], [...inventory.keys()]))
+  }
+  const runner = 'boxlite-runner-' + tag + '-linux-amd64.tar.gz'
+  add('runner', [runner, runner + '.sha256'])
+  return units
+}
+
+export async function downloadDraftFile(asset, directory) {
+  assert.match(asset.name, assetName)
+  const path = join(directory, asset.name)
+  await toFile(path, 'gh', ['api', '-H', 'Accept: application/octet-stream',
+    'repos/' + process.env.GITHUB_REPOSITORY + '/releases/assets/' + numberId(asset.id)])
+}
+
+export async function readDraftUnits({ tag, sha, id, wheels, platforms }) {
+  const release = api('releases/' + numberId(id))
+  assert.ok(release.draft && release.tag_name === tag && release.target_commitish === sha, 'Expected the draft for this tag and commit')
+  await tagIdentity(tag, sha)
+  return draftUnits({ tag, platforms, assets: releaseAssets(id), wheels })
+}
+
 async function repairComponent(tag, sha, releaseId, scope) {
   await tagIdentity(tag, sha)
   const release = api('releases/' + numberId(releaseId))
@@ -327,15 +368,9 @@ async function repairComponent(tag, sha, releaseId, scope) {
       for (const row of rows) {
         const [group, id] = row.split('\t')
         assert.ok(group.startsWith(scope) && groups.has(group), 'Unknown wheel producer: ' + group)
-        const match = /^(cp\d+)(t?)-(manylinux|macosx)_(x86_64|aarch64|arm64)$/.exec(id)
-        assert.ok(match, 'Unsupported wheel identifier: ' + id)
-        const [, python, threading, platform, arch] = match
-        const prefix = 'boxlite-' + tag.slice(1) + '-' + python + '-' + python + threading + '-'
-        const onPlatform = name => name.slice(0, -4).split('-').at(-1).split('.').some(part =>
-          part.startsWith(platform + '_') && part.endsWith('_' + arch))
+        const { onPlatform, matches } = wheelPlatform(id, tag)
         for (const { name } of liveWheels)
           if (onPlatform(name)) expected.set(name, group)
-        const matches = name => name.startsWith(prefix) && onPlatform(name)
         if ([...expected.keys()].some(matches)) continue
         const fallback = await sourceManifest(id)
         const found = Object.entries(fallback.assets ?? {}).filter(([name, entry]) =>
@@ -480,6 +515,11 @@ async function publishFiles(candidate, id, scope, finalize = false) {
     )
 }
 async function main(command) {
+  if (command === 'download-draft') {
+    await mkdir('retry-draft')
+    for (const asset of JSON.parse(process.env.DRAFT_FILES)) await downloadDraftFile(asset, 'retry-draft')
+    return
+  }
   const { TAG: tag, SHA: sha, CANDIDATE_DIGEST: fingerprint, RELEASE_ID } = process.env
   if (command === 'repair') {
     console.log(await repairComponent(tag, sha, RELEASE_ID, process.env.COMPONENT_GROUP))
@@ -509,7 +549,7 @@ async function main(command) {
     assert.equal(acceptance.status, process.env.E2E_WAIVED === 'true' ? 'waived' : 'passed')
     const pins = JSON.parse(process.env.DEPLOYMENT_PINS)
     if (acceptance.status === 'waived') {
-      assert.ok(acceptance.approval?.reviewer && acceptance.approval.reason)
+      assert.ok(acceptance.approval?.review_id && acceptance.approval.reviewer && acceptance.approval.reason)
       assert.match(acceptance.approval.evidence_id, /^[1-9]\d*$/)
       assert.deepEqual(acceptance.images, pins.images)
       assert.deepEqual(acceptance.runner, pins.runner)

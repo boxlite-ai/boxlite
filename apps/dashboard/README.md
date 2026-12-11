@@ -135,9 +135,9 @@ No separate console login, cookie client or production mock backend is required.
 
 ## New-account email policy
 
-First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. Without
-public `turnstile` settings, the console loads business providers directly and the
-API keeps automatic local registration.
+First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. The
+console loads business providers directly for ordinary sign-ins when no public
+`turnstile` settings are present. The API then handles automatic local registration.
 
 With verification enabled, the console checks `GET /users/me` after OIDC sign-in,
 before loading organizations or connecting notifications. A `registration_required`
@@ -740,7 +740,7 @@ duplicates, updates with fixed scope, write permissions, and refusals named by b
 
 **New API key** defaults to **All available permissions** and **30 days**.
 This selects every grant the signed-in member can choose in the current
-organization. Owners can choose every permission in the API key schema.
+organization.
 
 The Console includes new schema permissions when it is built with the updated
 API client.
@@ -1658,6 +1658,27 @@ when React effects rerun. GitHub CI authorization callbacks save the authenticat
 user’s organization session before returning to Connects, including attempts started
 before the session selection rollout. Storage failure keeps a retry action on the callback.
 
+### Referral links
+
+Organization owners can copy their link from **Organization → General** when
+Billing is configured. The Console reads the organization's code from Billing
+and builds the link on the current Console origin with `referral-code`.
+The copy button copies the full URL, including any part hidden by truncation.
+
+The Console carries `referral-code` through the sign-in return path and checks the
+account before loading organizations. The first account check and any required
+Turnstile registration send `X-BoxLite-Referral-Code`. Commerce resolves the code
+and the API records the inviter on the new user's default organization.
+The Console clears the parameter once the account is confirmed. A temporary
+lookup failure keeps the link available to retry. A rejected code offers a
+choice to continue without the referral.
+
+Referral links include `utm_medium=referral`, `utm_campaign=ambassador-program`,
+and the lowercase code as `utm_content`. Selecting X, YouTube, Discord, LinkedIn,
+Threads, Telegram, or Reddit puts the channel in `utm_source`. The default
+BoxLite choice omits `utm_source`. The channel buttons collapse into a dropdown
+when the link column is narrow.
+
 ### Local organization review
 
 From `apps/`, run:
@@ -1788,3 +1809,33 @@ and action wiring, not guest connectivity.
 ## Subscription cancellation
 
 Owners can cancel from Billing Overview or the Plans current-plan card using one shared dialog with optional feedback. See [subscription cancellation](docs/subscription-cancellation.md) for the request contract, retry behavior, release dependency and local mock review instructions.
+
+## Organization secrets
+
+Open **Infrastructure → Secrets** to manage credentials for the selected organization.
+Members with `read:secrets` can page through names and allowed hosts. Expand a row for
+its immutable ID, request header templates and guest placeholder. System
+administrators can manage organization secrets with the same access as the API.
+
+With `write:secrets`, choose **Create secret**. Give it a name of 1–64 ASCII
+letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
+asks you to correct spaces anywhere in the name before submitting. Names such
+as `registry-pull` and `registry_pull` conflict within the same organization.
+
+Enter the value in the masked field and supply at least one host and one header. For example, a template of
+`Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
+Each template takes one literal `{value}`.
+
+Closing the form, creating the secret or
+switching organizations clears the draft. Saved records show routing metadata.
+
+To remove a secret, choose **Delete** on its row and confirm the name.
+A Box that references the secret prevents removal, even while stopped. Destroy the
+referencing Box before retrying.
+
+After an interrupted creation or deletion, the Dashboard refreshes the organization's
+readable list. Check it before retrying an interrupted creation. Retrying an open
+delete confirmation targets the originally selected ID.
+
+In `start:mock`, Secrets are managed in the browser for the current session. The
+mock stores routing metadata and discards the entered credential value.

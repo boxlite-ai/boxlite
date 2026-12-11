@@ -19,7 +19,7 @@ Diagrams of this design:
 - [Linux KVM](./kvm.md)
 - [Windows Hypervisor Platform](./whp.md)
 - [Guest memory](./memory.md)
-- [Linux virtio-fs data flow](./virtio-fs.md) traces share configuration, FUSE requests, object ownership and cleanup, with observed acceptance results.
+- [Linux virtio-fs data flow](./virtio-fs.md) traces share configuration, FUSE requests, object ownership and cleanup, and device snapshots, with observed acceptance results.
 
 BoxLite line references are to commit `42ec1a2a6`. External citations name
 their project; their revisions are pinned under [References](#references).
@@ -475,7 +475,7 @@ worker slot synchronously.
     VM exit and Drop stop/join before unmap; after joining, the framework
     quiesces every device while RAM remains registered. The default is a
     successful no-op; console drains published TX before the host console worker
-    finishes, and block flushes/syncs its backend.
+    finishes, block flushes/syncs its backend, and virtio-fs freezes its export table.
   - Shutdown hook failures are cached separately from join failures, so later hooks
     still run and a completed join still permits RAM unmapping.
     `WorkerRuntime` preserves the future per-device seam without adding a
@@ -606,25 +606,37 @@ setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
 ### Snapshot export
 
 `VmControl::export(state_path, memory_path)` reserves the control slot for a
-paused device-less VM on Linux x86_64. While export is pending or active,
-`request_pause`, `resume`, and another `export` are rejected. `Vm` currently has
-no public device-less constructor (`Vm::new_device_less` is crate-internal for
-tests). Once all vCPUs have completed pending I/O and parked, the driver saves
-the VM platform state.
-If this fails, the driver releases the slot and returns the error without
-dispatching vCPU capture. On success, each vCPU saves its state on its owning
-thread. The driver collects all replies, including failures, and writes the
-platform state and ID-ordered vCPU records only if every capture succeeds.
-Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
-nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops
-vCPUs but not KVM's in-kernel timers, so platform capture is non-atomic; PIT
-restore loses sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
+paused, snapshot-capable VM on Linux x86_64. While export is pending or active,
+`request_pause`, `resume`, and another `export` are rejected.
 
-The state file has a 32-byte little-endian header containing the eight-byte
-magic `BXLVMST1`, `u32` version `1`, `u32` vCPU count, `u64` RAM length, and
-`u64` machine-state length. Postcard encodes the following vCPU and platform
-state. The memory file contains raw RAM from offset zero in `ram.ranges()`
-order, skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
+Legacy devices, reporting balloon, virtio-blk, virtio-console, virtio-net,
+vsock and active virtio-fs support snapshots. Virtio-mem remains unsupported.
+
+Pause parks vCPUs after pending I/O, pauses workers and quiesces devices.
+The driver captures device states, then VM platform state. If capture fails,
+the driver releases the slot and returns the error without dispatching vCPU capture.
+
+On success, each vCPU saves its state on its owning thread.
+The driver collects all replies, including failures. It writes platform state,
+device snapshots and ID-ordered vCPU records only if every capture succeeds.
+
+Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
+nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops vCPUs
+and quiesces userspace devices, but KVM's in-kernel timers continue, so platform
+capture is non-atomic. PIT restore loses sub-tick phase and can re-arm one-shot
+modes (0, 1, and 4).
+
+The state file has a 32-byte little-endian header with eight-byte magic
+`BXLVMST1` and `u32` version `2`. Remaining fields are `u32` vCPU count, `u64`
+RAM length, and `u64` machine-state length. Postcard encodes the vCPU, platform
+and named device states.
+
+MMIO permits 4096 bytes plus each device's payload bound, including 64 MiB for
+fs. The complete `MachineState` encoding is capped at 32 MiB on write and read.
+Oversized exports fail before creating either file.
+
+The memory file contains raw RAM from offset zero in `ram.ranges()` order,
+skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
 
 The driver creates both files exclusively with `create_new` and mode `0600`
 (subject to the process `umask`) and writes them synchronously without
@@ -646,12 +658,23 @@ by exporting into a temporary directory and atomically renaming it on success.
 
 ### Snapshot restore
 
-On Linux x86_64, `Vm::from_state(state_path, memory_path)` opens the two files
-produced by `VmControl::export`. It validates the v1 header, vCPU and IRQ chip
-order, RAM layout, and KVM GPA limit. Each file must end at its declared
-payload boundary. The constructor streams the RAM image into anonymous
-mappings, creates the host VM, and registers the mappings. A successful
-import returns a device-less VM in `Created`.
+On Linux x86_64,
+`Vm::from_state(state_path, memory_path, config: RestoreConfig, console)` opens
+the two files produced by `VmControl::export`. It validates the v2 header,
+vCPU and IRQ chip order, device configuration, RAM layout, and KVM GPA limit.
+Each file must end at its declared payload boundary.
+
+The constructor loads RAM into anonymous mappings, creates the host VM,
+registers RAM, and restores devices with worker dispatch paused.
+A successful import returns a VM in `Created`.
+
+`RestoreConfig.filesystem` supplies the boot `FsConfig` tag, share names and
+read-only policy. Roots open with the boot flags into `Fs::restoring`, which
+restores the session and both queue states before activation. Unactivated fs
+export and inactive fs restore are refused.
+
+Exports added through `register_fd` are saved with the session, so the restore
+configuration lists them as shares too.
 
 `Vm::run` installs the saved machine state in order.
 
@@ -662,7 +685,8 @@ import returns a device-less VM in `Created`.
    waits at the start gate.
 3. The driver handles queued terminal events first. Once every vCPU is ready,
    if the stop latch is clear, the driver calls `restore_after_vcpus` to restore
-   the IRQ chips and PIT. Only success opens the gate for guest entry.
+   the IRQ chips and PIT. The driver resumes devices and workers before opening
+   guest entry, unless an initial pause keeps them paused until `control.resume()`.
 
 A setup failure aborts guest entry. The driver joins every started vCPU and
 publishes `Exited`. A `control.request_pause()` reservation made in `Created` keeps
@@ -693,8 +717,25 @@ exercise the same restore paths under coverage.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
-  control thread. `POST /v1/resize-disk` routes a target size by `block_id`
-  through [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
+  control thread (`src/boxlite/src/vmm/vmm_socket.rs`, exported across Unix hosts
+  from `src/boxlite/src/vmm/mod.rs`). Server-side listener binding (`0o600`
+  owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
+  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`, `answer`,
+  `check_request`, `handle_http`) validate each request before invoking the shim
+  handler; the macOS production shim does not yet wire `serve` (deferred to a
+  follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs` provides the
+  cross-platform Unix-domain transport: both Linux and macOS share the
+  `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path after
+  connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
+  `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`, and `SO_PEERCRED` (`same_user`), and macOS
+  uses `SO_NOSIGPIPE` on the listener and client streams, `FD_CLOEXEC` via
+  `fcntl` on received descriptors, and `getpeereid` (`same_user`). Both
+  platforms can read the peer UID at the transport layer; at the route layer,
+  currently only Linux x86_64 `native` mount routes enforce same-UID peer
+  authorization (while `/v1/resize-disk` preserves its existing behavior of
+  ignoring peer UID). `POST /v1/resize-disk` routes a
+  target size by `block_id` through
+  [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
   `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
   operations, with a directory descriptor attached when registering a mount.
 
@@ -728,6 +769,30 @@ runtime can reuse a digest in-process when source file metadata matches and the
 timestamps were stable before hashing. A cold start copies into a staging
 directory and renames it into place after writing the completion stamp. Boxes
 using the same shim and firmware share one published directory.
+
+- **Inline hot path.** `ShimController::start` calls `stage_shim_async`,
+  which first runs `try_stage_shim_cached` inline on the caller thread without
+  waiting on the `LIFECYCLE_LOCK` write lock or entering `spawn_blocking`. It
+  collects source metadata via `collect_sources` (the shim binary and adjacent
+  `libkrunfw.*` firmware), reuses the `MEMO` digest, takes a non-blocking
+  `LIFECYCLE_LOCK.try_read()`, and verifies `.complete` existence, cached file
+  lengths (`complete_stamp`), and the 60s `STAMP_REFRESH_INTERVAL`.
+- **Async singleflight on misses.** When the hot path misses (cold cache,
+  shim or firmware change, active `LIFECYCLE_LOCK` writer, or expired 60s
+  refresh), `stage_shim_async` coalesces callers in `ASYNC_STAGE_FLIGHTS`
+  (`Weak<tokio::sync::OnceCell<...>>`) keyed by `AsyncFlightKey`:
+  canonicalized `cache_dir` (including missing tail components), logical
+  `source_key` (canonicalized parent directory plus logical filename), and
+  source `fingerprints` so concurrent firmware changes do not return a stale
+  generation. While the initializing task stays active, at most one task per
+  wave enters `tokio::task::spawn_blocking(stage_shim)`. Waiters share the
+  `Ok`/`Err` outcome, the initializing task removes the flight entry on
+  completion to prevent cross-wave negative caching, and `Weak` references plus
+  `retain` prevent leaks after cancellation or drop. `ShimController::start`
+  falls back to `StagedShim::Fallback` only on storage errors and propagates
+  `BoxliteError::Engine` (such as blocking task join or panic errors).
+- **Synchronous path.** `stage_shim` remains for the synchronous fallback
+  (`ShimSpawner` / `StagedShim::Unstaged`) and unit tests.
 
 ## Guest boot contract
 
@@ -907,6 +972,42 @@ The kernel then boots itself (Linux v6.12):
     and QEMU pauses the VM on it (`target/i386/whpx/whpx-all.c:2684-2694`).
     KVM instead reports an x86 triple fault as `KVM_EXIT_SHUTDOWN`, which the
     backend maps to `Reset`. M10 decides whether WHP matches KVM.
+
+## VMM Checkpoint Contract and Shim RO Path Forwarding
+
+To keep VMM-agnostic checkpoint plumbing independent of hypervisor-specific
+capture/restore wiring, `boxlite` defines a shared capability and launch
+contract in [`src/boxlite/src/vmm/mod.rs`](../../../../src/boxlite/src/vmm/mod.rs),
+[`src/boxlite/src/vmm/checkpoint.rs`](../../../../src/boxlite/src/vmm/checkpoint.rs),
+and the shim controller:
+
+- **Stable engine IDs and fail-closed capability gate:** `VmmKind::as_checkpoint_engine_id()`
+  maps each engine to a stable lowercase metadata identifier (`"libkrun"`,
+  `"firecracker"`, `"native"`). `VmmKind::memory_checkpoint_platform()` and
+  `VmmKind::validate_memory_checkpoint()` separate *metadata compatibility* from
+  *runtime enablement*: until an engine's checkpoint capture/restore wiring is
+  landed and enabled, `memory_checkpoint_platform()` returns `None` (fail-closed)
+  for all engines so export/restore requests fail with `BoxliteError::Unsupported`
+  rather than silently proceeding.
+- **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
+  and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
+  per-box `checkpoint/` staging directory. `vmm::checkpoint::resolve_vmm_paths()`
+  derives `VmmRuntimePaths` (`vmm_socket_path`, `box_tmp_dir`,
+  `container_disk_path` from `vda`, and `guest_rootfs_path` from `vdb` with
+  fallback to `Strategy::Disk`) from an `InstanceSpec`.
+- **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
+  `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
+  carries an optional saved vmstate file path from the host launcher into
+  `boxlite-shim` via `build_serializable_config()`. `ShimController::start()`
+  enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
+  before spawning the shim so unsupported/unenabled engines fail closed with
+  `BoxliteError::Unsupported`, and engines that do not support checkpoint
+  restore (such as `Native`) also reject `checkpoint_restore.is_some()` in
+  `unsupported_requests()`. When `checkpoint_restore` is enabled and set,
+  `ShimController` collects the vmstate path and any read-only `BlockDevice`
+  paths via `collect_extra_ro_paths()` and passes them to
+  `ShimSpawner::with_extra_ro_paths()`, which grants deduplicated read-only
+  `PathAccess` entries in the shim sandbox without widening cold-boot boxes.
 
 ## References
 

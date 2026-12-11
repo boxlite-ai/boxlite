@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { billingAdmission } from '../box/services/billing-admission'
 import { EventEmitter } from 'node:events'
 import { ForbiddenException, HttpStatus, Logger, NotFoundException, RequestMethod } from '@nestjs/common'
 import { HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants'
@@ -31,8 +32,10 @@ function makeHarness() {
   const proxyHandler = jest.fn()
   jest.mocked(createProxyMiddleware).mockReturnValue(proxyHandler as never)
   const boxService = {
+    findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
     findOneByIdOrName: jest.fn().mockResolvedValue({
       id: 'box-uuid',
+      organizationId: 'org-1',
       runnerId: 'runner-1',
       autoResume: true,
       state: 'started',
@@ -45,20 +48,102 @@ function makeHarness() {
     findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
   }
   const autoResume = { ensureReady: jest.fn().mockResolvedValue(undefined) }
+  const organizationService = { assertOrganizationIsNotSuspended: jest.fn() }
   const tunnelService = {
     prepare: jest.fn().mockResolvedValue({ isPublic: true, token: null }),
     revoke: jest.fn().mockResolvedValue(undefined),
   }
+  const proxyAgents = { forTarget: jest.fn(() => ({})), forTransfer: jest.fn(() => ({})) }
   const controller = new BoxliteProxyController(
     boxService as never,
     runnerService as never,
     autoResume as never,
     tunnelService as never,
+    proxyAgents as never,
+    organizationService as never,
   )
-  return { controller, boxService, autoResume, tunnelService, proxyHandler }
+  return {
+    controller,
+    boxService,
+    runnerService,
+    autoResume,
+    organizationService,
+    tunnelService,
+    proxyHandler,
+    proxyAgents,
+  }
 }
 
 describe('BoxliteProxyController', () => {
+  afterEach(() => billingAdmission.replace([]))
+
+  it.each(['started', 'stopped'])('declines guest work on a %s Box before activity or dispatch', async (state) => {
+    const { controller, boxService, autoResume, proxyHandler } = makeHarness()
+    billingAdmission.replace(['org-1'])
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box',
+      organizationId: 'org-1',
+      runnerId: 'runner',
+      state,
+      autoResume: true,
+    })
+    const response = new EventEmitter()
+    await expect(
+      controller.proxyExec(activeAuth as never, 'box', { method: 'POST' } as never, response as never, jest.fn()),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      },
+    })
+    expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+    expect(autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
+  it('refuses a file request whose readiness may have started the Box as not retryable', async () => {
+    const { controller, autoResume, proxyHandler } = makeHarness()
+    autoResume.ensureReady.mockImplementationOnce(async () => billingAdmission.replace(['org-1']))
+
+    const request = { method: 'GET', url: '/files' }
+    const error = await controller
+      .proxyFiles(activeAuth as never, 'box', request as never, {} as never, jest.fn())
+      .catch((error: unknown) => error)
+    expect(error).toMatchObject({ response: { code: 'insufficient_balance' } })
+    expect(hasNoEffect(error)).toBe(false)
+    expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
+  it.each(['started', 'stopped'])('signals a %s execution only if it can proceed without a wake', async (state) => {
+    const { controller, boxService, autoResume, proxyHandler } = makeHarness()
+    billingAdmission.replace(['org-1'])
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box',
+      runnerId: 'runner',
+      organizationId: 'org-1',
+      state,
+      desiredState: state,
+      autoResume: true,
+    })
+    const signal = controller.proxyExecSignal(
+      activeAuth as never,
+      'box',
+      'exec',
+      {} as never,
+      new EventEmitter() as never,
+      jest.fn(),
+    )
+    if (state === 'started') {
+      await signal
+      expect(proxyHandler).toHaveBeenCalledTimes(1)
+    } else {
+      await expect(signal).rejects.toMatchObject({ response: { code: 'insufficient_balance' } })
+      expect(proxyHandler).not.toHaveBeenCalled()
+    }
+    expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+    expect(autoResume.ensureReady).not.toHaveBeenCalled()
+  })
+
   it('refuses stopped exec when auto-resume is disabled', async () => {
     const { controller, boxService, autoResume, proxyHandler } = makeHarness()
     boxService.findOneByIdOrName.mockResolvedValue({
@@ -81,6 +166,35 @@ describe('BoxliteProxyController', () => {
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
     expect(proxyHandler).not.toHaveBeenCalled()
   })
+
+  it.each(['pending', 'rejected'])(
+    'refuses %s commercial admission before proxy side effects',
+    async (creationAdmission) => {
+      const { controller, boxService, autoResume, proxyHandler, tunnelService } = makeHarness()
+      boxService.findOneByIdOrName.mockResolvedValue({
+        id: 'box-uuid',
+        runnerId: 'runner-1',
+        autoResume: true,
+        state: 'started',
+        inboundEnabled: true,
+        creationAdmission,
+      } as never)
+
+      const refusal = await controller
+        .proxyExec(activeAuth as never, 'box-uuid', { method: 'POST' } as never, new EventEmitter() as never, jest.fn())
+        .catch((error: Error) => error)
+      expect(refusal).toMatchObject({ status: 409 })
+      // Keyed exec retries after admission; a pre-dispatch refusal is no effect.
+      expect(hasNoEffect(refusal)).toBe(true)
+      expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+      expect(autoResume.ensureReady).not.toHaveBeenCalled()
+      expect(proxyHandler).not.toHaveBeenCalled()
+      await expect(
+        controller.proxyNetworkTunnel(activeAuth as never, 'box-uuid', 3000, Context.user(), {}),
+      ).rejects.toMatchObject({ status: 409 })
+      expect(tunnelService.prepare).not.toHaveBeenCalled()
+    },
+  )
 
   it('passes the private choice and returns only the URI and access descriptor', async () => {
     const { controller, tunnelService } = makeHarness()
@@ -153,6 +267,85 @@ describe('BoxliteProxyController', () => {
     expect(proxyHandler).toHaveBeenCalledWith(req, res, next)
   })
 
+  it('uses a started exec snapshot without the full Box lookup', async () => {
+    const proxyHandler = jest.fn()
+    jest.mocked(createProxyMiddleware).mockReturnValue(proxyHandler as never)
+    const { controller, boxService, autoResume, organizationService } = makeHarness()
+    boxService.findStartedExecAdmissionById.mockResolvedValue({
+      id: 'snapshot-box',
+      organizationId: 'org-1',
+      name: 'my-box',
+      runnerId: 'runner-1',
+      state: 'started',
+      desiredState: 'started',
+      pending: false,
+      autoResume: true,
+      autoStop: 0,
+      updatedAt: Date.now(),
+    })
+    const req = { url: '/api/v1/boxes/snapshot-box/exec', method: 'POST', params: {} }
+    const res = new EventEmitter()
+
+    await controller.proxyExec(activeAuth as never, 'snapshot-box', req as never, res as never, jest.fn())
+
+    expect(boxService.findStartedExecAdmissionById).toHaveBeenCalledWith('snapshot-box', 'org-1')
+    expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()
+    // A validated snapshot has nothing to start or wait for: skip the state
+    // change lock and the fresh re-read, keep only the suspended gate.
+    expect(autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(organizationService.assertOrganizationIsNotSuspended).toHaveBeenCalledWith(activeAuth.organization)
+    const proxyOptions = jest.mocked(createProxyMiddleware).mock.calls[0][0]
+    const pathRewrite = proxyOptions.pathRewrite as (path: string, req: unknown) => string
+    expect(pathRewrite('/ignored', req)).toBe('/v1/boxes/snapshot-box/exec')
+  })
+
+  it('still gates a snapshot-hit exec on a suspended organization', async () => {
+    const { controller, boxService, organizationService, proxyHandler } = makeHarness()
+    organizationService.assertOrganizationIsNotSuspended.mockImplementation(() => {
+      throw new ForbiddenException('Organization is suspended')
+    })
+    boxService.findStartedExecAdmissionById.mockResolvedValue({
+      id: 'snapshot-box',
+      organizationId: 'org-1',
+      name: 'my-box',
+      runnerId: 'runner-1',
+      state: 'started',
+      desiredState: 'started',
+      pending: false,
+      autoResume: true,
+      autoStop: 0,
+      updatedAt: Date.now(),
+    })
+
+    await expect(
+      controller.proxyExec(
+        activeAuth as never,
+        'snapshot-box',
+        { method: 'POST' } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      ),
+    ).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN })
+
+    expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
+  it('keeps the auto-resume path for a snapshot miss even on an autoResume box', async () => {
+    const { controller, boxService, autoResume } = makeHarness()
+    boxService.findStartedExecAdmissionById.mockResolvedValue(null)
+
+    await controller.proxyExec(
+      activeAuth as never,
+      'public-box',
+      { method: 'POST' } as never,
+      new EventEmitter() as never,
+      jest.fn(),
+    )
+
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('public-box', 'org-1')
+    expect(autoResume.ensureReady).toHaveBeenCalled()
+  })
+
   it('marks an admission refusal before auto-resume and dispatch as no-effect', async () => {
     const { controller, boxService, autoResume, proxyHandler } = makeHarness()
     boxService.findOneByIdOrName.mockResolvedValue({
@@ -202,6 +395,15 @@ describe('BoxliteProxyController', () => {
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
+  it('routes file transfers through their own pool and keeps exec on the management pool', async () => {
+    const { controller, proxyAgents } = makeHarness()
+    await controller.proxyFiles(activeAuth as never, 'public-box', { url: '/files' } as never, {} as never, jest.fn())
+    await controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn())
+
+    expect(proxyAgents.forTransfer).toHaveBeenCalledTimes(1)
+    expect(proxyAgents.forTarget).toHaveBeenCalledTimes(1)
+  })
+
   it.each([false, true])('isolates file and exec timeouts (file routed first: %s)', async (fileFirst) => {
     const { controller } = makeHarness()
     const file = { url: '/files' }
@@ -223,7 +425,7 @@ describe('BoxliteProxyController', () => {
       await router(request as never, undefined, options)
     }
     expect(fileOptions.proxyTimeout).toBe(0)
-    expect(execOptions.proxyTimeout).toBe(300000)
+    expect(execOptions.proxyTimeout).toBe(360000)
   })
 
   it('returns the public endpoint for JSON tunnel requests', async () => {
@@ -459,6 +661,23 @@ describe('BoxliteProxyController', () => {
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
+  /**
+   * The runner lookup is started alongside the resume but must never hold a
+   * resume failure hostage: a lookup that never settles (a hung lane behind a
+   * stalled runner store) would otherwise keep a request alive past its
+   * timeout, since allSettled waits for both.
+   */
+  it('settles on the resume failure without waiting for a runner lookup that never answers', async () => {
+    const { controller, runnerService, autoResume, proxyHandler } = makeHarness()
+    autoResume.ensureReady.mockRejectedValue(new ForbiddenException('Organization is suspended'))
+    runnerService.findOne.mockReturnValue(new Promise(() => undefined))
+
+    await expect(
+      controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn()),
+    ).rejects.toThrow(ForbiddenException)
+    expect(proxyHandler).not.toHaveBeenCalled()
+  })
+
   it('refreshes activity for the whole lifetime of a file transfer', async () => {
     jest.useFakeTimers()
     const { controller, boxService } = makeHarness()
@@ -485,6 +704,7 @@ describe('BoxliteProxyController', () => {
     const { controller, boxService } = makeHarness()
     boxService.findOneByIdOrName.mockResolvedValue({
       id: 'box-uuid',
+      organizationId: 'org-1',
       runnerId: 'runner-1',
       autoResume: true,
       autoStop: 1,
@@ -497,6 +717,13 @@ describe('BoxliteProxyController', () => {
     // autoStop=1 → the heartbeat must fire within the window, not at its end.
     jest.advanceTimersByTime(500)
     expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+
+    billingAdmission.replace(['org-1'])
+    jest.advanceTimersByTime(1_000)
+    expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+    billingAdmission.replace([])
+    jest.advanceTimersByTime(500)
+    expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(3)
 
     res.emit('close')
   })
@@ -519,6 +746,84 @@ describe('BoxliteProxyController', () => {
     jest.advanceTimersByTime(900_000)
     expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
   })
+
+  it.each([['filestore'], null, undefined])(
+    'rejects sync exec when runner capabilities are %j',
+    async (capabilities) => {
+      const { controller, runnerService, proxyHandler } = makeHarness()
+      runnerService.findOne.mockResolvedValue({
+        apiUrl: 'http://runner.local',
+        apiKey: 'runner-key',
+        capabilities,
+      })
+
+      await expect(
+        controller.proxyExec(
+          activeAuth as never,
+          'mybox',
+          { method: 'POST', body: { sync: true } } as never,
+          new EventEmitter() as never,
+          jest.fn(),
+        ),
+      ).rejects.toMatchObject({ status: 400, response: expect.objectContaining({ code: 'unsupported' }) })
+      expect(proxyHandler).not.toHaveBeenCalled()
+    },
+  )
+
+  it('starts the Runner lookup while auto-resume is still pending', async () => {
+    const { controller, runnerService, autoResume, proxyHandler } = makeHarness()
+    let finishResume!: () => void
+    let announceRunner!: () => void
+    const runnerStarted = new Promise<void>((resolve) => (announceRunner = resolve))
+    autoResume.ensureReady.mockReturnValue(new Promise<void>((resolve) => (finishResume = resolve)))
+    runnerService.findOne.mockImplementation(async () => {
+      announceRunner()
+      return { apiUrl: 'http://runner.local', apiKey: 'runner-key' }
+    })
+    const req = { method: 'POST', body: {} }
+    const res = new EventEmitter()
+
+    const pending = controller.proxyExec(activeAuth as never, 'public-box', req as never, res as never, jest.fn())
+    await runnerStarted
+    expect(proxyHandler).not.toHaveBeenCalled()
+    finishResume()
+    await pending
+  })
+
+  it('forwards sync exec when runner advertises sync-exec capability', async () => {
+    const { controller, runnerService, proxyHandler } = makeHarness()
+    runnerService.findOne.mockResolvedValue({
+      apiUrl: 'http://runner.local',
+      apiKey: 'runner-key',
+      capabilities: ['filestore', 'sync-exec'],
+    })
+    const req = { url: '/api/v1/boxes/public-box/exec', method: 'POST', body: { sync: true } }
+    const res = new EventEmitter()
+    const next = jest.fn()
+
+    await controller.proxyExec(activeAuth as never, 'public-box', req as never, res as never, next)
+
+    expect(proxyHandler).toHaveBeenCalledWith(req, res, next)
+    expect(runnerService.findOne).toHaveBeenCalledTimes(1)
+  })
+  it.each([undefined, {}, { sync: false }])(
+    'forwards async exec (%j) even when runner lacks sync-exec capability',
+    async (body) => {
+      const { controller, runnerService, proxyHandler } = makeHarness()
+      runnerService.findOne.mockResolvedValue({
+        apiUrl: 'http://runner.local',
+        apiKey: 'runner-key',
+        capabilities: ['filestore'],
+      })
+      const req = { url: '/api/v1/boxes/public-box/exec', method: 'POST', body }
+      const res = new EventEmitter()
+      const next = jest.fn()
+
+      await controller.proxyExec(activeAuth as never, 'public-box', req as never, res as never, next)
+
+      expect(proxyHandler).toHaveBeenCalledWith(req, res, next)
+    },
+  )
 })
 
 describe('BoxliteProxyController business events', () => {
@@ -596,6 +901,18 @@ describe('BoxliteProxyController business events', () => {
     res.emit('finish')
 
     expect(events[1]).toEqual(['box.exec exception', expect.objectContaining({ 'exception.type': 'http_502' })])
+  })
+
+  it('records a sync exec timeout (408) as an exception', async () => {
+    const { controller } = harness()
+    const res = response()
+
+    await controller.proxyExec(activeAuth as never, 'public-box', request('POST', '/exec'), res as never, jest.fn())
+    res.statusCode = 408
+    res.emit('finish')
+
+    expect(events.map(([message]) => message)).toEqual(['box.exec requested', 'box.exec exception'])
+    expect(events[1][1]).toEqual(expect.objectContaining({ 'exception.type': 'http_408' }))
   })
 
   it.each(

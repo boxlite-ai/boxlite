@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { load } from 'js-yaml'
 import { linuxClients } from './release-candidate.mjs'
-import { approveFailedTests } from './release-e2e-override.mjs'
+import { approveFailedTests, reviewHistory, subject } from './release-e2e-override.mjs'
 
 const workflow = name => load(readFileSync(new URL('../../../.github/workflows/' + name + '.yml', import.meta.url), 'utf8'))
 const e2e = workflow('e2e-cloud')
@@ -75,21 +75,90 @@ test('the review authorizes only the candidate, run and immutable failure artifa
   writeFileSync(join(cwd, 'release-candidate.json'), JSON.stringify(pins))
   writeFileSync(join(cwd, 'tested-clients.json'), JSON.stringify(clients))
   const env = { ...process.env, TAG: tag, SHA: sha, CANDIDATE: '12', DIGEST: digest, PINS: JSON.stringify(pins),
-    EVIDENCE_ID: '55', GITHUB_RUN_ID: '83', DEPLOYMENT_ATTEMPT: '2' }
+    EVIDENCE_ID: '55', GITHUB_RUN_ID: '83', DEPLOYMENT_ATTEMPT: '1', E2E_ATTEMPT: '2' }
   const writer = e2e.jobs.e2e.steps.find(step => step.name === 'Record the deployed pins and tested client hashes')
   execFileSync('bash', ['-eu', '-c', writer.run], { cwd, env: { ...env, GITHUB_RUN_ATTEMPT: '2', RELEASE_TAG: tag, RELEASE_ASSET_DIR: cwd, DECISION: 'failed' } })
   const evidence = JSON.parse(readFileSync(join(cwd, 'acceptance.json'), 'utf8'))
-  const review = { state: 'approved', user: { login: 'reviewer' }, environments: [{ name: 'release-e2e-override' }], comment: 'waive 55 incident #123' }
-  const receipt = approveFailedTests(evidence, [review], env)
-  assert.deepEqual(receipt, { ...evidence, status: 'waived', approval: { reviewer: 'reviewer', reason: 'incident #123', evidence_id: '55' } })
-  for (const change of [{ run: 84 }, { attempt: 1 }, { candidate: 13 }, { digest: 'sha256:' + 'c'.repeat(64) }, { tag: 'v1.2.4' }, { sha: 'b'.repeat(40) },
-    { images: {} }, { runner: {} }, { clients: {} }, { status: 'passed' }]) {
-    assert.throws(() => approveFailedTests({ ...evidence, ...change }, [review], env), undefined, JSON.stringify(change))
+  env.GITHUB_RUN_ATTEMPT = '2'
+  const reviewer = { id: 'U1', login: 'reviewer' }
+  const review = { id: 'B', state: 'APPROVED', user: reviewer, comment: ' incident #123 ' }
+  const prior = { ...review, id: 'A' }
+  const reviewers = [{ type: 'User', reviewer: { node_id: 'U1' } }]
+  const approve = (data, reviews, binding, current = env) =>
+    approveFailedTests(data, { environment: 'E', reviewers, reviews }, current, binding)
+  const first = { ...env, E2E_ATTEMPT: '1', GITHUB_RUN_ATTEMPT: '1', EVIDENCE_ID: '54' }
+  const one = { environment: 'E', subject: subject(first), reviewIds: [] }
+  assert.equal(approve({ ...evidence, attempt: 1 }, [prior], one, first).approval.review_id, 'A')
+  const two = { environment: 'E', subject: subject(env), reviewIds: ['A'] }
+  assert.throws(() => approve(evidence, [prior], two), /exactly one/)
+  assert.throws(() => approve(evidence, [prior, review], one), /another request/)
+  assert.throws(() => subject({ ...env, GITHUB_RUN_ATTEMPT: '3' }), /current attempt/)
+  assert.deepEqual(approve(evidence, [prior, review], two), { ...evidence, status: 'waived', approval: {
+    reviewer: 'reviewer', reason: 'incident #123', evidence_id: '55', review_id: 'B',
+  } })
+  for (const change of [{ run: 84 }, { attempt: 1 }, { candidate: 13 }, { digest: 'sha256:' + 'c'.repeat(64) },
+    { tag: 'v1.2.4' }, { sha: 'b'.repeat(40) }, { images: {} }, { runner: {} }, { clients: {} }, { status: 'passed' }])
+    assert.throws(() => approve({ ...evidence, ...change }, [prior, review], two))
+  for (const change of [{ state: 'REJECTED' }, { user: {} }, { user: { id: 'U2', login: 'other' } }, { comment: ' \t ' }])
+    assert.throws(() => approve(evidence, [prior, { ...review, ...change }], two))
+  assert.throws(() => approve(evidence, [review], two), /Incomplete prior/)
+  assert.throws(() => approve(evidence, [prior, review, { ...review, id: 'C' }], two), /exactly one/)
+
+  const save = (name, json) => writeFileSync(join(cwd, name), JSON.stringify(json))
+  const waiver = { id: 'E', name: 'release-e2e-override' }
+  const page = nodes => ({ nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false } })
+  const history = reviews => save('history.json', { data: { node: { runAttempt: 2, deploymentReviews:
+    page(reviews.map(item => ({ ...item, environments: page([waiver]) }))) } } })
+  save('run.json', { id: 83, run_attempt: 2, node_id: 'run' })
+  save('environment.json', { name: waiver.name, node_id: waiver.id, protection_rules: [{ type: 'required_reviewers', reviewers }] })
+  writeFileSync(join(cwd, 'gh'), `#!/bin/sh
+case "$2" in
+  repos/example/repo/actions/runs/83) cat run.json ;;
+  repos/example/repo/environments/release-e2e-override) cat environment.json ;;
+  graphql) cat history.json ;;
+  *) exit 42 ;;
+esac
+`, { mode: 0o755 })
+  const cliEnv = { ...env, GITHUB_REPOSITORY: 'example/repo', GITHUB_OUTPUT: join(cwd, 'out'), PATH: cwd + ':' + env.PATH }
+  const cli = fileURLToPath(new URL('./release-e2e-override.mjs', import.meta.url))
+  history([prior])
+  execFileSync(process.execPath, [cli, 'request'], { cwd, env: cliEnv })
+  const binding = readFileSync(cliEnv.GITHUB_OUTPUT, 'utf8').trim().slice('binding='.length)
+  assert.deepEqual(JSON.parse(binding), two)
+  mkdirSync(join(cwd, 'e2e-evidence'))
+  save('e2e-evidence/acceptance.json', evidence)
+  const approveCli = () => spawnSync(process.execPath, [cli], { cwd, encoding: 'utf8', env: { ...cliEnv, WAIVER_REQUEST: binding } })
+  assert.match(approveCli().stderr, /Expected exactly one new waiver review/)
+  history([prior, review])
+  const decision = approveCli()
+  assert.equal(decision.status, 0, decision.stderr)
+  assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'acceptance.json'), 'utf8')), approve(evidence, [prior, review], two))
+
+})
+
+test('review history paginates both connections and refuses partial or denied reads', async () => {
+  const env = { GITHUB_REPOSITORY: 'example/repo', GITHUB_RUN_ID: '83', GITHUB_RUN_ATTEMPT: '2' }
+  const waiver = { id: 'E', name: 'release-e2e-override' }
+  const other = { id: 'D', name: 'dev' }
+  const page = (nodes, totalCount, endCursor) => ({ nodes, totalCount, pageInfo: { hasNextPage: !!endCursor, endCursor } })
+  const calls = []
+  async function request(path, ...args) {
+    if (path.endsWith('/83')) return { id: 83, run_attempt: 2, node_id: 'run' }
+    if (path.endsWith('/release-e2e-override')) return { node_id: 'E', name: waiver.name,
+      protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User' }] }] }
+    const id = args.find(arg => arg.startsWith('id='))
+    const cursor = args.find(arg => arg.startsWith('after='))
+    calls.push([id, cursor])
+    const node = id === 'id=A' ? { environments: page([waiver], 2) } : { runAttempt: 2,
+      deploymentReviews: cursor ? page([{ id: 'B', environments: page([other], 1) }], 2)
+        : page([{ id: 'A', environments: page([other], 2, 'next-env') }], 2, 'next-review') }
+    return { data: { node } }
   }
-  for (const change of [{ state: 'rejected' }, { user: {} }, { comment: 'waive 55  ' }, { comment: 'waive 56 different failure' }, { environments: [{ name: 'prod' }] }]) {
-    assert.throws(() => approveFailedTests(evidence, [{ ...review, ...change }], env), /Approve release-e2e-override/)
-  }
-  assert.throws(() => approveFailedTests(evidence, [], env))
+  const history = await reviewHistory(env, request)
+  assert.deepEqual(history.reviews.map(r => r.id), ['A'])
+  assert.deepEqual(calls, [['id=run', undefined], ['id=run', 'after=next-review'], ['id=A', 'after=next-env']])
+  for (const response of [{ errors: [{ message: 'forbidden' }] }, { data: { node: { runAttempt: 2, deploymentReviews: page([], 1) } } }])
+    await assert.rejects(reviewHistory(env, (...args) => args[0] === 'graphql' ? response : request(...args)))
 })
 
 test('only release test steps tolerate failure and the protected review gates both downstream paths', () => {
@@ -101,26 +170,29 @@ test('only release test steps tolerate failure and the protected review gates bo
   assert.deepEqual(e2e.jobs.e2e.steps.filter(step => String(step['continue-on-error']).includes('allow_e2e_override')).map(step => step.id), ['identity', 'catalog', 'suite'])
   const jobs = release.jobs
   assert.equal(jobs['e2e-override'].environment, 'release-e2e-override')
-  assert.deepEqual(jobs['e2e-override'].permissions, { contents: 'read', actions: 'read' })
+  assert.deepEqual(jobs['e2e-override'].permissions, { contents: 'read', actions: 'read', deployments: 'read' })
   assert.equal(jobs['e2e-override'].steps.find(step => step.uses?.startsWith('actions/download-artifact')).with['artifact-ids'], '${{ needs.dev.outputs.failure_evidence_id }}')
   const needs = {
-    resolve: { outputs: { mode: 'release' } }, dev: { result: 'success', outputs: { e2e_result: 'failure', failure_evidence_id: '55', deployment_attempt: '2', accepted_attempt: '' } },
+    resolve: { outputs: { mode: 'release' } }, dev: { result: 'success', outputs: { e2e_result: 'failure', failure_evidence_id: '55', deployment_attempt: '1', e2e_attempt: '2', accepted_attempt: '' } },
     'request-e2e-override': { result: 'success' }, 'e2e-override': { result: 'skipped', outputs: { attempt: '' } },
     distribution: { result: 'success' }, 'build-go': { result: 'success' }, 'build-go-other': { result: 'success' }, 'accepted-candidate': { result: 'skipped' },
   }
   function selected(id, cancelled = false) {
     const condition = jobs[id].if.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")
-    return Boolean(new Function('needs', 'github', 'cancelled', 'return (' + condition + ')')(needs, { ref: 'refs/heads/main' }, () => cancelled))
+    return Boolean(new Function('needs', 'github', 'cancelled', 'return (' + condition + ')')(needs, { ref: 'refs/heads/main', run_attempt: '2' }, () => cancelled))
   }
   function downstream() { return ['prod', 'attach'].map(id => selected(id)) }
   assert.equal(selected('request-e2e-override'), true)
   assert.equal(selected('request-e2e-override', true), false)
-  for (const key of ['failure_evidence_id', 'deployment_attempt']) {
+  for (const key of ['failure_evidence_id', 'e2e_attempt']) {
     const value = needs.dev.outputs[key]
     needs.dev.outputs[key] = ''
     assert.equal(selected('request-e2e-override'), false)
     needs.dev.outputs[key] = value
   }
+  needs.dev.outputs.e2e_attempt = '1'
+  assert.equal(selected('request-e2e-override'), false)
+  needs.dev.outputs.e2e_attempt = '2'
   needs.resolve.outputs.mode = 'component'
   assert.equal(selected('request-e2e-override'), false)
   needs.resolve.outputs.mode = 'release'

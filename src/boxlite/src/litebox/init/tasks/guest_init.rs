@@ -1,22 +1,26 @@
 //! Task: Guest initialization.
 //!
-//! Sends init configuration to the guest and *creates* the container. Running
-//! its init is a separate, host-driven step (`Container.Start`), so a client can
-//! attach to the created-but-not-started session first and miss none of its
-//! output. Builds guest volumes from the volume manager, uses rootfs config from
-//! the vmm_config stage.
+//! Configures the guest and creates its container. For boots that do not
+//! need attach-before-start, Bootstrap also releases the container's init.
 
 use super::{InitCtx, log_task_error, task_start};
 use crate::net::constants::{GATEWAY_IP, GUEST_CIDR, GUEST_INTERFACE};
 use crate::pipeline::PipelineTask;
 use crate::portal::GuestSession;
+use crate::portal::interfaces::guest::GuestInterface;
 use crate::portal::interfaces::{ContainerInitConfig, GuestInitConfig, NetworkInitConfig};
 use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::runtime::cpu_count::{CPU_PERIOD_US, CpuCount};
 use crate::runtime::options::BoxOptions;
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
-use boxlite_shared::{ContainerDevice, ContainerResources};
+use boxlite_shared::{
+    ContainerDevice, ContainerInitRequest, ContainerResources, GuestBootstrapRequest,
+    GuestInitRequest,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio_util::sync::CancellationToken;
 
 /// Oldest guest release that honors `advanced.capabilities` on
 /// `Container.Init`. An earlier guest drops the field and starts the container
@@ -38,7 +42,21 @@ const MIN_PRIVILEGED_CONTAINER_GUEST_VERSION: crate::portal::interfaces::guest::
 /// with no `/dev/kvm` while the caller believes nesting was granted.
 const MIN_DEVICE_GUEST_VERSION: crate::portal::interfaces::guest::GuestVersion = (0, 9, 8);
 
-pub struct GuestInitTask;
+/// Oldest guest release that understands `BindMount.create_missing`. Without
+/// this gate, a guest that only knows the earlier safe-subpath feature would
+/// ignore the field and turn a read-write cloud mount into fail-on-missing.
+const MIN_VOLUME_MOUNT_OPTIONS_GUEST_VERSION: crate::portal::interfaces::guest::GuestVersion =
+    (0, 15, 0);
+
+/// Bootstrap may start init, so fields introduced after its first release
+/// must be version-checked before sending the request.
+const FIRST_BOOTSTRAP_GUEST_VERSION: crate::portal::interfaces::guest::GuestVersion = (0, 15, 0);
+
+pub struct GuestInitTask {
+    pub auto_start: bool,
+    pub started: Arc<AtomicBool>,
+    pub shutdown_token: CancellationToken,
+}
 
 struct GuestBootstrapConfig {
     guest: GuestInitConfig,
@@ -51,91 +69,51 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (guest_session, volume_mgr, rootfs_init, container_mounts, bootstrap) = {
-            let mut ctx = ctx.lock().await;
+        let (guest_session, container_id, detach) = {
+            let ctx = ctx.lock().await;
             let guest_session = ctx
                 .guest_session
-                .take()
-                .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
-            let image = ctx
-                .container_image_config
                 .clone()
-                .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
-            let volume_mgr = ctx
-                .volume_mgr
-                .take()
-                .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
-            let rootfs_init = ctx
-                .rootfs_init
-                .take()
-                .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
-            let container_mounts = ctx
-                .container_mounts
-                .take()
-                .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
-
-            let network = match &ctx.config.options.network {
-                crate::runtime::options::NetworkSpec::Enabled { .. } => Some(NetworkInitConfig {
-                    interface: GUEST_INTERFACE.to_string(),
-                    ip: Some(GUEST_CIDR.to_string()),
-                    gateway: Some(GATEWAY_IP.to_string()),
-                }),
-                crate::runtime::options::NetworkSpec::Disabled => None,
-            };
-            let advanced = ctx.config.options.advanced.resolve_container_security()?;
-            let bootstrap = GuestBootstrapConfig {
-                guest: GuestInitConfig {
-                    volumes: if ctx.config.engine_kind == crate::vmm::VmmKind::Native {
-                        volume_mgr
-                            .build_aggregate_mounts(
-                                boxlite_shared::constants::mount_tags::AGGREGATE,
-                            )?
-                            .guest_mounts
-                    } else {
-                        volume_mgr.build_guest_mounts()
-                    },
-                    network,
-                },
-                container: ContainerInitConfig {
-                    container_id: ctx.config.container.id.as_str().to_owned(),
-                    image,
-                    rootfs: rootfs_init.clone(),
-                    mounts: container_mounts.clone(),
-                    ca_certs: ctx.ca_cert_pem.iter().cloned().collect(),
-                    tty: ctx.config.options.tty,
-                    devices: if ctx.config.options.advanced.nested_virtualization {
-                        vec![kvm_device()]
-                    } else {
-                        Vec::new()
-                    },
-                    resources: container_resources(&ctx.config.options)?,
-                    advanced: advanced.into(),
-                },
-            };
-
+                .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
             (
                 guest_session,
-                volume_mgr,
-                rootfs_init,
-                container_mounts,
-                bootstrap,
+                ctx.config.container.id.as_str().to_owned(),
+                ctx.config.options.detach,
             )
         };
 
-        let records = run_guest_init(guest_session.clone(), bootstrap)
-            .await
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        if self.auto_start && self.shutdown_token.is_cancelled() {
+            let err = BoxliteError::Stopped(format!(
+                "Container bootstrap cancelled for container {container_id}"
+            ));
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
 
-        let mut ctx = ctx.lock().await;
-        if !records {
+        // The ready socket has already fired, but the guest may still be
+        // preparing to serve. Start the lazy channel handshake while assembling
+        // the request; do not issue a guest RPC until both are complete.
+        let (guest_interface, bootstrap) =
+            tokio::try_join!(biased; guest_session.guest(), prepare_bootstrap(&ctx))
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+
+        let outcome = run_guest_init_with_interface(
+            guest_session,
+            guest_interface,
+            bootstrap,
+            self.auto_start,
+            detach,
+            &self.shutdown_token,
+        )
+        .await
+        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        self.started.store(outcome.started, Ordering::Relaxed);
+
+        if !outcome.records_boot_mounts {
             // The guest got plain binds, so no directory of this run has an
             // identity an online removal could select.
-            ctx.confirmed.clear();
+            ctx.lock().await.confirmed.clear();
         }
-        ctx.guest_session = Some(guest_session);
-        ctx.volume_mgr = Some(volume_mgr);
-        ctx.rootfs_init = Some(rootfs_init);
-        ctx.container_mounts = Some(container_mounts);
 
         Ok(())
     }
@@ -143,6 +121,63 @@ impl PipelineTask<InitCtx> for GuestInitTask {
     fn name(&self) -> &str {
         "guest_init"
     }
+}
+
+async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig> {
+    let ctx = ctx.lock().await;
+    let image = ctx
+        .container_image_config
+        .clone()
+        .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
+    let volume_mgr = ctx
+        .volume_mgr
+        .as_ref()
+        .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
+    let rootfs = ctx
+        .rootfs_init
+        .clone()
+        .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
+    let mounts = ctx
+        .container_mounts
+        .clone()
+        .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
+
+    let network = match &ctx.config.options.network {
+        crate::runtime::options::NetworkSpec::Enabled { .. } => Some(NetworkInitConfig {
+            interface: GUEST_INTERFACE.to_string(),
+            ip: Some(GUEST_CIDR.to_string()),
+            gateway: Some(GATEWAY_IP.to_string()),
+        }),
+        crate::runtime::options::NetworkSpec::Disabled => None,
+    };
+    let advanced = ctx.config.options.advanced.resolve_container_security()?;
+    Ok(GuestBootstrapConfig {
+        guest: GuestInitConfig {
+            volumes: if ctx.config.engine_kind == crate::vmm::VmmKind::Native {
+                volume_mgr
+                    .build_aggregate_mounts(boxlite_shared::constants::mount_tags::AGGREGATE)?
+                    .guest_mounts
+            } else {
+                volume_mgr.build_guest_mounts()
+            },
+            network,
+        },
+        container: ContainerInitConfig {
+            container_id: ctx.config.container.id.as_str().to_owned(),
+            image,
+            rootfs,
+            mounts,
+            ca_certs: ctx.ca_cert_pem.iter().cloned().collect(),
+            tty: ctx.config.options.tty,
+            devices: if ctx.config.options.advanced.nested_virtualization {
+                vec![kvm_device()]
+            } else {
+                Vec::new()
+            },
+            resources: container_resources(&ctx.config.options)?,
+            advanced: advanced.into(),
+        },
+    })
 }
 
 fn requires_safe_volume_sub_path(mounts: &[crate::volumes::ContainerMount]) -> bool {
@@ -154,61 +189,104 @@ fn requires_safe_volume_sub_path(mounts: &[crate::volumes::ContainerMount]) -> b
     })
 }
 
-/// Deliver each declared directory as the plain bind it was created as: the
-/// guest cannot record it, so an online removal cannot select it.
+/// Deliver each declared mount as the plain bind it was created as: the guest
+/// cannot record it, so an online removal cannot select it.
 fn unrecord(mounts: &mut [crate::volumes::ContainerMount]) {
     for mount in mounts {
-        if matches!(
-            mount.payload,
-            crate::volumes::ContainerMountPayload::RecordedDirectory { .. }
-        ) {
-            mount.payload = crate::volumes::ContainerMountPayload::WholeDirectory;
-        }
+        mount.record = None;
     }
 }
 
-/// Initialize the guest and create the container (init is *not* run here).
-/// Returns whether the guest records the mounts of declared directories.
-async fn run_guest_init(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuestInitOutcome {
+    /// Whether Bootstrap also started the container.
+    started: bool,
+    /// Whether the guest records the mounts of declared directories.
+    records_boot_mounts: bool,
+}
+
+/// Initialize the guest and create the container.
+async fn run_guest_init_with_interface(
     guest_session: GuestSession,
-    mut bootstrap: GuestBootstrapConfig,
-) -> BoxliteResult<bool> {
-    // Step 1: Guest Init (volumes + network)
-    tracing::info!("Sending guest initialization request");
-    let mut guest_interface = guest_session.guest().await?;
-    if !bootstrap.container.advanced.capabilities.is_empty() {
-        guest_interface
-            .require_min_version(MIN_CAPABILITY_GUEST_VERSION)
-            .await?;
-    }
-    // An older guest's Container.Init doesn't understand
-    // readonly_paths/mount.options at all and would silently keep its own
-    // hardened defaults, so privileged mode needs a version gate the same way
-    // capability overrides do. (No masked_paths here: it never varies with
-    // `privileged` — see advanced_options.rs — so it carries no version
-    // requirement of its own.)
-    if bootstrap.container.advanced.linux.readonly_paths.is_empty() {
-        guest_interface
-            .require_min_version(MIN_PRIVILEGED_CONTAINER_GUEST_VERSION)
-            .await?;
-    }
-    if !bootstrap.container.devices.is_empty() {
-        guest_interface
-            .require_min_version(MIN_DEVICE_GUEST_VERSION)
-            .await?;
-    }
-    if requires_safe_volume_sub_path(&bootstrap.container.mounts) {
-        guest_interface.require_safe_volume_sub_path().await?;
-    }
-    // The guest records the mounts of declared directories while it creates
-    // the container, which is what lets an online removal select them.
-    let recorded = |mount: &crate::volumes::ContainerMount| {
-        matches!(
-            mount.payload,
-            crate::volumes::ContainerMountPayload::RecordedDirectory { .. }
+    guest_interface: GuestInterface,
+    bootstrap: GuestBootstrapConfig,
+    auto_start: bool,
+    detach: bool,
+    shutdown_token: &CancellationToken,
+) -> BoxliteResult<GuestInitOutcome> {
+    let container_id = bootstrap.container.container_id.clone();
+    if auto_start {
+        if shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(format!(
+                "Container bootstrap cancelled for container {container_id}"
+            )));
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => Err(BoxliteError::Stopped(format!(
+                "Container bootstrap cancelled for container {container_id}"
+            ))),
+            result = run_guest_init_rpc(guest_session, guest_interface, bootstrap, auto_start, detach) => result,
+        }
+    } else {
+        run_guest_init_rpc(
+            guest_session,
+            guest_interface,
+            bootstrap,
+            auto_start,
+            detach,
         )
-    };
-    let records = if !bootstrap.container.mounts.iter().any(recorded) {
+        .await
+    }
+}
+
+async fn run_guest_init_rpc(
+    guest_session: GuestSession,
+    mut guest_interface: GuestInterface,
+    mut bootstrap: GuestBootstrapConfig,
+    auto_start: bool,
+    detach: bool,
+) -> BoxliteResult<GuestInitOutcome> {
+    let advanced = &bootstrap.container.advanced;
+    let minimum = [
+        (!advanced.capabilities.is_empty()).then_some(MIN_CAPABILITY_GUEST_VERSION),
+        // Older guests silently retain hardened defaults in privileged mode.
+        advanced
+            .linux
+            .readonly_paths
+            .is_empty()
+            .then_some(MIN_PRIVILEGED_CONTAINER_GUEST_VERSION),
+        (!bootstrap.container.devices.is_empty()).then_some(MIN_DEVICE_GUEST_VERSION),
+        bootstrap
+            .container
+            .mounts
+            .iter()
+            .any(|mount| {
+                matches!(
+                    mount.payload,
+                    crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+                        create_missing: true,
+                        ..
+                    }
+                )
+            })
+            .then_some(MIN_VOLUME_MOUNT_OPTIONS_GUEST_VERSION),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    if let Some(minimum) = minimum.filter(|&version| version > FIRST_BOOTSTRAP_GUEST_VERSION) {
+        guest_interface.require_min_version(minimum).await?;
+    }
+    let needs_safe_subpaths = requires_safe_volume_sub_path(&bootstrap.container.mounts);
+
+    // The guest records the mounts the box declares while it creates the
+    // container, which is what lets an online removal select them.
+    // Probe before Bootstrap so an unsupported runtime-added directory fails
+    // before initialization and creation-time mounts are downgraded to
+    // plain binds before encoding ContainerInitRequest.
+    let recorded = |mount: &crate::volumes::ContainerMount| mount.record.is_some();
+    let records_boot_mounts = if !bootstrap.container.mounts.iter().any(recorded) {
         true
     } else {
         match guest_interface.require_boot_mount_records().await {
@@ -219,13 +297,7 @@ async fn run_guest_init(
             Err(error) => {
                 // A directory added at runtime needs its record.
                 let added = |mount: &crate::volumes::ContainerMount| {
-                    matches!(
-                        mount.payload,
-                        crate::volumes::ContainerMountPayload::RecordedDirectory {
-                            added: true,
-                            ..
-                        }
-                    )
+                    mount.record.as_ref().is_some_and(|record| record.added)
                 };
                 if bootstrap.container.mounts.iter().any(added) {
                     return Err(error);
@@ -237,21 +309,48 @@ async fn run_guest_init(
             }
         }
     };
-    guest_interface.init(bootstrap.guest).await?;
-    tracing::info!("Guest initialized successfully");
 
-    // Step 2: create the container (rootfs + image config + user mounts). This
-    // does NOT run init — Container.Init only creates.
-    tracing::info!("Sending container configuration to guest");
+    let guest_init = GuestInitRequest::from(bootstrap.guest);
+    let container_init = ContainerInitRequest::from(bootstrap.container);
+    let container_id = container_init.container_id.clone();
+    let bootstrap_req = GuestBootstrapRequest {
+        guest_init: Some(guest_init.clone()),
+        container_init: Some(container_init.clone()),
+        auto_start,
+    };
+    let started = guest_interface.bootstrap(bootstrap_req).await?;
+
+    // Bootstrap supplies version and capabilities inline. On legacy guests,
+    // only the checks that apply to this request need Ping before either Init.
+    if let Some(minimum) = minimum.filter(|&version| version <= FIRST_BOOTSTRAP_GUEST_VERSION) {
+        guest_interface.require_min_version(minimum).await?;
+    }
+    if needs_safe_subpaths {
+        guest_interface.require_safe_volume_sub_path().await?;
+    }
+    if let Some(started) = started {
+        return Ok(GuestInitOutcome {
+            started,
+            records_boot_mounts,
+        });
+    }
+
+    guest_interface.init(guest_init).await?;
     let mut container_interface = guest_session.container().await?;
-    let returned_id = container_interface.init(bootstrap.container).await?;
-    tracing::info!(container_id = %returned_id, "Container created");
-
-    // Running init is deliberately *not* done here. The container is created and
-    // left standing at the gate; the host runs it with `Container.Start` after a
-    // client has attached, so nothing it prints can be missed however fast it is.
-
-    Ok(records)
+    container_interface.init(container_init).await?;
+    // Only detached boots start inline during legacy fallback; non-detached
+    // boots return started=false so the post-init cancellable worker runs
+    // Container.Start without holding the lifecycle lock.
+    let started = if auto_start && detach {
+        container_interface.start(&container_id).await?;
+        true
+    } else {
+        false
+    };
+    Ok(GuestInitOutcome {
+        started,
+        records_boot_mounts,
+    })
 }
 
 /// The box limits the container reads in its cgroup, from the values the VM
@@ -287,6 +386,8 @@ fn kvm_device() -> ContainerDevice {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    mod watcher_health;
 
     fn limits_for(cpus: Option<f64>, memory_mib: Option<u32>, cap: Option<u64>) -> (i64, u64, i64) {
         let mut options = BoxOptions {
@@ -343,9 +444,11 @@ mod tests {
             owner_uid: 0,
             owner_gid: 0,
             payload,
+            record: None,
         };
         let managed = mount(crate::volumes::ContainerMountPayload::ManagedSubDirectory {
             sub_path: "team/backend".to_string(),
+            create_missing: false,
         });
         assert!(requires_safe_volume_sub_path(&[managed]));
         assert!(!requires_safe_volume_sub_path(&[
@@ -357,17 +460,57 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct VersionedGuest {
-        version: &'static str,
-        safe_managed_volume_sub_path: bool,
-        records_boot_mounts: bool,
-        guest_init_calls: Arc<std::sync::Mutex<usize>>,
-        container_init_calls: Arc<std::sync::Mutex<usize>>,
-        container_mounts: Arc<std::sync::Mutex<Vec<boxlite_shared::BindMount>>>,
+    pub(super) struct VersionedGuest {
+        pub(super) version: &'static str,
+        pub(super) safe_managed_volume_sub_path: bool,
+        pub(super) records_boot_mounts: bool,
+        pub(super) bootstrap_status: tonic::Code,
+        pub(super) bootstrap_calls: Arc<std::sync::Mutex<usize>>,
+        pub(super) bootstrap_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        pub(super) ping_calls: Arc<std::sync::atomic::AtomicUsize>,
+        pub(super) guest_init_calls: Arc<std::sync::Mutex<usize>>,
+        pub(super) container_init_calls: Arc<std::sync::Mutex<usize>>,
+        pub(super) container_mounts: Arc<std::sync::Mutex<Vec<boxlite_shared::BindMount>>>,
     }
 
     #[tonic::async_trait]
     impl boxlite_shared::Guest for VersionedGuest {
+        async fn bootstrap(
+            &self,
+            request: tonic::Request<GuestBootstrapRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::GuestBootstrapResponse>, tonic::Status>
+        {
+            *self.bootstrap_calls.lock().unwrap() += 1;
+            if let Some((entered, release)) = &self.bootstrap_gate {
+                entered.notify_waiters();
+                release.notified().await;
+            }
+            if self.bootstrap_status != tonic::Code::Ok {
+                return Err(tonic::Status::new(
+                    self.bootstrap_status,
+                    "bootstrap failed",
+                ));
+            }
+            let request = request.into_inner();
+            assert!(request.guest_init.is_some());
+            let container_init = request.container_init.unwrap();
+            *self.container_mounts.lock().unwrap() = container_init.mounts;
+            let container_id = container_init.container_id;
+            Ok(tonic::Response::new(
+                boxlite_shared::GuestBootstrapResponse {
+                    guest_version: self.version.to_string(),
+                    safe_volume_sub_path: self.safe_managed_volume_sub_path,
+                    container_init: Some(boxlite_shared::ContainerInitResponse {
+                        result: Some(boxlite_shared::container_init_response::Result::Success(
+                            boxlite_shared::ContainerInitSuccess { container_id },
+                        )),
+                    }),
+                    started: request.auto_start,
+                    error: String::new(),
+                },
+            ))
+        }
+
         async fn init(
             &self,
             _: tonic::Request<boxlite_shared::GuestInitRequest>,
@@ -384,6 +527,8 @@ mod tests {
             &self,
             _: tonic::Request<boxlite_shared::PingRequest>,
         ) -> Result<tonic::Response<boxlite_shared::PingResponse>, tonic::Status> {
+            self.ping_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(tonic::Response::new(boxlite_shared::PingResponse {
                 version: self.version.to_string(),
                 safe_managed_volume_sub_path: self.safe_managed_volume_sub_path,
@@ -453,10 +598,17 @@ mod tests {
 
         async fn start(
             &self,
-            _: tonic::Request<boxlite_shared::ContainerStartRequest>,
+            request: tonic::Request<boxlite_shared::ContainerStartRequest>,
         ) -> Result<tonic::Response<boxlite_shared::ContainerStartResponse>, tonic::Status>
         {
-            Err(tonic::Status::unimplemented("not used by these tests"))
+            let container_id = request.into_inner().container_id;
+            Ok(tonic::Response::new(
+                boxlite_shared::ContainerStartResponse {
+                    result: Some(boxlite_shared::container_start_response::Result::Success(
+                        boxlite_shared::ContainerStartSuccess { container_id },
+                    )),
+                },
+            ))
         }
 
         async fn mount(
@@ -476,7 +628,7 @@ mod tests {
         }
     }
 
-    fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
+    pub(super) fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
         GuestBootstrapConfig {
             guest: GuestInitConfig {
                 volumes: vec![],
@@ -494,7 +646,9 @@ mod tests {
                     owner_gid: 0,
                     payload: crate::volumes::ContainerMountPayload::ManagedSubDirectory {
                         sub_path: "team/backend".to_string(),
+                        create_missing: false,
                     },
+                    record: None,
                 }],
                 ca_certs: vec![],
                 tty: false,
@@ -506,69 +660,236 @@ mod tests {
     }
 
     fn guest_that(version: &'static str, safe_managed_volume_sub_path: bool) -> VersionedGuest {
+        guest_with_bootstrap(version, safe_managed_volume_sub_path, tonic::Code::Ok)
+    }
+
+    pub(super) fn guest_with_bootstrap(
+        version: &'static str,
+        safe_managed_volume_sub_path: bool,
+        bootstrap_status: tonic::Code,
+    ) -> VersionedGuest {
         VersionedGuest {
             version,
             safe_managed_volume_sub_path,
             records_boot_mounts: true,
-            guest_init_calls: Arc::new(std::sync::Mutex::new(0)),
-            container_init_calls: Arc::new(std::sync::Mutex::new(0)),
-            container_mounts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            bootstrap_status,
+            bootstrap_calls: Arc::default(),
+            bootstrap_gate: None,
+            ping_calls: Arc::default(),
+            guest_init_calls: Arc::default(),
+            container_init_calls: Arc::default(),
+            container_mounts: Arc::default(),
         }
     }
 
-    async fn run_with_guest(
+    async fn run_with_served_guest(
         guest: VersionedGuest,
         bootstrap: GuestBootstrapConfig,
-    ) -> (BoxliteResult<bool>, VersionedGuest) {
-        let served = guest.clone();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        auto_start: bool,
+    ) -> (BoxliteResult<GuestInitOutcome>, VersionedGuest) {
+        run_with_served_guest_token(guest, bootstrap, auto_start, CancellationToken::new()).await
+    }
+
+    async fn run_with_served_guest_token(
+        guest: VersionedGuest,
+        bootstrap: GuestBootstrapConfig,
+        auto_start: bool,
+        shutdown_token: CancellationToken,
+    ) -> (BoxliteResult<GuestInitOutcome>, VersionedGuest) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
-        tokio::spawn(async move {
+        let peer = guest.clone();
+        let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(boxlite_shared::GuestServer::new(guest.clone()))
-                .add_service(boxlite_shared::ContainerServer::new(guest))
-                .serve(addr)
+                .add_service(boxlite_shared::GuestServer::new(peer.clone()))
+                .add_service(boxlite_shared::ContainerServer::new(peer))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();
         });
-        for _ in 0..100 {
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
 
-        let result = run_guest_init(
-            crate::portal::GuestSession::new(boxlite_shared::BoxTransport::tcp(addr.port())),
-            bootstrap,
-        )
-        .await;
-        (result, served)
+        let guest_session =
+            crate::portal::GuestSession::new(boxlite_shared::BoxTransport::tcp(addr.port()));
+        let result = match guest_session.guest().await {
+            Ok(guest_interface) => {
+                run_guest_init_with_interface(
+                    guest_session,
+                    guest_interface,
+                    bootstrap,
+                    auto_start,
+                    true,
+                    &shutdown_token,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        server.abort();
+        (result, guest)
     }
 
-    async fn run_with_guest_version(
-        version: &'static str,
+    async fn run_with_guest(
+        bootstrap_status: tonic::Code,
         safe_managed_volume_sub_path: bool,
-    ) -> (BoxliteResult<bool>, usize, usize) {
-        let guest = guest_that(version, safe_managed_volume_sub_path);
-        let (result, guest) = run_with_guest(guest, bootstrap_for_version_gate()).await;
-        let calls = (
+        auto_start: bool,
+    ) -> (BoxliteResult<GuestInitOutcome>, [usize; 3]) {
+        let version = if bootstrap_status == tonic::Code::Unimplemented {
+            "0.14.0"
+        } else {
+            "0.15.0"
+        };
+        let (result, guest) = run_with_served_guest(
+            guest_with_bootstrap(version, safe_managed_volume_sub_path, bootstrap_status),
+            bootstrap_for_version_gate(),
+            auto_start,
+        )
+        .await;
+        let calls = [
+            guest.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
             *guest.guest_init_calls.lock().unwrap(),
             *guest.container_init_calls.lock().unwrap(),
+        ];
+        (result, calls)
+    }
+
+    fn bootstrap_for_create_missing_mount() -> GuestBootstrapConfig {
+        let mut bootstrap = bootstrap_for_version_gate();
+        if let Some(crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+            create_missing,
+            ..
+        }) = bootstrap
+            .container
+            .mounts
+            .first_mut()
+            .map(|mount| &mut mount.payload)
+        {
+            *create_missing = true;
+        }
+        bootstrap
+    }
+
+    #[tokio::test]
+    async fn run_guest_init_requires_safe_subpath_capability_before_any_init() {
+        let (result, calls) = run_with_guest(tonic::Code::Unimplemented, false, false).await;
+        assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
+        assert_eq!(calls, [1, 0, 0]);
+
+        let (result, calls) = run_with_guest(tonic::Code::Unimplemented, true, true).await;
+        assert!(
+            result.unwrap().started,
+            "legacy fallback auto-starts init when requested"
         );
-        (result, calls.0, calls.1)
+        assert_eq!(calls, [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_uses_inline_capabilities_and_reports_whether_init_started() {
+        for auto_start in [false, true] {
+            let (result, calls) = run_with_guest(tonic::Code::Ok, true, auto_start).await;
+            assert_eq!(result.unwrap().started, auto_start);
+            assert_eq!(calls, [0, 0, 0], "Bootstrap must not need separate RPCs");
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_does_not_replay_initialization_on_other_errors() {
+        let (result, calls) = run_with_guest(tonic::Code::InvalidArgument, true, true).await;
+        assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
+        assert_eq!(calls, [0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn auto_start_bootstrap_skips_rpc_when_shutdown_already_cancelled() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let guest = guest_that("0.15.0", true);
+        let (result, served) =
+            run_with_served_guest_token(guest, bootstrap_for_version_gate(), true, token).await;
+        assert!(matches!(result, Err(BoxliteError::Stopped(_))));
+        assert_eq!(
+            (
+                *served.bootstrap_calls.lock().unwrap(),
+                served.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
+                *served.guest_init_calls.lock().unwrap(),
+                *served.container_init_calls.lock().unwrap(),
+            ),
+            (0, 0, 0, 0),
+            "cancelled shutdown token must abort before dispatching Bootstrap(auto_start=true)"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_start_bootstrap_cancels_in_flight_rpc_on_shutdown() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut guest = guest_that("0.15.0", true);
+        guest.bootstrap_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let waiter = tokio::spawn(async move {
+            entered.notified().await;
+            cancel.cancel();
+        });
+
+        let (result, served) =
+            run_with_served_guest_token(guest, bootstrap_for_version_gate(), true, token).await;
+        release.notify_waiters();
+        waiter.await.unwrap();
+
+        assert!(
+            matches!(result, Err(BoxliteError::Stopped(_))),
+            "in-flight auto_start Bootstrap must return Stopped on cancellation: {result:?}"
+        );
+        assert_eq!(*served.bootstrap_calls.lock().unwrap(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_guest_init_requires_safe_subpath_capability_before_any_init() {
-        let (result, guest_calls, container_calls) = run_with_guest_version("0.14.0", false).await;
+    async fn create_missing_mounts_require_the_mount_options_guest_version_before_any_init() {
+        let old = guest_with_bootstrap("0.14.0", true, tonic::Code::Unimplemented);
+        let (result, served) =
+            run_with_served_guest(old, bootstrap_for_create_missing_mount(), false).await;
         assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
-        assert_eq!((guest_calls, container_calls), (0, 0));
+        assert_eq!(
+            (
+                served.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
+                *served.guest_init_calls.lock().unwrap(),
+                *served.container_init_calls.lock().unwrap()
+            ),
+            (1, 0, 0)
+        );
 
-        let (result, guest_calls, container_calls) = run_with_guest_version("0.14.0", true).await;
+        let current_legacy = guest_with_bootstrap("0.15.0", true, tonic::Code::Unimplemented);
+        let (result, served) =
+            run_with_served_guest(current_legacy, bootstrap_for_create_missing_mount(), false)
+                .await;
         result.unwrap();
-        assert_eq!((guest_calls, container_calls), (1, 1));
+        assert_eq!(
+            (
+                served.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
+                *served.guest_init_calls.lock().unwrap(),
+                *served.container_init_calls.lock().unwrap()
+            ),
+            (1, 1, 1)
+        );
+
+        let current_bootstrap = guest_with_bootstrap("0.15.0", true, tonic::Code::Ok);
+        let (result, served) = run_with_served_guest(
+            current_bootstrap,
+            bootstrap_for_create_missing_mount(),
+            false,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            (
+                *served.bootstrap_calls.lock().unwrap(),
+                served.ping_calls.load(std::sync::atomic::Ordering::SeqCst),
+                *served.guest_init_calls.lock().unwrap(),
+                *served.container_init_calls.lock().unwrap()
+            ),
+            (1, 0, 0, 0)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -579,30 +900,36 @@ mod tests {
             read_only: true,
             owner_uid: 0,
             owner_gid: 0,
-            payload: crate::volumes::ContainerMountPayload::RecordedDirectory {
+            payload: crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+                sub_path: "team/backend".to_string(),
+                create_missing: false,
+            },
+            record: Some(crate::volumes::MountRecord {
                 key: "delivery-1".to_string(),
                 added,
-            },
+            }),
         };
         let mut creation = bootstrap_for_version_gate();
         creation.container.mounts = vec![recorded(false)];
         let mut added = bootstrap_for_version_gate();
         added.container.mounts = vec![recorded(true)];
 
-        // A directory created with the box is delivered as the plain bind it is.
+        // A mount created with the box is delivered without its record, and
+        // a pinned subdirectory stays a pinned subdirectory.
         let silent = || {
-            let mut guest = guest_that("0.15.0", false);
+            let mut guest = guest_that("0.15.0", true);
             guest.records_boot_mounts = false;
             guest
         };
-        let (result, served) = run_with_guest(silent(), creation).await;
-        assert!(!result.unwrap());
+        let (result, served) = run_with_served_guest(silent(), creation, false).await;
+        assert!(!result.unwrap().records_boot_mounts);
         assert_eq!(
             (
+                *served.bootstrap_calls.lock().unwrap(),
                 *served.guest_init_calls.lock().unwrap(),
-                *served.container_init_calls.lock().unwrap()
+                *served.container_init_calls.lock().unwrap(),
             ),
-            (1, 1)
+            (1, 0, 0)
         );
         assert!(
             served
@@ -613,16 +940,29 @@ mod tests {
                 .all(|mount| mount.record_key.is_empty()),
             "a directory created with the box reached the guest as a recorded mount"
         );
+        assert_eq!(
+            served.container_mounts.lock().unwrap()[0].kind,
+            boxlite_shared::BindMountKind::ManagedSubDirectory as i32
+        );
 
         // One added at runtime has no identity without its record.
-        let (result, served) = run_with_guest(silent(), added).await;
+        let (result, served) = run_with_served_guest(silent(), added, false).await;
         assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
         assert_eq!(
             (
+                *served.bootstrap_calls.lock().unwrap(),
                 *served.guest_init_calls.lock().unwrap(),
-                *served.container_init_calls.lock().unwrap()
+                *served.container_init_calls.lock().unwrap(),
             ),
-            (0, 0)
+            (0, 0, 0)
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/guest_init_bootstrap.rs"]
+mod bootstrap_tests;
+
+#[cfg(test)]
+#[path = "tests/guest_init_concurrent.rs"]
+mod concurrent_tests;

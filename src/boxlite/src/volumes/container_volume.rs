@@ -19,11 +19,21 @@ pub(crate) enum ContainerMountPayload {
     /// Bind one file from the staged share directory.
     SingleFile { file_name: String },
     /// Pin one relative directory from a managed volume payload.
-    ManagedSubDirectory { sub_path: String },
-    /// Mount the shared directory itself. The guest records the mount under
-    /// `key`, so the host can detach it while the container runs. `added`
-    /// marks a directory saved while the box was stopped.
-    RecordedDirectory { key: String, added: bool },
+    ManagedSubDirectory {
+        sub_path: String,
+        /// Cloud read-write mounts may create missing components; local mounts
+        /// and every read-only mount must keep this false.
+        create_missing: bool,
+    },
+}
+
+/// Why the guest records the mount it makes for a container mount: the host
+/// detaches it while the container runs. `added` marks a mount saved through
+/// `mount()`, which the guest delivers under its own target rules.
+#[derive(Debug, Clone)]
+pub(crate) struct MountRecord {
+    pub key: String,
+    pub added: bool,
 }
 
 /// Container bind mount entry.
@@ -44,6 +54,9 @@ pub struct ContainerMount {
     pub owner_gid: u32,
     /// Payload selected from the shared directory.
     pub(crate) payload: ContainerMountPayload,
+    /// Set for a mount the box declares, whatever its payload: the guest
+    /// records the mount it makes under the key.
+    pub(crate) record: Option<MountRecord>,
 }
 
 /// Manages container-level volume configuration.
@@ -113,6 +126,7 @@ impl<'a> ContainerVolumeManager<'a> {
             owner_uid,
             owner_gid,
             payload,
+            record: None,
         });
     }
 
@@ -128,6 +142,7 @@ impl<'a> ContainerVolumeManager<'a> {
             owner_uid: 0,
             owner_gid: 0,
             payload: ContainerMountPayload::WholeDirectory,
+            record: None,
         });
     }
 

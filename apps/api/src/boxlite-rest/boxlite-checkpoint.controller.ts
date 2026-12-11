@@ -24,6 +24,7 @@ import { AuthContext } from '../common/decorators/auth-context.decorator'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { Checkpoint, CheckpointKind } from '../box/entities/checkpoint.entity'
 import { CheckpointService } from '../box/services/checkpoint.service'
+import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { ReplayParseBoolPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 
 class CreateCheckpointRequest {
@@ -42,6 +43,7 @@ export class BoxliteCheckpointController {
   constructor(private readonly checkpoints: CheckpointService) {}
 
   @Post()
+  @UseGuards(BillingAdmissionGuard)
   @HttpCode(201)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   async create(@AuthContext() auth: OrganizationAuthContext, @Body() request: CreateCheckpointRequest) {

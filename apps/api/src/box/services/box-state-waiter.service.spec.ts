@@ -27,6 +27,118 @@ function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => P
 }
 
 describe('BoxStateWaiterService', () => {
+  it('keeps the post-subscription gap check cached and defers the fresh read', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService, subscriber } = makeWaiter()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error) => error)
+    await jest.advanceTimersByTimeAsync(0)
+
+    expect(boxService.findOneByIdOrName.mock.calls[1]).toEqual(['box-1', 'org-1'])
+
+    await jest.advanceTimersByTimeAsync(2000)
+    expect(boxService.findOneByIdOrName.mock.calls[2]).toEqual(['box-1', 'org-1', undefined, undefined, false])
+
+    subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
+    await pending
+    jest.useRealTimers()
+  })
+
+  it('keeps the immediate ready path on the initial cached read', async () => {
+    const { waiter, boxService } = makeWaiter(BoxState.STARTED)
+
+    await waiter.waitForStarted('box-1', 'org-1', 5)
+
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName.mock.calls[0][4]).not.toBe(false)
+  })
+
+  it('aborts a pending wait and removes its callback and timer', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    const controller = new AbortController()
+    const pending = waiter
+      .waitForStarted('box-1', 'org-1', 30, undefined, undefined, controller.signal)
+      .catch((error) => error)
+    await jest.advanceTimersByTimeAsync(0)
+
+    expect((waiter as any).callbacks.get('box-1')?.size).toBe(1)
+    controller.abort()
+
+    expect((await pending).name).toBe('AbortError')
+    expect((waiter as any).callbacks.has('box-1')).toBe(false)
+
+    await jest.advanceTimersByTimeAsync(2000)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(2)
+    jest.useRealTimers()
+  })
+
+  it('fails the wait when the deferred fresh read uncovers a failed box', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error) => error)
+    await jest.advanceTimersByTimeAsync(0)
+
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-1',
+      state: BoxState.ERROR,
+      errorReason: 'image pull denied',
+    })
+    await jest.advanceTimersByTimeAsync(2000)
+
+    const error = await pending
+    expect(error).toBeInstanceOf(BoxReadinessError)
+    expect(error.getResponse()).toMatchObject({ code: 'BOX_STATE_TRANSITION_FAILED' })
+    jest.useRealTimers()
+  })
+
+  it('recovers a stale cache with one fresh read after the grace period', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error) => error)
+    await jest.advanceTimersByTimeAsync(0)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(2)
+
+    boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-1', state: BoxState.STARTED })
+    await jest.advanceTimersByTimeAsync(2000)
+
+    expect(await pending).toEqual({ id: 'box-1', state: BoxState.STARTED })
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(3)
+    jest.useRealTimers()
+  })
+
+  /**
+   * A cache read can hang forever (connected-but-silent Redis behind the
+   * TypeORM query cache). The fresh read is armed independently of that read's
+   * settlement, and the timeout's diagnostic read races its own deadline, so
+   * the wait still ends at — not after — its timeout.
+   */
+  it('still settles at the timeout when the post-subscribe cache read hangs', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    boxService.findOneByIdOrName.mockImplementation(
+      (_id: string, _organizationId: string, _returnDestroyed?: unknown, _lockTimeoutMs?: unknown, cacheOff?: boolean) =>
+        cacheOff === false
+          ? Promise.resolve({ id: 'box-1', state: BoxState.STARTING })
+          : new Promise(() => undefined),
+    )
+    const pending = waiter
+      .waitForStarted('box-1', 'org-1', 30, undefined, { id: 'box-1', state: BoxState.CREATING })
+      .catch((error) => error)
+
+    await jest.advanceTimersByTimeAsync(0)
+    await jest.advanceTimersByTimeAsync(2000)
+    // The fresh read fires even though the cache read never settled.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+
+    await jest.advanceTimersByTimeAsync(30_000)
+    await jest.advanceTimersByTimeAsync(2_000)
+
+    const error = await pending
+    expect(error).toBeInstanceOf(RequestTimeoutException)
+    expect(error.getResponse()).toMatchObject({ boxId: 'box-1' })
+    jest.useRealTimers()
+  })
+
   it('resolves concurrent waiters for the same box from one state event', async () => {
     const { waiter, subscriber } = makeWaiter()
     const first = waiter.waitForStarted('box-1', 'org-1', 5)
@@ -39,6 +151,57 @@ describe('BoxStateWaiterService', () => {
       { id: 'box-1', state: BoxState.STARTED },
       { id: 'box-1', state: BoxState.STARTED },
     ])
+  })
+
+  it('reuses the create snapshot and skips the fresh read when the event settles first', async () => {
+    jest.useFakeTimers()
+    const { waiter, subscriber, boxService } = makeWaiter()
+    const initial = { id: 'box-1', state: BoxState.CREATING }
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)
+    await jest.advanceTimersByTimeAsync(0)
+
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
+
+    subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
+    await expect(pending).resolves.toEqual({ id: 'box-1', state: BoxState.STARTED })
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    jest.useRealTimers()
+  })
+
+  it('serves a create snapshot that already sits at the target through the fresh read', async () => {
+    const fresh = { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
+    const { waiter, subscriber, boxService } = makeWaiter()
+    boxService.findOneByIdOrName.mockResolvedValue(fresh)
+    const onReached = jest.fn()
+
+    const box = await waiter.waitForStarted('box-1', 'org-1', 30, onReached, {
+      id: 'box-1',
+      state: BoxState.STARTED,
+    })
+
+    expect(box).toBe(fresh)
+    expect(onReached).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(subscriber.subscribe).not.toHaveBeenCalled()
+  })
+
+  it('uses the event updatedAt for the final DTO activity', async () => {
+    const { waiter, subscriber, boxService } = makeWaiter()
+    const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
+    await new Promise((resolve) => setImmediate(resolve))
+    const updatedAt = '2026-12-05T00:00:00.000Z'
+
+    subscriber.emit(
+      'message',
+      BOX_EVENT_CHANNEL,
+      JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED, updatedAt } }),
+    )
+    await waiting
+
+    expect(boxService.toBoxDto).toHaveBeenCalledWith(expect.objectContaining({ id: 'box-1' }), {
+      lastActivityAt: new Date(updatedAt),
+    })
   })
 
   it('returns the failed Box identity and a stable error code', async () => {
@@ -102,6 +265,24 @@ describe('BoxStateWaiterService', () => {
     }
     expect(notify.mock.calls[0][0]).toEqual({ lastActivityAt: 'enriched' })
   })
+
+  it.each([BoxState.DESTROYING, BoxState.DESTROYED])(
+    'loads persisted activity for the %s notification',
+    async (state) => {
+      const box = { id: 'box-1', state, updatedAt: new Date('2026-12-05T00:00:00Z') } as never
+      const boxService = { toBoxDto: jest.fn().mockResolvedValue({ id: 'box-1' }) }
+      const notifications = new NotificationService(
+        { emitBoxStateUpdated: jest.fn() } as never,
+        {} as never,
+        boxService as never,
+        { publish: jest.fn().mockResolvedValue(1) } as never,
+      )
+
+      await notifications.handleBoxStateUpdated({ box, oldState: BoxState.STARTED, newState: state })
+
+      expect(boxService.toBoxDto).toHaveBeenCalledWith(box)
+    },
+  )
 
   it('waits through checkpoint import and the stopped state until the Box starts', async () => {
     const { waiter, subscriber, boxService } = makeWaiter(BoxState.RESTORING)
@@ -187,6 +368,30 @@ describe('BoxStateWaiterService', () => {
     const error = await pending
     expect(error).toBeInstanceOf(RequestTimeoutException)
     expect(error.message).toBe('Timed out waiting for box box-1 to reach started')
+    expect(error.getResponse()).toMatchObject({ boxId: 'box-1' })
+    jest.useRealTimers()
+  })
+
+  /**
+   * The enrichment shares the cache lane the diagnostic read found hanging,
+   * so it waits inside the same deadline as the read: a hung DTO build
+   * settles the plain timeout instead of hanging the last thing that could
+   * settle the wait.
+   */
+  it('still settles at the timeout when the diagnostic read\'s enrichment hangs', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter(BoxState.CREATING)
+    boxService.toBoxDto.mockImplementation((box: any) =>
+      box.state === BoxState.CREATING ? new Promise(() => undefined) : Promise.resolve(box),
+    )
+    const pending = waiter.waitForStarted('box-1', 'org-1', 1).catch((error) => error)
+    await Promise.resolve()
+    await jest.advanceTimersByTimeAsync(1_000) // the wait's timeout fires
+    await jest.advanceTimersByTimeAsync(2_000) // the diagnostic read's deadline passes
+
+    const error = await pending
+    expect(error).toBeInstanceOf(RequestTimeoutException)
+    expect(error).not.toBeInstanceOf(BoxPreparingImageTimeoutError)
     expect(error.getResponse()).toMatchObject({ boxId: 'box-1' })
     jest.useRealTimers()
   })

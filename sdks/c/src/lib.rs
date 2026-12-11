@@ -66,6 +66,7 @@ pub type CBoxliteRestOptions = rest::RestOptionsHandle;
 pub type CBoxliteSimple = exec::BoxRunner;
 pub type CBoxliteError = error::FFIError;
 pub type CBoxliteExecResult = exec::ExecResult;
+pub type CSyncExecResult = exec::CSyncExecResult;
 pub type CBoxInfo = info::CBoxInfo;
 pub type CBoxInfoList = info::CBoxInfoList;
 pub type CBoxMetrics = metrics::CBoxMetrics;

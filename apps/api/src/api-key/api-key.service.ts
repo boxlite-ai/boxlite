@@ -18,19 +18,30 @@ import { TransactionalEvent } from '../common/events/transactional.event'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import {
+  apiKeyRevokedCacheKey,
   apiKeyValidationCacheKey,
+  apiKeyValidationCacheKeyLegacy,
   extractKeyDisplayPrefix,
   generateApiKeyHash,
   generateApiKeyValue,
 } from '../common/utils/api-key'
+
+// Matches the org-block tombstone window: long enough to cover any validation
+// entry TTL, short enough that a recreated key starts clean.
+const API_KEY_REVOKED_TTL_MS = 7 * 24 * 60 * 60 * 1000
 import { TypedConfigService } from '../config/typed-config.service'
 import { randomUUID } from 'crypto'
+import { setTimeout } from 'timers/promises'
 import { Context } from '../common/context/context'
 import { mutationFailureType, recordOutcomes } from '../common/utils/business-event.util'
+import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../common/utils/singleflight.util'
 
 @Injectable()
 export class ApiKeyService {
   private readonly logger = new Logger(ApiKeyService.name)
+  private readonly lastUsedThrottle = new TtlLruCache<string, true>(10_000, 10_000)
+  private readonly lastUsedSingleflight = new Singleflight()
 
   constructor(
     @InjectRepository(ApiKey)
@@ -115,13 +126,39 @@ export class ApiKeyService {
 
     if (existingKey) {
       if (existingKey.keyHash === keyHash) {
+        await this.clearRevocationTombstone(keyHash)
         return { apiKey: existingKey, value }
       }
 
       await this.deleteWithEntityManager(this.apiKeyRepository.manager, existingKey)
     }
 
-    return this.createApiKey(organizationId, userId, name, permissions, ctx, expiresAt, value)
+    const created = await this.createApiKey(organizationId, userId, name, permissions, ctx, expiresAt, value)
+    await this.clearRevocationTombstone(keyHash)
+    return created
+  }
+
+  // A persisted row proves this value is live again, so the tombstone an
+  // earlier delete of the same value left behind must go: the fill guard would
+  // otherwise reject every validation fill for the remaining TTL and the key
+  // would 401 until the tombstone expires. Startup-only, so a failure just
+  // warns; the next request refills from PostgreSQL and the entry is dropped
+  // there. The del is raced against a startup deadline: a connected-but-silent
+  // Redis must not hold bootstrap hostage — an unresolved cleanup leaves the
+  // tombstone in place (the recreated key stays rejected until it is cleared)
+  // and the warn keeps that diagnosable.
+  private async clearRevocationTombstone(keyHash: string): Promise<void> {
+    const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
+    try {
+      await Promise.race([
+        this.redis.del(tombstoneKey),
+        setTimeout(5_000).then(() => {
+          throw new Error('revocation-tombstone cleanup deadline exceeded')
+        }),
+      ])
+    } catch (error) {
+      this.logger.warn(`Could not clear the revocation tombstone ${tombstoneKey}: ${error}`)
+    }
   }
 
   async getApiKeys(organizationId: string, userId?: string): Promise<ApiKey[]> {
@@ -185,23 +222,38 @@ export class ApiKeyService {
 
   async updateLastUsedAt(organizationId: string, userId: string, name: string, lastUsedAt: Date): Promise<void> {
     const cooldownKey = `api-key-last-used-update-${organizationId}-${userId}-${name}`
+    if (this.lastUsedThrottle.get(cooldownKey)) return
 
-    const aquired = await this.redisLockProvider.lock(cooldownKey, 10)
+    // The auth strategy awaits this on every request, so the write runs
+    // detached: a stalled api_key row write must not stall every overlapping
+    // request for the key. The catch lives inside the shared loader —
+    // overlapping callers all hold the same pending promise, and an outer
+    // .catch would chain one reaction, and one warn, per caller onto a single
+    // failure. A failure is only logged; the throttle stays unset and the next
+    // request retries it.
+    void this.lastUsedSingleflight.run(cooldownKey, async () => {
+      try {
+        if (this.lastUsedThrottle.get(cooldownKey)) return
 
-    // redis for cooldown period - 10 seconds
-    // prevents database flooding when multiple requests are made at the same time
-    if (!aquired) {
-      return
-    }
+        const acquired = await this.redisLockProvider.lock(cooldownKey, 10)
+        if (acquired) {
+          await this.apiKeyRepository.update(
+            {
+              organizationId,
+              userId,
+              name,
+            },
+            { lastUsedAt },
+          )
+        }
 
-    await this.apiKeyRepository.update(
-      {
-        organizationId,
-        userId,
-        name,
-      },
-      { lastUsedAt },
-    )
+        // lastUsedAt is approximate telemetry. Cache only a successful update or
+        // an existing remote cooldown; failures remain retryable on the next request.
+        this.lastUsedThrottle.set(cooldownKey, true)
+      } catch (error) {
+        this.logger.warn('Error updating API key last used timestamp:', error)
+      }
+    })
   }
 
   private async deleteWithEntityManager(entityManager: EntityManager, apiKey: ApiKey): Promise<void> {
@@ -210,13 +262,63 @@ export class ApiKeyService {
     await this.invalidateApiKeyCache(apiKey.keyHash)
   }
 
+  // Tombstones first, then drops the validation entries: a request that read the
+  // key from PostgreSQL just before a delete committed cannot refill the entry
+  // afterwards, because its fill now meets the tombstone in the Lua guard and
+  // is rejected instead of caching the revoked answer for the full TTL. Both
+  // validation names go — the wrapped entry this release reads and the flat
+  // twin replicas on the previous release read — so the revocation clears
+  // both replica generations at once. The marker write is raced against a
+  // short deadline (see below): a rejection retries like the delete, but a
+  // silent stall must never postpone the eviction of a revoked key.
   private async invalidateApiKeyCache(keyHash: string): Promise<void> {
-    try {
-      const cacheKey = apiKeyValidationCacheKey(keyHash)
-      await this.redis.del(cacheKey)
-      this.logger.debug(`Invalidated cache for API key: ${cacheKey}`)
-    } catch (error) {
-      this.logger.error('Error invalidating API key cache:', error)
+    const tombstoneKey = apiKeyRevokedCacheKey(keyHash)
+    const cacheKey = apiKeyValidationCacheKey(keyHash)
+    const legacyCacheKey = apiKeyValidationCacheKeyLegacy(keyHash)
+    // The marker write is raced against a short deadline: a rejection retries
+    // like the delete, but a silent stall (no reply, no rejection) would hang
+    // this loop forever and postpone the eviction of a revoked key past every
+    // retry — after one bounded attempt the marker is left unresolved and the
+    // deletes proceed; a marker that lands late only accelerates a refill
+    // block.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const write = this.redis.set(tombstoneKey, '1', 'PX', API_KEY_REVOKED_TTL_MS)
+      let writeError: unknown
+      const outcome = await Promise.race([
+        write.then(
+          () => 'settled' as const,
+          (error: unknown) => {
+            writeError = error
+            return 'rejected' as const
+          },
+        ),
+        setTimeout(2_000).then(() => 'stalled' as const),
+      ])
+      if (outcome === 'settled') break
+      if (outcome === 'rejected') {
+        if (attempt === 2) {
+          this.logger.error(`Error tombstoning revoked API key ${tombstoneKey} (keyHash ${keyHash}):`, writeError)
+        } else {
+          await setTimeout(50 * 2 ** attempt)
+        }
+        continue
+      }
+      void write.catch(() => undefined)
+      this.logger.warn(`Tombstone write stalled past 2s (keyHash ${keyHash}); proceeding with the deletes and leaving the marker unresolved`)
+      break
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.redis.del(cacheKey, legacyCacheKey)
+        this.logger.debug(`Invalidated cache for API key: ${cacheKey}`)
+        return
+      } catch (error) {
+        if (attempt === 2) {
+          this.logger.error(`Error invalidating API key cache ${cacheKey} (keyHash ${keyHash}):`, error)
+          return
+        }
+        await setTimeout(50 * 2 ** attempt)
+      }
     }
   }
 

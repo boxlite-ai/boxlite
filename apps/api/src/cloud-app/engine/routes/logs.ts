@@ -1,3 +1,4 @@
+import { assertAppComputeAllowed } from '../billing'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import type { Vars } from '../auth'
@@ -30,6 +31,7 @@ export function logRoutes(ctx: Ctx) {
     // ?box=1 reads the supervisor's local ring buffer, for when pushes to the CP were missed.
     if (c.req.query('box') === '1') {
       if (!env.box_url) throw fail('not_found', 'this environment has no Box yet')
+      assertAppComputeAllowed(c.get('app').org_id)
       return c.json(await ctx.supervisor.logs(env.box_url, env.control_secret, source ?? null, Math.min(limit, 2000)))
     }
 

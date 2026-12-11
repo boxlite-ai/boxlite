@@ -29,8 +29,23 @@ jobs:
           pattern: npm-*
           path: staged-npm
 
+      - name: Collect the tested loader digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tested-node-loader-*
+          path: tested-loaders
+
       - name: Assemble npm distributions without repacking
         run: |
+          set -euo pipefail
+          main=(staged-npm/npm-linux-x64-gnu/boxlite-ai-boxlite-[0-9]*.tgz)
+          [[ ${#main[@]} == 1 ]]
+          digest=$(tar -xzOf "${main[0]}" package/native/boxlite.js | sha256sum)
+          for dir in staged-npm/npm-*; do
+            target=${dir##*/npm-}
+            tested=$(cat "tested-loaders/tested-node-loader-$target/loader.sha256")
+            [[ "${digest%% *}" == "$tested" ]] || { echo "Published loader differs from the loader tested on $target" >&2; exit 1; }
+          done
           mkdir -p sdks/node/packages
           cp staged-npm/*/*.tgz sdks/node/packages/
 

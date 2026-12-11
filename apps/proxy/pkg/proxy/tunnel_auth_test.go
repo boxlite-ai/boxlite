@@ -33,7 +33,7 @@ func TestPrivateTunnelStripsTokenOnSupervisorRequests(t *testing.T) {
 		t.Run(test.method+"/"+test.path, func(t *testing.T) {
 			configuration := apiclient.NewConfiguration()
 			configuration.Servers[0].URL = "https://api.test"
-			grant, err := json.Marshal(tunnelGrant{ID: "private", BoxID: boxID, Port: 3000, Generation: 1})
+			grant, err := json.Marshal(tunnelAccessGrant{tunnelGrant{ID: "private", BoxID: boxID, Port: 3000, Generation: 1}, boxBillingOwner{OrganizationID: "org-1"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -118,7 +118,7 @@ func privateAuthProxyWithMembers(t *testing.T, members map[string]bool) (*Proxy,
 			w.WriteHeader(403)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(grant)
+		_ = json.NewEncoder(w).Encode(tunnelAccessGrant{*grant, boxBillingOwner{OrganizationID: "org-1"}})
 	}))
 	t.Cleanup(api.Close)
 	proxy := newTunnelProxy(t, http.StatusOK)
