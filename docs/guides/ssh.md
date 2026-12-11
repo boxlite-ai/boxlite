@@ -65,15 +65,20 @@ scheduling. Obtaining the SSH interface, connection setup, queueing, and the
 RPC all consume this budget; VM and container startup time is excluded.
 Connection or queueing delays can leave less than 10 seconds for guest cleanup.
 Local runtime shutdown rejects new SSH operations and cancels interface
-acquisition and RPCs. In-progress VM initialization finishes before
-cancellation is returned, so detached boxes remain recoverable; container
-startup retains its own cancellation. Operations are not automatically retried.
+acquisition, container startup, and RPCs. For detached boxes, in-progress VM
+initialization finishes before cancellation is returned so they remain
+recoverable; non-detached auto-started boots are cancelled and rolled back.
+Operations are not automatically retried.
 Timeout or cancellation does not undo changes the guest may already have
 applied.
 Invalidated handles return `Stopped`; drop all references to the old box and
-obtain a fresh handle with `runtime.get()`. That handle can query SSH without
-restarting the box; enable/disable require a running box. A stopped box with an
-explicit main command still requires `start()` before `configure()`.
+obtain a fresh handle with `runtime.get()`. After a single-box `stop()`, call
+`runtime.get()` on the same runtime; after `runtime.shutdown()`, open a new
+`BoxliteRuntime` on the same home directory before calling `runtime.get()` to
+recover a detached box (handles from the shut-down runtime inherit its cancelled
+token). That handle can query SSH without restarting the box; enable/disable
+require a running box. A stopped box with an explicit main command still requires
+`start()` before `configure()`.
 
 ## CLI
 

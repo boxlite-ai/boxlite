@@ -368,7 +368,8 @@ pub struct PreparedBootAssets {
 ///   2. preserves on-disk diagnostic files (intentional — line 201 comment),
 ///   3. marks the box as `Failed` with `error_reason` so the record survives
 ///      for retry/inspection (canonical pattern: Daytona ERROR, Kata startVM
-///      defer, containerd status.ExitCode, Docker SetError+CheckpointTo),
+///      defer, containerd status.ExitCode, Docker SetError+CheckpointTo), and
+///      syncs the owning `BoxImpl` cached state after releasing the DB lock,
 ///   4. increments the failure counter.
 ///
 /// The caller is expected to call `set_last_error()` before the error
@@ -378,6 +379,7 @@ pub struct CleanupGuard {
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
     handler: Option<SharedVmmHandler>,
+    box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
     armed: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -393,6 +395,7 @@ impl CleanupGuard {
             box_id,
             layout: None,
             handler: None,
+            box_state: None,
             armed: true,
             last_error: None,
         }
@@ -415,6 +418,14 @@ impl CleanupGuard {
     /// Register handler for cleanup on failure.
     pub fn set_handler(&mut self, handler: Box<dyn VmmHandler>) {
         self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
+    }
+
+    /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
+    pub fn set_box_state(
+        &mut self,
+        state: std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>,
+    ) {
+        self.box_state = Some(state);
     }
 
     /// Hand the live state its controller while retaining rollback authority.
@@ -472,14 +483,18 @@ impl Drop for CleanupGuard {
         //    artifacts are torn down. Deletion is user-initiated."
         // Replaces the previous unconditional remove_box() which silently
         // orphaned on-disk state and lost the user's sandbox.
-        match self.runtime.box_manager.update_box(&self.box_id) {
+        let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
                 state.mark_failed(reason);
-                if let Err(e) = self.runtime.box_manager.save_box(&self.box_id, &state) {
-                    tracing::warn!(
-                        box_id = %self.box_id,
-                        "Failed to persist Failed state during cleanup: {}", e
-                    );
+                match self.runtime.box_manager.save_box(&self.box_id, &state) {
+                    Ok(()) => Some(state),
+                    Err(e) => {
+                        tracing::warn!(
+                            box_id = %self.box_id,
+                            "Failed to persist Failed state during cleanup: {}", e
+                        );
+                        None
+                    }
                 }
             }
             Err(e) => {
@@ -487,7 +502,14 @@ impl Drop for CleanupGuard {
                     box_id = %self.box_id,
                     "Could not load state to mark Failed (record may have been deleted concurrently): {}", e
                 );
+                None
             }
+        };
+
+        // Update cached in-memory state only after DB persistence succeeds and
+        // its lock is released, keeping DB and memory aligned without nested locks.
+        if let (Some(failed_state), Some(box_state)) = (synced_failed_state, &self.box_state) {
+            *box_state.write() = failed_state;
         }
 
         // Increment failure counter (existing Prometheus metric).
@@ -934,6 +956,68 @@ mod tests {
             reason.contains(&err_display),
             "error_reason should round-trip BoxliteError::Display; got {reason:?}"
         );
+    }
+
+    #[test]
+    fn cleanup_guard_drop_syncs_cached_box_state_to_failed() {
+        use crate::litebox::config::ContainerRuntimeConfig;
+        use crate::runtime::options::{BoxOptions, BoxliteOptions, RootfsSpec};
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::{BoxState, BoxStatus, ContainerID};
+        use crate::vmm::VmmKind;
+        use chrono::Utc;
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        let box_id = BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9CG2").unwrap();
+        let config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("test:latest".to_string()),
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Libkrun,
+            box_home: PathBuf::from("/tmp/box-sync"),
+        };
+        let initial_state = BoxState::new();
+        runtime
+            .box_manager
+            .add_box(&config, &initial_state)
+            .expect("seed Configured box");
+
+        let cached_state = std::sync::Arc::new(parking_lot::RwLock::new(initial_state));
+        let err = BoxliteError::Stopped("Container start cancelled".to_string());
+        let err_display = err.to_string();
+
+        {
+            let mut guard = CleanupGuard::new(runtime.clone(), box_id.clone());
+            guard.set_box_state(std::sync::Arc::clone(&cached_state));
+            guard.set_last_error(&err);
+        }
+
+        let cached = cached_state.read();
+        assert_eq!(cached.status, BoxStatus::Failed);
+        assert!(
+            cached
+                .error_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains(&err_display)),
+            "cached error_reason should contain {err_display:?}, got {:?}",
+            cached.error_reason
+        );
+
+        let persisted = runtime.box_manager.update_box(&box_id).unwrap();
+        assert_eq!(persisted.status, BoxStatus::Failed);
     }
     #[test]
     fn resolve_cloud_compat_marker_through_the_cloud_branch() {

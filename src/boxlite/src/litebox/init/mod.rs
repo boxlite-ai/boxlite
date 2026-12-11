@@ -42,10 +42,12 @@ pub(crate) use crate::litebox::box_impl::LiveState;
 ///
 /// Retains `guard` (with the VMM handler still inside) until the caller finishes
 /// post-build persistence and calls [`Self::disarm_into_live_state`]. On a
-/// fresh start or restart, any failure or cancellation before that point drops
+/// fresh start or restart, any failure or early drop before that point drops
 /// the armed guard and stops the VM (including detached shims whose workload
-/// Bootstrap already started). On adoption of a `Running` box, `guard` is
-/// already disarmed so dropping `BuiltBox` leaves the live VM untouched.
+/// Bootstrap already started). Runtime shutdown aborts only non-detached
+/// `auto_start` builds; detached builds complete persistence so `runtime.get()`
+/// can reattach later. On adoption of a `Running` box, `guard` is already
+/// disarmed so dropping `BuiltBox` leaves the live VM untouched.
 pub(crate) struct BuiltBox {
     guard: types::CleanupGuard,
     guest_session: crate::portal::GuestSession,
@@ -276,7 +278,7 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 /// # Example
 ///
 /// ```ignore
-/// let inner = BoxBuilder::new(runtime, config, &state)
+/// let inner = BoxBuilder::new(runtime, config, state, None)?
 ///     .build(false, CancellationToken::new())
 ///     .await?;
 /// ```
@@ -284,6 +286,7 @@ pub(crate) struct BoxBuilder {
     runtime: SharedRuntimeImpl,
     config: BoxConfig,
     state: BoxState,
+    box_state: Option<Arc<parking_lot::RwLock<BoxState>>>,
 }
 
 fn validate_persisted_options(
@@ -306,10 +309,12 @@ impl BoxBuilder {
     /// * `runtime` - Runtime providing resources (layout, guest_rootfs, etc.)
     /// * `config` - Box configuration with any saved disk target applied
     /// * `state` - Current box state (determines init mode)
+    /// * `box_state` - Optional cached box state synced when `CleanupGuard` drops on failure
     pub(crate) fn new(
         runtime: SharedRuntimeImpl,
         config: BoxConfig,
         state: BoxState,
+        box_state: Option<Arc<parking_lot::RwLock<BoxState>>>,
     ) -> BoxliteResult<Self> {
         // External source paths were validated at create time. Persisted boxes
         // validate only their stored shape here; the boot-assets task reopens a
@@ -321,6 +326,7 @@ impl BoxBuilder {
             runtime,
             config,
             state,
+            box_state,
         })
     }
 
@@ -348,6 +354,7 @@ impl BoxBuilder {
             runtime,
             mut config,
             state,
+            box_state,
         } = self;
 
         // Guest init and host port publication run in parallel. With ports,
@@ -382,6 +389,9 @@ impl BoxBuilder {
             state.resolved_image.clone(),
         );
         ctx.declared = declared;
+        if let Some(box_state) = box_state {
+            ctx.guard.set_box_state(box_state);
+        }
         if status == BoxStatus::Running {
             // Adoption borrows an existing VM; a reconnect failure must not stop it
             // or replace its Running state with an initialization failure.
@@ -533,7 +543,8 @@ mod plan_tests {
                 state.status = status;
                 runtime.box_manager.add_box(&config, &state).unwrap();
                 let before = serde_json::to_value(&state).unwrap();
-                let builder = BoxBuilder::new(runtime.clone(), config.clone(), state).unwrap();
+                let builder =
+                    BoxBuilder::new(runtime.clone(), config.clone(), state, None).unwrap();
                 if status == BoxStatus::Running {
                     continue;
                 }
@@ -782,5 +793,64 @@ mod required_start_safety_tests {
                 "{status:?}: {message}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn build_failure_syncs_cached_box_state_to_failed() {
+        use crate::litebox::config::ContainerRuntimeConfig;
+        use crate::runtime::{
+            id::BoxIDMint,
+            options::{BoxOptions, BoxliteOptions, RootfsSpec},
+            rt_impl::RuntimeImpl,
+            types::ContainerID,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().into(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+        let id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::RootfsPath("/nonexistent/boxlite/test/rootfs".into()),
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let state = BoxState::new();
+        runtime.box_manager.add_box(&config, &state).unwrap();
+        let cached_state = Arc::new(parking_lot::RwLock::new(state.clone()));
+
+        let builder = BoxBuilder::new(
+            runtime.clone(),
+            config,
+            state,
+            Some(Arc::clone(&cached_state)),
+        )
+        .unwrap();
+        let err = builder
+            .build(false, CancellationToken::new())
+            .await
+            .err()
+            .expect("missing rootfs path must fail build");
+        assert!(!err.to_string().is_empty());
+
+        let cached = cached_state.read();
+        assert_eq!(cached.status, BoxStatus::Failed);
+        assert!(cached.error_reason.is_some());
+
+        let persisted = runtime.box_manager.update_box(&id).unwrap();
+        assert_eq!(persisted.status, BoxStatus::Failed);
     }
 }

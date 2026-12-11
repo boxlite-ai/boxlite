@@ -132,6 +132,77 @@ async fn runtime_ssh_shutdown_during_vm_startup() {
     assert!(common::home::live_shim_pids(&home.path.join("boxes")).is_empty());
 }
 
+/// Shutdown must cancel and roll back a non-detached auto-started VM boot.
+#[tokio::test]
+async fn runtime_ssh_shutdown_during_non_detached_vm_startup() {
+    let home = common::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let sandbox = runtime.create(common::alpine_opts(), None).await.unwrap();
+    let id = sandbox.id().to_string();
+    let pid_file = home.path.join("boxes").join(&id).join("shim.pid");
+    let config = boxlite::SshConfig {
+        listen_address: "0.0.0.0:2222".into(),
+        host_private_key: String::new(),
+        accounts: vec![],
+    };
+    let (shim_pid, (shutdown_result, call_result)) = {
+        let ssh = sandbox.ssh();
+        let call = ssh.configure(config);
+        tokio::pin!(call);
+        let shim_pid = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(record) = boxlite::util::PidFileReader::at(&pid_file).read() {
+                    break record.pid;
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut call => panic!("SSH completed before VM spawn: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        })
+        .await
+        .expect("VM must spawn while SSH startup is pending");
+        assert_eq!(
+            sandbox.info().await.unwrap().status,
+            boxlite::BoxStatus::Configured,
+            "shutdown must happen before initialization publishes Running"
+        );
+        // Drive shutdown and configure concurrently: shutdown waits for the lifecycle lock.
+        // Shutdown timeout exceeds GUEST_READY_TIMEOUT (30s) so slow hosts do not mask cancellation.
+        let results = tokio::time::timeout(Duration::from_secs(45), async {
+            tokio::join!(runtime.shutdown(Some(35)), call)
+        })
+        .await
+        .expect("concurrent shutdown and configure must finish within timeout");
+        (shim_pid, results)
+    };
+
+    shutdown_result.unwrap();
+    assert!(
+        matches!(call_result, Err(boxlite::BoxliteError::Stopped(_))),
+        "{call_result:?}"
+    );
+    let info = sandbox.info().await.unwrap();
+    assert_eq!(info.status, boxlite::BoxStatus::Stopped);
+    assert!(info.pid.is_none());
+    assert_eq!(
+        runtime.metrics().await.unwrap().boxes_failed_total(),
+        1,
+        "cancelled non-detached boot must roll back via CleanupGuard rather than publishing Running"
+    );
+    assert!(
+        !boxlite::util::is_process_alive(shim_pid),
+        "captured shim process {shim_pid} must exit after shutdown"
+    );
+    assert!(common::home::live_shim_pids(&home.path.join("boxes")).is_empty());
+}
+
 /// Wait for the main command's write before inspecting its host-mounted record.
 async fn start_recorded_main(sandbox: &boxlite::LiteBox, attached: Option<boxlite::Execution>) {
     tokio::time::timeout(Duration::from_secs(30), async {
