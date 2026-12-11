@@ -1899,6 +1899,35 @@ exported DTO schemas. Regenerate the clients together with other API DTO changes
 a second uncached generation to produce no changes. These checks do not establish production
 load capacity or historical completeness.
 
+## Organization usage per Box
+
+`GET /api/organizations/{organizationId}/usage/boxes` answers the console's Billing → Usage card
+with one organization's archived resource usage over `[from, to)`: organization-wide totals plus a
+paginated per-Box breakdown ordered by CPU usage descending. Only organization owners may call it,
+like `/concurrency`.
+
+It reads `box_usage_periods_archive` only, so a running Box appears once its period closes (stop,
+or the 24-hour rollover) and the archive job moves it. A period counts by the same rule as
+`GET /v1/boxes/{boxId}/usage`: it must last longer than zero and pass the usage export's validation
+(memory rounded to six decimals). A period Commerce later rejects stays in the archive and is still
+counted.
+
+`to` defaults to now and is clamped to now; `from` defaults to 30 days before `to`, and ranges may
+span up to 92 days. Callers paginate with `page` (default `1`) and `pageSize` (default `20`,
+maximum `100`).
+
+Each total and Box item carries `cpuHours`, `memoryGibHours` and `diskGibHours`, rounded to six
+decimals; `total` also includes `boxCount`. The endpoint returns pure metering quantities and does
+not call Commerce or compute currency amounts—the dashboard multiplies these quantities by
+Commerce's public `GET /usage-prices` list prices to display estimated costs.
+
+Aggregation runs in PostgreSQL under a 5-second `statement_timeout`. More than 200000 periods in
+the range answers 422, while per-Box pagination removes any Box-count cap. The query bounds `endAt`
+on both ends (`endAt < to + 7 days`) so a historical range scans only nearby periods on the
+`("organizationId", "endAt")` index. Periods roll over after 24 hours; a period open longer than
+seven days, which needs the rollover job stalled for about six days, would be missed for ranges
+ending before its last week.
+
 ## Organization activation evidence
 
 `GET /api/admin/organizations/{organizationId}?include=activation`

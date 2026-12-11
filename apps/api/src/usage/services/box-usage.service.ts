@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { BadRequestException, Injectable, Logger, NotFoundException, UnprocessableEntityException } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository } from 'typeorm'
+import { USAGE_MAX_PERIODS } from '../../admin/utils/usage-query'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { isBoxId } from '../../box/utils/box-id.util'
 import { BoxUsageDto, BoxUsagePeriodDto } from '../dto/box-usage.dto'
+import { OrganizationBoxUsageDto, OrganizationUsageDto, OrganizationUsageQueryDto } from '../dto/organization-usage.dto'
 import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.entity'
 import { FinalizedUsagePeriod, InvalidUsagePeriodError, toUsageEventDto } from '../usage-event'
 
@@ -17,7 +19,105 @@ export const ARCHIVED_PERIODS_SQL = `SELECT "organizationId", "boxId", region, "
   FROM box_usage_periods_archive
   WHERE "boxId" = $1 AND "organizationId" = $2 ORDER BY "startAt"`
 
-/** Lists one Box's archived usage periods. A period counts once the archive job has moved it. */
+/**
+ * Exported so the integration suite EXPLAINs the bounded index scan directly.
+ * The upper bound on `endAt` keeps a historical range from scanning every later period:
+ * periods roll over after 24 hours, and the week of slack covers a stalled rollover job.
+ */
+export const ORGANIZATION_BOX_USAGE_SQL = `
+  WITH candidates AS MATERIALIZED (
+    SELECT "boxId", region, "startAt", "endAt", cpu, gpu, mem, disk
+    FROM box_usage_periods_archive
+    WHERE "organizationId" = $1 AND "endAt" > $2 AND "endAt" < $3 AND "startAt" < $4
+    LIMIT $5
+  ),
+  budget AS MATERIALIZED (
+    SELECT count(*)::integer AS "periodCount" FROM candidates
+  ),
+  valid AS (
+    SELECT
+      "boxId",
+      greatest("startAt", $2::timestamptz) AS clipped_start,
+      least("endAt", $4::timestamptz) AS clipped_end,
+      cpu::numeric AS cpu,
+      round(mem::numeric, 6) AS mem,
+      disk::numeric AS disk
+    FROM candidates, budget
+    WHERE budget."periodCount" <= $6
+      AND "endAt" > "startAt"
+      AND cpu::text NOT IN ('NaN', 'Infinity', '-Infinity') AND cpu >= 0 AND cpu <= 1e15
+      AND gpu::text NOT IN ('NaN', 'Infinity', '-Infinity') AND gpu >= 0 AND gpu <= 1e15
+      AND mem::text NOT IN ('NaN', 'Infinity', '-Infinity') AND mem >= 0 AND mem <= 1e15
+      AND (mem = 0 OR round(mem::numeric, 6) > 0)
+      AND disk::text NOT IN ('NaN', 'Infinity', '-Infinity') AND disk >= 0 AND disk <= 1e15
+      AND btrim("boxId") <> '' AND char_length("boxId") <= 200
+      AND btrim(region) <> '' AND char_length(region) <= 200
+  ),
+  per_box AS (
+    SELECT
+      "boxId",
+      sum(cpu * extract(epoch FROM clipped_end - clipped_start) / 3600.0) AS cpu_hours,
+      sum(mem * extract(epoch FROM clipped_end - clipped_start) / 3600.0) AS mem_hours,
+      sum(disk * extract(epoch FROM clipped_end - clipped_start) / 3600.0) AS disk_hours
+    FROM valid
+    WHERE clipped_end > clipped_start
+    GROUP BY "boxId"
+  ),
+  totals AS (
+    SELECT
+      count(*)::integer AS "boxCount",
+      coalesce(round(sum(cpu_hours), 6), 0)::double precision AS "cpuHours",
+      coalesce(round(sum(mem_hours), 6), 0)::double precision AS "memoryGibHours",
+      coalesce(round(sum(disk_hours), 6), 0)::double precision AS "diskGibHours"
+    FROM per_box
+  ),
+  paged AS (
+    SELECT
+      "boxId",
+      round(cpu_hours, 6)::double precision AS "cpuHours",
+      round(mem_hours, 6)::double precision AS "memoryGibHours",
+      round(disk_hours, 6)::double precision AS "diskGibHours",
+      row_number() OVER (ORDER BY cpu_hours DESC, "boxId" ASC) AS rn
+    FROM per_box
+    ORDER BY cpu_hours DESC, "boxId" ASC
+    LIMIT $7 OFFSET $8
+  )
+  SELECT
+    budget."periodCount",
+    totals."boxCount",
+    totals."cpuHours",
+    totals."memoryGibHours",
+    totals."diskGibHours",
+    coalesce(
+      (SELECT jsonb_agg(jsonb_build_object(
+        'boxId', "boxId",
+        'cpuHours', "cpuHours",
+        'memoryGibHours', "memoryGibHours",
+        'diskGibHours', "diskGibHours"
+      ) ORDER BY rn) FROM paged),
+      '[]'::jsonb
+    ) AS items
+  FROM budget, totals`
+
+const HOUR_MS = 60 * 60 * 1000
+const DAY_MS = 24 * HOUR_MS
+const DEFAULT_RANGE_MS = 30 * DAY_MS
+const MAX_RANGE_MS = 92 * DAY_MS
+const LONGEST_PERIOD_MS = 7 * DAY_MS
+const DEFAULT_PAGE = 1
+const DEFAULT_PAGE_SIZE = 20
+const MAX_PAGE_SIZE = 100
+
+interface OrganizationUsageAggregateRow {
+  periodCount: number | string
+  boxCount: number | string
+  cpuHours: number | string
+  memoryGibHours: number | string
+  diskGibHours: number | string
+  items: OrganizationBoxUsageDto[]
+}
+
+/** Lists archived usage periods per Box and aggregates archived usage across an organization. */
 @Injectable()
 export class BoxUsageService {
   private readonly logger = new Logger(BoxUsageService.name)
@@ -38,6 +138,73 @@ export class BoxUsageService {
     if (periods.length === 0 && !(await this.ownsBox(boxId, organizationId))) throw this.notFound(boxId)
 
     return { periods: periods.flatMap((period) => this.toDto(period)) }
+  }
+
+  /**
+   * One organization's archived resource usage in [from, to), aggregated in PostgreSQL
+   * with total resource-hours and a paginated per-Box breakdown ordered by CPU usage descending.
+   */
+  async getOrganizationUsage(
+    organizationId: string,
+    query: OrganizationUsageQueryDto = {},
+  ): Promise<OrganizationUsageDto> {
+    const now = new Date()
+    // A browser clock a little ahead of ours should not fail the request.
+    const to = !query.to || query.to > now ? now : query.to
+    const from = query.from ?? new Date(to.getTime() - DEFAULT_RANGE_MS)
+    const rangeMs = to.getTime() - from.getTime()
+    if (rangeMs <= 0) throw new BadRequestException('Usage `from` must be earlier than `to`')
+    if (rangeMs > MAX_RANGE_MS) {
+      throw new BadRequestException(`Usage range cannot exceed ${MAX_RANGE_MS / HOUR_MS} hours`)
+    }
+
+    const page = query.page ?? DEFAULT_PAGE
+    const pageSize = query.pageSize ?? DEFAULT_PAGE_SIZE
+    if (!Number.isInteger(page) || page < 1) throw new BadRequestException('Usage `page` must be at least 1')
+    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
+      throw new BadRequestException(`Usage \`pageSize\` must be between 1 and ${MAX_PAGE_SIZE}`)
+    }
+
+    const params = [
+      organizationId,
+      from,
+      new Date(to.getTime() + LONGEST_PERIOD_MS),
+      to,
+      USAGE_MAX_PERIODS + 1,
+      USAGE_MAX_PERIODS,
+      pageSize,
+      (page - 1) * pageSize,
+    ]
+
+    const [row]: OrganizationUsageAggregateRow[] = await this.archiveRepository.manager.transaction(async (manager) => {
+      await manager.query(`SET LOCAL statement_timeout = '5s'`)
+      return manager.query(ORGANIZATION_BOX_USAGE_SQL, params)
+    })
+
+    if (!row || Number(row.periodCount) > USAGE_MAX_PERIODS) {
+      throw new UnprocessableEntityException('Usage range has too many periods')
+    }
+
+    return {
+      from,
+      to,
+      page,
+      pageSize,
+      total: {
+        boxCount: Number(row.boxCount),
+        cpuHours: Number(row.cpuHours),
+        memoryGibHours: Number(row.memoryGibHours),
+        diskGibHours: Number(row.diskGibHours),
+      },
+      items: Array.isArray(row.items)
+        ? row.items.map((item) => ({
+            boxId: item.boxId,
+            cpuHours: Number(item.cpuHours),
+            memoryGibHours: Number(item.memoryGibHours),
+            diskGibHours: Number(item.diskGibHours),
+          }))
+        : [],
+    }
   }
 
   /** The period as the usage export sends it to billing; none when it lasted no time or the export would refuse it. */

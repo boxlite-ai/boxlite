@@ -2313,6 +2313,75 @@ paths:
       summary: Get organization concurrency timeline
       tags:
       - usage
+  /organizations/{organizationId}/usage/boxes:
+    get:
+      operationId: getOrganizationBoxUsage
+      parameters:
+      - description: Organization ID
+        explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      - description: Inclusive start of the range. Defaults to 30 days before `to`.
+        explode: true
+        in: query
+        name: from
+        required: false
+        schema:
+          format: date-time
+          type: string
+        style: form
+      - description: "Exclusive end of the range. Defaults to, and is clamped to,\
+          \ the current time."
+        explode: true
+        in: query
+        name: to
+        required: false
+        schema:
+          format: date-time
+          type: string
+        style: form
+      - description: 1-based page number.
+        explode: true
+        in: query
+        name: page
+        required: false
+        schema:
+          default: 1
+          minimum: 1
+          type: integer
+        style: form
+      - description: Maximum number of Boxes to return per page.
+        explode: true
+        in: query
+        name: pageSize
+        required: false
+        schema:
+          default: 20
+          maximum: 100
+          minimum: 1
+          type: integer
+        style: form
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationUsageDto"
+          description: Archived resource usage totals and a paginated per-Box breakdown
+            over the range.
+      security:
+      - bearer: []
+      - oauth2:
+        - openid
+        - profile
+        - email
+      summary: Get organization archived resource usage per Box
+      tags:
+      - usage
   /shared-regions:
     get:
       operationId: listSharedRegions
@@ -6596,6 +6665,105 @@ components:
       - granularity
       - points
       - to
+      type: object
+    OrganizationUsageTotalDto:
+      example:
+        cpuHours: 1.4658129805029452
+        memoryGibHours: 5.962133916683182
+        diskGibHours: 5.637376656633329
+        boxCount: 0
+      properties:
+        cpuHours:
+          description: vCPU-hours
+          type: number
+        memoryGibHours:
+          description: GiB-hours
+          type: number
+        diskGibHours:
+          description: GiB-hours
+          type: number
+        boxCount:
+          description: Number of Boxes with archived usage in the range.
+          minimum: 0
+          type: integer
+      required:
+      - boxCount
+      - cpuHours
+      - diskGibHours
+      - memoryGibHours
+      type: object
+    OrganizationBoxUsageDto:
+      example:
+        cpuHours: 7.061401241503109
+        memoryGibHours: 9.301444243932576
+        diskGibHours: 3.616076749251911
+        boxId: boxId
+      properties:
+        cpuHours:
+          description: vCPU-hours
+          type: number
+        memoryGibHours:
+          description: GiB-hours
+          type: number
+        diskGibHours:
+          description: GiB-hours
+          type: number
+        boxId:
+          type: string
+      required:
+      - boxId
+      - cpuHours
+      - diskGibHours
+      - memoryGibHours
+      type: object
+    OrganizationUsageDto:
+      example:
+        from: 2000-01-23T04:56:07.000+00:00
+        to: 2000-01-23T04:56:07.000+00:00
+        page: 1
+        pageSize: 60
+        total:
+          cpuHours: 1.4658129805029452
+          memoryGibHours: 5.962133916683182
+          diskGibHours: 5.637376656633329
+          boxCount: 0
+        items:
+        - cpuHours: 7.061401241503109
+          memoryGibHours: 9.301444243932576
+          diskGibHours: 3.616076749251911
+          boxId: boxId
+        - cpuHours: 7.061401241503109
+          memoryGibHours: 9.301444243932576
+          diskGibHours: 3.616076749251911
+          boxId: boxId
+      properties:
+        from:
+          format: date-time
+          type: string
+        to:
+          format: date-time
+          type: string
+        page:
+          minimum: 1
+          type: integer
+        pageSize:
+          maximum: 100
+          minimum: 1
+          type: integer
+        total:
+          $ref: "#/components/schemas/OrganizationUsageTotalDto"
+        items:
+          description: Page of Boxes ordered by CPU usage descending.
+          items:
+            $ref: "#/components/schemas/OrganizationBoxUsageDto"
+          type: array
+      required:
+      - from
+      - items
+      - page
+      - pageSize
+      - to
+      - total
       type: object
     Region:
       example:

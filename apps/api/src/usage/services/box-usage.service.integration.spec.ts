@@ -9,9 +9,10 @@ import { DataSource, Repository } from 'typeorm'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { AddBoxUsagePeriods1785250000000 } from '../../migrations/pre-deploy/1785250000000-add-box-usage-periods-migration'
 import { AddBoxUsageArchiveBoxIndex1795651200000 } from '../../migrations/pre-deploy/1795651200000-add-box-usage-archive-box-index-migration'
+import { AddBoxUsageArchiveOrgIndex1796256000000 } from '../../migrations/pre-deploy/1796256000000-add-box-usage-archive-org-index-migration'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.entity'
-import { ARCHIVED_PERIODS_SQL, BoxUsageService } from './box-usage.service'
+import { ARCHIVED_PERIODS_SQL, BoxUsageService, ORGANIZATION_BOX_USAGE_SQL } from './box-usage.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 
@@ -45,6 +46,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
     try {
       await new AddBoxUsagePeriods1785250000000().up(runner)
       await new AddBoxUsageArchiveBoxIndex1795651200000().up(runner)
+      await new AddBoxUsageArchiveOrgIndex1796256000000().up(runner)
     } finally {
       await runner.release()
     }
@@ -166,6 +168,60 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
         organizationId,
       ])
       expect(plan.map((row) => row['QUERY PLAN']).join('\n')).toContain('box_usage_periods_archive_box_org_end_idx')
+    } finally {
+      await db.query('SET enable_seqscan = on')
+    }
+  })
+
+  it("totals and paginates each Box's archived usage with Box-read parity, leaving running periods out", async () => {
+    const other = 'zY9xW8vU7tS6'
+    await archive.save([
+      period(at('09:00:00'), at('11:00:00'), { cpu: 2, mem: 1000 / 1024, disk: 10 }),
+      period(at('11:00:00'), at('11:00:00'), { cpu: 4 }),
+      period(at('11:30:00'), at('13:30:00'), { cpu: 1, disk: 10 }),
+      { ...period(at('10:00:00'), at('12:00:00'), { cpu: 8 }), boxId: other },
+      { ...period(at('10:00:00'), at('12:00:00'), { cpu: 8 }), organizationId: randomUUID() },
+    ])
+    await db.getRepository(BoxUsagePeriod).save({ ...period(at('12:00:00'), at('12:30:00'), { cpu: 16 }), endAt: null })
+    await addBox()
+    const from = at('10:00:00')
+    const to = at('13:00:00')
+
+    const page1 = await service.getOrganizationUsage(organizationId, { from, to, page: 1, pageSize: 1 })
+    const page2 = await service.getOrganizationUsage(organizationId, { from, to, page: 2, pageSize: 1 })
+
+    const listed = (await read()).periods.reduce((cpuHours, listedPeriod) => {
+      const start = Math.max(Date.parse(listedPeriod.start_at), from.getTime())
+      const end = Math.min(Date.parse(listedPeriod.end_at), to.getTime())
+      return cpuHours + (end > start ? (listedPeriod.cpu * (end - start)) / 3_600_000 : 0)
+    }, 0)
+    expect(listed).toBe(3.5)
+    expect(page1.total).toEqual({
+      boxCount: 2,
+      cpuHours: 19.5,
+      memoryGibHours: 0.976563,
+      diskGibHours: 25,
+    })
+    expect(page1.items).toEqual([{ boxId: other, cpuHours: 16, memoryGibHours: 0, diskGibHours: 0 }])
+    expect(page2.items).toEqual([{ boxId, cpuHours: listed, memoryGibHours: 0.976563, diskGibHours: 25 }])
+  })
+
+  it('reads a historical range through the organization index bounded on both ends', async () => {
+    await db.query('SET enable_seqscan = off')
+    try {
+      const plan: { 'QUERY PLAN': string }[] = await db.query(`EXPLAIN ${ORGANIZATION_BOX_USAGE_SQL}`, [
+        organizationId,
+        at('00:00:00'),
+        new Date('2026-12-02T00:00:00.000Z'),
+        new Date('2026-11-25T12:00:00.000Z'),
+        200_001,
+        200_000,
+        20,
+        0,
+      ])
+      const text = plan.map((row) => row['QUERY PLAN']).join('\n')
+      expect(text).toContain('box_usage_periods_archive_org_end_idx')
+      expect(text).toMatch(/Index Cond: .*"endAt" > .*"endAt" < /)
     } finally {
       await db.query('SET enable_seqscan = on')
     }
