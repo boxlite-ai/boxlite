@@ -2780,13 +2780,13 @@ components:
   # -------------------------------------------------------------------------
   responses:
     AgentCloseBadRequest:
-      description: Invalid argument or unsupported close operation
+      description: Invalid argument or an operation or option unsupported by the adapter
       content:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
           examples:
             unsupported:
-              value: {error: {message: "agent.close is not supported", type: UnsupportedError, code: unsupported, request_id: req_1}}
+              value: {error: {message: "agent.close option idempotency_key is not supported by OpenCode 2.2", type: UnsupportedError, code: unsupported, request_id: req_1}}
 
     AgentBadRequest:
       description: Invalid argument or unsupported operation
