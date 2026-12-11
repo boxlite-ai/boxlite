@@ -37,7 +37,7 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
+import { liveIsNewer, verifiedInstalledVersion, registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
@@ -207,12 +207,28 @@ ${platform.prepareKvm}
 [ -e /dev/kvm ] || { echo "FATAL: /dev/kvm is absent; this host cannot run boxes" >&2; exit 1; }
 
 ${runnerInstallLock}
+${input.binary.transport === 'https' ? `${verifiedInstalledVersion}
+${liveIsNewer}
+boot_install_allowed() {
+  local CURRENT TARGET='${input.binary.identity}'
+  if [[ ! -e /usr/local/bin/boxlite-runner && ! -L /usr/local/bin/boxlite-runner ]]; then return 0; fi
+  if ! CURRENT=$(read_installed_version); then
+    echo "Cannot verify installed Runner version; keeping its executable" >&2
+    return 1
+  fi
+  if live_is_newer; then
+    echo "Keeping newer installed Runner $CURRENT at boot (requested $TARGET)" >&2
+    return 1
+  fi
+}
+if boot_install_allowed; then` : ''}
 ${input.binary.release ? registrySetup(input.binary.release) : ''}
 ${fetchVerifiedRunner(input.binary, 'boot', region)}
 tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
 rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
 chmod +x /usr/local/bin/boxlite-runner
 ${input.binary.release ? recordRunnerDigest : `installed_identity='${input.binary.identity}'\n${recordInstalledRunnerVersion}`}
+${input.binary.transport === 'https' ? 'fi' : ''}
 
 ${kernelDeployment().install}
 

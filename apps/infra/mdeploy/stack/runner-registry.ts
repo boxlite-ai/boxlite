@@ -85,3 +85,26 @@ ${writeInstalledRunnerVersion}`
 export const recordRunnerDigest = `installed_identity=\${RUNNER_TAG#v}
 ${recordInstalledRunnerVersion}
 printf '%s\\n' "$RUNNER_MANIFEST $RUNNER_ARCHIVE" > ${runnerDigestFile}.new && mv -f ${runnerDigestFile}.new ${runnerDigestFile}`
+
+// Release precedence for the requested stable target; commit builds have no release ordering.
+export const liveIsNewer = `live_is_newer() {
+  local cur_core tgt_core
+  cur_core=\${CURRENT%%-*}
+  cur_core=\${cur_core%%+*}
+  tgt_core=\${TARGET%%-*}
+  if [ "$cur_core" != "$tgt_core" ]; then
+    [ "$(printf '%s\\n%s\\n' "$cur_core" "$tgt_core" | sort -V | tail -1)" = "$cur_core" ]
+    return $?
+  fi
+  # A matching stable core, including build metadata or a prerelease, permits installation.
+  return 1
+}`
+
+export const verifiedInstalledVersion = `read_installed_version() {
+  local installed checksum actual
+  [[ -f ${installedRunnerVersionFile} ]] &&
+     read -r installed checksum < ${installedRunnerVersionFile} &&
+     [[ "$installed" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[a-f0-9]{40})?$ && "$checksum" =~ ^[a-f0-9]{64}$ ]] &&
+     actual=$(sha256sum /usr/local/bin/boxlite-runner) && [[ "\${actual%% *}" == "$checksum" ]] || return 1
+  printf '%s\\n' "$installed"
+}`

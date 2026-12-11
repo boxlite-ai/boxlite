@@ -58,7 +58,7 @@ const unwrap = (input: any): any =>
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
 const runnerState = (count: number, build = false, {
   runnerZones, prior = [], targetStage = stage, installed, phase = 'full',
-}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; phase?: 'full' | 'api' | 'policy' | 'boot' | 'adopt' } = {}) => {
+}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; phase?: 'full' | 'full-policy' | 'api' | 'policy' | 'boot' | 'adopt' } = {}) => {
   const prefix = `urn:pulumi:${targetStage}::${app}::`
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
@@ -67,6 +67,9 @@ const runnerState = (count: number, build = false, {
       construct: (_target, [name, args, options]) => {
         const type = path.reduce((value: any, key) => value[key], sdk).__pulumiType as string
         const resource = { name, type, urn: `${prefix}${type}::${name}`, inputs: unwrap(args), options,
+          ...(type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment' && {
+            outputs: { name: args.name, location: args.location, revisionId: 'fixture-revision' },
+          }),
           dependencies: (options?.dependsOn ?? []).map((dep: any) => dep.urn),
         }
         resources.push(resource)
@@ -296,12 +299,14 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
           }),
       })
       assert.equal(result, 0)
-      assert.equal(calls.length, components === 'runner' ? 2 : 1)
+      assert.equal(calls.length, components === 'runner' || (components === 'api+runner' && intent === 'deploy') ? 2 : 1)
       if (components === 'runner') {
-        assert.deepEqual(calls[1]!.options.target, [
+        const expected = intent === 'diff' ? componentTargets({ components, app, stage, resources, environment: {} }) : []
+        assert.deepEqual(new Set(calls[1]!.options.target), new Set([
+          ...expected,
           ...resources.filter(r => r.type.endsWith(':Instance')).map(r => r.urn).sort(),
           prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*',
-        ])
+        ]))
         assert.equal(calls[1]!.method, intent)
         assert.equal(calls[1]!.options.targetDependents, false)
       }
@@ -535,10 +540,13 @@ for (const [label, components, images, runner, error, pendingDisk] of [
         const execute = async (options: { target?: string[]; targetDependents?: boolean }) => {
           if (components === 'runner') {
             const policies = resources.filter((r) => r.type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')
-            assert.deepEqual(options.target, [
-              ...(operation++ === 0 ? policies : resources.filter(r => r.type.endsWith(':Instance'))).map(r => r.urn),
+            const first = operation++ === 0
+            const hosts = resources.filter(r => r.type.endsWith(':Instance'))
+            assert.deepEqual(new Set(options.target), new Set([
+              ...(first || intent === 'diff' ? policies.map(r => r.urn) : []),
+              ...(first ? [] : hosts.map(r => r.urn)),
               prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*',
-            ])
+            ]))
             assert.equal(options.targetDependents, false)
           } else if (components === 'api') {
             assert.deepEqual(options.target, componentTargets({ components, app, stage: 'stage', resources, environment: {} }))
@@ -856,6 +864,7 @@ test('Runner publication retries failures from recorded state and refuses an int
     let desired = checkpoint
     const calls: string[] = []
     const publish = () => pulumiDeploy({
+      lookupPolicyRevision: () => 'fixture-revision',
       components: 'runner', intent: 'deploy', config, scope, identity, state: { bucket: 'fixture' },
       stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
       programWith: ({ phase, readResources }) => async () => {
@@ -918,4 +927,87 @@ test('a combined preview adopts only existing legacy VMs before planning scale-o
   assert.equal(code, 0, logs.join('\n'))
   assert.deepEqual(calls, [[vm.urn], undefined])
   assert.ok(logs.some(line => line.includes('After adoption') && line.includes(vm.urn)))
+})
+
+test('build-to-release preview includes all checkpoint consumers needed to retire the read grant', async () => {
+  const resources = runnerState(1, true)
+  const grant = resources.find(r => r.name === 'RunnerArtifactsRead')!.urn
+  const consumers = resources.filter(r => r.dependencies?.includes(grant)).map(r => r.urn)
+  const previews: string[][] = []
+  assert.equal(await pulumiDeploy({ components: 'runner', intent: 'diff', config, scope, identity,
+    state: { bucket: 'fixture' }, stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
+    createStackWith: async () => ({
+      exportStack: async () => ({ deployment: { resources } }), setAllConfig: async () => {}, info: async () => undefined,
+      preview: async options => previews.push(options.target!), up: async () => assert.fail(),
+      refresh: async () => assert.fail(), destroy: async () => assert.fail(),
+    }),
+  }), 0)
+  assert.ok(consumers.length >= 2)
+  assert.ok(previews.some(targets => targets.includes(grant + '*') && consumers.every(urn => targets.includes(urn))),
+    'Pulumi cannot preview grant removal while an old policy or VM still holds an untargeted edge')
+})
+
+test('a live assignment revision changed by runner:update stops boot publication', async () => {
+  const resources = runnerState(1)
+  const policy = resources.find(r => r.name === 'RunnerBinary')!
+  Object.assign(policy, { outputs: { name: (policy.inputs as any).name,
+    location: policy.inputs?.location, revisionId: 'revision-A' } })
+  let last = ''
+  let bootPublished = false
+  const reads: string[][] = []
+  const result = await pulumiDeploy({ components: 'runner', intent: 'deploy', config, scope, identity,
+    state: { bucket: 'fixture' }, stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
+    lookupPolicyRevision: (name, zone) => { reads.push([name, zone]); return 'revision-B' },
+    programWith: () => async () => ({}),
+    createStackWith: async ({ program }) => ({
+      exportStack: async () => ({ deployment: { resources } }), setAllConfig: async () => {},
+      info: async () => ({ message: last, result: 'succeeded' }),
+      up: async options => { await program(); if (last) bootPublished = true; last = options.message! },
+      preview: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
+    }),
+  })
+  assert.deepEqual(reads, [[(policy.inputs as any).name, policy.inputs?.location]])
+  assert.equal(bootPublished, false, 'stale boot metadata published after an out-of-band policy update')
+  assert.equal(result, 1)
+})
+
+test('combined rollout keeps existing boot inputs through a failed canary and gives new VMs the candidate', async () => {
+  const initial = runnerState(2, true)
+  const boot = (resources: typeof initial, name: string) => (resources.find(r => r.name === name)!.inputs?.metadata as Record<string, string>)['startup-script']
+  let checkpoint = initial
+  let attempted: typeof initial = []
+  let failCanary = true
+  let last = ''
+  const phases: string[] = []
+  const deploy = () => pulumiDeploy({ components: 'api+runner', intent: 'deploy', config, scope, identity,
+    state: { bucket: 'fixture' }, stageEnvironment: { RUNNERS: '3', PULUMI_CONFIG_PASSPHRASE: 'fixture' },
+    log: () => {}, lookupPolicyRevision: () => 'fixture-revision',
+    programWith: ({ phase }) => async () => {
+      phases.push(phase!)
+      attempted = runnerState(3, false, { phase, prior: checkpoint })
+      return {}
+    },
+    createStackWith: async ({ program }) => ({
+      exportStack: async () => ({ deployment: { resources: checkpoint } }), setAllConfig: async () => {},
+      info: async () => ({ message: last, result: 'succeeded' }),
+      up: async options => {
+        await program()
+        if (failCanary) throw new Error('injected canary failure')
+        checkpoint = attempted
+        last = options.message!
+      },
+      preview: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
+    }),
+  })
+  assert.equal(await deploy(), 1)
+  assert.ok(boot(attempted, 'Runner-runner-2') === boot(initial, 'Runner-runner-2'),
+    'reboot during canary would install the candidate on an existing fleet VM')
+  assert.match(boot(attempted, 'Runner-runner-3'), /RUNNER_TAG=/)
+  assert.ok(attempted.some(r => r.name === 'RunnerArtifactsRead'))
+
+  failCanary = false
+  assert.equal(await deploy(), 0)
+  assert.deepEqual(phases, ['full-policy', 'full-policy', 'boot'])
+  for (const name of ['Runner', 'Runner-runner-2', 'Runner-runner-3']) assert.match(boot(checkpoint, name), /RUNNER_TAG=/)
+  assert.ok(!checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
 })

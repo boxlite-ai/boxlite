@@ -1,3 +1,4 @@
+import { kernelDeployment } from '../stack/runner-kernel.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
@@ -185,7 +186,7 @@ test('concurrent host installers stop before reading or swapping the installed R
   ]) {
     const start = payload.indexOf('exec 8>')
     const guard = payload.indexOf('if [ ! -x /usr/local/bin/boxlite-runner ]', start)
-    const end = guard < 0 ? payload.indexOf('RUNNER_TAG=', start) : guard
+    const end = guard < 0 ? payload.indexOf('read_installed_version() {', start) : guard
     const critical = payload
       .slice(Math.max(0, start), end)
       .replaceAll('/run/lock/boxlite-runner-upgrade.lock', lock)
@@ -327,4 +328,50 @@ export -f systemctl curl sleep gcloud`
   linkSync(binary, running)
   assert.notEqual(run(policy.enforce).status, 100, 'same-version replacement must differ from published bytes')
   assert.equal(existsSync(binary + '.installed-version'), false)
+})
+
+test('reboot keeps a newer or unverifiable Runner and permits first install and forward release updates', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'runner-reboot-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binary = join(dir, 'bin/boxlite-runner')
+  mkdirSync(dirname(binary))
+  const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex')
+  writeFileSync(join(dir, 'boxlite-runner'), 'candidate binary', { mode: 0o755 })
+  execFileSync('tar', ['-czf', join(dir, 'archive'), '-C', dir, 'boxlite-runner'])
+  const layer = 'sha256:' + hash(readFileSync(join(dir, 'archive')))
+  const manifest = JSON.stringify({ artifactType: 'application/vnd.boxlite.runner.v1',
+    annotations: { 'org.opencontainers.image.version': 'v1.2.3', 'org.opencontainers.image.revision': sha },
+    layers: [{ digest: layer, mediaType: 'application/gzip' }] })
+  writeFileSync(join(dir, 'manifest'), manifest)
+  const rendered = Buffer.from(renderRunnerBoot({ ...target('sha256:' + hash(manifest), layer),
+    apiUrl: 'https://api.example.com', otlpUrl: '', environment: {},
+    platform: { hostAddress: '', installVolumeMount: '', prepareKvm: '', prepareHome: '', startWrapper: null, unitEnvironment: {} },
+  }), 'base64').toString()
+  const begin = rendered.indexOf('exec 8>')
+  const end = rendered.indexOf(kernelDeployment().install, begin)
+  assert.ok(begin > 0 && end > begin)
+  const host = rendered.slice(begin, end).replaceAll('/usr/local/bin/', dirname(binary) + '/')
+    .replaceAll('/run/lock/', dir + '/').replaceAll('/tmp/boxlite-runner.', dir + '/download.')
+  const mock = `flock() { :; }
+curl() { case "$*" in
+  *ghcr.io/token*) echo '{"token":"fixture"}' ;;
+  */manifests/*) cp "$DIR/manifest" "\${@: -1}" ;;
+  */blobs/*) cp "$DIR/archive" "\${@: -1}" ;;
+  *) return 22 ;; esac; }`
+  for (const version of ['1.3.0', 'unknown', 'stale', '', '1.2.1']) {
+    rmSync(binary, { force: true })
+    rmSync(binary + '.installed-version', { force: true })
+    if (version) {
+      writeFileSync(binary, 'installed binary', { mode: 0o755 })
+      if (version === 'stale') writeFileSync(binary + '.installed-version', '1.2.1 ' + hash('old binary') + '\n')
+      else if (version !== 'unknown') writeFileSync(binary + '.installed-version', version + ' ' + hash('installed binary') + '\n')
+    }
+    const result = spawnSync('bash', ['-c', 'set -eu\n' + mock + '\n' + host + '\necho CONTINUE_BOOT'], {
+      encoding: 'utf8', env: { ...process.env, DIR: dir, ALLOW_DOWNGRADE: '1' },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /CONTINUE_BOOT/)
+    const preserve = ['1.3.0', 'unknown', 'stale'].includes(version)
+    assert.equal(readFileSync(binary, 'utf8'), preserve ? 'installed binary' : 'candidate binary', version || 'first install')
+  }
 })
