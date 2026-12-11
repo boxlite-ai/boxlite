@@ -368,7 +368,7 @@ func (b *Box) CopyInStream(ctx context.Context, guestDst string, r io.Reader, op
 	}
 
 	stopObserver()
-	if observed != nil && len(observed) > 0 {
+	if len(observed) > 0 {
 		result = observed
 	}
 
