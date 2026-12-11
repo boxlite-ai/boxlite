@@ -63,8 +63,11 @@ class ActionsFixture {
     this.waiter?.()
   }
   private waiter?: () => void
+  get pollPending() {
+    return this.waiter !== undefined
+  }
   async completeIdlePoll(until: (condition: () => boolean) => Promise<void>) {
-    const waiting = () => this.waiter !== undefined
+    const waiting = () => this.pollPending
     await until(waiting)
     this.idle()
     await until(waiting)
@@ -1297,16 +1300,20 @@ for (const storage of ['sqlite', 'postgres'])
             expect(JSON.stringify(report.mock.calls)).not.toContain('private response body')
             return
           }
-          if (pg) {
-            await until(() => fixture.requests.includes('GET /messages'))
-            const [{ cutoff }] = await pg.query('SELECT clock_timestamp() AS cutoff')
-            // Ordinary listener ticks continue short transactions while the HTTP poll is outstanding.
-            await delay(120)
-            const connections = await pg.query(
-              'SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE application_name=$1 AND xact_start <= $2::timestamptz',
-              [schema, cutoff],
-            )
-            expect(connections[0].waiting).toBe(0)
+          const observer = pg
+          if (observer) {
+            await until(() => fixture.pollPending)
+            const [{ cutoff }] = await observer.query('SELECT clock_timestamp() AS cutoff')
+            // Transactions from ordinary ticks may overlap the cutoff. They must
+            // finish while the HTTP poll is still pending.
+            await until(async () => {
+              const [{ waiting }] = await observer.query(
+                'SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE application_name=$1 AND xact_start <= $2::timestamptz',
+                [schema, cutoff],
+              )
+              expect(fixture.pollPending).toBe(true)
+              return waiting === 0
+            })
           }
           if (
             scenario === 'rechecks shrinking quota after a long poll' ||
