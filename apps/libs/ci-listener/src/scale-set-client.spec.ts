@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { GitHubRequestError } from './github'
 import { ActionsScaleSets } from './scale-set-client'
 import { ScaleSetDiagnostics } from './scale-set-diagnostics'
 import { ScaleSetWork } from './scale-set-controller'
@@ -28,6 +29,13 @@ describe('GitHub Actions scale set transport', () => {
   const admin = () => requests.mockResolvedValueOnce(json({ url: base, token: jwt }))
   const session = (token = 'queue-token') =>
     json({ sessionId, messageQueueUrl: queue, messageQueueAccessToken: token, statistics: { totalAssignedJobs: 2 } })
+  it.each(['registration token', 'admin exchange'])('preserves the original set on a %s 404', async (stage) => {
+    const client = new ActionsScaleSets(scope, registration)
+    if (stage === 'registration token') registration.mockRejectedValueOnce(new GitHubRequestError(404, false))
+    else requests.mockResolvedValueOnce(new Response(null, { status: 404 }))
+    await expect(client.resolve('boxlite-test', 1, ['boxlite'], undefined, 42)).rejects.toMatchObject({ status: 404 })
+    expect(requests.mock.calls.some(([url]) => String(url).includes('/runnerscalesets/42'))).toBe(false)
+  })
   it('polls the session queue, acquires only offered IDs and acknowledges the durable message', async () => {
     const client = new ActionsScaleSets(scope, registration)
     admin()
