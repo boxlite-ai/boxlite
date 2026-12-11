@@ -1072,6 +1072,73 @@ fn only_verified_versions_are_accepted() {
 }
 
 #[test]
+fn service_shell_exports_the_box_users_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tools = tempfile::tempdir().unwrap();
+    let id = tools.path().join("id");
+    std::fs::write(&id, "#!/bin/sh\nprintf '0\\n'\n").unwrap();
+    std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let accounts = std::fs::read_to_string("/etc/passwd").unwrap();
+    let home = accounts
+        .lines()
+        .filter_map(|line| line.strip_prefix("root:"))
+        .find_map(|account| account.split(':').nth(4))
+        .unwrap();
+
+    let shell = Shell {
+        bin_dir: Some(tools.path().to_str().unwrap()),
+    };
+    let command = shell.command(r#"sh -uc 'printf "%s\n" "$HOME"'"#);
+    let output = std::process::Command::new(&command.command)
+        .args(&command.args)
+        .env("PATH", format!("{}:/bin:/usr/bin", tools.path().display()))
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "service command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), home);
+
+    let output = std::process::Command::new(&command.command)
+        .args(&command.args)
+        .env("HOME", "/workspace/configured-home")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        "/workspace/configured-home"
+    );
+
+    std::fs::write(&id, "#!/bin/sh\nprintf '4294967294\\n'\n").unwrap();
+    let command = shell.command(r#"printf '%s\n' "$XDG_STATE_HOME""#);
+    let mut process = std::process::Command::new(&command.command);
+    process
+        .args(&command.args)
+        .env("PATH", format!("{}:/bin:/usr/bin", tools.path().display()))
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME");
+    let output = process.output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "missing-home\n");
+
+    let output = process
+        .env("XDG_STATE_HOME", "/workspace/state")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "/workspace/state\n"
+    );
+}
+
+#[test]
 fn setup_replies_map_to_a_service_state_or_a_refusal() {
     assert_eq!(
         parse_setup("stopped\nsecret\n").unwrap(),
