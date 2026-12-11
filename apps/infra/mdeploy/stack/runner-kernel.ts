@@ -18,8 +18,11 @@ export function publishedPolicyKernel(assignment: string, exec?: { validate?: { 
 
   const kernel = { sha256, url }
   const expected = kernelDeployment(kernel, port)
-  if (!validate.includes(expected.setup) || !enforce.includes(expected.enforce) ||
-      [validate, enforce].some(script => script.match(/^KERNEL_PATH=/gm)?.length !== 1)) throw invalid()
+  for (const [script, block] of [[validate, expected.setup], [enforce, expected.enforce]] as const) {
+    if (!script.includes(block)) throw invalid()
+    // Outside the generated block, a second shell assignment could change the effective pin.
+    if (/\bKERNEL_(?:HEALTH|PATH|ENV|DROPIN)\b/.test(script.replace(block, ''))) throw invalid()
+  }
   return { kernel, port }
 }
 

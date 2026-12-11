@@ -389,8 +389,7 @@ probe_identity() {
 
 /** OS Config can observe a stopped unit. An explicit rollback still requires the target on disk. */
 function confirmInactiveRollback(target: UpgradeTarget): string {
-  return `${verifiedInstalledVersion}
-  if [[ ! -x /usr/local/bin/boxlite-runner ]] || ! installed=$(read_installed_version) || [[ "$installed" != "$TARGET" ]]; then
+  return `if [[ ! -x /usr/local/bin/boxlite-runner ]] || ! installed=$(read_installed_version) || [[ "$installed" != "$TARGET" ]]; then
     echo "Cannot verify the requested Runner $TARGET on disk for an inactive or uninitialized service" >&2
     exit 1
   fi
@@ -413,7 +412,7 @@ function confirmInactiveRollback(target: UpgradeTarget): string {
  * environment after it still runs. Passing the statement rather than a code is
  * what keeps one copy of the checks.
  */
-const guards = (target: UpgradeTarget, satisfied: string, policy?: 'validate' | 'enforce'): string => `if [ ! -x /usr/local/bin/boxlite-runner ] ||
+const guards = (target: UpgradeTarget, satisfied: string, policy?: 'validate' | 'enforce'): string => `${policy && target.allowDowngrade ? verifiedInstalledVersion + '\n' : ''}if [ ! -x /usr/local/bin/boxlite-runner ] ||
   [ ! -f /etc/systemd/system/boxlite-runner.service ] ||
   { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
     ! systemctl is-active --quiet boxlite-runner; }; then
@@ -441,7 +440,7 @@ if [ -z "$CURRENT" ]; then
   fi
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
-if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${policy === 'validate' ? ' && runner_kernel_matches' : ''}; then
+if [ "$CURRENT" = "$TARGET" ]${policy && target.allowDowngrade ? ' && [[ "$(read_installed_version)" == "$TARGET" ]]' : ''}${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${policy === 'validate' ? ' && runner_kernel_matches' : ''}; then
   ${target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
      ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
      [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
@@ -550,10 +549,30 @@ export type UpgradePolicyScripts = { validate: string; enforce: string }
  */
 const SHEBANG = '#!/bin/bash\n'
 
+// A fetched script can wait in APT before it acquires the installation lock.
+const waitForGcpStartup = `wait_for_gcp_startup() {
+  local status waited
+  for ((waited=0; waited<=600; waited+=5)); do
+    status=$(systemctl show --property=LoadState,Type,ActiveState,SubState,Result google-startup-scripts.service) || break
+    grep -qx 'LoadState=loaded' <<< "$status" && grep -qx 'Type=oneshot' <<< "$status" || break
+    if grep -Eq '^ActiveState=(active|inactive)$' <<< "$status" &&
+       grep -Eq '^SubState=(dead|exited)$' <<< "$status" && grep -qx 'Result=success' <<< "$status"; then
+      return 0
+    fi
+    if (( waited == 600 )) || ! grep -qx 'ActiveState=activating' <<< "$status"; then break; fi
+    sleep 5 || break
+  done
+  echo 'Cannot confirm google-startup-scripts.service finished before Runner rollback' >&2
+  return 1
+}
+wait_for_gcp_startup || exit 1
+`
+
 export const renderPolicyScripts = (target: UpgradeTarget): UpgradePolicyScripts => {
   assertUpgradeTarget(target)
+  const startup = target.allowDowngrade ? waitForGcpStartup : ''
   return {
-    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', 'validate')}echo "runner binary or kernel needs updating"
+    validate: `${SHEBANG}${startup}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', 'validate')}echo "runner binary or kernel needs updating"
 exit 101
 `,
     /*
@@ -565,7 +584,7 @@ exit 101
      * are exactly right — a second vocabulary. A heredoc keeps one copy of the
      * work and one place where 0 becomes 100.
      */
-    enforce: `${SHEBANG}set -u
+    enforce: `${SHEBANG}${startup}set -u
 bash <<'BOXLITE_RUNNER_UPGRADE'
 ${renderUpgradePayload(target, 'enforce')}
 BOXLITE_RUNNER_UPGRADE
