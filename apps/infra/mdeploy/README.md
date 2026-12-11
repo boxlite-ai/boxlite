@@ -253,7 +253,7 @@ A preview with existing legacy fields shows the field adoption and identifies VM
 
 For an existing fleet, the final Pulumi update writes startup metadata after policy publication. It adds an engine operation, with one canary observation window for the rollout. The final Runner preview includes policies, VMs and their artifact grant so an obsolete grant appears as a deletion.
 
-Before boot publication, mdeploy checks the preceding Pulumi update and compares each assignment’s live OS Config revision with its checkpoint revision. A missing or changed revision stops publication. If a manual `runner:update` changed the policy, reconcile that drift before retrying.
+Before boot publication, mdeploy checks the preceding Pulumi update and compares each assignment’s live OS Config revision with its checkpoint revision. A missing or changed revision stops publication. After a direct cloud edit, refresh the checkpoint and reconcile the selected Runner release before relying on its boot target.
 A Runner-only deployment can use a release that predates the Secret Server image when the selected infrastructure revision supports boot updates.
 
 API-only checks the API digest. A full deployment checks all images selected for its stage and cloud before the mstage callback.
@@ -261,7 +261,11 @@ API-only checks the API digest. A full deployment checks all images selected for
 For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
 On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
 For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
-For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
+For an intentional rollback, run `npm run runner:update -- --stage <stage> --version 1.2.1 --allow-downgrade` from `apps/infra`. On GCP the operator needs the stage configuration, Pulumi passphrase and write access to its existing stack.
+
+The command publishes the canary and then each zonal fleet policy. It waits for every targeted host to report compliance with that batch’s revision before advancing. After the final batch, it writes the selected release into each Runner VM’s startup metadata.
+
+Both entry points hold the stage stack lock during writes. An intervening update between batches stops the older rollout before its next write. Retry with the intended version after the active rollout finishes.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 
 Dev and stage accept a full SHA, an open mergeable PR into `main`, or `HEAD` (the workflow commit). Commit deployments run infrastructure and build the selected components at that resolved SHA. A stable version uses the workflow commit for infrastructure and pinned release artifacts in every stage. Prod requires the workflow on `main` and a release commit reachable from `main`. Dev and stage also admit custom workflow branches.

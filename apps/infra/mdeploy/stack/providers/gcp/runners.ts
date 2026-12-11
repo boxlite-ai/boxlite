@@ -794,7 +794,10 @@ udevadm trigger --name-match=kvm || true`,
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
       const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
       const policyUrn = `urn:pulumi:${$app.stage}::${$app.name}::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::${batch.resourceName}`
-      const policyGrant = (preservePolicyGrant ? consumers.has(policyUrn) : build) ? staged : []
+      const manual = startup.manualPolicy
+      const selected = manual?.resourceName === batch.resourceName
+      const retainGrant = preservePolicyGrant || (manual !== undefined && !selected)
+      const policyGrant = (retainGrant ? consumers.has(policyUrn) : build) ? staged : []
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
@@ -810,7 +813,7 @@ udevadm trigger --name-match=kvm || true`,
               labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
             })),
           },
-          osPolicies: [
+          osPolicies: selected ? $util.secret(manual.osPolicies) : [
             {
               id: request.deploySecretFetch ? ENROLLED_RUNNER_POLICY : 'runner-binary',
               mode: 'ENFORCEMENT',
@@ -849,6 +852,7 @@ udevadm trigger --name-match=kvm || true`,
           skipAwaitRollout: false,
         },
         {
+          ...(selected && { ignoreChanges: ['rollout', 'instanceFilter'] }),
           aliases: batch.zone === legacyFleetZone && batch.resourceName !== 'RunnerBinary' ? [{ name: 'RunnerBinaryFleet' }] : [],
           // The policy may publish before existing boot metadata changes.
           dependsOn: [...instances, ...dependsOn, ...policyGrant, ...(previousBatch ? [previousBatch] : [])],

@@ -27,7 +27,8 @@ import {
 } from './dns-authorization.ts'
 import { spawnWith } from './upgrade-runners.ts'
 import { randomUUID } from 'node:crypto'
-import { grantUrn, runnerInstances, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import { grantUrn, runnerInstances, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -151,7 +152,14 @@ const createStack: StackFactory = async ({ projectName, stackName, program, envV
     : automation.LocalWorkspace.createOrSelectStack(stack, workspace)
 }
 
+type ManualBatch = ManualPolicy & {
+  name: string
+  zone: string
+  revision: string
+  waitForCompliance: (revision: string) => void
+}
 export type PulumiDeployInput = {
+  manual?: { binary: ResolvedRunnerBinary; batches: ManualBatch[] }
   intent?: Intent
   components?: Components
   config: Pick<MstageConfig, 'root'>
@@ -187,6 +195,7 @@ const definedOnly = (environment: NodeJS.ProcessEnv): Record<string, string> =>
 export const pulumiDeploy = async ({
   intent = 'deploy',
   components = 'api+runner',
+  manual,
   config,
   scope,
   identity,
@@ -288,7 +297,16 @@ export const pulumiDeploy = async ({
     app, stage, project, components, environment, readResources,
     region: scope.region, zone: scope.zone, cwd: config.root,
   }
-  type Step = { phase: RunnerPhase; targets?: string[] }
+  type Step = { phase: RunnerPhase; targets?: string[]; batch?: ManualBatch }
+  function assignment(resources: DeployedResource[], batch: ManualBatch) {
+    const urn = `urn:pulumi:${stage}::${app}::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::${batch.resourceName}`
+    const resource = resources.find(r => !r.delete && r.urn === urn)
+    if (resource?.outputs?.name?.split('/').at(-1) !== batch.name || resource?.outputs?.location !== batch.zone ||
+        !resource?.outputs?.revisionId) {
+      throw new PulumiDeployError(`Missing checkpoint revision for ${batch.zone}/${batch.name}; reconcile the stage`)
+    }
+    return { urn, revision: resource.outputs.revisionId }
+  }
   function steps(resources: DeployedResource[]): Step[] {
     const current = { app, stage, environment, resources }
     if (components === 'api') return [{ phase: 'api', targets: componentTargets({ ...current, components }) }]
@@ -299,6 +317,19 @@ export const pulumiDeploy = async ({
     if (components === 'runner') {
       const policyTargets = componentTargets({ ...current, components })
       const bootTargets = runnerStartupTargets(current)
+      if (manual) {
+        const policies = manual.batches.map(batch => assignment(resources, batch).urn)
+        const grant = grantUrn(app, stage) + '*'
+        if (!policies.length || JSON.stringify([...policies, grant]) !== JSON.stringify(policyTargets)) {
+          throw new PulumiDeployError('Live Runner batches differ from the stage checkpoint; reconcile the fleet through mdeploy')
+        }
+        return [
+          ...manual.batches.map((batch, i): Step => ({
+            phase: 'policy', batch, targets: [policies[i]!, grant, ...(i === 0 ? legacy : [])],
+          })),
+          { phase: 'boot', targets: bootTargets },
+        ]
+      }
       // Previews cannot advance the checkpoint. Include every old grant consumer in the final preview.
       return [
         { phase: 'policy', targets: [...policyTargets, ...legacy] },
@@ -322,14 +353,22 @@ export const pulumiDeploy = async ({
       if (precedingUpdate) {
         const last = await stack.info(false)
         if (last?.message !== precedingUpdate || last.result !== 'succeeded') {
-          throw new Error('Another stack update intervened before Runner boot publication; retry the deployment')
+          throw new Error('Another stack update intervened during the Runner rollout; retry the deployment')
         }
       }
       const resources = await readResources()
       const currentPlan = steps(resources)
-      const current = currentPlan.find(s => s.phase === step.phase)
+      const current = currentPlan.find(s => s.phase === step.phase && s.batch === step.batch)
       if (!current || JSON.stringify(current.targets) !== JSON.stringify(step.targets)) {
         throw new Error('Scoped targets changed before execution; review the stage with --components api+runner')
+      }
+      if (manual && step.batch) {
+        const pending = precedingUpdate ? [step.batch] : manual.batches
+        for (const batch of pending) {
+          if (assignment(resources, batch).revision !== batch.revision) {
+            throw new PulumiDeployError(`Preflight revision differs from the checkpoint for ${batch.name}; refresh the stage and retry`)
+          }
+        }
       }
       const legacy = components === 'runner'
         ? runnerInstances(app, stage, resources).filter(vm => vm.inputs?.metadataStartupScript !== undefined).map(vm => vm.urn)
@@ -342,7 +381,7 @@ export const pulumiDeploy = async ({
         verifyRunnerPolicyRevisions({ app, stage, resources, environment }, livePolicyRevision)
       }
       const installedRunner = components === 'api' ? installedRunnerSelector({ app, stage, environment, resources }) : undefined
-      return programWith({ ...programInput, installedRunner, phase: step.phase, preview: intent === 'diff',
+      return programWith({ ...programInput, installedRunner, manualBinary: manual?.binary, manualPolicy: step.batch, phase: step.phase, preview: intent === 'diff',
         readResources: async () => resources })()
     },
     envVars: environment,
@@ -375,9 +414,14 @@ export const pulumiDeploy = async ({
     for (const planned of plan) {
       step = planned
       if (step.targets) log(`pulumi ${step.phase} targets: ${step.targets.join(', ')}`)
-      await ACT[intent](stack, { onOutput, ...(message ? { message: `${message} (${step.phase})` } : {}),
+      const phaseMessage = message && `${message} (${step.batch?.resourceName ?? step.phase})`
+      await ACT[intent](stack, { onOutput, ...(phaseMessage ? { message: phaseMessage } : {}),
         ...(step.targets ? { target: step.targets, targetDependents: false } : {}) })
-      if (message) precedingUpdate = `${message} (${step.phase})`
+      precedingUpdate = phaseMessage
+      if (step.batch) {
+        const published = assignment(await readResources(), step.batch)
+        step.batch.waitForCompliance(published.revision)
+      }
     }
     return 0
   } catch (error) {
