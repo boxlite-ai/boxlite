@@ -1672,6 +1672,7 @@ mod tests {
             ca_certs: Vec::new(),
             devices: Vec::new(),
             resources: None,
+            mount_managed_opencode: false,
         }
     }
 
