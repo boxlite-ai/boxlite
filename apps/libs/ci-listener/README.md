@@ -416,27 +416,34 @@ no configured limit. A new reservation checks current counter versions when it c
 
 A signed queued webhook or an authorized repository scan wakes its matching label. The inbox retains one record per installation and workflow job ID while that job is queued. Empty polls and scale-set acquisitions preserve those records across takeover.
 
-A signed job lifecycle event or an authorized job-status check clears its matching job. A newer notice arriving during a poll or session close gets its own poll.
+A signed job lifecycle event or an authorized job-status check clears its matching job. Two queued jobs for the same label wake one listener and retain separate inbox records.
 
-```mermaid
-sequenceDiagram
-    participant Inbox as Durable job notices
-    participant L as Listener
-    participant G as GitHub Actions
-    Inbox->>L: Queued notice A
-    L->>G: Poll for A
-    G-->>L: Empty response, keep A pending
-    G-->>Inbox: Job A completed
-    Inbox->>L: No remaining demand
-    L->>G: Close idle session
-    Inbox->>L: Queued notice B during close
-    G-->>L: Session closed
-    L->>G: Open and poll for B
+Each scope admits up to 64 concurrent sessions in waiting order. A session yielding to another label or closing during shutdown keeps its registration. When a label has no queued notices, assignments, acquisitions or surviving workers, an empty poll starts retirement.
+
+```text
+Listener                         GitHub Actions
+   │── poll with capacity 0 ────────▶│
+   │◀─ message or empty response ───│  A message resumes ordinary scheduling.
+   │── read original numeric ID ────▶│
+   │◀─ identity and counters ───────│
+   │   record intent in journal     │
+   │── DELETE original numeric ID ─▶│
+   │◀─ 204 ─────────────────────────│
+   │   clear ID and session cursor  │
+   ⋮                                ⋮
+   │── look up stable name ─────────▶│  First queued notice after retirement.
+   │── create if absent, then poll ─▶│
 ```
 
-Each scope admits up to 64 concurrent sessions in waiting order. After a poll reconciles outstanding work, the session advertises its updated capacity. An empty poll on an idle set can then close the session when no acquisition or worker, including a worker awaiting cleanup, remains.
+A new notice can interrupt the zero-capacity poll. Retirement requires the original ID, name, runner group and labels, plus seven explicit zero job and runner counters from GitHub. The journal fences the registration and scope activity against concurrent worker admission.
 
-Takeover restores saved assignments and acquisitions and the labels of outstanding workers.
+Worker activity on another label can invalidate that check. The listener keeps its session and checks again before retiring the set.
+
+The listener holds the drained session through deletion. After a lost reply or takeover, it checks the original numeric ID. An exact-ID 404 or JSON null clears the old ID and cursor while preserving the managed name.
+
+If the old set has work, the listener resumes it. An inconclusive lookup leaves the intent in the journal for another attempt. Notices that arrive during deletion wake one replacement for that label, and GitHub determines when each job is assigned.
+
+A registration already parked at rollout, or retained through shutdown, can reopen under its existing ID on the first wake. Its next completed idle retirement enables a fresh registration.
 
 An idle repository incurs no per-label capacity reads or Actions polls. Lease renewal, inbox discovery and bounded repository scans continue; a missed webhook can delay the first job until compensation finds it.
 

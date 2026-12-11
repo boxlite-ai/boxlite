@@ -41,6 +41,7 @@ class ActionsFixture {
   readonly requests: string[] = []
   readonly acquired: number[][] = []
   discoverCustom = false
+  backgroundLabel?: string
   defaultSet?: FixtureScaleSet
   labels = ['boxlite']
   rejectAcquisition = new Set<number>()
@@ -52,6 +53,8 @@ class ActionsFixture {
   readonly throttledSets = new Map<number, number>()
   rejectNextPoll = false
   target = 0
+  readonly registrations: FixtureScaleSet[] = []
+  readonly pollCapacities: number[] = []
   private readonly sets = new Map<number, FixtureScaleSet>()
   get definition() {
     return this.sets.get(9)
@@ -148,9 +151,15 @@ class ActionsFixture {
     const data = options.body ? JSON.parse(String(options.body)) : undefined
     if (path.endsWith('/runnerscalesets')) {
       if (method === 'POST') {
-        if (this.discoverCustom && data.labels.some((label: { name: string }) => label.name === 'boxlite'))
+        if (
+          data.labels.some(
+            (label: { name: string }) =>
+              label.name === this.backgroundLabel || (this.discoverCustom && label.name === 'boxlite'),
+          )
+        )
           return Response.json((this.defaultSet = { ...data, id: 8 }))
-        const set = { ...data, id: 9 + this.sets.size }
+        const set = { ...data, id: 9 + this.registrations.length }
+        this.registrations.push(set)
         this.sets.set(set.id, set)
         return Response.json(set)
       }
@@ -186,10 +195,23 @@ class ActionsFixture {
       })
     }
     const set = this.sets.get(setId)
+    if (setRoute && !set && !suffix) return new Response(null, { status: 404 })
+    if (set && !suffix && method === 'DELETE') {
+      this.sets.delete(setId)
+      return new Response(null, { status: 204 })
+    }
     if (set && !suffix && method === 'GET')
       return Response.json({
         ...set,
-        statistics: { totalAssignedJobs: this.target, totalAcquiredJobs: this.acquiredCount },
+        statistics: {
+          totalAssignedJobs: this.target,
+          totalAcquiredJobs: this.acquiredCount,
+          totalAvailableJobs: 0,
+          totalRunningJobs: 0,
+          totalRegisteredRunners: this.runners.size,
+          totalBusyRunners: 0,
+          totalIdleRunners: 0,
+        },
       })
     if (set && suffix === '/sessions' && method === 'POST') {
       const sessionId = randomUUID()
@@ -201,8 +223,9 @@ class ActionsFixture {
         statistics: { totalAssignedJobs: this.target, totalAcquiredJobs: this.initialAcquired },
       })
     }
-    if (set && method === 'DELETE' && suffix?.startsWith('/sessions/')) return new Response(null, { status: 204 })
+    if (method === 'DELETE' && suffix?.startsWith('/sessions/')) return new Response(null, { status: set ? 204 : 404 })
     if (path === '/messages' && method === 'GET') {
+      this.pollCapacities.push(Number(new Headers(options.headers).get('X-ScaleSetMaxCapacity')))
       if (this.rejectNextPoll) {
         this.rejectNextPoll = false
         return new Response('private response body', { status: 503 })
@@ -287,7 +310,21 @@ const scenarios = [
   'keeps a queued job across an empty poll with spare capacity',
   'keeps a queued wake when a zero-capacity poll reports another job completed',
   'keeps a replacement job awake when the original job completes during its poll',
-  'parks an empty session and wakes on a new signed notice during close',
+  'retires an idle set once for two concurrent wakes',
+  'retires an idle set and reconciles a lost reply on takeover',
+  'retires an idle set and finds a replacement after its create reply is lost',
+  'retires an idle set and fences a late DELETE reply after takeover',
+  'retires an idle set and leaves it parked until demand returns',
+  'preserves an idle set when demand interrupts its drain',
+  'preserves an idle set when the drain returns a job offer',
+  'preserves an idle set when a provider counter is missing',
+  'preserves an idle set when its identity changes',
+  'preserves an idle set when a worker is reserved during its last read',
+  'retires an idle set after another label claims a slot during its journal commit',
+  'retires an idle set after draining the original registration again on takeover',
+  'preserves an idle set with assigned work after an uncertain DELETE',
+  'preserves an idle set while its deletion outcome is unknown',
+  'preserves an idle set when the admin exchange returns 404 on takeover',
   'does not retry registration after the only queued job completes during backoff',
   'replays a queued notice after takeover interrupts its first poll',
   'subtracts assigned jobs from acquired holds on an idle poll',
@@ -396,10 +433,11 @@ for (const storage of ['sqlite', 'postgres'])
           installation: { id: 0, account: { ...fixture.repository.owner, type: 'User' } },
           runners: { kind: 'repository', repository: fixture.repository, allowPrivate: true, allowPublic: false },
         }
+        const checksSetRetirement = scenario.includes('an idle set')
         let source: CredentialSource = { kind: 'pat', repository: 21, token: () => 'local-token' }
         if (
           scenario === 'keeps a replacement job awake when the original job completes during its poll' ||
-          scenario === 'parks an empty session and wakes on a new signed notice during close' ||
+          checksSetRetirement ||
           scenario === 'does not retry registration after the only queued job completes during backoff' ||
           scenario === 'checks an organization runner group' ||
           scenario === 'starts an organization worker with the custom resource label'
@@ -905,48 +943,226 @@ for (const storage of ['sqlite', 'postgres'])
             }
             return
           }
-          if (scenario === 'parks an empty session and wakes on a new signed notice during close') {
-            let closing = false
-            let resume!: () => void
-            const release = new Promise<void>((resolve) => {
-              resume = resolve
+          if (checksSetRetirement) {
+            const oldPath = '/tenant/_apis/runtime/runnerscalesets/9'
+            let key: string
+            const registration = async () => {
+              key ??= (await state.scan(policyOwner!, { prefix: 'scale-set/' }))[0].key
+              const payload = (await state.read([key]))[0]?.payload
+              if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error('Missing registration')
+              return payload
+            }
+            const uncertain = scenario.includes('uncertain DELETE')
+            const credential404 = scenario.includes('admin exchange returns 404')
+            const unknown = credential404 || scenario.includes('outcome is unknown')
+            const late = scenario.includes('late DELETE')
+            const lost = scenario.includes('lost reply')
+            const parked = scenario.includes('parked until')
+            const redrain = scenario.includes('draining the original')
+            const reserveDuringRead = scenario.includes('reserved during its last read')
+            if (lost) fixture.labels = ['boxlite-1vcpu-1gbmem-10gbdisk']
+            const job = (id: number, status: 'queued' | 'completed' = 'queued') => signedJob(id, status, fixture.labels)
+            let reservedSet: number | undefined
+            let deleting = false
+            let uncertainReads = 0
+            let release!: () => void
+            const reply = new Promise<void>((resolve) => {
+              release = resolve
             })
             fetch.mockImplementation(async (input, options = {}) => {
-              if (options.method === 'DELETE' && new URL(String(input)).pathname.includes('/sessions/')) {
-                closing = true
-                await release
+              const path = new URL(String(input)).pathname
+              if (path === oldPath && options.method === 'DELETE') {
+                if (deleting && redrain) return fixture.fetch(input, options)
+                deleting = true
+                if (uncertain) fixture.target = 1
+                const response = uncertain || unknown || redrain ? undefined : await fixture.fetch(input, options)
+                await reply
+                if (lost || uncertain || unknown || redrain) throw Error('Lost DELETE response')
+                return response!
               }
-              return fixture.fetch(input, options)
+              if (deleting && credential404 && path === '/actions/runner-registration') {
+                uncertainReads++
+                return new Response(null, { status: 404 })
+              }
+              if (path === oldPath && deleting && options.method !== 'DELETE') {
+                if (unknown) {
+                  uncertainReads++
+                  return new Response(null, { status: 503 })
+                }
+                if (late) return Response.json(null)
+              }
+              const result = await fixture.fetch(input, options)
+              if (
+                scenario.includes('create reply is lost') &&
+                path.endsWith('/runnerscalesets') &&
+                options.method === 'POST' &&
+                fixture.registrations.length === 2
+              )
+                throw Error('Lost registration response')
+              if (path === oldPath && scenario.includes('identity changes') && fixture.pollCapacities.includes(0)) {
+                return Response.json({ ...(await result.json()), runnerGroupId: 88 })
+              }
+              if (path === oldPath && reserveDuringRead && fixture.pollCapacities.includes(0)) {
+                const [scopeRow] = await state.scan(policyOwner!, { prefix: 'scope/' })
+                const slot = await journal.reserve(
+                  policyOwner!,
+                  scopeRow.key,
+                  null,
+                  { limits: [{ maximum: 2, domain: 'organization' }] },
+                  { labels: fixture.labels, scaleSet: 9 },
+                )
+                reservedSet = slot?.value.supply?.scaleSet
+              }
+              return result
             })
+            const peerClaimsSlot = scenario.includes('another label claims')
+            if (peerClaimsSlot) {
+              fixture.backgroundLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
+              const commit = state.commit.bind(state)
+              let interleaved = false
+              jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+                const intent = args[1].find(
+                  ({ key, payload }) =>
+                    key.startsWith('scale-set/') &&
+                    payload &&
+                    typeof payload === 'object' &&
+                    !Array.isArray(payload) &&
+                    payload.retiring === true,
+                )
+                if (intent && !interleaved) {
+                  interleaved = true
+                  const [scopeRow] = await state.scan(args[0], { prefix: 'scope/' })
+                  const peer = await journal.reserve(
+                    args[0],
+                    scopeRow.key,
+                    null,
+                    { limits: [{ maximum: 2, domain: 'organization' }] },
+                    { labels: [fixture.backgroundLabel!], scaleSet: 8 },
+                  )
+                  reservedSet = peer?.value.supply?.scaleSet
+                }
+                return commit(...args)
+              })
+            }
+            let firstOwner: (() => Promise<void>) | undefined
             try {
               stop = start(false)
-              const first = signedJob(901)
+              const first = job(901)
               expect(await listener!.receive(first)).toBe('stored')
               expect(await listener!.receive(first)).toBe('duplicate')
-              await until(() => fixture.requests.includes('GET /messages'))
+              await until(() => fixture.pollCapacities.length > 0)
               const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
               try {
-                await listener!.receive(signedJob(901, 'completed'))
+                await listener!.receive(job(901, 'completed'))
                 await until(() => observed.mock.calls.some(([notices]) => notices.length === 0))
               } finally {
                 observed.mockRestore()
               }
               fixture.idle()
-              await until(() => closing || fixture.requests.filter((request) => request === 'GET /messages').length > 1)
-              expect(closing).toBe(true)
-              expect(fixture.sessions).toHaveLength(1)
-              expect(await listener!.receive(signedJob(902))).toBe('stored')
-              await until(() =>
-                observe.mock.calls.some(([event]) => event.event === 'ci-job-notification' && event.jobId === 902),
+              await until(
+                () => fixture.pollCapacities.length > 1 || fixture.requests.some((r) => r.includes('/sessions/')),
               )
-              resume()
+              expect(fixture.pollCapacities).toEqual([2, 0])
+              if (scenario.includes('interrupts its drain') || scenario.includes('returns a job offer')) {
+                if (scenario.includes('interrupts its drain')) {
+                  await listener!.receive(job(902))
+                  await until(() => fixture.pollCapacities.length > 2)
+                  expect(fixture.pollCapacities.at(-1)).toBe(2)
+                }
+                fixture.publish(1, 0, [902])
+                await until(() => fixture.acknowledged.includes(1))
+                expect(fixture.acquired).toEqual([[902]])
+                expect(deleting).toBe(false)
+                return
+              }
+              if (scenario.includes('counter is missing')) fixture.acquiredCount = undefined
+              fixture.idle()
+              if (
+                scenario.includes('counter is missing') ||
+                scenario.includes('identity changes') ||
+                reserveDuringRead
+              ) {
+                await until(() => fixture.pollCapacities.length > 2 || errors.length > 0)
+                expect(deleting).toBe(false)
+                expect(fixture.definition?.id).toBe(9)
+                if (reserveDuringRead) expect(reservedSet).toBe(9)
+                return
+              }
+              if (peerClaimsSlot) {
+                await until(() => deleting || errors.length > 0)
+                expect(errors).toEqual([])
+                expect(deleting).toBe(true)
+                expect(reservedSet).toBe(8)
+                release()
+                await until(async () => (await registration()).set === null)
+                await listener!.receive(job(902))
+                await until(() => fixture.sessions.length === 2)
+                expect(fixture.registrations[1]).toEqual({ ...fixture.registrations[0], id: 10 })
+                return
+              }
+              await until(() => deleting)
+              expect(await registration()).toMatchObject({ set: 9, retiring: true })
+              if (parked) {
+                release()
+                await until(async () => (await registration())?.set === null)
+                expect(fixture.registrations).toHaveLength(1)
+              }
+              const notices = ['notice/1/902', 'notice/1/903']
+              expect(await Promise.all([listener!.receive(job(902)), listener!.receive(job(903))])).toEqual([
+                'stored',
+                'stored',
+              ])
+              expect((await state.read(notices)).map((row) => row.key).sort()).toEqual(notices)
+              let previousErrors = errors.length
+              if (lost || uncertain || unknown || late || redrain) {
+                firstOwner = stop
+                if (!late) {
+                  release()
+                  await firstOwner()
+                  firstOwner = undefined
+                }
+                previousErrors = errors.length
+                stop = start(false)
+              } else release()
+              if (unknown) {
+                await until(
+                  async () =>
+                    uncertainReads > 0 && (errors.length > previousErrors || (await registration()).set !== 9),
+                )
+                expect(await registration()).toMatchObject({ set: 9, retiring: true })
+                expect(fixture.registrations).toHaveLength(1)
+                return
+              }
               await until(() => fixture.sessions.length === 2)
-              fixture.publish(1, 0, [902])
+              if (redrain) {
+                await until(() => fixture.pollCapacities.length > 2)
+                expect(fixture.pollCapacities.at(-1)).toBe(0)
+                expect(fixture.registrations).toHaveLength(1)
+                fixture.idle()
+                await until(() => fixture.sessions.length === 3)
+              }
+              if (uncertain) {
+                await until(async () => (await registration())?.assigned === 1)
+                expect(await registration()).toMatchObject({ set: 9, retiring: false })
+                expect(fixture.registrations).toHaveLength(1)
+                return
+              }
+              expect(fixture.registrations).toHaveLength(2)
+              expect(fixture.registrations[1]).toEqual({ ...fixture.registrations[0], id: 10 })
+              fixture.publish(1, 0, [902, 903])
               await until(() => fixture.acknowledged.includes(1))
-              expect(fixture.acquired).toEqual([[902]])
-              expect(await journal.used(scope.organization)).toBe(1)
+              if (late) {
+                release()
+                await firstOwner!()
+                firstOwner = undefined
+              }
+              expect(await registration()).toMatchObject({ set: 10, message: 1, session: fixture.sessions.at(-1) })
+              expect((await state.read(notices)).map((row) => row.key).sort()).toEqual(notices)
+              expect(fixture.acquired).toEqual([[902, 903]])
+              expect(await journal.used(scope.organization)).toBe(2)
             } finally {
-              resume()
+              release()
+              await firstOwner?.()
             }
             return
           }
