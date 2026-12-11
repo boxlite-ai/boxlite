@@ -1,9 +1,85 @@
-//! Execution discovery and recovery over a real `boxlite serve` and guest.
+//! Execution discovery and recovery over REST, using loopback fixtures or a real guest.
 
 mod common;
 
 use common::serve::ServeChild;
 use std::process::{Command, Stdio};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_inventory_only_prints_running_executions() {
+    use axum::{Json, Router, routing::get};
+    use boxlite::ExecutionInfo;
+    use serde_json::json;
+    use std::time::Duration;
+
+    let executions: Vec<ExecutionInfo> = [
+        ("live-id", "live-command", "running"),
+        ("completed-id", "finished-command", "completed"),
+        ("pending-id", "starting-command", "pending"),
+    ]
+    .into_iter()
+    .map(|(id, command, status)| ExecutionInfo {
+        execution_id: id.to_string(),
+        argv: vec![command.to_string()],
+        started_at: 1,
+        tty: false,
+        is_main_session: false,
+        status: status.to_string(),
+    })
+    .collect();
+    let inventory = json!({"executions": executions});
+    let app = Router::new()
+        .route(
+            "/v1/boxes/inventory-box",
+            get(|| async {
+                Json(json!({
+                    "box_id": "inventory-box", "status": "running",
+                    "created_at": "2026-11-05T00:00:00Z",
+                    "updated_at": "2026-11-05T00:00:00Z",
+                    "image": "alpine:latest", "cpus": 1, "memory_mib": 128
+                }))
+            }),
+        )
+        .route(
+            "/v1/boxes/inventory-box/executions",
+            get(move || {
+                let inventory = inventory.clone();
+                async move { Json(inventory) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["--format", "table"][..],
+        &["--format", "json"][..],
+        &["--format", "yaml"][..],
+        &["--quiet"][..],
+    ] {
+        let output = assert_cmd::Command::new(env!("CARGO_BIN_EXE_boxlite"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .arg("--home")
+            .arg(home.path())
+            .args(["--url", &url, "top", "inventory-box"])
+            .args(args)
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("live-id"), "{args:?}: {output}");
+        assert!(!output.contains("completed-id"), "{args:?}: {output}");
+        assert!(!output.contains("finished-command"), "{args:?}: {output}");
+        assert!(!output.contains("pending-id"), "{args:?}: {output}");
+        assert!(!output.contains("starting-command"), "{args:?}: {output}");
+    }
+    server.abort();
+}
 
 #[test]
 fn execution_inventory_and_recovery_across_cli_processes() {

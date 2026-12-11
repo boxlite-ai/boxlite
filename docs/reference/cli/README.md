@@ -570,11 +570,19 @@ boxlite exec -e DEBUG=1 -w /app mybox -- pytest tests/
 
 **Synopsis:** `boxlite top [OPTIONS] BOX`
 
-List live guest executions, including the box's init process. The list is read
-from the guest and does not start a configured or stopped box. A paused box is
-rejected with an invalid-state error. Execution IDs are canonical guest IDs and
-can be used by `attach`, `kill`, and `signal`, including from a different CLI
-process.
+List running guest executions, including the box's init process. `top` filters
+the SDK/REST inventory to `status: running` before table, JSON, YAML, or quiet
+output, so retained completed executions do not appear. Reading inventory does
+not start a configured or stopped box. A paused box is rejected with an
+invalid-state error. Execution IDs are canonical guest IDs and can be used by
+`attach`, `kill`, and `signal`, including from a different CLI process.
+
+SDK/REST inventory also includes completed executions, including nonzero and
+signal exits. Output normally remains for five minutes after output settles,
+followed by fifty-five minutes of terminal metadata. Capacity pressure can
+shorten retention, readers can extend it, polling does not renew it, and guest
+shutdown clears records. Get/wait provides results; list membership does not
+guarantee attachable output.
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|

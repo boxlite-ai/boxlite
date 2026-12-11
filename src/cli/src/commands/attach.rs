@@ -25,7 +25,7 @@ pub async fn execute(args: AttachArgs, global: &GlobalFlags) -> anyhow::Result<i
         .list()
         .await?
         .into_iter()
-        .find(|item| item.execution_id == args.execution_id)
+        .find(|item| item.execution_id == args.execution_id && item.status == "running")
         .ok_or_else(|| anyhow::anyhow!("No such execution: {}", args.execution_id))?;
     let options = AttachOptions::execution(&args.execution_id);
     let options = if args.no_stdin {

@@ -94,6 +94,7 @@ curl -s -X DELETE http://localhost:8080/v1/demo/boxes/$BOX_ID \
 | `/{prefix}/boxes/{id}/start` | POST | Start box |
 | `/{prefix}/boxes/{id}/stop` | POST | Stop box |
 | `/{prefix}/boxes/{id}/exec` | POST | Start an asynchronous command (`sync: false`, default) or run synchronously and return exit code + bounded stdout/stderr (`sync: true`) |
+| `/{prefix}/boxes/{id}/executions` | GET | Running and retained completed guest inventory |
 | `/{prefix}/boxes/{id}/executions/{eid}` | GET | Execution status |
 | `/{prefix}/boxes/{id}/executions/{eid}/signal` | POST | Send signal |
 | `/{prefix}/boxes/{id}/executions/{eid}/resize` | POST | Resize TTY |
@@ -102,10 +103,18 @@ curl -s -X DELETE http://localhost:8080/v1/demo/boxes/$BOX_ID \
 | `/{prefix}/boxes/{id}/metrics` | GET | Box metrics |
 | `/{prefix}/metrics` | GET | Runtime metrics |
 
-Execution status, signal, and resize resolve a live session from the guest
-registry when this server holds no local handle — for example the main command,
-or a session started before a server restart. A 404 means the guest does not
-list it either, not merely that the local handle is missing.
+Execution status, signal, and resize resolve guest sessions when this server
+holds no local handle, including the main command and completed sessions.
+Inventory forwards `status: running | completed`; get/wait supplies results.
+Fresh completed recovery waits for its retained result before returning status,
+while running recovery remains nonblocking and never claims an output reader.
+
+Completed output normally remains for five minutes after output settles,
+followed by fifty-five minutes of terminal metadata. Capacity pressure can
+shorten retention, readers can extend it, polling never renews it, and guest
+shutdown clears records. Listed sessions may have no attachable output.
+A 404 means the guest no longer exposes that execution, rather than merely
+that this server lacks a handle.
 
 **Not implemented:** the `/{prefix}/images…` and `/{prefix}/images/registries…` routes, WebSocket TTY.
 

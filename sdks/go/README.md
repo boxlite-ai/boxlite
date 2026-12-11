@@ -160,14 +160,26 @@ if err != nil {
 fmt.Println(res.ExitCode, res.Stdout, res.StdoutTruncated)
 ```
 
-### Live Execution Discovery and Recovery
+### Execution Discovery and Recovery
 
-`box.Executions().List(ctx)` returns `[]ExecutionInfo` from the live guest,
-including its main process (`IsMainSession`). Fields are `ExecutionID` (canonical guest
-ID), `Argv`, `StartedAt` (Unix milliseconds), `TTY`, and `IsMainSession`.
-Completed executions disappear. Listing never boots the box; a stopped or
-not-yet-started box returns an empty slice, and a paused box returns an
-invalid-state error.
+`box.Executions().List(ctx)` returns `[]ExecutionInfo` from the guest inventory,
+including its main process (`IsMainSession`). Fields are `ExecutionID` (canonical
+guest ID), `Argv`, `StartedAt` (Unix milliseconds), `TTY`, `IsMainSession`, and
+`Status` (`"pending"`, `"running"`, or `"completed"`, JSON key `status`). A pending
+entry's process has not started yet. Completed includes successful, failed, and
+signaled executions; use `Get` and `Wait` for results.
+Listing never boots the box; a stopped or not-yet-started box returns an empty
+slice, and a paused box returns an invalid-state error.
+
+Completed output normally remains for five minutes after output settles, followed
+by fifty-five minutes of terminal metadata. The output cache is bounded to
+64 entries / 8 MiB, and terminal metadata to 1,024 entries / 5 MiB. Pressure can
+evict earlier; active readers can extend retention. These are normal windows,
+not guaranteed minimums. Polling does not renew them, and guest shutdown clears
+the inventory. A listed ID does not guarantee available output; absence does not
+prove that a command never ran. Rebuild Go consumers with matching native C
+headers and libraries because the inventory element layout includes an owned
+status string.
 
 `box.Executions().Get(ctx, id)` recovers a control-only `*Execution`: `ID()`,
 `Wait`, `Kill`, `Signal`, and `ResizeTTY` work without claiming stdout/stderr.
@@ -188,7 +200,7 @@ if err != nil {
 	log.Fatal(err)
 }
 for _, info := range executions {
-	if info.IsMainSession {
+	if info.IsMainSession || info.Status != "running" {
 		continue
 	}
 	control, err := box.Executions().Get(ctx, info.ExecutionID)

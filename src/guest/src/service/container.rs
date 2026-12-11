@@ -936,6 +936,7 @@ impl ContainerService for GuestServer {
                             started_at: init_started_at,
                             tty: init_tty,
                             is_main_session: true,
+                            status: "running".into(),
                         });
                         if !self
                             .registry

@@ -202,7 +202,7 @@ class SyncBox:
         return self._network
 
     def executions(self) -> "SyncExecutions":
-        """Get the live execution namespace without starting the box."""
+        """Get the execution namespace without starting the box."""
         from ._executions import SyncExecutions
 
         if self._executions is None:

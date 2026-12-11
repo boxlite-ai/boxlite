@@ -2,7 +2,9 @@
 
 use std::future::ready;
 
-use super::super::handlers::executions::{finish_sync_execution, get_execution, start_execution};
+use super::super::handlers::executions::{
+    finish_sync_execution, get_execution, kill_execution, resize_tty, send_signal, start_execution,
+};
 use super::*;
 
 async fn sync_response_json(response: axum::response::Response) -> serde_json::Value {
@@ -259,7 +261,9 @@ async fn sync_exec_prevents_auto_stop_and_cancellation_restarts_the_idle_window(
 
 async fn recorded_exit(state: &AppState, box_id: &str, exec_id: &str, code: i32) {
     let (execution, _out, _err, _input, result) = Execution::stub(exec_id);
-    state.watch_recovered(box_id, exec_id, execution).await;
+    state
+        .watch_recovered(box_id, exec_id, execution, false)
+        .await;
     result
         .send(boxlite::ExecResult {
             exit_code: code,
@@ -301,9 +305,11 @@ async fn recovered_status_uses_the_canonical_box_after_exit() {
 async fn repeated_pending_recovery_drops_the_duplicate_waiter() {
     let state = lifecycle_state();
     let (first, _out1, _err1, _input1, result1) = Execution::stub("exec-1");
-    state.watch_recovered("box-1", "exec-1", first).await;
+    state.watch_recovered("box-1", "exec-1", first, false).await;
     let (second, _out2, _err2, _input2, result2) = Execution::stub("exec-1");
-    state.watch_recovered("box-1", "exec-1", second).await;
+    state
+        .watch_recovered("box-1", "exec-1", second, false)
+        .await;
     let duplicate_released = tokio::time::timeout(Duration::from_secs(1), result2.closed()).await;
     result1
         .send(boxlite::ExecResult {
@@ -326,7 +332,7 @@ async fn recovered_wait_failure_is_not_an_execution_exit() {
     let state = Arc::new(state);
     let (execution, _out, _err, _input, result) = Execution::stub("exec-1");
     state
-        .watch_recovered(STUB_BOX_ID, "exec-1", execution)
+        .watch_recovered(STUB_BOX_ID, "exec-1", execution, false)
         .await;
     drop(result);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -404,5 +410,120 @@ async fn recovered_terminal_uses_the_existing_retention_grace() {
     assert!(
         state.recovered_terminal("box-1", "exec-1").await.is_none(),
         "recovered status outlived the server's execution retention grace"
+    );
+}
+
+/// `status` is what the guest inventory reports for `exec-1`. Every control
+/// route answers 204, so a 404 can only come from the server's own gate.
+async fn control_upstream(status: &'static str) -> String {
+    let inventory = serde_json::json!([{
+        "execution_id": "exec-1", "argv": ["sh", "-c", "exit 7"],
+        "started_at": 1, "tty": false, "is_main_session": false, "status": status,
+    }]);
+    let app = axum::Router::new()
+        .route(
+            "/v1/boxes/{id}",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "box_id": STUB_BOX_ID, "name": STUB_BOX_NAME, "status": "running",
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                    "pid": null, "image": "alpine:latest", "cpus": 1, "memory_mib": 512,
+                    "auto_stop": 0, "auto_delete": 0, "auto_resume": true,
+                }))
+            }),
+        )
+        .route(
+            "/v1/boxes/{id}/executions",
+            axum::routing::get(move || {
+                let inventory = inventory.clone();
+                async move { axum::Json(serde_json::json!({"executions": inventory})) }
+            }),
+        )
+        .route(
+            "/v1/boxes/{id}/executions/{exec_id}",
+            axum::routing::get(move || async move {
+                axum::Json(serde_json::json!({
+                    "execution_id": "exec-1",
+                    "status": status,
+                    "exit_code": if status == "running" { None } else { Some(7) },
+                }))
+            })
+            .delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/v1/boxes/{id}/executions/{exec_id}/signal",
+            axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/v1/boxes/{id}/executions/{exec_id}/resize",
+            axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn control_handlers_admit_only_running_recovered_executions() {
+    for status in ["running", "completed", "pending"] {
+        let mut state = lifecycle_state();
+        let upstream = control_upstream(status).await;
+        state.runtime = BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(upstream)).unwrap();
+        let state = axum::extract::State(Arc::new(state));
+        let path = || axum::extract::Path((STUB_BOX_ID.to_string(), "exec-1".to_string()));
+        let expected = if status == "running" {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(
+            kill_execution(state.clone(), path()).await.status(),
+            expected,
+            "kill on a {status} execution"
+        );
+        assert_eq!(
+            send_signal(
+                state.clone(),
+                path(),
+                axum::Json(super::super::types::SignalRequest { signal: 15 })
+            )
+            .await
+            .status(),
+            expected,
+            "signal on a {status} execution"
+        );
+        assert_eq!(
+            resize_tty(
+                state,
+                path(),
+                axum::Json(super::super::types::ResizeRequest { cols: 80, rows: 24 })
+            )
+            .await
+            .status(),
+            expected,
+            "resize on a {status} execution"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_execution_reports_a_pending_inventory_entry() {
+    let upstream = control_upstream("pending").await;
+    let mut state = lifecycle_state();
+    state.runtime = BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(upstream)).unwrap();
+    let response = get_execution(
+        axum::extract::State(Arc::new(state)),
+        axum::extract::Path((STUB_BOX_ID.to_string(), "exec-1".to_string())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"execution_id": "exec-1", "status": "pending"})
     );
 }

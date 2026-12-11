@@ -1,5 +1,5 @@
 """
-SyncExecutions - Synchronous wrapper for the live execution namespace.
+SyncExecutions - Synchronous wrapper for the execution namespace.
 
 The owning box is resolved on every call, so a ``SyncSimpleBox`` that has not
 entered its context yet neither creates nor starts anything.
@@ -18,7 +18,7 @@ __all__ = ["SyncExecutions"]
 
 class SyncExecutions:
     """
-    Synchronous live-execution namespace for one box.
+    Synchronous execution inventory and recovery for one box.
 
     Usage:
         with SyncSimpleBox(image="alpine:latest") as box:
@@ -42,7 +42,7 @@ class SyncExecutions:
         return self._owner()
 
     def list(self) -> "list[ExecutionInfo]":
-        """List live guest executions without creating or starting a box."""
+        """List running and retained completed executions without creating or starting a box."""
         owner = self._box()
         if owner is None:
             return []
@@ -63,7 +63,7 @@ class SyncExecutions:
         )
 
     def attach(self, execution_id: str, *, stdin: bool = True) -> "SyncExecution":
-        """Attach to a listed live session without starting the box."""
+        """Attach available output to a listed session without starting the box."""
         from ._execution import SyncExecution
 
         owner = self._box()

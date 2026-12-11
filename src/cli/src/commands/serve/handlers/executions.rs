@@ -205,14 +205,20 @@ pub(in crate::commands::serve) async fn list_executions(
 
 enum ExecutionControl {
     Registered(Arc<ActiveExecution>),
-    Recovered(boxlite::Execution),
+    Recovered {
+        execution: boxlite::Execution,
+        completed: bool,
+    },
+    /// Listed by the guest, whose process has not started yet.
+    Pending,
 }
 
 impl ExecutionControl {
     fn execution(&self) -> &boxlite::Execution {
         match self {
             Self::Registered(active) => active.execution(),
-            Self::Recovered(execution) => execution,
+            Self::Recovered { execution, .. } => execution,
+            Self::Pending => unreachable!("running_execution_control rejects a pending entry"),
         }
     }
 }
@@ -236,18 +242,54 @@ async fn execution_control(
             .map(ExecutionControl::Registered);
     }
     drop(registry);
-    // Recovered sessions leave the guest's live inventory the moment they
-    // exit, and a control handle has nothing left to ask then. Watch the exit
-    // now so `GET /executions/{id}` keeps answering with the real code after —
-    // the runner's `watchRecovered` in serve form.
+    // Inventory distinguishes retained completion from a session still running
+    // or still starting. Guest calls hold no registry lock and never claim an
+    // output reader.
+    let listed = litebox
+        .executions()
+        .list()
+        .await
+        .map_err(|error| error_from_boxlite(&error))?
+        .into_iter()
+        .find(|info| info.execution_id == exec_id);
+    if listed.as_ref().is_some_and(|info| info.status == "pending") {
+        return Ok(ExecutionControl::Pending);
+    }
+    let completed = listed.is_some_and(|info| info.status == "completed");
     match litebox.executions().get(exec_id).await {
         Ok(execution) => {
             state
-                .watch_recovered(&canonical, exec_id, execution.clone())
+                .watch_recovered(&canonical, exec_id, execution.clone(), completed)
                 .await;
-            Ok(ExecutionControl::Recovered(execution))
+            Ok(ExecutionControl::Recovered {
+                execution,
+                completed,
+            })
         }
         Err(error) => Err(error_from_boxlite(&error)),
+    }
+}
+
+/// Signal, kill and resize act on a running session. A retained completed
+/// entry is discoverable and waitable, not a control target; a pending one
+/// answers not found until its process is running.
+#[allow(clippy::result_large_err)]
+async fn running_execution_control(
+    state: &AppState,
+    box_id: &str,
+    exec_id: &str,
+) -> Result<ExecutionControl, Response> {
+    match execution_control(state, box_id, exec_id).await? {
+        ExecutionControl::Recovered {
+            completed: true, ..
+        }
+        | ExecutionControl::Pending => Err(error_response(
+            StatusCode::NOT_FOUND,
+            format!("execution not found: {exec_id}"),
+            "NotFoundError",
+            "not_found",
+        )),
+        control => Ok(control),
     }
 }
 
@@ -275,13 +317,14 @@ async fn recover_attached_execution(
     // Both guest calls below are network round trips. Hold no registry lock
     // across them: recovery only has to be consistent at the insert, and a
     // stalled VM must not freeze status, signal, kill or AutoStop sweeps.
+    // Attachment follows a running session; a completed entry only reports status.
     let info = litebox
         .executions()
         .list()
         .await
         .map_err(|error| error_from_boxlite(&error))?
         .into_iter()
-        .find(|info| info.execution_id == exec_id)
+        .find(|info| info.execution_id == exec_id && info.status == "running")
         .ok_or_else(|| {
             error_response(
                 StatusCode::NOT_FOUND,
@@ -342,6 +385,16 @@ pub(in crate::commands::serve) async fn get_execution(
         Ok(control) => control,
         Err(response) => return response,
     };
+    if let Some(terminal) = state.recovered_terminal(&canonical, &exec_id).await {
+        return terminal_body(exec_id, &terminal);
+    }
+    if let ExecutionControl::Pending = &control {
+        return Json(serde_json::json!({
+            "execution_id": exec_id,
+            "status": "pending",
+        }))
+        .into_response();
+    }
     let (status, exit_code) = match &control {
         ExecutionControl::Registered(active) if active.is_done() => {
             ("completed", Some(active.exit_code()))
@@ -397,7 +450,7 @@ pub(in crate::commands::serve) async fn send_signal(
         );
     }
 
-    let active = match execution_control(&state, &box_id, &exec_id).await {
+    let active = match running_execution_control(&state, &box_id, &exec_id).await {
         Ok(control) => control,
         Err(response) => return response,
     };
@@ -426,7 +479,7 @@ pub(in crate::commands::serve) async fn kill_execution(
     State(state): State<Arc<AppState>>,
     Path((box_id, exec_id)): Path<(String, String)>,
 ) -> Response {
-    let active = match execution_control(&state, &box_id, &exec_id).await {
+    let active = match running_execution_control(&state, &box_id, &exec_id).await {
         Ok(control) => control,
         Err(response) => return response,
     };
@@ -456,7 +509,7 @@ pub(in crate::commands::serve) async fn resize_tty(
     Path((box_id, exec_id)): Path<(String, String)>,
     Json(req): Json<ResizeRequest>,
 ) -> Response {
-    let active = match execution_control(&state, &box_id, &exec_id).await {
+    let active = match running_execution_control(&state, &box_id, &exec_id).await {
         Ok(control) => control,
         Err(response) => return response,
     };

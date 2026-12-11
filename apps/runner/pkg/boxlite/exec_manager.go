@@ -152,6 +152,16 @@ type ManagedExec struct {
 	recovered       bool
 	streamExecution execHandle
 
+	// A terminal control result does not consume or discard retained output.
+	// handleMu also guards the optional stream handle, outputClosed and the
+	// retained-output drain.
+	outputClosed bool
+
+	// drainDone closes once output attached after completion has drained;
+	// drainErr records that drain's result.
+	drainDone <-chan struct{}
+	drainErr  error
+
 	// handleMu serializes all operations on `execution` and `stdinW`
 	// against the deferred Close in the wait goroutine. Without this,
 	// Signal/ResizeTTY/stdin Write can race handle.Close().
@@ -530,7 +540,6 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		return cached, nil
 	}
 	// The main session uses the container ID again after a box restart.
-	// Keep its terminal status until the guest reports that ID live again.
 	sessions, err := source.list(ctx)
 	if err != nil {
 		if cached != nil {
@@ -551,6 +560,16 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		}
 		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, id)
 	}
+	// A pending entry has no process yet, so there is nothing to control, watch
+	// or cache. It is adopted once the guest lists it running.
+	if info.Status == "pending" {
+		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, id)
+	}
+	// A completed entry settles for the cached result only while it is the same
+	// execution: a restarted main can exit before its next lookup.
+	if cached != nil && info.Status != "running" && cached.sameExecution(info.StartedAt) {
+		return cached, nil
+	}
 	handle, err := source.get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -562,10 +581,20 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		stdoutBus: newStreamBus(streamBusBacklogCap),
 		stderrBus: newStreamBus(streamBusBacklogCap),
 	}
+	if info.Status == "completed" {
+		code, err := handle.Wait(ctx)
+		if err != nil {
+			_ = handle.Close()
+			return nil, err
+		}
+		m.finishRecovered(execution, code, nil)
+	}
 	m.mu.Lock()
 	if current, exists := m.execs[id]; exists && current != cached {
 		m.mu.Unlock()
-		_ = handle.Close()
+		if !execution.closed {
+			_ = handle.Close()
+		}
 		if current.BoxID != boxID {
 			return nil, fmt.Errorf("%w: %s", ErrBoxMismatch, id)
 		}
@@ -573,7 +602,13 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 	}
 	m.execs[id] = execution
 	m.mu.Unlock()
-	go m.watchRecovered(execution)
+	if cached != nil {
+		// Nothing attaches to the replaced entry again; release its subscribers.
+		cached.closeOutput()
+	}
+	if info.Status == "running" {
+		go m.watchRecovered(execution)
+	}
 	return execution, nil
 }
 
@@ -593,6 +628,14 @@ func (m *ExecManager) AttachLive(id, boxID string) (*ManagedExec, bool, error) {
 	return execution, true, nil
 }
 
+// sameExecution reports whether an inventory entry that started at startedAt
+// is this finished execution. Runner-started IDs are never reused; an adopted
+// one is identified by the start time it was adopted with, because the main
+// session and SSH sessions keep their IDs across box restarts.
+func (e *ManagedExec) sameExecution(startedAt uint64) bool {
+	return !e.recovered || e.created.UnixMilli() == int64(startedAt)
+}
+
 // Attach lazily acquires output for an adopted execution. Repeated WebSocket
 // connections share its existing broadcaster rather than claiming a second reader.
 func (m *ExecManager) Attach(ctx context.Context, bx *boxlite.Box, id, boxID string) (*ManagedExec, error) {
@@ -607,46 +650,120 @@ func (m *ExecManager) Attach(ctx context.Context, bx *boxlite.Box, id, boxID str
 func (m *ExecManager) attach(ctx context.Context, source executionSource, execution *ManagedExec) (*ManagedExec, error) {
 	execution.handleMu.Lock()
 	defer execution.handleMu.Unlock()
-	if !execution.recovered || execution.streamExecution != nil {
+	m.mu.RLock()
+	current := m.execs[execution.ID]
+	m.mu.RUnlock()
+	if current != execution {
+		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, execution.ID)
+	}
+	if !execution.recovered {
 		return execution, nil
 	}
-	if execution.closed {
-		return nil, fmt.Errorf("%w: %s", ErrExecClosed, execution.ID)
-	}
-	ctx, attachSpan := otel.Tracer("runner").Start(ctx, "box.exec.attach_output",
-		trace.WithAttributes(attribute.String("box_id", execution.BoxID), attribute.String("execution_id", execution.ID)))
-	stream, stdin, err := source.attach(ctx, execution.ID, execution.stdoutBus, execution.stderrBus)
-	if err != nil {
-		attachSpan.SetStatus(codes.Error, "execution output attach failed")
+	if execution.streamExecution == nil {
+		if execution.outputClosed {
+			return nil, fmt.Errorf("%w: %s", ErrExecClosed, execution.ID)
+		}
+		ctx, attachSpan := otel.Tracer("runner").Start(ctx, "box.exec.attach_output",
+			trace.WithAttributes(attribute.String("box_id", execution.BoxID), attribute.String("execution_id", execution.ID)))
+		stream, stdin, err := source.attach(ctx, execution.ID, execution.stdoutBus, execution.stderrBus)
+		if err != nil {
+			attachSpan.SetStatus(codes.Error, "execution output attach failed")
+			attachSpan.End()
+			return nil, err
+		}
+		attachSpan.SetStatus(codes.Ok, "")
 		attachSpan.End()
-		return nil, err
+		execution.streamExecution = stream
+		execution.stdinW = stdin
+		if execution.closed {
+			// Done already publishes the terminal result. Drain before returning
+			// so an attach handler cannot send exit ahead of the retained output.
+			// A descendant can hold the guest stream open after exit, so the
+			// drain runs without handleMu and control and cleanup stay available.
+			execution.drainDone = drainClosedStream(execution, stream)
+		}
 	}
-	attachSpan.SetStatus(codes.Ok, "")
-	attachSpan.End()
-	execution.streamExecution = stream
-	execution.stdinW = stdin
+	if execution.drainDone != nil {
+		drainDone := execution.drainDone
+		execution.handleMu.Unlock()
+		err := waitDrained(ctx, drainDone)
+		// Balance the deferred unlock; a cancelled attach leaves the drain
+		// running for the next caller.
+		execution.handleMu.Lock()
+		if err == nil {
+			err = execution.drainErr
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	return execution, nil
+}
+
+// drainClosedStream drains a stream attached after Done closed and closes its
+// buses. The guest stream ends only once every writer exits, so it runs
+// without handleMu: control and cleanup stay available meanwhile.
+func drainClosedStream(execution *ManagedExec, stream execHandle) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, drainErr := stream.Wait(context.Background())
+		execution.handleMu.Lock()
+		defer execution.handleMu.Unlock()
+		_ = stream.Close()
+		execution.drainErr = drainErr
+		execution.outputClosed = true
+		execution.stdoutBus.close()
+		execution.stderrBus.close()
+		if drainErr != nil {
+			execution.streamExecution = nil
+			execution.stdinW = nil
+		}
+	}()
+	return done
+}
+
+// waitDrained reports a completed execution's attached output as drained, or
+// the attach's own cancellation first.
+func waitDrained(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *ExecManager) watchRecovered(execution *ManagedExec) {
 	code, err := execution.execution.Wait(context.Background())
+	m.finishRecovered(execution, code, err)
+}
+
+func (m *ExecManager) finishRecovered(execution *ManagedExec, code int, err error) {
 	execution.handleMu.Lock()
 	execution.closed = true
+	_ = execution.execution.Close()
 	stream := execution.streamExecution
+	if stream == nil {
+		// A completed control leaves retained output available to a later
+		// attachment. Its terminal result stays immutable after Done.
+		execution.ExitCode, execution.Err = code, err
+		close(execution.Done)
+		execution.handleMu.Unlock()
+		return
+	}
 	execution.handleMu.Unlock()
-	if stream != nil {
-		_, drainErr := stream.Wait(context.Background())
-		if err == nil {
-			err = drainErr
-		}
-		_ = stream.Close()
+	_, drainErr := stream.Wait(context.Background())
+	if err == nil {
+		err = drainErr
 	}
 	execution.handleMu.Lock()
-	_ = execution.execution.Close()
-	execution.handleMu.Unlock()
-	execution.ExitCode, execution.Err = code, err
+	defer execution.handleMu.Unlock()
+	_ = stream.Close()
+	execution.outputClosed = true
 	execution.stdoutBus.close()
 	execution.stderrBus.close()
+	execution.ExitCode, execution.Err = code, err
 	close(execution.Done)
 }
 
@@ -707,12 +824,7 @@ func (m *ExecManager) Kill(id string) error {
 	}
 	m.mu.Unlock()
 
-	if e.stdoutBus != nil {
-		e.stdoutBus.close()
-	}
-	if e.stderrBus != nil {
-		e.stderrBus.close()
-	}
+	e.closeOutput()
 	return nil
 }
 
@@ -983,12 +1095,7 @@ func (m *ExecManager) killAndEvict(e *ManagedExec) {
 	}
 	m.mu.Unlock()
 
-	if e.stdoutBus != nil {
-		e.stdoutBus.close()
-	}
-	if e.stderrBus != nil {
-		e.stderrBus.close()
-	}
+	e.closeOutput()
 }
 
 // evictExited removes a Done exec from the map and signals EOF to any
@@ -1006,6 +1113,13 @@ func (m *ExecManager) evictExited(e *ManagedExec) {
 	delete(m.execs, e.ID)
 	m.mu.Unlock()
 
+	e.closeOutput()
+}
+
+func (e *ManagedExec) closeOutput() {
+	e.handleMu.Lock()
+	defer e.handleMu.Unlock()
+	e.outputClosed = true
 	if e.stdoutBus != nil {
 		e.stdoutBus.close()
 	}
