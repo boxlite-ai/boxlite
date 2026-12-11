@@ -27,7 +27,7 @@ import {
 } from './dns-authorization.ts'
 import { spawnWith } from './upgrade-runners.ts'
 import { randomUUID } from 'node:crypto'
-import { runnerInstances, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import { grantUrn, runnerInstances, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -35,7 +35,7 @@ import type { Scope } from 'mstage/scope'
 import { windowFor } from './credential-window.ts'
 import { PULUMI_GROUP, TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
 import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
-import { componentTargets, deploymentComponents, installedRunnerSelector, runnerStartupTargets, type Components, type DeployedResource } from './components.ts'
+import { componentTargets, deploymentComponents, installedRunnerSelector, runnerStartupTargets, verifyRunnerPolicyRevisions, type LookupPolicyRevision, type Components, type DeployedResource } from './components.ts'
 
 /** What each intent is called while it runs, and which engine call performs it. */
 const NARRATION: Record<Intent, string> = {
@@ -176,6 +176,7 @@ export type PulumiDeployInput = {
    * Injected so the refusal can be exercised without a project: the default
    * shells out to `gcloud` with the credentials this deploy resolved.
    */
+  lookupPolicyRevision?: LookupPolicyRevision
   lookupAuthorizations?: LookupAuthorizations
 }
 
@@ -195,6 +196,7 @@ export const pulumiDeploy = async ({
   createStackWith = createStack,
   programWith = gcpProgram,
   lookupAuthorizations,
+  lookupPolicyRevision,
 }: PulumiDeployInput): Promise<number> => {
   deploymentComponents({ value: components, home: 'gcp', intent })
   /*
@@ -261,6 +263,15 @@ export const pulumiDeploy = async ({
     })
   }
 
+  const gcloud = spawnWith({ ...process.env, ...credentials })
+  const livePolicyRevision: LookupPolicyRevision = lookupPolicyRevision ?? ((name, location) => {
+    const result = gcloud('gcloud', [
+      'compute', 'os-config', 'os-policy-assignments', 'describe', name,
+      `--project=${project}`, `--location=${location}`, '--format=value(revisionId)',
+    ])
+    if (!result.ok) throw new Error(`Could not read OS Config revision for ${name} in ${location}`)
+    return result.stdout.trim()
+  })
   const readResources = async () => {
     const { deployment } = await stack.exportStack()
     if (components !== 'api' && deployment?.pending_operations?.some(({ resource }) =>
@@ -285,11 +296,20 @@ export const pulumiDeploy = async ({
     const desiredNames = new Set(runnerFleetFrom({ app, stage, environment }).map(slot => slot.resourceName))
     const legacy = vms.filter(vm => desiredNames.has(vm.urn.split('::').at(-1)!) && vm.inputs?.metadataStartupScript !== undefined)
       .map(vm => vm.urn).sort()
-    if (components === 'runner') return [
-      { phase: 'policy', targets: [...componentTargets({ ...current, components }), ...legacy] },
-      { phase: 'boot', targets: runnerStartupTargets(current) },
-    ]
-    return [...(legacy.length ? [{ phase: 'adopt' as const, targets: legacy }] : []), { phase: 'full' }]
+    if (components === 'runner') {
+      const policyTargets = componentTargets({ ...current, components })
+      const bootTargets = runnerStartupTargets(current)
+      // Previews cannot advance the checkpoint. Include every old grant consumer in the final preview.
+      return [
+        { phase: 'policy', targets: [...policyTargets, ...legacy] },
+        { phase: 'boot', targets: intent === 'diff' ? [...new Set([...policyTargets, ...bootTargets])] : bootTargets },
+      ]
+    }
+    const adoption: Step[] = legacy.length ? [{ phase: 'adopt', targets: legacy }] : []
+    const prefix = `urn:pulumi:${stage}::${app}::gcp:compute/instance:Instance::`
+    const desiredVMs = [...desiredNames].map(name => prefix + name).sort()
+    if (intent === 'diff' || !vms.some(vm => desiredVMs.includes(vm.urn))) return [...adoption, { phase: 'full' }]
+    return [...adoption, { phase: 'full-policy' }, { phase: 'boot', targets: [...desiredVMs, grantUrn(app, stage) + '*'] }]
   }
   let step: Step = { phase: 'full' }
   let precedingUpdate: string | undefined
@@ -317,6 +337,9 @@ export const pulumiDeploy = async ({
       if (legacy.length && (step.phase === 'full' || step.phase === 'boot')) {
         if (intent === 'deploy') throw new Error('Runner startup field still needs adoption; retry the deployment')
         log(`After adoption, publish the candidate startup script to: ${legacy.join(', ')}`)
+      }
+      if (step.phase === 'boot' && intent === 'deploy') {
+        verifyRunnerPolicyRevisions({ app, stage, resources, environment }, livePolicyRevision)
       }
       const installedRunner = components === 'api' ? installedRunnerSelector({ app, stage, environment, resources }) : undefined
       return programWith({ ...programInput, installedRunner, phase: step.phase, preview: intent === 'diff',

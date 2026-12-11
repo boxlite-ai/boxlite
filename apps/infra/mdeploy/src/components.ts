@@ -34,6 +34,7 @@ export type DeployedResource = {
   type: string
   delete?: boolean
   dependencies?: string[]
+  outputs?: { name?: string; location?: string; revisionId?: string }
   inputs?: {
     metadata?: unknown
     metadataStartupScript?: unknown
@@ -131,6 +132,19 @@ export const componentTargets = ({
     default: {
       const unsupported: never = components
       throw new Error(`Unsupported deployment component: ${unsupported}`)
+    }
+  }
+}
+
+export type LookupPolicyRevision = (name: string, location: string) => string
+
+/** A manual runner:update writes OS Config directly, outside Pulumi history. */
+export function verifyRunnerPolicyRevisions(input: ScopedStage, lookup: LookupPolicyRevision): void {
+  const targets = new Set(componentTargets({ ...input, components: 'runner' }))
+  for (const policy of input.resources.filter(r => !r.delete && r.type === POLICY && targets.has(r.urn))) {
+    const { name, location, revisionId } = policy.outputs ?? {}
+    if (!name || !location || !revisionId || lookup(name, location) !== revisionId) {
+      throw new Error(`Cannot confirm the live OS Config revision for ${policy.urn}; reconcile the policy before publishing Runner boot metadata`)
     }
   }
 }

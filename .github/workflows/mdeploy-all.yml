@@ -613,7 +613,7 @@ jobs:
           echo "$output" >> "$GITHUB_OUTPUT"
 
       - name: Check component deployment support
-        if: inputs.components != 'api+runner'
+        if: inputs.components != 'api+runner' || steps.config.outputs.kind == 'artifact-registry'
         working-directory: candidate-source/apps/infra
         env:
           COMPONENTS: ${{ inputs.components }}

@@ -350,7 +350,7 @@ udevadm trigger --name-match=kvm || true`,
     const recorded = startup.resources.filter(r => !r.delete)
     const installedVMs = new Map(runnerInstances($app.name, $app.stage, recorded).map(r => [r.urn.split('::').at(-1)!, r]))
     const preservePolicyGrant = startup.phase === 'api' || startup.phase === 'adopt'
-    const preserveBootGrant = preservePolicyGrant || startup.phase === 'policy'
+    const preserveBootGrant = preservePolicyGrant || startup.phase === 'policy' || startup.phase === 'full-policy'
     const build = request.binary.transport === 'gcs'
     const consumers = new Set(recorded.filter(r => r.dependencies?.includes(artifactGrant)).map(r => r.urn))
     const hasGrant = recorded.some(r => r.urn === artifactGrant)

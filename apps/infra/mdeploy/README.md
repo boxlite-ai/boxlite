@@ -236,18 +236,24 @@ The API image follows the requested ref. A Runner build keeps its recorded GCS c
 A Runner release keeps its recorded version.
 
 If fleet membership or policy identities disagree, or a build is missing its grant, review and select `api+runner` explicitly.
-For API-only deploys, an infrastructure revision predating state-aware Runner selection requires `api+runner`. For Runner-only deploys, select an infrastructure revision that supports publishing startup metadata.
+GCP workflow preflight rejects an API-only candidate that cannot read the installed Runner. Both Runner-only and full deployments require an infrastructure revision that supports mutable startup metadata and policy revision checks. A version-tag rollback uses the workflow’s infrastructure revision with the selected release artifacts.
 
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
 
 On GCP, a Runner-only release validates the Runner manifest and archive digests. It publishes the existing canary and fleet assignments, then writes the same artifact into each VM's `metadata["startup-script"]`. The guest agent applies the running-service upgrade asynchronously.
 
+When a boot script requests a release, the installer verifies the installed binary against its SHA-256-bound version receipt. A newer executable or one whose version cannot be verified stays in place while startup continues. Fresh hosts and verified forward upgrades install the selected release. Intentional downgrades use `runner:update --allow-downgrade`.
+
 A VM with the creation-time `metadataStartupScript` field is adopted automatically using its exact recorded script. The next update publishes the candidate script in place. A new VM receives the mutable key at creation, including its own registration token and disk settings.
 
 During a build-to-release transition, API-only preserves the recorded grant and VM dependencies until boot metadata catches up. A failed policy update stops boot publication. Retry a failed or interrupted deployment from the checkpoint.
 
-A preview with existing legacy fields shows the field adoption and identifies VMs awaiting candidate scripts. A combined deployment adopts existing scripts first, then reconciles the full graph. An intervening stack update stops a stale second step.
+A preview with existing legacy fields shows the field adoption and identifies VMs awaiting candidate scripts. During combined reconciliation, existing VMs keep their boot scripts until the canary and remaining assignments finish. New VMs use the candidate at first boot.
+
+For an existing fleet, the final Pulumi update writes startup metadata after policy publication. It adds an engine operation, with one canary observation window for the rollout. The final Runner preview includes policies, VMs and their artifact grant so an obsolete grant appears as a deletion.
+
+Before boot publication, mdeploy checks the preceding Pulumi update and compares each assignment’s live OS Config revision with its checkpoint revision. A missing or changed revision stops publication. If a manual `runner:update` changed the policy, reconcile that drift before retrying.
 A Runner-only deployment can use a release that predates the Secret Server image when the selected infrastructure revision supports boot updates.
 
 API-only checks the API digest. A full deployment checks all images selected for its stage and cloud before the mstage callback.

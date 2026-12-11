@@ -1,6 +1,6 @@
 import type { DeployedResource } from '../../../src/components.ts'
 
-export type RunnerPhase = 'api' | 'adopt' | 'policy' | 'boot' | 'full'
+export type RunnerPhase = 'api' | 'adopt' | 'policy' | 'boot' | 'full-policy' | 'full'
 export type StartupContext = { phase: RunnerPhase; resources: DeployedResource[]; preview?: boolean }
 
 export const grantUrn = (app: string, stage: string) =>
@@ -44,7 +44,7 @@ export function startupScript(vm: DeployedResource | undefined, context: Startup
 /** A scoped VM target may change only the startup key, including during field adoption. */
 export function ignoreInstanceChanges(vm: DeployedResource | undefined, phase: RunnerPhase,
   args: { metadata: Record<string, unknown> }): string[] {
-  if (!vm || phase === 'full') return ['machineType', 'bootDisk', 'attachedDisks']
+  if (!vm || phase === 'full' || phase === 'full-policy') return ['machineType', 'bootDisk', 'attachedDisks']
   const fields = new Set([...Object.keys(vm.inputs ?? {}), ...Object.keys(args)])
   const metadata = new Set([...Object.keys(recordedMetadata(vm)), ...Object.keys(args.metadata)])
   return [

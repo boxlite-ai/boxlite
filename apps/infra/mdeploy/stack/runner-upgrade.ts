@@ -35,7 +35,7 @@ import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { registrySetup, runnerInstallLock, recordRunnerDigest, runnerDigestFile, installedRunnerVersionFile, recordInstalledRunnerVersion, writeInstalledRunnerVersion } from './runner-registry.ts'
+import { verifiedInstalledVersion, liveIsNewer, registrySetup, runnerInstallLock, recordRunnerDigest, runnerDigestFile, installedRunnerVersionFile, recordInstalledRunnerVersion, writeInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner } from './runner-binary.ts'
 import { runnerDataDiskNameFor, type RunnerBinary, type RunnerSlot } from './runners.ts'
 
@@ -212,18 +212,7 @@ export const upgradeTrigger = (
 const downgradeGuard = (source: RunnerBinary['source'], refused = 'exit 0'): string =>
   source === 'build'
     ? '# Build mode: no ordering to guard, the requested commit is the requested commit.\n'
-    : `live_is_newer() {
-  cur_core=\${CURRENT%%-*}
-  cur_core=\${cur_core%%+*}
-  tgt_core=\${TARGET%%-*}
-  if [ "$cur_core" != "$tgt_core" ]; then
-    [ "$(printf '%s\\n%s\\n' "$cur_core" "$tgt_core" | sort -V | tail -1)" = "$cur_core" ]
-    return $?
-  fi
-  # Same core, so live is a prerelease or a build of the target — both of which
-  # semver puts first, meaning they are due this upgrade.
-  return 1
-}
+    : `${liveIsNewer}
 
 if [ "\${ALLOW_DOWNGRADE:-}" != "1" ] && live_is_newer; then
   echo "WARNING: live $CURRENT is newer than target $TARGET; refusing to downgrade (set ALLOW_DOWNGRADE=1 to force)"
@@ -426,10 +415,8 @@ ${target.requireServingVersion && target.binary.source === 'release' && !target.
 done
 if [ -z "$CURRENT" ]; then
   # A saved version authorizes only a forward repair of the exact installed bytes.
-  if [[ -f ${installedRunnerVersionFile} ]] &&
-     read -r installed checksum < ${installedRunnerVersionFile} &&
-     [[ "$installed" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[a-f0-9]{40})?$ && "$checksum" =~ ^[a-f0-9]{64}$ ]] &&
-     actual=$(sha256sum /usr/local/bin/boxlite-runner) && [[ "\${actual%% *}" == "$checksum" ]] &&
+  ${verifiedInstalledVersion}
+  if installed=$(read_installed_version) &&
      [[ "\${installed%%+*}" != "$TARGET" && "$(printf '%s\\n' "\${installed%%+*}" "$TARGET" | sort -V | tail -1)" == "$TARGET" ]]; then
     CURRENT="$installed"
   else
