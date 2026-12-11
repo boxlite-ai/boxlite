@@ -69,13 +69,17 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (guest_session, container_id) = {
+        let (guest_session, container_id, detach) = {
             let ctx = ctx.lock().await;
             let guest_session = ctx
                 .guest_session
                 .clone()
                 .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
-            (guest_session, ctx.config.container.id.as_str().to_owned())
+            (
+                guest_session,
+                ctx.config.container.id.as_str().to_owned(),
+                ctx.config.options.detach,
+            )
         };
 
         if self.auto_start && self.shutdown_token.is_cancelled() {
@@ -98,6 +102,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             guest_interface,
             bootstrap,
             self.auto_start,
+            detach,
             &self.shutdown_token,
         )
         .await
@@ -206,6 +211,7 @@ async fn run_guest_init_with_interface(
     guest_interface: GuestInterface,
     bootstrap: GuestBootstrapConfig,
     auto_start: bool,
+    detach: bool,
     shutdown_token: &CancellationToken,
 ) -> BoxliteResult<GuestInitOutcome> {
     let container_id = bootstrap.container.container_id.clone();
@@ -220,10 +226,17 @@ async fn run_guest_init_with_interface(
             _ = shutdown_token.cancelled() => Err(BoxliteError::Stopped(format!(
                 "Container bootstrap cancelled for container {container_id}"
             ))),
-            result = run_guest_init_rpc(guest_session, guest_interface, bootstrap, auto_start) => result,
+            result = run_guest_init_rpc(guest_session, guest_interface, bootstrap, auto_start, detach) => result,
         }
     } else {
-        run_guest_init_rpc(guest_session, guest_interface, bootstrap, auto_start).await
+        run_guest_init_rpc(
+            guest_session,
+            guest_interface,
+            bootstrap,
+            auto_start,
+            detach,
+        )
+        .await
     }
 }
 
@@ -232,6 +245,7 @@ async fn run_guest_init_rpc(
     mut guest_interface: GuestInterface,
     mut bootstrap: GuestBootstrapConfig,
     auto_start: bool,
+    detach: bool,
 ) -> BoxliteResult<GuestInitOutcome> {
     let advanced = &bootstrap.container.advanced;
     let minimum = [
@@ -324,7 +338,10 @@ async fn run_guest_init_rpc(
     guest_interface.init(guest_init).await?;
     let mut container_interface = guest_session.container().await?;
     container_interface.init(container_init).await?;
-    let started = if auto_start {
+    // Only detached boots start inline during legacy fallback; non-detached
+    // boots return started=false so the post-init cancellable worker runs
+    // Container.Start without holding the lifecycle lock.
+    let started = if auto_start && detach {
         container_interface.start(&container_id).await?;
         true
     } else {
@@ -700,6 +717,7 @@ mod tests {
                     guest_interface,
                     bootstrap,
                     auto_start,
+                    true,
                     &shutdown_token,
                 )
                 .await

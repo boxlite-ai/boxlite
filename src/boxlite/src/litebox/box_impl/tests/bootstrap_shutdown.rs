@@ -460,6 +460,7 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
         .commit_built_box(adopt_built, true, false)
         .expect("commit adopted Running box");
     adopted_box.live.set(adopted_live).ok();
+    assert!(adopted_box.is_started());
 
     adopted_box
         .start()

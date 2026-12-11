@@ -719,11 +719,13 @@ new `BoxliteRuntime` on the same home directory can recover them via
 `runtime.get()` while follow-up handle operations (such as `ssh.configure()` or
 `exec()`) return `Stopped`.
 Attach-before-start leaves init staged for a later `Container.Start`. The host
-falls back to the separate `Guest.Init` and `Container.Init` RPCs (also calling
-`Container.Start` in that bootstrap fallback when `auto_start=true`) only when
-`Guest.Bootstrap` returns `Unimplemented`; it uses `Ping` on that path only if
-it needs to check a guest version or capability. Other bootstrap errors are
-reported without replaying initialization.
+falls back to the separate `Guest.Init` and `Container.Init` RPCs (calling
+`Container.Start` in that bootstrap fallback only when `auto_start=true` and
+`detach=true`; non-detached boots return `started=false` so the post-init
+cancellable worker runs `Container.Start`) only when `Guest.Bootstrap` returns
+`Unimplemented`; it uses `Ping` on that path only if it needs to check a guest
+version or capability. Other bootstrap errors are reported without replaying
+initialization.
 
 ## SDK architecture
 

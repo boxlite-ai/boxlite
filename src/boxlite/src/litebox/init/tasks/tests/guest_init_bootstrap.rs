@@ -108,6 +108,7 @@ impl boxlite_shared::Container for LegacyStartGuest {
 
 async fn run_with_legacy_start_guest(
     auto_start: bool,
+    detach: bool,
     shutdown_token: CancellationToken,
 ) -> (BoxliteResult<GuestInitOutcome>, LegacyStartGuest) {
     let guest = LegacyStartGuest {
@@ -135,6 +136,7 @@ async fn run_with_legacy_start_guest(
                 guest_interface,
                 bootstrap_for_version_gate(),
                 auto_start,
+                detach,
                 &shutdown_token,
             )
             .await
@@ -147,11 +149,11 @@ async fn run_with_legacy_start_guest(
 
 #[tokio::test]
 async fn legacy_bootstrap_fallback_auto_starts_container_and_respects_cancellation() {
-    let (result, served) = run_with_legacy_start_guest(true, CancellationToken::new()).await;
-    let outcome = result.expect("legacy auto_start fallback must succeed");
+    let (result, served) = run_with_legacy_start_guest(true, true, CancellationToken::new()).await;
+    let outcome = result.expect("legacy detached auto_start fallback must succeed");
     assert!(
         outcome.started,
-        "legacy fallback with auto_start=true must report started=true"
+        "legacy fallback with auto_start=true and detach=true must report started=true"
     );
     assert_eq!(
         (
@@ -160,10 +162,22 @@ async fn legacy_bootstrap_fallback_auto_starts_container_and_respects_cancellati
             *served.container_start_calls.lock().unwrap(),
         ),
         (1, 1, 1),
-        "legacy fallback with auto_start=true must call Container.Start"
+        "legacy fallback with auto_start=true and detach=true must call Container.Start"
     );
 
-    let (result, served) = run_with_legacy_start_guest(false, CancellationToken::new()).await;
+    let (result, served) = run_with_legacy_start_guest(true, false, CancellationToken::new()).await;
+    let outcome = result.expect("legacy non-detached auto_start fallback must succeed");
+    assert!(
+        !outcome.started,
+        "legacy fallback with auto_start=true and detach=false must report started=false"
+    );
+    assert_eq!(
+        *served.container_start_calls.lock().unwrap(),
+        0,
+        "legacy fallback with auto_start=true and detach=false must not call Container.Start"
+    );
+
+    let (result, served) = run_with_legacy_start_guest(false, true, CancellationToken::new()).await;
     let outcome = result.expect("legacy non-auto-start fallback must succeed");
     assert!(!outcome.started);
     assert_eq!(
@@ -174,7 +188,7 @@ async fn legacy_bootstrap_fallback_auto_starts_container_and_respects_cancellati
 
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    let (result, served) = run_with_legacy_start_guest(true, cancelled).await;
+    let (result, served) = run_with_legacy_start_guest(true, true, cancelled).await;
     assert!(
         matches!(result, Err(BoxliteError::Stopped(_))),
         "cancelled token must abort legacy fallback with Stopped: {result:?}"
@@ -281,6 +295,7 @@ async fn cancellation_during_hung_ping_probe_returns_stopped_immediately() {
             guest_session,
             guest_interface,
             bootstrap_for_version_gate(),
+            true,
             true,
             &task_token,
         )
