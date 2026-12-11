@@ -43,6 +43,28 @@ test('PR lifecycle triggers include becoming ready and returning to draft', () =
   }
 })
 
+for (const [file, job] of [
+  ['api-client-drift.yml', 'check-generated-clients'],
+  ['build-plugins.yml', 'build'],
+] as const) {
+  test(`${file} validates matching PRs once they are ready`, () => {
+    const spec = workflow(file)
+    assert.deepEqual(spec.on.pull_request.types, ['opened', 'synchronize', 'reopened', 'ready_for_review'])
+    assert.ok(spec.on.pull_request.paths.length > 0, 'PRs still use path filtering')
+    assert.equal(evaluate(spec.jobs[job].if, context('pull_request', true)), false)
+    assert.equal(evaluate(spec.jobs[job].if, context('pull_request')), true)
+  })
+}
+
+test('plugin builds still run for tag pushes and manual dispatches', () => {
+  const build = workflow('build-plugins.yml')
+  assert.deepEqual(build.on.push.tags, ['boxlite-plugin-v*'])
+  assert.ok(Object.hasOwn(build.on, 'workflow_dispatch'))
+  for (const event of ['push', 'workflow_dispatch']) {
+    assert.equal(evaluate(build.jobs.build.if, { github: { event_name: event } }), true, event)
+  }
+})
+
 for (const event of ['pull_request', 'push', 'merge_group', 'schedule', 'workflow_dispatch']) {
   test(`SDK jobs retain selection on ${event} when planning runs`, () => {
     const jobs = workflow().jobs

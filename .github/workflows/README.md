@@ -164,8 +164,9 @@ for [subdomain acceptance](../../apps/e2e/README.md#subdomain-acceptance).
 
 ## Routine checks
 
-`lint` and `test` always report their required conclusion on PRs and merge groups. A newer PR
-commit cancels its superseded lint, test and client-drift runs. Release and deployment jobs keep
+Lint reports its required conclusion on PRs and merge groups. Test reports its
+required conclusion on ready PRs and merge groups. A newer PR commit cancels
+superseded lint, test and client-drift runs. Release and deployment jobs keep
 their existing sequencing.
 
 Joining a [native GitHub stack](https://docs.github.com/en/pull-requests/tutorials/roll-out-stacked-prs#5-update-your-programmatic-tooling)
@@ -185,6 +186,9 @@ Draft PRs skip every Test job, including planning and coverage uploads. The skip
 summary has the name `Test (deferred until Ready)`, so the required `Test (conclusion)`
 waits for the ready run. Lint and Format (including Go formatting), CodeQL, and
 managed Code Quality still run their own checks on drafts.
+
+API client drift and plugin package validation defer PR jobs until Ready and
+run when the changes match their respective path filters.
 
 Workflow and infrastructure changes on ready PRs
 run `make coverage:infra` in a separate, path-filtered job whose failures block

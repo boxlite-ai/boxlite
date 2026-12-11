@@ -78,11 +78,8 @@ on:
       - '.agents/plugins/marketplace.json'
       - 'scripts/plugins/**'
       - 'tests/plugins/**'
-  # No path filter on pull_request: the `Test (conclusion)` job is a required
-  # status check, so this workflow must run on EVERY PR and report it. A
-  # path-skipped workflow leaves the required check stuck "Pending" → PR blocked.
-  # Per-suite filtering still happens in the `changes` job (jobs skip when
-  # unaffected); the conclusion job reports success-or-skipped.
+  # Keep every ready PR eligible for `Test (conclusion)`, including docs-only
+  # changes. The changes job selects suites and drafts defer all Test jobs.
   pull_request:
     branches: [main]
     # Native stack entry must publish the trunk's required Test conclusion.
