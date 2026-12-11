@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { parseJitRunnerName } from '../jit-runner-name'
 import { ActionsScaleSets } from '../scale-set-client'
 import { CredentialSource, ListenerCredentials } from '../credentials'
 import { GitHubRunners, RunnerEffect } from '../runners'
@@ -90,8 +91,9 @@ export class GitHubExecutionBackend implements PoolBackend {
         const originalLaunch = { ...launch, entrypoint: [...launch.entrypoint] }
         let effect: string | undefined
         if (host.rejectUndispatchedCreate) {
-          if (!/^ci-jit-[a-f0-9]{32}$/.test(originalLaunch.name)) throw new Error('Original CI worker required')
-          const row = await this.journal.allocation(this.lease, 'worker/' + originalLaunch.name.slice(7))
+          const id = parseJitRunnerName(originalLaunch.name)
+          if (!id) throw new Error('Original CI worker required')
+          const row = await this.journal.allocation(this.lease, 'worker/' + id)
           if (
             !row ||
             row.value.scope !== scopeKey(this.scope) ||
@@ -143,7 +145,9 @@ export class GitHubExecutionBackend implements PoolBackend {
     }
   }
   private async repositoryPolicy(name: string, signal?: AbortSignal): Promise<void> {
-    const row = await this.journal.allocation(this.lease, 'worker/' + name.slice(7))
+    const id = parseJitRunnerName(name)
+    if (!id) throw new Error('Original CI worker required')
+    const row = await this.journal.allocation(this.lease, 'worker/' + id)
     if (row?.value.scope !== scopeKey(this.scope) || !row.value.supply?.scaleSet)
       throw new Error('Original scale set required')
     await this.scaleSetAuthority(signal)
@@ -196,9 +200,9 @@ export class GitHubExecutionBackend implements PoolBackend {
   ): Promise<RunnerSession> {
     labels = [...labels]
     await this.check('cleanup', signal)
-    if (!name || !/^ci-jit-[a-f0-9]{32}$/.test(name))
-      throw new Error('Original CI worker required for credential isolation')
-    const allocation = await this.journal.allocation(this.lease, 'worker/' + name.slice(7))
+    const id = parseJitRunnerName(name)
+    if (!id) throw new Error('Original CI worker required for credential isolation')
+    const allocation = await this.journal.allocation(this.lease, 'worker/' + id)
     if (!scaleSet || allocation?.value.supply?.scaleSet !== scaleSet || allocation.value.scope !== scopeKey(this.scope))
       throw new Error('Original scale set required')
     const guard = async (effect: RunnerEffect) => {
@@ -228,7 +232,7 @@ export class GitHubExecutionBackend implements PoolBackend {
           runners.kind === 'repository'
             ? { kind: 'repository-runners' as const, repository: runners.repository.id }
             : { kind: 'organization-runners' as const }
-        const borrow = await this.credentialsFor(name).open(purpose, readSignal)
+        const borrow = await this.credentialsFor(allocation.value.name, id).open(purpose, readSignal)
         try {
           return await new GitHubRunners(borrow.credential, runners, labels, guard).retireKnownIdle(
             identity,
@@ -246,17 +250,11 @@ export class GitHubExecutionBackend implements PoolBackend {
   private assertOpen(): void {
     if (this.closed) throw new Error('CI execution backend is closed')
   }
-  private credentialsFor(name: string): ListenerCredentials {
+  private credentialsFor(name: string, id: string): ListenerCredentials {
     this.assertOpen()
-    if (!/^ci-jit-[a-f0-9]{32}$/.test(name)) throw new Error('Original CI worker required for credential isolation')
     let provider = this.workerCredentials.get(name)
     if (!provider) {
-      provider = new ListenerCredentials(
-        this.state,
-        this.lease,
-        scopeKey(this.scope) + '/' + name.slice(7),
-        this.source,
-      )
+      provider = new ListenerCredentials(this.state, this.lease, scopeKey(this.scope) + '/' + id, this.source)
       this.workerCredentials.set(name, provider)
     }
     return provider

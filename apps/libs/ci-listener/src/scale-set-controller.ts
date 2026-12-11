@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { parseJitRunnerName } from './jit-runner-name'
 import { randomUUID } from 'node:crypto'
 import { CapacityPolicy } from './capacity'
 import { AllocationRow, ExecutionJournal } from './execution/journal'
@@ -824,7 +825,9 @@ export class ScaleSetController {
             })
           }
           for (const runner of message.worked) {
-            const allocation = await this.journal.allocation(this.lease, 'worker/' + runner.name.slice(7))
+            const id = parseJitRunnerName(runner.name)
+            if (!id) continue
+            const allocation = await this.journal.allocation(this.lease, 'worker/' + id)
             if (
               allocation &&
               allocation.value.scope === scopeKey(this.scope) &&

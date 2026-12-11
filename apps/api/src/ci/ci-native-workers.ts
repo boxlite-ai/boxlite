@@ -17,6 +17,8 @@ import {
   ExecutionScope,
   ListenerState,
   scopeKey,
+  parseJitRunnerName,
+  VerifiedWebhook,
   WorkerExecutor,
   WorkerLaunch,
   validateWorkerResources,
@@ -32,7 +34,8 @@ import { CommerceBoxLimitService } from '../boxlite-rest/commerce-box-limit.serv
 import { boxToBoxResponse } from '../boxlite-rest/mappers/box-to-box.mapper'
 import { Context } from '../common/context/context'
 import { PlatformReason } from '../common/context/platform-reason.enum'
-import { CiNativeState } from './ci-native-state'
+import { assignedJobs, findJob } from './ci-job-inventory'
+import { CiNativeAuthority, CiNativeState } from './ci-native-state'
 import { uploadJitFile } from './ci-runner-files'
 type Effect = 'box-create' | 'box-stop' | 'box-remove' | 'jit-deliver'
 const CREATION_RECOVERY_DELAY_MS = 5 * 60 * 1000
@@ -60,24 +63,81 @@ export class CiNativeWorkers {
 
   async list(organization: string, page: number, limit: number, name?: string) {
     if (!this.store.app) return { items: [], total: 0, page, totalPages: 0 }
-    const { rows, total } = await this.store.transaction(async (tx, state) => {
+    const { rows, total, jobs } = await this.store.transaction(async (tx, state) => {
       await this.store.root(state)
-      const from = `FROM box b WHERE b."organizationId"=$2 AND b.state<>$3
-        AND strpos(lower(b.name),lower($4))>0 AND EXISTS (
-        SELECT 1 FROM ci_listener_state ledger JOIN ci_listener_state scope
+      const from = `FROM box b JOIN (
+        SELECT DISTINCT ON (ledger.payload->>'box')
+          ledger.payload->>'box' AS box_id, ledger.payload->'githubRun' AS "githubRun"
+        FROM ci_listener_state ledger JOIN ci_listener_state scope
           ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
         WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.schema_version=1
-          AND ledger.payload->>'box'=b.id AND scope.payload->'scope'->>'organization'=$2::text)`
+          AND scope.payload->'scope'->>'organization'=$2::text
+      ) worker ON worker.box_id=b.id
+      WHERE b."organizationId"=$2::uuid AND b.state<>$3 AND strpos(lower(b.name),lower($4))>0`
       const parameters = [this.store.namespace, organization, BoxState.DESTROYED, name?.trim() ?? '']
       const [count] = await tx.query('SELECT count(*)::int AS total ' + from, parameters)
-      const rows = await tx.query('SELECT b.* ' + from + ' ORDER BY b."createdAt" DESC,b.id DESC LIMIT $5 OFFSET $6', [
-        ...parameters,
-        limit,
-        (page - 1) * limit,
-      ])
-      return { rows, total: count.total as number }
+      const rows: (Box & { githubRun: { repository: string; id: number } | null })[] = await tx.query(
+        'SELECT b.*, worker."githubRun" ' + from + ' ORDER BY b."createdAt" DESC,b.id DESC LIMIT $5 OFFSET $6',
+        [...parameters, limit, (page - 1) * limit],
+      )
+      const assigned = await assignedJobs(tx, this.store.namespace, organization, {
+        boxes: rows.filter((row) => row.githubRun).map((row) => row.id),
+      })
+      const jobs = new Map(assigned.map((job) => [job.boxId, job.jobId]))
+      return { rows, total: count.total as number, jobs }
     })
-    return { items: await this.boxes.toBoxDtos(rows), total, page, totalPages: Math.ceil(total / limit) }
+    const items = (await this.boxes.toBoxDtos(rows)).map((box, index) =>
+      Object.assign(box, { githubRun: rows[index].githubRun, jobId: jobs.get(box.id) ?? null }),
+    )
+    return { items, total, page, totalPages: Math.ceil(total / limit) }
+  }
+  async job(organization: string, repository: string, jobId: number) {
+    if (this.store.app) {
+      const result = await this.store.transaction(async (tx, state) => {
+        await this.store.root(state)
+        return findJob(tx, this.store.namespace, organization, repository, jobId)
+      })
+      if (result) return result
+    }
+    throw new NotFoundException('CI job not found')
+  }
+
+  async recordRun(tx: EntityManager, binding: CiNativeAuthority, notification: VerifiedWebhook): Promise<void> {
+    const run = notification.assignedRun
+    const worker = parseJitRunnerName(run?.runnerName)
+    if (!run || !worker) return
+    // GitHub can give the capacity trigger's job to a different runner.
+    await tx.query(
+      `UPDATE ci_listener_state ledger SET
+        payload=jsonb_set(ledger.payload,'{githubRun}',$1::jsonb),
+        record_version=gen_random_uuid(), updated_at=clock_timestamp()
+      FROM ci_listener_state allocation JOIN ci_listener_state scope
+        ON scope.namespace=allocation.namespace AND scope.record_key=allocation.payload->>'scope'
+      WHERE ledger.namespace=$2 AND allocation.namespace=ledger.namespace
+        AND ledger.record_key=$3 AND allocation.record_key=$4
+        AND ledger.payload->>'scope'=scope.record_key AND ledger.payload->>'box'=allocation.payload#>>'{box,id}'
+        AND allocation.payload->>'name'=$5 AND allocation.payload#>>'{runner,id}'=$6
+        AND scope.payload#>>'{scope,binding}'=$7 AND scope.payload#>>'{scope,generation}'=$8
+        AND scope.payload#>>'{scope,organization}'=$9 AND scope.payload->>'application'=$10
+        AND scope.payload#>>'{scope,installation,id}'=$11
+        AND (scope.payload#>>'{scope,runners,repository,id}'=$12
+          OR scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array($12::bigint))
+        AND NOT ledger.payload ? 'githubRun'`,
+      [
+        JSON.stringify({ repository: run.repository, id: run.runId }),
+        this.store.namespace,
+        'box-native/' + worker,
+        'worker/' + worker,
+        run.runnerName,
+        String(run.runnerId),
+        binding.binding,
+        String(binding.generation),
+        binding.organization,
+        notification.application,
+        String(binding.installation.id),
+        String(notification.hint.repositoryId),
+      ],
+    )
   }
   open(
     original: ExecutionScope,
@@ -89,10 +149,11 @@ export class CiNativeWorkers {
       lease = { ...originalLease },
       originalScope = scopeKey(scope)
     const inspect = async (tx: EntityManager, state: ListenerState, name: string, effect?: Effect) => {
-      if (!/^ci-jit-[a-f0-9]{32}$/.test(name)) throw new ForbiddenException('Original CI worker required')
+      const id = parseJitRunnerName(name)
+      if (!id) throw new ForbiddenException('Original CI worker required')
       await this.store.applications(state).initialize(lease)
       await this.store.root(state)
-      const allocation = await new ExecutionJournal(state).allocation(lease, 'worker/' + name.slice(7))
+      const allocation = await new ExecutionJournal(state).allocation(lease, 'worker/' + id)
       if (!allocation || allocation.value.name !== name || allocation.value.scope !== originalScope)
         throw new ForbiddenException('Original CI allocation is unavailable')
       if (effect && allocation.value.effect?.kind !== effect)
@@ -112,7 +173,7 @@ export class CiNativeWorkers {
           throw error
         }
       }
-      const key = 'box-native/' + name.slice(7),
+      const key = 'box-native/' + id,
         [record] = await state.read([key])
       const value = record?.payload
       if (record) {

@@ -41,7 +41,7 @@ describe('CI connect HTTP authorization boundary', () => {
     capacity: jest.fn(),
     repositories: jest.fn(),
   }
-  const workers = { list: jest.fn() }
+  const workers = { list: jest.fn(), job: jest.fn() }
   const permissions = ['write:boxes', 'delete:boxes']
   const redis = { get: async () => null, set: async () => undefined, setex: async () => undefined }
   beforeAll(async () => {
@@ -173,6 +173,25 @@ describe('CI connect HTTP authorization boundary', () => {
     expect((await request('owner', `/${randomUUID()}/ci/runners`, 'GET')).status).toBe(403)
     expect(workers.list).toHaveBeenCalledTimes(4)
     expect(settings.capacity).toHaveBeenCalledTimes(4)
+  })
+  it('routes job reads through the authenticated organization and validates both identifiers', async () => {
+    const route = '/ci/jobs/149425331404?repo=boxlite-ai%2Fboxlite'
+    workers.job.mockReset().mockResolvedValue({ jobId: 149425331404, status: 'completed' })
+    for (const path of [route, '/' + org + route]) {
+      expect((await request('member-reader', path, 'GET')).status).toBe(200)
+      expect(workers.job).toHaveBeenLastCalledWith(org, 'boxlite-ai/boxlite', 149425331404)
+    }
+    expect((await request('owner', '/' + randomUUID() + route, 'GET')).status).toBe(403)
+    for (const path of [
+      '/ci/jobs/0?repo=o/r',
+      '/ci/jobs/1e2?repo=o/r',
+      '/ci/jobs/9007199254740992?repo=o/r',
+      '/ci/jobs/1',
+      '/ci/jobs/1?repo=o/..',
+    ]) {
+      expect((await request('owner', path, 'GET')).status).toBe(400)
+    }
+    expect(workers.job).toHaveBeenCalledTimes(2)
   })
   it('requires owner Box permissions for both repository contexts and bounds a page to 100', async () => {
     const id = randomUUID()

@@ -10,7 +10,7 @@ export interface CiCapacity {
 }
 
 export interface CiRunners {
-  items: Box[]
+  items: (Box & { githubRun: { repository: string; id: number } | null })[]
   total: number
   page: number
   totalPages: number

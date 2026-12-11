@@ -105,7 +105,7 @@ Resolve `jq` from the caller's PATH before narrowing it, then link it into the
 fixture's tool directory so Homebrew, Nix, and custom installations remain usable.
 
 The [CI coverage selection](../../../make/coverage.mk) includes CLI unit tests
-and the `auth`, `ssh_cloud`, `custom_kernel_rc`, `checkpoint`, `api`,
+and the `auth`, `ci_list`, `ssh_cloud`, `custom_kernel_rc`, `checkpoint`, `api`,
 `app_manage`, and `app_workload` integration targets. The hosted API and App
 fixtures pass `LLVM_PROFILE_FILE` to the CLI subprocess so its requests and
 error handling contribute to coverage. VM suites such as `ssh_rest.rs` run separately.

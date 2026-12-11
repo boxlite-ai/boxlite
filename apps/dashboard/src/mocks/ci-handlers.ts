@@ -89,7 +89,10 @@ export function ciHandlers(emptyAccount = false) {
           : runners
       const filtered = visible.filter((runner) => runner.name.toLowerCase().includes(name))
       return HttpResponse.json({
-        items: filtered.slice((page - 1) * limit, page * limit),
+        items: filtered.slice((page - 1) * limit, page * limit).map((box) => ({
+          ...box,
+          githubRun: box.id === 'mock-ci-jit-running' ? { repository: 'boxlite-ai/boxlite', id: 48278807173 } : null,
+        })),
         total: filtered.length,
         page,
         totalPages: Math.ceil(filtered.length / limit),

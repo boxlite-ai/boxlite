@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { isJitRunnerName } from './jit-runner-name'
 import { PollMessageError, ScaleSetPollError } from './scale-set-poll-error'
 import { githubErrorMessage, githubErrorRetryAt, GitHubRequestError, readGitHubBody } from './github'
 import { object, positive } from './execution/model'
@@ -90,11 +91,7 @@ function pollMessage(raw: unknown): SetMessage {
     if (['JobAssigned', 'JobStarted', 'JobCompleted'].includes(event.messageType) && event.runnerRequestId != null)
       settledRequests.push(readRequestId(event.runnerRequestId))
     if (event.messageType === 'JobStarted' || event.messageType === 'JobCompleted') {
-      if (
-        positive(event.runnerId) &&
-        typeof event.runnerName === 'string' &&
-        /^ci-jit-[a-f0-9]{32}$/.test(event.runnerName)
-      )
+      if (positive(event.runnerId) && isJitRunnerName(event.runnerName))
         worked.push({ id: event.runnerId, name: event.runnerName })
       continue
     }
@@ -367,7 +364,7 @@ export class ActionsScaleSets {
   }
   registry(id: number, before: (effect: RunnerEffect) => Promise<void>) {
     const validateName = (name: string) => {
-      if (!positive(id) || !/^ci-jit-[a-f0-9]{32}$/.test(name)) throw new Error('Original JIT runner identity required')
+      if (!positive(id) || !isJitRunnerName(name)) throw new Error('Original JIT runner identity required')
     }
     const identity = (value: unknown, name: string, expected?: number): RunnerIdentity => {
       if (

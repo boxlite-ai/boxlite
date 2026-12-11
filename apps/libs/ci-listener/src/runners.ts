@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { isJitRunnerName } from './jit-runner-name'
 import { GitHubCredential } from './github-app'
 import { GitHubRequestError } from './github'
 import { decodeRepository, GitHubRepository } from './jobs'
@@ -23,7 +24,6 @@ export type RunnerEffect = { kind: 'register'; name: string } | { kind: 'remove'
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value)
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0
-const workerName = (name: string) => /^ci-jit-[a-f0-9]{32}$/.test(name)
 
 /** The controller persists registration and delivery intents; the encoded JIT itself never enters the journal. */
 export class JitRegistration implements RunnerIdentity {
@@ -161,7 +161,7 @@ export class GitHubRunners {
     signal?: AbortSignal,
     checkRetirement?: () => void,
   ): Promise<boolean | null> {
-    if (!positive(identity.id) || !workerName(identity.name)) throw new Error('Known original runner required')
+    if (!positive(identity.id) || !isJitRunnerName(identity.name)) throw new Error('Known original runner required')
     await this.authority(false, signal)
     let value: unknown
     try {
