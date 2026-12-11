@@ -3,7 +3,9 @@
 //! Manages the state of all active executions, providing thread-safe access
 //! to execution metadata, I/O channels, and completion status.
 
+use crate::reaper::ExitSlot;
 use crate::service::exec::output::{OutputStreamSummary, OutputTerminalSummary};
+use crate::service::exec::process_instance::ProcessInstance;
 use crate::service::exec::state::{ExecutionExit, ExecutionState, TerminalSnapshot};
 use nix::sys::signal::Signal;
 
@@ -44,13 +46,22 @@ use tracing::{info, warn};
 /// Settles on drop, not on the error path alone: tonic drops the whole request
 /// future when a client disconnects, and nothing prunes a `Reserved` entry, so
 /// a cancelled Exec would otherwise stay listed as pending for the life of the
-/// guest. The drop records a cancelled start instead.
+/// guest. The drop records a cancelled start instead. Once the process has
+/// spawned, a start that does not publish kills it and waits for its exit
+/// before settling.
 pub(crate) struct ExecutionReservation {
     registry: ExecutionRegistry,
     execution_id: String,
     ticket: u64,
     metadata: Arc<boxlite_shared::ExecutionInfo>,
+    /// The spawned process and where the reaper reports its exit.
+    spawned: std::sync::Mutex<Option<Spawned>>,
     released: AtomicBool,
+}
+
+struct Spawned {
+    process: ProcessInstance,
+    exit: ExitSlot,
 }
 
 impl Drop for ExecutionReservation {
@@ -67,11 +78,34 @@ impl Drop for ExecutionReservation {
         let execution_id = std::mem::take(&mut self.execution_id);
         let ticket = self.ticket;
         let metadata = Arc::clone(&self.metadata);
+        let spawned = self.take_spawned();
         runtime.spawn(async move {
             registry
-                .abandon_reserved_id(&execution_id, ticket, &metadata)
+                .abandon_reserved_id(&execution_id, ticket, &metadata, spawned)
                 .await;
         });
+    }
+}
+
+impl ExecutionReservation {
+    /// The process spawned: a start that does not publish from here on kills
+    /// it, and the record waits for its exit.
+    pub(super) fn observe(&self, process: ProcessInstance, exit: &ExitSlot) {
+        let spawned = Spawned {
+            process,
+            exit: exit.clone(),
+        };
+        *self
+            .spawned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(spawned);
+    }
+
+    fn take_spawned(&self) -> Option<Spawned> {
+        self.spawned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 }
 
@@ -382,6 +416,7 @@ impl ExecutionRegistry {
             execution_id,
             ticket,
             metadata,
+            spawned: std::sync::Mutex::new(None),
             released: AtomicBool::new(false),
         })
     }
@@ -409,13 +444,20 @@ impl ExecutionRegistry {
         settled
     }
 
-    /// A dropped, unpublished reservation belongs to a cancelled Exec.
+    /// A dropped, unpublished reservation belongs to a cancelled Exec. A
+    /// process that already spawned is killed first; the record waits for its
+    /// exit.
     async fn abandon_reserved_id(
         &self,
         execution_id: &str,
         ticket: u64,
         metadata: &Arc<boxlite_shared::ExecutionInfo>,
+        spawned: Option<Spawned>,
     ) -> bool {
+        if let Some(spawned) = spawned {
+            let _ = spawned.process.signal(Signal::SIGKILL, false);
+            spawned.exit.await_killed().await;
+        }
         self.settle_reserved_id(
             execution_id,
             ticket,
@@ -1661,6 +1703,138 @@ mod release_tests {
         };
         assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
         assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
+    }
+
+    /// A request cancelled after its process spawned but before the registry
+    /// published it kills that process, and its record of a cancelled start
+    /// follows the exit instead of racing it.
+    #[tokio::test]
+    async fn a_cancelled_request_does_not_leave_an_unpublished_process_running() {
+        use super::super::{spawn_execution, spawn_metadata};
+        use crate::layout::GuestLayout;
+        use crate::service::server::GuestServer;
+        use boxlite_shared::ExecRequest;
+        use std::collections::HashMap;
+
+        let server = GuestServer::new(GuestLayout::new());
+        let _test_guard = crate::reaper::reap_test_guard().await;
+        // Only the guest's main installs the reaper that a spawn registers with.
+        let _ = crate::reaper::REAPER.set(crate::reaper::Reaper::install());
+        let pid_file =
+            std::env::temp_dir().join(format!("unpublished-{}.pid", uuid::Uuid::new_v4()));
+        let request = ExecRequest {
+            execution_id: None,
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("echo $$ > {} && exec sleep 30", pid_file.display()),
+            ],
+            env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "guest".to_string())]),
+            workdir: String::new(),
+            timeout_ms: 0,
+            tty: None,
+            user: None,
+        };
+        let reservation = server
+            .registry
+            .reserve(
+                "unpublished-exec".to_owned(),
+                spawn_metadata(&request, "unpublished-exec", 0, "pending"),
+            )
+            .await
+            .expect("reservation must succeed");
+        let registry = server.registry.clone();
+        // Held across the start, so the start can only be waiting to publish.
+        let held = registry.inner.lock().await;
+        let start = tokio::spawn(async move {
+            spawn_execution(
+                &server,
+                "unpublished-exec".to_owned(),
+                request,
+                None,
+                Some(&reservation),
+                0,
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                break pid
+                    .trim()
+                    .parse::<i32>()
+                    .expect("the process reports its pid");
+            }
+            assert!(Instant::now() < deadline, "the process did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(!start.is_finished());
+
+        start.abort();
+        drop(held);
+
+        let record = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(lookup) = registry.lookup("unpublished-exec").await {
+                    break lookup;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a cancelled start must leave a terminal record");
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}/stat")).exists(),
+            "the record was written before the process was reaped"
+        );
+        let ExecutionLookup::Tombstone(snapshot) = record else {
+            panic!("a cancelled start must leave a terminal record");
+        };
+        assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
+        assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
+    }
+
+    /// The wait for a spawned process's exit is bounded: when no exit ever
+    /// arrives, the cancelled start is still recorded.
+    #[tokio::test]
+    async fn an_unobserved_exit_still_records_a_cancelled_start() {
+        let _test_guard = crate::reaper::reap_test_guard().await;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let process = super::super::process_instance::ProcessInstance::capture(Pid::from_raw(
+            child.id() as i32,
+        ))
+        .expect("read child identity");
+        let (exit, _never_reported) = ExitSlot::pending_for_test();
+        let registry = ExecutionRegistry::new();
+        let reservation = registry
+            .reserve("cancelled-exec".into(), reserved_metadata("cancelled-exec"))
+            .await
+            .expect("reservation must succeed");
+
+        let settled = tokio::time::timeout(
+            crate::reaper::KILLED_EXIT_WAIT + Duration::from_secs(5),
+            registry.abandon_reserved_id(
+                "cancelled-exec",
+                reservation.ticket,
+                &reservation.metadata,
+                Some(Spawned { process, exit }),
+            ),
+        )
+        .await
+        .expect("the wait for an unobserved exit must be bounded");
+        assert!(settled);
+        let Some(ExecutionLookup::Tombstone(snapshot)) = registry.lookup("cancelled-exec").await
+        else {
+            panic!("a cancelled start must leave a terminal record");
+        };
+        assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
+        // Reap the killed child here; this test installs no reaper.
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// Wait accepts a listed pending entry and answers once it settles.

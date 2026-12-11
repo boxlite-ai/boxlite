@@ -574,6 +574,9 @@ async fn spawn_execution(
                 .expect("reaper installed at startup")
                 .register(leader_pid, spawned_at)
                 .await;
+            if let (Some(reservation), Some(process)) = (reservation, process) {
+                reservation.observe(process, &exit);
+            }
             let state = match container_ref {
                 Some(container) => {
                     let health: std::sync::Arc<tokio::sync::Mutex<dyn InitHealthCheck>> = container;

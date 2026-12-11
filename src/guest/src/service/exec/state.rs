@@ -359,10 +359,14 @@ impl ExecutionState {
         }
     }
 
+    /// Kill and release an execution that was never published. The exit is
+    /// awaited first, so a record written after this returns cannot precede
+    /// it.
     pub(crate) async fn abort_unpublished(&self) {
         let _ = self
             .signal_owned_process_if_current(nix::sys::signal::Signal::SIGKILL)
             .await;
+        self.exit.await_killed().await;
         self.release_resources().await;
     }
 
@@ -790,12 +794,16 @@ mod release_tests {
         );
     }
 
+    /// Abort kills the process and returns only once its exit is reported,
+    /// so a record written after it cannot precede the exit.
     #[tokio::test]
-    async fn aborting_an_unpublished_execution_kills_its_process() {
+    async fn aborting_an_unpublished_execution_kills_its_process_and_waits_for_its_exit() {
+        use crate::service::exec::process_instance::stat_fields;
         use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
 
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
@@ -804,7 +812,7 @@ mod release_tests {
         let (stdin_peer, stdin) = pipe().unwrap();
         let (stdout, stdout_peer) = pipe().unwrap();
         let (stderr, stderr_peer) = pipe().unwrap();
-        let (exit, _exit_tx) = ExitSlot::pending_for_test();
+        let (exit, exit_tx) = ExitSlot::pending_for_test();
         let state = ExecutionState::new(
             ExecHandle::new(leader, stdin, stdout, Some(stderr))
                 .expect("test pipes must register with Tokio"),
@@ -812,8 +820,27 @@ mod release_tests {
             Some(process),
         );
 
-        state.abort_unpublished().await;
-
+        let abort = tokio::spawn({
+            let state = state.clone();
+            async move { state.abort_unpublished().await }
+        });
+        // Like the reaper, report the exit only once the killed child is reaped.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let killed = std::fs::read_to_string(format!("/proc/{leader}/stat"))
+                .ok()
+                .and_then(|stat| Some(stat_fields(stat.as_bytes())?.next() == Some("Z")))
+                .unwrap_or(false);
+            if killed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "abort did not kill the process");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !abort.is_finished(),
+            "abort returned before the exit was reported"
+        );
         let status = tokio::task::spawn_blocking(move || {
             let _fence = crate::reaper::reap_fence();
             child.wait().expect("aborted leader must exit")
@@ -824,6 +851,13 @@ mod release_tests {
             status.signal(),
             Some(nix::sys::signal::Signal::SIGKILL as i32)
         );
+        exit_tx.send_replace(Some(crate::service::exec::exec_handle::ExitStatus::Signal(
+            nix::sys::signal::Signal::SIGKILL,
+        )));
+        tokio::time::timeout(Duration::from_secs(5), abort)
+            .await
+            .expect("abort must return once the exit is reported")
+            .expect("abort task must not panic");
         drop((stdin_peer, stdout_peer, stderr_peer));
     }
 
