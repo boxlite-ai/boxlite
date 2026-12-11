@@ -17,6 +17,7 @@ import { legacyFleetZoneFromState, runnerZonesFromState } from '../stack/provide
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { awsImages, gcpImages } from '../stack/image.ts'
+import { waitForPolicyCompliance } from '../src/upgrade-runners.ts'
 import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
 import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
 import type { StackOutputs } from '../stack/index.ts'
@@ -1013,7 +1014,7 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
 })
 
 
-for (const outcome of ['success', 'release with pending configuration', 'pinned release', 'unknown boot script', 'modified installer', 'intervening writer', 'stale preflight', 'canary failure'] as const) {
+for (const outcome of ['recovered canary', 'rebooted canary', 'reused revision', 'success', 'release with pending configuration', 'pinned release', 'unknown boot script', 'modified installer', 'intervening writer', 'stale preflight', 'canary failure'] as const) {
   test(`manual GCP rollback through the existing stack: ${outcome}`, async t => {
     const originalConfig = process.env.MSTAGE_CONFIG
     process.env.MSTAGE_CONFIG = environment.MSTAGE_CONFIG
@@ -1037,7 +1038,8 @@ for (const outcome of ['success', 'release with pending configuration', 'pinned 
     const pinned = outcome === 'pinned release' ? resolveRunnerBinary({ configRoot: config.root, environment: {
       VERSION: '1.2.3', BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v1.2.3', sha: 'c'.repeat(40), runner: runnerPins }),
     } }) : undefined
-    let checkpoint = runnerState(2, outcome !== 'release with pending configuration', { installed: pinned, runnerEnv: publishedEnv })
+    const explicitRollback = outcome === 'recovered canary' || outcome === 'rebooted canary' || outcome === 'reused revision'
+    let checkpoint = runnerState(2, !explicitRollback && outcome !== 'release with pending configuration', { installed: pinned, runnerEnv: publishedEnv })
     const publishedSuffix = (name: string) => `\n# local settings for ${name}\n`
     for (const vm of checkpoint.filter(r => r.type.endsWith(':Instance'))) {
       const metadata = vm.inputs!.metadata as Record<string, string>
@@ -1058,12 +1060,38 @@ for (const outcome of ['success', 'release with pending configuration', 'pinned 
     const writes: string[] = []
     const reports: string[] = []
     const logs: string[] = []
+    let canaryVersion = '1.2.1'
     const batches = assignments.map((policy, i) => ({
       resourceName: policy.name, name: policy.outputs!.name!, zone: policy.outputs!.location!,
       revision: outcome === 'stale preflight' && i === 1 ? 'another-revision' : policy.outputs!.revisionId!,
       osPolicies: [{ id: 'manual-policy', mode: 'ENFORCEMENT', resourceGroups: [] }],
+      rolloutPolicies: explicitRollback ? [{ id: 'manual-policy', mode: 'ENFORCEMENT', description: 'first revision', resourceGroups: [] }] : undefined,
       waitForCompliance: (revision: string) => {
-        assert.equal(revision, 'published-' + policy.name)
+        const afterBoot = writes.includes('Runner')
+        assert.equal(revision, (afterBoot ? 'confirmed-' : 'published-') + policy.name)
+        if (explicitRollback && !afterBoot && i === 1) {
+          // Reboot the canary while its metadata still selects the previous release.
+          canaryVersion = (checkpoint.find(r => r.name === 'Runner')!.inputs!.metadata as any)['startup-script']
+            .match(/RUNNER_TAG='v([^']+)'/)?.[1]
+          assert.equal(canaryVersion, '1.2.3')
+        }
+        if (afterBoot && i === 0) {
+          let polls = 0
+          waitForPolicyCompliance({
+            targets: ['Runner'], assignment: policy.name, project: scope.project!, zone: policy.outputs!.location!,
+            identity: binary.identity, revision, osPolicies: [{ id: 'manual-policy' }], deadlineSeconds: 90,
+            run: () => {
+              const cached = ++polls === 1
+              if (polls === 3 && outcome === 'recovered canary') canaryVersion = binary.identity
+              const report = {
+                osPolicyAssignment: 'assignments/' + policy.name + '@' + (cached ? 'published-' + policy.name : revision),
+                osPolicyCompliances: [{ osPolicyId: 'manual-policy', complianceState: cached || canaryVersion === binary.identity ? 'COMPLIANT' : 'NON_COMPLIANT' }],
+              }
+              return { ok: true, status: 0, stdout: JSON.stringify(report), stderr: '' }
+            },
+            sleep: () => {}, log: line => logs.push(line),
+          })
+        }
         reports.push(policy.name)
         if (outcome === 'intervening writer') last = 'competing mdeploy update'
         if (outcome === 'canary failure') throw new Error('canary non-compliant')
@@ -1104,7 +1132,7 @@ for (const outcome of ['success', 'release with pending configuration', 'pinned 
               }
               const entry = desired.find(r => r.urn === urn)!
               if (entry.outputs) {
-                entry.outputs.revisionId = 'published-' + name
+                entry.outputs.revisionId = (writes.includes('Runner') && outcome !== 'reused revision' ? 'confirmed-' : 'published-') + name
               }
               checkpoint = checkpoint.map(r => r.urn === urn ? entry : r)
               writes.push(name)
@@ -1117,7 +1145,17 @@ for (const outcome of ['success', 'release with pending configuration', 'pinned 
     })
     const policyNames = assignments.map(r => r.name)
     const vms = checkpoint.filter(r => r.type.endsWith(':Instance'))
-    if (outcome === 'success' || outcome === 'release with pending configuration' || outcome === 'pinned release') {
+    if (explicitRollback) {
+      if (outcome === 'recovered canary') {
+        assert.equal(result, 0, logs.join('\n'))
+        assert.equal(canaryVersion, '1.2.1', 'success requires a new observation after the canary reboot')
+        assert.deepEqual(reports, [...policyNames, ...policyNames])
+        assert.deepEqual(writes, [...policyNames, ...vms.map(vm => vm.name).sort(), ...policyNames])
+      } else {
+        assert.equal(result, 1, 'a cached report cannot confirm the post-boot host')
+        assert.match(logs.join('\n'), outcome === 'reused revision' ? /new.*revision/i : /Runner did not report compliant with/)
+      }
+    } else if (outcome === 'success' || outcome === 'release with pending configuration' || outcome === 'pinned release') {
       assert.equal(result, 0, logs.join('\n'))
       for (const batch of batches) {
         const policy = checkpoint.find(r => r.name === batch.resourceName)!

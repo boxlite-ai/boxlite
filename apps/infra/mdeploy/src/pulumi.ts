@@ -153,6 +153,7 @@ const createStack: StackFactory = async ({ projectName, stackName, program, envV
 }
 
 type ManualBatch = ManualPolicy & {
+  rolloutPolicies?: ManualPolicy['osPolicies']
   name: string
   zone: string
   revision: string
@@ -297,7 +298,8 @@ export const pulumiDeploy = async ({
     app, stage, project, components, environment, readResources,
     region: scope.region, zone: scope.zone, cwd: config.root,
   }
-  type Step = { phase: RunnerPhase; targets?: string[]; batch?: ManualBatch }
+  type Step = { phase: RunnerPhase | 'confirm'; targets?: string[]; batch?: ManualBatch }
+  const rolloutRevisions = new Map<ManualBatch, string>()
   function assignment(resources: DeployedResource[], batch: ManualBatch) {
     const urn = `urn:pulumi:${stage}::${app}::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::${batch.resourceName}`
     const resource = resources.find(r => !r.delete && r.urn === urn)
@@ -328,6 +330,8 @@ export const pulumiDeploy = async ({
             phase: 'policy', batch, targets: [policies[i]!, grant, ...(i === 0 ? legacy : [])],
           })),
           { phase: 'boot', targets: bootTargets },
+          ...manual.batches.flatMap((batch, i): Step[] => batch.rolloutPolicies
+            ? [{ phase: 'confirm', batch, targets: [policies[i]!] }] : []),
         ]
       }
       // Previews cannot advance the checkpoint. Include every old grant consumer in the final preview.
@@ -344,25 +348,32 @@ export const pulumiDeploy = async ({
   }
   let step: Step = { phase: 'full' }
   let precedingUpdate: string | undefined
+  async function checkPrecedingUpdate() {
+    if (!precedingUpdate) return
+    const last = await stack.info(false)
+    if (last?.message !== precedingUpdate || last.result !== 'succeeded') {
+      throw new Error('Another stack update intervened during the Runner rollout; retry the deployment')
+    }
+  }
   const publishing = intent === 'deploy' || intent === 'diff'
   const stack: PulumiStack = await createStackWith({
     projectName: app,
     stackName: stage,
     program: async () => {
       if (!publishing) return programWith({ ...programInput, phase: 'adopt' })()
-      if (precedingUpdate) {
-        const last = await stack.info(false)
-        if (last?.message !== precedingUpdate || last.result !== 'succeeded') {
-          throw new Error('Another stack update intervened during the Runner rollout; retry the deployment')
-        }
-      }
+      await checkPrecedingUpdate()
       const resources = await readResources()
       const currentPlan = steps(resources)
       const current = currentPlan.find(s => s.phase === step.phase && s.batch === step.batch)
       if (!current || JSON.stringify(current.targets) !== JSON.stringify(step.targets)) {
         throw new Error('Scoped targets changed before execution; review the stage with --components api+runner')
       }
-      if (manual && step.batch) {
+      if (step.phase === 'confirm' && step.batch) {
+        const published = rolloutRevisions.get(step.batch)
+        if (assignment(resources, step.batch).revision !== published || livePolicyRevision(step.batch.name, step.batch.zone) !== published) {
+          throw new PulumiDeployError(`Runner policy changed before rollback confirmation for ${step.batch.name}; retry the rollout`)
+        }
+      } else if (manual && step.batch) {
         const pending = precedingUpdate ? [step.batch] : manual.batches
         for (const batch of pending) {
           if (assignment(resources, batch).revision !== batch.revision) {
@@ -385,7 +396,10 @@ export const pulumiDeploy = async ({
       const manualBoot = manual && new Map(
         runnerInstances(app, stage, resources).map(vm => [vm.urn, manualRunnerBoot(vm, manual.binary)]),
       )
-      return programWith({ ...programInput, installedRunner, manualBoot, manualBinary: manual?.binary, manualPolicy: step.batch, phase: step.phase, preview: intent === 'diff',
+      const manualPolicy = step.phase === 'policy' && step.batch?.rolloutPolicies
+        ? { resourceName: step.batch.resourceName, osPolicies: step.batch.rolloutPolicies } : step.batch
+      return programWith({ ...programInput, installedRunner, manualBoot, manualBinary: manual?.binary, manualPolicy,
+        phase: step.phase === 'confirm' ? 'policy' : step.phase, preview: intent === 'diff',
         readResources: async () => resources })()
     },
     envVars: environment,
@@ -418,15 +432,22 @@ export const pulumiDeploy = async ({
     for (const planned of plan) {
       step = planned
       if (step.targets) log(`pulumi ${step.phase} targets: ${step.targets.join(', ')}`)
-      const phaseMessage = message && `${message} (${step.batch?.resourceName ?? step.phase})`
+      const phaseMessage = message && `${message} (${[step.phase, step.batch?.resourceName].filter(Boolean).join(' ')})`
       await ACT[intent](stack, { onOutput, ...(phaseMessage ? { message: phaseMessage } : {}),
         ...(step.targets ? { target: step.targets, targetDependents: false } : {}) })
       precedingUpdate = phaseMessage
       if (step.batch) {
         const published = assignment(await readResources(), step.batch)
+        if (step.batch.rolloutPolicies) {
+          if (published.revision === step.batch.revision || published.revision === rolloutRevisions.get(step.batch)) {
+            throw new PulumiDeployError(`Expected a new OS Config revision for ${step.batch.name} during ${step.phase}`)
+          }
+          if (step.phase === 'policy') rolloutRevisions.set(step.batch, published.revision)
+        }
         step.batch.waitForCompliance(published.revision)
       }
     }
+    if (step.phase === 'confirm') await checkPrecedingUpdate()
     return 0
   } catch (error) {
     // The engine already printed what failed; this says which stage it was, so
