@@ -350,9 +350,8 @@ Tests create uniquely named databases and drop them afterward.
 The coverage target runs the same tests and writes `target/coverage/secret-server-integration.out`.
 Database and command tests share the temporary database setup and cleanup helper.
 It also checks that SIGTERM cancels the migration command while it waits for a lock.
-CI runs the same integration target against a PostgreSQL 17 service on Ubuntu,
-including on draft PRs when Go-related files change. This checks database behavior;
-the infra-local BoxLite VM still needs separate local verification.
+On ready PRs with Go-related changes, CI runs the same integration target against
+a PostgreSQL 17 service on Ubuntu. Verify the infra-local BoxLite VM separately.
 The Nx test target delegates to the same make target for workspace test discovery.
 Nx caching is disabled for this target because the workspace default inputs exclude
 Go test files. Every invocation reaches Go, whose own test cache tracks test changes.

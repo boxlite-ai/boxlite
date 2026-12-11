@@ -118,6 +118,14 @@ pub struct RestoreConfig {
     /// that each supplied disk copy (or qcow2 overlay) belongs to the same
     /// checkpoint.
     pub disks: Vec<DiskConfig>,
+    /// The virtio-fs device to rebuild on cold restore, with the boot tag,
+    /// export names and read-only policy. Its share paths reopen the saved
+    /// session's export roots.
+    pub filesystem: Option<FsConfig>,
+    /// The virtio-net endpoint to connect on cold restore, when the snapshot
+    /// held a network device. Its MAC must equal the source's; its gvproxy
+    /// path must be a fresh instance, because gvproxy serves one VM.
+    pub network: Option<NetConfig>,
 }
 
 fn validate_disks(disks: &[DiskConfig]) -> Result<()> {

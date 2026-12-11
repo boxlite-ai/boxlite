@@ -107,7 +107,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | --- | --- | --- | --- |
 | `config.yml` | `workflow_call` | call-only | Loads `.github/ci-config.json` before build matrices expand |
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language, plus the installer smoke test. `Lint (conclusion)` is the required check |
-| `test.yml` | push, PR, merge_group, weekly, dispatch | — | Lightweight draft checks; SDK tests and combined Rust/CLI coverage on ready PRs. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
+| `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
 | `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
@@ -164,8 +164,9 @@ for [subdomain acceptance](../../apps/e2e/README.md#subdomain-acceptance).
 
 ## Routine checks
 
-`lint` and `test` always report their required conclusion on PRs and merge groups. A newer PR
-commit cancels its superseded lint, test and client-drift runs. Release and deployment jobs keep
+Lint reports its required conclusion on PRs and merge groups. Test reports its
+required conclusion on ready PRs and merge groups. A newer PR commit cancels
+superseded lint, test and client-drift runs. Release and deployment jobs keep
 their existing sequencing.
 
 Joining a [native GitHub stack](https://docs.github.com/en/pull-requests/tutorials/roll-out-stacked-prs#5-update-your-programmatic-tooling)
@@ -179,12 +180,19 @@ requires the runner SIGTERM test to execute during hardware qualification.
 Other hosts run the process test when they can initialize a native runtime.
 
 Changing only `sdks/python/pyproject.toml` selects the infrastructure checks
-for Linux wheel packaging, including on draft PRs.
+for Linux wheel packaging on ready PRs.
 
-Draft PRs defer the Rust, Python, Node and Go SDK coverage matrices, including Go
-vet and golangci-lint, which reuse the Go job's native build. The Lint and Format
-workflow (including Go formatting), CodeQL, managed Code Quality, API tests and
-setup checks retain their existing selection. Workflow and infrastructure changes
+Draft PRs skip every Test job, including planning and coverage uploads. GitHub
+can display the skipped conclusion's raw name expression in Checks. The ready
+run reports the required `Test (conclusion)` under its exact name.
+
+Lint and Format (including Go formatting), CodeQL, and managed Code Quality
+still run their own checks on drafts.
+
+API client drift and plugin package validation defer PR jobs until Ready and
+run when the changes match their respective path filters.
+
+Workflow and infrastructure changes on ready PRs
 run `make coverage:infra` in a separate, path-filtered job whose failures block
 `Test (conclusion)`. It preserves tooling typechecks and all infrastructure suites, collects
 TypeScript source coverage with c8, and uploads `target/coverage/infra/lcov.info` using OIDC
@@ -198,14 +206,12 @@ dispatch; not weekly, because `flake.lock` pins its inputs. It is not yet in
 becomes required once it has proven stable. It compiles through sccache but
 does not cache `/nix/store`. Ubuntu still has `/usr/lib`, so it misses
 regressions that break only on NixOS.
-Marking a PR **Ready for review** triggers the SDK matrix and both Go analyzers
-without requiring another commit. When a user returns it to draft, the new run
-cancels the prior Test run and runs the lightweight selection. The author-review bot uses `GITHUB_TOKEN`;
+Marking a PR **Ready for review** triggers all path-selected Test suites without
+requiring another commit. Returning it to draft manually cancels an in-progress
+PR Test run and reports deferred tests. The author-review bot uses `GITHUB_TOKEN`;
 [GitHub suppresses that token's draft-conversion event](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow),
 so automatic conversion cannot cancel an already-running matrix. Main pushes,
-merge groups, weekly runs and manual dispatches retain SDK testing.
-Deferred coverage may remain pending on a draft; it is never replaced by
-an empty upload when coverage-bearing files changed.
+selected merge groups, weekly runs and manual dispatches retain SDK testing.
 
 On ready PRs and main pushes, Python runs all four supported versions on Linux x64 and the latest on macOS and Linux ARM
 (six jobs); Node runs all three versions on Linux x64 and the latest on the other platforms
@@ -214,11 +220,18 @@ and bypass change filters. Combined Rust and CLI coverage includes non-VM integr
 against a real `boxlite serve` process. Codecov requires 90% coverage of changed lines
 and reports total coverage.
 
-### macOS tests in the merge queue
+### CI sampling in the merge queue
 
-Test resolves the PR number from the queue entry's `gh-readonly-queue/<base>/pr-<number>-<sha>` ref
-and passes its current title to the [shared release classifier](../actions/is-release-pr/action.yml).
-An ordinary entry uses the `linux` platform selection for Rust, Python and Node and skips the Go macOS job.
+All PRs enter the merge queue. Test and Lint share a [queue CI planner](../actions/plan-merge-queue-ci/action.yml).
+It uses the [release classifier](../actions/is-release-pr/action.yml) to read the title of the PR identified
+by the `gh-readonly-queue/<base>/pr-<number>-<sha>` ref.
+
+A stable hash of the repository and PR number selects about one in ten ordinary PRs, with the same decision across requeues.
+
+Unselected entries skip the test suites and lint jobs, report both required conclusions, and skip Codecov uploads.
+Release entries always run queue CI. PR and post-merge CI use their regular job selection.
+
+A sampled ordinary entry uses the `linux` platform selection for Rust, Python and Node and skips the Go macOS job.
 Linux x64 and ARM64 follow the usual path filters.
 
 Rust has separate Linux and macOS jobs that share the same test steps. A release entry always runs the macOS job, even when the Rust path filter skips Linux. Python, Node and Go also run on macOS when their paths select them.
@@ -270,13 +283,13 @@ checks locally, set `SECRET_TEST_DATABASE_URL` to a fresh database and run
 `API Tests` also runs the shared CI Listener and standalone host suites, using
 the job's disposable PostgreSQL service through the same `DB_HOST`, `DB_PORT`,
 `DB_USERNAME`, `DB_PASSWORD` and `DB_DATABASE` settings as other API tests.
-Changes to either CI project select this job on drafts and ready PRs. Their
+Changes to either CI project select this job on ready PRs. Their
 LCOV reports are uploaded with the API report under the `api` flag; local checks
 use `make coverage:ci-listener` and `make coverage:github-ci-runner`. Leaving the
 database URL unset skips the PostgreSQL contracts locally, so that run cannot
 certify hosted persistence or rollback behavior.
 
-When none of the coverage suites is selected on a PR or merge group, the
+On a ready PR or a selected merge group with no coverage suites, the
 `Codecov (no coverage changes)` job runs a validated `empty-upload`. Codecov
 checks the changed files before publishing a passing or failing status; the
 workflow never forces a pass. Failed file detection cannot select this path,
@@ -284,7 +297,7 @@ and upload errors fail `Test (conclusion)`. Source changes still need reports
 and 90% patch coverage; missing reports fail the patch status.
 
 Plugin resources, `scripts/plugins`, `tests/plugins`, and their Make/CI inputs select
-the lightweight `Plugin package coverage` job, including on drafts. It measures
+the `Plugin package coverage` job on ready PRs. It measures
 package tests and real check/dist commands through `make plugin:boxlite:coverage`,
 saves the Cobertura XML as the `plugin-coverage` artifact, and uploads it with OIDC
 under the `plugins` carryforward flag. Selected plugin source cannot take the
@@ -296,10 +309,9 @@ serve as onboarding skills, even when both manifests name the same existing file
 Each onboarding regression restores original manifest bytes and removes its invalid resource
 before the next case, so leftover invalid state cannot mask a later failure.
 
-After verifying normal uploads and the skipped-coverage path on PRs and merge
-groups, require `codecov/patch` from the Codecov app in the main ruleset alongside
-`Test (conclusion)`. Deploy the workflow before enabling that requirement so
-existing documentation-only PRs do not wait for a status they cannot publish.
+`Test (conclusion)` is the required test check on `main`. Draft PRs and unsampled
+queue entries publish no coverage upload for that run, so the queue cannot
+require a separate `codecov/patch` status for every entry.
 
 ### Shared test builds
 
@@ -359,14 +371,14 @@ workspace and vendored libkrun. They retain workspace compilation outputs, while
 still invoking `make coverage:go` to rebuild changed code and current Git metadata.
 The Go job builds its CGO archive with Cargo’s freshness checks.
 The Go lint job retains formatting checks. SDK and API test filters exclude Markdown and select
-the Make recipes they execute; the changes job still parses every Make include with `make -n help`.
+the Make recipes they execute. When Test plans suites, its changes job parses every Make include with `make -n help`.
 Client drift and VM E2E triggers also exclude Markdown-only changes.
 
 Client drift checks watch API code, shared libraries, generators and workspace configuration.
 Guest artifact qualification runs only weekly or when manually dispatched, retaining all five
 platform/profile combinations. PR, push, and merge-queue runs skip that job; use
 `make test:guest-artifacts` to check guest build changes locally before merging. Infrastructure
-tests run in hosted CI for infrastructure, workflow and relevant Make changes, including drafts,
+tests run in hosted CI for infrastructure, workflow and relevant Make changes on ready PRs,
 and remain available through `make test:apps:infra` and the local pre-push check;
 `make test:apps:infra-config` explicitly installs and type-checks the SST configuration.
 

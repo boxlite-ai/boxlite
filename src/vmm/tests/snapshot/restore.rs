@@ -1210,6 +1210,7 @@ fn read_disk_sector(path: &Path, format: crate::DiskFormat, offset: u64) -> Vec<
     buf
 }
 
+/// The highest tick a `SNAP_TICK` line reports, whatever follows the number.
 fn highest_snap_tick(log: &str) -> Option<u64> {
     snap_ticks(log).into_iter().max()
 }
@@ -1217,7 +1218,8 @@ fn highest_snap_tick(log: &str) -> Option<u64> {
 fn snap_ticks(log: &str) -> Vec<u64> {
     log.lines()
         .filter_map(|line| line.strip_prefix("SNAP_TICK "))
-        .filter_map(|num| num.trim().parse::<u64>().ok())
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter_map(|num| num.parse::<u64>().ok())
         .collect()
 }
 
@@ -1286,6 +1288,90 @@ fn console_e2e_vm(dir: &Path, sink: SerialSink) -> Vm<KvmVm> {
     .unwrap()
 }
 
+const NET_E2E_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
+
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts one gvproxy network on a Unix socket and waits until it listens.
+/// The helper serves a single VM stream and maps 192.168.127.3 to the host
+/// loopback.
+fn spawn_gvproxy(dir: &Path, name: &str) -> KillOnDrop {
+    let path = dir.join(name);
+    let child = KillOnDrop(
+        std::process::Command::new(
+            std::env::var_os("VMM_GVPROXY_E2E")
+                .expect("use make test:integration:vmm:linux for VMM_GVPROXY_E2E"),
+        )
+        .arg("-listen")
+        .arg(&path)
+        .spawn()
+        .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "gvproxy did not listen on {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    child
+}
+
+/// Echoes every datagram back to its sender on the host loopback.
+fn spawn_udp_echo() -> std::net::UdpSocket {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let worker = socket.try_clone().unwrap();
+    thread::spawn(move || {
+        let mut buffer = [0u8; 64];
+        while let Ok((count, peer)) = worker.recv_from(&mut buffer) {
+            if worker.send_to(&buffer[..count], peer).is_err() {
+                break;
+            }
+        }
+    });
+    socket
+}
+
+fn net_e2e_vm(dir: &Path, network: crate::NetConfig, port: u16, sink: SerialSink) -> Vm<KvmVm> {
+    let init_bin = fs::read(
+        std::env::var_os("VMM_NET_SNAPSHOT_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_NET_SNAPSHOT_INIT"),
+    )
+    .unwrap();
+    let initramfs = dir.join("net-snap-init.cpio");
+    fs::write(&initramfs, linux_initramfs::newc_archive("init", &init_bin)).unwrap();
+    Vm::new(
+        VmConfig {
+            vcpu_count: 1,
+            memory_mib: 256,
+            kernel: std::env::var_os("VMM_KERNEL")
+                .expect("set VMM_KERNEL to vmlinux")
+                .into(),
+            cmdline: format!("console=ttyS0,115200n8 quiet panic=0 boxlite.port={port}"),
+            initramfs: Some(initramfs),
+            disks: vec![],
+            filesystem: None,
+            vsock: None,
+            network: Some(network),
+            virtio_console: false,
+            hotplug_mib: 0,
+        },
+        Box::new(sink),
+    )
+    .unwrap()
+}
+
+const NET_E2E_WAIT: Duration = Duration::from_secs(60);
+
 /// Runs `vm` until its second tick, pauses and exports it, resumes until the
 /// ticks advance, then stops it. Returns the tick the export captured.
 fn export_at_tick(vm: &mut Vm<KvmVm>, log: &SerialSink, files: &SnapshotFiles) -> u64 {
@@ -1317,6 +1403,15 @@ fn export_at_tick(vm: &mut Vm<KvmVm>, log: &SerialSink, files: &SnapshotFiles) -
         assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
         tick_at_snap
     })
+}
+
+/// The `hot` flag of every `SNAP_TICK <n> hot=<flag>` line, in print order.
+fn hot_flags(log: &str) -> Vec<u8> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix("SNAP_TICK "))
+        .filter_map(|rest| rest.split_once(" hot="))
+        .filter_map(|(_, hot)| hot.parse().ok())
+        .collect()
 }
 
 fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
@@ -1416,27 +1511,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
         source_control.wait_paused(E2E_WAIT).unwrap();
         assert_eq!(source_control.status(), VmStatus::Paused);
 
-        // Drain bytes already queued in the asynchronous ConsoleWorker before
-        // checking that no further serial output is produced while paused.
-        let drain_deadline = Instant::now() + Duration::from_secs(2);
-        let mut stable_rounds = 0u32;
-        let mut paused_len = source_log.len();
-        while stable_rounds < 2 && Instant::now() < drain_deadline {
-            thread::sleep(Duration::from_millis(20));
-            let current = source_log.len();
-            if current == paused_len {
-                stable_rounds += 1;
-            } else {
-                paused_len = current;
-                stable_rounds = 0;
-            }
-        }
-        thread::sleep(Duration::from_millis(250));
-        assert_eq!(
-            source_log.len(),
-            paused_len,
-            "serial output continued while paused"
-        );
+        wait_for_console_drain(&source_log, Duration::from_secs(2));
 
         source_control
             .export(&snap_files.state, &snap_files.memory)
@@ -1466,12 +1541,14 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
         &snap_files.state,
         &snap_files.memory,
         crate::RestoreConfig {
+            network: None,
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_snap.clone(),
                 format,
                 read_only: false,
             }],
+            filesystem: None,
         },
         Box::new(restored_log.clone()),
     )
@@ -1556,7 +1633,11 @@ fn kvm_linux_virtio_console_pause_export_resume_and_import() {
     let mut restored_vm = Vm::from_state(
         &snap_files.state,
         &snap_files.memory,
-        crate::RestoreConfig { disks: vec![] },
+        crate::RestoreConfig {
+            disks: vec![],
+            filesystem: None,
+            network: None,
+        },
         Box::new(restored_log.clone()),
     )
     .unwrap();
@@ -1588,10 +1669,425 @@ fn kvm_linux_virtio_console_pause_export_resume_and_import() {
     drop(restored_vm);
 }
 
+/// The guest configures eth0 and echoes "PING <tick>" over UDP through gvproxy
+/// to a host socket, printing a tick per round trip. The source keeps counting
+/// across export and resume; a restored guest on a fresh gvproxy instance
+/// continues its ticks without replaying any.
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL, VMM_NET_SNAPSHOT_INIT and VMM_GVPROXY_E2E"]
+fn kvm_linux_virtio_net_pause_export_resume_and_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let echo = spawn_udp_echo();
+    let port = echo.local_addr().unwrap().port();
+    let source_path = dir.path().join("gvproxy-source.sock");
+    let _source_gvproxy = spawn_gvproxy(dir.path(), "gvproxy-source.sock");
+    let network = crate::NetConfig {
+        path: source_path,
+        mac: NET_E2E_MAC,
+    };
+
+    let source_log = SerialSink::default();
+    let mut source_vm = net_e2e_vm(dir.path(), network, port, source_log.clone());
+    let snap_files = SnapshotFiles::new(dir.path(), "net-snap");
+    let source_control = source_vm.control();
+    let snap_tick = thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+        wait_for(
+            &source_log,
+            |text| highest_snap_tick(text) >= Some(2),
+            "guest did not echo through gvproxy",
+        );
+
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(NET_E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+        wait_for_console_drain(&source_log, NET_E2E_WAIT);
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+        let tick_at_snap = highest_snap_tick(&source_log.text()).unwrap();
+
+        source_control.resume().unwrap();
+        wait_for(
+            &source_log,
+            |text| highest_snap_tick(text) > Some(tick_at_snap),
+            "source VM did not advance tick after resume",
+        );
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
+        tick_at_snap
+    });
+    drop(source_vm);
+    assert!(
+        !source_log.text().contains("SNAP_FAIL"),
+        "{}",
+        source_log.text()
+    );
+
+    // gvproxy serves one VM: the restored guest needs its own instance.
+    let restored_path = dir.path().join("gvproxy-restored.sock");
+    let _restored_gvproxy = spawn_gvproxy(dir.path(), "gvproxy-restored.sock");
+    let restored_log = SerialSink::default();
+    let mut restored_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig {
+            disks: vec![],
+            filesystem: None,
+            network: Some(crate::NetConfig {
+                path: restored_path,
+                mac: NET_E2E_MAC,
+            }),
+        },
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let restored_control = restored_vm.control();
+    restored_control.request_pause().unwrap();
+    let exit = thread::scope(|scope| {
+        let driver = scope.spawn(|| restored_vm.run());
+        let _stop = StopOnDrop(&restored_control);
+        restored_control.wait_paused(NET_E2E_WAIT).unwrap();
+        assert_eq!(restored_log.len(), 0, "guest ran before resume");
+        restored_control.resume().unwrap();
+        wait_for(
+            &restored_log,
+            |text| text.contains("SNAP_DONE") && restored_control.status() == VmStatus::Exited,
+            "restored guest did not exit cleanly",
+        );
+        driver.join().unwrap().unwrap()
+    });
+    assert_eq!(exit, VmExit::GuestReset);
+    let restored_text = restored_log.text();
+    assert!(!restored_text.contains("SNAP_FAIL"), "{restored_text}");
+    let restored_ticks = snap_ticks(&restored_text);
+    assert!(
+        !restored_ticks.is_empty()
+            && restored_ticks.iter().all(|tick| *tick > snap_tick)
+            && restored_ticks.last() == Some(&30),
+        "restored guest did not continue past snap_tick={snap_tick}: {restored_ticks:?}"
+    );
+    drop(restored_vm);
+}
+
+/// gvproxy closes its listener after the first connection, so restoring over
+/// the source's own path fails before guest entry while the source holds it.
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL, VMM_NET_SNAPSHOT_INIT and VMM_GVPROXY_E2E"]
+fn kvm_linux_virtio_net_restore_refuses_the_source_gvproxy_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let echo = spawn_udp_echo();
+    let port = echo.local_addr().unwrap().port();
+    let source_path = dir.path().join("gvproxy-source.sock");
+    let _source_gvproxy = spawn_gvproxy(dir.path(), "gvproxy-source.sock");
+    let network = crate::NetConfig {
+        path: source_path,
+        mac: NET_E2E_MAC,
+    };
+
+    let source_log = SerialSink::default();
+    let mut source_vm = net_e2e_vm(dir.path(), network.clone(), port, source_log.clone());
+    let snap_files = SnapshotFiles::new(dir.path(), "net-path-snap");
+    let source_control = source_vm.control();
+    let refused = thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+        wait_for(
+            &source_log,
+            |text| highest_snap_tick(text) >= Some(1),
+            "guest did not echo through gvproxy",
+        );
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(NET_E2E_WAIT).unwrap();
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+
+        // The paused source still holds its gvproxy stream.
+        let restored_log = SerialSink::default();
+        let result = Vm::from_state(
+            &snap_files.state,
+            &snap_files.memory,
+            crate::RestoreConfig {
+                disks: vec![],
+                filesystem: None,
+                network: Some(network),
+            },
+            Box::new(restored_log),
+        );
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
+        result.err()
+    });
+    let refused = refused.expect("the source's gvproxy path must refuse a restore");
+    assert!(
+        refused.to_string().contains("connect gvproxy"),
+        "unexpected error: {refused}"
+    );
+}
+
 #[test]
 #[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_BLK_SNAPSHOT_INIT"]
 fn kvm_linux_virtio_blk_qcow2_pause_export_resume_and_import() {
     run_blk_snapshot_e2e(crate::DiskFormat::Qcow2, false);
+}
+
+/// Host export directory for the virtio-fs E2E: a journal the guest writes
+/// ticks into, a file it only reads, and enough files to push the saved
+/// session past the transport's 4096-byte envelope.
+fn fs_export_directory(dir: &Path) -> (PathBuf, Vec<u8>) {
+    let export = dir.join("shared");
+    fs::create_dir(&export).unwrap();
+    let mut held = b"host-held\n".to_vec();
+    held.resize(64, 0);
+    fs::write(export.join("held"), &held).unwrap();
+    fs::write(export.join("journal"), vec![0u8; 16 * 1024]).unwrap();
+    for index in 0..300 {
+        fs::write(export.join(format!("f{index:03}")), b"").unwrap();
+    }
+    (export, held)
+}
+
+/// The export the host adds while the source VM runs, holding the note the
+/// guest reads back each tick.
+fn fs_hot_directory(dir: &Path) -> PathBuf {
+    let hot = dir.join("hot");
+    fs::create_dir(&hot).unwrap();
+    fs::write(hot.join("note"), b"note\n").unwrap();
+    hot
+}
+
+fn journal_offset_4096(path: &Path) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = File::open(path).unwrap();
+    file.seek(SeekFrom::Start(4096)).unwrap();
+    let mut bytes = [0; 8];
+    file.read_exact(&mut bytes).unwrap();
+    u64::from_le_bytes(bytes)
+}
+
+/// Waits until `ready` holds or the deadline passes, failing with the log.
+fn wait_for_guest(log: &SerialSink, mut ready: impl FnMut(&str) -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready(&log.text()) {
+        assert!(
+            Instant::now() < deadline,
+            "guest did not reach {what}; log:\n{}",
+            log.text()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_fs_snapshot_e2e() {
+    const E2E_WAIT: Duration = Duration::from_secs(30);
+
+    let init_bin = fs::read(
+        std::env::var_os("VMM_FS_SNAPSHOT_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_FS_SNAPSHOT_INIT"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initramfs_path = dir.path().join("fs-snap-init.cpio");
+    fs::write(
+        &initramfs_path,
+        linux_initramfs::newc_archive("init", &init_bin),
+    )
+    .unwrap();
+    let (export, held) = fs_export_directory(dir.path());
+    let hot = fs_hot_directory(dir.path());
+    let journal = export.join("journal");
+    let shared = crate::FsShareConfig {
+        name: "shared".into(),
+        path: export.clone(),
+        read_only: false,
+    };
+    let filesystem = crate::FsConfig {
+        tag: "snapfs".into(),
+        shares: vec![shared.clone()],
+    };
+    // The saved session lists `mount-1` beside the boot share.
+    let restored_filesystem = crate::FsConfig {
+        tag: "snapfs".into(),
+        shares: vec![
+            shared,
+            crate::FsShareConfig {
+                name: "mount-1".into(),
+                path: hot.clone(),
+                read_only: false,
+            },
+        ],
+    };
+
+    let source_log = SerialSink::default();
+    let mut source_vm = Vm::new(
+        VmConfig {
+            vcpu_count: 1,
+            memory_mib: 256,
+            kernel: std::env::var_os("VMM_KERNEL")
+                .expect("set VMM_KERNEL to vmlinux")
+                .into(),
+            cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
+            initramfs: Some(initramfs_path.clone()),
+            disks: vec![],
+            filesystem: Some(filesystem),
+            vsock: None,
+            network: None,
+            virtio_console: false,
+            hotplug_mib: 0,
+        },
+        Box::new(source_log.clone()),
+    )
+    .unwrap();
+
+    let snap_files = SnapshotFiles::new(dir.path(), "fs-snap");
+    let source_control = source_vm.control();
+    let tick_at_snap = thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+
+        wait_for_guest(
+            &source_log,
+            |log| log.contains("SNAP_PHASE1_OK") && highest_snap_tick(log).is_some(),
+            "SNAP_PHASE1_OK and a tick",
+        );
+
+        // Register a runtime export and wait for the guest to read it before capture.
+        let aggregate = crate::lookup_aggregate("snapfs").unwrap();
+        aggregate
+            .register_fd("mount-1".into(), File::open(&hot).unwrap(), false)
+            .unwrap();
+        wait_for_guest(
+            &source_log,
+            |log| hot_flags(log).contains(&1),
+            "a hot=1 tick",
+        );
+
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+
+        // Drain bytes already queued in the asynchronous ConsoleWorker before
+        // checking that no further serial output is produced while paused.
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        let mut stable_rounds = 0u32;
+        let mut paused_len = source_log.len();
+        while stable_rounds < 2 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(20));
+            let current = source_log.len();
+            if current == paused_len {
+                stable_rounds += 1;
+            } else {
+                paused_len = current;
+                stable_rounds = 0;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            source_log.len(),
+            paused_len,
+            "serial output continued while paused"
+        );
+
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+        let tick_at_snap = highest_snap_tick(&source_log.text()).unwrap();
+
+        source_control.resume().unwrap();
+        wait_for_guest(&source_log, |log| log.contains("SNAP_DONE"), "SNAP_DONE");
+        let deadline = Instant::now() + E2E_WAIT;
+        while source_control.status() != VmStatus::Exited {
+            assert!(
+                Instant::now() < deadline,
+                "source guest did not exit; log:\n{}",
+                source_log.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::GuestReset);
+        tick_at_snap
+    });
+    drop(source_vm);
+    let source_text = source_log.text();
+    assert_eq!(highest_snap_tick(&source_text), Some(30), "{source_text}");
+    assert!(!source_text.contains("SNAP_FAIL"), "{source_text}");
+    assert!(hot_flags(&source_text).contains(&1), "{source_text}");
+    assert_eq!(journal_offset_4096(&journal), 30);
+
+    // The saved session is too large for the transport's 4096-byte envelope.
+    let (machine, _) = linux_snapshot(&snap_files);
+    let payload = machine
+        .devices
+        .iter()
+        .find(|device| device.name == "virtio-fs")
+        .expect("the snapshot carries virtio-fs")
+        .state
+        .payload
+        .len();
+    assert!(payload > 4096, "virtio-fs payload is {payload} bytes");
+    drop(machine);
+
+    let restored_log = SerialSink::default();
+    let mut restored_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig {
+            disks: vec![],
+            filesystem: Some(restored_filesystem),
+            network: None,
+        },
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let restored_control = restored_vm.control();
+    restored_control.request_pause().unwrap();
+
+    let exit = thread::scope(|scope| {
+        let driver = scope.spawn(|| restored_vm.run());
+        let _stop = StopOnDrop(&restored_control);
+        restored_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(restored_log.len(), 0, "guest ran before resume");
+        restored_control.resume().unwrap();
+        wait_for_guest(&restored_log, |log| log.contains("SNAP_DONE"), "SNAP_DONE");
+        driver.join().unwrap().unwrap()
+    });
+    assert_eq!(exit, VmExit::GuestReset);
+    let restored_text = restored_log.text();
+    assert!(
+        !restored_text.contains("SNAP_PHASE1_OK"),
+        "restored guest replayed phase 1 instead of resuming:\n{restored_text}"
+    );
+    assert!(
+        highest_snap_tick(&restored_text).unwrap_or(0) > tick_at_snap,
+        "restored guest did not advance past snap_tick={tick_at_snap}:\n{restored_text}"
+    );
+    assert!(!restored_text.contains("SNAP_FAIL"), "{restored_text}");
+    // Every restored tick reads the mount the source guest had not mounted.
+    let restored_hot = hot_flags(&restored_text);
+    assert!(
+        !restored_hot.is_empty() && restored_hot.iter().all(|&hot| hot == 1),
+        "{restored_text}"
+    );
+    drop(restored_vm);
+    assert_eq!(
+        highest_snap_tick(&restored_text),
+        Some(30),
+        "{restored_text}"
+    );
+    assert_eq!(journal_offset_4096(&journal), 30);
+    assert_eq!(fs::read(export.join("held")).unwrap(), held);
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_FS_SNAPSHOT_INIT"]
+fn kvm_linux_virtio_fs_pause_export_resume_and_import() {
+    run_fs_snapshot_e2e();
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1797,12 +2293,14 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
         &snap_files.state,
         &snap_files.memory,
         crate::RestoreConfig {
+            network: None,
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_snap.clone(),
                 format: crate::DiskFormat::Raw,
                 read_only: false,
             }],
+            filesystem: None,
         },
         Box::new(restored_log.clone()),
     )
@@ -1868,27 +2366,35 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
 
     assert!(matches!(
         RestoreConfig {
+            network: None,
             disks: vec![disk("")],
+            ..Default::default()
         }
         .validate(),
         Err(Error::InvalidDiskId(_))
     ));
     assert!(matches!(
         RestoreConfig {
+            network: None,
             disks: vec![disk("root"), disk("root")],
+            ..Default::default()
         }
         .validate(),
         Err(Error::InvalidDiskId(id)) if id == "root"
     ));
     assert!(matches!(
         RestoreConfig {
+            network: None,
             disks: (0..=MAX_DISKS).map(|i| disk(&format!("d{i}"))).collect(),
+            ..Default::default()
         }
         .validate(),
         Err(Error::InvalidDiskCount(n)) if n == MAX_DISKS + 1
     ));
     RestoreConfig {
+        network: None,
         disks: (0..MAX_DISKS).map(|i| disk(&format!("d{i}"))).collect(),
+        ..Default::default()
     }
     .validate()
     .unwrap();

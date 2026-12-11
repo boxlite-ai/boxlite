@@ -110,6 +110,9 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// overlays). A snapshot that holds a virtio-console port restores it, and
     /// the port writes hvc0 output to
     /// `console`, the same sink as COM1.
+    /// `config.network` must repeat the source's MAC over a fresh gvproxy
+    /// instance: gvproxy serves one VM, so the source's path refuses a second
+    /// connection.
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
     /// logical `ram_len`, so callers should check their memory budget before importing.
     ///

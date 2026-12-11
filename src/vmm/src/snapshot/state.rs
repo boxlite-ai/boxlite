@@ -6,13 +6,22 @@ use std::{collections::HashSet, io};
 use boxlite_hypervisor::{X86VcpuState, X86VmState};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, bus::NamedDeviceSnapshot, config::MAX_VCPUS};
+use super::image::MAX_MACHINE_STATE_LEN;
+use crate::{
+    Error, Result,
+    bus::NamedDeviceSnapshot,
+    config::MAX_VCPUS,
+    virtio::{fs::state::MAX_PAYLOAD_BYTES, mmio::MAX_MMIO_SNAPSHOT_PAYLOAD_LEN},
+};
 
 const CR0_PG: u64 = 1 << 31;
 const CR4_PAE: u64 = 1 << 5;
 const EFER_LMA: u64 = 1 << 10;
 const MAX_DEVICES: usize = 32;
-const MAX_DEVICE_PAYLOAD_BYTES: usize = 64 * 1024;
+/// The largest device payload: the virtio-fs session bound plus the
+/// transport's envelope allowance.
+pub(super) const MAX_DEVICE_PAYLOAD_BYTES: usize =
+    MAX_PAYLOAD_BYTES + MAX_MMIO_SNAPSHOT_PAYLOAD_LEN;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct MachineState {
@@ -29,7 +38,15 @@ pub(crate) struct VcpuRecord {
 
 impl MachineState {
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        postcard::to_allocvec(self).map_err(|error| Error::Snapshot(std::io::Error::other(error)))
+        let bytes = postcard::to_allocvec(self)
+            .map_err(|error| Error::Snapshot(std::io::Error::other(error)))?;
+        if bytes.len() > MAX_MACHINE_STATE_LEN as usize {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "machine state exceeds the 32 MiB limit",
+            )));
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn decode(bytes: &[u8], expected: u32) -> Result<Self> {
