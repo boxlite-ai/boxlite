@@ -62,8 +62,13 @@ python3 SKILL_DIR/scripts/transfer.py --host codex --server SELECTED_SERVER down
 
 A successful transfer returns a receipt with `status: completed`. The Codex command also exits with code zero.
 
-Upload requires the existing server's `HTTP 204` acknowledgment; an empty or unexpected tool result leaves completion unknown.
-It makes one file-tool call and does not download files again or compute a checksum.
+Upload requires the server's `HTTP 204` acknowledgment; an empty or unexpected tool result leaves completion unknown.
+It does not download files again or compute a checksum.
+
+Codex checks `list_api_endpoints` for `createFileUpload` first and streams the tar archive in up to 1 MiB chunks (`createFileUpload`, `appendFileUploadChunk`, `completeFileUpload` via `write_api_endpoint`), lifting the 8 MiB upload limit.
+If `createFileUpload` is omitted by `list_api_endpoints` or returns unavailable (`501`, `file_upload_chunks_unavailable`, or unknown operation), Codex falls back to `uploadFiles` (with the 8 MiB tar limit).
+If `createFileUpload` is listed and the server refuses it (for example HTTP 403), Codex keeps the refusal and does not fall back.
+Failures before `completeFileUpload` attempt to cancel the upload session (`cancelFileUpload`); failures in `completeFileUpload` do not cancel or retry and leave completion unknown.
 
 For HTTP 403, check the selected connection's permissions. BoxLite Cloud requires `write:boxes` for both uploads and downloads.
 
@@ -73,7 +78,7 @@ The helper never retries, changes credentials or leaves a transfer-ticket cache;
 
 Uploads include the selected directory’s contents, including hidden files. Symbolic links travel as links, preserving their target text.
 
-Codex and Claude stop an upload before calling MCP if its tar archive would exceed 8 MiB, including headers and padding. This limit applies before Base64 encoding.
+Legacy `uploadFiles` uploads (including Claude Code) stop before calling `uploadFiles` if the tar archive would exceed 8 MiB, including headers and padding. This limit applies before Base64 encoding.
 
 Downloads preserve GNU sparse files from the Box. The helper writes the stored data ranges and recreates holes without imposing a limit on the file's logical size.
 

@@ -16,7 +16,11 @@ class TransferError(Exception):
     pass
 
 
-def file_error_message(name, result):
+class ChunkUploadUnavailableError(TransferError):
+    """Raised when the server does not support chunked file uploads."""
+
+
+def _extract_error_detail(result):
     content = result.get('content')
     item = content[0] if isinstance(content, list) and len(content) == 1 else None
     text = item.get('text') if isinstance(item, dict) and item.get('type') == 'text' else None
@@ -25,20 +29,63 @@ def file_error_message(name, result):
         with suppress(ValueError, RecursionError):
             detail = json.loads(text)
     detail = detail if isinstance(detail, dict) else {}
-    if detail.get('statusCode') == 403 or text == 'HTTP 403':
+    error = detail.get('error')
+    raw_code = error.get('code') if isinstance(error, dict) else detail.get('code')
+    code = raw_code if isinstance(raw_code, str) else None
+    return text, detail, code
+
+
+def is_chunk_upload_unavailable(result):
+    if not isinstance(result, dict):
+        return False
+    text, detail, code = _extract_error_detail(result)
+    if detail.get('statusCode') == 501 or text == 'HTTP 501':
+        return True
+    if code == 'file_upload_chunks_unavailable':
+        return True
+    if isinstance(text, str) and text.strip() in (
+        'Unknown operationId: createFileUpload',
+        'Unknown operation: createFileUpload',
+    ):
+        return True
+    return False
+
+
+_ERROR_CODE_MESSAGES = {
+    'invalid_argument': 'Invalid transfer arguments. Check the remote path',
+    'invalid_state': 'Transfer unavailable in the current Box state. Check the Box status',
+    'box_stopped': 'Box is stopped; start the Box before uploading',
+    'upload_timeout': 'Upload timed out before completion; inspect the destination before retrying',
+    'upload_capacity': 'Server upload capacity reached; try again later',
+    'upload_offset_mismatch': 'Upload chunk offset mismatch; upload aborted',
+    'upload_not_found': 'Upload session not found or expired',
+    'file_upload_chunks_unavailable': 'Chunked file upload is unavailable on this server',
+}
+
+
+def file_error_message(name, result):
+    text, detail, code = _extract_error_detail(result)
+    status_code = detail.get('statusCode')
+    if status_code == 403 or text == 'HTTP 403':
         if name == 'downloadFiles':
             return 'Server refused the download (HTTP 403). Check connection permissions. BoxLite Cloud requires write:boxes'
         return 'Server refused the upload (HTTP 403). Check permissions for the selected connection'
-    error = detail.get('error')
-    code = error.get('code') if isinstance(error, dict) else None
     if text == 'Invalid value for path argument box_id':
         return 'Invalid Box ID. Check the selected Box ID'
-    if code == 'invalid_argument':
-        return 'Invalid transfer arguments. Check the remote path'
-    if code == 'not_found' or detail.get('statusCode') == 404 or text == 'HTTP 404':
+    if code in _ERROR_CODE_MESSAGES:
+        return _ERROR_CODE_MESSAGES[code]
+    if code == 'not_found' or status_code == 404 or text == 'HTTP 404':
         return 'Resource not found. Check the Box ID and remote path'
-    if code == 'invalid_state':
-        return 'Transfer unavailable in the current Box state. Check the Box status'
+    if status_code == 429 or text == 'HTTP 429':
+        return _ERROR_CODE_MESSAGES['upload_capacity']
+    if status_code == 501 or text == 'HTTP 501':
+        return _ERROR_CODE_MESSAGES['file_upload_chunks_unavailable']
+    if status_code == 409 or text == 'HTTP 409':
+        return 'Upload conflict; check the destination path or upload state'
+    if status_code == 413 or text == 'HTTP 413':
+        return 'Upload chunk exceeds the server size limit'
+    if status_code == 415 or text == 'HTTP 415':
+        return 'Server rejected the upload chunk media type'
     if name == 'downloadFiles' and isinstance(text, str) and re.fullmatch(
             r'GET /\S+ returned more than 8388608 bytes|Response of [0-9]+ bytes exceeds the 8388608-byte limit', text):
         return 'Download exceeds the 8 MiB limit. Select fewer or smaller files'
@@ -47,6 +94,8 @@ def file_error_message(name, result):
 
 def tool_result(name, value):
     if isinstance(value, dict) and value.get('isError') is True:
+        if name == 'write_api_endpoint' and is_chunk_upload_unavailable(value):
+            raise ChunkUploadUnavailableError(file_error_message(name, value))
         raise TransferError(file_error_message(name, value))
     if not isinstance(value, dict) or value.get('isError'):
         raise TransferError('MCP tool failed; completion is unknown')
