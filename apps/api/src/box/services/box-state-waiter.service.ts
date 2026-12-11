@@ -5,11 +5,19 @@
  */
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
-import { BadRequestException, Injectable, Logger, OnModuleDestroy, RequestTimeoutException } from '@nestjs/common'
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  RequestTimeoutException,
+} from '@nestjs/common'
 import { context } from '@opentelemetry/api'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { TypedConfigService } from '../../config/typed-config.service'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxDto } from '../dto/box.dto'
 import { Box } from '../entities/box.entity'
@@ -17,7 +25,6 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
-import { reportedBoxState } from '../utils/box-state.util'
 import { BoxService } from './box.service'
 
 const HEARTBEAT_INTERVAL_MS = 5000
@@ -34,7 +41,7 @@ interface WaitOptions {
 }
 
 @Injectable()
-export class BoxStateWaiterService implements OnModuleDestroy {
+export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(BoxStateWaiterService.name)
   private readonly callbacks = new Map<string, Set<(box: Box) => void>>()
   private redisSubscriber?: Redis
@@ -45,7 +52,15 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   constructor(
     private readonly boxService: BoxService,
     @InjectRedis() private readonly redis: Redis,
+    private readonly config: TypedConfigService,
   ) {}
+
+  onModuleInit(): void {
+    if (this.config.get('skipConnections')) return
+    void this.ensureSubscribed().catch((error) =>
+      this.logger.warn(`Failed to start the Box event subscriber: ${error}`),
+    )
+  }
 
   onModuleDestroy() {
     clearInterval(this.heartbeat)
@@ -56,7 +71,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   }
 
   @WithInstrumentation('box.state_subscription')
-  private ensureSubscribed(): Promise<boolean> {
+  private async ensureSubscribed(): Promise<boolean> {
     if (this.awaitSubscription) return this.awaitSubscription()
     const subscriber = this.redis.duplicate({
       lazyConnect: true,
@@ -161,12 +176,11 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     if (!current || current.state === targetState) {
       const box = await this.boxService.findOneByIdOrName(boxId, organizationId)
       if (signal?.aborted) throw this.abortError()
-      const state = reportedBoxState(box)
-      if (state === targetState) {
+      if (box.state === targetState) {
         onReached?.()
         return this.toBoxDto(box, { lastActivityAt: box.updatedAt })
       }
-      current = { id: box.id, state, errorReason: box.errorReason }
+      current = box
     }
     if (!recoveryBox) this.assertNotFailed(current.id, current.state, current.errorReason)
 
@@ -194,8 +208,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       const handleBox = (box: Box) => {
         if (finished) return
         latestBox = box
-        const state = reportedBoxState(box)
-        if (state === targetState) {
+        if (box.state === targetState) {
           if (claimResult()) {
             resolve(
               context.with(waitContext, async () => {
@@ -209,7 +222,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
           return
         }
         try {
-          this.assertNotFailed(box.id, state, box.errorReason, Boolean(recoveryBox))
+          this.assertNotFailed(box.id, box.state, box.errorReason, Boolean(recoveryBox))
         } catch (error) {
           fail(error)
         }
@@ -287,10 +300,12 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         new Promise<never>((_, reject) => {
           deadline = setTimeout(() => {
             this.logger.warn(`Deadline lookup for box ${boxId} exceeded its diagnostic deadline`)
-            reject(new RequestTimeoutException({
-              message: `Timed out waiting for box ${boxId} to reach ${targetState}`,
-              boxId,
-            }))
+            reject(
+              new RequestTimeoutException({
+                message: `Timed out waiting for box ${boxId} to reach ${targetState}`,
+                boxId,
+              }),
+            )
           }, TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS)
         }),
       ])
@@ -317,11 +332,10 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     }
 
     if (box) {
-      const state = reportedBoxState(box)
-      if (state === targetState) {
+      if (box.state === targetState) {
         return { dto: await this.toBoxDto(box), reached: true }
       }
-      this.assertNotFailed(box.id, state, box.errorReason, Boolean(recoveryBox))
+      this.assertNotFailed(box.id, box.state, box.errorReason, Boolean(recoveryBox))
     }
     if (recoveryBox) {
       const observed = box ?? latestBox

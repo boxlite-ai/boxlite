@@ -97,7 +97,13 @@ describe('create box instrumentation contracts', () => {
       findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING }),
       toBoxDto: jest.fn(async (box) => box),
     }
-    const waiter = new BoxStateWaiterService(boxService as any, { duplicate: () => subscriber } as any)
+    const waiter = new BoxStateWaiterService(
+      boxService as any,
+      { duplicate: () => subscriber } as any,
+      {
+        get: () => false,
+      } as never,
+    )
 
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
     await new Promise((resolve) => setImmediate(resolve))

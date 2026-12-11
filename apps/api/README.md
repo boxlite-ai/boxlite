@@ -423,18 +423,12 @@ semantics:
   for the process lifetime. Other failures also fall back to per-key DELs while
   time remains. If the multi-key DEL uses the entire 1s budget, the API
   logs the failure without sending another batch.
-- The state waiter skips its post-subscribe cached re-read when the caller
-  passes an `initialBox` stamped `freshFromInsert` (the create flow's just
-  INSERTed row) and the event subscription was already established when the
-  wait began: no cache entry can exist yet, and a warm subscription receives
-  every event published after the snapshot. When the subscription still has
-  to be set up — the first wait after boot, or after a failed subscription —
-  the re-read runs, because pub/sub loses events published before its
-  SUBSCRIBE acknowledgement lands. The checkpoint-restore flow never stamps
-  the snapshot at all: it notifies the runner before the wait begins, so a
-  fast import failure can publish ERROR before the waiter registers its
-  callback. The 2-second fresh-read timer stays armed as the backstop, so
-  correctness never depends on the skip.
+- For a newly inserted Box marked `freshFromInsert`, the waiter skips the
+  immediate cached read if Redis has already acknowledged the subscription.
+  A pending subscription still needs this read after acknowledgement to
+  recover events missed during setup. Checkpoint restores always keep the
+  read because the runner can report a failure before callback registration.
+  The uncached PostgreSQL read stays armed for 2 seconds in either case.
 - `RunnerService.findAvailableRunners` writes the candidate rows through to
   the per-id lookup and apiVersion caches (same anti-stale generation guard
   `findOne` uses), so BoxStartAction's re-read is served locally instead of a
@@ -975,17 +969,25 @@ connections close; the deadline ends as soon as the runner answers.
 ## Box startup timeouts
 
 REST creation persists the Box before starting its 30-second wait for `STARTED`.
+If a REST wait is still pending after 2 seconds, it checks PostgreSQL directly.
 At the notification deadline, the shared waiter stops listening for that request
-and uses the existing organization-scoped Box lookup. It returns success if the
-lookup reports the target state. The lookup uses the normal query cache and
-shared PostgreSQL pool.
+and uses the existing organization-scoped Box lookup. This lookup uses the
+normal query cache and shared PostgreSQL pool. REST gives the lookup and response
+enrichment 2 seconds to finish before returning HTTP 408.
+
+The waiter matches the stored Box state against the target for both notifications
+and lookups. Response DTOs use the public state mapping, which can show a
+transition such as `STARTING` while the stored state is `STOPPED`.
 
 HTTP 408 includes the existing public `boxId` when the Box is still transitioning
 or the lookup fails. Clients can read that Box's state as startup continues.
 Image-preparation timeouts include `progress` and `Retry-After` when available.
 Dashboard recovery returns the current Box when it is still transitioning.
 
-The shared Box state subscriber probes Redis every 5 seconds. A probe with no
+The API starts the shared Box state subscriber in the background during module
+initialization. `SKIP_CONNECTIONS=true` skips starting the subscriber at boot.
+
+The shared subscriber probes Redis every 5 seconds. A probe with no
 reply within 1 second closes that connection. The client then reconnects and
 subscribes again so new Box notifications reach active waiters.
 
@@ -1047,11 +1049,10 @@ while status updates are scoped to the calling runner inside `JobService.updateR
 because passport invokes it as `validate(token, verifiedCallback)`; a second flag parameter
 would receive that callback.
 
-Fresh create passes the returned Box state into `waitForStarted` as the initial snapshot. The
-state waiter skips its pre-subscription database read, closes the event-registration race
-with a cached post-subscription read, and defers one uncached read behind a two-second
-grace period, so a wait settled by an event issues no database read at all; a stale cache
-entry costs at most the grace period before the uncached read corrects it.
+Fresh create passes the inserted Box state to `waitForStarted`. When the
+subscription is ready, a startup notification within 2 seconds settles
+the wait without a database read. Otherwise the fresh read checks PostgreSQL
+after 2 seconds if the wait is still pending.
 
 ## Runner state reports
 
@@ -2611,11 +2612,13 @@ callback as polled work, so completion handling and recovery are unchanged.
 
 ## Box creation and readiness
 
-`POST /v1/{prefix}/boxes` returns HTTP 201 once the Box reaches `running`.
+`POST /v1/{prefix}/boxes` returns HTTP 201 once the stored Box state reaches `STARTED`.
 A request that reaches the [Box startup timeout](#box-startup-timeouts) can use
 the returned `boxId` to observe that same Box. The explicit start endpoint also
-waits for readiness. The Listener retains the original ID and registers a JIT
-runner after it observes `running`.
+waits for readiness.
+
+The Listener retains the original ID and registers a JIT runner after it observes
+`running`.
 
 A lost creation response leaves the outcome uncertain. Verify the original request
 before retrying creation or adopting a Box by name.

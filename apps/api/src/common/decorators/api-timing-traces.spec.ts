@@ -207,6 +207,7 @@ describe('API timing trace relationships', () => {
         toBoxDto: jest.fn(async (box) => box),
       } as any,
       { duplicate: () => subscriber } as any,
+      { get: () => false } as never,
     )
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
     await new Promise((resolve) => setImmediate(resolve))
@@ -310,6 +311,7 @@ describe('API timing trace relationships', () => {
           toBoxDto: jest.fn(async (box) => box),
         } as any,
         { duplicate: () => subscriber } as any,
+        { get: () => false } as never,
       )
       const waiting = expect(waiter.waitForStarted('box-1', 'org-1', 1)).rejects.toThrow(
         'Timed out waiting for box box-1 to reach started',

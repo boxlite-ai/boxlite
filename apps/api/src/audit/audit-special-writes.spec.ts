@@ -290,7 +290,7 @@ it('returns the Box found at the Dashboard recovery deadline when no notificatio
       disconnect: jest.fn(),
     })
     const redis = { duplicate: jest.fn(() => subscriber) }
-    const waiter = new BoxStateWaiterService(boxService as never, redis as never)
+    const waiter = new BoxStateWaiterService(boxService as never, redis as never, { get: () => false } as never)
     const controller = new BoxController({} as never, boxService as never, waiter, {} as never)
     const auth = { ...user, organization: { id: user.organizationId } }
     const result = controller.recoverBox(auth as never, box.id, Context.user()).catch((error: unknown) => error)
@@ -326,7 +326,13 @@ it.each(['event', 'dto'])('keeps the recovered Box ID after a subsequent %s fail
       return box
     },
   }
-  const waiter = new BoxStateWaiterService(boxService as never, { duplicate: () => subscriber } as never)
+  const waiter = new BoxStateWaiterService(
+    boxService as never,
+    { duplicate: () => subscriber } as never,
+    {
+      get: () => false,
+    } as never,
+  )
   const controller = new BoxController({} as never, boxService as never, waiter, {} as never)
   const request = { user, params: { boxIdOrName: 'friendly-name' }, get: () => undefined }
   const ctx = Context.user({ userId: user.userId, authMethod: 'api_key' })

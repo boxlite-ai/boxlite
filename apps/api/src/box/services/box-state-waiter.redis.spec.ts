@@ -75,17 +75,32 @@ it('restores a stale Box subscription and delivers new events after real Redis r
     redis = new Redis({ host: '127.0.0.1', port: (relay.address() as AddressInfo).port, lazyConnect: true })
     const duplicate = jest.spyOn(redis, 'duplicate')
     const states = new Map<string, BoxState>()
+    let freshReadFinished!: (value: boolean) => void
+    const missedFreshRead = new Promise<boolean>((resolve) => {
+      freshReadFinished = resolve
+    })
     waiter = new BoxStateWaiterService(
       {
-        findOneByIdOrName: async (id: string) => ({ id, state: states.get(id) ?? BoxState.STARTING }),
+        findOneByIdOrName: async (
+          id: string,
+          _organizationId: string,
+          _returnDestroyed?: boolean,
+          _lockTimeoutMs?: number,
+          useCache = true,
+        ) => {
+          if (id === 'missed' && !useCache) freshReadFinished(true)
+          return { id, state: states.get(id) ?? BoxState.STARTING }
+        },
         toBoxDto: async (box: unknown) => box,
       } as never,
       redis,
+      { get: () => false } as never,
     )
+    waiter.onModuleInit()
+    await waitForSubscription(publisher, performance.now() + 3000)
     const missed = waiter.waitForStarted('missed', 'org', 8).catch((error: unknown) => error)
     const fresh = waiter.waitForStarted('fresh', 'org', 8).catch((error: unknown) => error)
     pending = [missed, fresh]
-    await waitForSubscription(publisher, performance.now() + 3000)
     const subscriber = duplicate.mock.results[0].value as Redis
     const delivered: string[] = []
     subscriber.on('message', (_channel, message) => delivered.push(JSON.parse(message).box.id))
@@ -101,6 +116,8 @@ it('restores a stale Box subscription and delivers new events after real Redis r
     const publish = (id: string) =>
       publisher!.publish(BOX_EVENT_CHANNEL, JSON.stringify({ box: { id, state: BoxState.STARTED } }))
 
+    // The Box starts during the outage after the early PostgreSQL read.
+    expect(await Promise.race([missedFreshRead, delay(3_500, false)])).toBe(true)
     states.set('missed', BoxState.STARTED)
     expect(await publish('missed')).toBe(0)
     await waitForSubscription(publisher, recoveredAt + 7000)

@@ -231,7 +231,13 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         stub.ping = jest.fn().mockResolvedValue('PONG')
         stub.disconnect = jest.fn()
         subscriber = stub
-        service = new BoxStateWaiterService(boxService as never, { duplicate: () => stub } as never)
+        service = new BoxStateWaiterService(
+          boxService as never,
+          { duplicate: () => stub } as never,
+          {
+            get: () => false,
+          } as never,
+        )
         waiter.waitForStarted.mockImplementation(service.waitForStarted.bind(service))
       }
       const pending = post(path === 'waiter' ? '/api/v1/boxes' : '/api/v1/boxes/box-1/start')
