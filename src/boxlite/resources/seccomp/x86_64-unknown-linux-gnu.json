@@ -571,6 +571,10 @@
         "comment": "libkrun virtio-fs passthrough: guest file renames use SYS_renameat2. A blocked rename SIGSYS-kills the VMM."
       },
       {
+        "syscall": "rmdir",
+        "comment": "libkrun checkpoint/restore cleans up transient TempDir directories."
+      },
+      {
         "syscall": "mknodat",
         "comment": "virtio-fs passthrough: guest MKNOD creates regular files, FIFOs and sockets with SYS_mknodat. A blocked call SIGSYS-kills the VMM."
       },

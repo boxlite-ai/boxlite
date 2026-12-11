@@ -60,3 +60,8 @@ grants those paths but still omits the IP networking policy
 [exact grants](../../../src/boxlite/src/jailer/sandbox/seatbelt.rs#L340-L375)).
 
 The box can therefore start while the guest remains offline.
+
+## libkrun full checkpoint permissions
+
+- **macOS (Seatbelt):** The shim can bind the exact `vmm.sock` path (including both the binding symlink and resolved-inode path aliases, even when guest networking is disabled) to receive checkpoint requests. Ancestor directories of authorized paths receive exact-literal `file-read-metadata` access so `libkrun` can canonicalize paths without granting directory listing, content read, or write permissions on those ancestors.
+- **Linux x86-64 (seccomp):** The GNU and musl VMM filters allow `rmdir` so checkpoint capture and restore can clean up transient `TempDir` directories, alongside existing `fchmodat` (`vmm.sock` `0600` permissions), `renameat2` (atomic checkpoint state publication), and file I/O syscalls (`ftruncate`, `lseek`, `pread64`, `pwrite64`, `fsync`), while preserving the `AT_EACCESS`-bounded `faccessat2` contract without allowing unconstrained `faccessat`.
