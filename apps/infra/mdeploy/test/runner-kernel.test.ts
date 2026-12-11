@@ -17,6 +17,7 @@ import { createServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { kernelDeployment } from '../stack/runner-kernel.ts'
 import {
   renderHostConvergence,
@@ -681,3 +682,41 @@ for (const [label, port] of [
     assert.throws(() => kernelDeployment(undefined, port as number), /health port.*1 to 65535/)
   })
 }
+
+
+test('explicit GCP rollback verifies an inactive Runner on disk before reporting compliance', t => {
+  const f = fixture(t)
+  const pins = { manifest: 'sha256:' + 'a'.repeat(64), archive: 'sha256:' + 'b'.repeat(64) }
+  const binary = resolveRunnerBinary({ configRoot: f.root, environment: {
+    VERSION: '1.2.1', RUNNER_ARTIFACT_SOURCE: 'release',
+    BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v1.2.1', sha: 'c'.repeat(40), runner: pins }),
+  } })
+  const scripts = renderPolicyScripts({ binary, identity: binary.identity, port: 3003, allowDowngrade: true })
+  const path = join(f.root, 'local-bin', 'boxlite-runner')
+  mkdirSync(dirname(path), { recursive: true })
+  const unit = join(f.root, 'units', 'boxlite-runner.service')
+  mkdirSync(dirname(unit), { recursive: true })
+  writeFileSync(unit, 'disabled fixture unit')
+  writeFileSync(join(f.root, 'disabled'), '')
+  writeFileSync(join(f.root, 'inactive'), '')
+  const executable = 'fixture runner executable'
+  writeFileSync(path, executable, { mode: 0o755 })
+  const hash = createHash('sha256').update(executable).digest('hex')
+  const digests = pins.manifest + ' ' + pins.archive
+  for (const [receipt, storedDigests, confirmed] of [
+    ['1.2.3 ' + hash, digests, false],
+    ['', digests, false],
+    ['1.2.1 ' + '0'.repeat(64), digests, false],
+    ['1.2.1 ' + hash, 'wrong archive', false],
+    ['1.2.1 ' + hash, digests, true],
+  ] as const) {
+    writeFileSync(path + '.installed-version', receipt + '\n')
+    writeFileSync(path + '.oci-digest', storedDigests + '\n')
+    for (const [phase, script] of Object.entries(scripts)) {
+      const result = f.run(script)
+      assert.equal(result.status === 100, confirmed, phase + ': ' + result.stdout + result.stderr)
+    }
+  }
+  assert.doesNotMatch(f.events(), /^(?:start|restart|stop|enable) /m)
+  assert.equal(readFileSync(path, 'utf8'), executable)
+})

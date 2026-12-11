@@ -57,8 +57,8 @@ const unwrap = (input: any): any =>
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
 const runnerState = (count: number, build = false, {
-  runnerZones, prior = [], targetStage = stage, installed, manualPolicy, phase = 'full',
-}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; phase?: 'full' | 'full-policy' | 'api' | 'policy' | 'boot' | 'adopt' } = {}) => {
+  runnerZones, prior = [], targetStage = stage, installed, manualPolicy, manualBoot, runnerEnv, phase = 'full',
+}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; manualBoot?: ReadonlyMap<string, string>; runnerEnv?: string; phase?: 'full' | 'full-policy' | 'api' | 'policy' | 'boot' | 'adopt' } = {}) => {
   const prefix = `urn:pulumi:${targetStage}::${app}::`
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
@@ -97,7 +97,7 @@ const runnerState = (count: number, build = false, {
   })
   gcpRunnerProvider({
     project: scope.project!,
-    ...{ startup: { phase, resources: prior, manualPolicy } },
+    ...{ startup: { phase, resources: prior, manualPolicy, manualBoot } },
     runnerZones,
     legacyFleetZone: legacyFleetZoneFromState(app, targetStage, prior),
     zone: scope.zone ?? `${scope.region}-a`,
@@ -118,7 +118,7 @@ const runnerState = (count: number, build = false, {
     otlpUrl: 'https://otel.example.test',
     registryProxyHost: null,
     checkpointBucket: null,
-    environment: {},
+    environment: runnerEnv ? { BOXLITE_RUNNER_ENV: runnerEnv } : {},
     secrets: {},
   })
   return resources
@@ -1013,7 +1013,7 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
 })
 
 
-for (const outcome of ['success', 'intervening writer', 'stale preflight', 'canary failure'] as const) {
+for (const outcome of ['success', 'release with pending configuration', 'pinned release', 'unknown boot script', 'modified installer', 'intervening writer', 'stale preflight', 'canary failure'] as const) {
   test(`manual GCP rollback through the existing stack: ${outcome}`, async t => {
     const originalConfig = process.env.MSTAGE_CONFIG
     process.env.MSTAGE_CONFIG = environment.MSTAGE_CONFIG
@@ -1031,7 +1031,26 @@ for (const outcome of ['success', 'intervening writer', 'stale preflight', 'cana
           ? JSON.stringify({ address: `projects/${scope.project}/secrets/${key}/versions/1` }) : 'fixture'
       }
     }
-    let checkpoint = runnerState(2, true)
+    const publishedEnv = JSON.stringify({ KRUN_USE_THP: '0' })
+    const pendingEnv = JSON.stringify({ KRUN_USE_THP: '1' })
+    stageEnvironment.BOXLITE_RUNNER_ENV = pendingEnv
+    const pinned = outcome === 'pinned release' ? resolveRunnerBinary({ configRoot: config.root, environment: {
+      VERSION: '1.2.3', BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v1.2.3', sha: 'c'.repeat(40), runner: runnerPins }),
+    } }) : undefined
+    let checkpoint = runnerState(2, outcome !== 'release with pending configuration', { installed: pinned, runnerEnv: publishedEnv })
+    const publishedSuffix = (name: string) => `\n# local settings for ${name}\n`
+    for (const vm of checkpoint.filter(r => r.type.endsWith(':Instance'))) {
+      const metadata = vm.inputs!.metadata as Record<string, string>
+      metadata['startup-script'] += publishedSuffix(vm.name)
+    }
+    const invalidScript = outcome === 'unknown boot script' || outcome === 'modified installer'
+    if (invalidScript) {
+      const vm = checkpoint.find(r => r.name === 'Runner-runner-2')!
+      const metadata = vm.inputs!.metadata as Record<string, string>
+      metadata['startup-script'] = outcome === 'unknown boot script' ? '#!/bin/bash\ncustom script\n'
+        : metadata['startup-script']!.replace('tar -xzf /tmp/boxlite-runner.tar.gz', 'export HOST_SETTING=1\ntar -xzf /tmp/boxlite-runner.tar.gz')
+    }
+    const originalBoots = checkpoint.filter(r => r.type.endsWith(':Instance')).map(r => (r.inputs!.metadata as any)['startup-script'])
     const binary = resolveRunnerBinary({ configRoot: config.root, environment: { VERSION: '1.2.1' } })
     const assignments = checkpoint.filter(r => r.type.endsWith(':OsPolicyAssignment'))
     let desired = checkpoint
@@ -1065,7 +1084,7 @@ for (const outcome of ['success', 'intervening writer', 'stale preflight', 'cana
           }),
           deployStackWith: ({ inputs }) => {
             desired = runnerState(2, false, { prior, phase: options.phase, manualPolicy: options.manualPolicy,
-              installed: inputs.runnerBinary })
+              manualBoot: options.manualBoot, runnerEnv: unwrap(inputs.runnerEnvironment.BOXLITE_RUNNER_ENV), installed: inputs.runnerBinary })
             return {} as StackOutputs
           },
         })()
@@ -1098,7 +1117,7 @@ for (const outcome of ['success', 'intervening writer', 'stale preflight', 'cana
     })
     const policyNames = assignments.map(r => r.name)
     const vms = checkpoint.filter(r => r.type.endsWith(':Instance'))
-    if (outcome === 'success') {
+    if (outcome === 'success' || outcome === 'release with pending configuration' || outcome === 'pinned release') {
       assert.equal(result, 0, logs.join('\n'))
       for (const batch of batches) {
         const policy = checkpoint.find(r => r.name === batch.resourceName)!
@@ -1107,15 +1126,22 @@ for (const outcome of ['success', 'intervening writer', 'stale preflight', 'cana
       }
       assert.deepEqual(reports, policyNames)
       assert.deepEqual(writes, [...policyNames, ...vms.map(r => r.name).sort()])
-      for (const vm of vms) assert.match((vm.inputs?.metadata as any)['startup-script'], /RUNNER_TAG='v1\.2\.1'/)
+      const expected = runnerState(2, false, { installed: binary, runnerEnv: publishedEnv })
+      for (const vm of vms) {
+        const script = (vm.inputs!.metadata as any)['startup-script']
+        assert.match(script, /RUNNER_TAG='v1\.2\.1'/)
+        const sameHost = expected.find(r => r.urn === vm.urn)!
+        assert.equal(script, (sameHost.inputs!.metadata as any)['startup-script'] + publishedSuffix(vm.name), 'only the artifact may change on ' + vm.name)
+      }
       assert.ok(!checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
     } else {
       assert.equal(result, 1, logs.join('\n'))
       const reason = { 'stale preflight': /Preflight revision differs/, 'intervening writer': /Another stack update intervened/,
-        'canary failure': /canary non-compliant/ }[outcome]
+        'canary failure': /canary non-compliant/, 'unknown boot script': /startup.*Runner-runner-2/i,
+        'modified installer': /startup.*Runner-runner-2/i }[outcome]
       assert.match(logs.join('\n'), reason)
-      assert.deepEqual(writes, outcome === 'stale preflight' ? [] : policyNames.slice(0, 1))
-      for (const vm of vms) assert.match((vm.inputs?.metadata as any)['startup-script'], /gs:\/\//)
+      assert.deepEqual(writes, outcome === 'stale preflight' || invalidScript ? [] : policyNames.slice(0, 1))
+      assert.deepEqual(vms.map(vm => (vm.inputs!.metadata as any)['startup-script']), originalBoots)
       assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
     }
   })

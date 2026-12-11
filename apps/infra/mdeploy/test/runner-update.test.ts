@@ -9,6 +9,11 @@
  */
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { RunnerUpdateError, compareHostsIn, updateRunners, type Host } from '../src/runner-update.ts'
@@ -417,4 +422,42 @@ test('manual rollback publishes its selected boot target after policy compliance
   assert.equal(result, 0)
   assert.deepEqual(calls.at(-1), ['pulumi', 'boot', '1.2.1'])
   assert.ok(calls.every(call => !(call[0] === 'gcloud' && call[4] === 'update')))
+})
+
+
+test('manual rollback names a stopped canary with the wrong installed version and withholds the fleet and boot steps', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'runner-rollback-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const executable = join(dir, 'boxlite-runner')
+  const bytes = 'fixture executable'
+  writeFileSync(executable, bytes, { mode: 0o755 })
+  writeFileSync(executable + '.installed-version', '1.2.3 ' + createHash('sha256').update(bytes).digest('hex') + '\n')
+  const unit = join(dir, 'runner.service')
+  writeFileSync(unit, 'fixture unit')
+  const calls: string[][] = []
+  const cloud = gcpFleet(calls)
+  let compliant = false
+  const run: RunCommand = (file, args) => {
+    const result = cloud(file, args)
+    if (file === 'pulumi' && args[0] === 'up') {
+      const steps = JSON.parse(args[3]!).flatMap((policy: any) => policy.resourceGroups ?? [])
+        .flatMap((group: any) => group.resources)
+      const script = steps.find((step: any) => step.id === 'swap-binary').exec.validate.script
+        .replaceAll('/usr/local/bin/boxlite-runner', executable)
+        .replaceAll('/etc/systemd/system/boxlite-runner.service', unit)
+      const validated = spawnSync('bash', ['-c', 'systemctl() { return 1; }\n' + script], { encoding: 'utf8' })
+      assert.equal(validated.signal, null)
+      compliant = validated.status === 100
+    }
+    if (args[2] === 'os-policy-assignment-reports' && !compliant) {
+      const report = JSON.parse(result.stdout)
+      report.osPolicyCompliances[0].complianceState = 'UNKNOWN'
+      return ok(JSON.stringify(report))
+    }
+    return result
+  }
+  await assert.rejects(drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], run, 'gcp'),
+    /boxlite-app-dev2-runner did not report compliant/)
+  assert.deepEqual(calls.filter(call => call[0] === 'pulumi').map(call => call.slice(1, 3)),
+    [['up', 'boxlite-app-dev2-runner-binary']])
 })

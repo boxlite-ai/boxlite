@@ -76,7 +76,11 @@ The command uses the same Pulumi stack as mdeploy to update the canary first, th
 For each rollout it waits up to 900 seconds for every targeted host to report every policy as `COMPLIANT` at the updated revision.
 A failed update, non-compliant policy, missing report or stale revision stops progression.
 
-After all batches pass, the stack writes the selected release to VM startup metadata in place. A completed manual rollback therefore selects the same version on the next boot. Direct console edits and older tools can bypass the stack lock.
+With `--allow-downgrade`, a disabled and stopped Runner can satisfy the binary policy only when its installed executable and release records verify the requested version. A missing or mismatched record leaves that host unconfirmed. The batch timeout lists the outstanding hosts.
+
+Before the canary, a manual release checks the recorded startup installer for every VM. An unrecognized or locally modified installer stops the rollout and names the VM. Use a standard `mdeploy --components runner` deployment to publish a recognized installer after reviewing the pending configuration.
+
+After the final batch, the stack changes only the artifact installer in each VM’s startup metadata. For example, a host deployed with `KRUN_USE_THP=0` retains that setting even if the stage store already requests `1`. Direct console edits and older tools can bypass the stack lock.
 
 Repair a canary THP failure before retrying, even if the binary swap finished.
 The command refuses `--host`, and the next mdeploy reasserts the checkout's policy target.

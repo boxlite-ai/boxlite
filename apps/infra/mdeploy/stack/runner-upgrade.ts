@@ -387,6 +387,21 @@ probe_identity() {
 
 `
 
+/** OS Config can observe a stopped unit. An explicit rollback still requires the target on disk. */
+function confirmInactiveRollback(target: UpgradeTarget): string {
+  return `${verifiedInstalledVersion}
+  if [[ ! -x /usr/local/bin/boxlite-runner ]] || ! installed=$(read_installed_version) || [[ "$installed" != "$TARGET" ]]; then
+    echo "Cannot verify the requested Runner $TARGET on disk for an inactive or uninitialized service" >&2
+    exit 1
+  fi
+  ${target.binary.release ? `${registrySetup(target.binary.release)}
+  if [[ "$(cat ${runnerDigestFile} 2>/dev/null)" != "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]]; then
+    echo "Cannot verify the requested Runner release digests on disk for $TARGET" >&2
+    exit 1
+  fi` : ''}
+  echo "Verified installed Runner $TARGET on disk"`
+}
+
 /**
  * Steps 1 and 2: the two checks that mean there is nothing to do, ended however
  * the caller grades that.
@@ -398,11 +413,12 @@ probe_identity() {
  * environment after it still runs. Passing the statement rather than a code is
  * what keeps one copy of the checks.
  */
-const guards = (target: UpgradeTarget, satisfied: string, validatePolicy = false): string => `if [ ! -x /usr/local/bin/boxlite-runner ] ||
+const guards = (target: UpgradeTarget, satisfied: string, policy?: 'validate' | 'enforce'): string => `if [ ! -x /usr/local/bin/boxlite-runner ] ||
   [ ! -f /etc/systemd/system/boxlite-runner.service ] ||
   { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
     ! systemctl is-active --quiet boxlite-runner; }; then
-  echo "still bootstrapping (binary or unit missing, or neither enabled nor active); the boot script installs $TARGET itself — nothing to do"
+  ${policy && target.allowDowngrade ? confirmInactiveRollback(target) :
+    'echo "still bootstrapping (binary or unit missing, or neither enabled nor active); the boot script installs $TARGET itself — nothing to do"'}
   ${satisfied}
 fi
 
@@ -425,11 +441,11 @@ if [ -z "$CURRENT" ]; then
   fi
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
-if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches' : ''}; then
+if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${policy === 'validate' ? ' && runner_kernel_matches' : ''}; then
   ${target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
      ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
      [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
-    ${validatePolicy ? 'exit 101' : `(
+    ${policy === 'validate' ? 'exit 101' : `(
     WORK=$(mktemp -d)
     trap 'rm -rf "$WORK"' EXIT
     ${fetchVerifiedRunner(target.binary, 'upgrade', target.region)}
@@ -503,12 +519,12 @@ fi
 `
 }
 
-export const renderUpgradePayload = (target: UpgradeTarget): string => {
+export const renderUpgradePayload = (target: UpgradeTarget, policy?: 'enforce'): string => {
   assertUpgradeTarget(target)
   return `set -euo pipefail
 (
 ${runnerInstallLock}
-${preamble(target)}${guards(target, 'exit 0')}${swapSequence(target)}
+${preamble(target)}${guards(target, 'exit 0', policy)}${swapSequence(target)}
 )
 ${kernelDeployment(target.kernel, target.port).enforce}`
 }
@@ -537,7 +553,7 @@ const SHEBANG = '#!/bin/bash\n'
 export const renderPolicyScripts = (target: UpgradeTarget): UpgradePolicyScripts => {
   assertUpgradeTarget(target)
   return {
-    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', true)}echo "runner binary or kernel needs updating"
+    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', 'validate')}echo "runner binary or kernel needs updating"
 exit 101
 `,
     /*
@@ -551,7 +567,7 @@ exit 101
      */
     enforce: `${SHEBANG}set -u
 bash <<'BOXLITE_RUNNER_UPGRADE'
-${renderUpgradePayload(target)}
+${renderUpgradePayload(target, 'enforce')}
 BOXLITE_RUNNER_UPGRADE
 status=$?
 if [ "$status" -eq 0 ]; then exit 100; fi
