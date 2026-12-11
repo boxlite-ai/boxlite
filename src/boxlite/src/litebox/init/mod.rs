@@ -195,7 +195,6 @@ pub(crate) use types::InitPipelineContext;
 fn get_execution_plan(
     status: BoxStatus,
     guest_init: GuestInitTask,
-    shutdown_token: CancellationToken,
 ) -> BoxliteResult<ExecutionPlan<InitCtx>> {
     let stages: Vec<Stage<BoxedTask<InitCtx>>> = match status {
         BoxStatus::Configured => vec![
@@ -206,13 +205,11 @@ fn get_execution_plan(
             // filesystem task has established their box-scoped destinations.
             Stage::parallel(vec![
                 Box::new(BootAssetsTask),
-                Box::new(ContainerRootfsTask {
-                    shutdown_token: shutdown_token.clone(),
-                }),
+                Box::new(ContainerRootfsTask),
                 Box::new(GuestRootfsTask),
             ]),
             // Phase 3: Build config and spawn VM
-            Stage::sequential(vec![Box::new(VmmSpawnTask { shutdown_token })]),
+            Stage::sequential(vec![Box::new(VmmSpawnTask)]),
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
             Stage::parallel(vec![Box::new(guest_init), Box::new(PortPublishTask)]),
         ],
@@ -225,12 +222,10 @@ fn get_execution_plan(
             Stage::sequential(vec![Box::new(FilesystemTask)]),
             Stage::parallel(vec![
                 Box::new(BootAssetsTask),
-                Box::new(ContainerRootfsTask {
-                    shutdown_token: shutdown_token.clone(),
-                }),
+                Box::new(ContainerRootfsTask),
                 Box::new(GuestRootfsTask),
             ]),
-            Stage::sequential(vec![Box::new(VmmSpawnTask { shutdown_token })]),
+            Stage::sequential(vec![Box::new(VmmSpawnTask)]),
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
             // GuestInit must run - new VM process has fresh guest daemon
             Stage::parallel(vec![Box::new(guest_init), Box::new(PortPublishTask)]),
@@ -395,6 +390,7 @@ impl BoxBuilder {
             skip_guest_wait,
             state.resolved_image.clone(),
         );
+        ctx.shutdown_token = shutdown_token.clone();
         ctx.declared = declared;
         if let Some(box_state) = box_state {
             ctx.guard.set_box_state(box_state);
@@ -427,9 +423,8 @@ impl BoxBuilder {
                 GuestInitTask {
                     auto_start,
                     started: Arc::clone(&started),
-                    shutdown_token: shutdown_token.clone(),
+                    shutdown_token,
                 },
-                shutdown_token,
             )?;
             let pipeline = PipelineBuilder::from_plan(plan);
             let pipeline_metrics = PipelineExecutor::execute(pipeline, Arc::clone(&ctx)).await?;
@@ -589,7 +584,6 @@ mod plan_tests {
                 started: Arc::default(),
                 shutdown_token: CancellationToken::new(),
             },
-            CancellationToken::new(),
         )
         .unwrap()
         .stages()

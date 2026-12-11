@@ -6,7 +6,7 @@
 //!
 //! For restart (reuse_rootfs=true), opens existing COW disk instead of creating new.
 
-use super::{InitCtx, log_task_error, task_start};
+use super::{InitCtx, run_cancellable, task_start};
 use crate::disk::{BackingFormat, Disk, DiskFormat, Qcow2Helper};
 use crate::images::{ContainerImageConfig, ImageDiskManager, ImageManager, ResolvedImage};
 use crate::litebox::init::types::{ContainerRootfsPrepResult, USE_DISK_ROOTFS, USE_OVERLAYFS};
@@ -16,25 +16,14 @@ use crate::runtime::options::RootfsSpec;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
-use tokio_util::sync::CancellationToken;
 
-pub struct ContainerRootfsTask {
-    pub(crate) shutdown_token: CancellationToken,
-}
+pub struct ContainerRootfsTask;
 
 #[async_trait]
 impl PipelineTask<InitCtx> for ContainerRootfsTask {
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
-
-        if self.shutdown_token.is_cancelled() {
-            let err = BoxliteError::Stopped(format!(
-                "Container rootfs preparation cancelled for box {box_id}"
-            ));
-            log_task_error(&box_id, task_name, &err);
-            return Err(err);
-        }
 
         let (
             rootfs_spec,
@@ -48,6 +37,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             user_override,
             working_dir_override,
             built_from,
+            shutdown_token,
         ) = {
             let ctx = ctx.lock().await;
             let layout = ctx
@@ -71,19 +61,15 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
                 ctx.config.options.user.clone(),
                 ctx.config.options.working_dir.clone(),
                 ctx.built_from.clone(),
+                ctx.shutdown_token.clone(),
             )
         };
 
-        let (container_image_config, disk, resolved_image) = tokio::select! {
-            biased;
-            _ = self.shutdown_token.cancelled() => {
-                let err = BoxliteError::Stopped(format!(
-                    "Container rootfs preparation cancelled for box {box_id}"
-                ));
-                log_task_error(&box_id, task_name, &err);
-                return Err(err);
-            }
-            result = run_container_rootfs(
+        let (container_image_config, disk, resolved_image) = run_cancellable(
+            &shutdown_token,
+            &box_id,
+            task_name,
+            run_container_rootfs(
                 &rootfs_spec,
                 &env,
                 &runtime,
@@ -95,8 +81,9 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
                 user_override.as_deref(),
                 working_dir_override.as_deref(),
                 built_from.as_ref(),
-            ) => result.inspect_err(|e| log_task_error(&box_id, task_name, e))?,
-        };
+            ),
+        )
+        .await?;
 
         let mut ctx = ctx.lock().await;
         ctx.container_image_config = Some(container_image_config);

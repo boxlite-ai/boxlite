@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
 
-use super::{InitCtx, log_task_error, task_start};
+use super::{InitCtx, run_cancellable, task_start};
 use crate::experimental::custom_kernel::{KernelFormat, KernelOptions};
 use crate::litebox::archive::sha256_file;
 use crate::litebox::init::types::PreparedBootAssets;
@@ -27,19 +27,23 @@ impl PipelineTask<InitCtx> for BootAssetsTask {
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
-        let (layout, configured) = {
+        let (layout, configured, shutdown_token) = {
             let ctx = ctx.lock().await;
             let layout = ctx
                 .layout
                 .clone()
                 .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
-            (layout, ctx.config.options.advanced.kernel.clone())
+            (
+                layout,
+                ctx.config.options.advanced.kernel.clone(),
+                ctx.shutdown_token.clone(),
+            )
         };
 
-        let kernel = match configured {
-            None => None,
-            Some(configured) => Some(
-                tokio::task::spawn_blocking(move || {
+        let kernel = run_cancellable(&shutdown_token, &box_id, task_name, async move {
+            match configured {
+                None => Ok(None),
+                Some(configured) => tokio::task::spawn_blocking(move || {
                     let store = BootAssetStore::new(layout);
                     store.prepare(&configured)
                 })
@@ -47,9 +51,10 @@ impl PipelineTask<InitCtx> for BootAssetsTask {
                 .map_err(|error| {
                     BoxliteError::Internal(format!("boot assets task panicked: {error}"))
                 })?
-                .inspect_err(|error| log_task_error(&box_id, task_name, error))?,
-            ),
-        };
+                .map(Some),
+            }
+        })
+        .await?;
 
         ctx.lock().await.boot_assets = Some(PreparedBootAssets { kernel });
         Ok(())

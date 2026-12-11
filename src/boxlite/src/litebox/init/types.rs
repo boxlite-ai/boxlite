@@ -533,6 +533,7 @@ pub struct InitPipelineContext {
     pub reuse_rootfs: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
+    pub shutdown_token: tokio_util::sync::CancellationToken,
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
@@ -588,6 +589,7 @@ impl InitPipelineContext {
             guard,
             reuse_rootfs,
             skip_guest_wait,
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
             layout: None,
             boot_assets: None,
             container_image_config: None,

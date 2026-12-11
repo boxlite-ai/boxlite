@@ -5,7 +5,7 @@
 use super::{InitCtx, log_task_error, task_start};
 use crate::pipeline::PipelineTask;
 use async_trait::async_trait;
-use boxlite_shared::errors::BoxliteResult;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 pub struct FilesystemTask;
 
@@ -15,13 +15,19 @@ impl PipelineTask<InitCtx> for FilesystemTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (runtime, isolate_mounts) = {
+        let (runtime, isolate_mounts, shutdown_token) = {
             let ctx = ctx.lock().await;
             (
                 ctx.runtime.clone(),
                 ctx.config.options.advanced.isolate_mounts,
+                ctx.shutdown_token.clone(),
             )
         };
+        if shutdown_token.is_cancelled() {
+            let err = BoxliteError::Stopped(format!("{task_name} cancelled for box {box_id}"));
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
 
         let layout = runtime
             .layout

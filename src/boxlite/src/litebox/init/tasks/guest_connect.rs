@@ -6,7 +6,7 @@
 //! IMPORTANT: Must wait for guest to be ready before creating session.
 //! Races guest readiness against shim process death for fast failure detection.
 
-use super::{InitCtx, log_task_error, task_start};
+use super::{InitCtx, run_cancellable, task_start};
 use crate::litebox::CrashReport;
 use crate::pipeline::PipelineTask;
 use crate::portal::GuestSession;
@@ -35,6 +35,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             exit_file,
             console_log,
             stderr_file,
+            shutdown_token,
         ) = {
             let ctx = ctx.lock().await;
             // Use pipeline layout if available, otherwise construct from box_home
@@ -66,6 +67,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
                 exit_file,
                 console_log,
                 stderr_file,
+                ctx.shutdown_token.clone(),
             )
         };
 
@@ -75,17 +77,21 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             tracing::debug!(box_id = %box_id, "Skipping guest ready wait (reattach)");
         } else {
             tracing::debug!(box_id = %box_id, "Waiting for guest to be ready");
-            wait_for_guest_ready(
-                &ready_transport,
-                shim_pid,
-                &exit_file,
-                &console_log,
-                &stderr_file,
-                box_id.as_str(),
-                GUEST_READY_TIMEOUT,
+            run_cancellable(
+                &shutdown_token,
+                &box_id,
+                task_name,
+                wait_for_guest_ready(
+                    &ready_transport,
+                    shim_pid,
+                    &exit_file,
+                    &console_log,
+                    &stderr_file,
+                    box_id.as_str(),
+                    GUEST_READY_TIMEOUT,
+                ),
             )
-            .await
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            .await?;
         }
 
         tracing::debug!(box_id = %box_id, "Guest is ready, creating session");

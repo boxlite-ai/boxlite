@@ -2,7 +2,7 @@
 //!
 //! Lazily initializes the bootstrap guest rootfs as a shared, read-only disk image.
 
-use super::{InitCtx, log_task_error, task_start};
+use super::{InitCtx, run_cancellable, task_start};
 use crate::disk::Disk;
 use crate::images::ImageDiskManager;
 use crate::pipeline::PipelineTask;
@@ -21,18 +21,27 @@ impl PipelineTask<InitCtx> for GuestRootfsTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (runtime, layout, reuse_rootfs) = {
+        let (runtime, layout, reuse_rootfs, shutdown_token) = {
             let ctx = ctx.lock().await;
             let layout = ctx
                 .layout
                 .clone()
                 .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
-            (ctx.runtime.clone(), layout, ctx.reuse_rootfs)
+            (
+                ctx.runtime.clone(),
+                layout,
+                ctx.reuse_rootfs,
+                ctx.shutdown_token.clone(),
+            )
         };
 
-        let disk = run_guest_rootfs(&runtime, &layout, reuse_rootfs)
-            .await
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        let disk = run_cancellable(
+            &shutdown_token,
+            &box_id,
+            task_name,
+            run_guest_rootfs(&runtime, &layout, reuse_rootfs),
+        )
+        .await?;
 
         let mut ctx = ctx.lock().await;
         ctx.guest_disk = disk;

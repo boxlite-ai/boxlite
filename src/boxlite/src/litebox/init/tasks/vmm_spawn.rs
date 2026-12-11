@@ -4,7 +4,7 @@
 //! subprocess and returns a handler for runtime operations.
 
 use super::guest_entrypoint::GuestEntrypointBuilder;
-use super::{InitCtx, log_task_error, task_start};
+use super::{InitCtx, log_task_error, run_cancellable, task_start};
 use crate::disk::DiskFormat;
 use crate::images::ContainerImageConfig;
 use crate::litebox::init::types::{InitPipelineContext, resolve_user_volumes};
@@ -27,11 +27,8 @@ use async_trait::async_trait;
 use boxlite_shared::BoxTransport;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::path::PathBuf;
-use tokio_util::sync::CancellationToken;
 
-pub struct VmmSpawnTask {
-    pub(crate) shutdown_token: CancellationToken,
-}
+pub struct VmmSpawnTask;
 
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
@@ -92,25 +89,32 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        if self.shutdown_token.is_cancelled() {
-            let err = BoxliteError::Stopped(format!("VMM spawn cancelled for box {box_id}"));
-            log_task_error(&box_id, task_name, &err);
-            return Err(err);
-        }
-
         // Gather all inputs from previous tasks, and the declared directories of this start
-        let (inputs, declared) = {
+        let (inputs, declared, shutdown_token) = {
             let mut ctx = ctx.lock().await;
-            (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
+            if ctx.shutdown_token.is_cancelled() {
+                let err = BoxliteError::Stopped(format!("{task_name} cancelled for box {box_id}"));
+                log_task_error(&box_id, task_name, &err);
+                return Err(err);
+            }
+            (
+                VmmSpawnInputs::from_context(&ctx)?,
+                ctx.declared.take(),
+                ctx.shutdown_token.clone(),
+            )
         };
 
         // Build config and get outputs
         let (instance_spec, volume_mgr, rootfs_init, container_mounts, network_backend, confirmed) =
-            build_config(&box_id, &inputs, declared)
-                .await
-                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            run_cancellable(
+                &shutdown_token,
+                &box_id,
+                task_name,
+                build_config(&box_id, &inputs, declared),
+            )
+            .await?;
 
-        if self.shutdown_token.is_cancelled() {
+        if shutdown_token.is_cancelled() {
             let err = BoxliteError::Stopped(format!(
                 "VMM spawn cancelled before starting shim for box {box_id}"
             ));
