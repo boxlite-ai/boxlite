@@ -818,144 +818,27 @@ fn archive_manifest_serde_serialize_enforces_version_range() {
     }
 }
 
-fn write_zstd_tar_with_entries(
-    archive_path: &std::path::Path,
-    leading_dir: Option<&str>,
-    manifest_bytes: &[u8],
-    trailing_dir: Option<&str>,
-) {
-    let file = std::fs::File::create(archive_path).unwrap();
-    let encoder = zstd::Encoder::new(file, 3).unwrap();
-    let mut builder = tar::Builder::new(encoder);
-
-    let append_dir = |builder: &mut tar::Builder<zstd::Encoder<'_, std::fs::File>>, name: &str| {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Directory);
-        header.set_mode(0o755);
-        header.set_size(0);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, name, std::io::empty())
-            .unwrap();
-    };
-
-    if let Some(dir_name) = leading_dir {
-        append_dir(&mut builder, dir_name);
-    }
-
-    let mut manifest_header = tar::Header::new_gnu();
-    manifest_header.set_entry_type(tar::EntryType::Regular);
-    manifest_header.set_mode(0o644);
-    manifest_header.set_size(manifest_bytes.len() as u64);
-    manifest_header.set_cksum();
-    builder
-        .append_data(
-            &mut manifest_header,
-            crate::litebox::archive::MANIFEST_FILENAME,
-            manifest_bytes,
-        )
-        .unwrap();
-
-    if let Some(dir_name) = trailing_dir {
-        append_dir(&mut builder, dir_name);
-    }
-
-    let encoder = builder.into_inner().unwrap();
-    encoder.finish().unwrap();
-}
-
-/// Faithful reproduction of the `v0.16.0`–`v0.16.3` (`#3104`) extraction and
-/// manifest validation order (`extract_and_validate` -> `extract_archive_with_manifest`
-/// -> `unpack_file_members` -> `carries_file_contents`):
-/// 1. Creates a `TempDir` under `temp_root`;
-/// 2. Iterates tar members in archive order, rejecting any non-file member with
-///    `"Invalid archive: member '...' is {:?}, only files are allowed"`;
-/// 3. Unpacks `manifest.json` to disk inside `TempDir`, then immediately reads
-///    and deserializes it with `LegacyV016Manifest` (requiring `version: u32`)
-///    before advancing to trailing members.
-fn legacy_v016_extract_and_validate(
-    archive_path: &std::path::Path,
-    temp_root: &std::path::Path,
-) -> Result<(), BoxliteError> {
-    use crate::litebox::archive::MANIFEST_FILENAME;
-    use std::path::{Component, Path};
-
-    #[derive(Debug, serde::Deserialize)]
-    #[allow(dead_code)]
-    struct LegacyV016Manifest {
-        version: u32,
-        image: String,
-    }
-
-    let temp_dir = tempfile::tempdir_in(temp_root)
-        .map_err(|e| BoxliteError::Storage(format!("Failed to create temp directory: {e}")))?;
-
-    let file = std::fs::File::open(archive_path).map_err(|e| {
-        BoxliteError::Storage(format!(
-            "Failed to open archive {}: {e}",
-            archive_path.display()
-        ))
-    })?;
-    let decoder = zstd::Decoder::new(file)
-        .map_err(|e| BoxliteError::Storage(format!("Failed to create zstd decoder: {e}")))?;
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive
-        .entries()
-        .map_err(|e| BoxliteError::Storage(format!("Failed to read archive: {e}")))?;
-
-    for entry in entries {
-        let mut entry = entry
-            .map_err(|e| BoxliteError::Storage(format!("Failed to read archive member: {e}")))?;
-        let entry_type = entry.header().entry_type();
-        if !matches!(
-            entry_type,
-            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse
-        ) {
-            let name = entry
-                .path()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| "<unreadable>".to_string());
-            return Err(BoxliteError::Storage(format!(
-                "Invalid archive: member '{name}' is {entry_type:?}, only files are allowed"
-            )));
-        }
-
-        let unpacked = entry
-            .unpack_in(temp_dir.path())
-            .map_err(|e| BoxliteError::Storage(format!("Failed to extract archive: {e}")))?;
-        if unpacked
-            && entry
-                .path()?
-                .components()
-                .filter(|part| matches!(part, Component::Normal(_)))
-                .eq(Path::new(MANIFEST_FILENAME).components())
-        {
-            let manifest_path = temp_dir.path().join(MANIFEST_FILENAME);
-            let manifest_bytes = std::fs::read(&manifest_path)
-                .map_err(|e| BoxliteError::Storage(format!("Failed to read manifest: {e}")))?;
-            serde_json::from_slice::<LegacyV016Manifest>(&manifest_bytes)
-                .map_err(|e| BoxliteError::Storage(format!("Invalid manifest: {e}")))?;
-            return Ok(());
-        }
-    }
-
-    Err(BoxliteError::Storage(format!(
-        "Invalid archive: {MANIFEST_FILENAME} not found"
-    )))
-}
-
 #[test]
 fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
     use crate::litebox::archive::disk::extract_and_verify;
     use crate::litebox::archive::full::{FullCheckpointManifest, MemoryCheckpointMetadata};
     use crate::runtime::options::BoxOptions;
 
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Pre3453ArchiveManifest {
+        version: u32,
+        image: String,
+    }
+
     // Importer version boundaries for `full/1` and `"format": "disk"` (`>= 8`):
     // - `<= v0.15.0`: extracts the full payload before reading `manifest.json`; fails
-    //   closed on missing `version` after extraction.
+    //   closed on missing `version` after extraction (verified via release CLI check;
+    //   no second tar extractor is maintained here).
     // - `v0.16.0`–`v0.16.3` (#3104; `v0.16.3` tag = `73c5adc195`): creates `TempDir`
     //   and extracts leading `manifest.json`, then fails immediately on missing
-    //   `version` without extracting trailing members.
+    //   `version` without extracting trailing members (verified via release CLI check;
+    //   no second tar extractor is maintained here).
     // - Post-`v0.16.3` `main` (starting at commit `cef3f950a` / `#3368`, until a
     //   release tag includes it): preflights leading `manifest.json` in memory
     //   before creating `TempDir` or touching payload (`full/1` -> `Unsupported`,
@@ -981,93 +864,30 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
     let full_bytes = full.to_json_bytes().unwrap();
     let tagged_disk_v8 = br#"{"format":"disk","format_version":8,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
 
-    // JSON-level rejection on ArchiveManifest
+    // 1. JSON-level fail-closed rejection on both current ArchiveManifest and
+    //    minimal two-field Pre3453ArchiveManifest.
     for (name, bytes) in [
         ("full_v1", full_bytes.as_slice()),
         ("tagged_disk_v8", tagged_disk_v8.as_slice()),
     ] {
-        let err = serde_json::from_slice::<ArchiveManifest>(bytes).unwrap_err();
+        let current_err = serde_json::from_slice::<ArchiveManifest>(bytes).unwrap_err();
         assert!(
-            err.to_string().contains("missing field `version`"),
-            "{name} JSON deserialize error: {err}"
+            current_err.to_string().contains("missing field `version`"),
+            "{name} ArchiveManifest JSON deserialize error: {current_err}"
+        );
+        let pre_3453_err = serde_json::from_slice::<Pre3453ArchiveManifest>(bytes).unwrap_err();
+        assert!(
+            pre_3453_err.to_string().contains("missing field `version`"),
+            "{name} Pre3453ArchiveManifest JSON deserialize error: {pre_3453_err}"
         );
     }
 
-    // Two-tier early-rejection verification:
-    // 1. `v0.16.0`–`v0.16.3` (`#3104`) model under a real writable `temp_root`:
-    //    - Leading `manifest.json` + trailing `trailing_dir/`: writes `manifest.json`
-    //      into `TempDir` and fails immediately on `missing field \`version\``
-    //      without touching `trailing_dir/` (no `"only files are allowed"` error),
-    //      then cleans up `TempDir` on drop.
-    //    - Leading `leading_dir/` + trailing `manifest.json`: fails on the leading
-    //      directory member (`"only files are allowed"` / `Directory`) before
-    //      reaching `manifest.json` (no `missing field \`version\`` error), then
-    //      cleans up `TempDir` on drop.
-    // 2. Post-`v0.16.3` `main` (`cef3f950a` / `#3368` onward) `disk::extract_and_verify`:
-    //    rejects `full/1` with `Unsupported` and `tagged_disk_v8` with `Storage`,
-    //    without creating `TempDir` or touching the corrupt payload tail.
+    // 2. Post-v0.16.3 main (cef3f950a / #3368 onward): in-memory preflight before TempDir
     let dir = tempfile::tempdir().unwrap();
     for (name, bytes) in [
         ("full_v1", full_bytes.as_slice()),
         ("tagged_disk_v8", tagged_disk_v8.as_slice()),
     ] {
-        let legacy_temp_root = dir.path().join(format!("legacy-v016-tmp-{name}"));
-        std::fs::create_dir_all(&legacy_temp_root).unwrap();
-
-        // Control group 1: leading manifest.json + trailing EntryType::Directory
-        let leading_manifest_archive = dir
-            .path()
-            .join(format!("legacy-leading-manifest-{name}.boxlite"));
-        write_zstd_tar_with_entries(
-            &leading_manifest_archive,
-            None,
-            bytes,
-            Some("trailing_dir/"),
-        );
-        let err = legacy_v016_extract_and_validate(&leading_manifest_archive, &legacy_temp_root)
-            .unwrap_err();
-        let err_msg = err.to_string();
-        assert!(
-            err_msg.contains("missing field `version`"),
-            "{name} leading-manifest archive must fail on missing version, got: {err_msg}"
-        );
-        assert!(
-            !err_msg.contains("only files are allowed"),
-            "{name} leading-manifest archive must not reach trailing directory check: {err_msg}"
-        );
-        assert!(
-            std::fs::read_dir(&legacy_temp_root)
-                .unwrap()
-                .next()
-                .is_none(),
-            "{name} TempDir must be cleaned up after leading-manifest failure"
-        );
-
-        // Control group 2: leading EntryType::Directory + trailing manifest.json
-        let leading_dir_archive = dir
-            .path()
-            .join(format!("legacy-leading-dir-{name}.boxlite"));
-        write_zstd_tar_with_entries(&leading_dir_archive, Some("leading_dir/"), bytes, None);
-        let dir_err =
-            legacy_v016_extract_and_validate(&leading_dir_archive, &legacy_temp_root).unwrap_err();
-        let dir_err_msg = dir_err.to_string();
-        assert!(
-            dir_err_msg.contains("only files are allowed") && dir_err_msg.contains("Directory"),
-            "{name} leading-directory archive must fail on directory member first, got: {dir_err_msg}"
-        );
-        assert!(
-            !dir_err_msg.contains("missing field `version`"),
-            "{name} leading-directory archive must not reach manifest parse: {dir_err_msg}"
-        );
-        assert!(
-            std::fs::read_dir(&legacy_temp_root)
-                .unwrap()
-                .next()
-                .is_none(),
-            "{name} TempDir must be cleaned up after leading-directory failure"
-        );
-
-        // Post-v0.16.3 main (cef3f950a / #3368 onward): in-memory preflight before TempDir
         let corrupt_tail_archive = dir
             .path()
             .join(format!("current-corrupt-tail-{name}.boxlite"));
@@ -1082,8 +902,11 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
             );
         } else {
             assert!(
-                matches!(current_err, BoxliteError::Storage(_)),
-                "current extract_and_verify must return Storage for {name}, got: {current_err:?}"
+                matches!(current_err, BoxliteError::Storage(_))
+                    && current_err
+                        .to_string()
+                        .contains("Unsupported disk archive version 8"),
+                "current extract_and_verify must return Storage with 'Unsupported disk archive version 8' for {name}, got: {current_err:?}"
             );
         }
         assert!(
