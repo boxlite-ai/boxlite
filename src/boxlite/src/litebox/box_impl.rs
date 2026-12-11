@@ -1472,6 +1472,20 @@ impl BoxImpl {
             .ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
     }
 
+    /// Return the cancellation token for VM/container bootstrap.
+    ///
+    /// Detached boxes ignore runtime shutdown during bootstrap so `runtime.get()`
+    /// can reattach after `runtime.shutdown()` returns. Non-detached boxes
+    /// inherit `self.shutdown_token` so runtime shutdown cancels and rolls back
+    /// in-progress auto-started boots.
+    fn bootstrap_shutdown_token(&self) -> CancellationToken {
+        if self.config.options.detach {
+            CancellationToken::new()
+        } else {
+            self.shutdown_token.child_token()
+        }
+    }
+
     /// Initialize LiveState via BoxBuilder.
     ///
     /// BoxBuilder handles all status types with different execution plans:
@@ -1510,10 +1524,15 @@ impl BoxImpl {
         state.outbound_policy = persisted.outbound_policy;
         let mut config = self.config.clone();
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
-        let builder = BoxBuilder::new(Arc::clone(&self.runtime), config, state)?;
+        let builder = BoxBuilder::new(
+            Arc::clone(&self.runtime),
+            config,
+            state,
+            Some(Arc::clone(&self.state)),
+        )?;
         let auto_start = start_container && !self.has_user_main_command();
         let built = builder
-            .build(auto_start, self.shutdown_token.child_token())
+            .build(auto_start, self.bootstrap_shutdown_token())
             .await?;
         self.commit_built_box(built, adopting_running, is_first_start)
     }
@@ -1525,6 +1544,9 @@ impl BoxImpl {
     /// fallible step ensures a newly started VM — including a detached shim
     /// whose default workload Bootstrap already launched — is stopped on error
     /// or early drop, while disarmed adoption guards leave adopted VMs untouched.
+    /// Runtime shutdown aborts `commit_built_box` only for non-detached
+    /// auto-started boots; detached boxes still publish `Running` so
+    /// `runtime.get()` can reattach later.
     fn commit_built_box(
         &self,
         mut built: crate::litebox::init::BuiltBox,
@@ -1534,10 +1556,15 @@ impl BoxImpl {
         let container_started = built.container_started;
 
         let commit_result: BoxliteResult<()> = (|| {
-            // If shutdown cancelled this box after Bootstrap(auto_start=true)
+            // If shutdown cancelled a non-detached box after Bootstrap(auto_start=true)
             // returned and before persistence, abort with the guard still armed
             // so the newly started VM is torn down rather than committed Running.
-            if !adopting_running && container_started && self.shutdown_token.is_cancelled() {
+            // Detached boxes continue committing Running so runtime.get() can adopt them.
+            if !adopting_running
+                && !self.config.options.detach
+                && container_started
+                && self.shutdown_token.is_cancelled()
+            {
                 return Err(BoxliteError::Stopped(format!(
                     "Container start cancelled for container {}",
                     self.container_id()
@@ -1556,6 +1583,9 @@ impl BoxImpl {
             let record = crate::util::PidFileReader::at(&pid_path).read()?;
             let pid = record.pid;
 
+            // Invariant: `state` stays scoped inside this closure so the write
+            // lock is always released before `built` (and CleanupGuard::drop)
+            // runs on error or unwind.
             let mut state = self.state.write();
             // An adopted box can lose its shim between the build's last live
             // operation and this publish: the exit-only watcher armed during
@@ -1574,6 +1604,7 @@ impl BoxImpl {
             let mut next_state = state.clone();
             next_state.set_pid(Some(pid));
             next_state.set_status(BoxStatus::Running);
+            next_state.error_reason = None;
             // A box entering Running publishes its PID, status, and `started_at`
             // timestamp atomically. An adopted Running box is the same lifecycle,
             // so its existing Some/None value must be preserved.
@@ -2730,9 +2761,9 @@ mod tests {
         assert_eq!(fixture.listener.count.load(Ordering::SeqCst), 0);
     }
 
-    struct RecordingStopHandler {
-        pid: u32,
-        stop_calls: Arc<AtomicUsize>,
+    pub(super) struct RecordingStopHandler {
+        pub(super) pid: u32,
+        pub(super) stop_calls: Arc<AtomicUsize>,
     }
 
     impl VmmHandler for RecordingStopHandler {
@@ -2754,8 +2785,9 @@ mod tests {
         }
     }
 
-    fn commit_test_box(
+    pub(super) fn commit_test_box(
         status: BoxStatus,
+        detach: bool,
         health_check: bool,
         guest_session: GuestSession,
     ) -> (
@@ -2775,7 +2807,7 @@ mod tests {
         let id = BoxIDMint::mint();
         let mut options = BoxOptions {
             rootfs: RootfsSpec::Image("alpine:latest".into()),
-            detach: true,
+            detach,
             auto_delete: Some(0),
             ..Default::default()
         };
@@ -2829,6 +2861,7 @@ mod tests {
         if status == BoxStatus::Running {
             ctx.guard.disarm();
         }
+        ctx.guard.set_box_state(Arc::clone(&box_impl.state));
         ctx.guard.set_handler(Box::new(RecordingStopHandler {
             pid: std::process::id(),
             stop_calls: Arc::clone(&stop_calls),
@@ -2855,6 +2888,7 @@ mod tests {
     async fn commit_built_box_stops_fresh_detached_handler_on_db_save_failure() {
         let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
             BoxStatus::Configured,
+            true,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
@@ -2888,6 +2922,7 @@ mod tests {
     async fn commit_built_box_stops_fresh_detached_handler_on_drop_before_commit() {
         let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
             BoxStatus::Configured,
+            true,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
@@ -2901,6 +2936,7 @@ mod tests {
             1,
             "dropping BuiltBox before persistence must stop the detached handler"
         );
+        assert_eq!(box_impl.state.read().status, BoxStatus::Failed);
         let (_, persisted) = box_impl
             .runtime
             .box_manager
@@ -2911,9 +2947,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_built_box_stops_fresh_detached_handler_when_shutdown_cancelled() {
+    async fn commit_built_box_stops_fresh_non_detached_handler_when_shutdown_cancelled() {
         let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
             BoxStatus::Configured,
+            false,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
@@ -2927,14 +2964,14 @@ mod tests {
         let err = box_impl
             .commit_built_box(built, false, true)
             .err()
-            .expect("cancelled shutdown token must abort auto-started commit");
+            .expect("cancelled shutdown token must abort non-detached auto-started commit");
         assert!(matches!(err, BoxliteError::Stopped(_)), "{err:?}");
         assert_eq!(
             stop_calls.load(Ordering::SeqCst),
             1,
-            "cancelled auto-started commit must keep guard armed and stop detached handler"
+            "cancelled non-detached auto-started commit must keep guard armed and stop handler"
         );
-        assert_eq!(box_impl.state.read().status, BoxStatus::Configured);
+        assert_eq!(box_impl.state.read().status, BoxStatus::Failed);
         assert!(!box_impl.is_started());
         let (_, persisted) = box_impl
             .runtime
@@ -2949,6 +2986,7 @@ mod tests {
     async fn commit_built_box_preserves_adopted_handler_on_failure() {
         let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
             BoxStatus::Running,
+            true,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
@@ -2976,6 +3014,7 @@ mod tests {
     async fn commit_built_box_disarms_guard_on_success() {
         let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
             BoxStatus::Configured,
+            true,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
@@ -3442,6 +3481,10 @@ mod tests {
         drop((litebox, child));
     }
 }
+
+#[cfg(test)]
+#[path = "box_impl/tests/bootstrap_shutdown.rs"]
+mod bootstrap_shutdown_tests;
 
 #[cfg(test)]
 #[path = "ssh_tests.rs"]

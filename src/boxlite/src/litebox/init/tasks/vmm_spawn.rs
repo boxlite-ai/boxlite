@@ -30,6 +30,17 @@ use std::path::PathBuf;
 
 pub struct VmmSpawnTask;
 
+#[cfg(test)]
+impl VmmSpawnTask {
+    pub(crate) async fn build_rootfs_init_for_test(
+        ctx: &InitPipelineContext,
+    ) -> BoxliteResult<crate::portal::interfaces::ContainerRootfsInitConfig> {
+        let inputs = VmmSpawnInputs::from_context(ctx)?;
+        let (_, _, rootfs_init, _, _, _) = build_config(&ctx.config.id, &inputs, None).await?;
+        Ok(rootfs_init)
+    }
+}
+
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     outbound_revision: Option<crate::net::OutboundRevision>,
@@ -42,6 +53,7 @@ struct VmmSpawnInputs {
     engine_kind: VmmKind,
     runtime: SharedRuntimeImpl,
     reuse_rootfs: bool,
+    never_started: bool,
 }
 
 impl VmmSpawnInputs {
@@ -79,6 +91,7 @@ impl VmmSpawnInputs {
             engine_kind: ctx.config.engine_kind,
             runtime: ctx.runtime.clone(),
             reuse_rootfs: ctx.reuse_rootfs,
+            never_started: ctx.never_started,
         })
     }
 }
@@ -153,6 +166,7 @@ async fn build_config(
         engine_kind,
         runtime,
         reuse_rootfs,
+        never_started,
     } = inputs;
 
     // BoxTransport setup
@@ -177,10 +191,11 @@ async fn build_config(
     // 2. COW disk: QCOW2 overlay with copy-on-write semantics
     //    - Inherits formatted ext4 from base (need_format=false)
     //    - May have larger virtual size if disk_size_gb specified
-    // 3. Guest mount: Only resize on fresh start, not restart
-    //    - Fresh start with custom size: resize2fs expands filesystem
-    //    - Restart: filesystem already at correct size, skip resize
-    let need_resize = options.disk_size_gb.is_some() && !reuse_rootfs;
+    // 3. Guest mount: Resize on fresh start or when retrying a box that has
+    //    never reached Running yet (e.g. first start failed after creating disk)
+    //    - Fresh start / never-started retry with custom size: resize2fs expands filesystem
+    //    - Restart of a previously started box: filesystem already resized, skip resize
+    let need_resize = options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started);
     let rootfs_device = volume_mgr.add_block_device(
         container_disk_path,
         DiskFormat::Qcow2,
