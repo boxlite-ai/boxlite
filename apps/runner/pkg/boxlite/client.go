@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -79,6 +80,7 @@ type Client struct {
 	volumeCleanup        volumeCleanupConfig
 
 	nestedVirtualizationAllowed bool
+	engine                      string
 
 	// afterGuestStateCheck runs right after DialGuestPort's persisted-state
 	// check, before it fetches a handle. Tests use it to land a stop in that
@@ -379,6 +381,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 
 	return &Client{
 		nestedVirtualizationAllowed: slices.Contains(features, "nested-virtualization"),
+		engine:                      "libkrun",
 
 		runtime:             rt,
 		logger:              logger,
@@ -459,6 +462,19 @@ func (c *Client) Close() error {
 // NestedVirtualizationEnabled combines startup ENV authorization and current host support.
 func (c *Client) NestedVirtualizationEnabled() bool {
 	return c.nestedVirtualizationAllowed && nestedVirtualizationAvailable()
+}
+
+// MemoryCheckpointEnabled reports whether full VM memory checkpoint capture and
+// restore are supported for the configured engine and current host platform.
+func (c *Client) MemoryCheckpointEnabled() bool {
+	return c != nil && memoryCheckpointSupported(c.engine, runtime.GOOS, runtime.GOARCH)
+}
+
+func memoryCheckpointSupported(engine, goos, goarch string) bool {
+	if engine != "libkrun" {
+		return false
+	}
+	return (goos == "linux" && goarch == "amd64") || (goos == "darwin" && goarch == "arm64")
 }
 
 // Create creates a new box (VM) from the given image and configuration.
