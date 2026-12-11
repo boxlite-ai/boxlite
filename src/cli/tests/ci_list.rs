@@ -268,7 +268,7 @@ async fn ci_management_uses_dashboard_routes_and_reports_confirmed_changes() {
         (&["limit", "--reset"], vec!["—", "8"]),
         (
             &["connections", "--remove", "BOXLITE-AI"],
-            vec!["Disconnected boxlite-ai."],
+            vec!["Disconnected."],
         ),
     ] {
         let out = cli(args).output().await.unwrap();

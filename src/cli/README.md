@@ -79,7 +79,7 @@ Organization CI readers can inspect public and private jobs belonging to their o
 
 Owners with `write:boxes` and `delete:boxes` can inspect connections and change limits. Use `boxlite ci limit 4` to set four slots, `boxlite ci limit 0` to pause new admissions, and `boxlite ci limit --reset` to inherit the account allowance.
 
-Disconnecting stops new jobs for the binding and lets running jobs finish. The server cancels pending browser authorizations in the organization and pending device authorizations for that CI App. A successful disconnect prints `Disconnected boxlite-ai.` for the example above.
+Disconnecting stops new jobs for the binding and lets running jobs finish. The server cancels pending browser authorizations in the organization and pending device authorizations for that CI App. On success, the CLI prints `Disconnected.` to stdout.
 
 ### Connect a GitHub account
 

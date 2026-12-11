@@ -171,7 +171,7 @@ pub(super) async fn connections(args: ConnectionArgs, api: &Api) -> anyhow::Resu
         &["ci", "connections", &connection.binding_id],
     )?)
     .await?;
-    println!("Disconnected {}.", connection.github_account);
+    println!("Disconnected.");
     Ok(())
 }
 
