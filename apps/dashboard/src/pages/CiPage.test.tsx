@@ -369,7 +369,7 @@ describe('CI page', () => {
     expect([...document.querySelectorAll('thead th')].map((cell) => cell.textContent)).toEqual([
       'Name',
       'Box ID',
-      'Image',
+      'GitHub Run',
       'CPU',
       'Memory',
       'Disk',
@@ -377,7 +377,7 @@ describe('CI page', () => {
       'Created',
     ])
     const values = [...document.querySelectorAll('tbody tr:first-child td')].map((cell) => cell.textContent)
-    expect(values.slice(0, 6)).toEqual([runner.name, runner.id, runner.image, '2 vCPU', '2 GiB', '10 GiB'])
+    expect(values.slice(0, 6)).toEqual([runner.name, runner.id, '—', '2 vCPU', '2 GiB', '10 GiB'])
     expect(document.querySelector('[role="meter"]')).toBeNull()
     expect(document.body.textContent).toContain('CI slots 2 / 5')
     expect(mocks.api.getCiRunners).toHaveBeenCalledWith('account-a', 1, 25)
@@ -396,6 +396,21 @@ describe('CI page', () => {
     const runnersTab = document.querySelector('[role="tab"][data-state="inactive"]')!
     await act(async () => runnersTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
     expect(document.querySelector('h1')?.textContent).toBe('CI')
+  })
+  it('opens the assigned GitHub Actions run from its runner row', async () => {
+    mocks.api.getCiRunners.mockResolvedValue({
+      items: [{ ...runner, githubRun: { repository: 'octo/project', id: 42 } }],
+      total: 1,
+      page: 1,
+      totalPages: 1,
+      capacity,
+    })
+    await render()
+    const link = document.querySelector<HTMLAnchorElement>('tbody tr td:nth-child(3) a')!
+    expect(link.textContent).toBe('octo/project:42')
+    expect(link.href).toBe('https://github.com/octo/project/actions/runs/42')
+    expect(link.target).toBe('_blank')
+    expect(link.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true')
   })
   it('lets organization members inspect runners without connection-management actions', async () => {
     mocks.selection.authenticatedUserOrganizationMember.role = 'member'

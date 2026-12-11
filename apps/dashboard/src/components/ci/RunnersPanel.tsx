@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { ArrowUpRight } from '@/components/ui/icon'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 import { useEffect, useState } from 'react'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -89,20 +90,18 @@ export function RunnersPanel() {
           />
         )}
         {!!runners.data?.items.length && (
-          <table className="resource-table w-full min-w-[900px] table-fixed text-left font-sans text-body">
+          <table className="resource-table w-full min-w-[960px] table-fixed text-left font-sans text-body [&_td]:px-3 [&_th]:px-3">
             <colgroup>
-              <col className="w-[23%]" />
-              <col className="w-[14%]" />
               <col />
-              <col className="w-[80px]" />
-              <col className="w-[80px]" />
-              <col className="w-[80px]" />
-              <col className="w-[110px]" />
-              <col className="w-[96px]" />
+              <col className="w-[13%]" />
+              <col className="w-[28%] xl:w-1/4" />
+              <col span={3} className="w-[7%]" />
+              <col className="w-28 xl:w-[9%]" />
+              <col className="w-[88px] xl:w-[8%]" />
             </colgroup>
             <thead className="border-b border-border">
               <tr>
-                {['Name', 'Box ID', 'Image', 'CPU', 'Memory', 'Disk', 'Status', 'Created'].map((title) => (
+                {['Name', 'Box ID', 'GitHub Run', 'CPU', 'Memory', 'Disk', 'Status', 'Created'].map((title) => (
                   <th key={title}>{title}</th>
                 ))}
               </tr>
@@ -130,9 +129,27 @@ export function RunnersPanel() {
                     </span>
                   </td>
                   <td className="font-mono text-muted-foreground">
-                    <span className="block truncate" title={box.image}>
-                      {box.image || '—'}
-                    </span>
+                    {box.githubRun ? (
+                      <a
+                        className="group inline-flex max-w-full items-center gap-1.5 rounded-sm align-middle hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+                        href={`https://github.com/${box.githubRun.repository}/actions/runs/${box.githubRun.id}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={`${box.githubRun.repository}:${box.githubRun.id}`}
+                        title={`${box.githubRun.repository}:${box.githubRun.id}`}
+                      >
+                        <span className="flex min-w-0 items-baseline">
+                          <span className="truncate">{box.githubRun.repository}</span>
+                          <span className="shrink-0 text-foreground">:{box.githubRun.id}</span>
+                        </span>
+                        <ArrowUpRight
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-muted-foreground group-hover:text-foreground"
+                        />
+                      </a>
+                    ) : (
+                      '—'
+                    )}
                   </td>
                   <td className="whitespace-nowrap font-mono text-muted-foreground">{box.cpu ?? '—'} vCPU</td>
                   <td className="whitespace-nowrap font-mono text-muted-foreground">{box.memory ?? '—'} GiB</td>

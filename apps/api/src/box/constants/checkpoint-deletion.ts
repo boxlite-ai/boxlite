@@ -1,5 +1,6 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
+import { JIT_RUNNER_NAME_PATTERN } from '@boxlite-ai/ci-listener'
 
 // A cancelled import may already have installed a native Box. Keep its public
 // row and retry destruction until the runner confirms the destroyed state.
@@ -16,10 +17,13 @@ export function pendingDeletionTarget(hostedClientId: string | undefined) {
       SELECT 1 FROM ci_listener_state ledger
       JOIN ci_listener_state scope ON scope.namespace = ledger.namespace AND scope.record_key = ledger.payload->>'scope'
       WHERE ledger.namespace = :ciNamespace AND ledger.schema_version = 1 AND scope.schema_version = 1
-        AND ledger.record_key = 'box-native/' || substring(box.name from '^DESTROYED_ci-jit-([0-9a-f]{32})_[0-9]+$')
+        AND ledger.record_key = 'box-native/' || substring(box.name from :ciDestroyedRunnerPattern)
         AND ledger.payload->>'box' = box.id AND scope.payload#>>'{scope,organization}' = box."organizationId"::text
     ))`,
-    parameters: { ciNamespace: 'ci:' + hostedClientId },
+    parameters: {
+      ciNamespace: 'ci:' + hostedClientId,
+      ciDestroyedRunnerPattern: `^DESTROYED_${JIT_RUNNER_NAME_PATTERN}_[0-9]+$`,
+    },
   }
 }
 

@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { isJitRunnerName } from '../jit-runner-name'
 import { createHash } from 'node:crypto'
 import { GitHubInstallation } from '../github-app'
 import { decodeRepository, JobNotice } from '../jobs'
@@ -127,8 +128,7 @@ export function decodeAllocation(value: unknown): Allocation {
     !object(value) ||
     typeof value.scope !== 'string' ||
     !/^scope\/[a-f0-9]{64}$/.test(value.scope) ||
-    typeof value.name !== 'string' ||
-    !/^ci-jit-[a-f0-9]{32}$/.test(value.name) ||
+    !isJitRunnerName(value.name) ||
     !Number.isSafeInteger(value.createdAt) ||
     (value.createdAt as number) < 0 ||
     !object(value.box) ||

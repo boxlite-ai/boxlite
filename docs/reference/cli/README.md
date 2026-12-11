@@ -276,6 +276,10 @@ boxlite api GET /apps/shop/preview --accept image/jpeg > preview.jpg
 Management requests execute the specified HTTP method. For workload HTTP checks,
 use `boxlite app request PATH` against the selected App environment.
 
+### `boxlite ci`
+
+Use `boxlite ci list` to find an assigned job, then query it with `boxlite ci job JOB_ID --repo OWNER/REPO`. Use `boxlite ci connections --remove ACCOUNT` to disconnect a saved binding by its GitHub account name. [CI commands, permissions and limits](../../../src/cli/README.md#github-ci-in-development)
+
 ### `boxlite context`
 
 | Command | Behavior |

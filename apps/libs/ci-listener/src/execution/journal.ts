@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import { createHash, randomUUID } from 'node:crypto'
+import { createJitRunnerIdentity, parseJitRunnerName, WORKER_ID_PATTERN } from '../jit-runner-name'
+import { createHash } from 'node:crypto'
 import { JobNotice } from '../jobs'
 import type { JobRejection } from '../job-observation'
 import { Json, StateConflict, StateCorrupt, StateRecord } from '../state/database'
@@ -49,9 +50,11 @@ const scopeId = (key: string) => {
   if (!/^scope\/[a-f0-9]{64}$/.test(key)) throw new StateCorrupt()
   return key.slice(6)
 }
+const workerKeyPattern = new RegExp(`^worker/(${WORKER_ID_PATTERN})$`)
 const workerId = (key: string) => {
-  if (!/^worker\/[a-f0-9]{32}$/.test(key)) throw new StateCorrupt()
-  return key.slice(7)
+  const id = workerKeyPattern.exec(key)?.[1]
+  if (!id) throw new StateCorrupt()
+  return id
 }
 const workerRejection = (row: AllocationRow, rejection: JobRejection): StateChange => ({
   key: 'worker-rejection/' + workerId(row.record.key),
@@ -59,8 +62,8 @@ const workerRejection = (row: AllocationRow, rejection: JobRejection): StateChan
   payload: { scope: row.value.scope, ...rejection },
 })
 const jobKey = (scope: ExecutionScope, job: JobNotice) => `job/${scope.installation.id}/${job.repository}/${job.job}`
-const allocationLink = (scope: ExecutionScope, value: Allocation) =>
-  value.supply ? 'supply/' + value.name.slice(7) : jobKey(scope, value.job!)
+const allocationLink = (scope: ExecutionScope, value: Allocation, id: string) =>
+  value.supply ? 'supply/' + id : jobKey(scope, value.job!)
 const count = (record: StateRecord | undefined, field: string): number => {
   if (
     !record ||
@@ -219,8 +222,9 @@ export class ExecutionJournal {
     const originals = initial.map((record) => {
       const value = decodeAllocation(record.payload)
       if (value.scope !== scope.record.key) throw new StateCorrupt()
-      const membership = 'active-worker/' + scopeId(value.scope) + '/' + workerId(record.key)
-      return { record, value, membership, dedupe: allocationLink(scope.scope, value) }
+      const id = workerId(record.key)
+      const membership = 'active-worker/' + scopeId(value.scope) + '/' + id
+      return { record, value, id, membership, dedupe: allocationLink(scope.scope, value, id) }
     })
     // Each allocation contributes at most three keys to one fenced snapshot.
     const records = new Map(
@@ -237,9 +241,9 @@ export class ExecutionJournal {
       if (!record) continue
       const value = decodeAllocation(record.payload)
       if (
-        value.name !== 'ci-jit-' + workerId(record.key) ||
+        parseJitRunnerName(value.name) !== original.id ||
         value.scope !== original.value.scope ||
-        allocationLink(scope.scope, value) !== original.dedupe
+        allocationLink(scope.scope, value, original.id) !== original.dedupe
       )
         throw new StateCorrupt()
       for (const link of [original.membership, original.dedupe]) {
@@ -342,11 +346,11 @@ export class ExecutionJournal {
       )
     )
       return undefined
-    const id = randomUUID().replaceAll('-', ''),
+    const { id, name } = createJitRunnerIdentity(),
       key = 'worker/' + id
     const value: Allocation = {
       scope,
-      name: 'ci-jit-' + id,
+      name,
       job: notice,
       ...(supply ? { supply } : {}),
       createdAt: Date.now(),
@@ -363,7 +367,7 @@ export class ExecutionJournal {
         ...this.activity(target, 1),
         ...this.charge(usage, 1),
         { key, expected: null, payload: json(value) },
-        { key: allocationLink(target.scope, value), expected: null, payload: { worker: key } },
+        { key: allocationLink(target.scope, value, id), expected: null, payload: { worker: key } },
         { key: 'active-worker/' + scopeId(scope) + '/' + id, expected: null, payload: { worker: key } },
       ],
       [{ key: target.record.key, version: target.record.version }, ...(policy.checks ?? [])],
@@ -499,10 +503,8 @@ export class ExecutionJournal {
     rejection?: JobRejection,
   ): Promise<void> {
     const scope = await this.scope(lease, row.value.scope)
-    const keys = [
-      allocationLink(scope.scope, row.value),
-      'active-worker/' + scopeId(row.value.scope) + '/' + workerId(row.record.key),
-    ]
+    const id = workerId(row.record.key)
+    const keys = [allocationLink(scope.scope, row.value, id), 'active-worker/' + scopeId(row.value.scope) + '/' + id]
     const links = await this.state.read(keys, lease)
     if (
       links.length !== keys.length ||

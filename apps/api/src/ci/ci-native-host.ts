@@ -363,7 +363,9 @@ export class CiNativeHost implements ListenerHost {
             await this.store.admit(tx, authority(row), row.app_client_id)
             organization = row.organization_id
           }
-          return work(tx)
+          const result = await work(tx)
+          if (row && captured.assignedRun) await this.workers.recordRun(tx, authority(row), captured)
+          return result
         }),
     })
     const result = await new ListenerInbox(new ListenerState(database, this.store.namespace)).receive(
