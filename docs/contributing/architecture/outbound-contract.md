@@ -472,7 +472,21 @@ Socket loss and pending/uncertain readback checks distinguish matching revisions
 
 Read saved configuration from `GET /v1/boxes/{id}` in `network.outbound`. The response can lag live application while an update is unresolved.
 
-Cloud invalidates the Box lookup cache when it commits a confirmed policy. An earlier candidate confirmed during reconciliation also invalidates the cache if a later replacement fails.
+The PUT waits for the bounded Redis invalidation attempt before returning. An earlier candidate confirmed during reconciliation also invalidates the cache if a later replacement fails.
+
+```mermaid
+sequenceDiagram
+    participant U as Caller
+    participant A as Cloud API
+    participant P as PostgreSQL
+    participant C as Redis
+    A->>P: Commit the confirmed policy
+    P-->>A: COMMIT acknowledged
+    Note over A,P: Release the database connection
+    A->>C: Invalidate the Box lookup cache
+    Note over A,C: Wait for deletion or the Redis deadline
+    A-->>U: Return the confirmed policy
+```
 
 The preliminary Runner status read runs before taking the Box write lock. Cloud checks the assigned Runner, saved policy and complete reservation record under the lock. Settlement or pruning of unresolved work requires a fresh, bounded Runner readback.
 

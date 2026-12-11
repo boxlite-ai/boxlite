@@ -70,7 +70,7 @@ async function withOutboundService(
     const repository = new BoxRepository(
       database,
       { emit: jest.fn() } as never,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn() } as never,
     )
     const service = Object.create(BoxService.prototype) as BoxService
     Object.assign(service, { boxRepository: repository, runnerService: { findOne: async () => runner } })

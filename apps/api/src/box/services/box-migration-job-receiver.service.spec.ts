@@ -143,7 +143,7 @@ function makeHarness(row?: { box?: Box | null; migration?: BoxMigration | null; 
     unlock: jest.fn().mockResolvedValue(undefined),
   } as any
   const boxLookupCacheInvalidationService = {
-    invalidate: jest.fn(),
+    invalidateAndWait: jest.fn(),
   } as any
 
   return {
@@ -299,7 +299,7 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
 
     await h.receiver.handleJobCompletion(makeJob(JobType.IMPORT_BOX))
 
-    expect(h.boxLookupCacheInvalidationService.invalidate).toHaveBeenCalledWith(
+    expect(h.boxLookupCacheInvalidationService.invalidateAndWait).toHaveBeenCalledWith(
       expect.objectContaining({
         id: BOX_ID,
         organizationId: ORG_ID,
@@ -340,7 +340,7 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
         params: { boxId: BOX_ID, expected: BoxMigrationState.PENDING_IMPORT },
       },
     ])
-    expect(h.boxLookupCacheInvalidationService.invalidate).not.toHaveBeenCalled()
+    expect(h.boxLookupCacheInvalidationService.invalidateAndWait).not.toHaveBeenCalled()
   })
 
   // The copy the drain asked for is already made, so a drain called off while
@@ -366,7 +366,7 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
         params: { boxId: BOX_ID, expected: BoxMigrationState.PENDING_IMPORT },
       },
     ])
-    expect(h.boxLookupCacheInvalidationService.invalidate).toHaveBeenCalled()
+    expect(h.boxLookupCacheInvalidationService.invalidateAndWait).toHaveBeenCalled()
   })
 })
 

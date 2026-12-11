@@ -533,6 +533,24 @@ test('Linux x64 KVM hardware coverage joins unit profiles before upload', () => 
     'missing hardware or failed tests must fail CI')
 })
 
+test('Linux x64 delegated cgroup no-fork spawn coverage joins unit profiles before upload', () => {
+  const steps = workflow('test.yml').jobs.rust.steps
+  const installAt = steps.findIndex((step: any) => step.name === 'Install system dependencies (Linux)')
+  const unitAt = steps.findIndex((step: any) => step.run === 'make coverage:lcov NEXTEST_PROFILE=ci')
+  const cgroupAt = steps.findIndex((step: any) => typeof step.run === 'string' && step.run.includes('make coverage:jailer:cgroup'))
+  const uploadAt = steps.findIndex((step: any) => step.uses?.startsWith('codecov/codecov-action'))
+  assert.ok(installAt >= 0 && steps[installAt].run.includes('bubblewrap'),
+    'Linux Rust job must install bubblewrap for delegated cgroup spawn tests')
+  assert.ok(cgroupAt > unitAt && cgroupAt < uploadAt,
+    'ignored delegated cgroup tests must contribute coverage after units and before upload')
+  for (const target of ['linux-x64-gnu', 'linux-arm64-gnu', 'darwin-arm64']) {
+    const expression = steps[cgroupAt].if.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+    assert.equal(runInNewContext(expression, { matrix: { platform: { target } } }), target === 'linux-x64-gnu')
+  }
+  assert.equal(steps[cgroupAt]['continue-on-error'], undefined,
+    'failed delegated cgroup tests must fail CI')
+})
+
 test('Linux x64 builds the kernel and runs the boot tests only for vmm changes, before upload', () => {
   const steps = workflow('test.yml').jobs.rust.steps
   const kernelAt = steps.findIndex((step: any) => step.id === 'vmm-kernel')

@@ -394,7 +394,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   it('publishes the monotonic timestamp from the committed guarded replacement', async () => {
     const floor = new Date(Date.now() + 60_000)
     await primary.getRepository(Box).update(box.id, { updatedAt: floor })
-    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const cache = { invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn() }
     const repository = new BoxRepository(primary, { emit: jest.fn() } as never, cache as never)
     const result = await repository.replaceOutbound(box.id, org, candidate.policy, control)
     expect(writes).toHaveLength(1)
@@ -403,11 +403,43 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(persistedOutbound(committed)).toEqual(live)
     expect(committed.updatedAt.getTime()).toBeGreaterThan(floor.getTime())
     expect(result.updatedAt).toEqual(committed.updatedAt)
-    expect(cache.invalidate).toHaveBeenCalledWith(expect.objectContaining({ updatedAt: committed.updatedAt }))
+    expect(cache.invalidateAndWait).toHaveBeenCalledWith(expect.objectContaining({ updatedAt: committed.updatedAt }))
+  })
+
+  it('waits for lookup invalidation after committing an outbound replacement', async () => {
+    let startInvalidation!: () => void
+    let finishInvalidation!: () => void
+    const invalidationStarted = new Promise<void>((resolve) => {
+      startInvalidation = resolve
+    })
+    const invalidationFinished = new Promise<void>((resolve) => {
+      finishInvalidation = resolve
+    })
+    const cache = {
+      invalidateAndWait: jest.fn(async () => {
+        startInvalidation()
+        await invalidationFinished
+      }),
+    }
+    const repository = new BoxRepository(primary, { emit: jest.fn() } as never, cache as never)
+    let responded = false
+    const replacement = repository.replaceOutbound(box.id, org, candidate.policy, control).then((result) => {
+      responded = true
+      return result
+    })
+
+    try {
+      await Promise.race([invalidationStarted, replacement])
+      expect(persistedOutbound(await readBox()).policy).toEqual(candidate.policy)
+      expect(responded).toBe(false)
+    } finally {
+      finishInvalidation()
+      await replacement
+    }
   })
 
   it('invalidates cached lookups for a reconciliation even when the next write fails', async () => {
-    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const cache = { invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn() }
     const repository = new BoxRepository(transport, { emit: jest.fn() } as never, cache as never)
     await store.locked(box.id, org, ({ write }) => write(reserved))
     live = candidate
@@ -418,11 +450,11 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     await expect(repository.replaceOutbound(box.id, org, { mode: 'enabled', allow_net: [] }, control)).rejects.toThrow()
 
     expect(persistedOutbound(await readBox())).toEqual(candidate)
-    expect(cache.invalidate).toHaveBeenCalledWith(expect.objectContaining({ id: box.id, organizationId: org }))
+    expect(cache.invalidateAndWait).toHaveBeenCalledWith(expect.objectContaining({ id: box.id, organizationId: org }))
   })
 
   it.each(['before', 'after'] as const)('invalidates lookup again after resolving a %s-COMMIT cut', async (cut) => {
-    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const cache = { invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn() }
     const repository = new BoxRepository(transport, { emit: jest.fn() } as never, cache as never)
     onApply = async () => proxy.arm(cut)
 
@@ -432,11 +464,11 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
 
     expect(writes).toHaveLength(1)
     expect(persistedOutbound(await readBox()).revision).toBe(cut === 'before' ? 'initial' : live.revision)
-    expect(cache.invalidate).toHaveBeenCalledTimes(1)
+    expect(cache.invalidateAndWait).toHaveBeenCalledTimes(1)
   })
 
   it('evicts again after a resolved readback even when its COMMIT stalls', async () => {
-    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const cache = { invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn() }
     const repository = new BoxRepository(transport, { emit: jest.fn() } as never, cache as never)
     const recovery = transport.createQueryRunner('master')
     const commit = recovery.commitTransaction.bind(recovery)
@@ -470,8 +502,10 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       expect(proxy.stalls).toBe(stalls + 1)
       expect(writes).toHaveLength(1)
       expect(persistedOutbound(await readBox())).toEqual(live)
-      expect(cache.invalidate).toHaveBeenCalledWith(expect.objectContaining({ updatedAt: (await readBox()).updatedAt }))
-      expect(cache.invalidate).toHaveBeenCalledTimes(1)
+      expect(cache.invalidateAndWait).toHaveBeenCalledWith(
+        expect.objectContaining({ updatedAt: (await readBox()).updatedAt }),
+      )
+      expect(cache.invalidateAndWait).toHaveBeenCalledTimes(1)
       expect(outcome).toMatchObject({ status: 503 })
     } finally {
       timer.abort()
@@ -580,7 +614,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     if (options.type !== 'postgres') throw new Error('Expected the PostgreSQL test transport')
     const singleConnection = await new DataSource({ ...options, poolSize: 1 }).initialize()
     try {
-      const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+      const cache = { invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn() }
       const repository = new BoxRepository(singleConnection, { emit: jest.fn() } as never, cache as never)
       const runnerService = Object.create(RunnerService.prototype) as RunnerService
       Object.assign(runnerService, { runnerRepository: singleConnection.getRepository(Runner) })
@@ -598,7 +632,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   })
 
   it('preserves confirmed policy and revision through real lifecycle updates using a stale entity', async () => {
-    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const cache = { invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn() }
     const repository = new BoxRepository(primary, { emit: jest.fn() } as never, cache as never)
     const stale = await repository.findOneBy({ id: box.id })
     expect(stale.outboundControl).toBeUndefined()
@@ -1030,7 +1064,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     const receiver = new BoxMigrationJobReceiver(
       primary,
       { unlock: jest.fn() } as never,
-      { invalidate: jest.fn() } as never,
+      { invalidateAndWait: jest.fn().mockResolvedValue(undefined) } as never,
     )
     const arcPath = `exports/${box.id}`
     const completed = (type: JobType, runnerId: string): Job =>
@@ -1067,7 +1101,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     }
     const cached = await new DataSource({
       ...transport.options,
-      cache: { type: 'ioredis', options: redisOptions },
+      cache: { type: 'ioredis', options: { ...redisOptions, keyPrefix: 'typeorm:' } },
     }).initialize()
     const redis = new Redis(redisOptions)
     const key = boxLookupCacheKeyById({ id: box.id, organizationId: org })
@@ -1107,7 +1141,11 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   })
 
   async function createHostedOutboundApp(redis?: Redis, userId = randomUUID()) {
-    const repository = new BoxRepository(transport, { emit: jest.fn() } as never, { invalidate: jest.fn() } as never)
+    const repository = new BoxRepository(
+      transport,
+      { emit: jest.fn() } as never,
+      { invalidateAndWait: jest.fn().mockResolvedValue(undefined) } as never,
+    )
     const service = Object.create(BoxService.prototype) as BoxService
     Object.assign(service, { boxRepository: repository, runnerService: { findOne: async () => runner } })
     const moduleRef = await Test.createTestingModule({

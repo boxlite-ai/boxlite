@@ -145,7 +145,7 @@ function databaseDeadline<T>(operation: (signal: AbortSignal) => Promise<T>, dis
 export class OutboundPolicyStore {
   constructor(
     private readonly dataSource: DataSource,
-    private readonly invalidateLookup?: (box: Box) => void,
+    private readonly invalidateLookup?: (box: Box) => Promise<void>,
   ) {}
 
   async read<T>(id: string, organizationId: string, operation: (entry: OutboundBox) => Promise<T>): Promise<T> {
@@ -159,7 +159,7 @@ export class OutboundPolicyStore {
     }
   }
 
-  locked<T>(
+  async locked<T>(
     id: string,
     organizationId: string,
     operation: (locked: LockedOutboundBox) => Promise<T>,
@@ -168,6 +168,7 @@ export class OutboundPolicyStore {
     const runner = this.dataSource.createQueryRunner('master')
     let session: PgSession | undefined
     let discarded = false
+    let invalidation: Promise<void> | undefined
     const disconnected = new AbortController()
     const abort = () => {
       disconnected.abort(new ServiceUnavailableException('Outbound database session ended; application is uncertain'))
@@ -288,11 +289,16 @@ export class OutboundPolicyStore {
           await runner.release()
         } finally {
           const known = committed && confirmedBox ? confirmedBox : rechecked
-          if (known) this.invalidateLookup?.(known)
+          if (known) invalidation = this.invalidateLookup?.(known)
         }
       }
     }
-    return recovery ? databaseDeadline(transact, discard) : transact()
+    try {
+      return await (recovery ? databaseDeadline(transact, discard) : transact())
+    } finally {
+      // Wait outside the database deadline so Redis latency cannot discard a released connection.
+      await invalidation
+    }
   }
 
   private async find(manager: EntityManager, id: string, organizationId: string, lock: boolean): Promise<Box> {

@@ -127,7 +127,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     const repository = new BoxRepository(
       db,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
     )
     const args = Array.from({ length: 21 }, () => ({}))
     args[5] = { get: () => app }
@@ -1124,7 +1124,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     const repository = new BoxRepository(
       db,
       { emit: jest.fn() } as never,
-      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as never,
     )
     const locks = { lock: async () => true, unlock: async () => true, getCode: async () => null }
     const handler = new JobStateHandlerService(repository, locks as never, {} as never, {} as never, {} as never)
@@ -1227,7 +1227,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       const repository = new BoxRepository(
         db,
         { emit: jest.fn() } as never,
-        { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+        { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as never,
       )
       const jobRows = db.getRepository(Job)
       const held = new Map<string, LockCode>()

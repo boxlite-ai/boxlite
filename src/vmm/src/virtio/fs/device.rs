@@ -4,12 +4,14 @@
 use std::io;
 use std::sync::Arc;
 
-use super::{AggregateFs, Share, descriptor::request_buffers, server::Server};
+use super::{
+    AggregateFs, RestoreExport, Share, descriptor::request_buffers, server::Server, state,
+};
 use crate::memory::GuestMemoryMmap;
 use crate::virtio::{
-    ActivationContext, DeviceError, DeviceEvent, DeviceSpec, FeatureError, SnapshotSupport,
-    VirtioDevice,
-    queue::{Completion, VIRTIO_F_EVENT_IDX},
+    ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
+    RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice,
+    queue::{Completion, VIRTIO_F_EVENT_IDX, VirtQueues},
 };
 
 const TAG_LEN: usize = 36;
@@ -21,23 +23,41 @@ const SPEC: DeviceSpec = DeviceSpec {
     features: VIRTIO_F_EVENT_IDX,
     config_len: CONFIG_LEN,
     queue_max: QUEUE_MAX,
-    snapshot: SnapshotSupport::Unsupported,
+    snapshot: SnapshotSupport::Stopped,
 };
 
 /// One dynamic share registry and one FUSE session, independent of transport.
 ///
 /// Reset releases the session's file handles and lookup references before the
 /// transport can replace guest RAM. It retains the export configuration.
+/// Quiescing keeps the whole session for a snapshot; only the mount registry
+/// stays frozen until resume.
 pub(crate) struct Fs {
     config: [u8; CONFIG_LEN],
     features: u64,
     server: Server<AggregateFs>,
     activation: Option<ActivationContext>,
-    closed: bool,
+    /// The export roots a cold restore reopens; empty for a device with
+    /// configured exports.
+    restore_directories: Vec<RestoreExport>,
 }
 
 impl Fs {
     pub(crate) fn new(tag: &str, shares: Vec<Share>) -> io::Result<Self> {
+        Self::with_exports(tag, shares, Vec::new())
+    }
+
+    /// Builds a device with no configured exports that restores a saved
+    /// session over `directories`, one per saved export.
+    pub(crate) fn restoring(tag: &str, directories: Vec<RestoreExport>) -> io::Result<Self> {
+        Self::with_exports(tag, Vec::new(), directories)
+    }
+
+    fn with_exports(
+        tag: &str,
+        shares: Vec<Share>,
+        restore_directories: Vec<RestoreExport>,
+    ) -> io::Result<Self> {
         if tag.is_empty() || tag.len() > TAG_LEN || tag.as_bytes().contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -52,7 +72,7 @@ impl Fs {
             features: 0,
             server: Server::new(AggregateFs::new(shares)?),
             activation: None,
-            closed: false,
+            restore_directories,
         })
     }
 
@@ -62,25 +82,22 @@ impl Fs {
         self.server.filesystem()
     }
 
-    fn close(&mut self) {
-        if self.closed {
-            return;
-        }
-        // Unpublish only this device's registration, then close its session
-        // even when a control operation still holds a filesystem reference.
+    /// The tag this device was built with. It is also the key of its entry in
+    /// the process mount registry and the name a saved state is checked against.
+    fn tag(&self) -> &str {
         let bytes = &self.config[..TAG_LEN];
         let len = bytes.iter().position(|byte| *byte == 0).unwrap_or(TAG_LEN);
-        if let Ok(tag) = std::str::from_utf8(&bytes[..len]) {
-            super::remove_aggregate(tag, &self.server.filesystem());
-        }
-        self.server.reset();
-        self.closed = true;
+        // `new` admits only valid UTF-8 without NUL, so the tag cannot fail to decode.
+        std::str::from_utf8(&bytes[..len]).expect("the tag was validated at construction")
     }
 }
 
 impl Drop for Fs {
     fn drop(&mut self) {
-        self.close();
+        // Unpublish only this device's registration, then close its session
+        // even when a control operation still holds a filesystem reference.
+        super::remove_aggregate(self.tag(), &self.server.filesystem());
+        self.server.reset();
     }
 }
 
@@ -140,7 +157,109 @@ impl VirtioDevice for Fs {
     }
 
     fn quiesce(&mut self) -> Result<(), DeviceError> {
-        self.close();
+        // A snapshot needs the session exactly as it is. Reset and drop close it.
+        self.server.filesystem().freeze();
+        Ok(())
+    }
+
+    fn max_snapshot_payload_bytes(&self) -> usize {
+        state::MAX_PAYLOAD_BYTES
+    }
+
+    fn snapshot_requires_activation(&self) -> bool {
+        true
+    }
+
+    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+        let active = self
+            .activation
+            .as_ref()
+            .ok_or(SnapshotError::InvalidState("virtio-fs is inactive"))?;
+        let queues = active.queues.save()?.into_iter().map(Into::into).collect();
+        self.server
+            .filesystem()
+            .export_state(self.tag(), self.server.handshake())
+            .and_then(|session| state::encode(&state::FsSnapshot { session, queues }))
+            .inspect_err(|error| tracing::warn!(%error, "virtio-fs snapshot refused"))
+    }
+
+    fn restore_state(
+        &mut self,
+        snapshot: DeviceSnapshot,
+        ctx: RestoreContext,
+    ) -> Result<(), DeviceError> {
+        if self.activation.is_some() {
+            return Err(DeviceError::Unsupported(
+                "restoring an active virtio-fs device",
+            ));
+        }
+        let saved = state::decode(&snapshot, self.tag()).map_err(|error| {
+            tracing::warn!(%error, "virtio-fs state refused");
+            DeviceError::Unsupported("virtio-fs restore_state")
+        })?;
+        if saved.queues.len() != QUEUE_MAX.len() {
+            return Err(DeviceError::NeedsReset("virtio-fs queue count mismatch"));
+        }
+        let states: Vec<_> = saved.queues.into_iter().map(Into::into).collect();
+        let queues = VirtQueues::restore(
+            &states,
+            QUEUE_MAX,
+            ctx.event_idx,
+            ctx.indirect,
+            ctx.memory.clone(),
+        )
+        .map_err(|error| match error {
+            SnapshotError::Memory => DeviceError::NeedsReset("virtio-fs queue memory"),
+            SnapshotError::InvalidState(reason) => DeviceError::NeedsReset(reason),
+            SnapshotError::Device(error) => error,
+            _ => DeviceError::NeedsReset("virtio-fs queue restore"),
+        })?;
+        if (0..QUEUE_MAX.len()).any(|index| !queues.is_ready(index)) {
+            return Err(DeviceError::NeedsReset("virtio-fs requires both queues"));
+        }
+        let saved = saved.session;
+        let previous = self.server.filesystem();
+        if previous.has_exports() {
+            return Err(DeviceError::Unsupported(
+                "restoring virtio-fs state over configured exports",
+            ));
+        }
+        // Freeze the old aggregate before checking again so concurrent
+        // mount-control calls fail with EBUSY instead of silently succeeding
+        // into an instance about to be replaced.
+        let was_frozen = previous.is_frozen();
+        previous.freeze();
+        if previous.has_exports() {
+            if !was_frozen {
+                previous.unfreeze();
+            }
+            return Err(DeviceError::Unsupported(
+                "restoring virtio-fs state over configured exports",
+            ));
+        }
+        // Build beside the current session so a refusal preserves it.
+        let handshake = (saved.fuse_initialized, saved.fuse_options);
+        let restored = AggregateFs::restore(&saved, std::mem::take(&mut self.restore_directories))
+            .map(|filesystem| Server::with_handshake(filesystem, handshake.0, handshake.1))
+            .inspect_err(|error| tracing::warn!(%error, "virtio-fs state refused"));
+        let restored = match restored {
+            Ok(server) => server,
+            Err(_) => {
+                if !was_frozen {
+                    previous.unfreeze();
+                }
+                return Err(DeviceError::Unsupported("virtio-fs restore_state"));
+            }
+        };
+        // The freeze spans quiesce to resume; a session that replaces a frozen one stays frozen.
+        if was_frozen {
+            restored.filesystem().freeze();
+        }
+        self.server = restored;
+        self.activation = Some(ctx.into_activation(queues));
+        // The control plane reaches the restored session through the same tag,
+        // unless another device was published under it in the meantime.
+        super::replace_aggregate(self.tag(), &previous, self.server.filesystem());
         Ok(())
     }
 
@@ -178,5 +297,10 @@ impl VirtioDevice for Fs {
             ctx.interrupt.raise();
         }
         result.map(|_| ())
+    }
+
+    fn resume(&mut self) -> Result<(), DeviceError> {
+        self.server.filesystem().unfreeze();
+        Ok(())
     }
 }

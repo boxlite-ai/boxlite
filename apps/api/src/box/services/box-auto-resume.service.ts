@@ -6,6 +6,7 @@
 import { Injectable, RequestTimeoutException } from '@nestjs/common'
 import { BoxService, ProxyAdmission } from './box.service'
 import { BoxStateWaiterService } from './box-state-waiter.service'
+import { OrganizationService } from '../../organization/services/organization.service'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 import { Box } from '../entities/box.entity'
@@ -45,6 +46,7 @@ export class BoxAutoResumeService {
   constructor(
     private readonly boxService: BoxService,
     private readonly boxStateWaiter: BoxStateWaiterService,
+    private readonly organizationService: OrganizationService,
     private readonly redisLockProvider: RedisLockProvider,
   ) {}
 
@@ -57,28 +59,31 @@ export class BoxAutoResumeService {
     timing: RequestTiming = requestTiming(),
     activeReplacement = false,
   ): Promise<void> {
+    // The ready fast path returns before ensureStartedForProxy, so the
+    // suspension check that always guards it must run here first: a suspended
+    // organization gets the same refusal whether its Box is running or not.
+    // Pure in-memory check, no I/O on the fast path.
+    this.organizationService.assertOrganizationIsNotSuspended(organization)
+    if (isReady(admittedBox)) return
+
     const boxId = admittedBox.id
     let confirmedAt: number | undefined
     const onStarted = () => {
       confirmedAt = performance.now()
     }
-    const begin = () =>
-      beginBoxOperation({
-        kind: 'resume',
-        organizationId: organization.id,
-        ctx: Context.platform(PlatformReason.AUTO_RESUME),
-        scope: 'proxy_api',
-        boxId,
-        timing,
-      })
-    let finish = isReady(admittedBox) ? undefined : begin()
+    const finish = beginBoxOperation({
+      kind: 'resume',
+      organizationId: organization.id,
+      ctx: Context.platform(PlatformReason.AUTO_RESUME),
+      scope: 'proxy_api',
+      boxId,
+      timing,
+    })
     try {
       let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted, activeReplacement)
       const stopping =
         box.state === BoxState.STOPPING ||
         (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STOPPED)
-      if (isReady(box) && !finish) return
-      finish ??= begin()
       if (stopping) {
         await this.boxStateWaiter.waitForStopped(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS)
         box = await this.submitOrJoinStart(box.id, organization, admit, onStarted, activeReplacement)
@@ -88,7 +93,6 @@ export class BoxAutoResumeService {
       }
       finish({ outcome: 'success', boxId: box.id, confirmedAt })
     } catch (error) {
-      finish ??= begin()
       finish({ outcome: 'exception', error })
       throw error
     }

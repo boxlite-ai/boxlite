@@ -235,7 +235,7 @@ export class BoxMigrationJobReceiver {
 
     if (moved) {
       //  The cached box still names the runner that no longer serves it.
-      await this.boxLookupCacheInvalidationService.invalidate({
+      await this.boxLookupCacheInvalidationService.invalidateAndWait({
         id: moved.id,
         organizationId: moved.organizationId,
         name: moved.name,
@@ -245,6 +245,7 @@ export class BoxMigrationJobReceiver {
         pending: moved.pending,
         autoResume: moved.autoResume,
         autoStop: moved.autoStop,
+        creationAdmission: moved.creationAdmission,
         updatedAt: moved.updatedAt,
       })
     }

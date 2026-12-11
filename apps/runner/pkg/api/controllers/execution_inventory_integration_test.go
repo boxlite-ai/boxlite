@@ -63,6 +63,9 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	t.Cleanup(manager.Stop)
 	apiBoxName := box.Name()
 	previous := getExecutionBox
+	// Runtime.Get re-opens a closed box from storage and its handle does not
+	// carry the configured name, so the override keys on the stable name the
+	// box was created with rather than the reopened handle's empty one.
 	getExecutionBox = func(_ *gin.Context, id string) (*sdk.Box, error) {
 		if id != apiBoxName {
 			return nil, &sdk.Error{Code: sdk.ErrNotFound, Message: "box not found"}

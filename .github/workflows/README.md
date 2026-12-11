@@ -237,6 +237,9 @@ root once, so Python and Node builds share the report's object directory.
 
 Linux x64 also runs the native KVM hardware tests and adds their profiles before
 the Rust coverage upload. Missing `/dev/kvm` access fails this qualification.
+It also installs `bubblewrap`, enables systemd user cgroup delegation on the
+disposable runner, and runs `make coverage:jailer:cgroup` so the ignored
+delegated-cgroup no-fork spawn tests contribute to the same coverage report.
 When a change matches the `vmm` filter (the VMM and hypervisor crates, the kernel
 build and its Make recipes), and on the weekly and manual runs, the job also runs
 the VMM's real-kernel boot tests with `make coverage:vmm:boot`. It restores the

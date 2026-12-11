@@ -63,6 +63,47 @@ for (const home of ['aws', 'gcp'] as const) {
   }
 }
 
+// The create-path switches a managed stage can pull back after the defaults
+// turned on (c8dede8a0): every key forwards when the store holds it and stays
+// absent when it does not, which is what makes the store the rollback lever
+// for flags the API itself defaults to enabled.
+for (const key of [
+  'RUNNER_DIRECT_CREATE_ENABLED',
+  'BOX_CREATION_QUOTA_REDIS_ENABLED',
+  'BOX_CREATION_SPECULATIVE_CREATE_ENABLED',
+  'BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT',
+  'API_KEY_VALIDATION_CACHE_TTL_SECONDS',
+] as const) {
+  for (const value of [undefined, 'false', '120'] as const) {
+    test(`${key}=${value ?? '(unset)'} forwards through the stage API group`, () => {
+      const path = new URL('../../mstage.env.json', import.meta.url)
+      const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
+      const required = Object.fromEntries(
+        declared.envSelectGroup
+          .api!.filter((name) => !declared.envOptional.api!.includes(name))
+          .map((name) => [name, 'fixture']),
+      )
+      const selected = valuesOfGroup({
+        group: 'api',
+        groups: declared.envSelectGroup,
+        optional: declared.envOptional.api,
+        where: path.pathname,
+        values: { ...required, ...appSecretAddresses('aws'), ...(value === undefined ? {} : { [key]: value }) },
+      })
+      const { environment, secrets } = apiEnvironmentFrom({
+        environment: { ...base, ...selected },
+        declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname },
+        region: 'us-east-1',
+        stage: 'dev',
+        home: 'aws',
+      })
+      assert.equal(environment[key], value)
+      assert.equal(Object.hasOwn(environment, key), value !== undefined)
+      assert.equal(Object.hasOwn(secrets, key), false)
+    })
+  }
+}
+
 for (const home of ['aws', 'gcp'] as const) {
   test(`${home} sets Filestore support by cloud`, () => {
     // The runner reads the resolved server/export from its dispatch, so this
