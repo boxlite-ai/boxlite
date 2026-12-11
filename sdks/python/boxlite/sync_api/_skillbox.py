@@ -81,7 +81,7 @@ class SyncSkillBox(SyncSimpleBox):
             image: Container image (default: boxlite-skillbox with noVNC + AI CLIs)
             rootfs_path: Path to local OCI layout directory (overrides image if provided)
             memory_mib: Memory allocation in MiB (default: 4096)
-            disk_size_gb: Disk size in GB (default: 10)
+            disk_size_gb: Disk size in GiB (default: 10)
             gui_http_port: Local port for noVNC HTTP access (default: 0 for random)
             gui_https_port: Local port for noVNC HTTPS access (default: 0 for random)
             auto_remove: Remove box when stopped (default: True for cleanup)

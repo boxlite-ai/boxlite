@@ -1285,6 +1285,9 @@ usage from `box_usage_periods_archive`, the same periods the usage export sends 
 | `memory_gib` | GiB, as the export bills it: rounded half-up to six decimal places, so 0.125 GiB steps are exact |
 | `disk_gib` | GiB, as allocated |
 
+Disk capacities use binary GiB (1 GiB = 1,073,741,824 bytes), including the `disk_size_gb` creation field.
+Disk usage is measured in GiB-seconds; existing field names containing `GB` retain that binary meaning.
+
 Usage in a resource is its value times the seconds from `start_at` to `end_at`, counted to the
 millisecond. Billing computes the same product from the same exported values, so totals summed
 from the periods match the billed quantities.

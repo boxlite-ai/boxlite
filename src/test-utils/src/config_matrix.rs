@@ -79,7 +79,7 @@ pub struct BoxConfig {
 /// - `jailer_enabled` — explicit jailer on
 /// - `jailer_disabled` — jailer off (development mode)
 /// - `small_memory` — 256 MiB memory
-/// - `large_disk` — 4 GB disk
+/// - `large_disk` — 4 GiB disk
 /// - `auto_delete_zero` — keep box after stop
 /// - `detach_mode` — detached box
 /// - `max_security` — maximum security preset

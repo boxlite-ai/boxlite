@@ -30,7 +30,7 @@ pub struct Qcow2Helper;
 impl Qcow2Helper {
     /// Create a qcow2 disk image at the specified path (uses native Rust implementation).
     ///
-    /// The disk is sparse (10GB virtual size, ~200KB actual until written).
+    /// The disk is sparse (10 GiB virtual size, ~200 KiB actual until written).
     /// Returns a RAII-managed Disk that auto-cleans up on drop (unless persistent).
     ///
     /// # Arguments
@@ -59,7 +59,7 @@ impl Qcow2Helper {
         }
 
         tracing::info!(
-            "Creating qcow2 disk: {} ({}GB sparse)",
+            "Creating qcow2 disk: {} ({} GiB sparse)",
             disk_path.display(),
             DEFAULT_DISK_SIZE_GB
         );
@@ -145,7 +145,7 @@ impl Qcow2Helper {
         }
 
         tracing::info!(
-            "Creating qcow2 disk: {} ({}GB sparse)",
+            "Creating qcow2 disk: {} ({} GiB sparse)",
             disk_path.display(),
             DEFAULT_DISK_SIZE_GB
         );

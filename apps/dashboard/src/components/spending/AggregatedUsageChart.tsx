@@ -23,9 +23,9 @@ function formatSeconds(seconds: number): { value: number; suffix: string } {
   return { value: Math.round((seconds / 3600) * 10) / 10, suffix: ' h' }
 }
 
-function formatGBSeconds(gbSeconds: number): { value: number; suffix: string } {
-  if (gbSeconds < 3600) return { value: Math.round(gbSeconds * 10) / 10, suffix: ' GB-s' }
-  return { value: Math.round((gbSeconds / 3600) * 10) / 10, suffix: ' GB-h' }
+function formatResourceSeconds(seconds: number, unit: 'GB' | 'GiB'): { value: number; suffix: string } {
+  if (seconds < 3600) return { value: Math.round(seconds * 10) / 10, suffix: ` ${unit}-s` }
+  return { value: Math.round((seconds / 3600) * 10) / 10, suffix: ` ${unit}-h` }
 }
 
 const transition = {
@@ -93,8 +93,8 @@ export const AggregatedUsageChart: React.FC<AggregatedUsageChartProps> = ({ data
   const diskGBSeconds = data?.totalDiskGBSeconds ?? 0
 
   const cpu = formatSeconds(cpuSeconds)
-  const ram = formatGBSeconds(ramGBSeconds)
-  const disk = formatGBSeconds(diskGBSeconds)
+  const ram = formatResourceSeconds(ramGBSeconds, 'GB')
+  const disk = formatResourceSeconds(diskGBSeconds, 'GiB')
 
   return (
     <div className="overflow-hidden">

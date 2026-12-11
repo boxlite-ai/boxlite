@@ -25,7 +25,7 @@ export interface PerBoxLimits {
  * per-box limits, instead of silently storing out-of-range values. Without
  * this, the API accepted absurd inputs (e.g. cpu=999, memory past 4 GiB) and
  * persisted them, which then poisoned every list_info round-trip for the
- * whole org. Memory and disk are compared in GB (the CreateBoxDto unit).
+ * whole org. Disk is compared in GiB, matching the allocated virtual capacity.
  */
 export function assertWithinPerBoxLimits(cpu: number, memoryGb: number, diskGb: number, limits: PerBoxLimits): void {
   const violations: string[] = []
@@ -38,7 +38,7 @@ export function assertWithinPerBoxLimits(cpu: number, memoryGb: number, diskGb: 
     violations.push(`memory ${memoryGb}GB exceeds the per-box limit of ${limits.maxMemoryPerBox}GB`)
   }
   if (limits.maxDiskPerBox > 0 && diskGb > limits.maxDiskPerBox) {
-    violations.push(`disk ${diskGb}GB exceeds the per-box limit of ${limits.maxDiskPerBox}GB`)
+    violations.push(`disk ${diskGb}GiB exceeds the per-box limit of ${limits.maxDiskPerBox}GiB`)
   }
   if (violations.length === 0) assertCpuAllocation(cpu)
   if (violations.length > 0) {

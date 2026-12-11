@@ -3141,7 +3141,7 @@ components:
               example: 512
             disk_size_gb:
               type: integer
-              description: Default disk size in GB
+              description: Default disk size in GiB (1 GiB = 1073741824 bytes)
               example: 10
             auto_delete:
               type: integer
@@ -3174,7 +3174,7 @@ components:
               example: 16384
             max_disk_size_gb:
               type: integer
-              description: Maximum allowed disk size in GB
+              description: Maximum allowed disk size in GiB
               example: 100
             max_boxes_per_path_prefix:
               type: integer
@@ -3757,7 +3757,7 @@ components:
         disk_size_gb:
           type: integer
           minimum: 1
-          description: Disk size in GB (sparse, grows as needed)
+          description: Disk size in GiB (1 GiB = 1073741824 bytes; sparse, grows as needed)
         working_dir:
           type: string
           description: Default working directory inside the container

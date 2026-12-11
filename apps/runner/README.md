@@ -16,6 +16,32 @@ Cloud enforces the same 128 MiB minimum and its organization quotas.
 Upgrade Runners before Cloud starts sending fractional-GiB quotas; older Runners
 decode this field as an integer and reject them.
 
+## Disk capacity
+
+Disk quotas use binary GiB (1 GiB = 1,073,741,824 bytes).
+The API sends `box.disk` as `storageQuota`, and the Runner passes it unchanged to the Go SDK's `WithDiskSize`.
+
+```text
+disk_size_gb -> box.disk -> storageQuota -> WithDiskSize
+  -> C disk_size_gb -> Rust BoxOptions.disk_size_gb
+  -> max(requested * 1024 * 1024 * 1024, base image bytes)
+```
+
+See the [Runner create call](pkg/boxlite/client.go), [Go option](../../sdks/go/options.go),
+[C setter](../../sdks/c/src/options.rs), and [runtime allocation](../../src/boxlite/src/litebox/init/tasks/container_rootfs.rs).
+The public `gb` field suffixes remain stable; their values express GiB.
+
+To check actual allocation, inspect a stopped local Box created with `disk_size_gb=10`
+and a base image smaller than 10 GiB. With the default BoxLite home, replace `<box-id>` below:
+
+```sh
+qemu-img info --output=json "$HOME/.boxlite/boxes/<box-id>/disks/disk.qcow2"
+```
+
+Expect `virtual-size` to be `10737418240` bytes.
+Use the configured BoxLite home if it differs from the default.
+`actual-size` measures sparse host storage; guest filesystem space also accounts for filesystem metadata.
+
 ## Nested virtualization capability
 
 Cloud requests nesting when creating a Box. Runner captures its process

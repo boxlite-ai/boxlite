@@ -96,7 +96,7 @@ export const BoxUsageTable: React.FC<BoxUsageTableProps> = ({ data, isLoading })
             />
             <SortableTableHead
               field="totalDiskGBSeconds"
-              label="Disk (GB-seconds)"
+              label="Disk (GiB-seconds)"
               onSort={handleSort}
               getSortDirection={getSortDirection}
             />

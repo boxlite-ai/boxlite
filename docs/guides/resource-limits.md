@@ -256,7 +256,7 @@ cgroup, which has none of these files.
 ## Disk configuration
 
 Every box has a container disk, a copy-on-write QCOW2 image that is never smaller than the image.
-`disk_size_gb` sets a larger size:
+`disk_size_gb` sets a larger size in GiB (1 GiB = 1,073,741,824 bytes):
 
 ```python
 boxlite.BoxOptions(
@@ -264,7 +264,7 @@ boxlite.BoxOptions(
 )
 
 boxlite.BoxOptions(
-    disk_size_gb=20  # At least 20 GB
+    disk_size_gb=20  # At least 20 GiB
 )
 ```
 

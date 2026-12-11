@@ -314,18 +314,19 @@ memory_mib=4096   # 4 GB
 
 ### `disk_size_gb: int | None`
 
-Size of the box's container disk, a copy-on-write QCOW2 image. The disk is never smaller than the
-image.
+Size of the box's container disk in GiB, a copy-on-write QCOW2 image.
+One GiB is 1,073,741,824 bytes; the `gb` suffix remains part of the public field name.
+The disk is never smaller than the image.
 
 **Default:** `None` (the image's size)
 
-**Range:** 1 to 1024 (1 TB)
+**Range:** 1 to 1024 GiB (1 TiB)
 
 **Example:**
 ```python
 disk_size_gb=None   # Image size (default)
-disk_size_gb=10     # At least 10 GB
-disk_size_gb=100    # At least 100 GB
+disk_size_gb=10     # At least 10 GiB (10,737,418,240 bytes)
+disk_size_gb=100    # At least 100 GiB
 ```
 
 **Notes:**

@@ -1403,14 +1403,14 @@ pub struct ResourceFlags {
     #[arg(long)]
     pub memory: Option<u32>,
 
-    /// Container rootfs disk size (in GB). The COW overlay is sparse —
+    /// Container rootfs disk size (in GiB). The COW overlay is sparse —
     /// actual on-disk usage grows as the workload writes. The virtual
     /// size is `max(this, base image size)`; smaller values are ignored.
     /// Default (unset) sizes the overlay to exactly the base image,
     /// leaving no headroom — set this for workloads that write
     /// significant data (in-box `docker pull`, `apt install`, `npm
     /// install`, build caches, etc.).
-    #[arg(long = "disk-size", value_name = "GB")]
+    #[arg(long = "disk-size", value_name = "GiB")]
     pub disk_size_gb: Option<u64>,
 }
 
@@ -2456,7 +2456,7 @@ mod tests {
 
     #[test]
     fn test_resource_flags_disk_size_plumbed() {
-        // --disk-size <GB> must reach BoxOptions.disk_size_gb verbatim so the
+        // --disk-size <GiB> must reach BoxOptions.disk_size_gb verbatim so the
         // COW overlay in container_rootfs::create_cow_disk picks up
         // max(user_size, base_image_size). A regression that drops this
         // flag would leave agent-workflow tests at base-image size and

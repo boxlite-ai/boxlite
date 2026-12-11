@@ -61,7 +61,7 @@ describe('subscription Box resource limits', () => {
   it.each([
     [17, 32768, 100, /cpu 17.*limit of 16/],
     [16, 33792, 100, /memory 33GB.*limit of 32GB/],
-    [16, 32768, 101, /disk 101GB.*limit of 100GB/],
+    [16, 32768, 101, /disk 101GiB.*limit of 100GiB/],
   ])('rejects subscriber overflow %s/%s/%s before persistence', async (cpu, memory, disk, error) => {
     await expect(service.create(request(cpu, memory, disk), organization, Context.user())).rejects.toThrow(error)
     expect(insert).not.toHaveBeenCalled()
@@ -71,7 +71,7 @@ describe('subscription Box resource limits', () => {
     await service.create(request(), organization, Context.user())
     resolve.mockResolvedValue(baseline)
     insert.mockClear()
-    await expect(service.create(request(2, 4096, 20), organization, Context.user())).rejects.toThrow(/disk 20GB/)
+    await expect(service.create(request(2, 4096, 20), organization, Context.user())).rejects.toThrow(/disk 20GiB/)
     expect(insert).not.toHaveBeenCalled()
   })
 
