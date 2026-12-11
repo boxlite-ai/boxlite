@@ -77,7 +77,7 @@ func (n *Network) OutboundStatus(ctx context.Context) (OutboundStatus, error) {
 
 func (n *Network) readOutboundStatus(ctx context.Context, includeBoot C.uint8_t, result any) error {
 	return n.readOutbound(ctx, result, func(handle *C.CBoxNetworkHandle, value **C.char, failure *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		return C.boxlite_network_outbound_status_v2(handle, includeBoot, value, failure)
+		return C.boxlite_network_outbound_status(handle, includeBoot, value, failure)
 	})
 }
 
@@ -153,7 +153,7 @@ func (n *Network) writeOutboundSnapshot(ctx context.Context, bootID, expected st
 		boot = C.CString(bootID)
 		defer C.free(unsafe.Pointer(boot))
 	}
-	code := C.boxlite_network_replace_outbound_snapshot_v2(n.handle, boot, previous, revision, policy, &applied, &failure)
+	code := C.boxlite_network_replace_outbound_snapshot(n.handle, boot, previous, revision, policy, &applied, &failure)
 	if code != C.Ok {
 		return "", freeError(&failure)
 	}

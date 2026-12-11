@@ -29,7 +29,7 @@ pub unsafe extern "C" fn boxlite_network_outbound_snapshot(
 /// Set include_boot to 1 for boot-bound Runner status or 0 for ordinary status.
 /// On success, release *out_json with boxlite_free_string. On error it is NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_network_outbound_status_v2(
+pub unsafe extern "C" fn boxlite_network_outbound_status(
     network: *mut CBoxNetworkHandle,
     include_boot: u8,
     out_json: *mut *mut c_char,
@@ -59,7 +59,7 @@ pub unsafe extern "C" fn boxlite_network_outbound_status_v2(
 /// Ok with *out_applied=1 means applied; Ok with 0 means the precondition failed.
 /// *out_applied is initialized to 0 before input validation.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_network_replace_outbound_snapshot_v2(
+pub unsafe extern "C" fn boxlite_network_replace_outbound_snapshot(
     network: *mut CBoxNetworkHandle,
     boot_id: *const c_char,
     expected_revision: *const c_char,

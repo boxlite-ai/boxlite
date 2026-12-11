@@ -116,7 +116,7 @@ fn outbound_ffi_reads_owned_snapshot_and_status_json() {
             if suffix.is_empty() {
                 boxlite_network_outbound_snapshot(&mut network, &mut json, &mut error)
             } else {
-                boxlite_network_outbound_status_v2(&mut network, 0, &mut json, &mut error)
+                boxlite_network_outbound_status(&mut network, 0, &mut json, &mut error)
             }
         };
         assert_eq!(code, BoxliteErrorCode::Ok);
@@ -153,7 +153,7 @@ fn outbound_ffi_distinguishes_applied_precondition_failure_and_uncertain_ack() {
         let (_runtime, mut network) = network_at(&peer.url);
         let (mut applied, mut error) = (99, CBoxliteError::default());
         let code = unsafe {
-            boxlite_network_replace_outbound_snapshot_v2(
+            boxlite_network_replace_outbound_snapshot(
                 &mut network,
                 ptr::null(),
                 c"rev-a".as_ptr(),
@@ -201,7 +201,7 @@ fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs()
     ] {
         let (mut applied, mut error) = (99, CBoxliteError::default());
         let code = unsafe {
-            boxlite_network_replace_outbound_snapshot_v2(
+            boxlite_network_replace_outbound_snapshot(
                 &mut network,
                 ptr::null(),
                 expected,
@@ -224,9 +224,7 @@ fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs()
         let mut json = std::ptr::dangling_mut();
         let mut error = CBoxliteError::default();
         assert_eq!(
-            unsafe {
-                boxlite_network_outbound_status_v2(handle, include_boot, &mut json, &mut error)
-            },
+            unsafe { boxlite_network_outbound_status(handle, include_boot, &mut json, &mut error) },
             BoxliteErrorCode::InvalidArgument
         );
         assert!(json.is_null());
@@ -247,7 +245,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
     let mut json = ptr::dangling_mut();
     let mut error = CBoxliteError::default();
     assert_eq!(
-        unsafe { boxlite_network_outbound_status_v2(&mut network, 1, &mut json, &mut error) },
+        unsafe { boxlite_network_outbound_status(&mut network, 1, &mut json, &mut error) },
         BoxliteErrorCode::Unsupported
     );
     assert!(json.is_null());
@@ -255,7 +253,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
 
     let mut error = CBoxliteError::default();
     assert_eq!(
-        unsafe { boxlite_network_outbound_status_v2(&mut network, 1, ptr::null_mut(), &mut error) },
+        unsafe { boxlite_network_outbound_status(&mut network, 1, ptr::null_mut(), &mut error) },
         BoxliteErrorCode::InvalidArgument
     );
     unsafe { crate::error::boxlite_error_free(&mut error) };
@@ -269,7 +267,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
         let mut error = CBoxliteError::default();
         assert_eq!(
             unsafe {
-                boxlite_network_replace_outbound_snapshot_v2(
+                boxlite_network_replace_outbound_snapshot(
                     &mut network,
                     boot.as_ptr(),
                     c"rev-a".as_ptr(),
@@ -288,7 +286,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
     let mut error = CBoxliteError::default();
     assert_eq!(
         unsafe {
-            boxlite_network_replace_outbound_snapshot_v2(
+            boxlite_network_replace_outbound_snapshot(
                 &mut network,
                 c"boot-a".as_ptr(),
                 c"rev-a".as_ptr(),

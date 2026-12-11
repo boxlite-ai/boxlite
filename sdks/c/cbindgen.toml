@@ -25,8 +25,8 @@ include = ["BoxliteDomainTargetType", "CAgentSendMode"]
 exclude = [
     "RunnerSshUsageReader", "boxlite_internal_runner_ssh_watch", "boxlite_internal_runner_ssh_watch_next", "boxlite_internal_runner_ssh_watch_free", "boxlite_internal_runner_ssh_take_usage", "CBoxSshUsageCb", "boxlite_go_drain_subscription", "sockaddr_storage", "boxlite_test_agents_new", "boxlite_test_agents_wait_pending", "boxlite_test_agents_wait_queue", "boxlite_test_agents_free_counts", "boxlite_test_agents_event_frees", "boxlite_test_agents_barrier", "boxlite_test_agents_install",
     "boxlite_network_outbound_snapshot",
-    "boxlite_network_outbound_status_v2",
-    "boxlite_network_replace_outbound_snapshot_v2",
+    "boxlite_network_outbound_status",
+    "boxlite_network_replace_outbound_snapshot",
 ]
 
 [export.rename]

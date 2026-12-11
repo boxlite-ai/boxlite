@@ -269,7 +269,7 @@ They cover exact request metadata, matching and rejected acknowledgements, old p
 
 Go and Runner share three private native functions for snapshot, status, and replacement.
 The C SDK checks their declarations against the Rust signatures and omits them from the public `boxlite.h`.
-Status and replacement use versioned linker names, so Go and Runner must use a matching native archive.
+Build the Go SDK and Runner against the native archive from the same revision.
 
 ```mermaid
 flowchart LR

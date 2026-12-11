@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 const OUTBOUND_FUNCTIONS: [&str; 3] = [
     "boxlite_network_outbound_snapshot",
-    "boxlite_network_outbound_status_v2",
-    "boxlite_network_replace_outbound_snapshot_v2",
+    "boxlite_network_outbound_status",
+    "boxlite_network_replace_outbound_snapshot",
 ];
 
 fn main() {
