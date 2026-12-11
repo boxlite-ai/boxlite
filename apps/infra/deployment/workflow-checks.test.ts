@@ -404,7 +404,7 @@ function checkCoverageJob(suite: string, command: string, report: string) {
     expression.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), context, { timeout: 1000 })
   for (const event of ['pull_request', 'push', 'merge_group', 'schedule', 'workflow_dispatch']) {
     for (const selected of ['true', 'false']) {
-      const github = { event_name: event, event: { pull_request: { draft: true } } }
+      const github = { event_name: event, event: { pull_request: { draft: false } } }
       const output = String(evaluate(jobs.changes.outputs[suite], { github, steps: { filter: { outputs: { [suite]: selected } } } }))
       assert.equal(evaluate(job.if, { github, needs: { changes: { outputs: { [suite]: output } } } }),
         selected === 'true' || event === 'schedule' || event === 'workflow_dispatch')
@@ -434,7 +434,7 @@ for (const [suite, command, report] of [
   ['plugins', 'make plugin:boxlite:coverage', 'target/coverage/plugins/coverage.xml'],
   ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info,target/coverage/infra/runner.lcov'],
 ]) {
-  test(`${suite} coverage runs on drafts and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
+  test(`${suite} coverage runs when selected and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
 }
 
 function selectsEmptyCoverage(outputs: Record<string, string>, result = 'success', event = 'pull_request') {
@@ -443,7 +443,7 @@ function selectsEmptyCoverage(outputs: Record<string, string>, result = 'success
   // This guard uses the common boolean/equality subset of Actions expressions.
   return runInNewContext(job.if.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), {
     github: { event_name: event },
-    needs: { changes: { result, outputs } },
+    needs: { changes: { result, outputs: { 'run-ci': 'true', ...outputs } } },
   }, { timeout: 1000 })
 }
 
@@ -465,8 +465,9 @@ test('documentation-only PRs and merge groups request a validated empty upload',
   assert.equal(upload.with.fail_ci_if_error, true)
 })
 
-test('empty upload cannot replace a selected suite or failed change detection', () => {
+test('empty upload requires successful change detection and no selected coverage suite', () => {
   const outputs = Object.fromEntries(coverageSuites.map((suite) => [suite, 'false']))
+  assert.equal(selectsEmptyCoverage({ ...outputs, 'run-ci': 'false' }, 'success', 'merge_group'), false)
   for (const suite of coverageSuites) {
     for (const value of ['true', '', 'unknown']) {
       assert.equal(selectsEmptyCoverage({ ...outputs, [suite]: value }), false, `${suite}=${value}`)
@@ -724,7 +725,7 @@ function workflowConfig(fullMatrix: string) {
 test('only ordinary queue entries remove macOS rows from the SDK matrices', t => {
   const changes = coverageWorkflow.jobs.changes
   const selection = changes.steps.find((step: any) => step.id === 'native')
-  assert.equal(selection.env.IS_RELEASE, '${{ steps.release.outputs.is-release }}')
+  assert.equal(selection.env.IS_RELEASE, '${{ steps.queue.outputs.is-release }}')
   const dir = mkdtempSync(join(tmpdir(), 'test-platforms-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   for (const [name, release, full] of [
