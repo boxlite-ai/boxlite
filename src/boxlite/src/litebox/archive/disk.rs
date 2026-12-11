@@ -33,16 +33,48 @@ pub(crate) fn archive_version_for_options(options: &BoxOptions) -> u32 {
 }
 
 /// Disk-only archive manifest stored as `manifest.json` inside `.boxlite` archives (v1–v7).
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ArchiveManifest {
     pub version: u32,
     pub box_name: Option<String>,
     pub image: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub box_options: Option<BoxOptions>,
     pub guest_disk_checksum: String,
     pub container_disk_checksum: String,
     pub exported_at: String,
+}
+
+#[derive(Serialize)]
+struct ArchiveManifestWireRef<'a> {
+    version: u32,
+    box_name: &'a Option<String>,
+    image: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    box_options: &'a Option<BoxOptions>,
+    guest_disk_checksum: &'a str,
+    container_disk_checksum: &'a str,
+    exported_at: &'a str,
+}
+
+impl Serialize for ArchiveManifest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !(1..=MAX_SUPPORTED_VERSION).contains(&self.version) {
+            return Err(serde::ser::Error::custom(format!(
+                "Unsupported disk archive version {} (supported: 1..={MAX_SUPPORTED_VERSION})",
+                self.version
+            )));
+        }
+        ArchiveManifestWireRef {
+            version: self.version,
+            box_name: &self.box_name,
+            image: &self.image,
+            box_options: &self.box_options,
+            guest_disk_checksum: &self.guest_disk_checksum,
+            container_disk_checksum: &self.container_disk_checksum,
+            exported_at: &self.exported_at,
+        }
+        .serialize(serializer)
+    }
 }
 
 fn deserialize_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<()>, D::Error> {

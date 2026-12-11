@@ -664,10 +664,17 @@ mod tests {
                 cpus: Some(if version == 6 { 1.5 } else { 2.0 }),
                 ..Default::default()
             });
-            manifest.version = version;
+            let manifest_bytes = if version <= MAX_SUPPORTED_VERSION {
+                manifest.version = version;
+                serde_json::to_vec(&manifest).unwrap()
+            } else {
+                let mut value = serde_json::to_value(&manifest).unwrap();
+                value["version"] = serde_json::json!(version);
+                serde_json::to_vec(&value).unwrap()
+            };
             build_zstd_tar_archive(
                 &archive_path,
-                &serde_json::to_vec(&manifest).unwrap(),
+                &manifest_bytes,
                 &[(container_path.as_path(), "disk.qcow2")],
                 1,
             )
