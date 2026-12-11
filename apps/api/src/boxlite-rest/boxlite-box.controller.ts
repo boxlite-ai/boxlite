@@ -630,6 +630,9 @@ export class BoxliteBoxController {
     // assert would. Pure check on the loaded entity, no IO.
     this.boxService.assertCommerciallyAdmitted(box)
     billingAdmission.assertAllowed(box.organizationId)
+    // The answer waits on the Box state subscription: refuse before the Box
+    // changes when the dependency behind that wait is unavailable.
+    await this.boxStateWaiter.assertSubscribed()
     if (this.isStartAlreadyInProgress(box)) {
       const dto = await this.boxStateWaiter.waitForStarted(
         box.id,

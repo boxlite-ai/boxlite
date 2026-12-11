@@ -214,6 +214,8 @@ This invalidation follows [Go's documented external C-library cache limitation](
 
 A fault case puts host services into a fault configuration for the duration of one case. `python3 apps/e2e/local.py restart --service api --set NAME=VALUE` restarts the named services with that environment change and records it in `target/e2e/fault.json`; restarting the same services without `--set` returns them to their launch configuration. The suite passes the descriptor of the launcher's lock in `BOXLITE_E2E_LOCK_FD`, so a restart requested from inside a running suite shares that lock instead of failing on it. When the next `make test:e2e` finds the record, an interrupted case left services faulted: it restarts them with the launch configuration and does not rebuild.
 
+A fault that edits rows the API also caches must clear that copy. A `runner` row sits in a process-local cache for a few seconds, so the fault waits for it to expire. Changing an `organization` row restarts the API through the launcher, because it keeps one in the process for a minute.
+
 Startup failure or interruption stops newly started host services and box processes, preserves pre-existing guest process identities, removes newly created dependency containers, and preserves existing dependency containers, volumes and logs. Build failures occur before stopping existing services. A restart intentionally replaces the old host processes; failed replacements are stopped rather than left half-running. Failed startup retains ownership so recovery or teardown uses the same checkout/state.
 
 Each dependency-readiness subprocess shares its check's remaining deadline, so

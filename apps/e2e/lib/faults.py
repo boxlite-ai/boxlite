@@ -50,6 +50,9 @@ _LOOKUPS = {
     "organization": ("typeorm:organization*", "organization:*", "organization-access:*"),
     "api-key": ("api-key:validation:*",),
 }
+# A Runner row also sits in a process-local cache of the API for a few seconds, which no store
+# command can drop: a fault on that table is read only once the entry has expired.
+_RUNNER_LOCAL_CACHE_SECONDS = 3.5
 # Set by every fault; the case support reads it to check the stack afterwards.
 used = False
 
@@ -136,13 +139,18 @@ def primary_key(table: str) -> list[str]:
 
 
 def drop_lookups(table: str) -> None:
-    """Forget what the API cached about the rows of ``table``."""
+    """Forget what the API cached about the rows of ``table``.
+
+    For ``runner`` this also waits for the API's process-local copy to expire.
+    """
     client = ["redis-cli", "-h", os.environ["REDIS_HOST"], "-p", os.environ["REDIS_PORT"]]
     for pattern in _LOOKUPS.get(table, ()):
         keys = subprocess.run([*client, "--scan", "--pattern", pattern],
                               capture_output=True, text=True, timeout=30, check=True).stdout.split()
         if keys:
             subprocess.run([*client, "unlink", *keys], capture_output=True, text=True, timeout=30, check=True)
+    if table == "runner":
+        time.sleep(_RUNNER_LOCAL_CACHE_SECONDS)
 
 
 def redis(*args: str) -> str:
@@ -181,6 +189,9 @@ def rows_changed(table: str, where: str, **columns):
     primary key and cast back to their column types, so a row the application
     updates meanwhile, such as a Runner heartbeat, is still found and a value
     of any type comes back as it was. Identifiers are code.
+
+    A change on ``organization`` restarts the API, which keeps one in its
+    process for a minute.
     """
     mark_used()
     assert _IDENTIFIER.match(table) and columns, (table, columns)
@@ -200,6 +211,8 @@ def rows_changed(table: str, where: str, **columns):
     def write(assignments: str, condition: str) -> None:
         psql(f"update {table} set {assignments} where {condition}")
         drop_lookups(table)
+        if table == "organization":
+            _restart({"api": {}})
 
     try:
         write(", ".join(f'"{name}" = {_literal(value)}' for name, value in columns.items()), where)
@@ -585,6 +598,23 @@ def shim_frozen(box_id: str):
         for pid in shims:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGCONT)
+
+
+@contextlib.contextmanager
+def runner_frozen():
+    """SIGSTOP the Runner until the block ends: it stays registered and sends no heartbeat.
+
+    A heartbeat reports the Runner's own address, so a fault on its row would be undone within
+    one heartbeat interval, before the API's process-local copy of the row has expired.
+    """
+    mark_used()
+    pid = json.loads((STATE / "pids.json").read_text())["runner"]["pid"]
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGCONT)
 
 
 def shim_killed(box_id: str) -> None:

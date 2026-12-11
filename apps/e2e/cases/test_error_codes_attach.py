@@ -209,7 +209,7 @@ def test_error_code_R097_box_without_a_runner_is_unavailable():
 def test_error_code_R098_runner_record_of_the_box_is_gone():
     require_local_stack()
     box_id = running_box()
-    with faults.rows_removed("runner", f"id = '{runner_of(box_id)}'"):
+    with faults.runner_frozen(), faults.rows_removed("runner", f"id = '{runner_of(box_id)}'"):
         refused(attach(box_id, str(uuid.uuid4())), 500, "internal")
 
 
@@ -262,13 +262,15 @@ def test_error_code_R108_upgrade_the_api_cannot_take(headers):
 def test_error_code_R109_runner_that_cannot_be_reached_is_unavailable():
     require_local_stack()
     box_id = running_box()
-    with faults.rows_changed("runner", f"id = '{runner_of(box_id)}'", apiUrl="http://127.0.0.1:9"):
+    with faults.runner_frozen(), faults.rows_changed("runner", f"id = '{runner_of(box_id)}'",
+                                                    apiUrl="http://127.0.0.1:9"):
         refused(attach(box_id, str(uuid.uuid4())), 502, "upstream_unavailable")
 
 
 def test_error_code_R110_runner_without_an_address_is_internal():
     require_local_stack()
     box_id = running_box()
-    with faults.rows_changed("runner", f"id = '{runner_of(box_id)}'", apiUrl="", proxyUrl=""):
+    with faults.runner_frozen(), faults.rows_changed("runner", f"id = '{runner_of(box_id)}'",
+                                                    apiUrl="", proxyUrl=""):
         refused(attach(box_id, str(uuid.uuid4())), 500, "internal")
 

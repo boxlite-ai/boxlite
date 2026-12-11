@@ -39,7 +39,7 @@ function makeController(speculativeAdmission?: any) {
     // behavior of its own and the 409 below is the gate's actual contract.
     assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
   }
-  const boxStateWaiter = { waitForStarted: jest.fn() }
+  const boxStateWaiter = { assertSubscribed: jest.fn().mockResolvedValue(undefined), waitForStarted: jest.fn() }
   const commerceBoxLimitService = { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(3) }
   const controller = new BoxliteBoxController(
     boxService as never,

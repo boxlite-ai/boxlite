@@ -32,10 +32,11 @@ function makeController() {
     toBoxDto: jest.fn().mockResolvedValue(startedBox),
     assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
   }
+  const waiter = { assertSubscribed: jest.fn().mockResolvedValue(undefined) }
   const commerceBoxLimitService = { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(3) }
   const controller = new BoxliteBoxController(
     boxService as never,
-    {} as never,
+    waiter as never,
     commerceBoxLimitService as never,
     {} as never,
     {} as never,
@@ -51,7 +52,10 @@ describe('BoxliteBoxController business event actor', () => {
     const observed: Readonly<Record<string, string>>[] = []
     const dispose = subscribeBusinessEvents((event) => observed.push(event))
     const recovery = { createBox: jest.fn().mockResolvedValue(startedBox) }
-    const waiter = { waitForStarted: jest.fn().mockResolvedValue(startedBox) }
+    const waiter = {
+      assertSubscribed: jest.fn().mockResolvedValue(undefined),
+      waitForStarted: jest.fn().mockResolvedValue(startedBox),
+    }
     if (waitFails) waiter.waitForStarted.mockRejectedValue(new Error('wait failed'))
     const controller = new BoxliteBoxController(
       {} as never,

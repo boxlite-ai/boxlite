@@ -18,6 +18,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 
 function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => Promise<any>) {
   const subscriber = new EventEmitter() as any
+  subscriber.status = 'ready'
   subscriber.subscribe = jest.fn().mockResolvedValue(1)
   subscriber.quit = jest.fn().mockResolvedValue(undefined)
   const redis = { duplicate: jest.fn(() => subscriber) } as any
@@ -30,7 +31,7 @@ function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => P
         jobRepository: { findOne: async () => ({ status: 'FAILED' }) },
       }).readinessError(box, message),
   } as any
-  return { waiter: new BoxStateWaiterService(boxService, redis), subscriber, boxService }
+  return { waiter: new BoxStateWaiterService(boxService, redis), subscriber, boxService, redis }
 }
 
 describe('BoxStateWaiterService', () => {
@@ -364,6 +365,23 @@ describe('BoxStateWaiterService', () => {
     })
   })
 
+  it.each(['fresh', 'timeout'])('[R014] ends an admitted wait with the loss its %s read finds', async (read) => {
+    jest.useFakeTimers()
+    try {
+      const { waiter, boxService } = makeWaiter(BoxState.STARTING)
+      boxService.findOneByIdOrName
+        .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STARTING })
+        .mockRejectedValue(new NotFoundException('Box not found'))
+      const admitted = { id: 'box-1', state: BoxState.STARTING, admitted: true } as const
+      const seconds = read === 'fresh' ? 30 : 1
+      const pending = waiter.waitForStarted('box-1', 'org-1', seconds, undefined, admitted).catch((error) => error)
+      await jest.advanceTimersByTimeAsync(read === 'fresh' ? 2000 : 1000)
+      expect(await pending).toMatchObject({ status: 500, response: { code: 'internal', boxId: 'box-1' } })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('[R017] reports an outage when Redis rejects the state subscription', async () => {
     const { waiter, subscriber } = makeWaiter()
     subscriber.subscribe.mockRejectedValue(Object.assign(new Error('Redis unavailable'), { code: 'ECONNREFUSED' }))
@@ -373,6 +391,20 @@ describe('BoxStateWaiterService', () => {
       response: { code: 'upstream_unavailable' },
       retryAfterSeconds: expect.any(Number),
     })
+  })
+
+  it('[R017] refuses on a subscription whose client lost its connection', async () => {
+    const { waiter, subscriber, redis } = makeWaiter()
+    await waiter.assertSubscribed()
+
+    subscriber.status = 'reconnecting'
+    subscriber.subscribe.mockRejectedValue(Object.assign(new Error('Redis unavailable'), { code: 'ECONNREFUSED' }))
+
+    await expect(waiter.assertSubscribed()).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+    })
+    expect(redis.duplicate).toHaveBeenCalledTimes(1)
   })
 
   it('[R038] reports a state conflict discovered on the final read', async () => {

@@ -51,10 +51,16 @@ const FRESH_STATE_READ_FALLBACK_DELAY_MS = 2_000
 // already found hanging, so it must never outlive the timeout it explains.
 const TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS = 2_000
 
-// What ends a wait before its target: the Box's recorded failure, or a state it
-// cannot reach the target from. A failed read is neither.
+// What ends a wait before its target: the Box's recorded failure, a state it
+// cannot reach the target from, or an admitted Box the platform has lost. A
+// failed read is neither.
 function isWaitRefusal(error: unknown): boolean {
-  return error instanceof BoxReadinessError || error instanceof NotFoundException || error instanceof ConflictException
+  return (
+    error instanceof BoxReadinessError ||
+    error instanceof NotFoundException ||
+    error instanceof ConflictException ||
+    error instanceof InternalServerErrorException
+  )
 }
 
 @Injectable()
@@ -73,19 +79,34 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     if (this.redisSubscriber) await this.redisSubscriber.quit()
   }
 
+  /**
+   * Refuses with the dependency's own error while the Box state subscription
+   * is unavailable. A request calls it before it changes a Box, because the
+   * wait for the result would otherwise sleep on a dead subscription until
+   * its timeout.
+   */
+  assertSubscribed(): Promise<void> {
+    return this.ensureSubscribed()
+  }
+
   @WithInstrumentation('box.state_subscription')
   private ensureSubscribed(): Promise<void> {
-    if (this.subscription) return this.subscription
-    this.redisSubscriber = this.redis.duplicate()
-    this.redisSubscriber.on('message', (channel, message) => {
-      if (channel !== BOX_EVENT_CHANNEL) return
-      try {
-        const event = JSON.parse(message) as BoxStateUpdatedEvent
-        for (const callback of this.callbacks.get(event.box.id) ?? []) callback(event)
-      } catch (error) {
-        this.logger.error('Failed to parse box state updated event:', error)
-      }
-    })
+    // The subscription outlives its connection: ioredis reconnects and
+    // subscribes again on its own, so an existing subscription is only reused
+    // while its client is connected.
+    if (this.subscription && this.redisSubscriber?.status === 'ready') return this.subscription
+    if (!this.redisSubscriber) {
+      this.redisSubscriber = this.redis.duplicate()
+      this.redisSubscriber.on('message', (channel, message) => {
+        if (channel !== BOX_EVENT_CHANNEL) return
+        try {
+          const event = JSON.parse(message) as BoxStateUpdatedEvent
+          for (const callback of this.callbacks.get(event.box.id) ?? []) callback(event)
+        } catch (error) {
+          this.logger.error('Failed to parse box state updated event:', error)
+        }
+      })
+    }
     this.subscription = this.redisSubscriber
       .subscribe(BOX_EVENT_CHANNEL)
       .then(() => undefined)
@@ -125,7 +146,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     signal?: AbortSignal,
   ): Promise<BoxDto> {
     if (signal?.aborted) throw this.abortError()
-    // `fresh` skips the cache, as the post-subscribe reads do.
+    // Only a fresh read skips the cache; the others may serve it.
     const admitted = initialBox?.admitted ? true : undefined
     const lookup = (fresh = false) => {
       const read = fresh

@@ -60,8 +60,8 @@ Other codes keep one meaning everywhere:
 - `unauthenticated` (401) and `permission_denied` (403) are about credentials.
   `not_found` (404) is also the answer for a resource the caller may not see.
 - `invalid_state` (409) also covers a change still in progress, an unsupported
-  state, or an active attach on the same session. `already_exists` (409) is a
-  name or key that is taken.
+  state, a Box that has not cleared admission, or an active attach on the same
+  session. `already_exists` (409) is a name or key that is taken.
 - `timeout` (504), `upstream_unavailable` (502 or 503), `database_error` (503)
   and `engine_unavailable` (503) mean a dependency of the platform did not
   answer in time, answered invalidly or is down.
