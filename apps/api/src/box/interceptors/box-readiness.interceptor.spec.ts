@@ -139,6 +139,23 @@ describe('Cloud readiness metrics at actual REST routes', () => {
     },
   )
 
+  it('carries the requested box dimensions on both create observations', async () => {
+    await post('/api/v1/boxes', { cpus: 4, memory_mib: 2048, disk_size_gb: 20 })
+    expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'success'])
+    const expected = { 'box.cpus': '4', 'box.memory_mib': '2048', 'box.disk_size_gb': '20' }
+    for (const event of observed) {
+      expect(event).toMatchObject(expected)
+    }
+  })
+
+  it('keeps refused creates honest about requested dimensions while dropping non-numeric values', async () => {
+    const response = await post('/api/v1/boxes', { cpus: 'four', memory_mib: 2048, unexpected: 'private-value' })
+    expect(response.status).toBe(400)
+    expect(observed[1]).toMatchObject({ 'operation.result': 'user_error', 'box.memory_mib': '2048' })
+    expect(observed[1]).not.toHaveProperty('box.cpus')
+    expect(JSON.stringify(observed)).not.toContain('private-value')
+  })
+
   it('includes a checkpoint readiness failure in service failures while returning the admitted Box ID', async () => {
     waiter.waitForStarted.mockRejectedValue(new BoxReadinessError('restore failed'))
     const response = await post('/api/v1/boxes', { checkpoint_id: 'checkpoint-1' })

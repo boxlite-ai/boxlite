@@ -17,6 +17,7 @@ import { Request } from 'express'
 import { defer, finalize, Observable, tap } from 'rxjs'
 import { AUDIT_TARGET_ID } from '../../audit/decorators/audit.decorator'
 import { requestContext } from '../../common/decorators/user-context.decorator'
+import { BusinessEventBoxSpec } from '../../common/utils/business-event.util'
 import { OrganizationAuthContext } from '../../common/interfaces/auth-context.interface'
 import { beginBoxOperation } from '../utils/box-operation.util'
 import { requestTiming } from '../../common/utils/request-timing.util'
@@ -24,6 +25,19 @@ import { requestTiming } from '../../common/utils/request-timing.util'
 export const ON_BOX_STARTED = Symbol('on_box_started')
 
 const READINESS_OPERATION = Symbol('readiness_operation')
+
+// Interceptors run before the validation pipe, so the body is the raw request
+// JSON. Finite numbers pass through unchanged; anything else, including a
+// missing field, yields no spec attribute.
+function requestedBoxSpec(body: unknown): BusinessEventBoxSpec | undefined {
+  if (typeof body !== 'object' || body === null) return undefined
+  const { cpus, memory_mib, disk_size_gb } = body as Record<string, unknown>
+  const spec: BusinessEventBoxSpec = {}
+  if (typeof cpus === 'number' && Number.isFinite(cpus)) spec.cpus = cpus
+  if (typeof memory_mib === 'number' && Number.isFinite(memory_mib)) spec.memoryMib = memory_mib
+  if (typeof disk_size_gb === 'number' && Number.isFinite(disk_size_gb)) spec.diskGb = disk_size_gb
+  return Object.keys(spec).length > 0 ? spec : undefined
+}
 
 @Injectable()
 export class BoxReadinessInterceptor implements NestInterceptor {
@@ -45,6 +59,7 @@ export class BoxReadinessInterceptor implements NestInterceptor {
       organizationId: request.user.organizationId,
       ctx: requestContext(request),
       scope: 'rest_api',
+      boxSpec: requestedBoxSpec(request.body),
       timing: requestTiming(request),
     })
     let confirmedAt: number | undefined

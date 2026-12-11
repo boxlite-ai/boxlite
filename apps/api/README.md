@@ -1334,9 +1334,16 @@ WebSocket timing starts at upgrade dispatch. A successful duration ends when the
 | `operation.duration_ms`  | Nonnegative monotonic elapsed milliseconds, serialized as a string |
 | `operation.result`       | `success`, `service_error`, `timeout`, `user_error` or `cancelled` |
 | `box.id`                 | Resolved resource ID when known; raw request names excluded        |
+| `box.cpus`               | Caller-requested CPU count when the create request named one       |
+| `box.memory_mib`         | Caller-requested memory in MiB when the create request named it    |
+| `box.disk_size_gb`       | Caller-requested disk size in GiB when the create request named it |
 
 For this event family, `correlation.id` identifies the operation; use `box.id` for the resource.
 Requested and terminal occurrences have different `event.id` values. A terminal observation is recorded once per invocation.
+
+Create attempts carry the requested dimensions when the request named them. They are read from the raw body before
+validation, so a refused request keeps the size the caller asked for, and omitted fields stay absent.
+Start and resume attempts carry none.
 
 Runtime transition failures count as `service_error` while preserving their existing HTTP 400 response. This includes a Box created from a checkpoint that fails to start; its response includes the admitted Box ID.
 HTTP 408/504 count as `timeout`; other 4xx responses count as `user_error`.
