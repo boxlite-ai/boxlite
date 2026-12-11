@@ -160,7 +160,6 @@ pub(crate) fn build_zstd_tar_archive(
 }
 
 /// Build a zstd-compressed tar archive carrying a full memory/device checkpoint (v8).
-#[allow(dead_code, reason = "used by checkpoint export PR and tests")]
 pub(crate) fn build_zstd_tar_archive_with_memory(
     output_path: &Path,
     manifest_path: &Path,
