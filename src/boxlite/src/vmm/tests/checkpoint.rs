@@ -174,3 +174,140 @@ fn instance_spec_checkpoint_restore_defaults_to_none_on_deserialize() {
     let decoded: InstanceSpec = serde_json::from_value(value).unwrap();
     assert_eq!(decoded.checkpoint_restore, None);
 }
+
+#[cfg(unix)]
+#[test]
+fn ensure_within_tmp_accepts_subpaths_and_rejects_escapes() {
+    use crate::vmm::vmm_socket::ControlError;
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tmp_dir = dir.path().join("tmp");
+    let ckpt_dir = tmp_dir.join("ckpt-1");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+    let valid = ckpt_dir.join("vmstate.krun");
+    assert!(ensure_within_tmp(&valid, &tmp_dir).is_ok());
+
+    // Relative path rejected.
+    assert!(matches!(
+        ensure_within_tmp(Path::new("vmstate.krun"), &tmp_dir),
+        Err(ControlError::InvalidInput(_))
+    ));
+
+    // Escape outside tmp_dir rejected.
+    let outside = dir.path().join("outside.krun");
+    assert!(matches!(
+        ensure_within_tmp(&outside, &tmp_dir),
+        Err(ControlError::InvalidInput(_))
+    ));
+
+    // Parent traversal rejected.
+    let traversal = ckpt_dir.join("../../escape.krun");
+    assert!(matches!(
+        ensure_within_tmp(&traversal, &tmp_dir),
+        Err(ControlError::InvalidInput(_))
+    ));
+
+    // Symlink target inside tmp_dir rejected.
+    let link = ckpt_dir.join("sym.krun");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    assert!(matches!(
+        ensure_within_tmp(&link, &tmp_dir),
+        Err(ControlError::InvalidInput(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn finalize_capture_checkpoint_propagates_and_escalates_shim_shutdown() {
+    use crate::vmm::vmm_socket::ControlError;
+
+    // 1. Save returning ShimShutdown skips resume and returns ShimShutdown.
+    let mut resumed = false;
+    let res = finalize_capture_checkpoint(
+        Err(ControlError::ShimShutdown(
+            "krun_save_checkpoint failed: shut down".into(),
+        )),
+        || {
+            resumed = true;
+            Ok(())
+        },
+        None,
+    );
+    assert!(!resumed);
+    assert!(matches!(res, Err(ControlError::ShimShutdown(_))));
+
+    // 2. Normal-path resume returning ShimShutdown returns ShimShutdown.
+    let res = finalize_capture_checkpoint(
+        Ok(128),
+        || {
+            Err(ControlError::ShimShutdown(
+                "krun_resume failed: shut down".into(),
+            ))
+        },
+        None,
+    );
+    assert!(matches!(res, Err(ControlError::ShimShutdown(_))));
+
+    // 3. Rollback-path resume returning ShimShutdown escalates over capture Failed.
+    let res = finalize_capture_checkpoint(
+        Err(ControlError::Failed("disk flatten failed".into())),
+        || {
+            Err(ControlError::ShimShutdown(
+                "krun_resume failed: shut down".into(),
+            ))
+        },
+        None,
+    );
+    assert!(matches!(res, Err(ControlError::ShimShutdown(_))));
+
+    // 4. Rollback-path resume returning non-ShimShutdown preserves original capture error.
+    let res = finalize_capture_checkpoint(
+        Err(ControlError::Failed("disk flatten failed".into())),
+        || Err(ControlError::Failed("krun_resume failed: EIO".into())),
+        None,
+    );
+    assert!(matches!(
+        res,
+        Err(ControlError::Failed(msg)) if msg == "disk flatten failed"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_paused_capture_resumes_on_panic_unwind() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("disk.qcow2");
+    crate::disk::qcow2::write_test_qcow2(&disk, None);
+    let vmstate = dir.path().join("vmstate.krun");
+    let dst = dir.path().join("dst.qcow2");
+    let resumed = Arc::new(AtomicBool::new(false));
+    let resumed_flag = Arc::clone(&resumed);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = run_paused_capture(
+            dir.path(),
+            Some(&disk),
+            None,
+            &vmstate,
+            &dst,
+            || Ok(()),
+            |_| panic!("simulated panic during save_state"),
+            move || {
+                resumed_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+    }));
+    assert!(result.is_err());
+    assert!(
+        resumed.load(Ordering::SeqCst),
+        "panic unwind must trigger ResumeOnDrop"
+    );
+}
