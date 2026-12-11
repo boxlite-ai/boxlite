@@ -157,6 +157,17 @@ staged. On runtime startup recovery, a live shim adopts and clears
 an aborted or exited restore clears `pending_memory_restore` and removes
 `checkpoint/`.
 
+Full checkpoint export rejects boxes configured with `secrets` before capture.
+Under disk and lifecycle `OwnedLockGuard` admission, capture reads persisted
+`outbound_state` to reject pending outbound network revisions, then runs
+`CaptureCheckpoint` over `vmm.sock` and `guest_session.reset()` inside a
+detached task owning both locks and `export-ckpt-*` staging so caller
+cancellation cannot release locks or delete staging while the shim is paused.
+Once the VM resumes, finalization computes `container_disk_checksum`,
+`vmstate_checksum`, and `guest_rootfs_checksum` in parallel (`std::thread::scope`)
+and writes the v8 archive with `outbound_disabled` derived from the captured
+outbound policy.
+
 `vmstate_checksum` uses a 64 KiB block-aligned canonical sparse digest
 (`sparse-sha256:<hex>`): it hashes the domain prefix
 `boxlite-sparse-sha256-v1\0`, the little-endian `u64` logical file length, and
