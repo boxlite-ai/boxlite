@@ -182,10 +182,12 @@ Other hosts run the process test when they can initialize a native runtime.
 Changing only `sdks/python/pyproject.toml` selects the infrastructure checks
 for Linux wheel packaging on ready PRs.
 
-Draft PRs skip every Test job, including planning and coverage uploads. The skipped
-summary has the name `Test (deferred until Ready)`, so the required `Test (conclusion)`
-waits for the ready run. Lint and Format (including Go formatting), CodeQL, and
-managed Code Quality still run their own checks on drafts.
+Draft PRs skip every Test job, including planning and coverage uploads. GitHub
+can display the skipped conclusion's raw name expression in Checks. The ready
+run reports the required `Test (conclusion)` under its exact name.
+
+Lint and Format (including Go formatting), CodeQL, and managed Code Quality
+still run their own checks on drafts.
 
 API client drift and plugin package validation defer PR jobs until Ready and
 run when the changes match their respective path filters.

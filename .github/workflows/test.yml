@@ -1387,7 +1387,8 @@ jobs:
   # Report queue cancellations and require successful macOS tests for release entries.
   # NOTE: keep `needs` in sync with the jobs above when adding/removing jobs.
   test-conclusion:
-    # GitHub treats a skipped job as passing. Use a different check name on drafts.
+    # GitHub may display the raw expression when skipping this job.
+    # The required check name is published only when tests are eligible to run.
     name: >-
       ${{ github.event_name == 'pull_request' && github.event.pull_request.draft &&
           'Test (deferred until Ready)' || 'Test (conclusion)' }}

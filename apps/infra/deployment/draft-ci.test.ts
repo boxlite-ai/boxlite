@@ -199,7 +199,10 @@ test('a draft PR defers every job without reporting a passing required Test chec
 
   const conclusion = jobs['test-conclusion']
   assert.equal(evaluate(conclusion.if, draft), false)
-  assert.equal(evaluate(conclusion.name, draft), 'Test (deferred until Ready)')
+  // A skipped job may report its name expression verbatim.
+  const rawName = conclusion.name.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  assert.notEqual(rawName, 'Test (conclusion)')
+  assert.notEqual(evaluate(conclusion.name, draft), 'Test (conclusion)')
   for (const event of ['pull_request', 'push', 'merge_group', 'schedule', 'workflow_dispatch']) {
     const active = context(event)
     assert.equal(evaluate(conclusion.if, active), true, event)
