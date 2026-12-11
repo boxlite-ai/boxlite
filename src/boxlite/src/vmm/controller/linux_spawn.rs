@@ -357,6 +357,9 @@ mod arch {
                 Some(unsafe { OwnedFd::from_raw_fd(r as i32) })
             }
         });
+        if plan.cgroup_dir.is_some() && cg_fd.is_none() {
+            return Ok(NoForkOutcome::FallbackToCommand);
+        }
 
         let mut stack = Vec::<u128>::with_capacity(4096);
         let (all, mut old) = (!0u64, 0u64);
@@ -386,7 +389,7 @@ mod arch {
         } else {
             0
         };
-        let mut args = CloneArgs {
+        let args = CloneArgs {
             flags: CLONE_VM | CLONE_VFORK | cg_flag,
             exit_signal: SIGCHLD as u64,
             stack: stack.as_mut_ptr() as u64,
@@ -394,29 +397,17 @@ mod arch {
             cgroup: cg_fd.as_ref().map_or(0, |f| f.as_raw_fd() as u64),
             ..Default::default()
         };
-        let mut cgroup_retry_errno = None;
-        let mut ret = unsafe { clone3_trampoline(&args, child_entry, &ctx) };
+        let ret = unsafe { clone3_trampoline(&args, child_entry, &ctx) };
         if ret < 0 && cg_fd.is_some() {
             let e = (-ret) as i32;
             if matches!(
                 e,
                 EBADF | EACCES | EROFS | ENODEV | EOPNOTSUPP | ENOENT | EINVAL | EPERM
             ) {
-                args.flags = CLONE_VM | CLONE_VFORK;
-                args.cgroup = 0;
-                ret = unsafe { clone3_trampoline(&args, child_entry, &ctx) };
-                if ret >= 0 {
-                    cgroup_retry_errno = Some(e);
-                }
+                return Ok(NoForkOutcome::FallbackToCommand);
             }
         }
         drop((sigmask, stdin_r, devnull, stderr_src, tmp_fds, cg_fd, stack));
-        if let Some(e) = cgroup_retry_errno {
-            tracing::warn!(
-                errno = e,
-                "clone3(CLONE_INTO_CGROUP) failed; retried without cgroup"
-            );
-        }
         if ret < 0 {
             let e = (-ret) as i32;
             return if matches!(e, ENOSYS | EPERM | EINVAL | E2BIG) {

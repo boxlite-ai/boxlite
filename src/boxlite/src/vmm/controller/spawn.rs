@@ -6,6 +6,8 @@ use std::{
 };
 
 use crate::jailer::{Jail, JailerBuilder, PathAccess, StagedShim};
+#[cfg(target_os = "linux")]
+use crate::runtime::id::BoxID;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{BoxOptions, NetworkSpec};
 use crate::util::HostDiagnostic;
@@ -266,30 +268,6 @@ impl<'a> ShimSpawner<'a> {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn apply_cpu_quota(&self) -> BoxliteResult<()> {
-        let Some(limit) = self.options.cpu_count()?.filter(|cpu| cpu.is_fractional()) else {
-            return Ok(());
-        };
-        let security = &self.options.advanced.security;
-        if !security.jailer_enabled {
-            return Err(BoxliteError::Engine("CPU limit requires the jailer".into()));
-        }
-        // Best-effort, like cgroup setup and membership: a host without a
-        // delegated CPU controller must still be able to start the Box.
-        if let Err(error) =
-            crate::jailer::cgroup::set_cpu_max(self.box_id, limit, &security.resource_limits)
-        {
-            tracing::error!(
-                box_id = %self.box_id,
-                cpus = limit.cores(),
-                error = %error,
-                "Cannot apply CPU limit; starting the Box without a CPU bandwidth limit"
-            );
-        }
-        Ok(())
-    }
-
     /// Grant the confined shim the host files libkrun probes before enabling
     /// nested virtualization. The caller passes the value from the VM request
     /// it is about to serialize, which is the authority on what the shim runs.
@@ -407,10 +385,6 @@ impl<'a> ShimSpawner<'a> {
         &self,
         jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
     ) -> BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)> {
-        #[cfg(target_os = "linux")]
-        self.apply_cpu_quota()?;
-
-        // 4. Build isolated command / Linux no-fork spawn — no CLI args, config sent via stdin pipe
         let no_args: &[String] = &[];
         let stderr_file = self.create_stderr_file()?;
 
@@ -422,6 +396,26 @@ impl<'a> ShimSpawner<'a> {
         self.spawn_command_child(jail.command(self.binary_path, no_args), stderr_file)
     }
 
+    /// Register the Box's CPU quota on the jail so `prepare` has to write it.
+    #[cfg(target_os = "linux")]
+    fn require_cpu_quota(
+        &self,
+        jail: &mut crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+    ) -> BoxliteResult<(BoxID, (u64, u64))> {
+        use crate::runtime::constants::vm_defaults::DEFAULT_CPUS;
+        use crate::runtime::cpu_count::{CPU_PERIOD_US, CpuCount};
+
+        let box_id = BoxID::parse(self.box_id)
+            .ok_or_else(|| BoxliteError::InvalidArgument("Invalid Box ID".into()))?;
+        let cpus = CpuCount::new(self.options.cpus.unwrap_or(f64::from(DEFAULT_CPUS)))?;
+        let cpu_max = (
+            cpus.cfs_quota_us(jail.resource_limits().max_cpu_time),
+            CPU_PERIOD_US,
+        );
+        jail.cpu_max = Some(cpu_max);
+        Ok((box_id, cpu_max))
+    }
+
     fn finish_spawn(
         &self,
         jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
@@ -430,9 +424,19 @@ impl<'a> ShimSpawner<'a> {
         config_json: &str,
     ) -> BoxliteResult<SpawnedShim> {
         let (mut guard, stdin) = self.spawn_child(jail)?;
-        if let Some(stdin) = stdin {
-            self.write_config_stdin(&mut guard, stdin, config_json)?;
+        #[cfg(target_os = "linux")]
+        let verified = self.verify_cpu_quota(jail, &guard);
+        #[cfg(not(target_os = "linux"))]
+        let verified: BoxliteResult<()> = Ok(());
+        let configured = verified.and_then(|()| match stdin {
+            Some(stdin) => self.write_config_stdin(&mut guard, stdin, config_json),
+            None => Ok(()),
+        });
+        #[cfg(target_os = "linux")]
+        if configured.is_err() {
+            self.reap_failed_start();
         }
+        configured?;
 
         // 9. Close read end in parent (child inherited it via fork/clone)
         drop(child_setup);
@@ -451,10 +455,25 @@ impl<'a> ShimSpawner<'a> {
         config_json: &str,
     ) -> BoxliteResult<SpawnedShim> {
         let (mut guard, stdin) = self.spawn_child(jail)?;
-        if let Some(stdin) = stdin {
-            self.write_config_stdin_async(&mut guard, stdin, config_json)
-                .await?;
+        #[cfg(target_os = "linux")]
+        let verified = self.verify_cpu_quota(jail, &guard);
+        #[cfg(not(target_os = "linux"))]
+        let verified: BoxliteResult<()> = Ok(());
+        let configured = match verified {
+            Ok(()) => match stdin {
+                Some(stdin) => {
+                    self.write_config_stdin_async(&mut guard, stdin, config_json)
+                        .await
+                }
+                None => Ok(()),
+            },
+            Err(error) => Err(error),
+        };
+        #[cfg(target_os = "linux")]
+        if configured.is_err() {
+            self.reap_failed_start();
         }
+        configured?;
 
         // 9. Close read end in parent (child inherited it via fork/clone)
         drop(child_setup);
@@ -476,10 +495,17 @@ impl<'a> ShimSpawner<'a> {
     pub fn spawn(&self, config_json: &str, detach: bool) -> BoxliteResult<SpawnedShim> {
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
 
-        // 3. Setup pre-spawn isolation (cgroups on Linux, no-op on macOS)
-        jail.prepare()?;
+        #[cfg(target_os = "linux")]
+        {
+            self.spawn_with_cpu_quota(jail, keepalive, child_setup, config_json)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // 3. Setup pre-spawn isolation (cgroups on Linux, no-op on macOS)
+            jail.prepare()?;
 
-        self.finish_spawn(&jail, keepalive, child_setup, config_json)
+            self.finish_spawn(&jail, keepalive, child_setup, config_json)
+        }
     }
 
     /// Async counterpart to [`spawn`](Self::spawn) that awaits `jail.prepare_async()`
@@ -495,10 +521,111 @@ impl<'a> ShimSpawner<'a> {
     ) -> BoxliteResult<SpawnedShim> {
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
 
-        jail.prepare_async().await?;
+        #[cfg(target_os = "linux")]
+        {
+            self.spawn_with_cpu_quota_async(jail, keepalive, child_setup, config_json)
+                .await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            jail.prepare_async().await?;
 
-        self.finish_spawn_async(&jail, keepalive, child_setup, config_json)
-            .await
+            self.finish_spawn_async(&jail, keepalive, child_setup, config_json)
+                .await
+        }
+    }
+
+    /// Linux start: nothing boots until the Box cgroup holds the requested quota.
+    #[cfg(target_os = "linux")]
+    fn spawn_with_cpu_quota(
+        &self,
+        mut jail: crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        keepalive: Option<watchdog::Keepalive>,
+        child_setup: Option<watchdog::ChildSetup>,
+        config_json: &str,
+    ) -> BoxliteResult<SpawnedShim> {
+        let (box_id, cpu_max) = self.require_cpu_quota(&mut jail)?;
+
+        // 3. Setup pre-spawn isolation (cgroups)
+        let result = jail
+            .prepare()
+            .and_then(|()| self.finish_spawn(&jail, keepalive, child_setup, config_json));
+
+        if let Err(error) = &result {
+            self.reject_startup(&box_id, cpu_max, error);
+        }
+
+        result
+    }
+
+    /// Async counterpart to [`spawn_with_cpu_quota`].
+    #[cfg(target_os = "linux")]
+    async fn spawn_with_cpu_quota_async(
+        &self,
+        mut jail: crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        keepalive: Option<watchdog::Keepalive>,
+        child_setup: Option<watchdog::ChildSetup>,
+        config_json: &str,
+    ) -> BoxliteResult<SpawnedShim> {
+        let (box_id, cpu_max) = self.require_cpu_quota(&mut jail)?;
+
+        // 3. Setup pre-spawn isolation (cgroups)
+        let result = match jail.prepare_async().await {
+            Ok(()) => {
+                self.finish_spawn_async(&jail, keepalive, child_setup, config_json)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+
+        if let Err(error) = &result {
+            self.reject_startup(&box_id, cpu_max, error);
+        }
+
+        result
+    }
+
+    /// Log the refused start and drop the cgroup it may have created.
+    #[cfg(target_os = "linux")]
+    fn reject_startup(&self, box_id: &BoxID, cpu_max: (u64, u64), error: &BoxliteError) {
+        tracing::error!(
+            box_id = %box_id,
+            quota_us = cpu_max.0,
+            period_us = cpu_max.1,
+            %error,
+            "Box startup rejected"
+        );
+        if let Err(cleanup) = crate::jailer::cgroup::remove_cgroup(self.box_id) {
+            tracing::error!(box_id = %box_id, error = %cleanup, "Could not remove the failed Box cgroup");
+        }
+    }
+
+    /// Refuse to boot until the shim is in the Box cgroup with the quota its
+    /// jail required.
+    #[cfg(target_os = "linux")]
+    fn verify_cpu_quota(
+        &self,
+        jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        guard: &ChildGuard,
+    ) -> BoxliteResult<()> {
+        let Some(cpu_max) = jail.cpu_max else {
+            return Ok(());
+        };
+        crate::jailer::cgroup::verify_cpu_quota(
+            self.box_id,
+            guard.0.as_ref().expect("new child guard").id(),
+            cpu_max,
+        )
+        .map_err(BoxliteError::from)
+    }
+
+    /// Stop the process tree of a start that failed after the shim was spawned.
+    #[cfg(target_os = "linux")]
+    fn reap_failed_start(&self) {
+        if BoxID::parse(self.box_id).is_some_and(|id| crate::jailer::reap_box(&id)) {
+            return;
+        }
+        tracing::warn!(box_id = %self.box_id, "Could not signal the failed Box cgroup");
     }
 
     #[cfg(target_os = "linux")]
@@ -723,36 +850,6 @@ mod tests {
             FsLayoutConfig::without_bind_mount(),
             false,
         )
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fractional_cpus_quota_write_failure_does_not_block_start() {
-        let layout = test_layout();
-        let mut options = BoxOptions::default();
-        options.advanced.security.jailer_enabled = false;
-        let unlimited = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
-        assert!(unlimited.apply_cpu_quota().is_ok());
-        options.cpus = Some(2.0);
-        let integer = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
-        assert!(integer.apply_cpu_quota().is_ok());
-        options.cpus = Some(0.125);
-        let limited = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
-        assert!(
-            limited.apply_cpu_quota().is_err(),
-            "disabled jailer still rejects a fractional allocation"
-        );
-        options.advanced.security.jailer_enabled = true;
-        let limited = ShimSpawner::new(
-            Path::new("/unused"),
-            &layout,
-            "missing-fractional-cpus-test",
-            &options,
-        );
-        assert!(
-            limited.apply_cpu_quota().is_ok(),
-            "a failed cpu.max write must not block start"
-        );
     }
 
     #[test]

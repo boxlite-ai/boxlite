@@ -99,36 +99,33 @@ box = await runtime.create(options)
 print((await box.info()).cpus)  # 1.5; the guest sees 2 vCPUs
 ```
 
-| Input | Guest vCPUs | Additional CPU bandwidth quota |
+| Input | Guest vCPUs | Linux host CPU bandwidth |
 | --- | --- | --- |
-| Omitted/null | Existing default: 1 | None |
-| `2` or `2.0` | 2 | None; preserves integer behavior |
-| `0.5` | 1 | Half a CPU on Linux |
-| `1.5` | 2 | 1.5 CPUs on Linux |
+| Omitted/null | 1 | 1 CPU |
+| `2` or `2.0` | 2 | 2 CPUs |
+| `0.5` | 1 | Half a CPU |
+| `1.5` | 2 | 1.5 CPUs |
 
 Fractional allocations round up only the guest topology; information queries retain the requested value.
 They do not reserve physical cores or guarantee latency.
-Integer allocations add no new cgroup requirement and continue working on macOS.
+macOS supports integer allocations and uses the guest vCPU count to size them.
 
 **Range:** `0.125` to `16`, in increments of `0.001`, with the bundled guest kernel.
 Zero, negatives, non-finite values, and excessive precision are rejected.
 A custom kernel may allow up to `255`; the derived integer topology must fit the kernel's existing CPU ceiling.
 Existing boxes created above the bundled kernel's ceiling still load and start with the existing warning.
 
-### Fractional CPUs (Linux)
+### Host CPU quotas on Linux
 
-Linux applies the allocation to the Box's cgroup using a fixed 100 ms period.
-For example, `cpus=0.125` writes `12500 100000` to `cpu.max`; `cpus=1.5` writes `150000 100000`.
-When cgroup membership succeeds, all vCPU and host VMM/device threads share that budget.
-Parallel work can exhaust it early and wait for the next period.
-Boot and device I/O also consume this budget; very small allocations can hit existing operation timeouts.
+The shim, its vCPU and device threads, and its network work share one cgroup v2 CPU budget from guest startup onward.
+The period is 100 ms. For example, `cpus=0.125` sets `cpu.max` to `12500 100000`, and `cpus=1.5` sets it to `150000 100000`.
+
+Parallel work can exhaust the budget early and wait for the next period. Boot and device I/O also use this budget, so small allocations can hit existing timeouts.
 
 | Condition | Behavior |
 | --- | --- |
-| Execution host requirements | Linux and an enabled jailer; REST applies these requirements to the server |
-| Enforcement requirements | A writable cgroup v2 CPU controller for the Box's cgroup; rootless operation needs CPU delegation |
-| Quota write failure | Logged at error level; the Box starts with `ceil(cpus)` vCPUs and no bandwidth limit |
-| Membership failure | Existing best-effort joining remains; a Box can start without the requested quota taking effect |
+| Execution host requirements | A writable cgroup v2 CPU controller and `cgroup.kill`; rootless operation needs CPU delegation |
+| Failed setup or verification | Startup fails before guest execution. The runtime logs the reason and cleans up the failed attempt. |
 | Local macOS execution | Fractional values return `Unsupported` |
 | macOS REST client | Can request fractional CPUs from a supporting Linux server; the client needs no local cgroup support |
 | Existing host limits | A tighter `max_cpu_time` quota still applies; its cumulative `RLIMIT_CPU` behavior is unchanged |
@@ -216,14 +213,17 @@ print(f"Memory: {memory_mb:.2f} MB")
 The jailer applies host limits to a separate cgroup for each Box. It caches
 successful cgroup v2 controller delegation in-process, keyed by the parent
 cgroup path, so later launches under the same parent skip the delegation check.
+
 If creating a child cgroup or writing a controller file returns `ENOENT` (not
 found), the jailer refreshes delegation and retries once. During cgroup setup, if
 an `ENOENT` or concurrent delegation change occurs while applying a Box's
 limits, the jailer replays all configured limits for that Box once so any
-earlier limits reset by the kernel are preserved, and returns an error if the
-replay fails or delegation changes again. Concurrent callers that observed the
-same stale entry can share the refresh. Other errors do not trigger a retry, and
-limits are still written per Box.
+earlier limits reset by the kernel are preserved. Concurrent callers that observed
+the same stale entry can share the refresh.
+
+Other write errors do not trigger a retry. With a required CPU quota, a failed
+`cpu.max` write or a second delegation change rejects startup. Other resource
+limit writes that still fail are logged as warnings.
 
 Jailer preparation uses a lightweight `SandboxContext` containing launch
 metadata such as resource limits. It does not build the filesystem or Unix

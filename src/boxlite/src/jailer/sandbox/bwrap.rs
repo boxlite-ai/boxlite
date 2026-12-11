@@ -4,7 +4,7 @@
 //! namespace isolation, bind mounts, and environment sanitization.
 
 use super::{PathAccess, Sandbox, SandboxContext};
-use crate::jailer::{bwrap, cgroup};
+use crate::jailer::bwrap;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,13 +30,8 @@ impl Sandbox for BwrapSandbox {
         bwrap::is_available()
     }
 
-    fn setup(&self, ctx: &SandboxContext) -> BoxliteResult<()> {
-        self.preflight_userns()?;
-        let cgroup_config = cgroup::CgroupConfig::from(ctx.resource_limits);
-        Self::handle_cgroup_setup_result(
-            ctx.id,
-            cgroup::setup_cgroup_for_sandbox(ctx.id, &cgroup_config),
-        )
+    fn setup(&self, _ctx: &SandboxContext) -> BoxliteResult<()> {
+        self.preflight_userns()
     }
 
     fn name(&self) -> &'static str {
@@ -45,17 +40,6 @@ impl Sandbox for BwrapSandbox {
 
     fn apply(&self, ctx: &SandboxContext, cmd: &mut Command) {
         self.wrap_command(ctx, cmd);
-
-        // Add cgroup join as a pre_exec hook (async-signal-safe).
-        if let Some(cgroup_procs) = cgroup::build_cgroup_procs_path(ctx.id) {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.pre_exec(move || {
-                    let _ = cgroup::add_self_to_cgroup_raw(&cgroup_procs);
-                    Ok(())
-                });
-            }
-        }
     }
 }
 
@@ -77,37 +61,8 @@ impl BwrapSandbox {
         Ok(())
     }
 
-    fn handle_cgroup_setup_result(
-        box_id: &str,
-        result: Result<PathBuf, cgroup::CgroupSetupError>,
-    ) -> BoxliteResult<()> {
-        match result {
-            Ok(path) => {
-                tracing::info!(id = %box_id, path = %path.display(), "Cgroup created");
-            }
-            Err(cgroup::CgroupSetupError::ReplaceFailed(detail)) => {
-                let diagnostic = crate::util::HostDiagnostic::new(
-                    "Failed to prepare box cgroup: previous box environment could not be reset",
-                    format!("box_id={box_id}: {detail}"),
-                );
-                tracing::error!(id = %box_id, error = %detail, "{}", diagnostic.operator());
-                return Err(BoxliteError::Engine(diagnostic.into_client()));
-            }
-            Err(cgroup::CgroupSetupError::Unavailable(e)) => {
-                tracing::warn!(id = %box_id, error = %e,
-                    "Cgroup setup failed (continuing without cgroup limits)");
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn setup_async(&self, ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
-        self.preflight_userns()?;
-        let cgroup_config = cgroup::CgroupConfig::from(ctx.resource_limits);
-        Self::handle_cgroup_setup_result(
-            ctx.id,
-            cgroup::setup_cgroup_for_sandbox_async(ctx.id, &cgroup_config).await,
-        )
+    pub(crate) async fn setup_async(&self, _ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
+        self.preflight_userns()
     }
 
     pub(crate) fn wrap_command(&self, ctx: &SandboxContext, cmd: &mut Command) {

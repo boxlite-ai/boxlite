@@ -16,6 +16,16 @@ Cloud enforces the same 128 MiB minimum and its organization quotas.
 Upgrade Runners before Cloud starts sending fractional-GiB quotas; older Runners
 decode this field as an integer and reject them.
 
+## Linux CPU quotas
+
+Create and recovery accept `cpuQuota` from `0.125` to `16` cores in increments of `0.001`. Omission defaults to one CPU. Linux applies the same whole-Box CPU budget to every new start.
+
+Runner checks cgroup v2 CPU delegation before startup and before removing an existing Box during recovery. The runtime confirms actual process membership and `cpu.max` before booting the guest.
+
+Filter Runner startup logs by `box_id` to see the operation, configured `cpus` and result. Read the host runtime log for the verified PID, quota and period. A repeated Start can report success for an already-running Box.
+
+During rollout, withdraw unverified warm inventory and refill it using upgraded Runners. Verify the shim's cgroup and `cpu.max` for a cold Create and a warm-pool claim before serving traffic from the upgraded pool.
+
 ## Nested virtualization capability
 
 Cloud requests nesting when creating a Box. Runner captures its process
@@ -1366,14 +1376,6 @@ scripts/build/fix-go-symbols.sh target/debug/libboxlite.a
 
 - **Spec**:
   - [`openapi/box.openapi.yaml`](../../openapi/box.openapi.yaml) — formal API schema
-
-## Fractional CPU allocations
-
-Create and recovery requests accept `cpuQuota` as a number of cores from `0.125` to `16`, in increments of `0.001`.
-Omission retains the one-core default; explicit zero, non-finite values, and excess precision are rejected.
-The HTTP and v2 job paths preserve the number through the Go SDK; recovery validates it before destroying the old Box.
-Fractional Linux allocations use the Runtime's cgroup quota and rounded-up guest topology, with its existing best-effort membership behavior.
-Upgrade all Runners and matching native libraries before enabling fractional creation in the API, including migration destinations.
 
 ## Cloud feature usage
 

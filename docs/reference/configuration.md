@@ -276,20 +276,21 @@ processes. Both lists default to empty, preserving BoxLite's Docker-compatible
 ### `cpus: float`
 
 CPU allocation, default `1`, from `0.125` to `16` with the bundled kernel, in increments of `0.001`.
-Integers, including `2.0`, retain existing vCPU behavior without adding a bandwidth quota.
-Fractional allocations use `ceil(cpus)` guest vCPUs and a Linux aggregate CPU-time quota.
+The guest sees `ceil(cpus)` virtual CPUs. On Linux the allocation also caps aggregate CPU time for the Box on the host.
 
 ```python
 cpus=0.5  # 1 guest vCPU, half a CPU of aggregate time
 cpus=1.5  # 2 guest vCPUs, 1.5 CPUs of aggregate time
-cpus=2    # 2 guest vCPUs, no additional bandwidth quota
+cpus=2    # 2 guest vCPUs, 2 CPUs of aggregate time on Linux
 ```
 
-Fractional values require a Linux execution host and the jailer; enforcement also needs writable cgroup v2 CPU quotas.
-Local macOS execution rejects them; macOS REST clients can request them from a supporting Linux server.
-A quota-write failure is logged at error level and does not prevent startup; like best-effort cgroup membership, it can leave a running Box without enforcement.
-Information queries return the configured allocation.
-Configuration is fixed at creation; see [fractional CPUs](../guides/resource-limits.md#fractional-cpus-linux) for SDK mappings, reuse, REST confirmation, and archive compatibility.
+Linux verifies writable cgroup v2 CPU limits and the shim's membership before starting the guest.
+Fractional allocations require the Linux jailer.
+
+Local macOS accepts integers. A macOS REST client can request fractional values from a Linux server.
+
+Information queries return the configured allocation. Set it when creating the Box.
+See [CPU configuration](../guides/resource-limits.md#cpu-configuration) for SDK mappings, reuse, REST, and archive behavior.
 
 ### `memory_mib: int`
 
