@@ -168,6 +168,12 @@ two independent formats and version namespaces:
 | Mixed, partial, duplicate, or `null` discriminator fields (`format`, `format_version`, `version`) | Rejected during manifest parse/preflight |
 | Cross-format input (feeding a `"full"` archive to disk-only import or a disk-only archive to `FullCheckpointManifest`) | Rejected during manifest preflight |
 
+**Importer version boundaries for `full/1` and `"format": "disk"` (`>= 8`):**
+
+- **`<= v0.15.0`:** Extracts the full archive payload into a temporary directory before reading `manifest.json`; `"format": "full"` (`full/1`) and `"format": "disk"` (`>= 8`) still fail closed due to the missing required `"version"` field, but only after consuming temporary disk space to extract the payload.
+- **`v0.16.0`–`v0.16.2` (`#3104`):** Earliest importers to skip payload extraction on unsupported manifests—creates a `TempDir` and extracts the leading `manifest.json`, then validates immediately and fails on missing `"version"` without extracting trailing `disk.qcow2`, `vmstate.krun`, or `guest-rootfs.ext4`.
+- **`>= v0.16.3` (`#3368` onward, including current release):** Preflights the leading `manifest.json` in memory before creating a `TempDir` or writing `manifest.json` to disk, rejecting `"format": "full"` and `"format": "disk"` (`>= 8`) with zero temporary disk usage during local extraction (REST upload endpoints still buffer the incoming HTTP upload to a temporary file before invoking the importer).
+
 ## File copy conflicts
 
 With `CopyOptions::no_overwrite()`, local copies add new files into existing

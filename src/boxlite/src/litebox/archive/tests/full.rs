@@ -190,31 +190,63 @@ fn full_checkpoint_manifest_serde_rejects_version_null_zero_and_non_full_format(
 }
 
 #[test]
-fn full_checkpoint_manifest_to_json_bytes_rejects_invalid_format_version() {
-    for bad_version in [0, 2] {
-        let manifest = FullCheckpointManifest {
-            format_version: bad_version,
-            box_name: None,
-            image: "alpine:latest".into(),
-            box_options: BoxOptions::default(),
-            memory_checkpoint: MemoryCheckpointMetadata {
-                memory_size_bytes: 64,
-                engine: "libkrun".into(),
-                platform: "linux-x86_64-kvm".into(),
-                container_id: "container".into(),
-                vmstate_checksum: "sparse-sha256:vmstate".into(),
-                vmstate_size_bytes: 64,
-                guest_rootfs_checksum: "sha256:guest".into(),
-                outbound_disabled: false,
-            },
-            container_disk_checksum: String::new(),
-            exported_at: "2026-07-26T00:00:00Z".into(),
-        };
+fn full_checkpoint_manifest_serialize_validates_format_version() {
+    use crate::litebox::archive::full::MAX_SUPPORTED_FULL_VERSION;
+
+    let make_manifest = |format_version: u32| FullCheckpointManifest {
+        format_version,
+        box_name: None,
+        image: "alpine:latest".into(),
+        box_options: BoxOptions::default(),
+        memory_checkpoint: MemoryCheckpointMetadata {
+            memory_size_bytes: 64,
+            engine: "libkrun".into(),
+            platform: "linux-x86_64-kvm".into(),
+            container_id: "container".into(),
+            vmstate_checksum: "sparse-sha256:vmstate".into(),
+            vmstate_size_bytes: 64,
+            guest_rootfs_checksum: "sha256:guest".into(),
+            outbound_disabled: false,
+        },
+        container_disk_checksum: String::new(),
+        exported_at: "2026-07-26T00:00:00Z".into(),
+    };
+
+    for bad_version in [0, MAX_SUPPORTED_FULL_VERSION + 1] {
+        let manifest = make_manifest(bad_version);
+        assert!(
+            serde_json::to_vec(&manifest).is_err(),
+            "serde_json::to_vec must reject format_version={bad_version}"
+        );
+        assert!(
+            serde_json::to_string(&manifest).is_err(),
+            "serde_json::to_string must reject format_version={bad_version}"
+        );
+        assert!(
+            serde_json::to_value(&manifest).is_err(),
+            "serde_json::to_value must reject format_version={bad_version}"
+        );
         let err = manifest.to_json_bytes().unwrap_err();
         assert!(
             matches!(err, BoxliteError::Storage(_)),
             "to_json_bytes must reject format_version={bad_version}, got: {err:?}"
         );
+    }
+
+    let valid = make_manifest(FullCheckpointManifest::FORMAT_VERSION);
+    let vec_bytes = serde_json::to_vec(&valid).unwrap();
+    let json_str = serde_json::to_string(&valid).unwrap();
+    let val = serde_json::to_value(&valid).unwrap();
+    let pretty_bytes = valid.to_json_bytes().unwrap();
+
+    for decoded in [
+        FullCheckpointManifest::from_json_slice(&vec_bytes).unwrap(),
+        FullCheckpointManifest::from_json_slice(json_str.as_bytes()).unwrap(),
+        serde_json::from_value::<FullCheckpointManifest>(val).unwrap(),
+        FullCheckpointManifest::from_json_slice(&pretty_bytes).unwrap(),
+    ] {
+        assert_eq!(decoded.format_version, 1);
+        assert_eq!(decoded.memory_checkpoint, valid.memory_checkpoint);
     }
 }
 

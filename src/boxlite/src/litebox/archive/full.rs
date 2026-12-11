@@ -89,6 +89,12 @@ struct FullCheckpointRaw {
 
 impl Serialize for FullCheckpointManifest {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.format_version == 0 || self.format_version > MAX_SUPPORTED_FULL_VERSION {
+            return Err(serde::ser::Error::custom(format!(
+                "Unsupported full checkpoint version {} (supported: 1..={MAX_SUPPORTED_FULL_VERSION})",
+                self.format_version
+            )));
+        }
         FullCheckpointWireRef {
             format: "full",
             format_version: self.format_version,
@@ -148,12 +154,6 @@ impl FullCheckpointManifest {
 
     /// Serialize this manifest to pretty JSON bytes.
     pub fn to_json_bytes(&self) -> BoxliteResult<Vec<u8>> {
-        if !(1..=MAX_SUPPORTED_FULL_VERSION).contains(&self.format_version) {
-            return Err(BoxliteError::Storage(format!(
-                "Unsupported full checkpoint version {} (supported: 1..={MAX_SUPPORTED_FULL_VERSION})",
-                self.format_version
-            )));
-        }
         serde_json::to_vec_pretty(self).map_err(|e| {
             BoxliteError::Storage(format!("Failed to serialize full checkpoint manifest: {e}"))
         })

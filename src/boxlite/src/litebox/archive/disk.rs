@@ -33,20 +33,73 @@ pub(crate) fn archive_version_for_options(options: &BoxOptions) -> u32 {
 }
 
 /// Disk-only archive manifest stored as `manifest.json` inside `.boxlite` archives (v1–v7).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct ArchiveManifest {
     pub version: u32,
     pub box_name: Option<String>,
     pub image: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::runtime::cpu_count::deserialize_options"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub box_options: Option<BoxOptions>,
     pub guest_disk_checksum: String,
     pub container_disk_checksum: String,
     pub exported_at: String,
+}
+
+fn deserialize_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<()>, D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(d)?;
+    Ok(Some(()))
+}
+
+#[derive(Deserialize)]
+struct ArchiveManifestRaw {
+    version: u32,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    format: Option<()>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    format_version: Option<()>,
+    #[serde(default)]
+    memory_checkpoint: Option<serde::de::IgnoredAny>,
+    box_name: Option<String>,
+    image: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::runtime::cpu_count::deserialize_options"
+    )]
+    box_options: Option<BoxOptions>,
+    guest_disk_checksum: String,
+    container_disk_checksum: String,
+    exported_at: String,
+}
+
+impl<'de> Deserialize<'de> for ArchiveManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = ArchiveManifestRaw::deserialize(deserializer)?;
+        if raw.format.is_some() || raw.format_version.is_some() {
+            return Err(serde::de::Error::custom(
+                "disk-only ArchiveManifest must not contain 'format' or 'format_version'",
+            ));
+        }
+        if raw.memory_checkpoint.is_some() {
+            return Err(serde::de::Error::custom(
+                "disk-only ArchiveManifest must not contain a non-null 'memory_checkpoint'",
+            ));
+        }
+        if !(1..=MAX_SUPPORTED_VERSION).contains(&raw.version) {
+            return Err(serde::de::Error::custom(format!(
+                "Unsupported disk archive version {} (supported: 1..={MAX_SUPPORTED_VERSION})",
+                raw.version
+            )));
+        }
+        Ok(Self {
+            version: raw.version,
+            box_name: raw.box_name,
+            image: raw.image,
+            box_options: raw.box_options,
+            guest_disk_checksum: raw.guest_disk_checksum,
+            container_disk_checksum: raw.container_disk_checksum,
+            exported_at: raw.exported_at,
+        })
+    }
 }
 
 /// Parse and validate a disk-only archive manifest from raw JSON bytes.

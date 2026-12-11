@@ -691,9 +691,96 @@ fn disk_parse_manifest_rejects_duplicate_and_malformed_discriminants() {
 }
 
 #[test]
+fn archive_manifest_serde_deserialize_enforces_disk_only_contract() {
+    let base_with = |extra: &str| {
+        format!(
+            r#"{{{extra},"box_name":null,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}}"#
+        )
+    };
+
+    // Allowed: v7 without memory_checkpoint or with explicit null memory_checkpoint
+    for raw in [
+        base_with(r#""version":7"#),
+        base_with(r#""version":7,"memory_checkpoint":null"#),
+    ] {
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ArchiveManifest>(&raw)
+                .unwrap()
+                .version,
+            7
+        );
+        assert_eq!(
+            serde_json::from_slice::<ArchiveManifest>(raw.as_bytes())
+                .unwrap()
+                .version,
+            7
+        );
+        assert_eq!(
+            serde_json::from_value::<ArchiveManifest>(val)
+                .unwrap()
+                .version,
+            7
+        );
+    }
+
+    // Rejected: non-null memory_checkpoint (8-field object, empty object, string),
+    // out-of-range/null version, or any format/format_version key (including null)
+    let rejected = [
+        base_with(
+            r#""version":7,"memory_checkpoint":{"memory_size_bytes":1024,"engine":"libkrun","platform":"linux-x86_64-kvm","container_id":"c","vmstate_checksum":"sparse-sha256:x","vmstate_size_bytes":1024,"guest_rootfs_checksum":"sha256:y","outbound_disabled":false}"#,
+        ),
+        base_with(r#""version":7,"memory_checkpoint":{}"#),
+        base_with(r#""version":7,"memory_checkpoint":"corrupted""#),
+        base_with(r#""version":0"#),
+        base_with(r#""version":8"#),
+        base_with(r#""version":9"#),
+        base_with(r#""version":null"#),
+        base_with(r#""version":7,"format":"disk""#),
+        base_with(r#""version":7,"format":null"#),
+        base_with(r#""version":7,"format_version":1"#),
+        base_with(r#""version":7,"format_version":null"#),
+    ];
+
+    for raw in rejected {
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            serde_json::from_str::<ArchiveManifest>(&raw).is_err(),
+            "from_str must reject: {raw}"
+        );
+        assert!(
+            serde_json::from_slice::<ArchiveManifest>(raw.as_bytes()).is_err(),
+            "from_slice must reject: {raw}"
+        );
+        assert!(
+            serde_json::from_value::<ArchiveManifest>(val).is_err(),
+            "from_value must reject: {raw}"
+        );
+    }
+}
+
+#[test]
 fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
+    use crate::litebox::archive::container::extract_with_manifest_precheck;
+    use crate::litebox::archive::disk::extract_and_verify;
     use crate::litebox::archive::full::{FullCheckpointManifest, MemoryCheckpointMetadata};
     use crate::runtime::options::BoxOptions;
+
+    // Importer version boundaries for `full/1` and `"format": "disk"` (`>= 8`):
+    // - `<= v0.15.0`: extracts the full payload before reading `manifest.json`; fails
+    //   closed on missing `version` after extraction.
+    // - `v0.16.0`–`v0.16.2` (#3104): creates `TempDir` and extracts leading
+    //   `manifest.json`, then fails immediately on missing `version` without
+    //   extracting trailing payload.
+    // - `>= v0.16.3` (#3368 onward, including current release): preflights leading
+    //   `manifest.json` in memory before creating `TempDir` or touching payload
+    //   (`full/1` -> `Unsupported`, `tagged_disk_v8` -> `Storage`).
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyV016Manifest {
+        version: u32,
+        image: String,
+    }
 
     let full = FullCheckpointManifest {
         format_version: 1,
@@ -714,10 +801,68 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
         exported_at: "2026-07-26T00:00:00Z".into(),
     };
     let full_bytes = full.to_json_bytes().unwrap();
-    let err = serde_json::from_slice::<ArchiveManifest>(&full_bytes).unwrap_err();
-    assert!(err.to_string().contains("missing field `version`"));
-
     let tagged_disk_v8 = br#"{"format":"disk","format_version":8,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
-    let err = serde_json::from_slice::<ArchiveManifest>(tagged_disk_v8).unwrap_err();
-    assert!(err.to_string().contains("missing field `version`"));
+
+    // JSON-level rejection on ArchiveManifest
+    for (name, bytes) in [
+        ("full_v1", full_bytes.as_slice()),
+        ("tagged_disk_v8", tagged_disk_v8.as_slice()),
+    ] {
+        let err = serde_json::from_slice::<ArchiveManifest>(bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("missing field `version`"),
+            "{name} JSON deserialize error: {err}"
+        );
+    }
+
+    // Two-tier early-rejection verification on zstd tar archives with corrupt payload tails:
+    // 1. `v0.16.0`–`v0.16.2` model (`LegacyV016Manifest`, `version`-only parser) via
+    //    `extract_with_manifest_precheck`: fails on `missing field \`version\`` without
+    //    touching the corrupt payload tail or creating `temp_root`.
+    // 2. Current (`>= v0.16.3` / `#3368` onward) `disk::extract_and_verify`: rejects
+    //    `full/1` with `Unsupported` and `tagged_disk_v8` with `Storage`, also without
+    //    creating `TempDir` or touching the corrupt payload tail.
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("full_v1", full_bytes.as_slice()),
+        ("tagged_disk_v8", tagged_disk_v8.as_slice()),
+    ] {
+        let archive_path = dir.path().join(format!("legacy-v016-{name}.boxlite"));
+        let legacy_temp_root = dir.path().join(format!("must-not-exist-v016-{name}"));
+        write_zstd_manifest_with_corrupt_tail(&archive_path, bytes);
+
+        let err =
+            extract_with_manifest_precheck(&archive_path, &legacy_temp_root, |manifest_bytes| {
+                serde_json::from_slice::<LegacyV016Manifest>(manifest_bytes)
+                    .map_err(|e| BoxliteError::Storage(format!("Invalid manifest: {e}")))
+            })
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("missing field `version`"),
+            "{name} v0.16.x manifest parser must fail on missing version, got: {err}"
+        );
+        assert!(
+            !legacy_temp_root.exists(),
+            "{name} must be rejected before creating temp_root or reading payload tail"
+        );
+
+        let current_temp_root = dir.path().join(format!("must-not-exist-current-{name}"));
+        let current_err = extract_and_verify(&archive_path, &current_temp_root).unwrap_err();
+        if name == "full_v1" {
+            assert!(
+                matches!(current_err, BoxliteError::Unsupported(_)),
+                "current extract_and_verify must return Unsupported for {name}, got: {current_err:?}"
+            );
+        } else {
+            assert!(
+                matches!(current_err, BoxliteError::Storage(_)),
+                "current extract_and_verify must return Storage for {name}, got: {current_err:?}"
+            );
+        }
+        assert!(
+            !current_temp_root.exists(),
+            "{name} current preflight must reject before creating temp_root"
+        );
+    }
 }
