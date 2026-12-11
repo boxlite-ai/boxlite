@@ -78,7 +78,9 @@ A failed update, non-compliant policy, missing report or stale revision stops pr
 
 With `--allow-downgrade`, both policy revisions check the GCE startup service before validating or installing the binary. If a fetched startup script is still running, the host waits up to ten minutes without holding the installation lock. A failed or unreadable startup service leaves the host unconfirmed.
 
-Once startup is quiescent, a serving host must have the requested version on disk with a matching executable hash and release digest record. A healthy response alone cannot confirm a rollback while the previous binary is on disk.
+After startup finishes, an explicit rollback checks the serving version, the installed executable and the release digest record. If only the installation record is missing or stale, the host verifies the selected archive and compares its executable with the disk file and the running systemd MainPID.
+
+Matching bytes and stable health and MainPID checks let the host repair the record without stopping the Runner. If the executable bytes differ, rollback uses the same verified archive for replacement. An unreadable process or a MainPID change during verification leaves the host unconfirmed.
 
 A disabled and stopped Runner can satisfy the binary policy only when its installed executable and release records verify the requested version. A missing or mismatched record leaves that host unconfirmed. The batch timeout lists the outstanding hosts.
 
