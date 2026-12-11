@@ -179,6 +179,27 @@ pub(crate) struct BoxImpl {
     outbound_before_persist: Option<Arc<tokio::sync::Notify>>,
 }
 
+/// RAII guard owning the bootstrap cancellation token and, for detached boxes,
+/// a bounded post-shutdown timer task that aborts on drop.
+struct BootstrapShutdownGuard {
+    token: CancellationToken,
+    timer_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BootstrapShutdownGuard {
+    fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for BootstrapShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.timer_task.take() {
+            task.abort();
+        }
+    }
+}
+
 impl BoxImpl {
     // ========================================================================
     // CONSTRUCTION
@@ -1472,17 +1493,49 @@ impl BoxImpl {
             .ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
     }
 
-    /// Return the cancellation token for VM/container bootstrap.
+    /// Bounded post-shutdown grace period for an in-flight detached bootstrap.
     ///
-    /// Detached boxes ignore runtime shutdown during bootstrap so `runtime.get()`
-    /// can reattach after `runtime.shutdown()` returns. Non-detached boxes
-    /// inherit `self.shutdown_token` so runtime shutdown cancels and rolls back
-    /// in-progress auto-started boots.
-    fn bootstrap_shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+    /// Detached boxes are allowed to finish an in-flight boot and publish
+    /// `Running` after `runtime.shutdown()` so `runtime.get()` can reattach.
+    /// If the guest hangs past this deadline, the guard cancels the bootstrap
+    /// token so `CleanupGuard` tears down the VM and `stop()` does not block
+    /// indefinitely behind the lifecycle lock.
+    const DETACHED_BOOTSTRAP_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+    /// Return a RAII guard owning the cancellation token for VM/container bootstrap.
+    ///
+    /// Detached boxes get a bounded grace period (`detached_grace`) after
+    /// `runtime.shutdown()` before cancellation; non-detached auto-started
+    /// boxes inherit `self.shutdown_token` and cancel immediately on shutdown.
+    /// Non-detached, non-auto-started boxes keep an uncancelled token.
+    fn bootstrap_shutdown_guard(
+        &self,
+        auto_start: bool,
+        detached_grace: Duration,
+    ) -> BootstrapShutdownGuard {
         if self.config.options.detach {
-            tokio_util::sync::CancellationToken::new()
+            let token = CancellationToken::new();
+            let runtime_token = self.shutdown_token.clone();
+            let cancel_token = token.clone();
+            let timer_task = tokio::spawn(async move {
+                runtime_token.cancelled().await;
+                tokio::time::sleep(detached_grace).await;
+                cancel_token.cancel();
+            });
+            BootstrapShutdownGuard {
+                token,
+                timer_task: Some(timer_task),
+            }
+        } else if auto_start {
+            BootstrapShutdownGuard {
+                token: self.shutdown_token.child_token(),
+                timer_task: None,
+            }
         } else {
-            self.shutdown_token.child_token()
+            BootstrapShutdownGuard {
+                token: CancellationToken::new(),
+                timer_task: None,
+            }
         }
     }
 
@@ -1531,10 +1584,25 @@ impl BoxImpl {
             Some(Arc::clone(&self.state)),
         )?;
         let auto_start = start_container && !self.has_user_main_command();
-        let built = builder
-            .build(auto_start, self.bootstrap_shutdown_token())
-            .await?;
-        self.commit_built_box(built, adopting_running, is_first_start)
+        let effective_auto_start = auto_start && self.config.options.ports.is_empty();
+        let bootstrap_guard = if adopting_running {
+            BootstrapShutdownGuard {
+                token: CancellationToken::new(),
+                timer_task: None,
+            }
+        } else {
+            self.bootstrap_shutdown_guard(
+                effective_auto_start,
+                Self::DETACHED_BOOTSTRAP_SHUTDOWN_GRACE,
+            )
+        };
+        let built = builder.build(auto_start, bootstrap_guard.token()).await?;
+        self.commit_built_box(
+            built,
+            adopting_running,
+            is_first_start,
+            &bootstrap_guard.token(),
+        )
     }
 
     /// Persist a built box's PID and Running state, arm its watcher, and only
@@ -1544,27 +1612,26 @@ impl BoxImpl {
     /// fallible step ensures a newly started VM — including a detached shim
     /// whose default workload Bootstrap already launched — is stopped on error
     /// or early drop, while disarmed adoption guards leave adopted VMs untouched.
-    /// Runtime shutdown aborts `commit_built_box` only for non-detached
-    /// auto-started boots; detached boxes still publish `Running` so
-    /// `runtime.get()` can reattach later.
+    /// Runtime shutdown aborts `commit_built_box` immediately for non-detached
+    /// auto-started boots, and for detached boots once the bounded
+    /// post-shutdown grace period expires; within that grace period, detached
+    /// boxes still publish `Running` so `runtime.get()` can reattach later.
     fn commit_built_box(
         &self,
         mut built: crate::litebox::init::BuiltBox,
         adopting_running: bool,
         is_first_start: bool,
+        bootstrap_shutdown_token: &CancellationToken,
     ) -> BoxliteResult<(LiveState, bool)> {
         let container_started = built.container_started;
 
         let commit_result: BoxliteResult<()> = (|| {
-            // If shutdown cancelled a non-detached box after Bootstrap(auto_start=true)
-            // returned and before persistence, abort with the guard still armed
-            // so the newly started VM is torn down rather than committed Running.
-            // Detached boxes continue committing Running so runtime.get() can adopt them.
-            if !adopting_running
-                && !self.config.options.detach
-                && container_started
-                && self.shutdown_token.is_cancelled()
-            {
+            // If bootstrap was cancelled before persistence (immediately for
+            // non-detached auto-started boots, or after the post-shutdown
+            // grace period for detached boots), abort with the guard still
+            // armed so the newly started VM is torn down rather than
+            // committed Running.
+            if !adopting_running && bootstrap_shutdown_token.is_cancelled() {
                 return Err(BoxliteError::Stopped(format!(
                     "Container start cancelled for container {}",
                     self.container_id()
@@ -2760,9 +2827,9 @@ mod tests {
         assert_eq!(fixture.listener.count.load(Ordering::SeqCst), 0);
     }
 
-    struct RecordingStopHandler {
-        pid: u32,
-        stop_calls: Arc<AtomicUsize>,
+    pub(super) struct RecordingStopHandler {
+        pub(super) pid: u32,
+        pub(super) stop_calls: Arc<AtomicUsize>,
     }
 
     impl VmmHandler for RecordingStopHandler {
@@ -2784,7 +2851,7 @@ mod tests {
         }
     }
 
-    fn commit_test_box(
+    pub(super) fn commit_test_box(
         status: BoxStatus,
         detach: bool,
         health_check: bool,
@@ -2903,8 +2970,11 @@ mod tests {
             .remove_box(box_impl.id())
             .expect("remove box row");
 
+        let bootstrap_token = box_impl
+            .bootstrap_shutdown_guard(true, Duration::from_secs(30))
+            .token();
         let err = box_impl
-            .commit_built_box(built, false, true)
+            .commit_built_box(built, false, true, &bootstrap_token)
             .err()
             .expect("missing DB row must fail commit");
         assert!(matches!(err, BoxliteError::NotFound(_)), "{err:?}");
@@ -2959,9 +3029,10 @@ mod tests {
         )
         .expect("write pid file");
         box_impl.shutdown_token.cancel();
+        let bootstrap_guard = box_impl.bootstrap_shutdown_guard(true, Duration::from_secs(30));
 
         let err = box_impl
-            .commit_built_box(built, false, true)
+            .commit_built_box(built, false, true, &bootstrap_guard.token())
             .err()
             .expect("cancelled shutdown token must abort non-detached auto-started commit");
         assert!(matches!(err, BoxliteError::Stopped(_)), "{err:?}");
@@ -2982,71 +3053,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_built_box_publishes_running_for_detached_box_when_shutdown_cancelled() {
-        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
-            BoxStatus::Configured,
-            true,
-            false,
-            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
-        );
-        std::fs::write(
-            box_impl.layout.pid_file_path(),
-            std::process::id().to_string(),
-        )
-        .expect("write pid file");
-        box_impl.shutdown_token.cancel();
-
-        let (_live_state, started) = box_impl
-            .commit_built_box(built, false, true)
-            .expect("detached commit must publish Running even when runtime shutdown is cancelled");
-        assert!(started);
-        assert!(box_impl.is_started());
-        assert_eq!(
-            stop_calls.load(Ordering::SeqCst),
-            0,
-            "detached commit during runtime shutdown must disarm guard without stopping VM"
-        );
-        assert_eq!(box_impl.state.read().status, BoxStatus::Running);
-        let (_, persisted) = box_impl
-            .runtime
-            .box_manager
-            .box_by_id(box_impl.id())
-            .expect("query box")
-            .expect("box record exists");
-        assert_eq!(persisted.status, BoxStatus::Running);
-    }
-
-    #[tokio::test]
-    async fn bootstrap_shutdown_token_ignores_runtime_shutdown_only_for_detached_boxes() {
-        let (detached_box, detached_built, _stop_calls, _detached_dir) = commit_test_box(
-            BoxStatus::Configured,
-            true,
-            false,
-            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
-        );
-        drop(detached_built);
-        detached_box.shutdown_token.cancel();
-        assert!(
-            !detached_box.bootstrap_shutdown_token().is_cancelled(),
-            "detached box bootstrap token must stay uncancelled on runtime shutdown"
-        );
-
-        let (non_detached_box, non_detached_built, _stop_calls, _non_detached_dir) =
-            commit_test_box(
-                BoxStatus::Configured,
-                false,
-                false,
-                GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
-            );
-        drop(non_detached_built);
-        non_detached_box.shutdown_token.cancel();
-        assert!(
-            non_detached_box.bootstrap_shutdown_token().is_cancelled(),
-            "non-detached box bootstrap token must observe runtime shutdown"
-        );
-    }
-
-    #[tokio::test]
     async fn commit_built_box_preserves_adopted_handler_on_failure() {
         let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
             BoxStatus::Running,
@@ -3056,7 +3062,7 @@ mod tests {
         );
         // No PID file -> PidFileReader fails before commit completes.
         let err = box_impl
-            .commit_built_box(built, true, false)
+            .commit_built_box(built, true, false, &CancellationToken::new())
             .err()
             .expect("missing PID file must fail adoption commit");
         assert!(!err.to_string().is_empty());
@@ -3089,7 +3095,7 @@ mod tests {
         .expect("write pid file");
 
         let (_live_state, started) = box_impl
-            .commit_built_box(built, false, true)
+            .commit_built_box(built, false, true, &CancellationToken::new())
             .expect("commit succeeds");
         assert!(started);
         assert!(box_impl.is_started());
@@ -3545,6 +3551,10 @@ mod tests {
         drop((litebox, child));
     }
 }
+
+#[cfg(test)]
+#[path = "box_impl/tests/bootstrap_shutdown.rs"]
+mod bootstrap_shutdown_tests;
 
 #[cfg(test)]
 #[path = "ssh_tests.rs"]

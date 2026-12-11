@@ -78,7 +78,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             (guest_session, ctx.config.container.id.as_str().to_owned())
         };
 
-        if self.auto_start && self.shutdown_token.is_cancelled() {
+        if self.shutdown_token.is_cancelled() {
             let err = BoxliteError::Stopped(format!(
                 "Container bootstrap cancelled for container {container_id}"
             ));
@@ -203,17 +203,32 @@ struct GuestInitOutcome {
 /// Initialize the guest and create the container.
 async fn run_guest_init_with_interface(
     guest_session: GuestSession,
-    mut guest_interface: GuestInterface,
-    mut bootstrap: GuestBootstrapConfig,
+    guest_interface: GuestInterface,
+    bootstrap: GuestBootstrapConfig,
     auto_start: bool,
     shutdown_token: &CancellationToken,
 ) -> BoxliteResult<GuestInitOutcome> {
-    if auto_start && shutdown_token.is_cancelled() {
+    let container_id = bootstrap.container.container_id.clone();
+    if shutdown_token.is_cancelled() {
         return Err(BoxliteError::Stopped(format!(
-            "Container bootstrap cancelled for container {}",
-            bootstrap.container.container_id
+            "Container bootstrap cancelled for container {container_id}"
         )));
     }
+    tokio::select! {
+        biased;
+        _ = shutdown_token.cancelled() => Err(BoxliteError::Stopped(format!(
+            "Container bootstrap cancelled for container {container_id}"
+        ))),
+        result = run_guest_init_rpc(guest_session, guest_interface, bootstrap, auto_start) => result,
+    }
+}
+
+async fn run_guest_init_rpc(
+    guest_session: GuestSession,
+    mut guest_interface: GuestInterface,
+    mut bootstrap: GuestBootstrapConfig,
+    auto_start: bool,
+) -> BoxliteResult<GuestInitOutcome> {
     let advanced = &bootstrap.container.advanced;
     let minimum = [
         (!advanced.capabilities.is_empty()).then_some(MIN_CAPABILITY_GUEST_VERSION),
@@ -285,19 +300,7 @@ async fn run_guest_init_with_interface(
         container_init: Some(container_init.clone()),
         auto_start,
     };
-    let started = if auto_start {
-        tokio::select! {
-            biased;
-            _ = shutdown_token.cancelled() => {
-                return Err(BoxliteError::Stopped(format!(
-                    "Container bootstrap cancelled for container {container_id}"
-                )));
-            }
-            result = guest_interface.bootstrap(bootstrap_req) => result?,
-        }
-    } else {
-        guest_interface.bootstrap(bootstrap_req).await?
-    };
+    let started = guest_interface.bootstrap(bootstrap_req).await?;
 
     // Bootstrap supplies version and capabilities inline. On legacy guests,
     // only the checks that apply to this request need Ping before either Init.
@@ -315,13 +318,16 @@ async fn run_guest_init_with_interface(
     }
 
     guest_interface.init(guest_init).await?;
-    guest_session
-        .container()
-        .await?
-        .init(container_init)
-        .await?;
+    let mut container_interface = guest_session.container().await?;
+    container_interface.init(container_init).await?;
+    let started = if auto_start {
+        container_interface.start(&container_id).await?;
+        true
+    } else {
+        false
+    };
     Ok(GuestInitOutcome {
-        started: false,
+        started,
         records_boot_mounts,
     })
 }
@@ -571,10 +577,17 @@ mod tests {
 
         async fn start(
             &self,
-            _: tonic::Request<boxlite_shared::ContainerStartRequest>,
+            request: tonic::Request<boxlite_shared::ContainerStartRequest>,
         ) -> Result<tonic::Response<boxlite_shared::ContainerStartResponse>, tonic::Status>
         {
-            Err(tonic::Status::unimplemented("not used by these tests"))
+            let container_id = request.into_inner().container_id;
+            Ok(tonic::Response::new(
+                boxlite_shared::ContainerStartResponse {
+                    result: Some(boxlite_shared::container_start_response::Result::Success(
+                        boxlite_shared::ContainerStartSuccess { container_id },
+                    )),
+                },
+            ))
         }
 
         async fn mount(
@@ -594,7 +607,7 @@ mod tests {
         }
     }
 
-    fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
+    pub(super) fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
         GuestBootstrapConfig {
             guest: GuestInitConfig {
                 volumes: vec![],
@@ -629,7 +642,7 @@ mod tests {
         guest_with_bootstrap(version, safe_managed_volume_sub_path, tonic::Code::Ok)
     }
 
-    fn guest_with_bootstrap(
+    pub(super) fn guest_with_bootstrap(
         version: &'static str,
         safe_managed_volume_sub_path: bool,
         bootstrap_status: tonic::Code,
@@ -741,8 +754,8 @@ mod tests {
 
         let (result, calls) = run_with_guest(tonic::Code::Unimplemented, true, true).await;
         assert!(
-            !result.unwrap().started,
-            "legacy initialization only creates init"
+            result.unwrap().started,
+            "legacy fallback auto-starts init when requested"
         );
         assert_eq!(calls, [1, 1, 1]);
     }
@@ -923,6 +936,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/guest_init_bootstrap.rs"]
+mod bootstrap_tests;
 
 #[cfg(test)]
 #[path = "tests/guest_init_concurrent.rs"]

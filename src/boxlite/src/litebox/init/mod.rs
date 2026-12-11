@@ -44,9 +44,10 @@ pub(crate) use crate::litebox::box_impl::LiveState;
 /// post-build persistence and calls [`Self::disarm_into_live_state`]. On a
 /// fresh start or restart, any failure or early drop before that point drops
 /// the armed guard and stops the VM (including detached shims whose workload
-/// Bootstrap already started). Runtime shutdown aborts only non-detached
-/// `auto_start` builds; detached builds complete persistence so `runtime.get()`
-/// can reattach later. On adoption of a `Running` box, `guard` is already
+/// Bootstrap already started). Runtime shutdown aborts non-detached
+/// `auto_start` builds immediately; detached builds get a bounded grace
+/// period before aborting and rolling back, otherwise completing persistence so
+/// `runtime.get()` can reattach later. On adoption of a `Running` box, `guard` is already
 /// disarmed so dropping `BuiltBox` leaves the live VM untouched.
 pub(crate) struct BuiltBox {
     guard: types::CleanupGuard,
@@ -174,10 +175,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+pub(super) use tasks::GuestInitTask;
 pub(crate) use tasks::PortPublishTask;
 use tasks::{
-    BootAssetsTask, ContainerRootfsTask, FilesystemTask, GuestConnectTask, GuestInitTask,
-    GuestRootfsTask, InitCtx, VmmAttachTask, VmmSpawnTask,
+    BootAssetsTask, ContainerRootfsTask, FilesystemTask, GuestConnectTask, GuestRootfsTask,
+    InitCtx, VmmAttachTask, VmmSpawnTask,
 };
 pub(crate) use types::InitPipelineContext;
 
@@ -361,7 +363,7 @@ impl BoxBuilder {
         // leave init staged until the pipeline has finished publishing them.
         let auto_start = auto_start && config.options.ports.is_empty();
         let status = state.status;
-        if status != BoxStatus::Running && auto_start && shutdown_token.is_cancelled() {
+        if status != BoxStatus::Running && shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(format!(
                 "Container start cancelled for box {}",
                 config.id
@@ -794,63 +796,8 @@ mod required_start_safety_tests {
             );
         }
     }
-
-    #[tokio::test]
-    async fn build_failure_syncs_cached_box_state_to_failed() {
-        use crate::litebox::config::ContainerRuntimeConfig;
-        use crate::runtime::{
-            id::BoxIDMint,
-            options::{BoxOptions, BoxliteOptions, RootfsSpec},
-            rt_impl::RuntimeImpl,
-            types::ContainerID,
-        };
-
-        let home = tempfile::tempdir().unwrap();
-        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
-            home_dir: home.path().into(),
-            image_registries: vec![],
-            ..Default::default()
-        })
-        .unwrap();
-        let id = BoxIDMint::mint();
-        let config = BoxConfig {
-            id: id.clone(),
-            name: None,
-            created_at: chrono::Utc::now(),
-            container: ContainerRuntimeConfig {
-                id: ContainerID::new(),
-            },
-            options: BoxOptions {
-                rootfs: RootfsSpec::RootfsPath("/nonexistent/boxlite/test/rootfs".into()),
-                auto_delete: Some(0),
-                ..Default::default()
-            },
-            engine_kind: crate::vmm::VmmKind::Libkrun,
-            box_home: runtime.layout.boxes_dir().join(id.as_str()),
-        };
-        let state = BoxState::new();
-        runtime.box_manager.add_box(&config, &state).unwrap();
-        let cached_state = Arc::new(parking_lot::RwLock::new(state.clone()));
-
-        let builder = BoxBuilder::new(
-            runtime.clone(),
-            config,
-            state,
-            Some(Arc::clone(&cached_state)),
-        )
-        .unwrap();
-        let err = builder
-            .build(false, CancellationToken::new())
-            .await
-            .err()
-            .expect("missing rootfs path must fail build");
-        assert!(!err.to_string().is_empty());
-
-        let cached = cached_state.read();
-        assert_eq!(cached.status, BoxStatus::Failed);
-        assert!(cached.error_reason.is_some());
-
-        let persisted = runtime.box_manager.update_box(&id).unwrap();
-        assert_eq!(persisted.status, BoxStatus::Failed);
-    }
 }
+
+#[cfg(test)]
+#[path = "tests/build_rollback.rs"]
+mod build_rollback_tests;
