@@ -19,6 +19,10 @@ import { fileURLToPath } from 'node:url'
 import { RunnerUpdateError, compareHostsIn, updateRunners, type Host } from '../src/runner-update.ts'
 import type { CommandResult, RunCommand } from '../src/upgrade-runners.ts'
 
+import { resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { kernelDeployment } from '../stack/runner-kernel.ts'
+import { renderPolicyScripts } from '../stack/runner-upgrade.ts'
+
 const ok = (stdout = ''): CommandResult => ({ ok: true, status: 0, stdout, stderr: '' })
 
 /**
@@ -45,6 +49,8 @@ const awsFleet = (calls: string[][] = []): RunCommand => {
 }
 
 const gcpFleet = (calls: string[][] = []): RunCommand => {
+  const installed = resolveRunnerBinary({ configRoot: new URL('../..', import.meta.url).pathname, environment: { VERSION: '1.2.3' } })
+  const scripts = renderPolicyScripts({ binary: installed, identity: installed.identity, port: 3003 })
   return (file, args) => {
     calls.push([file, ...args])
     if (file === 'git') return ok('a'.repeat(40))
@@ -91,7 +97,7 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
               resourceGroups: [{
                 resources: [
                   ...(fleet ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }]),
-                  { id: 'swap-binary', exec: { enforce: { script: 'old binary' } } },
+                  { id: 'swap-binary', exec: { validate: { interpreter: 'NONE', script: scripts.validate }, enforce: { interpreter: 'NONE', script: scripts.enforce } } },
                 ],
               }],
             },
@@ -131,10 +137,13 @@ const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws') =>
       assert.equal(components, 'runner')
       assert.equal(scope.stage, 'dev2')
       for (const batch of manual!.batches) {
-        run('pulumi', ['up', batch.name, batch.zone, JSON.stringify(batch.osPolicies)])
+        run('pulumi', ['up', batch.name, batch.zone, JSON.stringify(batch.rolloutPolicies ?? batch.osPolicies)])
         batch.waitForCompliance('new-revision')
       }
       run('pulumi', ['boot', manual!.binary.identity])
+      for (const batch of manual!.batches.filter(b => b.rolloutPolicies)) {
+        run('pulumi', ['confirm', batch.name, batch.zone, JSON.stringify(batch.osPolicies)])
+      }
       return 0
     },
     run,
@@ -420,10 +429,54 @@ test('manual rollback publishes its selected boot target after policy compliance
   const calls: string[][] = []
   const result = await drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], gcpFleet(calls), 'gcp')
   assert.equal(result, 0)
-  assert.deepEqual(calls.at(-1), ['pulumi', 'boot', '1.2.1'])
+  assert.deepEqual(calls.filter(call => call[0] === 'pulumi').map(call => call[1]), ['up', 'up', 'boot', 'confirm', 'confirm'])
+  for (const first of calls.filter(call => call[1] === 'up')) {
+    const final = calls.find(call => call[1] === 'confirm' && call[2] === first[2])!
+    const validator = (call: string[]) => JSON.parse(call[4]!)[0].resourceGroups[0].resources.at(-1).exec.validate.script
+    assert.notEqual(validator(first), validator(final))
+    assert.ok(validator(first).startsWith(validator(final)))
+  }
   assert.ok(calls.every(call => !(call[0] === 'gcloud' && call[4] === 'update')))
 })
 
+
+for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kernel'] as const) {
+  test(`manual rollback preflights each batch's kernel: ${scenario}`, async () => {
+    const calls: string[][] = []
+    const cloud = gcpFleet(calls)
+    const installed = resolveRunnerBinary({ configRoot: new URL('../..', import.meta.url).pathname, environment: { VERSION: '1.2.3' } })
+    const kernelFor = (fleet: boolean) => ({ sha256: (fleet ? 'a' : 'b').repeat(64), url: `https://example.test/${fleet ? 'fleet' : 'canary'}.bin` })
+    const run: RunCommand = (file, args) => {
+      const result = cloud(file, args)
+      if (args[2] !== 'os-policy-assignments' || args[3] !== 'describe') return result
+      const live = JSON.parse(result.stdout)
+      const fleet = args[4]!.endsWith('-fleet')
+      const kernel = kernelFor(fleet)
+      const scripts = renderPolicyScripts({ binary: installed, identity: installed.identity, port: fleet ? 4002 : 4001, kernel })
+      const swap = live.osPolicies[0].resourceGroups[0].resources.at(-1).exec
+      swap.validate.script = scripts.validate
+      swap.enforce.script = scripts.enforce
+      if (fleet && scenario === 'inconsistent kernel') swap.enforce.script = scripts.enforce.replaceAll(kernel.sha256, 'c'.repeat(64))
+      if (fleet && scenario === 'ambiguous kernel') swap.validate.script += kernelDeployment(kernel, 4002).setup
+      return ok(JSON.stringify(live))
+    }
+    const deploy = () => drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], run, 'gcp')
+    if (scenario !== 'deployed pins') {
+      await assert.rejects(deploy, /runner-binary-fleet.*kernel/i)
+      assert.ok(calls.every(call => call[0] !== 'pulumi'))
+      return
+    }
+    assert.equal(await deploy(), 0)
+    for (const update of calls.filter(call => call[1] === 'up' || call[1] === 'confirm')) {
+      const fleet = update[2]!.endsWith('-fleet')
+      const expected = kernelDeployment(kernelFor(fleet), fleet ? 4002 : 4001)
+      const swap = JSON.parse(update[4]!)[0].resourceGroups[0].resources.at(-1).exec
+      assert.ok(swap.validate.script.includes(expected.setup), 'validator must retain its deployed kernel')
+      assert.ok(swap.enforce.script.includes(expected.enforce), 'enforcer must retain its deployed kernel')
+      assert.match(swap.enforce.script, /TARGET="1\.2\.1"/)
+    }
+  })
+}
 
 test('manual rollback names a stopped canary with the wrong installed version and withholds the fleet and boot steps', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'runner-rollback-'))

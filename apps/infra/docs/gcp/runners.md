@@ -78,9 +78,15 @@ A failed update, non-compliant policy, missing report or stale revision stops pr
 
 With `--allow-downgrade`, a disabled and stopped Runner can satisfy the binary policy only when its installed executable and release records verify the requested version. A missing or mismatched record leaves that host unconfirmed. The batch timeout lists the outstanding hosts.
 
-Before the canary, a manual release checks the recorded startup installer for every VM. An unrecognized or locally modified installer stops the rollout and names the VM. Use a standard `mdeploy --components runner` deployment to publish a recognized installer after reviewing the pending configuration.
+Before the canary, a manual release reads the kernel URL, SHA-256 and health port from each assignment’s binary policy. The validation and enforcement scripts must agree on a recognized kernel configuration. An unsupported configuration stops the command and names the assignment.
+
+A manual release also checks the recorded startup installer for every VM. An unrecognized or locally modified installer stops the rollout and names the VM. Use a standard `mdeploy --components runner` deployment to publish a recognized installer after reviewing the pending configuration.
 
 After the final batch, the stack changes only the artifact installer in each VM’s startup metadata. For example, a host deployed with `KRUN_USE_THP=0` retains that setting even if the stage store already requests `1`. Direct console edits and older tools can bypass the stack lock.
+
+With `--allow-downgrade`, boot publication starts a second OS Config rollout. Each batch must report compliance at the new assignment revision before the command returns success. A canary that reinstalls the old version during a reboot must converge again.
+
+Allow time for the extra canary and fleet rollouts, including up to 900 seconds per batch waiting for host reports after its assignment update. If confirmation fails, the boot target may already have changed. Retry the explicit rollback to confirm the selected release.
 
 Repair a canary THP failure before retrying, even if the binary swap finished.
 The command refuses `--host`, and the next mdeploy reasserts the checkout's policy target.

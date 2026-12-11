@@ -265,7 +265,9 @@ For an intentional rollback, run `npm run runner:update -- --stage <stage> --ver
 
 The command publishes the canary and then each zonal fleet policy. It waits for every targeted host to report compliance with that batch’s revision before advancing. After the final batch, it updates only the artifact installer in each VM’s checkpoint startup script.
 
-Pending stage configuration takes effect through a standard Runner deployment.
+Each manual batch retains the kernel pin and health port from its deployed binary policy. Pending stage configuration takes effect through a standard Runner deployment.
+
+With `--allow-downgrade`, the command confirms every host again after boot publication. It publishes a new assignment revision per batch so reports collected before a canary reboot cannot satisfy the final check.
 
 An explicit rollback checks the installed executable’s version, SHA-256 and release digest record on a stopped, disabled host. If verification fails, the batch stays unconfirmed and the timeout names the outstanding hosts.
 

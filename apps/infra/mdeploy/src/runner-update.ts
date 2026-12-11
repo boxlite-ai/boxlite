@@ -29,6 +29,8 @@
  * names a published version.
  */
 
+import { randomUUID } from 'node:crypto'
+import { publishedPolicyKernel } from '../stack/runner-kernel.ts'
 import { pulumiDeploy } from './pulumi.ts'
 import { assertAddressesAreNotSpent, fetchStageEnvironment, PULUMI_GROUP, rolloutGroups } from './env.ts'
 import { parseInvocation, type Options } from 'mstage/cli'
@@ -400,7 +402,7 @@ export const updateRunners = async ({
       const scripts = renderPolicyScripts({
         identity: binary.identity,
         binary,
-        port: RUNNER_PORT,
+        ...publishedPolicyKernel(batch.name, swaps[0].exec),
         allowDowngrade,
         requireServingVersion: resources.some(
           (resource: { id: string }) => resource.id === 'converge-unit-environment',
@@ -413,9 +415,13 @@ export const updateRunners = async ({
       if (typeof policy.revisionId !== 'string' || !policy.revisionId) {
         throw new RunnerUpdateError(`Missing revision for ${batch.name}; reconcile the assignment through mdeploy`)
       }
+      // Removing this temporary comment after metadata publication triggers a new agent evaluation.
+      const osPolicies = allowDowngrade ? structuredClone(policy.osPolicies) : policy.osPolicies
+      if (allowDowngrade) swaps[0].exec.validate.script += `# Rollback before boot publication: ${randomUUID()}\n`
       return {
         resourceName: batch.resourceName, name: batch.name, zone: batch.zone,
-        revision: policy.revisionId, osPolicies: policy.osPolicies,
+        revision: policy.revisionId, osPolicies,
+        rolloutPolicies: allowDowngrade ? policy.osPolicies : undefined,
         waitForCompliance: (revision: string) => {
           waitForPolicyCompliance({
             targets: batch.hosts.map(host => host.target), project: scope.project as string,
