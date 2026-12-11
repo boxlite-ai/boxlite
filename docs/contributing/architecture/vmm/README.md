@@ -609,8 +609,8 @@ setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
 paused, snapshot-capable VM on Linux x86_64. While export is pending or active,
 `request_pause`, `resume`, and another `export` are rejected.
 
-Legacy devices, reporting balloon, virtio-blk, virtio-console, virtio-net and
-active virtio-fs support snapshots; vsock and virtio-mem remain unsupported.
+Legacy devices, reporting balloon, virtio-blk, virtio-console, virtio-net,
+vsock and active virtio-fs support snapshots. Virtio-mem remains unsupported.
 
 Pause parks vCPUs after pending I/O, pauses workers and quiesces devices.
 The driver captures device states, then VM platform state. If capture fails,
