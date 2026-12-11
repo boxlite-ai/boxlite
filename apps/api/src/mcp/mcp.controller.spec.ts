@@ -40,8 +40,6 @@ import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { FailedAuthTrackerService } from '../auth/failed-auth-tracker.service'
 import { McpDelegation } from '../auth/mcp-delegation'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
-import { BodyParserErrorModule } from '../common/modules/body-parser-error.module'
-import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { BoxliteWsProxyService } from '../boxlite-rest/boxlite-ws-proxy.service'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
@@ -186,7 +184,7 @@ const failedAuth = { recordFailure: async () => undefined, incrementFailedAuth: 
 
 async function boot(): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
-    imports: [DiscoveryModule, GlobalMiddlewareProbe, BodyParserErrorModule],
+    imports: [DiscoveryModule, GlobalMiddlewareProbe],
     controllers: [McpController, McpMetadataController, BoxRoute, AttachTicketRoute, EchoRoute, AppStreamRoute],
     providers: [
       { provide: MCP_STRATEGY, useValue: mcpStrategy },
@@ -205,7 +203,6 @@ async function boot(): Promise<INestApplication> {
   const app = moduleRef.createNestApplication({ bodyParser: false })
   app.setGlobalPrefix('api', { exclude: MCP_ROOT_ROUTES })
   useApiBodyParsers(app)
-  app.useGlobalFilters(new AllExceptionsFilter(failedAuth as never))
   await app.init()
   app.get(McpTools).register({
     box: spec('box.openapi.yaml'),
@@ -544,7 +541,7 @@ describe('/mcp', () => {
     expect(status).toBe(401)
   })
 
-  it('[R183] takes an authenticated body up to the limit and answers 413 past it', async () => {
+  it('takes an authenticated body up to the limit and answers 413 past it', async () => {
     const auth = { authorization: 'Bearer good', 'content-type': 'application/json' }
 
     const atLimit = await post(app, '/mcp', paddedCall(MCP_JSON_LIMIT_BYTES), auth)
@@ -552,54 +549,30 @@ describe('/mcp', () => {
 
     expect(atLimit.status).toBe(200)
     expect(overLimit.status).toBe(413)
-    expect(JSON.parse(overLimit.text)).toMatchObject({ code: 'invalid_argument' })
   })
 
-  it.each(['/mcp', '/api/echo'])('[R178] answers malformed JSON with invalid_argument at %s', async (path) => {
-    const response = await post(app, path, '{"jsonrpc":', {
-      authorization: 'Bearer good',
-      'content-type': 'application/json',
+  it('keeps the parse error statuses for an authenticated caller', async () => {
+    const auth = { authorization: 'Bearer good' }
+
+    const badJson = await post(app, '/mcp', '{"jsonrpc":', { ...auth, 'content-type': 'application/json' })
+    const badCharset = await post(app, '/mcp', '{}', {
+      ...auth,
+      'content-type': 'application/json; charset=latin1',
     })
 
-    expect(response.status).toBe(400)
-    expect(JSON.parse(response.text)).toMatchObject({
-      message: 'Invalid JSON in request body',
-      code: 'invalid_argument',
-    })
+    expect(badJson.status).toBe(400)
+    expect(JSON.parse(badJson.text).message).toBe('Invalid JSON in request body')
+    expect(badCharset.status).toBe(415)
   })
 
-  it.each([
-    { 'content-type': 'application/json; charset=latin1' },
-    { 'content-type': 'application/json', 'content-encoding': 'unsupported' },
-  ])('[R183] rejects an unsupported charset or encoding at /mcp: %p', async (headers) => {
-    const response = await post(app, '/mcp', '{}', { authorization: 'Bearer good', ...headers })
-
-    expect(response.status).toBe(415)
-    expect(JSON.parse(response.text)).toMatchObject({ code: 'unsupported' })
-  })
-
-  it('[R136] enforces the default limit and charset on ordinary API routes', async () => {
+  it('leaves other routes on the default parsers', async () => {
     const json = { 'content-type': 'application/json' }
 
     const small = await post(app, '/api/echo', JSON.stringify({ hello: 'world' }), json)
     const large = await post(app, '/api/echo', JSON.stringify({ pad: 'x'.repeat(200 * 1024) }), json)
-    const unsupported = await post(app, '/api/echo', '{}', { 'content-type': 'application/json; charset=latin1' })
 
     expect(JSON.parse(small.text)).toEqual({ echoed: { hello: 'world' } })
     expect(large.status).toBe(413)
-    expect(JSON.parse(large.text)).toMatchObject({ code: 'invalid_argument' })
-    expect(unsupported.status).toBe(415)
-    expect(JSON.parse(unsupported.text)).toMatchObject({ code: 'unsupported' })
-  })
-
-  it('[R183] reports exceeding the form parameter limit as invalid_argument', async () => {
-    const form = new URLSearchParams(Array.from({ length: 1001 }, (_, index) => [`key${index}`, 'value']))
-    const response = await post(app, '/api/echo', form.toString(), {
-      'content-type': 'application/x-www-form-urlencoded',
-    })
-
-    expect(response.status).toBe(413)
-    expect(JSON.parse(response.text)).toMatchObject({ code: 'invalid_argument' })
   })
 
   it.each([

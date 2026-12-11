@@ -7,6 +7,7 @@ import {
   ConflictException,
   HttpException,
   Injectable,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common'
@@ -84,6 +85,8 @@ function isReady(box: ResumeBox): boolean {
 
 @Injectable()
 export class BoxAutoResumeService {
+  private readonly logger = new Logger(BoxAutoResumeService.name)
+
   constructor(
     private readonly boxService: BoxService,
     private readonly boxStateWaiter: BoxStateWaiterService,
@@ -162,7 +165,7 @@ export class BoxAutoResumeService {
       try {
         await this.redisLockProvider.unlock(lockKey)
       } catch (error) {
-        rethrowLockFailure(error)
+        this.logger.warn(`Failed to release auto-resume lock ${lockKey}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
   }

@@ -12,7 +12,6 @@ import { ApiKeyStrategy } from '../auth/api-key.strategy'
 import { JWT_REGEX } from '../auth/constants/jwt-regex.constant'
 import { JwtStrategy } from '../auth/jwt.strategy'
 import { isAuthContext, type AuthContext } from '../common/interfaces/auth-context.interface'
-import { DependencyOutageError } from '../exceptions/dependency-outage.exception'
 import type { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { SystemRole } from '../user/enums/system-role.enum'
@@ -66,15 +65,11 @@ export class McpAuthGuard implements CanActivate {
     try {
       payload = await this.jwtStrategy.verifyMcpToken(token, audience)
     } catch (error) {
-      // JOSE uses its base error for failed HTTP responses and unreadable key sets.
-      if (
-        error instanceof errors.JWKSTimeout ||
-        error instanceof errors.JWKSInvalid ||
-        (error instanceof errors.JOSEError && error.constructor === errors.JOSEError)
-      ) {
-        throw new DependencyOutageError('upstream_unavailable', 'The identity provider is unavailable.')
+      // A bad signature, issuer, audience or expiry is a 401; anything else keeps
+      // its own status.
+      if (error instanceof errors.JOSEError) {
+        throw new UnauthorizedException()
       }
-      if (error instanceof errors.JOSEError) throw new UnauthorizedException()
       throw error
     }
     const user = await this.jwtStrategy.validate(request, payload)

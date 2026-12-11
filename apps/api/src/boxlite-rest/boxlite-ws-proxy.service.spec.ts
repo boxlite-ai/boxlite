@@ -1070,6 +1070,30 @@ describe('BoxliteWsProxyService', () => {
         expectRefusal(socket, 504, 'timeout')
       })
 
+      it('preserves or defaults Retry-After on transient 503 Runner attach refusals', async () => {
+        const upstream = await handOff(buildAuthHarness())
+        const upstreamReq = fakeProxyReq()
+        upstream.proxyReqWs(upstreamReq as never, upstream.req, upstream.socket as never, {} as never, Buffer.alloc(0))
+        upstreamReq.emit('response', {
+          statusCode: 503,
+          headers: { 'x-boxlite-error-code': 'upstream_unavailable', 'retry-after': '12' },
+          resume: jest.fn(),
+        })
+        expectRefusal(upstream.socket, 503, 'upstream_unavailable')
+        expect(String(upstream.socket.end.mock.calls[0]?.[0])).toContain('Retry-After: 12')
+
+        const fallback = await handOff(buildAuthHarness())
+        const fallbackReq = fakeProxyReq()
+        fallback.proxyReqWs(fallbackReq as never, fallback.req, fallback.socket as never, {} as never, Buffer.alloc(0))
+        fallbackReq.emit('response', {
+          statusCode: 503,
+          headers: { 'x-boxlite-error-code': 'upstream_unavailable' },
+          resume: jest.fn(),
+        })
+        expectRefusal(fallback.socket, 503, 'upstream_unavailable')
+        expect(String(fallback.socket.end.mock.calls[0]?.[0])).toContain('Retry-After: 5')
+      })
+
       it('leaves a fresh runner socket to the client-facing handshake deadline', async () => {
         jest.useFakeTimers()
         try {

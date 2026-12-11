@@ -52,7 +52,7 @@ describe('audit targets at HTTP boundaries', () => {
       controllers: [BoxliteBoxController],
       providers: [
         { provide: BoxService, useValue: boxes },
-        { provide: BoxStateWaiterService, useValue: { waitForStarted } },
+        { provide: BoxStateWaiterService, useValue: { assertSubscribed: async () => undefined, waitForStarted } },
         { provide: CommerceBoxLimitService, useValue: { resolveMaxCreatedBoxes: async () => 10 } },
         { provide: CheckpointRecoverService, useValue: { createBox: createFromCheckpoint } },
         { provide: BoxUsageService, useValue: {} },

@@ -174,12 +174,16 @@ export class BoxliteBoxController {
     const readOnlyRequested =
       dto.volumes?.some((volume) => volume.read_only === true) || dto.mounts?.some((mount) => mount.read_only === true)
     if (readOnlyRequested && this.config?.get('volume.readOnlyEnabled') !== true) {
-      throw new BadRequestException(
-        'VOLUME_READ_ONLY_DISABLED: read-only managed volumes are not enabled for this deployment',
-      )
+      throw new BadRequestException({
+        message: 'VOLUME_READ_ONLY_DISABLED: read-only managed volumes are not enabled for this deployment',
+        code: 'invalid_argument',
+      })
     }
     if (dto.mounts?.length && this.config?.get('volume.typedMountsEnabled') !== true) {
-      throw new BadRequestException('VOLUME_MOUNT_OPTIONS_DISABLED: typed mounts are not enabled for this deployment')
+      throw new BadRequestException({
+        message: 'VOLUME_MOUNT_OPTIONS_DISABLED: typed mounts are not enabled for this deployment',
+        code: 'invalid_argument',
+      })
     }
 
     const createBoxDto = createBoxToCreateBox(dto)

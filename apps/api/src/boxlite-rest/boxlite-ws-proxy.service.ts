@@ -75,19 +75,40 @@ type AttachAuthResult = AttachAuth | AttachRefusal | null
 const invalidUpgrade = { message: 'Invalid WebSocket upgrade', code: 'invalid_argument' }
 const internalError = { message: 'An unexpected error occurred.', code: 'internal' }
 
+const TRANSIENT_503_CODES: Record<string, true> = {
+  upstream_unavailable: true,
+  engine_unavailable: true,
+  database_error: true,
+  idempotency_storage_unavailable: true,
+}
+
+function parseRetryAfterSeconds(header: string | string[] | undefined): number | undefined {
+  const raw = Array.isArray(header) ? header[0] : header
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return undefined
+  const seconds = Number(raw.trim())
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
+}
+
 function attachRefusal(error: unknown): AttachRefusal {
   if (error instanceof HttpException) {
     const status = error.getStatus() === 408 ? 504 : error.getStatus()
     const body = error.getResponse() as Partial<AttachError>
+    const code = typeof body.code === 'string' ? body.code : errorCodeForStatus(status)
+    const retryAfter =
+      error instanceof DependencyOutageError
+        ? error.retryAfterSeconds
+        : status === 503 && Object.hasOwn(TRANSIENT_503_CODES, code)
+          ? 5
+          : undefined
     return {
       status,
       error: {
         message: typeof body.message === 'string' ? body.message : error.message,
-        code: typeof body.code === 'string' ? body.code : errorCodeForStatus(status),
+        code,
         ...(body.boxId ? { boxId: body.boxId } : {}),
         ...(typeof body.recoverable === 'boolean' ? { recoverable: body.recoverable } : {}),
       },
-      ...(error instanceof DependencyOutageError ? { retryAfter: error.retryAfterSeconds } : {}),
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
     }
   }
   return { status: 500, error: internalError }
@@ -248,10 +269,19 @@ export class BoxliteWsProxyService {
                   ? header
                   : errorCodeForStatus(status)
               response.resume()
-              respondAndClose(socket, status === 500 && code === 'upstream_unavailable' ? 503 : status, {
-                message: STATUS_CODES[status] ?? 'Runner refused WebSocket upgrade',
-                code,
-              })
+              const finalStatus = status === 500 && code === 'upstream_unavailable' ? 503 : status
+              const retryAfter =
+                parseRetryAfterSeconds(response.headers['retry-after']) ??
+                (finalStatus === 503 && Object.hasOwn(TRANSIENT_503_CODES, code) ? 5 : undefined)
+              respondAndClose(
+                socket,
+                finalStatus,
+                {
+                  message: STATUS_CODES[finalStatus] ?? 'Runner refused WebSocket upgrade',
+                  code,
+                },
+                retryAfter,
+              )
             })
             propagation.inject(handshake.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
           }

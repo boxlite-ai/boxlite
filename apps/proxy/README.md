@@ -59,10 +59,10 @@ port has an active tunnel and the caller meets its access policy. It resolves th
 
 The first label of the host is `<port>-<id>`, where `<id>` takes one of two forms:
 
-| `<id>`     | Meaning                                                           | Minted by                                                                           |
-| ---------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `<id>`     | Meaning                                                           | Minted by                                                                    |
+| ---------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `d-<hex>`  | Hex-encoded box ID: box IDs are mixed-case, and hostnames are not | `getNetworkTunnelUrl` in [`box.service.ts`](../api/src/box/services/box.service.ts) |
-| `<box ID>` | Raw box ID, still accepted from URLs minted before the encoding   | nothing current                                                                     |
+| `<box ID>` | Raw box ID, still accepted from URLs minted before the encoding   | nothing current                                                              |
 
 The proxy root host serves the utility routes listed in
 [service interfaces](../../docs/contributing/architecture/platform/api.md#preview-proxy-api).
@@ -110,10 +110,10 @@ TargetSSLProxy using its Certificate Manager map; this feature does not enable l
 
 ## Request paths
 
-| Request                           | Upstream                                                     | Access rule                                   |
-| --------------------------------- | ------------------------------------------------------------ | --------------------------------------------- |
-| HTTP or WebSocket to a guest port | Reverse proxy over a runner CONNECT tunnel to the guest port | Inbound enabled and active tunnel declaration |
-| Raw `CONNECT` to a guest port     | TCP tunnel through the runner                                | Inbound enabled and active tunnel declaration |
+| Request                          | Upstream                                                      | Access rule                              |
+| -------------------------------- | ------------------------------------------------------------- | ---------------------------------------- |
+| HTTP or WebSocket to a guest port | Reverse proxy over a runner CONNECT tunnel to the guest port  | Inbound enabled and active tunnel declaration |
+| Raw `CONNECT` to a guest port    | TCP tunnel through the runner                                 | Inbound enabled and active tunnel declaration |
 
 The HTTP path in code:
 
@@ -245,34 +245,34 @@ cannot change logs already written by the edge.
 
 ## Failure responses
 
-| Situation                                                                                     | HTTP or WebSocket                                                                                                                                                                                                          | `CONNECT`                                                                                 |
-| --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| The API refuses the Box owner for a negative balance                                          | `403 insufficient_balance` · `Insufficient balance. Top up your organization to continue.`                                                                                                                                 | Same response                                                                             |
-| The preview authority, port, or encoded Box ID is malformed                                   | `400 invalid_argument` · message describes the invalid input                                                                                                                                                               | `400 invalid_argument` · `invalid tunnel host` or `invalid tunnel box ID`                 |
-| The Box has inbound access disabled                                                           | `403 permission_denied` · `box inbound access is disabled`                                                                                                                                                                 | Same response                                                                             |
-| The Box is missing or hidden from the caller                                                  | `404 not_found` · `box not found` or the API's message                                                                                                                                                                     | Same response                                                                             |
-| The domain has no reachable binding or the port has no active tunnel                          | `404 not_found` · `not found: domain not found` or `tunnel not found`                                                                                                                                                      | `404 not_found` · `tunnel not found`                                                      |
-| A private tunnel receives no usable credential                                                | `302` to OIDC for HTML navigation when OIDC is configured, otherwise `401 unauthenticated` · `private tunnel requires an API key, JWT, or access token`                                                                    | `401 unauthenticated` · `private tunnel requires an API key, JWT, or access token`        |
-| A private tunnel receives an invalid credential or a rechecked session grant has changed      | `401 unauthenticated` · `invalid tunnel token`, `invalid platform credential`, or `tunnel session changed`                                                                                                                 | Same response                                                                             |
-| An access token parameter is malformed or the caller supplies conflicting credentials         | `400 invalid_argument` · `invalid tunnel token parameter`, `invalid tunnel token`, or `ambiguous tunnel credentials`                                                                                                       | Same response                                                                             |
-| A cookie-authenticated cross-origin request is denied                                         | `403 permission_denied` · `cross-origin tunnel session denied`                                                                                                                                                             | Same response                                                                             |
-| The inbound mode lookup is unavailable after retries                                          | `503 upstream_unavailable` · `box inbound mode unavailable` or the API's message                                                                                                                                           | Same response                                                                             |
-| The API rejects the proxy's credential during inbound, Runner, or readiness lookup            | `503 upstream_unavailable` · `box inbound mode unavailable`, `runner lookup unavailable`, or `box readiness unavailable`                                                                                                   | Same response                                                                             |
-| The inbound lookup returns an unreadable or invalid mode                                      | `502 upstream_unavailable` · `invalid box inbound mode response`, or `504 timeout` with that message on a read deadline                                                                                                    | Same response                                                                             |
-| The domain, tunnel access, or bearer validation lookup fails                                  | `502 upstream_unavailable` · the domain lookup error, `tunnel access unavailable`, `invalid tunnel access response`, or `platform authorization unavailable`. A typed deadline returns `504 timeout` with the same message | Same status and code. A domain lookup error uses `tunnel access unavailable`              |
-| A readiness request reports a suspended organization                                          | `403 permission_denied` · `Organization is suspended`                                                                                                                                                                      | Same response                                                                             |
-| The Box is stopped with auto-resume disabled or is in a state that prevents resume            | `409 invalid_state` or `409 stopped` · the API's message, such as `Box <id> has auto-resume disabled`                                                                                                                      | Same response                                                                             |
-| The API reports an engine or internal Box failure                                             | `503 engine_unavailable` for a temporary engine failure or `500 internal` for an internal or unclassified failure · the API's message and `boxId` when supplied                                                            | Same response                                                                             |
-| The API reports a customer-attributed Box failure                                             | `400 invalid_argument`, `409 invalid_state`, `422 image_pull_failed`, or `429 resource_exhausted` · the API's message and `boxId` when supplied                                                                            | Same response                                                                             |
-| The API reports a non-initializing `UNKNOWN` state                                            | `503 upstream_unavailable` · `Box <id> cannot be resumed (state: unknown)`                                                                                                                                                 | Same response                                                                             |
-| The readiness request fails unexpectedly and the port stays closed until the wake budget ends | `503 upstream_unavailable` · `box readiness unavailable`, with `Retry-After: 3`                                                                                                                                            | Same response                                                                             |
-| The wake budget ends while startup is still in progress                                       | `503 BOX_STARTING` · `box is starting; retry shortly`, with `Retry-After: 3`                                                                                                                                               | Same response                                                                             |
-| The runner or a running Box's port is unreachable                                             | `502 upstream_unavailable` · `box unreachable`                                                                                                                                                                             | Same response                                                                             |
-| The proxy times out opening the Runner tunnel                                                 | `504 timeout` · `box unreachable`                                                                                                                                                                                          | Same response                                                                             |
-| The proxy times out waiting for guest HTTP response headers                                   | `504 timeout` · `box unreachable`                                                                                                                                                                                          | Guest HTTP headers are carried inside the open tunnel                                     |
-| The proxy cannot create or renew a browser tunnel session                                     | `500 internal` · `cannot create tunnel session` or `cannot renew tunnel session`                                                                                                                                           | `CONNECT` does not issue or renew browser sessions                                        |
-| The server cannot hand the HTTP connection to the tunnel handler                              | Not applicable                                                                                                                                                                                                             | `500 internal` · `connection hijacking unavailable`                                       |
-| Client connection takeover or the opening handshake fails during transport                    | Not applicable                                                                                                                                                                                                             | The connection closes and the proxy logs a transport failure event without an HTTP status |
+| Situation                                                  | HTTP or WebSocket                                                   | `CONNECT`                    |
+| ---------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------- |
+| The API refuses the Box owner for a negative balance | `403 insufficient_balance` · `Insufficient balance. Top up your organization to continue.` | Same response |
+| The preview authority, port, or encoded Box ID is malformed | `400 invalid_argument` · message describes the invalid input | `400 invalid_argument` · `invalid tunnel host` or `invalid tunnel box ID` |
+| The Box has inbound access disabled | `403 permission_denied` · `box inbound access is disabled` | Same response |
+| The Box is missing or hidden from the caller | `404 not_found` · `box not found` or the API's message | Same response |
+| The domain has no reachable binding or the port has no active tunnel | `404 not_found` · `not found: domain not found` or `tunnel not found` | `404 not_found` · `tunnel not found` |
+| A private tunnel receives no usable credential | `302` to OIDC for HTML navigation when OIDC is configured, otherwise `401 unauthenticated` · `private tunnel requires an API key, JWT, or access token` | `401 unauthenticated` · `private tunnel requires an API key, JWT, or access token` |
+| A private tunnel receives an invalid credential or a rechecked session grant has changed | `401 unauthenticated` · `invalid tunnel token`, `invalid platform credential`, or `tunnel session changed` | Same response |
+| An access token parameter is malformed or the caller supplies conflicting credentials | `400 invalid_argument` · `invalid tunnel token parameter`, `invalid tunnel token`, or `ambiguous tunnel credentials` | Same response |
+| A cookie-authenticated cross-origin request is denied | `403 permission_denied` · `cross-origin tunnel session denied` | Same response |
+| The inbound mode lookup is unavailable after retries | `503 upstream_unavailable` · `box inbound mode unavailable` or the API's message | Same response |
+| The API rejects the proxy's credential during inbound, Runner, or readiness lookup | `503 upstream_unavailable` · `box inbound mode unavailable`, `runner lookup unavailable`, or `box readiness unavailable` | Same response |
+| The inbound lookup returns an unreadable or invalid mode | `502 upstream_unavailable` · `invalid box inbound mode response`, or `504 timeout` with that message on a read deadline | Same response |
+| The domain, tunnel access, or bearer validation lookup fails | `502 upstream_unavailable` · the domain lookup error, `tunnel access unavailable`, `invalid tunnel access response`, or `platform authorization unavailable`. A typed deadline returns `504 timeout` with the same message | Same status and code. A domain lookup error uses `tunnel access unavailable` |
+| A readiness request reports a suspended organization | `403 permission_denied` · `Organization is suspended` | Same response |
+| The Box is stopped with auto-resume disabled or is in a state that prevents resume | `409 invalid_state` or `409 stopped` · the API's message, such as `Box <id> has auto-resume disabled` | Same response |
+| The API reports an engine or internal Box failure | `503 engine_unavailable` for a temporary engine failure or `500 internal` for an internal or unclassified failure · the API's message and `boxId` when supplied | Same response |
+| The API reports a customer-attributed Box failure | `400 invalid_argument`, `409 invalid_state`, `422 image_pull_failed`, or `429 resource_exhausted` · the API's message and `boxId` when supplied | Same response |
+| The API reports a non-initializing `UNKNOWN` state | `503 upstream_unavailable` · `Box <id> cannot be resumed (state: unknown)` | Same response |
+| The readiness request fails unexpectedly and the port stays closed until the wake budget ends | `503 upstream_unavailable` · `box readiness unavailable`, with `Retry-After: 3` | Same response |
+| The wake budget ends while startup is still in progress | `503 BOX_STARTING` · `box is starting; retry shortly`, with `Retry-After: 3` | Same response |
+| The runner or a running Box's port is unreachable | `502 upstream_unavailable` · `box unreachable` | Same response |
+| The proxy times out opening the Runner tunnel | `504 timeout` · `box unreachable` | Same response |
+| The proxy times out waiting for guest HTTP response headers | `504 timeout` · `box unreachable` | Guest HTTP headers are carried inside the open tunnel |
+| The proxy cannot create or renew a browser tunnel session | `500 internal` · `cannot create tunnel session` or `cannot renew tunnel session` | `CONNECT` does not issue or renew browser sessions |
+| The server cannot hand the HTTP connection to the tunnel handler | Not applicable | `500 internal` · `connection hijacking unavailable` |
+| Client connection takeover or the opening handshake fails during transport | Not applicable | The connection closes and the proxy logs a transport failure event without an HTTP status |
 
 HTTP and WebSocket refusals and pre-tunnel `CONNECT` refusals carry a JSON body with `message`
 and `code`. The `CONNECT` column describes the response before the tunnel opens. Once it opens,
@@ -313,12 +313,12 @@ per-box cache drops reports made within the previous 45 seconds.
 
 ## Caches
 
-| Cache                     | Key                      | TTL   |
-| ------------------------- | ------------------------ | ----- |
-| Box inbound mode          | box ID                   | 3 s   |
-| Runner URL and API key    | box ID                   | 2 min |
+| Cache                     | Key                 | TTL   |
+| ------------------------- | ------------------- | ----- |
+| Box inbound mode          | box ID              | 3 s   |
+| Runner URL and API key    | box ID              | 2 min |
 | Rejected credential       | box ID + credential hash | 2 min |
-| Activity already reported | box ID                   | 45 s  |
+| Activity already reported | box ID              | 45 s  |
 
 The caches live in Redis when `REDIS_HOST` is set, as in the local stack
 ([`native.py`](../infra-local/compose/native.py)). Otherwise each process keeps its own caches in
@@ -345,14 +345,14 @@ caches in memory unless its stage adds them.
 The preview host format and the reserved paths are the proxy's public contract. Everything below
 is internal and changes together with the API and the runner.
 
-| Service | Call                                                                                     | Credential                                                   |
-| ------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| API     | `GET /api/config` at startup, for unset OIDC settings                                    | `PROXY_API_KEY`                                              |
-| API     | `GET /api/preview/{boxId}/inbound`, `POST /api/preview/{boxId}/tunnels/{port}/access`    | `PROXY_API_KEY`                                              |
-| API     | `GET /api/preview/{boxId}/access`                                                        | The caller's bearer token                                    |
-| API     | `GET /api/runners/by-box/{boxId}`, `POST /api/box/{boxId}/last-activity`                 | `PROXY_API_KEY`                                              |
-| API     | `POST /api/preview/{boxId}/ensure-ready`, when the runner reports the box is not running | `PROXY_API_KEY`                                              |
-| Runner  | `CONNECT /v1/boxes/{boxId}/network/tunnel?port={port}`                                   | The runner's key from `by-box`, in `X-BoxLite-Authorization` |
+| Service | Call                                                                                                     | Credential                                              |
+| ------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| API     | `GET /api/config` at startup, for unset OIDC settings                                                    | `PROXY_API_KEY`                                         |
+| API     | `GET /api/preview/{boxId}/inbound`, `POST /api/preview/{boxId}/tunnels/{port}/access`                                                    | `PROXY_API_KEY`                                         |
+| API     | `GET /api/preview/{boxId}/access`                                                                        | The caller's bearer token                               |
+| API     | `GET /api/runners/by-box/{boxId}`, `POST /api/box/{boxId}/last-activity`                                 | `PROXY_API_KEY`                                         |
+| API     | `POST /api/preview/{boxId}/ensure-ready`, when the runner reports the box is not running                 | `PROXY_API_KEY`                                         |
+| Runner  | `CONNECT /v1/boxes/{boxId}/network/tunnel?port={port}`                                                   | The runner's key from `by-box`, in `X-BoxLite-Authorization` |
 
 ## Configuration
 
@@ -360,22 +360,22 @@ Settings come from the environment. `.env`, then `.env.local`, then `.env.produc
 working directory override it, but loading stops at the first file that is missing
 ([`config.go`](cmd/proxy/config/config.go)).
 
-| Variable                                                                                                                   | Purpose                                                                                                            |
-| -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `PROXY_PORT`                                                                                                               | Listen port (required)                                                                                             |
-| `PROXY_PROTOCOL`                                                                                                           | `http` or `https`, for redirects and `X-Forwarded-Proto` (required)                                                |
-| `PROXY_API_KEY`                                                                                                            | Bearer key for API calls; fallback input to purpose-separated session signing (required)                           |
-| `PROXY_APP_DOMAIN`                                                                                                         | Platform app-domain root (the stage's `STACK_USER_DOMAIN`); the root itself is excluded from app lookup            |
-| `PROXY_DOMAIN`                                                                                                             | Generated-host namespace; if omitted, derived from the API proxy URL template                                      |
-| `BOXLITE_API_URL`                                                                                                          | Control-plane API base URL, ending in `/api` (required)                                                            |
-| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_DOMAIN`, `OIDC_PUBLIC_DOMAIN`, `OIDC_AUDIENCE`                               | Login for private tunnels; an unset client ID, domain, or audience comes from the API's `/config` at startup       |
-| `TUNNEL_COOKIE_KEY`                                                                                                        | Optional independent cookie-signing secret, shared by all proxy replicas; rotating it invalidates browser sessions |
-| `COOKIE_DOMAIN`                                                                                                            | Legacy setting; platform session and login cookies are always host-only                                            |
-| `ENABLE_TLS`, `TLS_CERT_FILE`, `TLS_KEY_FILE`                                                                              | Serve TLS directly; platform auth cookies are always `Secure`                                                      |
-| `REDIS_HOST` and the other `REDIS_*` settings                                                                              | Shared caches                                                                                                      |
-| `PREVIEW_WARNING_ENABLED`                                                                                                  | Browser warning page                                                                                               |
-| `SHUTDOWN_TIMEOUT_SEC`                                                                                                     | Drain limit                                                                                                        |
-| `OTEL_LOGGING_ENABLED`, `OTEL_TRACING_ENABLED`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `ENVIRONMENT` | Telemetry                                                                                                          |
+| Variable                                                                         | Purpose                                                                                 |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `PROXY_PORT`                                                                     | Listen port (required)                                                                  |
+| `PROXY_PROTOCOL`                                                                 | `http` or `https`, for redirects and `X-Forwarded-Proto` (required)                     |
+| `PROXY_API_KEY`                                                                  | Bearer key for API calls; fallback input to purpose-separated session signing (required)                          |
+| `PROXY_APP_DOMAIN`                                                               | Platform app-domain root (the stage's `STACK_USER_DOMAIN`); the root itself is excluded from app lookup      |
+| `PROXY_DOMAIN`                                                                  | Generated-host namespace; if omitted, derived from the API proxy URL template |
+| `BOXLITE_API_URL`                                                                | Control-plane API base URL, ending in `/api` (required)                                 |
+| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_DOMAIN`, `OIDC_PUBLIC_DOMAIN`, `OIDC_AUDIENCE` | Login for private tunnels; an unset client ID, domain, or audience comes from the API's `/config` at startup |
+| `TUNNEL_COOKIE_KEY` | Optional independent cookie-signing secret, shared by all proxy replicas; rotating it invalidates browser sessions |
+| `COOKIE_DOMAIN`                                                                  | Legacy setting; platform session and login cookies are always host-only                                            |
+| `ENABLE_TLS`, `TLS_CERT_FILE`, `TLS_KEY_FILE`                                    | Serve TLS directly; platform auth cookies are always `Secure`                       |
+| `REDIS_HOST` and the other `REDIS_*` settings                                    | Shared caches                                                                           |
+| `PREVIEW_WARNING_ENABLED`                                                        | Browser warning page                                                                    |
+| `SHUTDOWN_TIMEOUT_SEC`                                                           | Drain limit                                                                             |
+| `OTEL_LOGGING_ENABLED`, `OTEL_TRACING_ENABLED`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `ENVIRONMENT` | Telemetry                                          |
 
 ## Build and test
 

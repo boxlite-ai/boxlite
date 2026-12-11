@@ -6,7 +6,7 @@ export type OutboundPolicy = { mode: 'enabled' | 'disabled'; allow_net: string[]
 // Runtime control needs an acknowledgement; lifecycle jobs cannot provide one.
 export async function setRunnerOutbound(runner: Runner, boxId: string, policy: OutboundPolicy): Promise<void> {
   const endpoint = runner.apiUrl || runner.proxyUrl
-  if (!endpoint) throw new ServiceUnavailableException('Runner has no control endpoint')
+  if (!endpoint) throw new ServiceUnavailableException({ message: 'Runner has no control endpoint', code: 'upstream_unavailable' })
   let response: Response
   try {
     response = await fetch(`${endpoint.replace(/\/$/, '')}/v1/boxes/${encodeURIComponent(boxId)}/network/outbound`, {
@@ -16,7 +16,10 @@ export async function setRunnerOutbound(runner: Runner, boxId: string, policy: O
       signal: AbortSignal.timeout(10000),
     })
   } catch {
-    throw new ServiceUnavailableException('Outbound update was not acknowledged; retry the complete policy')
+    throw new ServiceUnavailableException({
+      message: 'Outbound update was not acknowledged; retry the complete policy',
+      code: 'upstream_unavailable',
+    })
   }
   if (response.ok) return
   const body = await response.json().catch(() => null)

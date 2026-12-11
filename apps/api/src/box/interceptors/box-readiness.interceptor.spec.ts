@@ -48,7 +48,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
     toBoxDto: jest.Mock
     assertCommerciallyAdmitted: BoxService['assertCommerciallyAdmitted']
   }
-  let waiter: { waitForStarted: jest.Mock }
+  let waiter: { assertSubscribed: jest.Mock; waitForStarted: jest.Mock }
 
   beforeEach(async () => {
     jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined)
@@ -68,7 +68,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
       toBoxDto: jest.fn(async (box) => box),
       assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
     }
-    waiter = { waitForStarted: jest.fn().mockResolvedValue(started) }
+    waiter = { assertSubscribed: jest.fn().mockResolvedValue(undefined), waitForStarted: jest.fn().mockResolvedValue(started) }
     const module = await Test.createTestingModule({
       controllers: [BoxliteBoxController],
       providers: [

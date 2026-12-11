@@ -7,11 +7,11 @@ allowlist. Runner captures `BOXLITE_EXPERIMENTAL` at startup and reports nesting
 only when authorized and supported by the host. Local runtime and start behavior
 retain main's contract.
 
-| Current organization policy | Current Runner capability                           | New Box                                     |
-| --------------------------- | --------------------------------------------------- | ------------------------------------------- |
-| Disabled                    | Any                                                 | Ordinary; no capability request             |
-| Enabled                     | Confirmed true                                      | Configure nested virtualization at creation |
-| Enabled                     | False, missing, stale, invalid, failed or timed out | Ordinary                                    |
+| Current organization policy | Current Runner capability | New Box |
+| --- | --- | --- |
+| Disabled | Any | Ordinary; no capability request |
+| Enabled | Confirmed true | Configure nested virtualization at creation |
+| Enabled | False, missing, stale, invalid, failed or timed out | Ordinary |
 
 `GET` and `PUT /api/admin/organizations/{organizationId}/nested-virtualization`
 read or replace `{ "enabled": true }`. Both require a system administrator JWT
@@ -98,19 +98,19 @@ prepare.
 
 ## Services at a glance
 
-| API                                                                       | Service                      | Base path or host                               | Deployed port            |
-| ------------------------------------------------------------------------- | ---------------------------- | ----------------------------------------------- | ------------------------ |
-| [Control-plane API](#control-plane-api)                                   | `apps/api`                   | `https://api.<domain>`                          | `3000`                   |
-| [Hosted BoxLite-compatible API](#hosted-boxlite-compatible-api)           | `apps/api`                   | `https://api.<domain>/v1`                       | `3000`                   |
-| [MCP endpoint](#mcp-endpoint)                                             | `apps/api`                   | `/mcp`                                          | `3000`                   |
-| [Runner API](#runner-api)                                                 | `apps/runner`                | `/`                                             | `3003`                   |
-| [Preview proxy API](#preview-proxy-api)                                   | `apps/proxy`                 | `proxy.<domain>`, `<port>-<box>.proxy.<domain>` | `4000`                   |
-| [Registry proxy API](#registry-proxy-api)                                 | `apps/image-service`         | `/v2`                                           | `4100`                   |
-| [Secret Server write API](#secret-server-write-api)                       | `apps/secret-server`         | `/internal/v1`                                  | `PORT`                   |
-| [Telemetry collector API](#telemetry-collector-api)                       | `apps/otel-collector`        | OTLP/HTTP and health listeners                  | `4318`, `13133`, `13132` |
-| [Local development stack](#local-development-stack)                       | `apps/infra-local`           | `http://localhost:28080`                        | local host ports only    |
-| [Externally served APIs](#externally-served-apis)                         | `apps/dashboard`, `apps/api` | discovered via `GET /config`                    | —                        |
-| [Services without a first-party API](#services-without-a-first-party-api) | remaining apps               | —                                               | —                        |
+| API                                                                       | Service                      | Base path or host                                                                    | Deployed port            |
+| ------------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------ | ------------------------ |
+| [Control-plane API](#control-plane-api)                                   | `apps/api`                   | `https://api.<domain>`                                                               | `3000`                   |
+| [Hosted BoxLite-compatible API](#hosted-boxlite-compatible-api)           | `apps/api`                   | `https://api.<domain>/v1`                                                            | `3000`                   |
+| [MCP endpoint](#mcp-endpoint)                                             | `apps/api`                   | `/mcp`                                                                               | `3000`                   |
+| [Runner API](#runner-api)                                                 | `apps/runner`                | `/`                                                                                  | `3003`                   |
+| [Preview proxy API](#preview-proxy-api)                                   | `apps/proxy`                 | `proxy.<domain>`, `<port>-<box>.proxy.<domain>`                                      | `4000`                   |
+| [Registry proxy API](#registry-proxy-api)                                 | `apps/image-service`         | `/v2`                                                                                | `4100`                   |
+| [Secret Server write API](#secret-server-write-api)                        | `apps/secret-server`         | `/internal/v1`                                                                       | `PORT`                   |
+| [Telemetry collector API](#telemetry-collector-api)                       | `apps/otel-collector`        | OTLP/HTTP and health listeners                                                       | `4318`, `13133`, `13132` |
+| [Local development stack](#local-development-stack)                       | `apps/infra-local`           | `http://localhost:28080`                                                             | local host ports only    |
+| [Externally served APIs](#externally-served-apis)                         | `apps/dashboard`, `apps/api` | discovered via `GET /config`                                                         | —                        |
+| [Services without a first-party API](#services-without-a-first-party-api) | remaining apps               | —                                                                                    | —                        |
 
 Ports are the values used in deployments. Service ports and the collector's
 OTLP and HTTP health ports come from
@@ -168,10 +168,10 @@ organizations without Boxes, and opt-in sections. Registration fields are always
 usage and activation are read only when explicitly included. Upgrade all producers before
 enabling consumers of this contract.
 
-| Method       | Path                                                            | Behavior                                                                                                                                                                                                                        |
-| ------------ | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`        | `/admin/organizations`                                          | Lists registration metadata, counts and impact without usage reads; `include=memberEmails` adds up to 200 emails per organization.                                                                                              |
-| `GET`        | `/admin/organizations/{organizationId}`                         | Flat registration, member, Box and impact detail; `include=usage,activation` selects optional sections.                                                                                                                         |
+| Method | Path | Behavior |
+| --- | --- | --- |
+| `GET` | `/admin/organizations` | Lists registration metadata, counts and impact without usage reads; `include=memberEmails` adds up to 200 emails per organization. |
+| `GET` | `/admin/organizations/{organizationId}` | Flat registration, member, Box and impact detail; `include=usage,activation` selects optional sections. |
 | `GET`, `PUT` | `/admin/organizations/{organizationId}/app-hosting-permissions` | A system administrator reads or replaces `appHostingPermissions`. Supply an array of the read, write and delete App scopes. An empty array closes access. Both operations return the saved scopes in read, write, delete order. |
 
 The [removal-release notes](../../../../apps/api/README.md#retired-cloud-operations) list retired operations and their remaining alternatives.
@@ -225,29 +225,29 @@ the DB with `?write=1`, opening as a test user, reading the resolved runtime env
 restoring an App and deleting a preview environment require `write:apps`. Soft deletion
 and permanent deletion of the entire App require `delete:apps`.
 
-| Method                 | Path                                                              | Behavior                                                                                                                                                                                                |
-| ---------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`, `POST`          | `/v1/{organizationId}/apps`                                       | List or create Apps in the selected organization. Creation returns an App with `url: null` and an initialization prompt.                                                                                |
-| `GET`                  | `/v1/{organizationId}/apps/{app}/view`                            | Dashboard projection, including environments, deployment, services, data and configuration.                                                                                                             |
-| `DELETE`               | `/v1/{organizationId}/apps/{app}`                                 | Soft-delete the App and start its seven-day retention period.                                                                                                                                           |
-| `GET`                  | `/v1/{organizationId}/apps/deleted`                               | List retained Apps and their purge dates.                                                                                                                                                               |
-| `POST`                 | `/v1/{organizationId}/apps/deleted/{name}/restore`                | Restore a retained App.                                                                                                                                                                                 |
-| `DELETE`               | `/v1/{organizationId}/apps/deleted/{name}`                        | Permanently purge a soft-deleted App in this organization. Requires `delete:apps` and returns `204` when resource cleanup completes.                                                                    |
-| `GET`                  | `/v1/{organizationId}/apps/{app}`                                 | CLI status for an explicitly selected App.                                                                                                                                                              |
-| `GET`                  | `/v1/{organizationId}/apps/{app}/handoff`                         | Initialization instructions without issuing or exposing credentials.                                                                                                                                    |
-| `GET`                  | `/v1/me`                                                          | Organization identity for CLI login and `whoami`; App selection is local to the CLI.                                                                                                                    |
-| `POST`, `PUT`          | `/v1/{organizationId}/apps/{app}/uploads/...`                     | Upload a source manifest and missing source objects to platform object storage.                                                                                                                         |
-| `POST`                 | `/v1/{organizationId}/apps/{app}/envs/{env}/plan`                 | Compare desired manifest with current environment.                                                                                                                                                      |
-| `POST`                 | `/v1/{organizationId}/apps/{app}/envs/{env}/deployments`          | Queue `deploy`, `apply` or `rollback` in PostgreSQL for the App worker.                                                                                                                                 |
-| `POST`                 | `/v1/{organizationId}/apps/{app}/envs/{env}/domains`              | Bind a platform hostname already held by the organization.                                                                                                                                              |
-| `GET`                  | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes`              | List the environment's volume declarations.                                                                                                                                                             |
-| `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`.                                                                                                                 |
-| `GET` / WebSocket      | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect`           | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
-| HTTP / WebSocket       | `/internal/apps/ingress/{environmentId}/...`                      | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication.                                                                          |
-| HTTP                   | `/internal/apps/sv/v1/...`                                        | Environment-token-authenticated Supervisor callbacks and release data.                                                                                                                                  |
-| `GET`                  | `/api/apps/auth/start`                                            | Starts a hosted App sign-in on the public API origin and redirects the browser to its provider.                                                                                                         |
-| `GET`, `POST`          | `/api/apps/auth/callback/{provider}`                              | Uses the signed state to select the organization and hands the browser back to the App. Apple returns the authorization code by form POST.                                                              |
-| `GET`                  | `/internal/apps/artifacts/{version}/{file}`                       | Agent instructions and Supervisor binaries bundled with the API image.                                                                                                                                  |
+| Method | Path | Behavior |
+| --- | --- | --- |
+| `GET`, `POST` | `/v1/{organizationId}/apps` | List or create Apps in the selected organization. Creation returns an App with `url: null` and an initialization prompt. |
+| `GET` | `/v1/{organizationId}/apps/{app}/view` | Dashboard projection, including environments, deployment, services, data and configuration. |
+| `DELETE` | `/v1/{organizationId}/apps/{app}` | Soft-delete the App and start its seven-day retention period. |
+| `GET` | `/v1/{organizationId}/apps/deleted` | List retained Apps and their purge dates. |
+| `POST` | `/v1/{organizationId}/apps/deleted/{name}/restore` | Restore a retained App. |
+| `DELETE` | `/v1/{organizationId}/apps/deleted/{name}` | Permanently purge a soft-deleted App in this organization. Requires `delete:apps` and returns `204` when resource cleanup completes. |
+| `GET` | `/v1/{organizationId}/apps/{app}` | CLI status for an explicitly selected App. |
+| `GET` | `/v1/{organizationId}/apps/{app}/handoff` | Initialization instructions without issuing or exposing credentials. |
+| `GET` | `/v1/me` | Organization identity for CLI login and `whoami`; App selection is local to the CLI. |
+| `POST`, `PUT` | `/v1/{organizationId}/apps/{app}/uploads/...` | Upload a source manifest and missing source objects to platform object storage. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/plan` | Compare desired manifest with current environment. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/deployments` | Queue `deploy`, `apply` or `rollback` in PostgreSQL for the App worker. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/domains` | Bind a platform hostname already held by the organization. |
+| `GET` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes` | List the environment's volume declarations. |
+| `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`. |
+| `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
+| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
+| HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
+| `GET` | `/api/apps/auth/start` | Starts a hosted App sign-in on the public API origin and redirects the browser to its provider. |
+| `GET`, `POST` | `/api/apps/auth/callback/{provider}` | Uses the signed state to select the organization and hands the browser back to the App. Apple returns the authorization code by form POST. |
+| `GET` | `/internal/apps/artifacts/{version}/{file}` | Agent instructions and Supervisor binaries bundled with the API image. |
 
 Register the full callback URL for each stage on both platform-managed and App-owned
 OAuth clients before switching traffic. For example, a GitHub client for
@@ -316,8 +316,8 @@ serves and the events it emits are catalogued below alongside its routes.
 <details>
 <summary><b>Discovery and API keys</b> · 7 routes</summary>
 
-| Method   | Path                        | What it does                                                   |
-| -------- | --------------------------- | -------------------------------------------------------------- |
+| Method   | Path                            | What it does                                                   |
+| -------- | ------------------------------- | -------------------------------------------------------------- |
 | `GET`    | `/config`                   | Returns browser/client configuration, including OIDC settings. |
 | `GET`    | `/api-keys`                 | Lists API keys visible to the caller.                          |
 | `POST`   | `/api-keys`                 | Creates an API key.                                            |
@@ -348,8 +348,8 @@ organization boundaries.
 <details>
 <summary><b>Users and authentication</b> · 10 routes</summary>
 
-| Method   | Path                                                 | What it does                                   |
-| -------- | ---------------------------------------------------- | ---------------------------------------------- |
+| Method   | Path                                                     | What it does                                   |
+| -------- | -------------------------------------------------------- | ---------------------------------------------- |
 | `GET`    | `/users/me`                                          | Returns the authenticated user.                |
 | `GET`    | `/users`                                             | Lists users.                                   |
 | `POST`   | `/users`                                             | Creates a user.                                |
@@ -392,8 +392,8 @@ await usersApi.getAuthenticatedUser({
 <details>
 <summary><b>Organizations, membership, and invitations</b> · 24 routes</summary>
 
-| Method   | Path                                                                 | What it does                                             |
-| -------- | -------------------------------------------------------------------- | -------------------------------------------------------- |
+| Method   | Path                                                                     | What it does                                             |
+| -------- | ------------------------------------------------------------------------ | -------------------------------------------------------- |
 | `GET`    | `/organizations`                                                     | Lists organizations available to the caller.             |
 | `POST`   | `/organizations`                                                     | Creates an organization.                                 |
 | `GET`    | `/organizations/{organizationId}`                                    | Gets an organization by ID.                              |
@@ -417,7 +417,7 @@ await usersApi.getAuthenticatedUser({
 | `GET`    | `/organizations/{organizationId}/invitations`                        | Lists pending invitations, including expired ones.       |
 | `POST`   | `/organizations/{organizationId}/invitations`                        | Creates an organization invitation.                      |
 | `PUT`    | `/organizations/{organizationId}/invitations/{invitationId}`         | Changes a pending invitation.                            |
-| `POST`   | `/organizations/{organizationId}/invitations/{invitationId}/cancel`  | Cancels a pending invitation, even after expiry.         |
+| `POST`   | `/organizations/{organizationId}/invitations/{invitationId}/cancel`  | Cancels a pending invitation, even after expiry.          |
 
 </details>
 
@@ -430,48 +430,48 @@ to the authorized organization; foreign or unknown roles return 404. Global role
 are listed but reject mutations with 403. See [role authorization and tests](../../../../apps/api/README.md#organization-role-authorization)
 for metadata precedence and membership-cache timing.
 
-| Method   | Path                                             | What it does                  |
-| -------- | ------------------------------------------------ | ----------------------------- |
-| `GET`    | `/organizations/{organizationId}/roles`          | Lists organization roles.     |
-| `POST`   | `/organizations/{organizationId}/roles`          | Creates an organization role. |
-| `PUT`    | `/organizations/{organizationId}/roles/{roleId}` | Updates an organization role. |
-| `DELETE` | `/organizations/{organizationId}/roles/{roleId}` | Deletes an organization role. |
-| `GET`    | `/shared-regions`                                | Lists shared regions.         |
+| Method   | Path                                                 | What it does                                 |
+| -------- | ---------------------------------------------------- | -------------------------------------------- |
+| `GET`    | `/organizations/{organizationId}/roles`          | Lists organization roles.                    |
+| `POST`   | `/organizations/{organizationId}/roles`          | Creates an organization role.                |
+| `PUT`    | `/organizations/{organizationId}/roles/{roleId}` | Updates an organization role.                |
+| `DELETE` | `/organizations/{organizationId}/roles/{roleId}` | Deletes an organization role.                |
+| `GET`    | `/shared-regions`                                | Lists shared regions.                        |
 
 </details>
 
 <details>
 <summary><b>Boxes and preview access</b> · 14 routes</summary>
 
-| Method | Path                                      | What it does                                                                                                                                           |
-| ------ | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET`  | `/box/paginated`                          | Lists boxes with pagination.                                                                                                                           |
-| `GET`  | `/box/for-runner`                         | Lists boxes assigned to the authenticated runner.                                                                                                      |
-| `GET`  | `/box/{boxIdOrName}`                      | Gets a box by ID or name.                                                                                                                              |
-| `POST` | `/box/{boxIdOrName}/recover`              | Requests recovery of a box in an error state.                                                                                                          |
-| `PUT`  | `/box/{boxId}/state`                      | Updates the control plane's recorded box state.                                                                                                        |
-| `POST` | `/box/{boxId}/last-activity`              | Records the box's latest activity time.                                                                                                                |
-| `POST` | `/box/{boxIdOrName}/attach-tickets`       | Issues a 30-second, single-use ticket for one `/v1` attach upgrade.                                                                                    |
-| `GET`  | `/preview/{boxId}/inbound`                | Reports a box's inbound mode (`enabled` or `disabled`) to the proxy.                                                                                   |
-| `GET`  | `/preview/{boxId}/tunnels/{port}`         | Checks an active public tunnel for the proxy.                                                                                                          |
-| `POST` | `/preview/{boxId}/tunnels/{port}/access`  | Proxy-only active tunnel policy, token verification and browser-user revalidation; returns no token verifier.                                          |
-| `GET`  | `/preview/{boxId}/tunnels/{port}/session` | Checks a user JWT and returns the tunnel grant and user ID for browser login.                                                                          |
-| `POST` | `/preview/tunnel-handoff`                 | Proxy-only issue or single-use consumption of a 30-second browser login handoff.                                                                       |
-| `GET`  | `/preview/domains/{hostname}`             | Resolves a platform or eligible custom hostname to `{boxId, port}` or `{type:"app", environmentId}` for the proxy; `404` when its target cannot route. |
-| `POST` | `/preview/{boxId}/ensure-ready`           | Wakes a stopped box for the proxy, by auto-resume rules.                                                                                               |
-| `GET`  | `/preview/{boxId}/access`                 | Checks whether the caller may preview a box.                                                                                                           |
+| Method | Path                                                                    | What it does                                          |
+| ------ | ----------------------------------------------------------------------- | ----------------------------------------------------- |
+| `GET`  | `/box/paginated`                                                    | Lists boxes with pagination.                          |
+| `GET`  | `/box/for-runner`                                                   | Lists boxes assigned to the authenticated runner.     |
+| `GET`  | `/box/{boxIdOrName}`                                                | Gets a box by ID or name.                             |
+| `POST` | `/box/{boxIdOrName}/recover`                                        | Requests recovery of a box in an error state.         |
+| `PUT`  | `/box/{boxId}/state`                                                | Updates the control plane's recorded box state.       |
+| `POST` | `/box/{boxId}/last-activity`                                        | Records the box's latest activity time.               |
+| `POST` | `/box/{boxIdOrName}/attach-tickets`                                 | Issues a 30-second, single-use ticket for one `/v1` attach upgrade. |
+| `GET`  | `/preview/{boxId}/inbound`                                          | Reports a box's inbound mode (`enabled` or `disabled`) to the proxy. |
+| `GET`  | `/preview/{boxId}/tunnels/{port}`                                   | Checks an active public tunnel for the proxy.          |
+| `POST` | `/preview/{boxId}/tunnels/{port}/access`                            | Proxy-only active tunnel policy, token verification and browser-user revalidation; returns no token verifier. |
+| `GET`  | `/preview/{boxId}/tunnels/{port}/session`                            | Checks a user JWT and returns the tunnel grant and user ID for browser login. |
+| `POST` | `/preview/tunnel-handoff`                                          | Proxy-only issue or single-use consumption of a 30-second browser login handoff. |
+| `GET`  | `/preview/domains/{hostname}`                                       | Resolves a platform or eligible custom hostname to `{boxId, port}` or `{type:"app", environmentId}` for the proxy; `404` when its target cannot route. |
+| `POST` | `/preview/{boxId}/ensure-ready`                                     | Wakes a stopped box for the proxy, by auto-resume rules. |
+| `GET`  | `/preview/{boxId}/access`                                           | Checks whether the caller may preview a box.          |
 
 </details>
 
 <details>
 <summary><b>Volumes</b> · 4 routes</summary>
 
-| Method   | Path                  | What it does                         |
-| -------- | --------------------- | ------------------------------------ |
-| `GET`    | `/volumes`            | Lists volumes visible to the caller. |
-| `POST`   | `/volumes`            | Creates a volume.                    |
-| `GET`    | `/volumes/{volumeId}` | Gets a volume by ID.                 |
-| `DELETE` | `/volumes/{volumeId}` | Deletes a volume.                    |
+| Method   | Path                              | What it does                                       |
+| -------- | --------------------------------- | -------------------------------------------------- |
+| `GET`    | `/volumes`                    | Lists volumes visible to the caller.               |
+| `POST`   | `/volumes`                    | Creates a volume.                                  |
+| `GET`    | `/volumes/{volumeId}`         | Gets a volume by ID.                               |
+| `DELETE` | `/volumes/{volumeId}`         | Deletes a volume.                                  |
 
 </details>
 
@@ -486,26 +486,26 @@ List and detail responses expose aliases only for READY versions, matching the
 versions a box can resolve. Aliases of non-ready versions remain stored but are
 omitted from those responses.
 
-| Method   | Path                                | What it does                                                                                                             |
-| -------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `GET`    | `/images`                           | Lists the organization's images together with the operator's curated set.                                                |
-| `GET`    | `/images/usage`                     | Counts held images against the limit and sums the sizes their versions declared.                                         |
-| `GET`    | `/images/{idOrRef}`                 | Gets an image, its versions with their aliases, last-use and upstream-missing timestamps, and the last 100 alias events. |
-| `POST`   | `/images/{idOrRef}/aliases`         | Creates an alias for a ready version; existing names return 409, even for the same target.                               |
-| `DELETE` | `/images/{idOrRef}/aliases/{alias}` | Deletes only the alias; versions and existing boxes remain.                                                              |
-| `DELETE` | `/images/{idOrRef}`                 | Removes the catalog entry, not the bytes, unless a box can still boot from it (409 lists the boxes).                     |
+| Method   | Path                               | What it does                                                                                                                |
+| -------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/images`                      | Lists the organization's images together with the operator's curated set.                                                   |
+| `GET`    | `/images/usage`                | Counts held images against the limit and sums the sizes their versions declared.                                            |
+| `GET`    | `/images/{idOrRef}`            | Gets an image, its versions with their aliases, last-use and upstream-missing timestamps, and the last 100 alias events. |
+| `POST` | `/images/{idOrRef}/aliases` | Creates an alias for a ready version; existing names return 409, even for the same target. |
+| `DELETE` | `/images/{idOrRef}/aliases/{alias}` | Deletes only the alias; versions and existing boxes remain. |
+| `DELETE` | `/images/{idOrRef}`            | Removes the catalog entry, not the bytes, unless a box can still boot from it (409 lists the boxes).                        |
 
 </details>
 
 <details>
 <summary><b>Registry credentials</b> · 4 routes</summary>
 
-| Method   | Path                      | What it does                                                                                        |
-| -------- | ------------------------- | --------------------------------------------------------------------------------------------------- |
-| `GET`    | `/images/registries`      | Lists the organization's private registry logins, without passwords.                                |
-| `POST`   | `/images/registries`      | Adds a login; the password is stored where the API cannot read it and never returned.               |
+| Method   | Path                   | What it does                                                                          |
+| -------- | ---------------------- | ------------------------------------------------------------------------------------- |
+| `GET`    | `/images/registries`      | Lists the organization's private registry logins, without passwords.                  |
+| `POST`   | `/images/registries`      | Adds a login; the password is stored where the API cannot read it and never returned. |
 | `PUT`    | `/images/registries/{id}` | Replaces username/password while preserving scope and dependent Boxes; requires `write:registries`. |
-| `DELETE` | `/images/registries/{id}` | Removes a login, unless a box still pulls through it (409 lists the boxes).                         |
+| `DELETE` | `/images/registries/{id}` | Removes a login, unless a box still pulls through it (409 lists the boxes).           |
 
 Update requires both `username` and `password` (or token); host/prefix and other fields are rejected.
 The response is the same password-free credential as creation; missing credentials in the authenticated organization return 404.
@@ -520,43 +520,43 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 
 Platform operators register and manage runners through the administrator API. Runners use the endpoints below to report health and process jobs.
 
-| Method | Path                                      | What it does                                                                                                                              |
-| ------ | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`  | `/runners/me`                             | Returns the authenticated runner's identity and configuration.                                                                            |
-| `POST` | `/runners/me/cpu-incidents`               | Internal runner-only CPU incident ingestion; excluded from customer OpenAPI and SDKs.                                                     |
-| `POST` | `/runners/me/memory-incidents`            | Internal runner-only top-five memory snapshot ingestion; excluded from customer OpenAPI and SDKs.                                         |
-| `GET`  | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs.                                                                  |
-| `GET`  | `/runners/by-box/{boxId}`                 | Resolves the runner assigned to a box.                                                                                                    |
-| `GET`  | `/runners/{id}/full`                      | Gets a runner with its full related data.                                                                                                 |
-| `POST` | `/runners/healthcheck`                    | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). |
-| `GET`  | `/jobs`                                   | Lists jobs assigned to the authenticated runner.                                                                                          |
-| `GET`  | `/jobs/poll`                              | Long-polls for work assigned to the runner.                                                                                               |
-| `GET`  | `/jobs/{jobId}`                           | Gets a job by ID.                                                                                                                         |
-| `POST` | `/jobs/{jobId}/status`                    | Reports job progress, success, or failure.                                                                                                |
+| Method   | Path                                   | What it does                                                   |
+| -------- | -------------------------------------- | -------------------------------------------------------------- |
+| `GET`    | `/runners/me`                      | Returns the authenticated runner's identity and configuration. |
+| `POST`   | `/runners/me/cpu-incidents`         | Internal runner-only CPU incident ingestion; excluded from customer OpenAPI and SDKs. |
+| `POST`   | `/runners/me/memory-incidents`      | Internal runner-only top-five memory snapshot ingestion; excluded from customer OpenAPI and SDKs. |
+| `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
+| `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
+| `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
+| `POST`   | `/runners/healthcheck`             | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). |
+| `GET`    | `/jobs`                            | Lists jobs assigned to the authenticated runner.               |
+| `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
+| `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
+| `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure.                     |
 
 </details>
 
 <details>
 <summary><b>Administration</b> · 7 routes</summary>
 
-| Method   | Path                             | What it does                                                                              |
-| -------- | -------------------------------- | ----------------------------------------------------------------------------------------- |
-| `GET`    | `/admin/runner-cpu-incidents`    | Queries CPU incident evidence by capture completion time range for backoffice operations. |
-| `GET`    | `/admin/runner-memory-incidents` | Queries top-five memory snapshots by host sample time for backoffice operations.          |
-| `GET`    | `/admin/runners`                 | Lists runners using admin authorization.                                                  |
-| `POST`   | `/admin/runners`                 | Registers a runner as an administrator.                                                   |
-| `GET`    | `/admin/runners/{id}`            | Gets a runner by ID as an administrator.                                                  |
-| `DELETE` | `/admin/runners/{id}`            | Deletes a runner as an administrator.                                                     |
-| `PATCH`  | `/admin/runners/{id}/scheduling` | Changes runner scheduling as an administrator.                                            |
-| `POST`   | `/admin/box/{boxId}/recover`     | Requests box recovery as an administrator.                                                |
+| Method   | Path                                 | What it does                                   |
+| -------- | ------------------------------------ | ---------------------------------------------- |
+| `GET`    | `/admin/runner-cpu-incidents`      | Queries CPU incident evidence by capture completion time range for backoffice operations. |
+| `GET`    | `/admin/runner-memory-incidents`   | Queries top-five memory snapshots by host sample time for backoffice operations. |
+| `GET`    | `/admin/runners`                 | Lists runners using admin authorization.       |
+| `POST`   | `/admin/runners`                 | Registers a runner as an administrator.        |
+| `GET`    | `/admin/runners/{id}`            | Gets a runner by ID as an administrator.       |
+| `DELETE` | `/admin/runners/{id}`            | Deletes a runner as an administrator.          |
+| `PATCH`  | `/admin/runners/{id}/scheduling` | Changes runner scheduling as an administrator. |
+| `POST`   | `/admin/box/{boxId}/recover`     | Requests box recovery as an administrator.     |
 
 </details>
 
 <details>
 <summary><b>Webhooks and audit</b> · 8 routes</summary>
 
-| Method | Path                                                                     | What it does                                               |
-| ------ | ------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| Method | Path                                                                         | What it does                                               |
+| ------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Creates access to the organization's Svix consumer portal. |
 | `POST` | `/webhooks/organizations/{organizationId}/send`                          | Sends a webhook event to the organization.                 |
 | `GET`  | `/webhooks/organizations/{organizationId}/messages/{messageId}/attempts` | Lists delivery attempts for a webhook message.             |
@@ -571,8 +571,8 @@ Platform operators register and manage runners through the administrator API. Ru
 <details>
 <summary><b>Box telemetry configuration</b> · 1 route</summary>
 
-| Method | Path                                                       | What it does                                                             |
-| ------ | ---------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Method | Path                                                           | What it does                                                             |
+| ------ | -------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `GET`  | `/organizations/otel-config/by-box-auth-token/{authToken}` | Resolves a box token to its organization telemetry export configuration. |
 
 </details>
@@ -580,13 +580,13 @@ Platform operators register and manage runners through the administrator API. Ru
 <details>
 <summary><b>Health and API documentation</b> · 5 routes</summary>
 
-| Method | Path            | What it does                                                  |
-| ------ | --------------- | ------------------------------------------------------------- |
+| Method | Path                | What it does                                                  |
+| ------ | ------------------- | ------------------------------------------------------------- |
 | `GET`  | `/health`       | Reports process liveness.                                     |
 | `GET`  | `/health/ready` | Checks authenticated readiness, including Postgres and Redis. |
-| `GET`  | `/api`          | Serves the interactive Swagger UI.                            |
-| `GET`  | `/api-json`     | Returns the generated product OpenAPI document as JSON.       |
-| `GET`  | `/api-yaml`     | Returns the generated product OpenAPI document as YAML.       |
+| `GET`  | `/api`              | Serves the interactive Swagger UI.                            |
+| `GET`  | `/api-json`         | Returns the generated product OpenAPI document as JSON.       |
+| `GET`  | `/api-yaml`         | Returns the generated product OpenAPI document as YAML.       |
 
 </details>
 
@@ -621,7 +621,7 @@ release fetched over HTTPS.
 
 | Protocol                 | Path, topic, or event          | What it does                                                                                                                           |
 | ------------------------ | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Socket.IO over WebSocket | `/socket.io/`                  | Authenticates a JWT or API key and joins the user room, plus the organization room for members only; removal ejects the member.        |
+| Socket.IO over WebSocket | `/socket.io/`              | Authenticates a JWT or API key and joins the user room, plus the organization room for members only; removal ejects the member. |
 | Socket.IO event          | `box.created`                  | Notifies an organization that a box was created.                                                                                       |
 | Socket.IO event          | `box.state.updated`            | Notifies an organization that a box's observed state changed.                                                                          |
 | Socket.IO event          | `box.desired-state.updated`    | Notifies an organization that a box's desired state changed.                                                                           |
@@ -769,11 +769,11 @@ Use `pageSize` (1–100, default 100) and pass the returned
 
 Use `DELETE /api/v1/secrets/{secret_id}` with `write:secrets` to delete by ID.
 
-| Condition                                                                               | HTTP result |
-| --------------------------------------------------------------------------------------- | ----------- |
-| A Box still references the ID, including a stopped Box or one awaiting destruction      | 409         |
-| The ID is unknown, belongs to another organization, or identifies a Box-owned secret    | 404         |
-| Secret Server confirms removal, or the owning organization repeats a completed deletion | 204         |
+| Condition | HTTP result |
+| --- | --- |
+| A Box still references the ID, including a stopped Box or one awaiting destruction | 409 |
+| The ID is unknown, belongs to another organization, or identifies a Box-owned secret | 404 |
+| Secret Server confirms removal, or the owning organization repeats a completed deletion | 204 |
 
 Once the last referencing Box is destroyed, the API records the ID and requests removal from Secret Server.
 The API retries pending deliveries every 30 seconds. Repeating a deletion preserves any new secret created under the same name.
@@ -844,8 +844,8 @@ Design: [API forwarding](https://github.com/boxlite-ai/boxlite/issues/2736) and
 
 ### One-time secret credentials (staging)
 
-With `SECRET_SERVER_ENABLED=true`, v2 CREATE*BOX sends a `secretCredential`
-containing a `bxsc*`token and`expiresAt`; its `secrets` array contains metadata
+With `SECRET_SERVER_ENABLED=true`, v2 CREATE_BOX sends a `secretCredential`
+containing a `bxsc_` token and `expiresAt`; its `secrets` array contains metadata
 without values. The token uses 32 random bytes and expires 15 minutes after issue.
 Boxes without secrets receive no credential. START_BOX reuses runtime state.
 
@@ -964,10 +964,10 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 <details>
 <summary><b>Discovery</b> · 2 routes</summary>
 
-| Method | Path         | What it does                                                                                        |
-| ------ | ------------ | --------------------------------------------------------------------------------------------------- |
+| Method | Path             | What it does                                                               |
+| ------ | ---------------- | -------------------------------------------------------------------------- |
 | `GET`  | `/v1/config` | Reports which optional portable API capabilities are enabled (including `sync_exec_enabled: true`). |
-| `GET`  | `/v1/me`     | Returns the calling principal, path prefix, scopes, and credential expiry.                          |
+| `GET`  | `/v1/me`     | Returns the calling principal, path prefix, scopes, and credential expiry. |
 
 </details>
 
@@ -992,13 +992,13 @@ command to receive the original execution ID. MCP forwards that header to the
 same REST route; `wait` and `wait_timeout_seconds` control collection afterward
 and are excluded from the delegated business request.
 
-| Outcome                         | Same-key retry behavior                                                                                                                                     |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Original success recorded       | Replays original status, bytes, Content-Type and Location, including empty 204 responses                                                                    |
-| Original execution active       | `409 idempotency_in_progress`; no second dispatch                                                                                                           |
-| Business input changed          | `409 idempotency_request_mismatch`                                                                                                                          |
-| Outcome cannot be confirmed     | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
-| Proven rejection before effects | Allows another attempt with the same key and input                                                                                                          |
+| Outcome | Same-key retry behavior |
+| --- | --- |
+| Original success recorded | Replays original status, bytes, Content-Type and Location, including empty 204 responses |
+| Original execution active | `409 idempotency_in_progress`; no second dispatch |
+| Business input changed | `409 idempotency_request_mismatch` |
+| Outcome cannot be confirmed | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
+| Proven rejection before effects | Allows another attempt with the same key and input |
 
 Every attempt checks current authentication and permissions. Keys are scoped to
 organization, user and operation; targets, business query and JSON values bind
@@ -1022,8 +1022,8 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 <details>
 <summary><b>Box lifecycle</b> · 8 routes</summary>
 
-| Method   | Path                                 | What it does                                |
-| -------- | ------------------------------------ | ------------------------------------------- |
+| Method   | Path                                     | What it does                                |
+| -------- | ---------------------------------------- | ------------------------------------------- |
 | `POST`   | `/v1[/{prefix}]/boxes`               | Creates a box and waits for it to start.    |
 | `GET`    | `/v1[/{prefix}]/boxes`               | Lists boxes in the organization.            |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}`       | Gets a box by ID or name.                   |
@@ -1038,13 +1038,13 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 <details>
 <summary><b>Checkpoints</b> · 5 routes</summary>
 
-| Method   | Path                               | What it does                                                                                                                                                                                                                                                                                            |
-| -------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST`   | `/v1[/{prefix}]/checkpoints`       | Takes `source_box_id`, optional `name`, and optional `kind` (defaults to `disk`). Returns `201` for accepted capture, `409` with `code: "invalid_state"` for a source state mismatch, or `400` with `code: "unsupported"` when full capture is disabled or the source runner lacks `memory_checkpoint`. |
-| `GET`    | `/v1[/{prefix}]/checkpoints`       | Lists organization checkpoints; accepts `pageToken` or `page_token`, and returns `next_page_token`.                                                                                                                                                                                                     |
-| `GET`    | `/v1[/{prefix}]/checkpoints/{key}` | Gets checkpoint metadata by ID or name, including state, `kind`, `memory_size_bytes` once known for full captures, and optional `error_reason`.                                                                                                                                                         |
-| `DELETE` | `/v1[/{prefix}]/checkpoints/{key}` | Deletes an unused checkpoint; `force=true` tolerates an already absent checkpoint, but active capture/use returns `409`; returns `204`.                                                                                                                                                                 |
-| `POST`   | `/v1[/{prefix}]/boxes`             | With `checkpoint_id`, creates a Box from a checkpoint; returns `201`.                                                                                                                                                                                                                                   |
+| Method | Path | What it does |
+| ------ | ---- | ------------ |
+| `POST` | `/v1[/{prefix}]/checkpoints` | Takes `source_box_id`, optional `name`, and optional `kind` (defaults to `disk`). Returns `201` for accepted capture, `409` with `code: "invalid_state"` for a source state mismatch, or `400` with `code: "unsupported"` when full capture is disabled or the source runner lacks `memory_checkpoint`. |
+| `GET` | `/v1[/{prefix}]/checkpoints` | Lists organization checkpoints; accepts `pageToken` or `page_token`, and returns `next_page_token`. |
+| `GET` | `/v1[/{prefix}]/checkpoints/{key}` | Gets checkpoint metadata by ID or name, including state, `kind`, `memory_size_bytes` once known for full captures, and optional `error_reason`. |
+| `DELETE` | `/v1[/{prefix}]/checkpoints/{key}` | Deletes an unused checkpoint; `force=true` tolerates an already absent checkpoint, but active capture/use returns `409`; returns `204`. |
+| `POST` | `/v1[/{prefix}]/boxes` | With `checkpoint_id`, creates a Box from a checkpoint; returns `201`. |
 
 Ordinary Box creation takes the checkpoint: `{"checkpoint_id":"base","name":"child"}`
 creates a Box that inherits the saved settings. `checkpoint_id` excludes `image` and
@@ -1071,28 +1071,28 @@ for storage and lifecycle details.
 <details>
 <summary><b>Execution, files, metrics, networking, and SSH</b> · 16 routes</summary>
 
-| Method   | Path                                                      | What it does                                                                                                                                                    |
-| -------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout.              |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity.                                                        |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.                                                                                                                     |
-| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Kills an execution.                                                                                                                                             |
-| `WS`     | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}/attach` | Attaches a bidirectional WebSocket to an execution; a browser authenticates with `?ticket=`.                                                                    |
-| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}/signal` | Sends a signal to an execution.                                                                                                                                 |
-| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}/resize` | Resizes an execution's terminal.                                                                                                                                |
-| `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/files?path={path}`          | Uploads a tar stream into a box path.                                                                                                                           |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/files?path={path}`          | Downloads a box path as a tar stream.                                                                                                                           |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/metrics`                    | Returns metrics for one box without marking it active.                                                                                                          |
-| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Prepares a tunnel with optional `isPublic` (default true); returns `uri`, `isPublic`, `token`. Private tokens are complete once, then masked.                   |
-| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Revokes either access mode; `204`, idempotent.                                                                                                                  |
-| `GET`    | `/v1[/{prefix}]/domains`                                  | Lists all full hostnames, URLs, typed targets and the platform-only allowance; no short `name` field.                                                           |
+| Method   | Path                                                          | What it does                                            |
+| -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.             |
+| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Kills an execution.                                     |
+| `WS`     | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}/attach` | Attaches a bidirectional WebSocket to an execution; a browser authenticates with `?ticket=`. |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}/signal` | Sends a signal to an execution.                         |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}/resize` | Resizes an execution's terminal.                        |
+| `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/files?path={path}`          | Uploads a tar stream into a box path.                   |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/files?path={path}`          | Downloads a box path as a tar stream.                   |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/metrics`                    | Returns metrics for one box without marking it active.  |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Prepares a tunnel with optional `isPublic` (default true); returns `uri`, `isPublic`, `token`. Private tokens are complete once, then masked. |
+| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Revokes either access mode; `204`, idempotent. |
+| `GET`    | `/v1[/{prefix}]/domains`                                  | Lists all full hostnames, URLs, typed targets and the platform-only allowance; no short `name` field. |
 | `PUT`    | `/v1[/{prefix}]/domains/{domain}/target`                  | Routes an owned full hostname to a Box port or App environment (`{"type":"app","app":"<id-or-name>","environment":"main"}`); does not declare Box ports public. |
-| `DELETE` | `/v1[/{prefix}]/domains/{domain}/target`                  | Requires the full held hostname; stops routing it and keeps ownership; `204`, idempotent.                                                                       |
-| `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/inbound`            | Enables or disables a box's inbound access.                                                                                                                     |
-| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Replaces guest SSH configuration once; counts as activity and may auto-resume a box.                                                                            |
-| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh/enable`                 | Enables saved SSH configuration on a running box; no auto-resume or activity.                                                                                   |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Reads guest SSH status without resuming the box or counting as activity.                                                                                        |
-| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Disables guest SSH on a running box; otherwise `409`. No auto-resume or activity.                                                                               |
+| `DELETE` | `/v1[/{prefix}]/domains/{domain}/target`                  | Requires the full held hostname; stops routing it and keeps ownership; `204`, idempotent. |
+| `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/inbound`            | Enables or disables a box's inbound access.             |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Replaces guest SSH configuration once; counts as activity and may auto-resume a box. |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh/enable`                 | Enables saved SSH configuration on a running box; no auto-resume or activity. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Reads guest SSH status without resuming the box or counting as activity. |
+| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Disables guest SSH on a running box; otherwise `409`. No auto-resume or activity. |
 
 Execution inventory is an organization-member read, like execution status; it
 does not require `write:boxes`. Box lookup remains scoped to that organization.
@@ -1114,16 +1114,16 @@ and remains available after subscription expiry; only platform names occupy quot
 
 Dashboard setup is separate from the portable API and requires organization membership plus Box write permission.
 
-| Method | Path                                             | Result                                                                                                         |
-| ------ | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| GET    | `/organizations/{organizationId}/custom-domains` | Read-only saved configurations and cached subscription status                                                  |
-| POST   | same collection                                  | Creates/reuses one live draft, checks subscription, and prepares all three records                             |
-| GET    | `…/custom-domains/{id}`                          | Read-only progress, DNS records and observations                                                               |
-| POST   | `…/custom-domains/{id}/prepare`                  | One bounded authorization preparation round; no DNS check or certificate request                               |
-| POST   | `…/custom-domains/{id}/verify`                   | Checks all records, claims ownership and attempts certificate submission; returns progress with 202            |
-| POST   | `…/custom-domains/{id}/advance`                  | Continues confirmed setup; never treats an unconfirmed draft as verified                                       |
-| DELETE | `…/custom-domains/{id}`                          | Revokes routing immediately, then attempts a bounded cleanup round                                             |
-| POST   | `/admin/custom-domains/maintain`                 | Admin-only awaited maintenance round for one due tombstone or ready observation; also expires abandoned drafts |
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/organizations/{organizationId}/custom-domains` | Read-only saved configurations and cached subscription status |
+| POST | same collection | Creates/reuses one live draft, checks subscription, and prepares all three records |
+| GET | `…/custom-domains/{id}` | Read-only progress, DNS records and observations |
+| POST | `…/custom-domains/{id}/prepare` | One bounded authorization preparation round; no DNS check or certificate request |
+| POST | `…/custom-domains/{id}/verify` | Checks all records, claims ownership and attempts certificate submission; returns progress with 202 |
+| POST | `…/custom-domains/{id}/advance` | Continues confirmed setup; never treats an unconfirmed draft as verified |
+| DELETE | `…/custom-domains/{id}` | Revokes routing immediately, then attempts a bounded cleanup round |
+| POST | `/admin/custom-domains/maintain` | Admin-only awaited maintenance round for one due tombstone or ready observation; also expires abandoned drafts |
 
 Each organization can retain one live configuration; a different hostname returns `400 custom_domain_count_limit_reached` until it is deleted.
 Responses expose setup `phase`, `progress`, `ready`, `errorCode`, `confirmed`, `submissionStatus`, `retryAfter`, DNS records/checks and certificate/TLS observation times.
@@ -1164,8 +1164,8 @@ forwarding configuration; the runner checks that the box is running and returns
 <details>
 <summary><b>Volumes</b> · 4 routes</summary>
 
-| Method   | Path                                                | What it does                                  |
-| -------- | --------------------------------------------------- | --------------------------------------------- |
+| Method   | Path                                                    | What it does                                  |
+| -------- | ------------------------------------------------------- | --------------------------------------------- |
 | `POST`   | `/v1[/{prefix}]/volumes`                            | Creates a volume and waits until it is ready. |
 | `GET`    | `/v1[/{prefix}]/volumes`                            | Lists volumes in the organization.            |
 | `GET`    | `/v1[/{prefix}]/volumes/{volumeId}`                 | Gets a volume by ID.                          |
@@ -1176,14 +1176,14 @@ forwarding configuration; the runner checks that the box is running and returns
 <details>
 <summary><b>Images</b> · 6 routes</summary>
 
-| Method   | Path                                           | What it does                                                                                                |
-| -------- | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/v1[/{prefix}]/images`                        | Lists one row per reference the organization can boot from; curated images are left out.                    |
-| `GET`    | `/v1[/{prefix}]/images/usage`                  | Counts held images against the limit and sums the sizes their versions declared.                            |
-| `GET`    | `/v1[/{prefix}]/images/{name}`                 | Gets an image: its versions with their aliases, last use and upstream state, and the last 100 alias events. |
-| `POST`   | `/v1[/{prefix}]/images/{name}/aliases`         | Creates an alias from `alias` and `digest`; existing names return `already_exists`.                         |
-| `DELETE` | `/v1[/{prefix}]/images/{name}/aliases/{alias}` | Removes only the alias; needs `write:images`.                                                               |
-| `DELETE` | `/v1[/{prefix}]/images/{name}`                 | Removes the catalog entry, not the bytes, unless a box can still boot from it.                              |
+| Method   | Path                                          | What it does                                                                                           |
+| -------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `GET`    | `/v1[/{prefix}]/images`                   | Lists one row per reference the organization can boot from; curated images are left out.               |
+| `GET`    | `/v1[/{prefix}]/images/usage`             | Counts held images against the limit and sums the sizes their versions declared.                       |
+| `GET`    | `/v1[/{prefix}]/images/{name}`            | Gets an image: its versions with their aliases, last use and upstream state, and the last 100 alias events. |
+| `POST` | `/v1[/{prefix}]/images/{name}/aliases` | Creates an alias from `alias` and `digest`; existing names return `already_exists`. |
+| `DELETE` | `/v1[/{prefix}]/images/{name}/aliases/{alias}` | Removes only the alias; needs `write:images`. |
+| `DELETE` | `/v1[/{prefix}]/images/{name}`            | Removes the catalog entry, not the bytes, unless a box can still boot from it.                         |
 
 The same catalog as `/images`, in the box API's snake_case shapes and with
 versions named by digest, for SDK clients.
@@ -1193,8 +1193,8 @@ versions named by digest, for SDK clients.
 <details>
 <summary><b>Registries</b> · 3 routes</summary>
 
-| Method   | Path                                    | What it does                                                                     |
-| -------- | --------------------------------------- | -------------------------------------------------------------------------------- |
+| Method   | Path                                 | What it does                                                                     |
+| -------- | ------------------------------------ | -------------------------------------------------------------------------------- |
 | `GET`    | `/v1[/{prefix}]/images/registries`      | Lists the organization's private registry logins, without passwords.             |
 | `POST`   | `/v1[/{prefix}]/images/registries`      | Adds a login; a second one for the same registry and prefix is `already_exists`. |
 | `DELETE` | `/v1[/{prefix}]/images/registries/{id}` | Removes a login, unless a box still pulls through it (409 lists the boxes).      |
@@ -1220,13 +1220,13 @@ and user JWTs can call it; a platform administrator account is not required.
 Dedicated Admin SDK methods are not yet available. Existing Cloud API SDK methods
 continue to manage organizations and invitations.
 
-| Method   | Path                                    | Required API-key scope | Membership rule |
-| -------- | --------------------------------------- | ---------------------- | --------------- |
-| `GET`    | `/v1/organizations/users`               | `read:members`         | Member          |
-| `DELETE` | `/v1/organizations/users/{user_id}`     | `write:members`        | Owner           |
-| `GET`    | `/v1/organizations/invites`             | `read:members`         | Member          |
-| `POST`   | `/v1/organizations/invites`             | `write:members`        | Owner           |
-| `DELETE` | `/v1/organizations/invites/{invite_id}` | `write:members`        | Owner           |
+| Method | Path | Required API-key scope | Membership rule |
+| --- | --- | --- | --- |
+| `GET` | `/v1/organizations/users` | `read:members` | Member |
+| `DELETE` | `/v1/organizations/users/{user_id}` | `write:members` | Owner |
+| `GET` | `/v1/organizations/invites` | `read:members` | Member |
+| `POST` | `/v1/organizations/invites` | `write:members` | Owner |
+| `DELETE` | `/v1/organizations/invites/{invite_id}` | `write:members` | Owner |
 
 The key selects its organization. JWT callers select an organization with
 `X-BoxLite-Organization-ID`, or use their default organization. Read and write
@@ -1291,12 +1291,12 @@ usage from `box_usage_periods_archive`, the same periods the usage export sends 
    per period with its start, end and allocation. A box bills full compute while running and disk
    alone once stopped, so a stopped period has `cpu` and `memory_gib` of 0.
 
-| Field                | Value                                                                                            |
-| -------------------- | ------------------------------------------------------------------------------------------------ |
-| `start_at`, `end_at` | ISO 8601 UTC, to the millisecond                                                                 |
-| `cpu`                | vCPUs, as allocated                                                                              |
-| `memory_gib`         | GiB, as the export bills it: rounded half-up to six decimal places, so 0.125 GiB steps are exact |
-| `disk_gib`           | GiB, as allocated                                                                                |
+| Field | Value |
+| --- | --- |
+| `start_at`, `end_at` | ISO 8601 UTC, to the millisecond |
+| `cpu` | vCPUs, as allocated |
+| `memory_gib` | GiB, as the export bills it: rounded half-up to six decimal places, so 0.125 GiB steps are exact |
+| `disk_gib` | GiB, as allocated |
 
 Usage in a resource is its value times the seconds from `start_at` to `end_at`, counted to the
 millisecond. Billing computes the same product from the same exported values, so totals summed
@@ -1330,12 +1330,12 @@ Backoffice uses `GET /admin/runner-cpu-incidents` with an administrator API key
 or JWT. Ordinary users and runner credentials receive 403; absent/invalid credentials
 receive 401. Responses use `Cache-Control: private, no-store`.
 
-| Query      | Contract                                                                                                                         |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `from`     | Required RFC 3339 timestamp with timezone, at most milliseconds. Inclusive lower bound on `windowEndedAt`.                       |
-| `to`       | Required RFC 3339 timestamp with timezone, at most milliseconds. Exclusive upper bound on `windowEndedAt`; must be after `from`. |
-| `limit`    | Integer 1–200; default 50. First N rows in ID ascending order after per-Box maximum selection.                                   |
-| `runnerId` | Optional UUID filter.                                                                                                            |
+| Query | Contract |
+| --- | --- |
+| `from` | Required RFC 3339 timestamp with timezone, at most milliseconds. Inclusive lower bound on `windowEndedAt`. |
+| `to` | Required RFC 3339 timestamp with timezone, at most milliseconds. Exclusive upper bound on `windowEndedAt`; must be after `from`. |
+| `limit` | Integer 1–200; default 50. First N rows in ID ascending order after per-Box maximum selection. |
+| `runnerId` | Optional UUID filter. |
 
 ```bash
 curl --get "https://api.<domain>/admin/runner-cpu-incidents" \
@@ -1449,12 +1449,12 @@ Administrators query `GET /admin/runner-memory-incidents` using an admin API
 key or JWT. Ordinary users and Runner credentials receive 403; missing or invalid
 credentials receive 401. Responses use `Cache-Control: private, no-store`.
 
-| Query      | Contract                                                                                            |
-| ---------- | --------------------------------------------------------------------------------------------------- |
-| `from`     | Required timezone-qualified timestamp, inclusive lower bound on `sampledAt`.                        |
-| `to`       | Required timezone-qualified timestamp, exclusive upper bound on `sampledAt`; after `from`.          |
-| `runnerId` | Optional UUID filter.                                                                               |
-| `limit`    | Integer 1–200, default 50; first N snapshots in ID ascending order after per-Box maximum selection. |
+| Query | Contract |
+| --- | --- |
+| `from` | Required timezone-qualified timestamp, inclusive lower bound on `sampledAt`. |
+| `to` | Required timezone-qualified timestamp, exclusive upper bound on `sampledAt`; after `from`. |
+| `runnerId` | Optional UUID filter. |
+| `limit` | Integer 1–200, default 50; first N snapshots in ID ascending order after per-Box maximum selection. |
 
 Timestamps accept at most millisecond precision. Results are `{"items":[...]}`;
 each item adds decimal-string `id`, authenticated `runnerId`, and server
@@ -1518,11 +1518,11 @@ and otherwise answers 404 (no `/.well-known/` path falls back to the dashboard p
 token into an API-key-shaped caller, so the REST guards apply their API-key rules
 unchanged:
 
-| Property     | Value                                                                                                                                                                                                       |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Organization | The user's default organization, read on every request; changing the default moves existing tokens with it                                                                                                  |
-| System role  | Always `USER`, so no admin exemption applies to a token                                                                                                                                                     |
-| Permissions  | The token's `scope` limited to [`MCP_OAUTH_SCOPES`](../../../../apps/api/src/mcp/mcp-oauth-policy.ts) (box, volume, image and template permissions), then to what the user's role holds; an owner holds all |
+| Property | Value |
+| --- | --- |
+| Organization | The user's default organization, read on every request; changing the default moves existing tokens with it |
+| System role | Always `USER`, so no admin exemption applies to a token |
+| Permissions | The token's `scope` limited to [`MCP_OAUTH_SCOPES`](../../../../apps/api/src/mcp/mcp-oauth-policy.ts) (box, volume, image and template permissions), then to what the user's role holds; an owner holds all |
 
 [`McpScopeGuard`](../../../../apps/api/src/mcp/mcp-scope.guard.ts) checks every `tools/call` from
 an OAuth caller before it runs, for direct tools and both catalog invocation tools alike:
@@ -1546,26 +1546,26 @@ permissions apply in REST.
 
 **Tools.** `tools/list` returns 14 tools, each with a display title and complete behavior hints:
 
-| Tools                                                                  | What they do                                                                                                                                                                                                                                                                                                            |
-| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` | The box operations of the same `operationId`                                                                                                                                                                                                                                                                            |
-| `startExecution`, `getExecution`                                       | Run a command; with `wait` (default) the result carries `stdout`, `stderr`, `exit_code` and `complete`                                                                                                                                                                                                                  |
-| `uploadFiles`, `downloadFiles`                                         | Tar archives as base64 (`body_base64`), up to 8 MiB; `/mcp` accepts JSON bodies up to 12 MiB for this, read only after the caller is authenticated, so an unauthenticated call gets its `401` (or `403` if it carries an `Origin` header) before any of the body is buffered; every other route keeps the default limit |
-| `list_api_endpoints`, `get_api_endpoint_schema`                        | Find and describe catalog operations, including the `invocationTool` for each operation                                                                                                                                                                                                                                 |
-| `read_api_endpoint`, `write_api_endpoint`                              | Call safe HTTP operations or modifying operations respectively, by `operationId`                                                                                                                                                                                                                                        |
+| Tools | What they do |
+| --- | --- |
+| `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` | The box operations of the same `operationId` |
+| `startExecution`, `getExecution` | Run a command; with `wait` (default) the result carries `stdout`, `stderr`, `exit_code` and `complete` |
+| `uploadFiles`, `downloadFiles` | Tar archives as base64 (`body_base64`), up to 8 MiB; `/mcp` accepts JSON bodies up to 12 MiB for this, read only after the caller is authenticated, so an unauthenticated call gets its `401` (or `403` if it carries an `Origin` header) before any of the body is buffered; every other route keeps the default limit |
+| `list_api_endpoints`, `get_api_endpoint_schema` | Find and describe catalog operations, including the `invocationTool` for each operation |
+| `read_api_endpoint`, `write_api_endpoint` | Call safe HTTP operations or modifying operations respectively, by `operationId` |
 
 Each box tool sets all four MCP tool annotations in
 [`DIRECT_TOOLS`](../../../../apps/api/src/mcp/mcp-tools.ts), so hosts can prompt before destructive
 calls and keep the read-only ones in a read-only mode:
 
-| Tool                                  | Read-only | Destructive | Idempotent | Open world |
-| ------------------------------------- | --------- | ----------- | ---------- | ---------- |
-| `listBoxes`, `getBox`, `getExecution` | yes       | no          | yes        | no         |
-| `downloadFiles`                       | yes       | no          | yes        | yes        |
-| `createBox`                           | no        | no          | no         | yes        |
-| `startBox`                            | no        | no          | yes        | yes        |
-| `stopBox`, `removeBox`, `uploadFiles` | no        | yes         | yes        | yes        |
-| `startExecution`                      | no        | yes         | no         | yes        |
+| Tool | Read-only | Destructive | Idempotent | Open world |
+| --- | --- | --- | --- | --- |
+| `listBoxes`, `getBox`, `getExecution` | yes | no | yes | no |
+| `downloadFiles` | yes | no | yes | yes |
+| `createBox` | no | no | no | yes |
+| `startBox` | no | no | yes | yes |
+| `stopBox`, `removeBox`, `uploadFiles` | no | yes | yes | yes |
+| `startExecution` | no | yes | no | yes |
 
 The schema ignores the destructive and idempotent hints on read-only tools. Idempotent
 describes the effect on the box, so a repeated `removeBox` counts even though it answers
@@ -1654,23 +1654,23 @@ runtime and its microVMs.
 <details>
 <summary><b>Embedded BoxLite operations</b> · 14 routes</summary>
 
-| Method    | Path                                           | What it does                                                                                                                                                         |
-| --------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST`    | `/v1/boxes/{boxId}/exec`                       | Starts a command inside the local box.                                                                                                                               |
-| `GET`     | `/v1/boxes/{boxId}/executions`                 | Lists live guest execution IDs, including main; stopped boxes return an empty list without booting.                                                                  |
-| `GET`     | `/v1/boxes/{boxId}/executions/{execId}`        | Gets local execution status.                                                                                                                                         |
-| `DELETE`  | `/v1/boxes/{boxId}/executions/{execId}`        | Kills a local execution.                                                                                                                                             |
-| `WS`      | `/v1/boxes/{boxId}/executions/{execId}/attach` | Attaches a WebSocket to local execution I/O.                                                                                                                         |
-| `POST`    | `/v1/boxes/{boxId}/executions/{execId}/signal` | Sends a signal to a local execution.                                                                                                                                 |
-| `POST`    | `/v1/boxes/{boxId}/executions/{execId}/resize` | Resizes a local execution's terminal.                                                                                                                                |
-| `PUT`     | `/v1/boxes/{boxId}/files?path={path}`          | Uploads a tar stream into the local box.                                                                                                                             |
-| `GET`     | `/v1/boxes/{boxId}/files?path={path}`          | Downloads a local box path as a tar stream.                                                                                                                          |
-| `GET`     | `/v1/boxes/{boxId}/metrics`                    | Returns local box metrics.                                                                                                                                           |
+| Method    | Path                                           | What it does                                          |
+| --------- | ---------------------------------------------- | ----------------------------------------------------- |
+| `POST`    | `/v1/boxes/{boxId}/exec`                       | Starts a command inside the local box.                |
+| `GET`     | `/v1/boxes/{boxId}/executions`                 | Lists live guest execution IDs, including main; stopped boxes return an empty list without booting. |
+| `GET`     | `/v1/boxes/{boxId}/executions/{execId}`        | Gets local execution status.                          |
+| `DELETE`  | `/v1/boxes/{boxId}/executions/{execId}`        | Kills a local execution.                              |
+| `WS`      | `/v1/boxes/{boxId}/executions/{execId}/attach` | Attaches a WebSocket to local execution I/O.          |
+| `POST`    | `/v1/boxes/{boxId}/executions/{execId}/signal` | Sends a signal to a local execution.                  |
+| `POST`    | `/v1/boxes/{boxId}/executions/{execId}/resize` | Resizes a local execution's terminal.                 |
+| `PUT`     | `/v1/boxes/{boxId}/files?path={path}`          | Uploads a tar stream into the local box.              |
+| `GET`     | `/v1/boxes/{boxId}/files?path={path}`          | Downloads a local box path as a tar stream.           |
+| `GET`     | `/v1/boxes/{boxId}/metrics`                    | Returns local box metrics.                            |
 | `CONNECT` | `/v1/boxes/{boxId}/network/tunnel?port={port}` | Opens a raw bidirectional TCP tunnel to a guest port; answers `409` with code `box_not_running` for a box that is not running, which the proxy uses to wake the box. |
-| `POST`    | `/v1/boxes/{boxId}/ssh`                        | Configures guest SSH once after checking that the box is running; otherwise `409 invalid_state`.                                                                     |
-| `POST`    | `/v1/boxes/{boxId}/ssh/enable`                 | Enables saved SSH configuration only while running; otherwise `409 invalid_state`.                                                                                   |
-| `GET`     | `/v1/boxes/{boxId}/ssh`                        | Reads guest SSH status; a stopped box answers disabled status without a handle.                                                                                      |
-| `DELETE`  | `/v1/boxes/{boxId}/ssh`                        | Disables guest SSH on a running box; otherwise `409 invalid_state`. Never boots.                                                                                     |
+| `POST`    | `/v1/boxes/{boxId}/ssh`                        | Configures guest SSH once after checking that the box is running; otherwise `409 invalid_state`. |
+| `POST`    | `/v1/boxes/{boxId}/ssh/enable`                 | Enables saved SSH configuration only while running; otherwise `409 invalid_state`. |
+| `GET`     | `/v1/boxes/{boxId}/ssh`                        | Reads guest SSH status; a stopped box answers disabled status without a handle. |
+| `DELETE`  | `/v1/boxes/{boxId}/ssh`                        | Disables guest SSH on a running box; otherwise `409 invalid_state`. Never boots.              |
 
 </details>
 
@@ -1710,10 +1710,10 @@ The `write` and `all` roles serve these endpoints. Callers authenticate with
 an allowlisted Google identity or the development bearer token in local and dev. See the
 [Secret Server configuration](../../../../apps/secret-server/README.md#server-skeleton).
 
-| Method | Path                                  | Success response                                                                                                                   |
-| ------ | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Method | Path | Success response |
+| --- | --- | --- |
 | `POST` | `/internal/v1/boxes/{box_id}/secrets` | `201` for a new transfer or `200` for a matching retry. Returns `secrets` containing `{name, secret_id}` entries in request order. |
-| `GET`  | `/internal/v1/secrets/{secret_id}`    | `200` with metadata for a UUID. The request has no body.                                                                           |
+| `GET` | `/internal/v1/secrets/{secret_id}` | `200` with metadata for a UUID. The request has no body. |
 
 The POST body is JSON with `org_id`, `created_by`, and a nonempty `secrets` array.
 Each entry requires `name`, `value`, `hosts`, `headers`, and `placeholder`.
@@ -1728,17 +1728,17 @@ Both routes omit plaintext values, ciphertext, and encrypted data keys.
 
 Errors use `application/problem+json` with a `code` and, where applicable, a `field`.
 
-| Status       | Code or cause                                                       |
-| ------------ | ------------------------------------------------------------------- |
-| `400`        | POST `malformed_json`                                               |
-| `401`        | `unauthorized`                                                      |
-| `404`        | GET `secret_not_found`, or `not_found` for an unregistered route    |
-| `405`        | `method_not_allowed`, with the supported methods in `Allow`         |
-| `409`        | POST `box_org_mismatch`, `box_secrets_exist`, or `secret_conflict`  |
-| `413`, `415` | POST `payload_too_large` or `unsupported_media_type`, respectively  |
-| `422`        | A POST field fails validation, or GET returns `secret_id_invalid`   |
-| `500`        | `internal_error`                                                    |
-| `503`        | `request_timeout` on either route, or POST `encryption_unavailable` |
+| Status | Code or cause |
+| --- | --- |
+| `400` | POST `malformed_json` |
+| `401` | `unauthorized` |
+| `404` | GET `secret_not_found`, or `not_found` for an unregistered route |
+| `405` | `method_not_allowed`, with the supported methods in `Allow` |
+| `409` | POST `box_org_mismatch`, `box_secrets_exist`, or `secret_conflict` |
+| `413`, `415` | POST `payload_too_large` or `unsupported_media_type`, respectively |
+| `422` | A POST field fails validation, or GET returns `secret_id_invalid` |
+| `500` | `internal_error` |
+| `503` | `request_timeout` on either route, or POST `encryption_unavailable` |
 
 GET allows two seconds for pool acquisition and the metadata query. If a POST
 times out while PostgreSQL is confirming `COMMIT`, the outcome can be unknown.
@@ -1895,16 +1895,16 @@ is unset; the same document carries PostHog's key and host to the browser.
 <details>
 <summary><b>External interfaces</b> · 6 APIs, 2 SaaS integrations</summary>
 
-| Interface            | Client                                                                                                 | Base URL source                  | What it covers                                                                                                                                                                                                         |
-| -------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Analytics API        | [`libs/analytics-api-client`](../../../../apps/libs/analytics-api-client/), generated                  | `analyticsApiUrl`                | 8 routes: per-box and organization usage, aggregates, and charts, plus box logs, metrics, and traces.                                                                                                                  |
-| Billing API          | [`billingApiClient.ts`](../../../../apps/dashboard/src/billing-api/billingApiClient.ts), hand-written  | `billingApiUrl`                  | 22 routes: wallet and top-ups, signup credit delivery, plans, payment methods, invoices, usage series and prices, coupons, billing emails, portal and checkout URLs.                                                   |
-| Box admission        | [`commerce-box-limit.service.ts`](../../../../apps/api/src/boxlite-rest/commerce-box-limit.service.ts) | `billingApiUrl`                  | 2 server-side reads on Commerce: `GET /plan` and `GET /organization/{organizationId}/plan`, bearer `USAGE_EXPORT_TOKEN`, used by hosted CREATE BOX.                                                                    |
-| Usage export         | [`api/src/usage/services`](../../../../apps/api/src/usage/services/), hand-written                     | `usageExport.url`                | 2 routes on the same Commerce service, server-side: `POST /internal/usage-events` and `POST /internal/allocation-snapshot`, bearer `USAGE_EXPORT_TOKEN`, which must equal Commerce's `USAGE_INGEST_TOKEN`.             |
-| Referral code        | [`commerce-internal.client.ts`](../../../../apps/api/src/commerce/commerce-internal.client.ts)         | `usageExport.url`                | `GET /internal/organization?referral-code=`, authenticated with `USAGE_EXPORT_TOKEN` at account creation.                                                                                                              |
-| Internal state reads | [`box-billing-state.service.ts`](../../../../apps/api/src/box/services/box-billing-state.service.ts)   | `usageExport.url`                | `GET /internal/billing-states`, server-side bearer `USAGE_EXPORT_TOKEN`.                                                                                                                                               |
+| Interface     | Client                                                                                  | Base URL source                  | What it covers                                                                                                                                                                                             |
+| ------------- | --------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Analytics API | [`libs/analytics-api-client`](../../../../apps/libs/analytics-api-client/), generated                  | `analyticsApiUrl`                | 8 routes: per-box and organization usage, aggregates, and charts, plus box logs, metrics, and traces.                                                                                                      |
+| Billing API   | [`billingApiClient.ts`](../../../../apps/dashboard/src/billing-api/billingApiClient.ts), hand-written  | `billingApiUrl`                  | 22 routes: wallet and top-ups, signup credit delivery, plans, payment methods, invoices, usage series and prices, coupons, billing emails, portal and checkout URLs.                                                               |
+| Box admission | [`commerce-box-limit.service.ts`](../../../../apps/api/src/boxlite-rest/commerce-box-limit.service.ts) | `billingApiUrl`                  | 2 server-side reads on Commerce: `GET /plan` and `GET /organization/{organizationId}/plan`, bearer `USAGE_EXPORT_TOKEN`, used by hosted CREATE BOX.                                                        |
+| Usage export  | [`api/src/usage/services`](../../../../apps/api/src/usage/services/), hand-written                     | `usageExport.url`                | 2 routes on the same Commerce service, server-side: `POST /internal/usage-events` and `POST /internal/allocation-snapshot`, bearer `USAGE_EXPORT_TOKEN`, which must equal Commerce's `USAGE_INGEST_TOKEN`. |
+| Referral code | [`commerce-internal.client.ts`](../../../../apps/api/src/commerce/commerce-internal.client.ts) | `usageExport.url` | `GET /internal/organization?referral-code=`, authenticated with `USAGE_EXPORT_TOKEN` at account creation. |
+| Internal state reads | [`box-billing-state.service.ts`](../../../../apps/api/src/box/services/box-billing-state.service.ts) | `usageExport.url` | `GET /internal/billing-states`, server-side bearer `USAGE_EXPORT_TOKEN`. |
 | PostHog              | `posthog-js` in the dashboard; `posthog-node` in the API                                               | `posthog.apiKey`, `posthog.host` | Browser analytics; legacy `api_*` captures; shared business and [Cloud readiness events](../../../../apps/api/README.md#cloud-readiness-metrics); organization grouping; feature flags. Shared events also reach OTLP. |
-| Pylon                | [`App.tsx`](../../../../apps/dashboard/src/App.tsx) widget, production builds only                     | `pylonAppId`                     | Outbound support-chat widget; it registers no route here.                                                                                                                                                              |
+| Pylon         | [`App.tsx`](../../../../apps/dashboard/src/App.tsx) widget, production builds only                     | `pylonAppId`                     | Outbound support-chat widget; it registers no route here.                                                                                                                                                  |
 
 The analytics client is generated from
 [`swagger.json`](../../../../apps/libs/analytics-api-client/swagger.json). Its four telemetry
@@ -2014,15 +2014,15 @@ The next collection begins at second 38 even if a stop is still running.
 <details>
 <summary><b>Non-API services and bundled tools</b> · 7 entries</summary>
 
-| Service                     | Role                                                                                                                                                                                                                             |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/dashboard`            | Static browser application; it consumes the control-plane API and the [externally served APIs](#externally-served-apis), and registers no server API.                                                                            |
+| Service                     | Role                                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/dashboard`            | Static browser application; it consumes the control-plane API and the [externally served APIs](#externally-served-apis), and registers no server API.                                                                                                                                                                                                                                    |
 | `apps/rauthy`               | Development-only configuration for the third-party Rauthy OIDC provider. The endpoints Rauthy serves are its own, not a BoxLite-owned API; its listener is catalogued under [Local development stack](#local-development-stack). |
-| `apps/infra`                | Infrastructure-as-code and deployment tooling; it does not run an application API.                                                                                                                                               |
-| `apps/infra-local`          | Local service orchestration; it registers no API of its own, but every listener it starts is catalogued under the [local development stack](#local-development-stack).                                                           |
-| `apps/e2e`                  | End-to-end test client; it calls deployed APIs but does not expose one.                                                                                                                                                          |
-| `apps/box-images`           | Image build inputs; they produce box images and do not run a service.                                                                                                                                                            |
-| `apps/hack`, `apps/scripts` | Development and code-generation utilities; they register no API of their own.                                                                                                                                                    |
+| `apps/infra`                | Infrastructure-as-code and deployment tooling; it does not run an application API.                                                                                                                                                                                                                                                                                                       |
+| `apps/infra-local`          | Local service orchestration; it registers no API of its own, but every listener it starts is catalogued under the [local development stack](#local-development-stack).                                                                                                                                                                                                                   |
+| `apps/e2e`                  | End-to-end test client; it calls deployed APIs but does not expose one.                                                                                                                                                                                                                                                                                                                  |
+| `apps/box-images`           | Image build inputs; they produce box images and do not run a service.                                                                                                                                                                                                                                                                                                                    |
+| `apps/hack`, `apps/scripts` | Development and code-generation utilities; they register no API of their own.                                                                                                                                                                                                  |
 
 RustFS, the registry UI, MailDev, Jaeger, pgAdmin and Caddy run only in the
 local development stack. Their interfaces are listed under

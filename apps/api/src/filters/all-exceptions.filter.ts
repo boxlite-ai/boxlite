@@ -121,6 +121,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
       const retryAfterSeconds = (exception as { retryAfterSeconds?: unknown }).retryAfterSeconds
       if (typeof retryAfterSeconds === 'number' && Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0) {
         response.setHeader('Retry-After', retryAfterSeconds.toString())
+      } else if (
+        statusCode === 503 &&
+        (code === 'upstream_unavailable' ||
+          code === 'engine_unavailable' ||
+          code === 'database_error' ||
+          code === 'idempotency_storage_unavailable')
+      ) {
+        response.setHeader('Retry-After', '5')
       }
     }
     if (isAdminApi) {

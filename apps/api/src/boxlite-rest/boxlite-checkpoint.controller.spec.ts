@@ -64,7 +64,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     toBoxDto: jest.fn(),
     assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
   }
-  const waiter = { waitForStarted: jest.fn() }
+  const waiter = { assertSubscribed: jest.fn().mockResolvedValue(undefined), waitForStarted: jest.fn() }
   const limits = { resolveMaxCreatedBoxes: jest.fn() }
   const replay = { session: jest.fn() }
   const created = { id: 'target-id', name: 'target', state: BoxState.STARTED, cpu: 4, memory: 8 }

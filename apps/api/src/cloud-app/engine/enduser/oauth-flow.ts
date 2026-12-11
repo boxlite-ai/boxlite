@@ -144,7 +144,10 @@ async function callback(ctx: Ctx, providerName: string, req: Request): Promise<R
   const headers = new Headers({ 'cache-control': 'no-store' })
   const verifierName = verifierCookieName(env.id)
   const verifier = readCookie(req.headers, verifierName)
-  headers.append('set-cookie', setCookieValue(apiSecure(ctx), verifierName, '', AUTH_PATH, 0, provider.formPost))
+  headers.append(
+    'set-cookie',
+    setCookieValue(apiSecure(ctx), verifierName, '', AUTH_PATH, 0, provider.formPost),
+  )
 
   if (url.searchParams.get('error'))
     await authLog(ctx, env, 'warn', `${providerName} sign-in cancelled by the user (${url.searchParams.get('error')})`)

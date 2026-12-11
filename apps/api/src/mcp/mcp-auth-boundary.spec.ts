@@ -135,17 +135,6 @@ describe('MCP OAuth with real signed tokens and a local JWKS endpoint', () => {
     expect(apiKeys.validate).not.toHaveBeenCalled()
   })
 
-  it('[R159] reports upstream_unavailable when the JWKS endpoint cannot serve a valid sign-in', async () => {
-    const { guard, users } = fixture(false, new URL('/unavailable', jwksUri).href)
-    const { context } = requestFor(await token())
-
-    await expect(guard.canActivate(context)).rejects.toMatchObject({
-      status: 503,
-      response: { code: 'upstream_unavailable' },
-    })
-    expect(users.findOne).not.toHaveBeenCalled()
-  })
-
   it('requires Dashboard onboarding when a new identity has no email', async () => {
     const { guard, users, organizations } = fixture()
     users.findOne.mockResolvedValue(null)

@@ -1660,7 +1660,10 @@ export class BoxService {
         this.logger.warn(
           `Runner ${runner.id} mount-options probe failed; recovery remains retryable: ${probe.error.message}`,
         )
-        throw new ServiceUnavailableException('VOLUME_MOUNT_OPTIONS_PROBE_UNAVAILABLE')
+        throw new ServiceUnavailableException({
+          message: 'VOLUME_MOUNT_OPTIONS_PROBE_UNAVAILABLE',
+          code: 'upstream_unavailable',
+        })
       }
     }
 

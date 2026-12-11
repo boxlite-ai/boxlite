@@ -275,44 +275,44 @@ a long-lived bidirectional stdio channel between an SDK client and a
 process inside a VM. The endpoints below split create / status / kill
 (REST, idempotent) from stdio (`/attach` WebSocket, stateful).
 
-| Method   | Path                    | Controller              | Purpose                                                                                       |
-| -------- | ----------------------- | ----------------------- | --------------------------------------------------------------------------------------------- |
+| Method   | Path                    | Controller              | Purpose                                                         |
+| -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
 | `POST`   | `exec`                  | `BoxliteExec`           | Async execution (`201 {execution_id}`) or synchronous (`sync: true` → `200 SyncExecResponse`) |
-| `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box                               |
-| `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                                              |
-| `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)                                       |
-| `POST`   | `executions/:id/signal` | `BoxliteExecSignal`     | Send a cooperative signal (whitelist)                                                         |
-| `POST`   | `executions/:id/resize` | `BoxliteExecResize`     | Resize TTY (cols, rows) — TTY-only                                                            |
-| `DELETE` | `executions/:id`        | `BoxliteExecKill`       | Atomic kill + evict                                                                           |
+| `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
+| `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
+| `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
+| `POST`   | `executions/:id/signal` | `BoxliteExecSignal`     | Send a cooperative signal (whitelist)                           |
+| `POST`   | `executions/:id/resize` | `BoxliteExecResize`     | Resize TTY (cols, rows) — TTY-only                              |
+| `DELETE` | `executions/:id`        | `BoxliteExecKill`       | Atomic kill + evict                                             |
 
 #### Runner error responses
 
-| Lifecycle route            | HTTP | Code                   | When                                                                                             |
-| -------------------------- | ---- | ---------------------- | ------------------------------------------------------------------------------------------------ |
-| `start`, `stop`, `destroy` | 400  | `invalid_argument`     | The runner rejects an argument.                                                                  |
-| `start`, `stop`            | 404  | `not_found`            | The runner cannot find the Box.                                                                  |
-| `start`, `stop`, `destroy` | 409  | `invalid_state`        | The request conflicts with current state, such as an unfinished checkpoint during start or stop. |
-| `recover`                  | 429  | `resource_exhausted`   | The Box has exhausted its disk quota.                                                            |
-| `recover`                  | 503  | `upstream_unavailable` | The runner reports a temporary host or runtime failure and includes `Retry-After`.               |
+| Lifecycle route | HTTP | Code | When |
+| --- | --- | --- | --- |
+| `start`, `stop`, `destroy` | 400 | `invalid_argument` | The runner rejects an argument. |
+| `start`, `stop` | 404 | `not_found` | The runner cannot find the Box. |
+| `start`, `stop`, `destroy` | 409 | `invalid_state` | The request conflicts with current state, such as an unfinished checkpoint during start or stop. |
+| `recover` | 429 | `resource_exhausted` | The Box has exhausted its disk quota. |
+| `recover` | 503 | `upstream_unavailable` | The runner reports a temporary host or runtime failure and includes `Retry-After`. |
 
 Exec and control include `exec`, execution list and status, signal, resize, and kill.
 Every pre-upgrade attach refusal carries its code in `X-BoxLite-Error-Code`.
 
-| Route                 | HTTP | Code                   | When                                                                                                                                                       |
-| --------------------- | ---- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Exec, control, attach | 400  | `invalid_argument`     | The request is invalid, a signal is disallowed, or a resize targets a non-TTY execution.                                                                   |
-| Control, attach       | 404  | `not_found`            | The execution is unavailable in this Box.                                                                                                                  |
-| Sync exec             | 408  | `timeout`              | The command reaches its execution time limit.                                                                                                              |
-| Exec, control, attach | 409  | `invalid_state`        | The operation conflicts with current state, including an occupied attach slot.                                                                             |
-| Exec, control, attach | 409  | `stopped`              | The runtime reports a stopped Box.                                                                                                                         |
-| Control               | 409  | `already_exists`       | The runtime reports that the resource already exists.                                                                                                      |
-| Exec, control, attach | 410  | `session_reaped`       | The runtime reports that the session has been reaped.                                                                                                      |
-| Exec, control, attach | 429  | `resource_exhausted`   | The runtime reports a resource limit such as the Box's disk quota.                                                                                         |
-| Exec, control, attach | 500  | `internal`             | An internal failure occurs, including a missing assigned Box during attach.                                                                                |
-| Exec, control, attach | 502  | `upstream_unavailable` | Runner credentials fail, or an exec or control request cannot find its assigned Box.                                                                       |
-| Exec, control, attach | 503  | `upstream_unavailable` | The runtime closes, a dependency fails, or a confirmed lost attach transport still holds the slot. Confirmed host capacity failures include `Retry-After`. |
-| Exec, control, attach | 503  | `engine_unavailable`   | The runtime reports an engine failure.                                                                                                                     |
-| Exec, control, attach | 504  | `timeout`              | A dependency call reaches its deadline.                                                                                                                    |
+| Route | HTTP | Code | When |
+| --- | --- | --- | --- |
+| Exec, control, attach | 400 | `invalid_argument` | The request is invalid, a signal is disallowed, or a resize targets a non-TTY execution. |
+| Control, attach | 404 | `not_found` | The execution is unavailable in this Box. |
+| Sync exec | 408 | `timeout` | The command reaches its execution time limit. |
+| Exec, control, attach | 409 | `invalid_state` | The operation conflicts with current state, including an occupied attach slot. |
+| Exec, control, attach | 409 | `stopped` | The runtime reports a stopped Box. |
+| Control | 409 | `already_exists` | The runtime reports that the resource already exists. |
+| Exec, control, attach | 410 | `session_reaped` | The runtime reports that the session has been reaped. |
+| Exec, control, attach | 429 | `resource_exhausted` | The runtime reports a resource limit such as the Box's disk quota. |
+| Exec, control, attach | 500 | `internal` | An internal failure occurs, including a missing assigned Box during attach. |
+| Exec, control, attach | 502 | `upstream_unavailable` | Runner credentials fail, or an exec or control request cannot find its assigned Box. |
+| Exec, control, attach | 503 | `upstream_unavailable` | The runtime closes, a dependency fails, or a confirmed lost attach transport still holds the slot. Confirmed host capacity failures include `Retry-After`. |
+| Exec, control, attach | 503 | `engine_unavailable` | The runtime reports an engine failure. |
+| Exec, control, attach | 504 | `timeout` | A dependency call reaches its deadline. |
 
 Inventory returns the guest's real `execution_id`, `argv`, `started_at` (Unix
 milliseconds), `tty`, and `is_main_session`. Status, signal, resize, kill, and
@@ -393,21 +393,21 @@ for command timeouts and dependency failures.
 The runner emits OpenTelemetry spans at the real job and SDK seams, without adding
 success-path logs or per-output-frame telemetry:
 
-| Span                       | Start → end                                                                      | Attributes                                  |
-| -------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------- |
-| `job`                      | Accepted job execution → completion report returns                               | `job.id`, `job.type`, `box_id` for box jobs |
-| `job.wait`                 | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context                       |
-| `job.prepare`              | CREATE_BOX payload decoding start → backend create begins                        | `box_id`                                    |
-| `box.create_prepare`       | `Client.Create` validation/options/volume preparation → native lookup begins     | `box_id`                                    |
-| `box.get_or_create`        | Immediately around `Runtime.GetOrCreate`                                         | `box_id`                                    |
-| `box.start`                | Immediately around `Box.Start`; includes image pull and total VM startup         | `box_id`                                    |
-| `update_job_status`        | Job status report → API response/retry outcome                                   | `job.id`, `job.status`                      |
-| `box.exec.start_execution` | Immediately around `Box.StartExecution`, not map registration                    | `box_id`, `execution_id`                    |
-| `box.exec.ws_resolve`      | Attach execution lookup/adoption → resolution outcome                            | `box_id`, `execution_id`                    |
-| `box.exec.ws_accept`       | Single-attach claim and WebSocket Upgrade → 101 or rejection                     | `box_id`, `execution_id`                    |
-| `box.exec.attach_output`   | Immediately around the SDK output-reader attach                                  | `box_id`, `execution_id`                    |
-| `box.exec.wait`            | Execution `Wait` start → process exit/error                                      | `box_id`, `execution_id`, `exit_code`       |
-| `box.exec.exit_frame`      | Exit JSON write start → WebSocket write outcome                                  | `box_id`, `execution_id`, `exit_code`       |
+| Span | Start → end | Attributes |
+| --- | --- | --- |
+| `job` | Accepted job execution → completion report returns | `job.id`, `job.type`, `box_id` for box jobs |
+| `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
+| `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
+| `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
+| `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
+| `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
+| `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
+| `box.exec.start_execution` | Immediately around `Box.StartExecution`, not map registration | `box_id`, `execution_id` |
+| `box.exec.ws_resolve` | Attach execution lookup/adoption → resolution outcome | `box_id`, `execution_id` |
+| `box.exec.ws_accept` | Single-attach claim and WebSocket Upgrade → 101 or rejection | `box_id`, `execution_id` |
+| `box.exec.attach_output` | Immediately around the SDK output-reader attach | `box_id`, `execution_id` |
+| `box.exec.wait` | Execution `Wait` start → process exit/error | `box_id`, `execution_id`, `exit_code` |
+| `box.exec.exit_frame` | Exit JSON write start → WebSocket write outcome | `box_id`, `execution_id`, `exit_code` |
 
 `job` is the parent of job execution and `update_job_status`. `backend.Create` remains under `execute_CREATE_BOX`; only secret resolution uses the shorter `job.prepare` context. The `Wait` goroutine uses a
 context explicitly captured from `StartExecution`, so returning the execution ID does not
@@ -528,11 +528,11 @@ matched: the SDK logs its side of the same event (see the Rust SDK's
 `attach_ws_pump`), and the timestamps and reasons line up. Only byte
 counts are logged — never headers, the request URL, stdin or output.
 
-| Line                                 | Level                                                                       | When                                        |
-| ------------------------------------ | --------------------------------------------------------------------------- | ------------------------------------------- |
-| `boxlite exec attach session ended`  | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once                         |
-| `boxlite exec attach refused`        | WARN                                                                        | Attach slot claim refused                   |
-| `boxlite exec attach upgrade failed` | WARN                                                                        | Upgrade rejected after the slot was claimed |
+| Line | Level | When |
+| --- | --- | --- |
+| `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
+| `boxlite exec attach refused` | WARN | Attach slot claim refused |
+| `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
 
 The session-end line carries `boxId`, `execId`, `reason`, the first
 error's text, the client's Close status code when there was one, how long
@@ -544,16 +544,16 @@ A client Close that ends a running exec still includes its close details.
 
 `reason` is one of:
 
-| Reason            | Meaning                                                                                                                    |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `exec_done`       | The exec finished; the exit frame was sent (or its drain timed out).                                                       |
-| `client_close`    | The client sent a WebSocket Close frame.                                                                                   |
-| `pong_timeout`    | No frame from the client for 45 s (3 × keepalive). On a still-running exec this means the client stopped reading.          |
-| `read_error`      | Any other read failure: a dropped socket, a reset, a killed client process. These cannot be told apart from a network cut. |
-| `write_failed`    | An output frame or a keepalive Ping could not be written.                                                                  |
-| `upgrade_failed`  | The WebSocket upgrade itself failed.                                                                                       |
-| `panic`           | A goroutine of the attach loop panicked. The slot is still released.                                                       |
-| `server_shutdown` | The server shut the connection down with no error reported and the exec still running.                                     |
+| Reason | Meaning |
+| --- | --- |
+| `exec_done` | The exec finished; the exit frame was sent (or its drain timed out). |
+| `client_close` | The client sent a WebSocket Close frame. |
+| `pong_timeout` | No frame from the client for 45 s (3 × keepalive). On a still-running exec this means the client stopped reading. |
+| `read_error` | Any other read failure: a dropped socket, a reset, a killed client process. These cannot be told apart from a network cut. |
+| `write_failed` | An output frame or a keepalive Ping could not be written. |
+| `upgrade_failed` | The WebSocket upgrade itself failed. |
+| `panic` | A goroutine of the attach loop panicked. The slot is still released. |
+| `server_shutdown` | The server shut the connection down with no error reported and the exec still running. |
 
 The `/metrics` endpoint exposes these events under `exec_attach_sessions_total{reason}`
 and `exec_attach_refusals_total{reason}`. Slot refusal reasons are `slot_occupied`,
@@ -604,10 +604,10 @@ a feature.
 
 ### 4. File I/O
 
-| Method | Path                                                 | Controller            | Purpose                                     |
-| ------ | ---------------------------------------------------- | --------------------- | ------------------------------------------- |
-| `PUT`  | `/v1/boxes/:boxId/files?path=<dest>&overwrite=false` | `BoxliteFileUpload`   | Stream tar through Go/C to guest extraction |
-| `GET`  | `/v1/boxes/:boxId/files?path=<src>`                  | `BoxliteFileDownload` | Stream guest tar as `application/x-tar`     |
+| Method | Path | Controller | Purpose |
+| --- | --- | --- | --- |
+| `PUT` | `/v1/boxes/:boxId/files?path=<dest>&overwrite=false` | `BoxliteFileUpload` | Stream tar through Go/C to guest extraction |
+| `GET` | `/v1/boxes/:boxId/files?path=<src>` | `BoxliteFileDownload` | Stream guest tar as `application/x-tar` |
 
 Uploads default to `overwrite=true`. With `overwrite=false`, existing directories
 can receive new files, but an occupied file, symlink or incompatible directory
@@ -1232,43 +1232,43 @@ the API, which matches everything infra provisions today.
 All routes are gated by `Bearer <BOXLITE_RUNNER_TOKEN>` except `/` and
 the Swagger UI (development only).
 
-| Method   | Path                                         | Purpose                                                                               |
-| -------- | -------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `GET`    | `/`                                          | Health check (public)                                                                 |
-| `GET`    | `/info`                                      | Runner metrics + service health                                                       |
-| `GET`    | `/metrics`                                   | Prometheus scrape                                                                     |
-| `POST`   | `/boxes`                                     | Create box                                                                            |
-| `GET`    | `/boxes/:id`                                 | Box info (state + backup state + runtime version)                                     |
-| `POST`   | `/boxes/:id/start`                           | Start                                                                                 |
-| `POST`   | `/boxes/:id/stop`                            | Stop (graceful or `force`)                                                            |
-| `POST`   | `/boxes/:id/destroy`                         | Destroy                                                                               |
-| `POST`   | `/boxes/:id/backup`                          | Async backup                                                                          |
-| `POST`   | `/boxes/:id/recover`                         | Recover from error state                                                              |
-| `POST`   | `/boxes/:id/is-recoverable`                  | Check whether an error reason is recoverable                                          |
-| `POST`   | `/boxes/:id/network-settings`                | Update the outbound policy                                                            |
-| `POST`   | `/artifacts/pull`                            | Async pull (mirror + optional push)                                                   |
-| `POST`   | `/artifacts/build`                           | Async build                                                                           |
-| `GET`    | `/artifacts/exists`                          | Local existence check                                                                 |
-| `GET`    | `/artifacts/info`                            | Image info; `422` if cached error                                                     |
-| `POST`   | `/artifacts/remove`                          | Delete image + clear error cache                                                      |
-| `POST`   | `/artifacts/tag`                             | Re-tag (deprecated)                                                                   |
-| `POST`   | `/artifacts/inspect`                         | Remote digest + size                                                                  |
-| `GET`    | `/artifacts/logs`                            | Stream build log (`follow=true` polls until image exists)                             |
+| Method   | Path                                         | Purpose                                                                             |
+| -------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `GET`    | `/`                                          | Health check (public)                                                               |
+| `GET`    | `/info`                                      | Runner metrics + service health                                                     |
+| `GET`    | `/metrics`                                   | Prometheus scrape                                                                   |
+| `POST`   | `/boxes`                                     | Create box                                                                          |
+| `GET`    | `/boxes/:id`                                 | Box info (state + backup state + runtime version)                                   |
+| `POST`   | `/boxes/:id/start`                           | Start                                                                               |
+| `POST`   | `/boxes/:id/stop`                            | Stop (graceful or `force`)                                                          |
+| `POST`   | `/boxes/:id/destroy`                         | Destroy                                                                             |
+| `POST`   | `/boxes/:id/backup`                          | Async backup                                                                        |
+| `POST`   | `/boxes/:id/recover`                         | Recover from error state                                                            |
+| `POST`   | `/boxes/:id/is-recoverable`                  | Check whether an error reason is recoverable                                        |
+| `POST`   | `/boxes/:id/network-settings`                | Update the outbound policy                                                          |
+| `POST`   | `/artifacts/pull`                            | Async pull (mirror + optional push)                                                 |
+| `POST`   | `/artifacts/build`                           | Async build                                                                         |
+| `GET`    | `/artifacts/exists`                          | Local existence check                                                               |
+| `GET`    | `/artifacts/info`                            | Image info; `422` if cached error                                                   |
+| `POST`   | `/artifacts/remove`                          | Delete image + clear error cache                                                    |
+| `POST`   | `/artifacts/tag`                             | Re-tag (deprecated)                                                                 |
+| `POST`   | `/artifacts/inspect`                         | Remote digest + size                                                                |
+| `GET`    | `/artifacts/logs`                            | Stream build log (`follow=true` polls until image exists)                           |
 | `POST`   | `/v1/boxes/:boxId/exec`                      | Create async execution (`201`) or run synchronous execution with `sync: true` (`200`) |
-| `GET`    | `/v1/boxes/:boxId/executions`                | Live guest inventory (including main), without booting                                |
-| `GET`    | `/v1/boxes/:boxId/executions/:execId`        | Execution status                                                                      |
-| `DELETE` | `/v1/boxes/:boxId/executions/:execId`        | Kill + evict                                                                          |
-| `GET`    | `/v1/boxes/:boxId/executions/:execId/attach` | WebSocket stdio + control                                                             |
-| `POST`   | `/v1/boxes/:boxId/executions/:execId/signal` | Cooperative signal (whitelist)                                                        |
-| `POST`   | `/v1/boxes/:boxId/executions/:execId/resize` | Resize TTY                                                                            |
-| `PUT`    | `/v1/boxes/:boxId/files?path=<dest>`         | Upload tar                                                                            |
-| `GET`    | `/v1/boxes/:boxId/files?path=<src>`          | Download tar                                                                          |
-| `GET`    | `/v1/boxes/:boxId/metrics`                   | Per-box metrics                                                                       |
-| `POST`   | `/v1/boxes/:boxId/ssh`                       | Configure guest SSH once; running boxes only                                          |
-| `POST`   | `/v1/boxes/:boxId/ssh/enable`                | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots   |
-| `GET`    | `/v1/boxes/:boxId/ssh`                       | Guest SSH status; never boots                                                         |
-| `DELETE` | `/v1/boxes/:boxId/ssh`                       | Disable guest SSH on a running box; otherwise `409`; never boots                      |
-| `POST`   | `/internal/jobs/:jobId/direct-create`        | Register an `IN_PROGRESS` CREATE_BOX and return 202 before native execution (v2 only) |
+| `GET`    | `/v1/boxes/:boxId/executions`                | Live guest inventory (including main), without booting                              |
+| `GET`    | `/v1/boxes/:boxId/executions/:execId`        | Execution status                                                                    |
+| `DELETE` | `/v1/boxes/:boxId/executions/:execId`        | Kill + evict                                                                        |
+| `GET`    | `/v1/boxes/:boxId/executions/:execId/attach` | WebSocket stdio + control                                                           |
+| `POST`   | `/v1/boxes/:boxId/executions/:execId/signal` | Cooperative signal (whitelist)                                                      |
+| `POST`   | `/v1/boxes/:boxId/executions/:execId/resize` | Resize TTY                                                                          |
+| `PUT`    | `/v1/boxes/:boxId/files?path=<dest>`         | Upload tar                                                                          |
+| `GET`    | `/v1/boxes/:boxId/files?path=<src>`          | Download tar                                                                        |
+| `GET`    | `/v1/boxes/:boxId/metrics`                   | Per-box metrics                                                                     |
+| `POST`   | `/v1/boxes/:boxId/ssh`                       | Configure guest SSH once; running boxes only                                        |
+| `POST`   | `/v1/boxes/:boxId/ssh/enable`                | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots |
+| `GET`    | `/v1/boxes/:boxId/ssh`                       | Guest SSH status; never boots                                                       |
+| `DELETE` | `/v1/boxes/:boxId/ssh`                       | Disable guest SSH on a running box; otherwise `409`; never boots                    |
+| `POST`   | `/internal/jobs/:jobId/direct-create`         | Register an `IN_PROGRESS` CREATE_BOX and return 202 before native execution (v2 only) |
 
 ---
 

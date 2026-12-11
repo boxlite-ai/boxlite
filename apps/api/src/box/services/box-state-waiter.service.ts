@@ -328,7 +328,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   private async timedOut(
     boxId: string,
     targetState: BoxState,
-    lookup: () => Promise<Box>,
+    lookup: (fresh?: boolean) => Promise<Box>,
   ): Promise<Box | RequestTimeoutException> {
     const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
     let deadline: NodeJS.Timeout | undefined
@@ -339,9 +339,10 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // already fired. Each branch resolves its own rejection, so a failure
       // landing after the deadline won cannot surface as unhandled.
       const read = await Promise.race([
-        lookup().then(
+        lookup(true).then(
           async (box): Promise<TimedOutDiagnosticRead> => {
             await this.assertWaitable(box, targetState)
+            if (box.state === targetState) return { box, progress: undefined, error: undefined }
             return { box, progress: (await this.toBoxDto(box)).progress, error: undefined }
           },
           (error: unknown): TimedOutDiagnosticRead => {

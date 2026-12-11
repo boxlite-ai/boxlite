@@ -15,7 +15,8 @@
  * returned value into the exec-snapshot write-through; the snapshot guard then
  * rejects strictly older projections in every direction.
  */
-export const BOX_MONOTONIC_UPDATED_AT_SQL = `GREATEST(clock_timestamp(), "updatedAt" + interval '1 millisecond')`
+export const BOX_MONOTONIC_UPDATED_AT_SQL =
+  `GREATEST(clock_timestamp(), "updatedAt" + interval '1 millisecond')`
 
 /**
  * The exec-admission projection columns (property names) to RETURN from

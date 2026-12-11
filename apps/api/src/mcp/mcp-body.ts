@@ -4,6 +4,7 @@
  */
 
 import {
+  BadRequestException,
   type CanActivate,
   type ExecutionContext,
   HttpException,
@@ -11,7 +12,6 @@ import {
   Injectable,
 } from '@nestjs/common'
 import { json, type NextFunction, type Request, type RequestHandler, type Response, urlencoded } from 'express'
-import { bodyParserException } from '../common/modules/body-parser-error.module'
 import { MCP_ROUTE } from './mcp-auth-metadata'
 
 /**
@@ -42,7 +42,8 @@ export function useApiBodyParsers(app: INestApplication): void {
 /**
  * Reads the `/mcp` JSON body after `McpAuthGuard`, so an unauthenticated
  * caller gets its counted 401 before any byte of the body is buffered or parsed.
- * Parse errors use the same status and code as the API's default parsers.
+ * Parse errors keep the statuses the global parsers give them: invalid JSON is
+ * the 400 `BodyParserErrorModule` sends, and 413 or 415 stay as they are.
  */
 @Injectable()
 export class McpBodyGuard implements CanActivate {
@@ -61,11 +62,10 @@ export class McpBodyGuard implements CanActivate {
 }
 
 function httpError(error: unknown): unknown {
-  const exception = bodyParserException(error)
-  if (exception) return exception
-  const status = error instanceof Error && 'status' in error ? error.status : undefined
-  if (error instanceof Error && typeof status === 'number' && status >= 400 && status < 500) {
-    return new HttpException(error.message, status)
+  if (error instanceof SyntaxError && 'body' in error) return new BadRequestException('Invalid JSON in request body')
+  const status = (error as { status?: unknown }).status
+  if (typeof status === 'number' && status >= 400 && status < 500) {
+    return new HttpException((error as Error).message, status)
   }
   return error
 }
