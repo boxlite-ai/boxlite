@@ -7,7 +7,6 @@ import { matches, pendingJob, repositories } from '../scheduling'
 import {
   Json,
   LeaseLost,
-  lockNoticeQueue,
   StateConflict,
   StateCorrupt,
   StateDatabase,
@@ -385,8 +384,6 @@ export class RepositoryScanQueue {
       // Webhook ingress takes this same repository lock, including for an absent job fact or notice.
       if (tx.lock) await tx.lock(`ingress/${claim.scope.installation.id}/${claim.repository}`)
       else await tx.get('@anchor', true)
-      if (captured.some((job) => job.status === 'queued'))
-        await lockNoticeQueue(tx, `notice/${claim.scope.installation.id}/`, 'shared')
       for (const job of captured) {
         if (job.repository !== claim.repository || !positive(job.job) || !positive(job.run)) throw new StateCorrupt()
         const confirmed = job.status === 'in_progress' || job.status === 'completed'

@@ -424,9 +424,11 @@ Each scope admits up to 64 concurrent sessions in waiting order. A session yield
 Listener                         GitHub Actions
    │── poll with capacity 0 ────────▶│
    │◀─ message or empty response ───│  A message resumes ordinary scheduling.
+   │   record intent in journal     │
+   │   check next inbox snapshot    │
    │── read original numeric ID ────▶│
    │◀─ identity and counters ───────│
-   │   record intent in journal     │
+   │   confirm worker activity      │
    │── DELETE original numeric ID ─▶│
    │◀─ 204 ─────────────────────────│
    │   clear ID and session cursor  │
@@ -437,7 +439,11 @@ Listener                         GitHub Actions
 
 Each new matching job can interrupt the zero-capacity poll, including after owner takeover. Retirement requires the original ID, name, runner group and labels, plus seven explicit zero job and runner counters from GitHub. If this read finds assigned jobs, the listener saves the count and wakes worker scheduling immediately.
 
-The first deletion intent checks the durable inbox, registration and worker activity in one transaction. A matching job already written by a webhook or repository scan keeps the current registration active. Worker activity on another label can invalidate the check and trigger a retry.
+The listener records its intent and checks the next owner-wide inbox snapshot started after that commit. Each retiring label examines the demand in its own scope. Other repositories can publish notices throughout the check.
+
+A matching notice observed before the listener sends DELETE keeps the registration active. The listener checks again after confirming worker activity and obtaining the credential for the request. A successor resumes the original registration if its predecessor stopped before confirming the inbox.
+
+When a different label is waiting for a session, an empty zero-capacity response lets an idle listener yield its slot immediately. With incomplete statistics and no local work, it keeps the registration and schedules a new check in 50 seconds. Fresh demand wakes it sooner.
 
 The listener holds the drained session through deletion. After a lost reply or takeover, it checks the original numeric ID. An exact-ID 404 or JSON null clears the old ID and cursor while preserving the managed name.
 
