@@ -106,10 +106,13 @@ model_onboarding_dto.go
 model_organization.go
 model_organization_app_hosting_permissions_dto.go
 model_organization_box_default_limited_network_egress.go
+model_organization_box_usage_dto.go
 model_organization_invitation.go
 model_organization_role.go
 model_organization_suspension.go
 model_organization_unsuspension.go
+model_organization_usage_dto.go
+model_organization_usage_total_dto.go
 model_organization_user.go
 model_otel_config.go
 model_outbound_network_spec.go
