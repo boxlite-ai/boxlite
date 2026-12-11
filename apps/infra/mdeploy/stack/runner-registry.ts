@@ -100,11 +100,16 @@ export const liveIsNewer = `live_is_newer() {
   return 1
 }`
 
-export const verifiedInstalledVersion = `read_installed_version() {
+export const verifiedInstalledVersion = `read_installed_record() {
   local installed checksum actual
   [[ -f ${installedRunnerVersionFile} ]] &&
      read -r installed checksum < ${installedRunnerVersionFile} &&
      [[ "$installed" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[a-f0-9]{40})?$ && "$checksum" =~ ^[a-f0-9]{64}$ ]] &&
      actual=$(sha256sum /usr/local/bin/boxlite-runner) && [[ "\${actual%% *}" == "$checksum" ]] || return 1
-  printf '%s\\n' "$installed"
+  printf '%s %s\\n' "$installed" "$checksum"
+}
+read_installed_version() {
+  local record
+  record=$(read_installed_record) || return 1
+  printf '%s\\n' "\${record%% *}"
 }`

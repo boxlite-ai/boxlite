@@ -92,6 +92,10 @@ if [ "$1" = restart ]; then
   mkdir -p "$TEST_ROOT/proc/1234"
   tr '\\n' '\\0' < "$TEST_ROOT/etc/kernel.env" > "$TEST_ROOT/proc/1234/environ"
 fi
+if [[ "$1" == start && -x "$TEST_ROOT/local-bin/boxlite-runner" ]]; then
+  mkdir -p "$TEST_ROOT/proc/1234"
+  ln -f "$TEST_ROOT/local-bin/boxlite-runner" "$TEST_ROOT/proc/1234/exe"
+fi
 if [ "$1" = show ]; then cat "$TEST_ROOT/main-pid" 2>/dev/null || echo 1234; fi
 exit 0
 `,
