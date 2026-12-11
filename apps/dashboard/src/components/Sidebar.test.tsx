@@ -40,13 +40,18 @@ vi.mock('@/contexts/ThemeContext', () => ({
 }))
 const organizationState = vi.hoisted(() => {
   const personal = { id: 'org-1', name: 'Default Organization', isDefaultForAuthenticatedUser: true }
-  return { personal, organizations: [personal], onSelectOrganization: vi.fn(async () => true), canReadApps: true }
+  return {
+    personal,
+    organizations: [personal],
+    onSelectOrganization: vi.fn(async () => true),
+    permissions: new Set<string>(['read:apps', 'read:audit_logs']),
+  }
 })
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: organizationState.personal,
-    authenticatedUserHasPermission: () => organizationState.canReadApps,
     onSelectOrganization: organizationState.onSelectOrganization,
+    authenticatedUserHasPermission: (permission: string) => organizationState.permissions.has(permission),
   }),
 }))
 vi.mock('@/hooks/useOrganizations', () => ({
@@ -83,7 +88,7 @@ describe('Sidebar primary navigation', () => {
     vi.useRealTimers()
     // A test that adds organizations must not leak them into the next one.
     organizationState.organizations = [organizationState.personal]
-    organizationState.canReadApps = true
+    organizationState.permissions = new Set(['read:apps', 'read:audit_logs'])
   })
 
   function renderRoute(path: string) {
@@ -583,6 +588,23 @@ describe('Sidebar primary navigation', () => {
     ])
     expect(infrastructure.querySelector('[aria-label="Toggle Management navigation"]')).toBeNull()
   })
+
+  it('places Audit under Management and expands Management on the audit route', () => {
+    localStorage.setItem('boxlite-navigation-expanded', 'true')
+    renderRoute('/dashboard/audit')
+    const trigger = document.querySelector<HTMLButtonElement>('[aria-label="Toggle Management navigation"]')
+    expect(trigger?.getAttribute('aria-expanded')).toBe('true')
+    const link = document.querySelector('#management-navigation a[href="/dashboard/audit"]')
+    expect(link?.textContent).toBe('Audit')
+    expect(link?.getAttribute('aria-current')).toBe('page')
+  })
+
+  it('hides Audit from members who cannot read audit logs', () => {
+    localStorage.setItem('boxlite-navigation-expanded', 'true')
+    organizationState.permissions = new Set()
+    renderRoute('/dashboard/boxes')
+    expect(document.querySelector('#management-navigation a[href="/dashboard/audit"]')).toBeNull()
+  })
   it('keeps a single active CI destination on the connections route', () => {
     localStorage.setItem('boxlite-navigation-expanded', 'true')
     renderRoute('/dashboard/ci/connects')
@@ -610,7 +632,7 @@ describe('Sidebar primary navigation', () => {
   })
 
   it('shows the Applet link without effective read permission', () => {
-    organizationState.canReadApps = false
+    organizationState.permissions.delete('read:apps')
     renderRoute('/dashboard/boxes')
     expect(document.querySelector('a[href="/dashboard/apps"]')?.textContent).toBe('Applet')
     expect(document.querySelector('a[href="/dashboard/ci"]')).not.toBeNull()
@@ -654,6 +676,7 @@ describe('Sidebar primary navigation', () => {
     expect(popup).not.toBeNull()
     expect(popup.querySelector('a[href="/dashboard/billing"]')?.textContent).toBe('Billing')
     expect(popup.querySelector('a[href="/dashboard/settings"]')?.textContent).toBe('Organization')
+    expect(popup.querySelector('a[href="/dashboard/audit"]')?.textContent).toBe('Audit')
     await act(async () => trigger.click())
     expect(document.querySelector('[role="dialog"][aria-label="Management navigation"]')).toBeNull()
   })

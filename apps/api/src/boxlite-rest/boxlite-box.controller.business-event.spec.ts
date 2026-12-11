@@ -91,7 +91,7 @@ describe('BoxliteBoxController business event actor', () => {
 
     expect(boxService.create).toHaveBeenCalledWith(expect.anything(), organization, ctx, expect.anything())
     expect(boxService.start).toHaveBeenCalledWith('box-1', organization, ctx, { idOnly: true })
-    expect(boxService.stop).toHaveBeenCalledWith('box-1', organization.id, ctx)
-    expect(boxService.destroy).toHaveBeenCalledWith('box-1', organization.id, ctx)
+    expect(boxService.stop).toHaveBeenCalledWith('box-1', organization.id, ctx, undefined, 'id')
+    expect(boxService.destroy).toHaveBeenCalledWith('box-1', organization.id, ctx, 'id')
   })
 })

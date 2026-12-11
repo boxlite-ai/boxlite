@@ -551,7 +551,7 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Reports whether organization webhooks are initialized.     |
 | `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Initializes webhooks for an organization.                  |
 | `GET`  | `/audit`                                                                 | Lists audit records available to the caller.               |
-| `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records.                    |
+| `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records; `userVisible=true` keeps the console's events; `targetType`, `targetId` and `action` narrow them to one resource type, resource or action. |
 
 </details>
 

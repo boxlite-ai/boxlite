@@ -297,9 +297,10 @@ SSH server or live cloud handshake. Focused checks:
 
 ## Box overview and terminal
 
-Each Box has two pages, linked by **Overview** and **Terminal**. The existing
+Each Box has three pages, linked by **Overview**, **Terminal** and **Audit**. The existing
 `/dashboard/boxes/:boxId` URL opens Overview; `/terminal` opens the dedicated
-shell page. The current destination is marked for assistive technology.
+shell page; `/audit` lists the Box's events, described in [Audit](#audit).
+The current destination is marked for assistive technology.
 
 Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
 CPU, memory and disk appear inside Overview and describe provisioned capacity.
@@ -328,6 +329,38 @@ producer backpressure or a throughput benchmark.
 Run `make test:apps:dashboard FILTER=Box` for box page, session,
 and lifecycle checks. The local UI preview may use a simulated transport and
 does not prove live guest-shell connectivity.
+
+## Audit
+
+**Audit** sits under Management and lists the organization's events newest first.
+Each Box's **Audit** tab lists the same events for that Box only, without the Target column.
+Both read `GET /audit/organizations/{organizationId}` with `userVisible=true`; the Box tab
+adds `targetType=box&targetId={boxId}` with the Box's resolved ID, so a route that names the
+Box still finds its events. One list, `CONSOLE_AUDIT_EVENTS` in `apps/shared/audit-events.ts`,
+names the shown events and their labels: the API filters by it and the console labels rows
+from it, so adding an event is one edit. It covers Box create, start, stop and delete; API
+key, Volume and invitation create and delete; member removal and role change. Exec, file
+transfer, SSH, tunnels and platform administration stay in the store but are not shown.
+Box delete and stop record the Box's ID even when the caller names the Box.
+
+Rows show time, actor, a verb such as **Created** or **Invited**, the target type and ID,
+and **Succeeded**, **Failed**, or **Unknown** for a request still running or one that ended
+without a recorded status. Targets are plain text, not links: a deleted Box has no page,
+and its history stays readable here by ID. Clicking a row opens a side panel with the
+event's details: source, IP address, user agent, copyable target and event IDs, the error for a
+failure, and the request fields the API recorded, with secret values already masked.
+Both entries need the `read:audit_logs` permission; members without it see neither, and
+opening either URL directly shows a request to ask an administrator instead of a failed read.
+
+Filters narrow from a time range to a resource type, then to that type's actions and one
+resource ID (or key name for API keys), all drawn from the same list and sent as `targetType`,
+`action` and `targetId`. Changing the filter scope drops previous rows while the new query loads
+and closes any open event details; paging within the same scope keeps the current rows until the
+next page arrives. Changing the type clears its action and ID; the ID applies after typing pauses.
+The Box tab fixes the type and ID, so it offers only actions, and the Box's Refresh button reloads
+its events. Pages hold 25 events; the table scrolls inside the page so the pager stays in view,
+and a new page or filter returns it to the first row. `start:mock` serves events of every shown
+type across several pages.
 
 ## ASCII action buttons
 

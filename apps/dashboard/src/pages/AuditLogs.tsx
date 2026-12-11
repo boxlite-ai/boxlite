@@ -6,14 +6,20 @@
 
 import { AuditLogTable } from '@/components/AuditLogTable'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
-import { RefreshSegmentedButton } from '@/components/RefreshSegmentedButton'
+import { Button } from '@/components/ui/button'
 import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-picker'
+import { RefreshCw } from '@/components/ui/icon'
+import { Input } from '@/components/ui/input'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { useAuditLogsQuery, type AuditLogsQueryParams } from '@/hooks/queries/useAuditLogsQuery'
+import { usePageTitle } from '@/hooks/usePageTitle'
+import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { handleApiError } from '@/lib/error-handling'
-import { PaginatedAuditLogs } from '@boxlite-ai/api-client'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { OrganizationRolePermissionsEnum, PaginatedAuditLogs } from '@boxlite-ai/api-client'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DateRange } from 'react-day-picker'
+import { CONSOLE_AUDIT_EVENTS, type ConsoleAuditTarget } from '../../../shared/audit-events'
 
 const EMPTY_AUDIT_LOGS: PaginatedAuditLogs = {
   items: [],
@@ -29,6 +35,17 @@ const AUDIT_LOG_QUICK_RANGES: QuickRangesConfig = {
   days: [1, 2, 7, 30, 90],
   months: [6],
   years: [1],
+}
+
+const ALL = 'all'
+const TARGET_ID_DEBOUNCE_MS = 300
+
+function getTargetFilterInput(type: ConsoleAuditTarget) {
+  const kind = type === 'api_key' ? 'name' : 'ID'
+  return {
+    ariaLabel: `Resource ${kind}`,
+    placeholder: `${CONSOLE_AUDIT_EVENTS[type].label} ${kind}`,
+  }
 }
 
 interface AuditLogsPaginationState {
@@ -53,14 +70,6 @@ function useAuditLogsPagination(initialPageSize: number) {
       cursors: {},
     })
   }, [initialPageSize])
-
-  const setPageSize = useCallback((pageSize: number) => {
-    setPagination({
-      pageIndex: 0,
-      pageSize,
-      cursors: {},
-    })
-  }, [])
 
   const setOffsetPage = useCallback((pageIndex: number, pageSize: number) => {
     setPagination({
@@ -106,22 +115,70 @@ function useAuditLogsPagination(initialPageSize: number) {
     pagination,
     currentCursor,
     resetPagination,
-    setPageSize,
     setOffsetPage,
     goNextWithCursor,
     goPreviousPage,
   }
 }
 
-const AuditLogs: React.FC = () => {
-  const [refreshInterval, setRefreshInterval] = useState<number | false>(false)
-  const [dateRange, setDateRange] = useState<DateRange>({ from: undefined, to: undefined })
-  const { pagination, currentCursor, resetPagination, setPageSize, setOffsetPage, goNextWithCursor, goPreviousPage } =
-    useAuditLogsPagination(DEFAULT_PAGE_SIZE)
-  const scrollToTableTop = useCallback(() => {
-    window.scrollTo({ top: 0, behavior: 'smooth' })
-  }, [])
+type AuditLogsTarget = { type: string; id: string }
 
+interface AuditLogsViewProps {
+  target?: AuditLogsTarget
+  /** Refetch the current page whenever this changes, such as from a page-level Refresh button. */
+  refreshSignal?: number
+}
+
+/** Audit log toolbar and table for members who can read audit logs; `target` narrows them to one resource. */
+export function AuditLogsView({ target, refreshSignal }: AuditLogsViewProps) {
+  const { authenticatedUserHasPermission, organizationMembersStatus } = useSelectedOrganization()
+  if (organizationMembersStatus === 'loading') return null
+  if (organizationMembersStatus === 'error')
+    return (
+      <p role="alert" className="p-6">
+        Unable to load audit log permissions. Refresh the page to try again.
+      </p>
+    )
+  if (!authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS))
+    return (
+      <p role="alert" className="p-6">
+        Ask your organization administrator for audit log read permission to view Audit.
+      </p>
+    )
+  return <AuditLogsContent target={target} refreshSignal={refreshSignal} />
+}
+
+/**
+ * Filters narrow from resource type to that type's actions and one resource ID. A `target`
+ * fixes the type and ID, leaving only its actions.
+ */
+function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
+  const { selectedOrganization } = useSelectedOrganization()
+  const [dateRange, setDateRange] = useState<DateRange>({ from: undefined, to: undefined })
+  const [chosenType, setChosenType] = useState<ConsoleAuditTarget | typeof ALL>(ALL)
+  const [action, setAction] = useState(ALL)
+  const [targetIdInput, setTargetIdInput] = useState('')
+  const [targetId, setTargetId] = useState('')
+  const { pagination, currentCursor, resetPagination, setOffsetPage, goNextWithCursor, goPreviousPage } =
+    useAuditLogsPagination(DEFAULT_PAGE_SIZE)
+
+  const targetType = (target?.type as ConsoleAuditTarget | undefined) ?? chosenType
+  const actions = targetType === ALL ? undefined : CONSOLE_AUDIT_EVENTS[targetType]?.actions
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const next = targetIdInput.trim()
+      if (next === targetId) return
+      setTargetId(next)
+      resetPagination()
+    }, TARGET_ID_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [targetIdInput, targetId, resetPagination])
+
+  const queryTarget = useMemo<AuditLogsQueryParams['target']>(
+    () => target ?? (chosenType === ALL ? undefined : { type: chosenType, id: targetId || undefined }),
+    [target, chosenType, targetId],
+  )
   const queryParams = useMemo<AuditLogsQueryParams>(
     () => ({
       page: pagination.pageIndex + 1,
@@ -129,9 +186,24 @@ const AuditLogs: React.FC = () => {
       from: dateRange.from,
       to: dateRange.to,
       cursor: currentCursor,
+      target: queryTarget,
+      action: action === ALL ? undefined : action,
     }),
-    [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor],
+    [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor, queryTarget, action],
   )
+
+  const filterScopeKey = useMemo(
+    () =>
+      JSON.stringify({
+        organizationId: selectedOrganization?.id,
+        from: dateRange.from?.toISOString(),
+        to: dateRange.to?.toISOString(),
+        target: queryTarget,
+        action: action === ALL ? undefined : action,
+      }),
+    [selectedOrganization?.id, dateRange.from, dateRange.to, queryTarget, action],
+  )
+  const targetFilterInput = chosenType === ALL ? undefined : getTargetFilterInput(chosenType)
 
   const {
     data = EMPTY_AUDIT_LOGS,
@@ -140,20 +212,18 @@ const AuditLogs: React.FC = () => {
     isPlaceholderData,
     error,
     refetch,
-    dataUpdatedAt,
-  } = useAuditLogsQuery(queryParams, {
-    refetchInterval: refreshInterval,
-  })
+  } = useAuditLogsQuery(queryParams)
+
+  const refreshedSignal = useRef(refreshSignal)
+  useEffect(() => {
+    if (refreshedSignal.current === refreshSignal) return
+    refreshedSignal.current = refreshSignal
+    void refetch()
+  }, [refreshSignal, refetch])
 
   const handlePaginationChange = useCallback(
     ({ pageIndex, pageSize }: { pageIndex: number; pageSize: number }) => {
       if (isPlaceholderData) {
-        return
-      }
-
-      if (pageSize !== pagination.pageSize) {
-        scrollToTableTop()
-        setPageSize(pageSize)
         return
       }
 
@@ -164,13 +234,11 @@ const AuditLogs: React.FC = () => {
       }
 
       if (Math.abs(pageDelta) > 1) {
-        scrollToTableTop()
         setOffsetPage(pageIndex, pageSize)
         return
       }
 
       if (pageDelta > 0) {
-        scrollToTableTop()
         if (data.nextToken) {
           goNextWithCursor(data.nextToken)
         } else {
@@ -179,7 +247,6 @@ const AuditLogs: React.FC = () => {
         return
       }
 
-      scrollToTableTop()
       if (currentCursor !== undefined) {
         goPreviousPage()
       } else {
@@ -189,13 +256,10 @@ const AuditLogs: React.FC = () => {
     [
       isPlaceholderData,
       pagination.pageIndex,
-      pagination.pageSize,
       currentCursor,
       goNextWithCursor,
       goPreviousPage,
       setOffsetPage,
-      setPageSize,
-      scrollToTableTop,
       data.nextToken,
     ],
   )
@@ -220,46 +284,124 @@ const AuditLogs: React.FC = () => {
     [resetPagination],
   )
 
+  // Actions and IDs belong to one resource type, so a new type clears them.
+  const handleTargetTypeChange = useCallback(
+    (value: string) => {
+      setChosenType(value as ConsoleAuditTarget | typeof ALL)
+      setAction(ALL)
+      setTargetIdInput('')
+      setTargetId('')
+      resetPagination()
+    },
+    [resetPagination],
+  )
+
+  const handleActionChange = useCallback(
+    (value: string) => {
+      setAction(value)
+      resetPagination()
+    },
+    [resetPagination],
+  )
+
   return (
-    <PageLayout>
-      <PageHeader>
-        <PageTitle>Audit Logs</PageTitle>
-      </PageHeader>
-
-      <PageContent>
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <div className="flex gap-2 items-center">
-            <DateRangePicker
-              value={dateRange}
-              onChange={handleDateRangeChange}
-              quickRangesEnabled
-              quickRanges={AUDIT_LOG_QUICK_RANGES}
-              timeSelection
-              disabled={isLoading}
-            />
-          </div>
-          <RefreshSegmentedButton
-            className="ml-auto"
-            value={refreshInterval}
-            onChange={setRefreshInterval}
-            onRefresh={refetch}
-            isRefreshing={isRefetching}
-            lastUpdatedAt={dataUpdatedAt}
+    <div className="flex min-h-0 flex-1 flex-col gap-4">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div className="flex flex-wrap gap-2 items-center">
+          <DateRangePicker
+            className="w-[300px] shrink-0"
+            value={dateRange}
+            onChange={handleDateRangeChange}
+            quickRangesEnabled
+            quickRanges={AUDIT_LOG_QUICK_RANGES}
+            timeSelection
+            disabled={isLoading}
           />
+          {!target && (
+            <Select value={chosenType} onValueChange={handleTargetTypeChange}>
+              <SelectTrigger aria-label="Resource type" className="w-[160px] shrink-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL}>All resources</SelectItem>
+                {Object.entries(CONSOLE_AUDIT_EVENTS).map(([type, { label }]) => (
+                  <SelectItem key={type} value={type}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          {actions && (
+            <Select value={action} onValueChange={handleActionChange}>
+              <SelectTrigger aria-label="Action" className="w-[160px] shrink-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL}>All actions</SelectItem>
+                {Object.entries(actions).map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          {!target && targetFilterInput && (
+            <Input
+              aria-label={targetFilterInput.ariaLabel}
+              placeholder={targetFilterInput.placeholder}
+              value={targetIdInput}
+              onChange={(event) => setTargetIdInput(event.target.value)}
+              className="w-[200px] shrink-0 font-mono"
+            />
+          )}
         </div>
+        {!target && (
+          <Button
+            variant="quiet"
+            size="icon"
+            type="button"
+            className="sm:ml-auto shrink-0"
+            onClick={() => void refetch()}
+            title="Refresh"
+            aria-label="Refresh"
+            disabled={isLoading || isRefetching}
+            aria-busy={isRefetching}
+          >
+            <RefreshCw className={isRefetching ? 'size-4 animate-spin' : 'size-4'} />
+          </Button>
+        )}
+      </div>
 
-        <AuditLogTable
-          data={data.items}
-          loading={isLoading}
-          isRefetching={isRefetching}
-          pageCount={data.totalPages}
-          totalItems={data.total}
-          onPaginationChange={handlePaginationChange}
-          pagination={{
-            pageIndex: pagination.pageIndex,
-            pageSize: pagination.pageSize,
-          }}
-        />
+      <AuditLogTable
+        data={data.items}
+        loading={isLoading}
+        isRefetching={isRefetching}
+        pageCount={data.totalPages}
+        totalItems={data.total}
+        onPaginationChange={handlePaginationChange}
+        pagination={{
+          pageIndex: pagination.pageIndex,
+          pageSize: pagination.pageSize,
+        }}
+        showTarget={!target}
+        resetScrollKey={JSON.stringify(queryParams)}
+        filterScopeKey={filterScopeKey}
+      />
+    </div>
+  )
+}
+
+const AuditLogs: React.FC = () => {
+  usePageTitle('Audit')
+  return (
+    <PageLayout className="h-[var(--app-content-height,calc(100svh_-_60px))]">
+      <PageHeader>
+        <PageTitle>Audit</PageTitle>
+      </PageHeader>
+      <PageContent className="min-h-0 flex-1 pb-0">
+        <AuditLogsView />
       </PageContent>
     </PageLayout>
   )

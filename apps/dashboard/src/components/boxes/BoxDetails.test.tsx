@@ -324,6 +324,7 @@ describe('BoxDetails overview', () => {
     ).toEqual([
       ['Overview', '/dashboard/boxes/box-1', 'page'],
       ['Terminal', '/dashboard/boxes/box-1/terminal', null],
+      ['Audit', '/dashboard/boxes/box-1/audit', null],
     ])
     expect(document.querySelector('[aria-label="Box configuration"]')).not.toBeNull()
     expect(document.querySelector('[aria-label="Box network"]')).not.toBeNull()

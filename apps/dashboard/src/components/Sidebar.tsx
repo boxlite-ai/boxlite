@@ -22,6 +22,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { BOXLITE_DOCS_URL, BOXLITE_SLACK_URL } from '@/constants/ExternalLinks'
 import { Theme, useTheme } from '@/contexts/ThemeContext'
 import { RoutePath } from '@/enums/RoutePath'
+import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { OrganizationSwitcher } from './OrganizationExperience'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { accountSwitchPath } from '@/lib/auth-session'
@@ -32,6 +33,7 @@ import {
   Building2,
   CreditCardIcon,
   ChevronDown,
+  FileText,
   KeyRound,
   LogOut,
   UserRound,
@@ -306,10 +308,15 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     )
     if (activeGroup)
       setOpenGroups((groups) => (groups.includes(activeGroup.path) ? groups : [...groups, activeGroup.path]))
-    if ([RoutePath.BILLING, RoutePath.SETTINGS].some((path) => pathname === path || pathname.startsWith(`${path}/`)))
+    if (
+      [RoutePath.BILLING, RoutePath.SETTINGS, RoutePath.AUDIT].some(
+        (path) => pathname === path || pathname.startsWith(`${path}/`),
+      )
+    )
       setManagementOpen(true)
   }, [pathname])
-  const { selectedOrganization } = useSelectedOrganization()
+  const { selectedOrganization, authenticatedUserHasPermission } = useSelectedOrganization()
+  const canReadAuditLogs = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS)
 
   const openOnboardingGuide = useCallback(() => {
     const event = new Event(ONBOARDING_OPEN_EVENT, { cancelable: true })
@@ -337,7 +344,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       active && CURRENT_NAV_ITEM_CLASS,
     )
 
-  const managementActive = isActive(RoutePath.BILLING) || isActive(RoutePath.SETTINGS)
+  const managementActive = isActive(RoutePath.BILLING) || isActive(RoutePath.SETTINGS) || isActive(RoutePath.AUDIT)
   const managementLinks = [
     {
       label: 'Billing',
@@ -350,6 +357,15 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
             label: 'Organization',
             path: RoutePath.SETTINGS,
             icon: 'organization' as const,
+          },
+        ]
+      : []),
+    ...(canReadAuditLogs
+      ? [
+          {
+            label: 'Audit',
+            path: RoutePath.AUDIT,
+            icon: 'audit' as const,
           },
         ]
       : []),
@@ -415,6 +431,14 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
           <Link to={RoutePath.SETTINGS} aria-current={isActive(RoutePath.SETTINGS) ? 'page' : undefined}>
             <Building2 className="size-4" />
             Organization
+          </Link>
+        </DropdownMenuItem>
+      )}
+      {canReadAuditLogs && (
+        <DropdownMenuItem asChild>
+          <Link to={RoutePath.AUDIT} aria-current={isActive(RoutePath.AUDIT) ? 'page' : undefined}>
+            <FileText className="size-4" />
+            Audit
           </Link>
         </DropdownMenuItem>
       )}

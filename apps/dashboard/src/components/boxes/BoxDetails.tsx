@@ -48,7 +48,7 @@ import {
   Square,
   Trash2,
 } from '@/components/ui/icon'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -57,19 +57,22 @@ import { toast } from 'sonner'
 import { BoxOverview } from './BoxOverview'
 import { BoxTerminalSession } from './BoxTerminalSession'
 import { cn } from '@/lib/utils'
-import { BoxPageNavigation } from './BoxPageNavigation'
+import { BoxPageNavigation, type BoxView } from './BoxPageNavigation'
+import { AuditLogsView } from '@/pages/AuditLogs'
 import { BoxSshTab } from './BoxSshTab'
 import { BoxStatusIndicator } from './box-presentation'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 
-/** Keep one Box's header and SSH controls mounted across its two views. */
-export default function BoxDetails({ page = 'overview' }: { page?: 'overview' | 'terminal' }) {
+const PAGE_TITLE_SUFFIX: Record<BoxView, string> = { overview: '', terminal: ' · Terminal', audit: ' · Audit' }
+
+/** Keep one Box's header and SSH controls mounted across its views. */
+export default function BoxDetails({ page = 'overview' }: { page?: BoxView }) {
   const { boxId } = useParams<{ boxId: string }>()
   const { selectedOrganization } = useSelectedOrganization()
   return <BoxDetailsPage key={`${selectedOrganization?.id}:${boxId}`} page={page} />
 }
 
-function BoxDetailsPage({ page }: { page: 'overview' | 'terminal' }) {
+function BoxDetailsPage({ page }: { page: BoxView }) {
   const { boxId } = useParams<{ boxId: string }>()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
@@ -84,7 +87,7 @@ function BoxDetailsPage({ page }: { page: 'overview' | 'terminal' }) {
   const [startInProgress, setStartInProgress] = useState(false)
   const [onboardingProgress, setOnboardingProgress] = useState<OnboardingProgress>(() => readOnboardingProgress(userId))
   const [copiedName, setCopiedName] = useState(false)
-  const [sshRefreshSignal, setSshRefreshSignal] = useState(0)
+  const [refreshSignal, setRefreshSignal] = useState(0)
   const [sshStatusContainer, setSshStatusContainer] = useState<HTMLDivElement | null>(null)
   const refreshRef = useRef<HTMLSpanElement>(null)
 
@@ -114,7 +117,9 @@ function BoxDetailsPage({ page }: { page: 'overview' | 'terminal' }) {
   }, [navigate, searchParams, selectedOrganization, user?.profile.sub])
 
   const { data: box, isLoading, isError, isFetching, error, refetch } = useBoxQuery(boxId ?? '')
-  usePageTitle(box ? `${getBoxDisplayName(box)}${page === 'terminal' ? ' · Terminal' : ''}` : 'Box')
+  usePageTitle(box ? `${getBoxDisplayName(box)}${PAGE_TITLE_SUFFIX[page]}` : 'Box')
+  // The route may name the Box; audit rows always record its ID.
+  const auditTarget = useMemo(() => ({ type: 'box', id: box?.id ?? '' }), [box?.id])
 
   const isNotFound = isError && isAxiosError(error?.cause) && error.cause?.status === 404
   useBoxWsSync({ boxId })
@@ -198,7 +203,7 @@ function BoxDetailsPage({ page }: { page: 'overview' | 'terminal' }) {
 
   const handleRefresh = () => {
     refetch()
-    setSshRefreshSignal((signal) => signal + 1)
+    setRefreshSignal((signal) => signal + 1)
     const el = refreshRef.current
     if (el) {
       el.style.animation = 'none'
@@ -223,7 +228,9 @@ function BoxDetailsPage({ page }: { page: 'overview' | 'terminal' }) {
         'page-container flex min-w-0 flex-col gap-3 pb-6 pt-4 font-sans text-body',
         page === 'terminal' && box && isStoppable(box)
           ? 'h-[var(--app-content-height,calc(100svh_-_60px))] min-h-[640px]'
-          : 'min-h-[var(--app-content-height,calc(100svh_-_60px))]',
+          : page === 'audit'
+            ? 'h-[var(--app-content-height,calc(100svh_-_60px))]'
+            : 'min-h-[var(--app-content-height,calc(100svh_-_60px))]',
       )}
     >
       <Link
@@ -290,7 +297,7 @@ function BoxDetailsPage({ page }: { page: 'overview' | 'terminal' }) {
 
             <div className="flex flex-none flex-wrap items-center gap-2 sm:gap-[10px]">
               {/* SSH comes first in every state, then the state action, then the menu and refresh. */}
-              <BoxSshTab box={box} refreshSignal={sshRefreshSignal} statusContainer={sshStatusContainer} />
+              <BoxSshTab box={box} refreshSignal={refreshSignal} statusContainer={sshStatusContainer} />
               {writePermitted && isRecoverable(box) && (
                 <Button variant="outline" type="button" onClick={handleRecover} disabled={actionsDisabled}>
                   <RotateCcw className="size-[14px]" /> Recover
@@ -361,7 +368,11 @@ function BoxDetailsPage({ page }: { page: 'overview' | 'terminal' }) {
             </div>
           )}
 
-          <BoxPageNavigation boxId={boxId ?? box.id} current={page} />
+          <BoxPageNavigation
+            boxId={boxId ?? box.id}
+            current={page}
+            showAuditLogs={authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS)}
+          />
 
           {page === 'terminal' ? (
             <div
@@ -378,6 +389,8 @@ function BoxDetailsPage({ page }: { page: 'overview' | 'terminal' }) {
                 startFailed={startFailed}
               />
             </div>
+          ) : page === 'audit' ? (
+            <AuditLogsView target={auditTarget} refreshSignal={refreshSignal} />
           ) : (
             <BoxOverview box={box} canManage={writePermitted} sshStatusRef={setSshStatusContainer} />
           )}

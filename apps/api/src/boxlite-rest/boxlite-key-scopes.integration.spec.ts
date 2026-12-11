@@ -40,8 +40,12 @@ describe('Hosted API key scope discovery and Box deletion', () => {
   let base: string
   let box: Box
   const boxRepository = {
+    // ID-only lifecycle lookups omit the organization; BoxService checks it on the returned Box.
     findOne: jest.fn(async ({ where }: { where: Partial<Pick<Box, 'id' | 'name' | 'organizationId'>> }) =>
-      where.organizationId === box.organizationId && (where.id === box.id || where.name === box.name) ? box : null,
+      (where.organizationId === box.organizationId && (where.id === box.id || where.name === box.name)) ||
+      (where.organizationId === undefined && where.id === box.id)
+        ? box
+        : null,
     ),
     findWithCheckpointState: async () => ({ box, checkpointState: null }),
     requestDestroy: async (target: Box) => Object.assign(target, Box.getSoftDeleteUpdate(target)),
