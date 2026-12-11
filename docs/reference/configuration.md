@@ -409,7 +409,7 @@ volumes=[
 - Host path must exist before box creation
 - Guest path is created automatically if missing
 - Changes to `rw` mounts are visible on host immediately
-- `sub_path` requires `typed_mounts_enabled`; an empty value is rejected
+- `sub_path` is a relative directory inside a managed volume; an empty value is rejected
 
 ### `ports: List[Tuple[int, int, str]]`
 

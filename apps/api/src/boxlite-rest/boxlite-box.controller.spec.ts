@@ -15,7 +15,6 @@ import {
 } from '@nestjs/common'
 import { PIPES_METADATA } from '@nestjs/common/constants'
 import { Reflector } from '@nestjs/core'
-import { ConfigService } from '@nestjs/config'
 import { firstValueFrom, of } from 'rxjs'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
@@ -205,7 +204,7 @@ describe('BoxliteBoxController permissions', () => {
 describe('BoxliteBoxController volume mount options', () => {
   const { READ_VOLUMES, WRITE_VOLUMES, WRITE_BOXES } = OrganizationResourcePermission
 
-  function makeController(config?: ConfigService) {
+  function makeController() {
     const boxService = {
       create: jest.fn().mockResolvedValue({ id: 'box-1', state: 'started' }),
       toBoxDto: jest.fn(),
@@ -218,7 +217,6 @@ describe('BoxliteBoxController volume mount options', () => {
       commerceBoxLimitService as any,
       {} as any,
       {} as any,
-      config,
     )
     return { controller, boxService }
   }
@@ -235,35 +233,8 @@ describe('BoxliteBoxController volume mount options', () => {
     } as any
   }
 
-  it('rejects read-only managed volumes until the rollout flag is enabled', async () => {
+  it('accepts read-only and typed mounts', async () => {
     const { controller, boxService } = makeController()
-    const dto = {
-      image: 'alpine:latest',
-      volumes: [{ managed_volume: 'vol_1', guest_path: '/data', read_only: true }],
-    } as any
-
-    await expect(
-      controller.createBox(keyContext([WRITE_BOXES, READ_VOLUMES, WRITE_VOLUMES]), dto, Context.user()),
-    ).rejects.toThrow('VOLUME_READ_ONLY_DISABLED')
-    expect(boxService.create).not.toHaveBeenCalled()
-  })
-
-  it('rejects typed mounts until the rollout flag is enabled', async () => {
-    const { controller, boxService } = makeController()
-    const dto = {
-      image: 'alpine:latest',
-      mounts: [{ type: 'volume', source: 'vol_1', target: '/data' }],
-    } as any
-
-    await expect(
-      controller.createBox(keyContext([WRITE_BOXES, READ_VOLUMES, WRITE_VOLUMES]), dto, Context.user()),
-    ).rejects.toThrow('VOLUME_MOUNT_OPTIONS_DISABLED')
-    expect(boxService.create).not.toHaveBeenCalled()
-  })
-
-  it('accepts mount options after both rollout flags are enabled', async () => {
-    const config = new ConfigService({ volume: { readOnlyEnabled: true, typedMountsEnabled: true } })
-    const { controller, boxService } = makeController(config)
     const dto = {
       image: 'alpine:latest',
       mounts: [{ type: 'volume', source: 'vol_1', target: '/data', read_only: true }],
@@ -437,7 +408,6 @@ describe('BoxliteBoxController deferred admission race', () => {
       {} as any,
       {} as any,
       {} as any,
-      undefined,
       speculativeAdmission as any,
     )
     jest.spyOn((controller as any).logger, 'error').mockImplementation(() => undefined)
