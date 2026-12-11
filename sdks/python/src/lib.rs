@@ -4,6 +4,7 @@ mod advanced_options;
 mod agents;
 mod box_handle;
 mod checkpoints;
+mod copy_stream;
 mod domains;
 mod exec;
 mod executions;
@@ -25,6 +26,7 @@ use crate::advanced_options::{
     PyAdvancedBoxOptions, PyContainerCapabilities, PyHealthCheckOptions, PySecurityOptions,
 };
 use crate::box_handle::PyBox;
+use crate::copy_stream::{PyCopyInWriter, PyCopyOutStream};
 use crate::domains::{PyDomain, PyDomainHandle, PyDomainList, PyDomainTarget};
 use crate::exec::{
     PyExecStderr, PyExecStdin, PyExecStdout, PyExecution, PyExecutionInfo, PySyncExecResult,
@@ -111,6 +113,8 @@ fn boxlite_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTunnelForwarder>()?;
     m.add_class::<PyTunnelOptions>()?;
     m.add_class::<PyCopyOptions>()?;
+    m.add_class::<PyCopyInWriter>()?;
+    m.add_class::<PyCopyOutStream>()?;
     m.add_class::<PySnapshotInfo>()?;
     m.add_class::<PySnapshotHandle>()?;
     m.add_class::<PySnapshotOptions>()?;

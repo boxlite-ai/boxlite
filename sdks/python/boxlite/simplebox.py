@@ -6,6 +6,7 @@ Provides common functionality for all specialized boxes (CodeBox, BrowserBox, et
 
 import asyncio
 import logging
+from collections.abc import AsyncIterable, AsyncIterator, Iterable
 from enum import IntEnum
 from typing import TYPE_CHECKING, Optional
 
@@ -648,3 +649,55 @@ class SimpleBox:
             follow_symlinks=follow_symlinks,
         )
         await self._box.copy_out(container_src, host_dest, opts)
+
+    def _stream_opts(self, *, overwrite: bool = True, follow_symlinks: bool = False):
+        if not self._started:
+            raise RuntimeError("Box not started. Call 'await box.start()' first.")
+        from .boxlite import CopyOptions
+
+        return CopyOptions(
+            recursive=True, overwrite=overwrite, follow_symlinks=follow_symlinks
+        )
+
+    async def copy_in_stream(
+        self,
+        stream: AsyncIterable[bytes] | Iterable[bytes],
+        container_dest: str,
+        *,
+        overwrite: bool = True,
+    ) -> None:
+        """Stream a tar archive from an iterable of byte chunks into the container."""
+        opts = self._stream_opts(overwrite=overwrite)
+        if isinstance(stream, (bytes, bytearray, memoryview, str)):
+            raise TypeError("stream must be chunks, not a single bytes/str object")
+        writer = await self._box.open_copy_in(container_dest, opts)
+        try:
+            if isinstance(stream, AsyncIterable):
+                async for chunk in stream:
+                    if chunk:
+                        await writer.write(chunk)
+            else:
+                for chunk in stream:
+                    if chunk:
+                        await writer.write(chunk)
+            await writer.close()
+        except BaseException:
+            await writer.abort()
+            raise
+
+    def copy_out_stream(
+        self, container_src: str, *, follow_symlinks: bool = False
+    ) -> AsyncIterator[bytes]:
+        """Stream a tar archive of container files/directories as byte chunks."""
+        opts = self._stream_opts(follow_symlinks=follow_symlinks)
+        box = self._box
+
+        async def _stream() -> AsyncIterator[bytes]:
+            stream = await box.copy_out_stream(container_src, opts)
+            try:
+                async for chunk in stream:
+                    yield chunk
+            finally:
+                await stream.close()
+
+        return _stream()
