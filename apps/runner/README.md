@@ -1451,8 +1451,12 @@ does not provide target recovery ownership.
 `EXPORT_CHECKPOINT` accepts an optional `kind`: `disk` (the default when omitted)
 requires a stopped source, and `full` requires a running source and native support
 for exporting memory. The runner checks the state under the source operation
-lease; it does not start or stop the source to make it eligible. The runner does
-not yet advertise the `memory_checkpoint` capability.
+lease; it does not start or stop the source to make it eligible. When
+`Client.MemoryCheckpointEnabled()` confirms both the configured VMM (`native`)
+and host platform (`linux/amd64`), the runner advertises `memory_checkpoint`
+alongside the compiled capabilities (`dto.CompiledCapabilities()`, including
+`filestore`, `direct-create-v1`, `volume-mount-options`, and `sync-exec`) in
+its healthcheck `capabilities`; the default `libkrun` VMM does not advertise it.
 
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never
