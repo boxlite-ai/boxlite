@@ -401,6 +401,30 @@ function confirmInactiveRollback(target: UpgradeTarget): string {
   echo "Verified installed Runner $TARGET on disk"`
 }
 
+const servingSelectedArtifact = (target: UpgradeTarget) =>
+  `[ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}`
+
+// The installation lock covers the verified archive, the on-disk check and the record write.
+const repairServingRecord = (explicitRollback: boolean) => `expected_sha=$(sha256sum "$WORK/boxlite-runner")
+disk_sha=$(sha256sum /usr/local/bin/boxlite-runner)
+if [[ "\${disk_sha%% *}" == "\${expected_sha%% *}" ]]; then
+  pid=$(systemctl show --property=MainPID --value boxlite-runner)
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo 'Cannot verify Runner MainPID' >&2; exit 1; }
+  executable="/proc/$pid/exe"
+  binary_sha=$(sha256sum "$executable")
+  if [[ "$(probe_identity || true)" != "$TARGET" || "$(systemctl show --property=MainPID --value boxlite-runner)" != "$pid" ]]; then
+    echo 'Runner identity changed while verifying the installation record' >&2
+    exit 1
+  fi
+  if [[ "\${binary_sha%% *}" == "\${expected_sha%% *}"${explicitRollback ? '' : ' && "$executable" -ef /usr/local/bin/boxlite-runner'} ]]; then
+    installed_identity="$TARGET"
+    ${writeInstalledRunnerVersion}
+    exit 0
+  fi
+fi
+${explicitRollback ? 'echo "Runner executable differs from verified release; replacing it"' :
+  'echo "Cannot verify the serving Runner executable for installation record" >&2; exit 1'}`
+
 /**
  * Steps 1 and 2: the two checks that mean there is nothing to do, ended however
  * the caller grades that.
@@ -440,8 +464,8 @@ if [ -z "$CURRENT" ]; then
   fi
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
-if [ "$CURRENT" = "$TARGET" ]${policy && target.allowDowngrade ? ' && [[ "$(read_installed_version)" == "$TARGET" ]]' : ''}${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${policy === 'validate' ? ' && runner_kernel_matches' : ''}; then
-  ${target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
+if ${servingSelectedArtifact(target)}${policy && target.allowDowngrade ? ' && [[ "$(read_installed_version)" == "$TARGET" ]]' : ''}${policy === 'validate' ? ' && runner_kernel_matches' : ''}; then
+  ${target.requireServingVersion && !(policy && target.allowDowngrade) ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
      ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
      [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
     ${policy === 'validate' ? 'exit 101' : `(
@@ -449,19 +473,7 @@ if [ "$CURRENT" = "$TARGET" ]${policy && target.allowDowngrade ? ' && [[ "$(read
     trap 'rm -rf "$WORK"' EXIT
     ${fetchVerifiedRunner(target.binary, 'upgrade', target.region)}
     tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
-    expected_sha=$(sha256sum "$WORK/boxlite-runner")
-    # Bind the verified archive bytes to the same live MainPID throughout the health check.
-    pid=$(systemctl show --property=MainPID --value boxlite-runner)
-    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || exit 1
-    executable="/proc/$pid/exe"
-    binary_sha=$(sha256sum "$executable")
-    if [[ "\${binary_sha%% *}" != "\${expected_sha%% *}" || "$(probe_identity || true)" != "$TARGET" || "$(systemctl show --property=MainPID --value boxlite-runner)" != "$pid" ||
-          ! "$executable" -ef /usr/local/bin/boxlite-runner ]]; then
-      echo "Cannot verify the serving Runner executable for installation record" >&2
-      exit 1
-    fi
-    installed_identity="$TARGET"
-    ${writeInstalledRunnerVersion}
+    ${repairServingRecord(false)}
     )`}
   fi` : ''}
   echo "already serving $TARGET; leaving the unit untouched"
@@ -471,14 +483,17 @@ fi
 `
 
 /** Steps 3 to 5, in the shell's own grading: fall off the end, or exit 1. */
-const swapSequence = (target: UpgradeTarget, refused = 'exit 0'): string => {
+const swapSequence = (target: UpgradeTarget, refused = 'exit 0', policy?: 'enforce'): string => {
   const region = target.region ?? null
   return `${downgradeGuard(target.binary.source, refused)}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 ${fetchVerifiedRunner(target.binary, 'upgrade', region)}
 tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
-test -x "$WORK/boxlite-runner" || { echo "FATAL: the tarball has no boxlite-runner binary" >&2; exit 1; }
+${policy && target.allowDowngrade ? `if ${servingSelectedArtifact(target)}; then
+  ${repairServingRecord(true)}
+fi
+` : ''}test -x "$WORK/boxlite-runner" || { echo "FATAL: the tarball has no boxlite-runner binary" >&2; exit 1; }
 
 # Back up the live binary so a failed swap or start can roll back.
 HAD_PREVIOUS=false
@@ -523,7 +538,7 @@ export const renderUpgradePayload = (target: UpgradeTarget, policy?: 'enforce'):
   return `set -euo pipefail
 (
 ${runnerInstallLock}
-${preamble(target)}${guards(target, 'exit 0', policy)}${swapSequence(target)}
+${preamble(target)}${guards(target, 'exit 0', policy)}${swapSequence(target, 'exit 0', policy)}
 )
 ${kernelDeployment(target.kernel, target.port).enforce}`
 }
