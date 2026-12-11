@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::service::server::GuestServer;
 use crate::storage::aggregate_root;
 use crate::storage::attach::{validate_destination, Target};
+use boxlite_shared::constants::{managed_opencode, mount_tags};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_shared::{
     container_init_response, container_start_response, rootfs_init, BindMount, BindMountKind,
@@ -153,6 +154,52 @@ fn require_empty_target(rootfs: &Path, destination: &Path) -> BoxliteResult<()> 
             "{destination:?} already has entries"
         ))),
     }
+}
+
+fn check_managed_opencode_target(rootfs: &Path, mounts: &[BindMount]) -> BoxliteResult<()> {
+    let target = Path::new(managed_opencode::CONTAINER_DIRECTORY);
+    for mount in mounts {
+        let other = Path::new(&mount.destination);
+        if target.starts_with(other) || other.starts_with(target) {
+            return Err(BoxliteError::InvalidState(format!(
+                "OpenCode mount conflicts with {}",
+                other.display()
+            )));
+        }
+    }
+    require_empty_target(rootfs, target)
+}
+
+async fn attach_managed_opencode(container: &mut Container, source: PathBuf) -> BoxliteResult<()> {
+    container.ensure_runtime_mounts_supported()?;
+    let target = Target::open(
+        container
+            .init_pid()
+            .ok_or_else(|| BoxliteError::InvalidState("container has no init process".into()))?,
+    )?;
+    let attacher = container.attacher();
+    let mut attacher = attacher.write_owned().await;
+    let destination = Path::new(managed_opencode::CONTAINER_DIRECTORY);
+    let attempt = tokio::task::spawn_blocking(move || {
+        let source = source.as_path();
+        crate::storage::VirtiofsMount::mount(mount_tags::OPENCODE, source, true)?;
+        let attached = attacher.attach(source, &target, destination, true);
+        if let Err(error) = nix::mount::umount2(source, nix::mount::MntFlags::MNT_DETACH) {
+            warn!(%error, "could not release the OpenCode source mount");
+        }
+        Ok::<_, BoxliteError>(attached)
+    })
+    .await;
+    // A source mount failure precedes publication. Once attachment starts (or
+    // the task is lost), copy-in must treat the destination as possibly mounted.
+    let confirmation = match attempt {
+        Ok(result) => result?,
+        Err(error) => Err(BoxliteError::Internal(format!(
+            "OpenCode attach task failed: {error}"
+        ))),
+    };
+    container.record_mount_destination(destination.to_path_buf());
+    confirmation
 }
 
 /// Whether the mount at `target`, applied at `position`, and the mount at
@@ -757,6 +804,25 @@ impl ContainerService for GuestServer {
         );
         let init_argv = config.entrypoint.clone();
         let init_tty = config.tty;
+        let mount_managed_opencode = if init_req.mount_managed_opencode
+            && !readonly_paths.is_empty()
+        {
+            let root = rootfs.to_path_buf();
+            let mounts = init_req.mounts;
+            match tokio::task::spawn_blocking(move || check_managed_opencode_target(&root, &mounts))
+                .await
+            {
+                Ok(result) => result
+                    .inspect_err(|error| warn!(%error, "managed OpenCode is unavailable"))
+                    .is_ok(),
+                Err(error) => {
+                    warn!(%error, "managed OpenCode target check failed");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         let init_started_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -802,6 +868,17 @@ impl ContainerService for GuestServer {
                             &error,
                         ))),
                     }));
+                }
+
+                if mount_managed_opencode {
+                    if let Err(error) = attach_managed_opencode(
+                        &mut container,
+                        "/run/boxlite/managed-opencode".into(),
+                    )
+                    .await
+                    {
+                        warn!(%error, "managed OpenCode is unavailable");
+                    }
                 }
 
                 // Expose init as an attachable exec session under the
@@ -1298,6 +1375,29 @@ mod tests {
     use super::*;
     use tonic::Code;
 
+    #[test]
+    fn managed_opencode_rejects_overlapping_mounts_before_creating_a_target() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = managed_opencode::CONTAINER_DIRECTORY;
+        for conflict in ["/opt/boxlite", directory, "/opt/boxlite/opencode/2.2.2/bin"] {
+            let mount = BindMount {
+                destination: conflict.into(),
+                ..Default::default()
+            };
+            assert!(check_managed_opencode_target(root.path(), &[mount]).is_err());
+            assert!(!root.path().join("opt").exists());
+        }
+        check_managed_opencode_target(root.path(), &[]).unwrap();
+        std::fs::write(
+            root.path()
+                .join(directory.trim_start_matches('/'))
+                .join("existing"),
+            b"data",
+        )
+        .unwrap();
+        assert!(check_managed_opencode_target(root.path(), &[]).is_err());
+    }
+
     fn share_folder(source: &str, destination: &str) -> ContainerMountRequest {
         ContainerMountRequest {
             container_id: "box".to_string(),
@@ -1533,6 +1633,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_source_mount_failure_leaves_the_container_destination_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut container =
+            Container::for_unit_test("box", temp.path().into(), temp.path().join("bundle"));
+        container.set_init_pid_for_unit_test(Some(nix::unistd::getpid()));
+        let source = temp.path().join("not-a-directory");
+        std::fs::write(&source, b"").unwrap();
+        let error = attach_managed_opencode(&mut container, source)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to create mount point"),
+            "{error}"
+        );
+        assert!(container.mount_destinations().is_empty());
+    }
+
+    #[tokio::test]
     async fn mounts_without_a_record_are_still_noted() {
         use crate::container::Container;
 
@@ -1598,6 +1716,7 @@ mod tests {
             ca_certs: Vec::new(),
             devices: Vec::new(),
             resources: None,
+            mount_managed_opencode: false,
         }
     }
 

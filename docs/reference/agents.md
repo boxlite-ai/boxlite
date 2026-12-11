@@ -113,6 +113,11 @@ process that `opencode service start` launches, so OpenCode's recovery applies:
   tunnel reaches it. OpenCode keeps that address and the service password in its
   service configuration (mode 0600) under the Box user's home. Processes in the Box
   running as the same user, including the agent's own tools, can read the password.
+- **Home directory.** If `HOME` is empty or unset, BoxLite uses the running user's
+  home from `/etc/passwd` for the OpenCode service. An explicit `XDG_STATE_HOME`
+  still selects the state directory. When neither a home nor a state directory
+  is configured, Agent creation returns `InvalidState`. Set `HOME` to a directory
+  writable by the Box user when creating the Box.
 - **Refusals.** `agents.create` and `agents.get` return `InvalidState` when OpenCode
   remote access is on, when a service started outside BoxLite runs at another
   address, when the service at port 47096 does not answer, or when another server

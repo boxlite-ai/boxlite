@@ -1071,6 +1071,136 @@ fn only_verified_versions_are_accepted() {
     }
 }
 
+#[tokio::test]
+async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cli() {
+    use boxlite_shared::constants::{managed_opencode::CONTAINER_DIRECTORY as DIR, mount_tags};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tools = tempfile::tempdir().unwrap();
+    let cli = tools.path().join("opencode");
+    std::fs::write(&cli, "#!/bin/sh\necho \"$VERSION\"\nexit \"$STATUS\"\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mountinfo = tools.path().join("mountinfo");
+    let tag = mount_tags::OPENCODE;
+    for (path, options, fs, source, version, status, expected) in [
+        (DIR, "ro", "virtiofs", tag, "opencode v2.2.2", "0", None),
+        (DIR, "ro", "virtiofs", tag, "2.2.2", "0", None),
+        (
+            DIR,
+            "ro",
+            "virtiofs",
+            tag,
+            "opencode v2.2.2-beta.1",
+            "0",
+            Some(DIR),
+        ),
+        (DIR, "ro", "virtiofs", tag, "2.2.2", "1", Some(DIR)),
+        (DIR, "rw", "virtiofs", tag, "old", "0", None),
+        (DIR, "ro", "virtiofs", "other", "old", "0", None),
+        (DIR, "ro", "tmpfs", tag, "old", "0", None),
+        ("/other", "ro", "virtiofs", tag, "old", "0", None),
+    ] {
+        std::fs::write(
+            &mountinfo,
+            format!("1 2 0:3 / {path} {options},relatime - {fs} {source} rw\n"),
+        )
+        .unwrap();
+        let selected = managed_binary_directory(async |command: BoxCommand| {
+            let script = command.args[1].replace("/proc/self/mountinfo", "\"$MOUNTINFO\"");
+            let output = std::process::Command::new(&command.command)
+                .args(["-c", &script])
+                .env("MOUNTINFO", &mountinfo)
+                .env("PATH", format!("{}:/bin", tools.path().display()))
+                .env("VERSION", version)
+                .env("STATUS", status)
+                .output()
+                .unwrap();
+            Ok((
+                output.status.code().unwrap(),
+                String::from_utf8(output.stdout).unwrap(),
+            ))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            selected, expected,
+            "{path} {options} {fs} {source} {version} {status}"
+        );
+    }
+}
+
+#[test]
+fn service_shell_exports_the_box_users_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tools = tempfile::tempdir().unwrap();
+    let id = tools.path().join("id");
+    std::fs::write(&id, "#!/bin/sh\nprintf '0\\n'\n").unwrap();
+    std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let accounts = std::fs::read_to_string("/etc/passwd").unwrap();
+    let home = accounts
+        .lines()
+        .filter_map(|line| line.strip_prefix("root:"))
+        .find_map(|account| account.split(':').nth(4))
+        .unwrap();
+
+    let shell = Shell {
+        bin_dir: Some(tools.path().to_str().unwrap()),
+    };
+    let command = shell.command(r#"sh -uc 'printf "%s\n" "$HOME"'"#);
+    let output = std::process::Command::new(&command.command)
+        .args(&command.args)
+        .env("PATH", format!("{}:/bin:/usr/bin", tools.path().display()))
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "service command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), home);
+
+    let output = std::process::Command::new(&command.command)
+        .args(&command.args)
+        .env("HOME", "/workspace/configured-home")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        "/workspace/configured-home"
+    );
+
+    std::fs::write(&id, "#!/bin/sh\nprintf '4294967294\\n'\n").unwrap();
+    let command = shell.command(r#"printf '%s\n' "$XDG_STATE_HOME""#);
+    let mut process = std::process::Command::new(&command.command);
+    process
+        .args(&command.args)
+        .env("PATH", format!("{}:/bin:/usr/bin", tools.path().display()))
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME");
+    let output = process.output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "missing-home\n");
+
+    std::fs::write(&id, "#!/bin/sh\nexit 1\n").unwrap();
+    let output = process.output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "missing-home\n");
+
+    let output = process
+        .env("XDG_STATE_HOME", "/workspace/state")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "/workspace/state\n"
+    );
+}
+
 #[test]
 fn setup_replies_map_to_a_service_state_or_a_refusal() {
     assert_eq!(

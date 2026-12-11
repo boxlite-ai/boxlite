@@ -400,6 +400,9 @@ message ContainerInitRequest {
 
   // Box limits written to the container cgroup. Absent from an older host.
   ContainerResources resources = 8;
+
+  // Attach the fixed, optional read-only OpenCode export before starting init.
+  bool mount_managed_opencode = 9;
 }
 
 // Literal cgroup v2 limits, host-computed from box options. 0 means unset,

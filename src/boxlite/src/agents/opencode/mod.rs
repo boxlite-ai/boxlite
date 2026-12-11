@@ -57,6 +57,20 @@ const SERVICE_URL: &str = "http://0.0.0.0:47096";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound for `opencode service start`, which waits until the service answers.
 const START_TIMEOUT: Duration = Duration::from_secs(150);
+/// Resolve the login home inside the Box when the image omits it from exec's environment.
+const SERVICE_HOME: &str = r#"if [ -z "${HOME:-}" ]; then
+  if uid=$(id -u 2>/dev/null) && [ -r /etc/passwd ]; then
+    while IFS=: read -r name password account_uid gid gecos home shell; do
+      [ "$account_uid" = "$uid" ] || continue
+      case "$home" in /*) export HOME="$home" ;; esac
+      break
+    done </etc/passwd
+  fi
+  if [ -z "${HOME:-}" ] && [ -z "${XDG_STATE_HOME:-}" ]; then
+    printf '%s\n' missing-home
+    exit 78
+  fi
+fi"#;
 /// How long a started service may take to answer through the tunnel.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -98,6 +112,10 @@ impl Server {
     ) -> BoxliteResult<Arc<Self>> {
         let lock = setup_lock(box_backend.id());
         let _setup = lock.lock().await;
+        let bin_dir = match bin_dir {
+            Some(directory) => Some(directory),
+            None => managed_binary_directory(|command| run(box_backend.as_ref(), command)).await?,
+        };
         let shell = Shell { bin_dir };
         let (state, password) = setup(box_backend.as_ref(), &shell).await?;
         let server = Self::new(network, &password);
@@ -129,10 +147,9 @@ impl Server {
     /// Start the service with OpenCode's own launcher, which spawns it
     /// detached and returns once it answers, then wait for the tunnel.
     async fn start(&self, box_backend: &dyn BoxBackend, shell: &Shell<'_>) -> BoxliteResult<()> {
-        let command = shell
-            .command("opencode service start 2>&1")
-            .timeout(START_TIMEOUT);
-        let (exit_code, output) = run(box_backend, command).await?;
+        let (exit_code, output) = shell
+            .run(box_backend, "opencode service start 2>&1", START_TIMEOUT)
+            .await?;
         if exit_code != 0 {
             return Err(BoxliteError::Execution(format!(
                 "opencode service start failed (exit code {exit_code}); the Box must provide OpenCode {SUPPORTED_VERSION}:\n{}",
@@ -973,6 +990,45 @@ enum ServiceState {
     Stopped,
 }
 
+async fn managed_binary_directory(
+    execute: impl AsyncFn(BoxCommand) -> BoxliteResult<(i32, String)>,
+) -> BoxliteResult<Option<&'static str>> {
+    use boxlite_shared::constants::{managed_opencode, mount_tags};
+    let directory = managed_opencode::CONTAINER_DIRECTORY;
+    let script = format!(
+        r#"while IFS=' ' read -r id parent device root path options rest; do
+  [ "$path" = '{directory}' ] || continue
+  case ",$options," in *,ro,*) ;; *) continue ;; esac
+  case " $rest " in
+    *' - virtiofs {tag} '*) echo managed; break ;;
+  esac
+done </proc/self/mountinfo"#,
+        tag = mount_tags::OPENCODE,
+    );
+    let mount = execute(
+        BoxCommand::new("sh")
+            .args(["-c", &script])
+            .timeout(READY_TIMEOUT),
+    )
+    .await?;
+    if mount.0 != 0 || mount.1.trim() != "managed" {
+        return Ok(None);
+    }
+    let version = execute(
+        BoxCommand::new("sh")
+            .args(["-c", "opencode --version 2>/dev/null"])
+            .timeout(READY_TIMEOUT),
+    )
+    .await;
+    if let Ok((0, output)) = version {
+        let version = output.trim();
+        if version.strip_prefix("opencode v").unwrap_or(version) == SUPPORTED_VERSION {
+            return Ok(None);
+        }
+    }
+    Ok(Some(directory))
+}
+
 /// Prepare the Box's OpenCode service and read its password.
 ///
 /// A registration (URL, pid) outlives an unclean exit, and after a restart its
@@ -1014,30 +1070,44 @@ else
 fi
 opencode service get password"#
     );
-    let command = shell.command(&script).timeout(SETUP_TIMEOUT);
-    let (exit_code, reply) = run(box_backend, command).await?;
+    let (exit_code, reply) = shell.run(box_backend, &script, SETUP_TIMEOUT).await?;
     if exit_code != 0 {
         return Err(BoxliteError::Execution(format!(
-            "could not prepare the OpenCode service (exit code {exit_code}); the Box must provide OpenCode {SUPPORTED_VERSION} and sh"
+            "could not prepare the OpenCode service (exit code {exit_code}); check the managed OpenCode mount, or install OpenCode {SUPPORTED_VERSION} on PATH with sh, sed, tr and rm"
         )));
     }
     parse_setup(&reply)
 }
 
-/// Runs `sh` scripts that call `opencode`, with an installed copy's folder
-/// first on `PATH` when there is one.
+/// Runs OpenCode service commands with a shared home and CLI selection.
 struct Shell<'a> {
     bin_dir: Option<&'a str>,
 }
 
 impl Shell<'_> {
     fn command(&self, script: &str) -> BoxCommand {
-        // The folder is BoxLite's `/opt/boxlite/agents/opencode/<sha256>`; no quoting needed.
         let script = match self.bin_dir {
-            Some(dir) => format!("PATH={dir}:$PATH; export PATH\n{script}"),
-            None => script.to_owned(),
+            Some(dir) => format!("{SERVICE_HOME}\nPATH={dir}:$PATH; export PATH\n{script}"),
+            None => format!("{SERVICE_HOME}\n{script}"),
         };
         BoxCommand::new("sh").args(["-c", script.as_str()])
+    }
+
+    async fn run(
+        &self,
+        box_backend: &dyn BoxBackend,
+        script: &str,
+        timeout: Duration,
+    ) -> BoxliteResult<(i32, String)> {
+        let (exit_code, reply) = run(box_backend, self.command(script).timeout(timeout)).await?;
+        if exit_code == 78 && reply.trim() == "missing-home" {
+            return Err(BoxliteError::InvalidState(
+                "Cannot start OpenCode because the Box user has no configured home directory. \
+                 Set HOME to a directory writable by that user when creating the Box."
+                    .into(),
+            ));
+        }
+        Ok((exit_code, reply))
     }
 }
 

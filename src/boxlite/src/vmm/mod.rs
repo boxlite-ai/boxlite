@@ -203,6 +203,10 @@ impl FsShares {
     pub fn shares(&self) -> &[FsShare] {
         &self.shares
     }
+
+    pub(crate) fn remove(&mut self, tag: &str) {
+        self.shares.retain(|share| share.tag != tag);
+    }
 }
 
 /// Disk image format.
@@ -340,6 +344,22 @@ pub struct Entrypoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_the_managed_share_preserves_user_shares_on_boot_retry() {
+        use boxlite_shared::constants::mount_tags;
+        let mut shares = FsShares::new();
+        shares.add("workspace", "/workspace".into(), false);
+        shares.add(mount_tags::OPENCODE, "/opt/opencode".into(), true);
+        shares.add("config", "/config".into(), true);
+        shares.remove(mount_tags::OPENCODE);
+        let remaining: Vec<_> = shares
+            .shares()
+            .iter()
+            .map(|s| (s.tag.as_str(), s.read_only))
+            .collect();
+        assert_eq!(remaining, [("workspace", false), ("config", true)]);
+    }
 
     #[test]
     fn test_disk_format_as_str() {
