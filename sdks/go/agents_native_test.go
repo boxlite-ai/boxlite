@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -69,6 +70,11 @@ func TestAgentCallsAndGettersReachCore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.KeepAlive(adopted)
+	for _, handle := range []*Agent{agent, adopted} {
+		if handle.sessionID() != "agent-1" || handle.adapterName() != "test" {
+			t.Fatalf("adopted identity %q/%q", handle.adapterName(), handle.sessionID())
+		}
+	}
 	state, err := adopted.State()
 	if err != nil || state.ID != "agent-1" || state.Status != AgentReady || len(state.Requests) != 0 {
 		t.Fatalf("state=%+v err=%v", state, err)
@@ -551,6 +557,14 @@ func TestAgentRuntimeCloseSerializesWithGetters(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+	if agent.sessionID() != "agent-1" || agent.adapterName() != "test" {
+		t.Fatal("identity lost after shutdown")
+	}
+	for _, handle := range []*Agent{nil, {}} {
+		if handle.sessionID() != "" || handle.adapterName() != "" {
+			t.Fatal("uninitialized identity must be empty")
+		}
+	}
 	state, err := agent.State()
 	if state != nil || !errors.Is(err, ErrRuntimeClosed) {
 		t.Fatalf("state after close: %v %v", state, err)
@@ -572,6 +586,67 @@ func TestAgentRuntimeCloseSerializesWithGetters(t *testing.T) {
 	}
 }
 
+const testRemoteAgentBox = `{"box_id":"box1","name":"service","status":"configured","created_at":"2026-07-14T00:00:00Z","updated_at":"2026-07-14T00:00:00Z","pid":null,"image":"alpine:latest","cpus":1,"memory_mib":256}`
+
+func TestAgentIdentityAdoptionFailureReleasesHandle(t *testing.T) {
+	for _, tc := range []struct{ name, id, implementation, method string }{
+		{"create with NUL in ID", "s\x00x", "opencode", http.MethodPost},
+		{"get with NUL in implementation", "session", "open\x00code", http.MethodGet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "/v1/boxes/box1"
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == path:
+					io.WriteString(w, testRemoteAgentBox)
+				case req.Method == tc.method && (req.URL.Path == path+"/agents" || req.URL.Path == path+"/agents/session"):
+					calls.Add(1)
+					if tc.method == http.MethodPost {
+						w.WriteHeader(http.StatusCreated)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": tc.id, "agent": tc.implementation, "state": nil,
+						"config":       map[string]any{"tools": []string{}, "mcp": []string{}},
+						"capabilities": map[string]any{"operations": []string{}, "input_kinds": []string{}, "max_queued_turns": nil, "max_pending_steering": nil, "idempotency_retention_seconds": nil},
+					})
+				default:
+					http.NotFound(w, req)
+				}
+			}))
+			defer server.Close()
+			r, err := NewRest(BoxliteRestOptions{URL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			box, err := r.Get(ctx, "box1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			namespace := box.Agents()
+			if _, err := namespace.namespace(); err != nil {
+				t.Fatal(err)
+			}
+			before := agentHandleCount(r)
+			var agent *Agent
+			if tc.method == http.MethodPost {
+				agent, err = namespace.Create(ctx, "opencode", AgentCreateOptions{})
+			} else {
+				agent, err = namespace.Get(ctx, "session")
+			}
+			checkAgentError(t, agent, err, ErrInternal)
+			if calls.Load() != 1 || agentHandleCount(r) != before {
+				t.Fatalf("remote calls=%d live handles=%d, initially %d", calls.Load(), agentHandleCount(r), before)
+			}
+			runtime.KeepAlive(namespace)
+		})
+	}
+}
+
 func TestAgentRemoteNamespacePropagatesServerNotFound(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/boxes/box1" {
@@ -579,7 +654,7 @@ func TestAgentRemoteNamespacePropagatesServerNotFound(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"box_id":"box1","name":"service","status":"configured","created_at":"2026-07-14T00:00:00Z","updated_at":"2026-07-14T00:00:00Z","pid":null,"image":"alpine:latest","cpus":1,"memory_mib":256}`)
+		_, _ = io.WriteString(w, testRemoteAgentBox)
 	}))
 	defer server.Close()
 	r, err := NewRest(BoxliteRestOptions{URL: server.URL})

@@ -26,6 +26,39 @@ changing the boot image or startup script does not replace an existing runner du
 
 Use new image tags or digests when box-image bytes change; a runner can retain an already-cached ref.
 
+## Managed OpenCode on GCP dev
+
+A commit-based dev deployment that includes the Runner prepares OpenCode 2.2.2
+even if that commit's Runner package is already in the bucket. CI downloads and
+checks the [pinned upstream archive](../mdeploy/runner-opencode/opencode.json),
+then stages it once in the existing Runner artifact bucket under `runner/opencode/<version>/<archive-sha256>.tar.gz`.
+
+```text
+CI → checked archive in the dev bucket → OS Config on each Runner → read-only share at Box start
+```
+
+The existing dev deployment identity writes the object and each Runner reads it
+with its existing service account. OS Config checks the archive and executable
+digests before installing the program, license and checksum receipt under
+`/opt/boxlite/agents/opencode/2.2.2/`. Running hosts can install it in place.
+See [OS Config policies](https://docs.cloud.google.com/compute/vm-manager/docs/os-policies)
+and [Cloud Storage write preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions).
+
+The build step warns if staging fails and is retried by another dev deployment.
+The host policy logs installation failures under the `boxlite-opencode` journal tag
+and retries on a later policy check.
+Ordinary Box startup can proceed while OpenCode is unavailable. After a host
+reports a successful installation, use a new Box or cold-start an existing Box
+to pick up the share.
+
+Each eligible libkrun Box gets the Runner directory as a read-only share when its VM starts.
+The guest attaches the share at `/opt/boxlite/opencode/2.2.2` before the workload starts.
+If the guest finds a conflicting path or cannot mount the share, ordinary Box startup continues.
+If the VM fails to boot with the optional share, the Runner stops the failed attempt and tries once without it.
+
+The first Agent call starts OpenCode inside that Box. An OpenCode 2.2.2 already available on the Box's PATH takes precedence.
+The shared directory contains the executable and its license. Each Box stores its own configuration, sessions and workspace.
+
 ## Build and promote
 
 Run from `apps/infra`. The checkout, including submodules, must be clean for a build.

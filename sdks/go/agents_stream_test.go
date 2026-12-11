@@ -7,6 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -188,6 +192,107 @@ func TestAgentTurnStreamReachesNative(t *testing.T) {
 	e, err := stream.Next(context.Background())
 	checkAgentError(t, e, err, ErrNetwork)
 	runtime.KeepAlive(turn)
+}
+
+func TestAgentStreamsWithPresenceThroughREST(t *testing.T) {
+	const boxPath = "/v1/boxes/box1"
+	const agentPath = boxPath + "/agents/session"
+	const agentRecord = `{"id":"session","agent":"opencode","state":null,"config":{"tools":[],"mcp":[]},"capabilities":{"operations":[],"input_kinds":[],"max_queued_turns":null,"max_pending_steering":null,"idempotency_retention_seconds":null}}`
+	const turnRecord = `{"id":"turn1","agent_id":"session","status":"running","cursor":null,"result":null,"requests":[],"steering":[]}`
+	selectors := make(chan url.Values, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + boxPath:
+			io.WriteString(w, testRemoteAgentBox)
+		case "GET " + agentPath:
+			io.WriteString(w, agentRecord)
+		case "GET " + agentPath + "/turns/turn1":
+			io.WriteString(w, turnRecord)
+		case "GET " + agentPath + "/events":
+			query := r.URL.Query()
+			select {
+			case selectors <- query:
+			default:
+				t.Error("unexpected additional subscriptions")
+			}
+			if query.Get("after") == "expired" {
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":{"code":"unsupported","type":"UnsupportedError","message":"replay unavailable"}}`)
+				return
+			}
+			firstTurn, secondTurn := "null", `""`
+			if query.Get("turn_id") == "turn1" {
+				firstTurn, secondTurn = `"turn1"`, `"turn1"`
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "event: agent\ndata: "+`{"cursor":null,"agent_id":"session","turn_id":%s,"kind":"first","data":1}`+"\n\n", firstTurn)
+			fmt.Fprintf(w, "event: agent\ndata: "+`{"cursor":"","agent_id":"session","turn_id":%s,"kind":"second","data":2}`+"\n\n", secondTurn)
+		default:
+			t.Errorf("unexpected SDK request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, err := NewRest(BoxliteRestOptions{URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	box, err := client.Get(ctx, "box1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	agent, err := box.Agents().Get(ctx, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := agent.GetTurn(ctx, "turn1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	empty, turnID, expired := "", "turn1", "expired"
+	for _, tc := range []struct {
+		name      string
+		open      func(context.Context, agentEventsOptionsWithPresence) (agentEventStreamWithPresence, error)
+		after     *string
+		query     url.Values
+		eventTurn [2]*string
+	}{
+		{"agent omits cursor", agent.eventsWithPresence, nil, url.Values{}, [2]*string{nil, &empty}},
+		{"turn sends empty cursor", turn.eventsWithPresence, &empty, url.Values{"after": {""}, "turn_id": {"turn1"}}, [2]*string{&turnID, &turnID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream, err := tc.open(ctx, agentEventsOptionsWithPresence{After: tc.after})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			if query := receiveAgent(t, selectors); !reflect.DeepEqual(query, tc.query) {
+				t.Fatalf("subscription query=%v, want %v", query, tc.query)
+			}
+			for i, wantCursor := range [2]*string{nil, &empty} {
+				event, err := stream.Next(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if event.AgentID != "session" || !reflect.DeepEqual(event.Cursor, wantCursor) ||
+					!reflect.DeepEqual(event.TurnID, tc.eventTurn[i]) || string(event.Data) != fmt.Sprint(i+1) {
+					t.Fatalf("event %d = %+v", i, event)
+				}
+			}
+			failed, err := tc.open(ctx, agentEventsOptionsWithPresence{After: &expired})
+			checkAgentError(t, failed, err, ErrUnsupported)
+			query := receiveAgent(t, selectors)
+			if query.Get("after") != expired || query.Get("turn_id") != tc.query.Get("turn_id") {
+				t.Fatalf("rejected replay used query %v", query)
+			}
+		})
+	}
 }
 
 func TestAgentStreamReaderCancellationDoesNotConsume(t *testing.T) {

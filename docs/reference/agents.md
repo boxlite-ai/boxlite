@@ -13,6 +13,23 @@ Use agent methods to send work and handle requests, and turn methods to observe,
 steer or interrupt that work. See [the failure contract](#failure-contract) for
 operation availability.
 
+### Hosted API
+
+The hosted API exposes nine Agent operations. Each operation requires
+`write:boxes` and access to the Box in the caller's organization.
+Cloud JSON requests have a 100 KB limit.
+
+Agent requests wait for automatic resume when enabled. A stopped Box with
+automatic resume disabled returns HTTP 409 before the Runner receives the call.
+
+Keep the events subscription open
+while a turn runs to keep the Box active for AutoStop. Disconnecting stops
+observation and the turn can continue until the Box stops.
+
+If the proxy loses
+the runner before a mutation returns headers, its 503 response reports an
+unknown outcome. Check the agent or turn state before submitting more work.
+
 ### API by purpose
 
 | Purpose | Rust | Python | Node.js | Go |
@@ -24,7 +41,8 @@ operation availability.
 | Interaction | `turn.steer/interrupt`, `agent.requests/respond` | Same | Same | `Steer/Interrupt`, `Requests/Respond` |
 | Read-only state | `agent.state/config/capabilities()`, `turn.state()` | Properties | Properties | `State/Config/Capabilities()` |
 
-Rust also has `agent.id()`; the other SDKs do not yet.
+Rust exposes the session ID through `agent.id()`. The hosted create response
+contains the session ID and a `Location` header.
 
 Python exposes both async and synchronous handles, including `SimpleBox`,
 `SyncBox` and `SyncSimpleBox`. Node exposes the namespace on native `JsBox`
@@ -32,9 +50,10 @@ and `SimpleBox`. Each SDK retains its error conventions.
 
 ### Failure contract
 
-Rust, Python, Node.js, the CLI, C and Go support the operations listed in
-[OpenCode on a local runtime](#opencode-on-a-local-runtime). Rust and C can also use
-these operations over the Box REST API. Go agent calls use the same C transport.
+Rust, Python, Node.js, C and Go support the operations listed in
+[OpenCode on a local runtime](#opencode-on-a-local-runtime). The
+[CLI commands](#cli-commands) cover creation, inspection and control.
+SDKs using a REST runtime send their calls to the Box REST API.
 
 | SDK | Error behavior |
 |---|---|
@@ -193,7 +212,7 @@ TypeScript types are exported from the package; Go types use the `Agent` prefix.
 
 These records define SDK data types. The
 [REST design](../contributing/investigations/2026-10-28-agent-rest-api-design.md)
-maps them to nine HTTP operations, including snapshot reads, resumable events,
+describes the initial nine HTTP operations, including snapshot reads, resumable events,
 steering and typed replies. It also defines cached getter behavior and retry
 headers. The Rust REST client forwards create, snapshot, turn, and control calls
 to an existing server. Response config accepts additional fields and validates
@@ -209,7 +228,9 @@ connection without cancelling the turn. Agent writes return redirects as errors
 and make one attempt. A turn result is valid for `wait()` only when its status
 matches a `completed`, `failed`, or `cancelled` turn snapshot. An `unknown`
 turn returns `InvalidState` even when the server includes a result.
-Server handlers are unavailable.
+The Runner serves all nine Agent routes. See the
+[Runner request examples](../../apps/runner/README.md#agent-turns-and-event-streams).
+Standalone `boxlite serve` omits Agent route registration.
 
 ### Node agent JSON numbers
 
@@ -221,9 +242,18 @@ cannot be converted, subsequent reads report the same error.
 
 ### Go JSON mapping
 
-Go's internal agent converters use the core's snake_case JSON fields. Nullable
-strings become empty strings, a null turn result becomes nil, and null capability
-limits remain nil while a reported zero remains a pointer to zero.
+Go's agent converters read the core's snake_case JSON fields. With `State()`
+and `Events()`, nullable strings become empty strings. A null turn result
+becomes nil, and a zero capability limit remains a pointer to zero.
+
+Runner preserves field presence according to the Agent wire contract:
+
+| Field | Omitted or null | Explicit value |
+| --- | --- | --- |
+| Creation config `model`, `reasoning`, `instructions` | Use the adapter default | Forward the string, including `""`. OpenCode rejects explicit instructions. |
+| Creation option `cwd` | Omission uses the default. JSON null is invalid. | Forward the supplied directory, including an empty string. |
+| Snapshot `cursor` and `active_turn_id` | Both keys are required. Each can be null. | Preserve each string independently, including `""`. |
+| Event `data` | The key is required. JSON null is a valid payload. | Preserve the JSON value, including zero, false and nested nulls. |
 
 Empty record arrays remain non-nil empty slices. Optional `json.RawMessage` data
 normalizes absent or top-level null to nil; false, zero, empty collections and
@@ -266,6 +296,10 @@ are released, including results already buffered when cancellation wins.
 `Runtime.Close` wakes pending calls with `ErrRuntimeClosed` and rejects new calls.
 
 ### Go event streams
+
+Go's `AgentEventsOptions.After` uses the empty string for a live subscription.
+The hosted endpoint distinguishes an omitted cursor from an explicitly empty
+one. The adapter determines whether a supplied cursor supports replay.
 
 Open events before sending work: `agent.Events(ctx, AgentEventsOptions{})` waits
 for native `on_open`. Opening errors return a nil stream. The opening context

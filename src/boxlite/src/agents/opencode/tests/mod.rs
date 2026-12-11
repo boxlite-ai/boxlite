@@ -5,6 +5,7 @@ use super::http::EventParser;
 use super::*;
 use crate::agents::{Agent, AgentWaitOptions};
 use crate::litebox::{BoxConnection, BoxTunnel, TunnelOptions};
+use base64::Engine;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -85,12 +86,16 @@ impl BoxNetworkBackend for StalledServer {
 type Requests = Arc<Mutex<Vec<String>>>;
 
 fn scripted_session(responses: Vec<String>) -> (Session, Requests) {
+    scripted_session_with_password(responses, &uuid::Uuid::new_v4().to_string())
+}
+
+fn scripted_session_with_password(responses: Vec<String>, password: &str) -> (Session, Requests) {
     let backend = Arc::new(ScriptedServer {
         responses: Mutex::new(responses.into()),
         requests: Arc::default(),
     });
     let requests = Arc::clone(&backend.requests);
-    let server = Arc::new(Server::new(backend, "password"));
+    let server = Arc::new(Server::new(backend, password));
     let info = json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     (Session::new(server, &info).unwrap(), requests)
 }
@@ -204,9 +209,14 @@ fn history(newest_first: Vec<Value>) -> String {
 
 #[tokio::test]
 async fn send_queues_text_under_a_minted_id_with_the_password() {
-    let (session, requests) = scripted_session(vec![ok(
-        json!({ "data": { "type": "user", "delivery": "queue" } }),
-    )]);
+    // The extra byte makes the Basic credentials require Base64 padding.
+    let password = format!("{}x", uuid::Uuid::new_v4());
+    let (session, requests) = scripted_session_with_password(
+        vec![ok(
+            json!({ "data": { "type": "user", "delivery": "queue" } }),
+        )],
+        &password,
+    );
 
     let state = session
         .send("hello", &AgentSendOptions::default())
@@ -223,10 +233,15 @@ async fn send_queues_text_under_a_minted_id_with_the_password() {
         request.starts_with("POST /api/session/ses_test/prompt HTTP/1.1"),
         "{request}"
     );
-    // base64("opencode:password")
+    let credentials = header(&request, "authorization")
+        .unwrap()
+        .strip_prefix("Basic ")
+        .unwrap();
     assert_eq!(
-        header(&request, "authorization"),
-        Some("Basic b3BlbmNvZGU6cGFzc3dvcmQ=")
+        base64::engine::general_purpose::STANDARD
+            .decode(credentials)
+            .unwrap(),
+        format!("opencode:{password}").as_bytes()
     );
     assert_eq!(
         body_of(&request),
@@ -742,7 +757,8 @@ async fn opening_events_times_out_when_an_error_body_stalls() {
         head,
         head_sent: Arc::clone(&head_sent),
     };
-    let server = Arc::new(Server::new(Arc::new(backend), "password"));
+    let password = uuid::Uuid::new_v4().to_string();
+    let server = Arc::new(Server::new(Arc::new(backend), &password));
     let info = json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     let session = Session::new(server, &info).unwrap();
     let options = AgentEventsOptions::default();
