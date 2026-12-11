@@ -41,12 +41,14 @@ type PulledImage struct {
 // Client wraps the BoxLite Go SDK to provide the same interface as the Docker client.
 // It manages VMs instead of containers, providing hardware-level isolation.
 type Client struct {
-	runtime    *boxlite.Runtime
-	logger     *slog.Logger
-	homeDir    string
-	kernelPath string
-	mu         sync.RWMutex
-	boxes      map[string]*boxlite.Box
+	runtime                *boxlite.Runtime
+	logger                 *slog.Logger
+	homeDir                string
+	kernelPath             string
+	mu                     sync.RWMutex
+	boxes                  map[string]*boxlite.Box
+	uploadIncarnations     map[string]*UploadIncarnation
+	uploadAdmissionsClosed bool
 	// What each freshly created box's image resolved to, until it has been
 	// reported once. Held in memory only: an entry lost to a runner restart is
 	// simply gone, and the control plane re-resolves on the next create.
@@ -84,6 +86,10 @@ type Client struct {
 	// check, before it fetches a handle. Tests use it to land a stop in that
 	// window; nil in production.
 	afterGuestStateCheck func(boxID string)
+	// uploadBoxFetcher and uploadGuestChecker replace handle lookup and guest
+	// capability probing in PrepareFileUpload tests; nil in production.
+	uploadBoxFetcher   func(ctx context.Context, boxID string) (*boxlite.Box, error)
+	uploadGuestChecker func(ctx context.Context, box *boxlite.Box) error
 }
 
 // ClientConfig holds configuration for the BoxLite client.
@@ -434,6 +440,9 @@ func (c *Client) HomeDir() string {
 // `timeout=0` means "use the runtime default (10s)". Negative values are
 // clamped by the SDK.
 func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
+	c.mu.Lock()
+	c.closeUploadIncarnationsLocked()
+	c.mu.Unlock()
 	return c.runtime.Shutdown(ctx, timeout)
 }
 
@@ -441,6 +450,7 @@ func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
 // so boxes get a graceful stop before the C handle is freed.
 func (c *Client) Close() error {
 	c.mu.Lock()
+	c.closeUploadIncarnationsLocked()
 	boxes := make([]*boxlite.Box, 0, len(c.boxes))
 	for id, bx := range c.boxes {
 		boxes = append(boxes, bx)
@@ -835,6 +845,9 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	c.revokeFileUploadLocked(boxId)
+	c.mu.Unlock()
 	err = bx.Stop(ctx)
 
 	// The stopped box's handle is spent either way, so drop it from the cache.
@@ -1142,6 +1155,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 // on that one box, and no other box's lookup should queue behind the wait.
 func (c *Client) forgetBox(boxId string) {
 	c.mu.Lock()
+	c.revokeFileUploadLocked(boxId)
 	bx := c.boxes[boxId]
 	delete(c.boxes, boxId)
 	delete(c.pendingImageReports, boxId)
@@ -1167,6 +1181,7 @@ func (c *Client) evictBox(boxId string, stale *boxlite.Box) {
 	defer c.mu.Unlock()
 
 	if current, ok := c.boxes[boxId]; ok && current == stale {
+		c.revokeFileUploadLocked(boxId)
 		delete(c.boxes, boxId)
 	}
 }
