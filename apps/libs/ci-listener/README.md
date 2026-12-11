@@ -435,13 +435,15 @@ Listener                         GitHub Actions
    │── create if absent, then poll ─▶│
 ```
 
-A new notice can interrupt the zero-capacity poll. Retirement requires the original ID, name, runner group and labels, plus seven explicit zero job and runner counters from GitHub. The journal fences the registration and scope activity against concurrent worker admission.
+Each new matching job can interrupt the zero-capacity poll, including after owner takeover. Retirement requires the original ID, name, runner group and labels, plus seven explicit zero job and runner counters from GitHub. If this read finds assigned jobs, the listener saves the count and wakes worker scheduling immediately.
 
-Worker activity on another label can invalidate that check. The listener keeps its session and checks again before retiring the set.
+The first deletion intent checks the durable inbox, registration and worker activity in one transaction. A matching job already written by a webhook or repository scan keeps the current registration active. Worker activity on another label can invalidate the check and trigger a retry.
 
 The listener holds the drained session through deletion. After a lost reply or takeover, it checks the original numeric ID. An exact-ID 404 or JSON null clears the old ID and cursor while preserving the managed name.
 
-If the old set has work, the listener resumes it. An inconclusive lookup leaves the intent in the journal for another attempt. Notices that arrive during deletion wake one replacement for that label, and GitHub determines when each job is assigned.
+If the old set has work, the listener resumes it and remembers that its earlier DELETE may still take effect. A later confirmed disappearance therefore reuses the same name.
+
+An inconclusive lookup leaves the intent in the journal for another attempt. Notices that arrive during deletion wake one replacement for that label, and GitHub determines when each job is assigned.
 
 A registration already parked at rollout, or retained through shutdown, can reopen under its existing ID on the first wake. Its next completed idle retirement enables a fresh registration.
 

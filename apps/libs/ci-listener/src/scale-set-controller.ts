@@ -5,6 +5,7 @@ import { AllocationRow, ExecutionJournal } from './execution/journal'
 import { ExecutionScope, object, positive, retryCapacity, scopeKey } from './execution/model'
 import { GitHubRequestError } from './github'
 import { parseResourceLabels, selectRunnerLabels } from './resource-labels'
+import { matches, noticeLabel, pendingJob, repositories } from './scheduling'
 import { ScaleSetDiagnostics, ScaleSetEvent, ScaleSetFailure } from './scale-set-diagnostics'
 import { ActionsScaleSets, isRequestIdText, ScaleSetRemoved, ScaleSetSession, SetIdentity } from './scale-set-client'
 import { LeaseLost, StateConflict, StateCorrupt, StateRecord } from './state/database'
@@ -75,6 +76,7 @@ interface SetRecord {
   name: string
   set: number | null
   retiring: boolean
+  deleteUnconfirmed: boolean
   assigned: number
   held: number
   pending: PendingRequest[]
@@ -103,6 +105,7 @@ function readRecord(row: StateRecord): SetRecord {
     !/^boxlite-[a-f0-9]{32}$/.test(v.name) ||
     !(v.set === null || positive(v.set)) ||
     !(v.retiring === undefined || typeof v.retiring === 'boolean') ||
+    !(v.deleteUnconfirmed === undefined || typeof v.deleteUnconfirmed === 'boolean') ||
     !Number.isSafeInteger(v.assigned) ||
     (v.assigned as number) < 0 ||
     !(Number.isSafeInteger(v.held) && (v.held as number) >= 0) ||
@@ -125,6 +128,7 @@ function readRecord(row: StateRecord): SetRecord {
   return {
     name: v.name,
     retiring: v.retiring === true,
+    deleteUnconfirmed: v.deleteUnconfirmed === true,
     set: positive(v.set) ? v.set : null,
     assigned: v.assigned as number,
     held: v.held as number,
@@ -149,6 +153,7 @@ export class ScaleSetController {
   private readonly lanes = new Map<string, Lane>()
   private readonly confirmed = new Map<string, ScaleTarget>()
   private demand = new Set<string>()
+  private observedNotices?: Set<string>
   private readonly recovering = new Set<string>()
   private readonly waiting = new Map<string, number>()
   private readonly cooling = new Map<string, NodeJS.Timeout>()
@@ -221,12 +226,15 @@ export class ScaleSetController {
   /** Workflow job observations own the durable inbox. Scale-set request IDs only identify acquisitions. */
   observe(notices: readonly { row: StateRecord; label: string }[]): void {
     const previous = this.demand
-    this.demand = new Set(notices.map(({ label }) => label))
-    for (const label of this.demand) {
-      if (previous.has(label)) continue
-      this.lanes.get(label)?.idlePoll?.abort()
-      this.queue(label)
+    const keys = new Set<string>()
+    this.demand = new Set<string>()
+    for (const { row, label } of notices) {
+      keys.add(row.key)
+      this.demand.add(label)
+      if (this.observedNotices && !this.observedNotices.has(row.key)) this.lanes.get(label)?.idlePoll?.abort()
     }
+    this.observedNotices = keys
+    for (const label of this.demand) if (!previous.has(label)) this.queue(label)
     for (const label of this.waiting.keys())
       if (!this.demand.has(label) && !this.recovering.has(label)) this.waiting.delete(label)
   }
@@ -421,7 +429,9 @@ export class ScaleSetController {
     try {
       if (previous.retiring && previous.set) {
         const original = { name: previous.name, id: previous.set, group }
-        retryRetirement = await log.during('resolve', () => this.host.service.isDrained(original, labels, signal))
+        retryRetirement = (
+          await log.during('resolve', () => this.host.service.inspectRetirement(original, labels, signal))
+        ).drained
         set = original
       } else
         set = await log.during('resolve', () =>
@@ -434,11 +444,13 @@ export class ScaleSetController {
             key,
             expected: row.version,
             payload: parkedRegistration(
-              previous.retiring ? previous.name : 'boxlite-' + randomUUID().replaceAll('-', ''),
+              previous.retiring || previous.deleteUnconfirmed
+                ? previous.name
+                : 'boxlite-' + randomUUID().replaceAll('-', ''),
             ),
           },
         ])
-        if (previous.retiring) return undefined
+        if (previous.retiring || previous.deleteUnconfirmed) return undefined
       }
       throw error
     }
@@ -461,32 +473,47 @@ export class ScaleSetController {
     log: ScaleSetDiagnostics,
   ) {
     const registration = readRecord(row)
+    const members = new Set(repositories(this.scope))
+    const idleQueue = {
+      installation: this.scope.installation.id,
+      matches: (notice: StateRecord) =>
+        matches(this.scope, pendingJob(notice), members) && noticeLabel(notice, this.labels) === lane.label,
+    }
     let intent: StateRecord | undefined
     // A different label can reserve a worker between the check and the commit.
     // Retry once on this drained session, then yield to the ordinary poll loop.
     for (let attempt = 0; attempt < 2 && !intent; attempt++) {
-      if (!(await log.during('statistics', () => this.host.service.isDrained(set, labels, signal)))) return false
+      const inspection = await log.during('statistics', () => this.host.service.inspectRetirement(set, labels, signal))
+      if (!inspection.drained) return { retired: false, assigned: inspection.assigned }
       const activity = (await this.journal.scope(this.lease, scopeKey(this.scope))).activity
-      if ((await this.workerLabels()).has(set.id)) return false
-      if (!registration.retiring && (this.waiting.size || this.demand.has(lane.label))) return false
+      if ((await this.workerLabels()).has(set.id)) return { retired: false }
+      if (!registration.retiring && (this.waiting.size || this.demand.has(lane.label))) return { retired: false }
       signal.throwIfAborted()
       try {
-        const [saved] = await this.state.commit(this.lease, [
-          { key: row.key, expected: row.version, payload: { ...registration, retiring: true } },
-          { key: activity.key, expected: activity.version, payload: activity.payload },
-        ])
+        const [saved] = await this.state.commit(
+          this.lease,
+          [
+            { key: row.key, expected: row.version, payload: { ...registration, retiring: true } },
+            { key: activity.key, expected: activity.version, payload: activity.payload },
+          ],
+          [],
+          undefined,
+          registration.retiring ? undefined : idleQueue,
+        )
         intent = saved
       } catch (error) {
+        if (error instanceof StateConflict && error.writeKey === `notice/${this.scope.installation.id}/`)
+          return { retired: false }
         if (!(error instanceof StateConflict && error.writeKey === activity.key)) throw error
       }
     }
-    if (!intent) return false
+    if (!intent) return { retired: false }
     await this.journal.check(this.lease)
     await log.during('retire', () => this.host.service.deleteSet(set.id, signal))
     await this.state.commit(this.lease, [
       { key: row.key, expected: intent.version, payload: parkedRegistration(registration.name) },
     ])
-    return true
+    return { retired: true }
   }
   private async listen(lane: Lane, labels: string[], failures: number, log: ScaleSetDiagnostics) {
     const signal = this.signal,
@@ -496,6 +523,8 @@ export class ScaleSetController {
     let retryAt = 0
     let readingOptionalStatistics = false
     try {
+      // A fresh notice may arrive while takeover is still opening the old session.
+      lane.idlePoll = new AbortController()
       const start = await this.work.run(signal, () => this.start(key, labels, signal, log))
       if (!start) {
         this.recovering.delete(lane.label)
@@ -506,11 +535,12 @@ export class ScaleSetController {
       let row = start.row
       const previous = readRecord(row)
       let drain = start.retryRetirement && !session.initial && !session.initialAcquired
+      if (!drain) lane.idlePoll = undefined
       const cancelRetirement = async () => {
         const record = readRecord(row)
         if (!record.retiring) return
         const [active] = await this.state.commit(this.lease, [
-          { key, expected: row.version, payload: { ...record, retiring: false } },
+          { key, expected: row.version, payload: { ...record, retiring: false, deleteUnconfirmed: true } },
         ])
         row = active
         if (lane.target) lane.target.check = { key, version: active.version }
@@ -683,23 +713,30 @@ export class ScaleSetController {
           message = await log.during('poll', () => start.session.poll(capacity, last, pollSignal))
         } catch (error) {
           if (!wake?.signal.aborted || signal.aborted) throw error
+          await cancelRetirement()
           drain = false
           continue
         } finally {
           lane.idlePoll = undefined
         }
         if (drain) {
-          if (
-            !message &&
-            !reconciling &&
-            !wake?.signal.aborted &&
-            (await this.work.run(signal, () => this.retire(lane, row, start.set, labels, signal, log)))
-          ) {
+          const inspection =
+            !message && !reconciling && !wake?.signal.aborted
+              ? await this.work.run(signal, () => this.retire(lane, row, start.set, labels, signal, log))
+              : undefined
+          if (inspection?.retired) {
             session = undefined // Deleting the registration also removes its session.
             this.recovering.delete(lane.label)
             return true
           }
           await cancelRetirement()
+          if (inspection?.assigned) {
+            assignedVerifiedAt = Date.now()
+            freshStatistics = true
+            this.work.cancelStatisticsRefresh(lane)
+            const current = readRecord(row)
+            await save(inspection.assigned, current.message, current.session, current.held)
+          }
           drain = false
           if (!message) continue
           if (message.available.length) capacity = await readCapacity()
