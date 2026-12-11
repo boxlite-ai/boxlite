@@ -182,6 +182,7 @@ Agent frameworks run on BoxLite:
 - **[Qoder better-harness](https://github.com/QoderAI/better-harness/tree/main/packages/better-harness-desktop/rust/box-service)** — micro-VM box service in the desktop app, built on the Rust crate
 - **[AstrBot](https://github.com/AstrBotDevs/AstrBot/blob/master/astrbot/core/astr_agent_runtime/computer/booters/boxlite.py)** — per-session computer-use sandbox for its agent assistant
 - **[HKUDS ClawWork](https://github.com/HKUDS/ClawWork)** — optional code-execution sandbox (`CODE_SANDBOX_PROVIDER=boxlite`)
+- **[Agent Foundation (a13n)](https://github.com/converge-ai-labs/agent-foundation/blob/main/crates/a13n-envd/src/execution/vm/boxlite.rs)** — embedded BoxLite micro-VM backend in `a13n-envd` for local agent sandboxes
 
 Official examples and guides:
 
