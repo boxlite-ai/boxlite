@@ -20,6 +20,7 @@ fn guest_info() -> PingResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         safe_managed_volume_sub_path: true,
         records_boot_mounts: crate::storage::attach::identifies_namespaces(),
+        safe_chunked_upload_cancellation: true,
     }
 }
 

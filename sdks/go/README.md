@@ -246,6 +246,15 @@ file/directory entry returns `ErrAlreadyExists` and retains existing contents.
 Entries written before a conflict can remain; there is no archive rollback.
 The existing call without an option retains `overwrite=true`.
 
+Cancelling the copy context wakes a write blocked by the receiving side. Readers
+that can block should also observe the context. A reader implementing
+`ReportCopyInFailure(error)` can wake its pending `Read` on an early copy error.
+`RequireChunkedUploadGuest(ctx)` checks the live guest without starting a box
+and verifies guest version `>= 0.14.0` with `safe_chunked_upload_cancellation`;
+it only supports a running local box (a non-running box returns
+`ErrInvalidState`; a REST runtime returns `ErrUnsupported` without issuing a
+request).
+
 Directory metadata is retained only for directories that existed before the
 upload. A directory created by an earlier archive entry still receives its own
 later header's permissions. Go `CopyOut` currently has no overwrite option and

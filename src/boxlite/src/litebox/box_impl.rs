@@ -1215,7 +1215,16 @@ impl BoxImpl {
         // Own the session and id across stream polling; boxing the upload
         // isolates its Send bounds from VM startup, as in copy_into.
         let cid = self.container_id().to_string();
-        let session = self.live_state().await?.guest_session.clone();
+        // Isolate implicit VM boot from upload cancellation so cancelling a
+        // copy-in cannot drop CleanupGuard mid-boot and mark the box Failed.
+        let this = std::sync::Arc::clone(&self);
+        let session = tokio::spawn(async move {
+            this.live_state()
+                .await
+                .map(|live| live.guest_session.clone())
+        })
+        .await
+        .map_err(|e| BoxliteError::Internal(format!("box startup task failed: {e}")))??;
         let mut files_iface = session.files().await?;
         futures::FutureExt::boxed(files_iface.upload_stream(
             stream,
@@ -1974,6 +1983,15 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         opts: CopyOptions,
     ) -> BoxliteResult<()> {
         self.copy_out(container_src, host_dst, opts).await
+    }
+
+    async fn require_chunked_upload_guest(&self) -> BoxliteResult<()> {
+        let live = self.existing_live_state().await?;
+        live.guest_session
+            .guest()
+            .await?
+            .require_chunked_upload_guest()
+            .await
     }
 
     async fn copy_in_stream(
