@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common'
+import { ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { In, IsNull, Repository } from 'typeorm'
 import { supportedImages } from '../../box/constants/curated-images.constant'
@@ -25,6 +25,7 @@ import { ImageAlias } from '../entities/image-alias.entity'
 import { ImageAliasEvent } from '../entities/image-alias-event.entity'
 import { ImageVersion } from '../entities/image-version.entity'
 import { ImageVersionState } from '../enums/image-version-state.enum'
+import { ImageResolverService } from './image-resolver.service'
 import { assertAliasName, catalogNameOf, isCuratedSelector } from '../utils/image-ref.util'
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -87,6 +88,7 @@ export class ImageCatalogService {
     private readonly aliasEventRepository: Repository<ImageAliasEvent>,
     @InjectRepository(Box)
     private readonly boxRepository: Repository<Box>,
+    @Optional() private readonly imageResolver?: ImageResolverService,
   ) {}
 
   async list(organization: Organization): Promise<ImageDto[]> {
@@ -251,6 +253,7 @@ export class ImageCatalogService {
       })
     })
 
+    this.imageResolver?.invalidateOrganization(organization.id)
     return this.get(organization, image.id)
   }
 
@@ -268,6 +271,7 @@ export class ImageCatalogService {
     if (deleted.affected === 0) {
       throw new NotFoundException(`Alias '${aliasName}' not found for image '${image.name}'`)
     }
+    this.imageResolver?.invalidateOrganization(organization.id)
   }
 
   /**
@@ -298,6 +302,7 @@ export class ImageCatalogService {
     // Soft, so the name can be used again — the unique index is partial on
     // `deletedAt IS NULL` exactly so that it can.
     await this.imageRepository.update({ id: image.id }, { deletedAt: new Date() })
+    this.imageResolver?.invalidateOrganization(organization.id)
   }
 
   async usage(organization: Organization): Promise<ImageUsageDto> {

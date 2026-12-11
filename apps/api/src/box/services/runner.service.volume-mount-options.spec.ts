@@ -6,6 +6,8 @@
 import { RunnerService } from './runner.service'
 import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { RunnerState } from '../enums/runner-state.enum'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 
 describe('RunnerService volume-mount-options scheduling', () => {
   function runner(id: string, capabilities?: string[]) {
@@ -25,6 +27,10 @@ describe('RunnerService volume-mount-options scheduling', () => {
       runnerRepository: { find: jest.fn().mockResolvedValue(runners) },
       configService: { getOrThrow: () => 1 },
       logger: { warn: jest.fn() },
+      // Object.create skips the constructor: supply the candidate cache and
+      // singleflight the top-score fast path reads.
+      topScoreRunnersCache: new TtlLruCache<string, any>(1_000, 1_000),
+      lookupSingleflight: new Singleflight(),
     })
     return configured
   }
@@ -33,14 +39,18 @@ describe('RunnerService volume-mount-options scheduling', () => {
     const supported = runner('supported', ['volume-mount-options'])
     const configured = service([runner('legacy'), runner('filestore-only', ['filestore']), supported])
 
-    await expect(configured.findAvailableRunners({ requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY })).resolves.toEqual([supported])
+    await expect(
+      configured.findAvailableRunners({ requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }),
+    ).resolves.toEqual([supported])
     expect((configured as any).logger.warn).not.toHaveBeenCalled()
   })
 
   it('returns no candidates and warns when every otherwise eligible runner lacks the capability', async () => {
     const configured = service([runner('legacy'), runner('filestore-only', ['filestore'])])
 
-    await expect(configured.findAvailableRunners({ requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY })).resolves.toEqual([])
+    await expect(
+      configured.findAvailableRunners({ requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }),
+    ).resolves.toEqual([])
     expect((configured as any).logger.warn).toHaveBeenCalledWith(expect.stringContaining('volume-mount-options'))
   })
 

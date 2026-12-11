@@ -64,6 +64,9 @@ describeIfRedis('OrganizationAccessCache (integration, real Redis)', () => {
     expect(left).not.toBe(right)
     expect(await redis.get(valueKey)).toContain('"suspended":true')
     expect(await redis.ttl(valueKey)).toBeGreaterThan(0)
-    expect(await redis.ttl(valueKey)).toBeLessThanOrEqual(60)
+    // The shared entry carries the settled 30-minute TTL: short enough that a
+    // failed invalidation cannot pin a suspended organization for long, long
+    // enough to keep the guard off the database between checks.
+    expect(await redis.ttl(valueKey)).toBeLessThanOrEqual(30 * 60)
   })
 })

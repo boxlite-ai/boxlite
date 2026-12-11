@@ -514,6 +514,13 @@ index instead of a scan. `enforceInvariants()` on the entity re-derives
 `pending` on every write, and nulls `runnerId` once a box reaches `destroyed`
 or `archived`.
 
+`creationAdmission` is independent of lifecycle state. Pending/rejected rows remain
+available for control-plane diagnosis and compensation, but proxy, WebSocket attach,
+and tunnel creation reject them. Admission transitions are conditional UPDATEs and
+invalidate Box lookup variants. Rejected rows are soft-deleted by the compensation
+worker after no PENDING or IN_PROGRESS job remains for the Box (any lifecycle job —
+create, start, checkpoint restore, stop, destroy — holds the soft delete off).
+
 | Column | Type | Notes |
 | ------ | ---- | ----- |
 | `id` | `character varying(12)` | primary key |
@@ -530,8 +537,12 @@ or `archived`.
 | `state` | `enum` | 13 values, default `unknown` |
 | `desiredState` | `enum` | `started` \| `stopped` \| `destroyed` \| `resized` |
 | `pending` | `boolean` | default `false` |
+| `creationAdmission` | `text` | `pending` \| `admitted` \| `rejected`; existing rows default `admitted` |
+| `creationAdmissionReason` | `text` | nullable rejection reason |
+| `creationAdmissionUpdatedAt` | `timestamptz` | nullable; speculative insertion stamps it, admission transitions update it with the PostgreSQL clock (`now()`), other inserts leave it null |
 | `recoverable` | `boolean` | default `false` |
 | `errorReason` | `character varying` | nullable |
+| `runnerReported` | `boolean` | default `false`; whose words `errorReason` carries. `true` marks the runner's own failure report (its `recoverable` claim travels verbatim); `false` marks a failure this control plane hit while answering the runner. The create-completion recovery keys on the false side: a runner-reported failure never recovers |
 | `cpu` | `double precision` | default `2`; CPU allocation in cores, precision `0.001` |
 | `gpu` | `integer` | default `0` |
 | `mem` | `integer` | default `4`; compatibility GiB ceiling |
@@ -579,7 +590,9 @@ after the owning App or environment is purged.
 
 **Partial indexes:** `(runnerId, state, desiredState)` where `pending = false`
 · `(id)` where `pending = true` · `(id)` where
-`state NOT IN ('destroyed','archived')`.
+`state NOT IN ('destroyed','archived')` · `(creationAdmission,
+creationAdmissionUpdatedAt, id)` where `creationAdmission <> 'admitted' AND
+state <> 'destroyed'`, created concurrently and unconditionally.
 
 **GIN indexes:** `labels` and `volumes`, both `jsonb_path_ops`.
 
@@ -942,6 +955,7 @@ A unit of work handed to exactly one runner. Optimistic-locked through
 | `resultMetadata`          | `character varying` | nullable; JSON text                                   |
 | `traceContext`            | `jsonb`             | nullable                                              |
 | `errorMessage`            | `text`              | nullable                                              |
+| `directDispatching`       | `boolean`           | default `false`; a direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST resolves, and while the flag is set the row stays invisible to the startup recovery listing. Every dispatch exit (the intake's 202, an ambiguous outcome, or the fallback requeue) clears it in the same UPDATE. Polled jobs never set it |
 | `startedAt`               | `timestamptz`       | nullable                                              |
 | `completedAt`             | `timestamptz`       | nullable                                              |
 | `createdAt` / `updatedAt` | `timestamptz`       |                                                       |

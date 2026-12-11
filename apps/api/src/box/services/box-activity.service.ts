@@ -9,14 +9,20 @@ import Redis from 'ioredis'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { DataSource, In } from 'typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { LockCode, RedisLockProvider } from '../common/redis-lock.provider'
+import { LockCode, RedisLockProvider, withRedisTimeout } from '../common/redis-lock.provider'
 import { randomUUID } from 'node:crypto'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { TypedConfigService } from '../../config/typed-config.service'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 
 const REDIS_ACTIVITY_KEY = 'box:activity'
+// The PTTL refinement of a throttle miss is best-effort: it is raced against
+// a short local deadline so a silent Redis cannot hold the heartbeat's
+// singleflight entry open indefinitely.
+const PTTL_READ_DEADLINE_MS = 500
 
 interface BoxActivityUpdate {
   boxId: string
@@ -26,6 +32,8 @@ interface BoxActivityUpdate {
 @Injectable()
 export class BoxActivityService {
   private readonly logger = new Logger(BoxActivityService.name)
+  private readonly updateSingleflight = new Singleflight()
+  private localThrottle?: TtlLruCache<string, true>
 
   constructor(
     @InjectRedis() private readonly redis: Redis,
@@ -41,13 +49,94 @@ export class BoxActivityService {
    */
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
+    const throttle = this.getLocalThrottle()
+    if (throttle?.get(boxId)) return
+
+    if (signal) {
+      // A preview caller keeps its own cancellation boundary; sharing another
+      // request's signal would let that request cancel this activity update.
+      const { leaseDeadline } = await this.updateLastActivityAtRemote(boxId, lastActivityAt, signal)
+      this.armLocalThrottle(boxId, throttle, leaseDeadline)
+      return
+    }
+
+    await this.updateSingleflight.run(boxId, async () => {
+      if (throttle?.get(boxId)) return
+      const { leaseDeadline } = await this.updateLastActivityAtRemote(boxId, lastActivityAt)
+      // Activity is approximate telemetry, not an admission or lifecycle
+      // decision: the window is armed once the remote attempt completes —
+      // including when another instance held the throttle lease — but it
+      // never outlives the lease deadline it is anchored to, so a slow lock
+      // or buffer write cannot suppress updates past the auto-stop margin.
+      // Failed writes are not cached and remain retryable.
+      this.armLocalThrottle(boxId, throttle, leaseDeadline)
+    })
+  }
+
+  /** Arms the local window only within the lease it is standing in for. */
+  private armLocalThrottle(
+    boxId: string,
+    throttle: TtlLruCache<string, true> | undefined,
+    leaseDeadline: number,
+  ): void {
+    if (!throttle) return
+    const remainingMs = leaseDeadline - Date.now()
+    if (remainingMs > 0) throttle.set(boxId, true, remainingMs)
+  }
+
+  private getLocalThrottle(): TtlLruCache<string, true> | undefined {
+    const throttleTtlSeconds = this.configService.getOrThrow('boxActivity.throttleTtlSeconds')
+    // A non-positive TTL disables throttling outright: no local layer, and
+    // every update goes to the remote path.
+    if (throttleTtlSeconds <= 0) return undefined
+    if (!this.localThrottle) {
+      this.localThrottle = new TtlLruCache(10_000, throttleTtlSeconds * 1000)
+    }
+    return this.localThrottle
+  }
+
+  /** Best-effort read of the holder lease's remaining life after a throttle
+   * miss. The miss is a successful heartbeat: a rejected PTTL must not turn
+   * it into a 500, and a silent Redis must not leave the box's singleflight
+   * entry pending forever (hanging every later heartbeat for that box), so
+   * the read is raced against a short local deadline. A failed or timed-out
+   * read arms nothing and keeps the update retryable. */
+  private async throttleLeaseRemainingMs(lockKey: string): Promise<number> {
+    try {
+      // The pre-caught rejection resolves the race with the same "arm
+      // nothing" outcome a deadline expiry gets; a read that rejects after
+      // the deadline won must not surface as an unhandled rejection.
+      return await withRedisTimeout(
+        this.redis.pttl(lockKey).catch(() => 0),
+        PTTL_READ_DEADLINE_MS,
+        `Throttle lease PTTL read timed out for ${lockKey}`,
+      )
+    } catch {
+      return 0
+    }
+  }
+
+  private async updateLastActivityAtRemote(
+    boxId: string,
+    lastActivityAt: Date,
+    signal?: AbortSignal,
+  ): Promise<{ leaseDeadline: number }> {
+    const throttleTtlSeconds = this.configService.getOrThrow('boxActivity.throttleTtlSeconds')
+    // With throttling disabled there is no throttle lease to take: Redis
+    // rejects a zero-second EX, so the update buffers directly every time.
+    if (throttleTtlSeconds <= 0) {
+      signal?.throwIfAborted()
+      await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
+      return { leaseDeadline: Date.now() }
+    }
+
     const lockKey = `box:update-last-activity:${boxId}`
     const owner = new LockCode(randomUUID())
-    const acquired = await this.redisLockProvider.lock(
-      lockKey,
-      this.configService.getOrThrow('boxActivity.throttleTtlSeconds'),
-      owner,
-    )
+    // The lease deadline is anchored before the lock attempt: a slow lock or
+    // buffer write must not arm a suppression window that outlives the lease
+    // it is standing in for.
+    const leaseDeadline = Date.now() + throttleTtlSeconds * 1000
+    const acquired = await this.redisLockProvider.lock(lockKey, throttleTtlSeconds, owner)
     if (signal?.aborted) {
       if (acquired) {
         try {
@@ -59,9 +148,16 @@ export class BoxActivityService {
       signal.throwIfAborted()
     }
     if (!acquired) {
-      return
+      // Another instance holds the throttle lease: the local window must
+      // cover only the lease's remaining life, not a fresh full TTL — arming
+      // a full window would suppress updates past the lease's expiry, up to
+      // 2x the configured throttle. A missing or expiring PTTL arms nothing
+      // and leaves the update retryable.
+      const remainingMs = await this.throttleLeaseRemainingMs(lockKey)
+      return { leaseDeadline: remainingMs > 0 ? Date.now() + remainingMs : Date.now() }
     }
     await this.redis.zadd(REDIS_ACTIVITY_KEY, lastActivityAt.getTime(), boxId)
+    return { leaseDeadline }
   }
 
   /**
