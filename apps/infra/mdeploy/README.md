@@ -265,7 +265,11 @@ GCP dev Runner builds require the verified OpenCode archive. The rollout waits f
 
 For an intentional rollback, run `npm run runner:update -- --stage <stage> --version 1.2.1 --allow-downgrade` from `apps/infra`. On GCP the operator needs the stage configuration, Pulumi passphrase and write access to its existing stack.
 
-The command publishes the canary and then each zonal fleet policy. It waits for every targeted host to report compliance with that batch’s revision before advancing. After the final batch, it writes the selected release into each Runner VM’s startup metadata.
+The command publishes the canary and then each zonal fleet policy. It waits for every targeted host to report compliance with that batch’s revision before advancing. After the final batch, it updates only the artifact installer in each VM’s checkpoint startup script.
+
+Pending stage configuration takes effect through a standard Runner deployment.
+
+An explicit rollback checks the installed executable’s version, SHA-256 and release digest record on a stopped, disabled host. If verification fails, the batch stays unconfirmed and the timeout names the outstanding hosts.
 
 Both entry points hold the stage stack lock during writes. An intervening update between batches stops the older rollout before its next write. Retry with the intended version after the active rollout finishes.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.

@@ -460,7 +460,7 @@ udevadm trigger --name-match=kvm || true`,
     }))
 
     const instances = assignments.map(({ slot, token, zone }) => {
-      const userData = $resolve([
+      const userData = () => $resolve([
         request.apiUrl,
         request.otlpUrl,
         $resolve(Object.values(request.secrets)),
@@ -595,7 +595,7 @@ udevadm trigger --name-match=kvm || true`,
            * policy that never reaches a host looks like.
            */
           'enable-osconfig': 'TRUE',
-          'startup-script': startupScript(vm, startup, userData.apply((encoded: string) =>
+          'startup-script': startupScript(vm, startup, () => userData().apply((encoded: string) =>
             Buffer.from(encoded, 'base64').toString('utf8'),
           )),
         },

@@ -1,4 +1,7 @@
 import type { DeployedResource } from '../../../src/components.ts'
+import { runnerArtifactFor, runnerSelectorFromIdentity, type ResolvedRunnerBinary } from '../../runner-binary.ts'
+import { renderRunnerBootInstaller } from '../../runner-boot.ts'
+import { runnerInstallLock } from '../../runner-registry.ts'
 
 export type RunnerPhase = 'api' | 'adopt' | 'policy' | 'boot' | 'full-policy' | 'full'
 export type ManualPolicy = {
@@ -9,6 +12,7 @@ export type StartupContext = {
   phase: RunnerPhase
   resources: DeployedResource[]
   preview?: boolean
+  manualBoot?: ReadonlyMap<string, string>
   manualPolicy?: ManualPolicy
 }
 
@@ -38,16 +42,59 @@ function recordedMetadata(vm: DeployedResource): Record<string, unknown> {
   return metadata as Record<string, unknown>
 }
 
+function recordedStartup(vm: DeployedResource): string {
+  const script = checkpointValue(vm.inputs?.metadataStartupScript ?? recordedMetadata(vm)['startup-script'])
+  if (typeof script !== 'string' || !script) throw new Error(`Missing recorded startup script for ${vm.urn}`)
+  return script
+}
+
+/** Verify the old installer against the renderer before replacing any bytes from a VM checkpoint. */
+export function manualRunnerBoot(vm: DeployedResource, binary: ResolvedRunnerBinary): string {
+  const recorded = recordedStartup(vm)
+  const unsupported = () => new Error(`Unrecognized startup installer for ${vm.urn}; publish the Runner configuration with mdeploy first`)
+  const lock = '\n' + runnerInstallLock + '\n'
+  const lockAt = recorded.indexOf(lock)
+  const kernels = [...recorded.matchAll(/^KERNEL_PATH='[^'\n]+'\nKERNEL_ENV='\/etc\/boxlite\/kernel\.env'$/gm)]
+  const end = kernels[0]?.index
+  const start = lockAt + lock.length
+  if (lockAt < 0 || lockAt !== recorded.lastIndexOf(lock) || kernels.length !== 1 || end === undefined || end <= start) {
+    throw unsupported()
+  }
+  const installer = recorded.slice(start, end)
+  const tag = /^RUNNER_TAG='v([0-9.]+)'$/m.exec(installer)?.[1]
+  const identity = tag ?? /^installed_identity='([0-9.]+\+[a-f0-9]{40})'$/m.exec(installer)?.[1]
+  const selector = identity && runnerSelectorFromIdentity(identity)
+  if (!selector) throw unsupported()
+  const pins = /^RUNNER_MANIFEST='(sha256:[a-f0-9]{64})'\nRUNNER_ARCHIVE='(sha256:[a-f0-9]{64})'\nRUNNER_REVISION='([a-f0-9]{40})'$/m.exec(installer)
+  const bucket = /^gcloud storage cp "gs:\/\/([a-z0-9.-]+)\/runner\//m.exec(installer)?.[1]
+  if (selector.kind === 'build' && !bucket) throw unsupported()
+  const metadata = pins && tag
+    ? JSON.stringify({ tag: 'v' + tag, sha: pins[3], runner: { manifest: pins[1], archive: pins[2] } })
+    : undefined
+  let expected: string
+  try {
+    const prior = runnerArtifactFor({ selector, staging: bucket ? { cloud: 'gcp', bucket } : undefined, metadata })
+    expected = renderRunnerBootInstaller({ ...prior, identity })
+  } catch {
+    throw unsupported()
+  }
+  if (installer.trim() !== expected.trim()) throw unsupported()
+  return recorded.slice(0, start) + renderRunnerBootInstaller(binary) + '\n\n' + recorded.slice(end)
+}
+
 export function startupScript(vm: DeployedResource | undefined, context: StartupContext,
-  candidate: $util.Output<string>): $util.Output<string> {
-  if (!vm) return $util.secret(candidate)
+  candidate: () => $util.Output<string>): $util.Output<string> {
+  if (!vm) return $util.secret(candidate())
   const legacy = vm.inputs?.metadataStartupScript
   const publishing = context.phase === 'boot' || context.phase === 'full'
-  if (publishing && legacy === undefined) return $util.secret(candidate)
+  if (publishing && legacy === undefined) {
+    if (!context.manualBoot) return $util.secret(candidate())
+    const script = context.manualBoot.get(vm.urn)
+    if (!script) throw new Error(`Missing manual startup target for ${vm.urn}`)
+    return $util.secret(script)
+  }
   if (publishing && !context.preview) throw new Error('Runner startup field still needs adoption; retry the deployment')
-  const script = checkpointValue(legacy ?? recordedMetadata(vm)['startup-script'])
-  if (typeof script !== 'string' || !script) throw new Error(`Missing recorded startup script for ${vm.urn}`)
-  return $util.secret(script)
+  return $util.secret(recordedStartup(vm))
 }
 
 /** A scoped VM target may change only the startup key, including during field adoption. */

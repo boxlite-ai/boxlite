@@ -27,7 +27,7 @@ import {
 } from './dns-authorization.ts'
 import { spawnWith } from './upgrade-runners.ts'
 import { randomUUID } from 'node:crypto'
-import { grantUrn, runnerInstances, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import { grantUrn, manualRunnerBoot, runnerInstances, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
@@ -381,7 +381,11 @@ export const pulumiDeploy = async ({
         verifyRunnerPolicyRevisions({ app, stage, resources, environment }, livePolicyRevision)
       }
       const installedRunner = components === 'api' ? installedRunnerSelector({ app, stage, environment, resources }) : undefined
-      return programWith({ ...programInput, installedRunner, manualBinary: manual?.binary, manualPolicy: step.batch, phase: step.phase, preview: intent === 'diff',
+      // Check every host before the first policy write, then read again under the boot update's lock.
+      const manualBoot = manual && new Map(
+        runnerInstances(app, stage, resources).map(vm => [vm.urn, manualRunnerBoot(vm, manual.binary)]),
+      )
+      return programWith({ ...programInput, installedRunner, manualBoot, manualBinary: manual?.binary, manualPolicy: step.batch, phase: step.phase, preview: intent === 'diff',
         readResources: async () => resources })()
     },
     envVars: environment,

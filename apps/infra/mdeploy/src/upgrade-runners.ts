@@ -309,7 +309,7 @@ export const waitForPolicyCompliance = ({
       }
     }
     if (remaining.size === 0) {
-      log(`==> every host reports ${identity}`)
+      log(`==> every host reports compliance with ${assignment} at revision ${revision} (target ${identity})`)
       return 0
     }
     sleep(30)
