@@ -440,7 +440,7 @@ test('manual rollback publishes its selected boot target after policy compliance
 })
 
 
-for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kernel'] as const) {
+for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kernel', 'validator health override', 'enforcer health override'] as const) {
   test(`manual rollback preflights each batch's kernel: ${scenario}`, async () => {
     const calls: string[][] = []
     const cloud = gcpFleet(calls)
@@ -458,6 +458,13 @@ for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kerne
       swap.enforce.script = scripts.enforce
       if (fleet && scenario === 'inconsistent kernel') swap.enforce.script = scripts.enforce.replaceAll(kernel.sha256, 'c'.repeat(64))
       if (fleet && scenario === 'ambiguous kernel') swap.validate.script += kernelDeployment(kernel, 4002).setup
+      const block = kernelDeployment(kernel, 4002)
+      if (fleet && scenario === 'validator health override') {
+        swap.validate.script = scripts.validate.replace(block.setup, () => block.setup + "export KERNEL_HEALTH='http://127.0.0.1:5001/'\n")
+      }
+      if (fleet && scenario === 'enforcer health override') {
+        swap.enforce.script = scripts.enforce.replace(block.enforce, () => "readonly KERNEL_HEALTH='http://127.0.0.1:5001/'\n" + block.enforce)
+      }
       return ok(JSON.stringify(live))
     }
     const deploy = () => drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], run, 'gcp')
@@ -498,7 +505,13 @@ test('manual rollback names a stopped canary with the wrong installed version an
       const script = steps.find((step: any) => step.id === 'swap-binary').exec.validate.script
         .replaceAll('/usr/local/bin/boxlite-runner', executable)
         .replaceAll('/etc/systemd/system/boxlite-runner.service', unit)
-      const validated = spawnSync('bash', ['-c', 'systemctl() { return 1; }\n' + script], { encoding: 'utf8' })
+      const systemctl = `systemctl() {
+  if [[ "$*" == *google-startup-scripts.service* ]]; then
+    printf '%s\\n' LoadState=loaded Type=oneshot ActiveState=inactive SubState=dead Result=success
+  else return 1; fi
+}`
+      const validated = spawnSync('bash', ['-c', systemctl + '\n' + script], { encoding: 'utf8' })
+      assert.match(validated.stderr, /Cannot verify the requested Runner 1.2.1 on disk/)
       assert.equal(validated.signal, null)
       compliant = validated.status === 100
     }

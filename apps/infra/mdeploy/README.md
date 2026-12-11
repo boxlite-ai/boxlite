@@ -267,7 +267,7 @@ The command publishes the canary and then each zonal fleet policy. It waits for 
 
 Each manual batch retains the kernel pin and health port from its deployed binary policy. Pending stage configuration takes effect through a standard Runner deployment.
 
-With `--allow-downgrade`, the command confirms every host again after boot publication. It publishes a new assignment revision per batch so reports collected before a canary reboot cannot satisfy the final check.
+With `--allow-downgrade`, the command confirms every host again after boot publication. Each batch needs a fresh assignment revision, and its hosts must finish any in-flight GCE startup script before checking the installed executable and release records. This covers an old script still waiting for APT when boot metadata changes.
 
 An explicit rollback checks the installed executable’s version, SHA-256 and release digest record on a stopped, disabled host. If verification fails, the batch stays unconfirmed and the timeout names the outstanding hosts.
 

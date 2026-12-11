@@ -76,9 +76,13 @@ The command uses the same Pulumi stack as mdeploy to update the canary first, th
 For each rollout it waits up to 900 seconds for every targeted host to report every policy as `COMPLIANT` at the updated revision.
 A failed update, non-compliant policy, missing report or stale revision stops progression.
 
-With `--allow-downgrade`, a disabled and stopped Runner can satisfy the binary policy only when its installed executable and release records verify the requested version. A missing or mismatched record leaves that host unconfirmed. The batch timeout lists the outstanding hosts.
+With `--allow-downgrade`, both policy revisions check the GCE startup service before validating or installing the binary. If a fetched startup script is still running, the host waits up to ten minutes without holding the installation lock. A failed or unreadable startup service leaves the host unconfirmed.
 
-Before the canary, a manual release reads the kernel URL, SHA-256 and health port from each assignment’s binary policy. The validation and enforcement scripts must agree on a recognized kernel configuration. An unsupported configuration stops the command and names the assignment.
+Once startup is quiescent, a serving host must have the requested version on disk with a matching executable hash and release digest record. A healthy response alone cannot confirm a rollback while the previous binary is on disk.
+
+A disabled and stopped Runner can satisfy the binary policy only when its installed executable and release records verify the requested version. A missing or mismatched record leaves that host unconfirmed. The batch timeout lists the outstanding hosts.
+
+Before the canary, a manual release reads the kernel URL, SHA-256 and health port from each assignment’s binary policy. The validation and enforcement scripts must agree on a recognized kernel configuration. An additional reference to a managed kernel setting outside its generated block stops the command and names the assignment. For example, a second `KERNEL_HEALTH` assignment can change the validator’s effective port.
 
 A manual release also checks the recorded startup installer for every VM. An unrecognized or locally modified installer stops the rollout and names the VM. Use a standard `mdeploy --components runner` deployment to publish a recognized installer after reviewing the pending configuration.
 
