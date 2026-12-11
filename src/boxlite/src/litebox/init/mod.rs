@@ -25,6 +25,12 @@
 //!   5. GuestInit       ─┬─   (re-initialize container in new VM)
 //!      PortPublish     ─┘    (republish host ports)
 //!
+//! Checkpoint restore (first start from a full checkpoint):
+//!   1. Filesystem           (create layout)
+//!   2. VmmSpawn             (build restore config + spawn VM from vmstate)
+//!   3. GuestConnect         (poll guest ping; skip ready.sock)
+//!   4. PortPublish          (publish host ports on new shim)
+//!
 //! Running (reattach):
 //!   1. VmmAttach            (attach to running VM)
 //!   2. GuestConnect         (reconnect to guest)
@@ -60,6 +66,9 @@ pub(crate) struct BuiltBox {
     bind_mount: Option<crate::fs::BindMountHandle>,
     /// Whether Bootstrap also ran the container's init.
     pub(crate) container_started: bool,
+    /// Whether this build restored a VM from a memory checkpoint.
+    #[allow(dead_code)]
+    pub(crate) restoring_checkpoint: bool,
     /// Present when this build made a new disk from a registry image; see
     /// [`crate::litebox::state::BoxState::resolved_image`].
     pub(crate) resolved_image: Option<crate::images::ResolvedImage>,
@@ -131,6 +140,7 @@ impl BuiltBox {
             #[cfg(target_os = "linux")]
             bind_mount,
             container_started,
+            restoring_checkpoint: ctx.checkpoint_restore,
             resolved_image: ctx.resolved_image.take(),
             mounts: std::mem::take(&mut ctx.confirmed),
         })
@@ -194,8 +204,23 @@ pub(super) use types::PreparedBootAssets;
 /// should treat this as a user-facing precondition error.
 fn get_execution_plan(
     status: BoxStatus,
+    checkpoint_restore: bool,
     guest_init: GuestInitTask,
 ) -> BoxliteResult<ExecutionPlan<InitCtx>> {
+    if checkpoint_restore
+        && matches!(
+            status,
+            BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed
+        )
+    {
+        return Ok(ExecutionPlan::new(vec![
+            Stage::sequential(vec![Box::new(FilesystemTask)]),
+            Stage::sequential(vec![Box::new(VmmSpawnTask)]),
+            Stage::sequential(vec![Box::new(GuestConnectTask)]),
+            Stage::sequential(vec![Box::new(PortPublishTask)]),
+        ]));
+    }
+
     let stages: Vec<Stage<BoxedTask<InitCtx>>> = match status {
         BoxStatus::Configured => vec![
             // First start: Full pipeline
@@ -213,12 +238,9 @@ fn get_execution_plan(
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
             Stage::parallel(vec![Box::new(guest_init), Box::new(PortPublishTask)]),
         ],
-        // Stopped and Failed both run the restart pipeline. A Failed box
-        // has its rootfs preserved (per BoxStatus::Failed doc) and is
-        // retryable per BoxStatus::can_start.
+        // Stopped and Failed run the same tasks. The reuse flag determines
+        // whether those tasks use an initialized disk or build a fresh rootfs.
         BoxStatus::Stopped | BoxStatus::Failed => vec![
-            // Restart: Same flow but rootfs tasks reuse existing COW disks
-            // (preserves user modifications from previous run)
             Stage::sequential(vec![Box::new(FilesystemTask)]),
             Stage::parallel(vec![
                 Box::new(BootAssetsTask),
@@ -332,6 +354,20 @@ impl BoxBuilder {
         })
     }
 
+    fn resolve_init_flags(state: &BoxState, disk_exists: bool) -> (bool, bool, bool) {
+        let status = state.status;
+        let checkpoint_restore = status != BoxStatus::Running && state.pending_memory_restore;
+        let reuse_rootfs = status == BoxStatus::Stopped
+            || (status == BoxStatus::Failed
+                && !checkpoint_restore
+                && disk_exists
+                && (state.rootfs_initialized
+                    || state.started_at.is_some()
+                    || state.resolved_image.is_some()));
+        let skip_guest_wait = status == BoxStatus::Running;
+        (reuse_rootfs, skip_guest_wait, checkpoint_restore)
+    }
+
     /// Prepare the initialization pipeline context from persisted config and state.
     pub(super) fn prepare_context(self) -> BoxliteResult<(BoxStatus, InitPipelineContext)> {
         let BoxBuilder {
@@ -342,14 +378,24 @@ impl BoxBuilder {
         } = self;
 
         let status = state.status;
-        let reuse_rootfs = status == BoxStatus::Stopped
-            || (status == BoxStatus::Failed
-                && runtime
-                    .layout
-                    .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
-                    .disk_path()
-                    .exists());
-        let skip_guest_wait = status == BoxStatus::Running;
+        let disk_exists = if status == BoxStatus::Failed && !state.pending_memory_restore {
+            runtime
+                .layout
+                .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
+                .disk_path()
+                .exists()
+        } else {
+            false
+        };
+        let (reuse_rootfs, skip_guest_wait, checkpoint_restore) =
+            Self::resolve_init_flags(&state, disk_exists);
+        if (reuse_rootfs || checkpoint_restore) && !state.rootfs_initialized {
+            // Persist this disk's provenance before a start can consume its
+            // checkpoint or fail and replace Stopped with Failed.
+            let mut persisted = runtime.box_manager.update_box(&config.id)?;
+            persisted.rootfs_initialized = true;
+            runtime.box_manager.save_box(&config.id, &persisted)?;
+        }
         // A new VM boots under the effective directory declarations. They are
         // read here, under the lifecycle admission of this start, and every
         // task of the pipeline then sees the same options.
@@ -371,6 +417,7 @@ impl BoxBuilder {
         );
         ctx.never_started = state.started_at.is_none();
         ctx.declared = declared;
+        ctx.checkpoint_restore = checkpoint_restore;
         if let Some(box_state) = box_state {
             ctx.guard.set_box_state(box_state);
         }
@@ -424,6 +471,7 @@ impl BoxBuilder {
         }
 
         let (status, ctx) = self.prepare_context()?;
+        let checkpoint_restore = ctx.checkpoint_restore;
         let ctx = Arc::new(Mutex::new(ctx));
         let ctx_for_cleanup = Arc::clone(&ctx);
 
@@ -433,6 +481,7 @@ impl BoxBuilder {
             let started = Arc::new(AtomicBool::new(false));
             let plan = get_execution_plan(
                 status,
+                checkpoint_restore,
                 GuestInitTask {
                     auto_start,
                     started: Arc::clone(&started),
@@ -469,6 +518,7 @@ impl BoxBuilder {
 
 #[cfg(test)]
 mod plan_tests {
+    use super::checkpoint_tests::plan_shape_with_restore;
     use super::*;
     use crate::experimental::ExperimentalFeatures;
     use crate::experimental::custom_kernel::{KernelFormat, KernelOptions};
@@ -590,28 +640,7 @@ mod plan_tests {
     }
 
     fn plan_shape(status: BoxStatus) -> Vec<(ExecutionMode, Vec<String>)> {
-        get_execution_plan(
-            status,
-            GuestInitTask {
-                auto_start: false,
-                started: Arc::default(),
-                shutdown_token: CancellationToken::new(),
-            },
-        )
-        .unwrap()
-        .stages()
-        .into_iter()
-        .map(|stage| {
-            (
-                stage.execution,
-                stage
-                    .tasks
-                    .into_iter()
-                    .map(|task| task.name().to_string())
-                    .collect(),
-            )
-        })
-        .collect()
+        plan_shape_with_restore(status, false)
     }
 
     fn boot_pipeline_shape() -> Vec<(ExecutionMode, Vec<String>)> {
@@ -811,6 +840,10 @@ mod required_start_safety_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/checkpoint.rs"]
+mod checkpoint_tests;
 
 #[cfg(test)]
 #[path = "tests/build_rollback.rs"]

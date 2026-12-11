@@ -382,6 +382,8 @@ pub struct CleanupGuard {
     box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
     resolved_image: Option<crate::images::ResolvedImage>,
     armed: bool,
+    /// True once `VmmSpawnTask` spawns a checkpoint-restore VM (RW disk access).
+    checkpoint_restore_spawned: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
     /// `None` if Drop fires without an explicit cause — falls back to a
@@ -399,6 +401,7 @@ impl CleanupGuard {
             box_state: None,
             resolved_image: None,
             armed: true,
+            checkpoint_restore_spawned: false,
             last_error: None,
         }
     }
@@ -420,6 +423,11 @@ impl CleanupGuard {
     /// Register handler for cleanup on failure.
     pub fn set_handler(&mut self, handler: Box<dyn VmmHandler>) {
         self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
+    }
+
+    /// Record that a checkpoint-restore VM process has been spawned.
+    pub fn mark_checkpoint_restore_spawned(&mut self) {
+        self.checkpoint_restore_spawned = true;
     }
 
     /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
@@ -476,6 +484,24 @@ impl Drop for CleanupGuard {
             tracing::warn!("Failed to stop handler during cleanup: {}", e);
         }
 
+        // Once a restore VM has started, its disk may have diverged from vmstate.krun.
+        // Remove the staged checkpoint directory so retries cold-boot the updated disk.
+        if self.checkpoint_restore_spawned
+            && let Some(ref layout) = self.layout
+        {
+            let checkpoint_dir = layout.checkpoint_dir();
+            if checkpoint_dir.exists()
+                && let Err(e) = std::fs::remove_dir_all(&checkpoint_dir)
+            {
+                tracing::warn!(
+                    box_id = %self.box_id,
+                    path = %checkpoint_dir.display(),
+                    error = %e,
+                    "Failed to remove checkpoint directory after restore failure"
+                );
+            }
+        }
+
         // DON'T cleanup filesystem - preserve diagnostic files for debugging
         if let Some(ref layout) = self.layout {
             tracing::error!(
@@ -493,6 +519,9 @@ impl Drop for CleanupGuard {
         // orphaned on-disk state and lost the user's sandbox.
         let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
+                if self.checkpoint_restore_spawned {
+                    state.pending_memory_restore = false;
+                }
                 state.mark_failed(reason);
                 state.record_resolved_image(self.resolved_image.take());
                 match self.runtime.box_manager.save_box(&self.box_id, &state) {
@@ -544,6 +573,8 @@ pub struct InitPipelineContext {
     pub never_started: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
+    /// Restore from box-staged memory checkpoint artifacts instead of cold booting.
+    pub checkpoint_restore: bool,
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
@@ -600,6 +631,7 @@ impl InitPipelineContext {
             reuse_rootfs,
             never_started: false,
             skip_guest_wait,
+            checkpoint_restore: false,
             layout: None,
             boot_assets: None,
             container_image_config: None,

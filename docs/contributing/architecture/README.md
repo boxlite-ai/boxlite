@@ -80,6 +80,7 @@ image pulling, Box startup) is deferred until first use.
 1. `runtime.create()` returns immediately with handle
 2. First API call triggers initialization pipeline
 3. Pipeline: filesystem layout → boot assets + rootfs prep → Box spawn → guest ready
+4. Checkpoint restore pipeline (`pending_memory_restore`): `Filesystem` → `VmmSpawn` (with `vmstate.krun`, checkpoint `guest-rootfs.ext4`, and `need_resize = false`) → `GuestConnect` (polling `Guest.Ping` over `box.sock`, skipping `ready.sock`) → `PortPublish`. Once `VmmSpawn` starts the restored VM, `pending_memory_restore` is cleared; if initialization fails afterward, `CleanupGuard` removes the staged checkpoint directory and keeps `pending_memory_restore = false` so retries cold-boot the updated disk when `rootfs_initialized` (or prior start/image provenance) is set.
 
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline
