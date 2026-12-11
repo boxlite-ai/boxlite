@@ -69,6 +69,34 @@ describe('CuratedImagePinService', () => {
     expect(await pins.refFor('runner-1', CURATED)).toBe(`ghcr.io/boxlite-ai/boxlite-agent-base@${DIGEST}`)
   })
 
+  it('serves repeated positive lookups from the local cache', async () => {
+    await pins.remember('runner-1', CURATED, DIGEST)
+    await pins.refFor('runner-1', CURATED)
+    await pins.refFor('runner-1', CURATED)
+
+    expect(redis.hget).not.toHaveBeenCalled()
+  })
+
+  // A pin recorded by another API instance exists only in Redis; the first
+  // local read must both answer with the pinned ref and take over the cache.
+  it('adopts a pin another instance recorded into the local cache', async () => {
+    await pins.remember('runner-1', CURATED, DIGEST)
+    const other = new CuratedImagePinService(redis as unknown as Redis)
+
+    expect(await other.refFor('runner-1', CURATED)).toBe(`ghcr.io/boxlite-ai/boxlite-agent-base@${DIGEST}`)
+    expect(redis.hget).toHaveBeenCalledTimes(1)
+
+    expect(await other.refFor('runner-1', CURATED)).toBe(`ghcr.io/boxlite-ai/boxlite-agent-base@${DIGEST}`)
+    expect(redis.hget).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not cache a missing pin', async () => {
+    await pins.refFor('runner-1', CURATED)
+    await pins.refFor('runner-1', CURATED)
+
+    expect(redis.hget).toHaveBeenCalledTimes(2)
+  })
+
   it('leaves a curated ref the operator already pinned alone', async () => {
     const pinned = `ghcr.io/boxlite-ai/boxlite-agent-base@${OTHER_DIGEST}`
     await pins.remember('runner-1', pinned, DIGEST)

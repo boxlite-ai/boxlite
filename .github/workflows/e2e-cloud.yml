@@ -123,6 +123,9 @@ run-name: E2E cloud against ${{ inputs.stage || 'dev' }}${{ inputs.tag && format
 on:
   workflow_call:
     outputs:
+      e2e_attempt:
+        description: Attempt that uploaded this acceptance receipt
+        value: ${{ jobs.e2e.outputs.e2e_attempt }}
       failure_job_id:
         description: Check run containing the failed E2E logs
         value: ${{ jobs.e2e.outputs.failure_job_id }}
@@ -281,6 +284,7 @@ jobs:
     timeout-minutes: 45
     cache-mode: read
     outputs:
+      e2e_attempt: ${{ steps.receipt.outputs.artifact-id && github.run_attempt || '' }}
       release_result: ${{ steps.acceptance.outputs.result }}
       failure_job_id: ${{ steps.verdict.outputs.result == 'failure' && job.check_run_id || '' }}
       failure_evidence_id: ${{ steps.verdict.outputs.result == 'failure' && steps.receipt.outputs.artifact-id || '' }}
@@ -363,8 +367,8 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] ||
             { echo '::error::GitHub did not return a full release commit SHA'; exit 1; }
           if [[ -n "$DEPLOYMENT_ATTEMPT" ]]; then
-            [[ "$DEPLOYMENT_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] ||
-              { echo '::error::Repeat dev deployment before rerunning release E2E'; exit 1; }
+            [[ "$DEPLOYMENT_ATTEMPT" =~ ^[1-9][0-9]*$ && "$DEPLOYMENT_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT" ]] ||
+              { echo '::error::Invalid dev deployment attempt'; exit 1; }
             [[ "$sha" == "$RELEASE_SHA" ]] ||
               { echo '::error::Release tag differs from the dev deployment'; exit 1; }
           fi

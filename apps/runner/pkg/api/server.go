@@ -45,42 +45,54 @@ import (
 )
 
 type ApiServerConfig struct {
-	Logger      *slog.Logger
-	ApiPort     int
-	ApiToken    string
-	TLSCertFile string
-	TLSKeyFile  string
-	EnableTLS   bool
-	LogRequests bool
+	Logger               *slog.Logger
+	ApiPort              int
+	ApiToken             string
+	TLSCertFile          string
+	TLSKeyFile           string
+	EnableTLS            bool
+	LogRequests          bool
+	DirectCreateExecutor controllers.DirectCreateExecutor
 }
 
 func NewApiServer(config ApiServerConfig) *ApiServer {
 	streamCtx, stopStreams := context.WithCancel(context.Background())
 	return &ApiServer{
-		logger:      config.Logger.With(slog.String("component", "server")),
-		apiPort:     config.ApiPort,
-		apiToken:    config.ApiToken,
-		tlsCertFile: config.TLSCertFile,
-		tlsKeyFile:  config.TLSKeyFile,
-		enableTLS:   config.EnableTLS,
-		logRequests: config.LogRequests,
-		streamCtx:   streamCtx,
-		stopStreams: stopStreams,
+		logger:               config.Logger.With(slog.String("component", "server")),
+		apiPort:              config.ApiPort,
+		apiToken:             config.ApiToken,
+		tlsCertFile:          config.TLSCertFile,
+		tlsKeyFile:           config.TLSKeyFile,
+		enableTLS:            config.EnableTLS,
+		logRequests:          config.LogRequests,
+		directCreateExecutor: config.DirectCreateExecutor,
+		listening:            make(chan struct{}),
+		streamCtx:            streamCtx,
+		stopStreams:          stopStreams,
 	}
 }
 
 type ApiServer struct {
-	logger      *slog.Logger
-	apiPort     int
-	apiToken    string
-	tlsCertFile string
-	tlsKeyFile  string
-	enableTLS   bool
-	httpServer  *http.Server
-	router      *gin.Engine
-	logRequests bool
-	streamCtx   context.Context
-	stopStreams context.CancelFunc
+	logger               *slog.Logger
+	apiPort              int
+	apiToken             string
+	tlsCertFile          string
+	tlsKeyFile           string
+	enableTLS            bool
+	httpServer           *http.Server
+	router               *gin.Engine
+	logRequests          bool
+	directCreateExecutor controllers.DirectCreateExecutor
+	listening            chan struct{}
+	streamCtx            context.Context
+	stopStreams          context.CancelFunc
+}
+
+// Ready closes when the HTTP listener is bound. The poller waits on it before
+// its startup IN_PROGRESS replay so a direct dispatch accepted during startup
+// registers in the shared job dedupe cache before the replay can see the job.
+func (a *ApiServer) Ready() <-chan struct{} {
+	return a.listening
 }
 
 func (a *ApiServer) Start(ctx context.Context) error {
@@ -173,6 +185,9 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	agentApi := a.router.Group("/v1/boxes")
 	agentApi.Use(controllers.AgentAuthentication(a.apiToken))
 	controllers.RegisterAgentRoutes(agentApi, a.streamCtx)
+	if a.directCreateExecutor != nil {
+		protected.POST("/internal/jobs/:jobId/direct-create", controllers.DirectCreate(a.directCreateExecutor))
+	}
 
 	a.httpServer = &http.Server{
 		Addr:    address,
@@ -183,6 +198,8 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Bound before Serve: everything after this point is reachable from clients.
+	close(a.listening)
 
 	errChan := make(chan error)
 	go func() {

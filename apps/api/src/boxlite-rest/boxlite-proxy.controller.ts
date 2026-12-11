@@ -48,6 +48,7 @@ import { RunnerService } from '../box/services/runner.service'
 import { AUTO_RESUMABLE_STATES, BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { isBoxCommerciallyAdmitted } from '../box/utils/box-admission.util'
 import { reportedBoxState } from '../box/utils/box-state.util'
 import { Box } from '../box/entities/box.entity'
 import { Runner } from '../box/entities/runner.entity'
@@ -708,6 +709,9 @@ export class BoxliteProxyController {
   }
 
   private async openTunnel(box: Box, boxId: string, port: number, organizationId: string, options: PrepareTunnelDto) {
+    if (!isBoxCommerciallyAdmitted(box)) {
+      throw new ConflictException(`Box ${boxId} has not completed commercial admission`)
+    }
     // Tunnel URLs expose the box to the public internet, so only a box with
     // inbound access enabled can use one. Any other box is reached through
     // the authenticated API.
@@ -842,6 +846,11 @@ export class BoxliteProxyController {
     if (!box) {
       throw new NotFoundException(`Box ${boxId} not found`)
     }
+    // Before resume or dispatch: the refusal is no effect, so a keyed request
+    // can retry once the Box is admitted.
+    if (!isBoxCommerciallyAdmitted(box)) {
+      throw noEffect(new ConflictException(`Box ${boxId} has not completed commercial admission`))
+    }
 
     req[AUDIT_TARGET_ID] = box.id
     if (policy.guestWork) billingAdmission.assertAllowed(box.organizationId)
@@ -900,6 +909,7 @@ export class BoxliteProxyController {
       throw error
     }
 
+    let resume = Promise.resolve()
     if (policy.autoResume && box.autoResume) {
       if (fromExecSnapshot) {
         // The snapshot is re-validated on read (org, runner, STARTED/STARTED,
@@ -908,11 +918,19 @@ export class BoxliteProxyController {
         // applies; the admission check already ran above.
         this.organizationService.assertOrganizationIsNotSuspended(authContext.organization)
       } else {
-        await this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+        resume = this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
       }
     }
 
-    const runner = await this.runnerService.findOne(box.runnerId)
+    // The runner lookup is created alongside the resume and never delays its
+    // failure: a resume rejection settles the request immediately instead of
+    // waiting on a lookup that may never answer. Its rejection is consumed up
+    // front so one landing after that first throw cannot surface as unhandled;
+    // when the resume succeeds, the lookup's own failure is still surfaced here.
+    const runnerLookup = this.runnerService.findOne(box.runnerId)
+    void runnerLookup.catch(() => undefined)
+    await resume
+    const runner = await runnerLookup
     if (opts?.agent && res.destroyed) return
     if (!runner) {
       throw new NotFoundException(`Runner for box ${boxId} not found`)

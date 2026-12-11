@@ -8,7 +8,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use crate::disk::constants::filenames as disk_filenames;
 use crate::litebox::LiteBox;
 use crate::litebox::archive::{
-    ArchiveManifest, MANIFEST_FILENAME, MAX_SUPPORTED_VERSION, MEMORY_CHECKPOINT_ARCHIVE_VERSION,
+    ArchiveManifest, MAX_SUPPORTED_VERSION, MEMORY_CHECKPOINT_ARCHIVE_VERSION,
     PUBLISHED_PORTS_ARCHIVE_VERSION, extract_archive_with_manifest, move_file, sha256_file,
 };
 use crate::runtime::advanced_options::SecurityOptions;
@@ -141,24 +141,17 @@ fn extract_and_validate(
     archive_path: &Path,
     layout: &crate::runtime::layout::FilesystemLayout,
 ) -> BoxliteResult<(ArchiveManifest, tempfile::TempDir)> {
-    let temp_dir = tempfile::tempdir_in(layout.temp_dir())
-        .map_err(|e| BoxliteError::Storage(format!("Failed to create temp directory: {}", e)))?;
-
-    let mut manifest = None;
-    extract_archive_with_manifest(archive_path, temp_dir.path(), |path| {
-        manifest = Some(read_disk_only_manifest(path)?);
-        Ok(())
-    })?;
-    let manifest = manifest.ok_or_else(|| {
-        BoxliteError::Storage(format!("Invalid archive: {MANIFEST_FILENAME} not found"))
-    })?;
-
-    if manifest.version > MAX_SUPPORTED_VERSION {
-        return Err(BoxliteError::Storage(format!(
-            "Unsupported archive version {} (max supported: {}). Upgrade boxlite.",
-            manifest.version, MAX_SUPPORTED_VERSION
-        )));
-    }
+    let (manifest, temp_dir) =
+        extract_archive_with_manifest(archive_path, &layout.temp_dir(), |manifest| {
+            validate_disk_only_manifest(manifest)?;
+            if manifest.version > MAX_SUPPORTED_VERSION {
+                return Err(BoxliteError::Storage(format!(
+                    "Unsupported archive version {} (max supported: {}). Upgrade boxlite.",
+                    manifest.version, MAX_SUPPORTED_VERSION
+                )));
+            }
+            Ok(())
+        })?;
 
     let extracted_container = temp_dir.path().join(disk_filenames::CONTAINER_DISK);
     if !extracted_container.exists() {
@@ -182,17 +175,14 @@ fn extract_and_validate(
     Ok((manifest, temp_dir))
 }
 
-fn read_disk_only_manifest(path: &Path) -> BoxliteResult<ArchiveManifest> {
-    let json = std::fs::read_to_string(path)?;
-    let manifest: ArchiveManifest = serde_json::from_str(&json)
-        .map_err(|e| BoxliteError::Storage(format!("Invalid manifest: {e}")))?;
+fn validate_disk_only_manifest(manifest: &ArchiveManifest) -> BoxliteResult<()> {
     if manifest.version == MEMORY_CHECKPOINT_ARCHIVE_VERSION || manifest.memory_checkpoint.is_some()
     {
         return Err(BoxliteError::Unsupported(
             "importing full memory checkpoint archives is not supported by this VMM backend".into(),
         ));
     }
-    Ok(manifest)
+    Ok(())
 }
 
 /// Validate disk security and move disks into box_home/disks/.
@@ -275,6 +265,7 @@ pub(crate) fn validate_no_backing_references(disk_path: &Path) -> BoxliteResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::litebox::archive::MANIFEST_FILENAME;
     use tempfile::TempDir;
 
     fn v3_manifest(options: BoxOptions) -> ArchiveManifest {
@@ -629,6 +620,13 @@ mod tests {
         std::fs::write(&disk_path, b"test disk").unwrap();
         let metadata = MemoryCheckpointMetadata {
             memory_size_bytes: 4096,
+            engine: "libkrun".into(),
+            platform: "linux-x86_64-kvm".into(),
+            container_id: "container".into(),
+            vmstate_checksum: "sparse-sha256:vmstate".into(),
+            vmstate_size_bytes: 4096,
+            guest_rootfs_checksum: "sha256:guest".into(),
+            outbound_disabled: false,
         };
         for (version, memory_checkpoint) in
             [(8, Some(metadata.clone())), (8, None), (7, Some(metadata))]
@@ -655,6 +653,13 @@ mod tests {
 
         let metadata = MemoryCheckpointMetadata {
             memory_size_bytes: 4096,
+            engine: "libkrun".into(),
+            platform: "linux-x86_64-kvm".into(),
+            container_id: "container".into(),
+            vmstate_checksum: "sparse-sha256:vmstate".into(),
+            vmstate_size_bytes: 4096,
+            guest_rootfs_checksum: "sha256:guest".into(),
+            outbound_disabled: false,
         };
         for (version, memory_checkpoint, full) in [
             (MEMORY_CHECKPOINT_ARCHIVE_VERSION, None, true),

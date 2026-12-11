@@ -101,10 +101,18 @@ export class AuditService implements OnApplicationBootstrap {
   }
 
   @WithInstrumentation('audit.create')
-  async createLog(createDto: CreateAuditLogInternalDto | AuditLog, timeoutMs?: number): Promise<AuditLog> {
+  async createLog(
+    createDto: CreateAuditLogInternalDto | AuditLog,
+    timeoutMs?: number,
+    withInitialLease = false,
+  ): Promise<AuditLog> {
     const auditLog = createDto instanceof AuditLog ? createDto : new AuditLog(createDto)
+    // A pending row's first lease rides in its INSERT instead of a separate UPDATE.
+    const values = withInitialLease
+      ? { ...auditLog, leaseExpiresAt: () => "clock_timestamp() + interval '5 minutes'" }
+      : auditLog
 
-    await this.writeWithDeadline(timeoutMs, (repository) => repository.insert(auditLog))
+    await this.writeWithDeadline(timeoutMs, (repository) => repository.insert(values))
     if (auditLog.statusCode !== undefined && this.configService.get('audit.consoleLogEnabled')) {
       this.logger.log(`AUDIT_ENTRY: ${JSON.stringify(auditLog)}`)
     }
@@ -165,16 +173,25 @@ export class AuditService implements OnApplicationBootstrap {
   }
 
   @WithInstrumentation('audit.pending_lease')
-  async keepPendingLogAlive(id: string, initialTimeoutMs = AUDIT_WRITE_TIMEOUT_MS): Promise<PendingAuditLease> {
-    const lease = this.leasePendingLog(id, initialTimeoutMs)
+  async keepPendingLogAlive(id: string): Promise<PendingAuditLease> {
+    // The pending row's INSERT carried its first lease, so only the periodic
+    // renewals remain to arm.
+    const lease = this.leasePendingLog(id, AUDIT_WRITE_TIMEOUT_MS, Promise.resolve(), true)
     await lease.ready
     return lease
   }
 
+  /**
+   * Arms the lease of a pending row. `pending` is the write that makes the row
+   * exist. A row leased by its INSERT (`leasedByInsert`) needs no separate
+   * first lease; an asynchronously written row does, because the batcher's
+   * INSERT carries none. `ready` settles once the row exists and is leased.
+   */
   leasePendingLog(
     id: string,
     initialTimeoutMs = AUDIT_WRITE_TIMEOUT_MS,
     pending: Promise<unknown> = Promise.resolve(),
+    leasedByInsert = false,
   ): PendingAuditLease {
     const writer = this.asyncWriter()
     const controller = new AbortController()
@@ -194,13 +211,11 @@ export class AuditService implements OnApplicationBootstrap {
     let stopped = false
     let completion: Promise<void> | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
-    let renewal: Promise<void> | undefined
-    if (writer) {
-      renewal = renew(true)
-    } else {
-      renewal = pending.then(() => renew(true))
-    }
-    const ready = writer ? Promise.all([pending, renewal]).then(() => undefined) : renewal
+    const firstLease = !leasedByInsert || writer ? (writer ? renew(true) : pending.then(() => renew(true))) : undefined
+    let renewal = firstLease
+    const ready = writer
+      ? Promise.all([pending, firstLease ?? Promise.resolve()]).then(() => undefined)
+      : (firstLease ?? pending).then(() => undefined)
     const schedule = () => {
       timer = setTimeout(() => {
         renewal = renew()

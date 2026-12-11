@@ -32,6 +32,7 @@ pub struct VmmSpawnTask;
 
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+    outbound_revision: Option<crate::net::OutboundRevision>,
     options: BoxOptions,
     layout: BoxFilesystemLayout,
     container_image_config: ContainerImageConfig,
@@ -68,6 +69,7 @@ impl VmmSpawnInputs {
 
         Ok(Self {
             outbound_policy: ctx.outbound_policy.clone(),
+            outbound_revision: ctx.outbound_revision.clone(),
             options: ctx.config.options.clone(),
             layout,
             container_image_config,
@@ -141,6 +143,7 @@ async fn build_config(
 )> {
     let VmmSpawnInputs {
         outbound_policy,
+        outbound_revision: _,
         options,
         layout,
         container_image_config,
@@ -311,6 +314,7 @@ async fn build_config(
         console_output: Some(layout.console_output_path()),
         exit_file: layout.exit_file_path(),
         detach: options.detach,
+        checkpoint_restore: None,
     };
 
     Ok((
@@ -526,6 +530,7 @@ async fn spawn_vm(
         inputs.layout.clone(),
     )?;
 
+    controller = controller.with_outbound_revision(inputs.outbound_revision.clone());
     controller.start(config).await
 }
 

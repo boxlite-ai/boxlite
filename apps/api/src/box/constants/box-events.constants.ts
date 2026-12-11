@@ -9,6 +9,7 @@ export const BoxEvents = {
   STATE_UPDATED: 'box.state.updated',
   DESIRED_STATE_UPDATED: 'box.desired-state.updated',
   CREATED: 'box.created',
+  ADMITTED: 'box.admitted',
   STARTED: 'box.started',
   STOPPED: 'box.stopped',
   DESTROYED: 'box.destroyed',

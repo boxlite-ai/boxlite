@@ -11,6 +11,7 @@ import { DomainService } from '../../box/services/domain.service'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { UserDeletedEvent } from '../../user/events/user-deleted.event'
 import { Organization } from '../entities/organization.entity'
+import { ApiKey } from '../../api-key/api-key.entity'
 import { OrganizationInvitation } from '../entities/organization-invitation.entity'
 import { OrganizationRole } from '../entities/organization-role.entity'
 import { OrganizationUser } from '../entities/organization-user.entity'
@@ -36,7 +37,7 @@ describeIfDatabase('organization domain lifecycle (real Postgres)', () => {
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema: schemaName,
-      entities: [Organization, OrganizationInvitation, OrganizationRole, OrganizationUser, Domain],
+      entities: [Organization, OrganizationInvitation, OrganizationRole, OrganizationUser, Domain, ApiKey],
       namingStrategy: new CustomNamingStrategy(),
       synchronize: false,
       extra: { options: `-c search_path=${schemaName},public` },

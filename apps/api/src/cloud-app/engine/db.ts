@@ -629,14 +629,15 @@ export class Store {
 
   // ---- activity ----------------------------------------------------------
 
+  /** Records an Activity row and answers with its id, so a caller can update that row without looking it up. */
   async recordActivity(
     appId: string,
     env: string | null,
     actor: string,
     action: string,
     detail?: unknown,
-  ): Promise<void> {
-    await this.run(
+  ): Promise<number> {
+    const { lastInsertRowid } = await this.run(
       'INSERT INTO activity (app_id, env, actor, action, detail, ts) VALUES (?, ?, ?, ?, ?, ?)',
       appId,
       env,
@@ -645,6 +646,7 @@ export class Store {
       detail === undefined ? null : JSON.stringify(detail),
       now(),
     )
+    return lastInsertRowid
   }
 
   // ---- snapshots ---------------------------------------------------------

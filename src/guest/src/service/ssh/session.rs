@@ -27,13 +27,15 @@ pub(crate) fn parse_internal_args(args: &[String]) -> BoxliteResult<SessionActio
 
 /// Run after libcontainer has applied the tenant's namespaces and credentials,
 /// which is what makes the passwd lookup resolve inside the container.
-pub(crate) fn run_internal(action: SessionAction) -> BoxliteResult<()> {
+/// `before_exec` runs after environment/home setup and login-shell validation,
+/// immediately before replacing the process image with `execve`.
+pub(crate) fn run_internal(action: SessionAction, before_exec: impl FnOnce()) -> BoxliteResult<()> {
     let profile = prepare_environment()?;
     enter_home(&profile)?;
 
     match action {
-        SessionAction::Shell => exec_login_shell(&profile),
-        SessionAction::Exec(command) => exec_command(&profile, &command),
+        SessionAction::Shell => exec_login_shell(&profile, before_exec),
+        SessionAction::Exec(command) => exec_command(&profile, &command, before_exec),
     }
 }
 
@@ -62,7 +64,7 @@ pub(super) fn enter_home(profile: &SessionProfile) -> BoxliteResult<()> {
     Ok(())
 }
 
-fn exec_login_shell(profile: &SessionProfile) -> BoxliteResult<()> {
+fn exec_login_shell(profile: &SessionProfile, before_exec: impl FnOnce()) -> BoxliteResult<()> {
     let shell_name = Path::new(&profile.login_shell)
         .file_name()
         .ok_or_else(|| BoxliteError::Execution("SSH login shell has no basename".into()))?;
@@ -71,6 +73,7 @@ fn exec_login_shell(profile: &SessionProfile) -> BoxliteResult<()> {
     // OpenSSH marks a login shell by prefixing argv[0] with `-`. This is the
     // portable login-shell convention and does not assume a passwd shell
     // implements a particular `-l` option.
+    before_exec();
     let error = Command::new(&profile.login_shell).arg0(login_argv0).exec();
     Err(BoxliteError::Execution(format!(
         "failed to exec SSH login shell {}: {error}",
@@ -78,9 +81,14 @@ fn exec_login_shell(profile: &SessionProfile) -> BoxliteResult<()> {
     )))
 }
 
-fn exec_command(profile: &SessionProfile, command: &str) -> BoxliteResult<()> {
+fn exec_command(
+    profile: &SessionProfile,
+    command: &str,
+    before_exec: impl FnOnce(),
+) -> BoxliteResult<()> {
     // The SSH payload remains one argv value after `-c`; it is never split or
     // interpolated by the guest bridge before the account shell receives it.
+    before_exec();
     let error = Command::new(&profile.login_shell)
         .arg("-c")
         .arg(command)
@@ -125,12 +133,25 @@ mod tests {
             home_dir: "/".into(),
             login_shell: shell.clone(),
         };
+        let mut exec_called = false;
+        let mut shell_called = false;
         for error in [
-            exec_command(&profile, "true").unwrap_err(),
-            exec_login_shell(&profile).unwrap_err(),
+            exec_command(&profile, "true", || exec_called = true).unwrap_err(),
+            exec_login_shell(&profile, || shell_called = true).unwrap_err(),
         ] {
             assert!(error.to_string().contains(&shell));
             assert!(error.to_string().contains("No such file or directory"));
         }
+        assert!(exec_called);
+        assert!(shell_called);
+
+        let no_basename = SessionProfile {
+            name: "app".into(),
+            home_dir: "/".into(),
+            login_shell: "/".into(),
+        };
+        let mut bad_shell_called = false;
+        assert!(exec_login_shell(&no_basename, || bad_shell_called = true).is_err());
+        assert!(!bad_shell_called);
     }
 }

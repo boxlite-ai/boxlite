@@ -13,6 +13,8 @@ import {
   SUBDOMAIN_TOO_SHORT_CODE,
 } from '../errors/domain.error'
 import { DomainService } from './domain.service'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { hasNoEffect } from '../../common/replay-no-effect'
 
 const ORG = '00000000-0000-4000-8000-000000000001'
 const OTHER_ORG = '00000000-0000-4000-8000-000000000002'
@@ -218,6 +220,24 @@ describe('DomainService.bind', () => {
       response: { code: REGION_NOT_SUPPORTED_CODE },
     })
     expect(query.mock.calls.some(([sql]) => sql.startsWith('UPDATE'))).toBe(false)
+  })
+
+  it('refuses to bind a Box that has not cleared commercial admission', async () => {
+    const { service, manager, query } = makeService()
+    const pending = makeBox()
+    pending.creationAdmission = BoxCreationAdmission.PENDING
+    // The generic manager mock mints a fresh box per lookup; pin the re-read
+    // under the lock to the pending row so the guard sees what production sees.
+    manager.findOne.mockImplementation((entity: unknown, lookup: { where: object }) =>
+      Promise.resolve(entity === Box ? Object.assign(pending, lookup.where) : null),
+    )
+
+    const refusal = await service.bind(pending, 3000, 'demo1.app.boxlite.test').catch((error: Error) => error)
+    expect(refusal).toMatchObject({ status: 409 })
+    // Refused before any domain row is touched.
+    expect(query.mock.calls.some(([sql]) => sql.startsWith('UPDATE'))).toBe(false)
+    // The keyed PUT route may retry once the Box is admitted.
+    expect(hasNoEffect(refusal)).toBe(true)
   })
 
   it('updates only an owned full hostname, without inserting or applying claim rules', async () => {
