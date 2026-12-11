@@ -11,6 +11,7 @@ type Stage =
   | 'capacity'
   | 'poll'
   | 'statistics'
+  | 'retire'
   | 'reserve'
   | 'acquire'
   | 'ack'
