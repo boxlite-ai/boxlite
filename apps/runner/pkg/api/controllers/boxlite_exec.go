@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"strings"
@@ -16,6 +17,10 @@ import (
 )
 
 var execManager = boxlite.NewExecManager()
+
+// lookupRunner is how the exec handler reaches the runner. A test swaps it
+// to drive a refusal through the handler without a live instance.
+var lookupRunner = func() (*runner.Runner, error) { return runner.GetInstance(nil) }
 
 var getExecutionBox = func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
 	r, err := runner.GetInstance(nil)
@@ -30,17 +35,21 @@ var runSyncCmd = func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.Exe
 }
 
 var startAsyncExec = func(ctx *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error) {
-	r, err := runner.GetInstance(nil)
+	r, err := lookupRunner()
 	if err != nil {
+		logExecStartRefused(ctx.Request.Context(), boxID, "runner", http.StatusInternalServerError, "internal")
 		return "", http.StatusInternalServerError, err
 	}
 	bx, err := r.Boxlite.GetBox(ctx.Request.Context(), boxID)
 	if err != nil {
+		logExecStartRefused(ctx.Request.Context(), boxID, "box_lookup", http.StatusNotFound, "box_not_found")
 		return "", http.StatusNotFound, fmt.Errorf("box not found: %s", err)
 	}
 	execID, err := execManager.Start(ctx.Request.Context(), bx, boxID, opts)
 	if err != nil {
-		return "", execStartStatus(err), fmt.Errorf("exec failed: %s", err)
+		status, reason := execStartOutcome(err)
+		logExecStartRefused(ctx.Request.Context(), boxID, "start", status, reason)
+		return "", status, fmt.Errorf("exec failed: %s", err)
 	}
 	return execID, http.StatusCreated, nil
 }
@@ -88,7 +97,8 @@ func BoxliteListExecutions(ctx *gin.Context) {
 	}
 	entries, err := bx.Executions().List(ctx.Request.Context())
 	if err != nil {
-		ctx.JSON(execStartStatus(err), gin.H{"error": err.Error()})
+		status, _ := execStartOutcome(err)
+		ctx.JSON(status, gin.H{"error": err.Error()})
 		return
 	}
 	ctx.JSON(http.StatusOK, gin.H{"executions": entries})
@@ -141,6 +151,7 @@ const (
 func BoxliteExec(ctx *gin.Context) {
 	var req ExecRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
+		logExecStartRefused(ctx.Request.Context(), ctx.Param("boxId"), "decode", http.StatusBadRequest, "invalid_request")
 		respondError(ctx, http.StatusBadRequest, fmt.Sprintf("invalid request: %s", err), "InvalidArgumentError", "invalid_argument")
 		return
 	}
@@ -284,9 +295,10 @@ func startOptionsFrom(req ExecRequest) boxlite.StartOptions {
 	return startOpts
 }
 
-// execStartStatus classifies a failed exec start into the HTTP status the
-// caller should see. A stopped / wrong-state box is a 409: the box exists
-// but isn't accepting execs right now, and answering 500 leaks
+// execStartOutcome classifies a failed exec start into the HTTP status the
+// caller should see and the fixed reason word for the refusal log. A stopped /
+// wrong-state box is a 409: the box exists but isn't accepting execs right now,
+// and answering 500 leaks
 //
 //	internal error: HTTP 500 Internal Server Error:
 //	{"error":"exec failed: failed to start execution: boxlite: stopped:
@@ -295,14 +307,28 @@ func startOptionsFrom(req ExecRequest) boxlite.StartOptions {
 // and fires the SDK's 'all 5xx is bug' guard. An unknown user or group is
 // the caller's mistake (400), not a runner fault — answering 500 there would
 // hide the #2116 misclassification. Everything else is a runner fault (500).
-func execStartStatus(err error) int {
-	if sdkboxlite.IsStopped(err) || sdkboxlite.IsInvalidState(err) {
-		return http.StatusConflict
+func execStartOutcome(err error) (int, string) {
+	switch {
+	case sdkboxlite.IsStopped(err):
+		return http.StatusConflict, "stopped"
+	case sdkboxlite.IsInvalidState(err):
+		return http.StatusConflict, "invalid_state"
+	case sdkboxlite.IsInvalidArgument(err):
+		return http.StatusBadRequest, "invalid_argument"
+	default:
+		return http.StatusInternalServerError, "internal"
 	}
-	if sdkboxlite.IsInvalidArgument(err) {
-		return http.StatusBadRequest
-	}
-	return http.StatusInternalServerError
+}
+
+// logExecStartRefused records why POST /exec created no execution. stage is
+// where the handler gave up and reason a fixed word. The line carries no
+// error text at any status: a start failure reports what the guest said,
+// which can quote an environment value or container init output. ctx is the
+// request context, which carries the trace: a gin.Context hides its values
+// from context.Context callers unless ContextWithFallback is on.
+func logExecStartRefused(ctx context.Context, boxId, stage string, status int, reason string) {
+	slog.WarnContext(ctx, "boxlite exec start refused",
+		"boxId", boxId, "stage", stage, "status", status, "reason", reason)
 }
 
 // allowedExecSignals is the whitelist of POSIX signal numbers callers may

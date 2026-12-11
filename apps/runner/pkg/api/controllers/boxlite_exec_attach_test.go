@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,13 +24,19 @@ import (
 
 	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/common"
+	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"go.opentelemetry.io/contrib/bridges/otelslog"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // stubAttachExec is a substitutable attachExec for unit-testing the
@@ -1150,7 +1157,7 @@ func (s *syncBuffer) String() string {
 }
 
 // captureAttachLogs points the default slog logger at a buffer for the
-// duration of the test, at DEBUG so the normal-end lines show up too. Safe
+// duration of the test, at DEBUG so no line is filtered out. Safe
 // because no test in this package calls t.Parallel.
 func captureAttachLogs(t *testing.T) *syncBuffer {
 	t.Helper()
@@ -1399,7 +1406,7 @@ func TestBoxliteExecAttach_SessionEndLog_ExecDone(t *testing.T) {
 	}
 
 	assertLogHas(t, logs, []string{"exec attach session ended", `"execId":"exec-done"`}, []string{
-		`"level":"DEBUG"`, `"boxId":"box"`, `"execId":"exec-done"`, `"reason":"exec_done"`,
+		`"level":"INFO"`, `"boxId":"box"`, `"execId":"exec-done"`, `"reason":"exec_done"`,
 		`"execDone":true`, `"exitFrameSent":true`, `"execAttachSessions":1`,
 		`"stdoutReplayedBytes":0`, `"stdoutSentBytes":20`, `"stdoutDroppedBytes":0`,
 		`"stderrReplayedBytes":0`, `"stderrSentBytes":0`, `"stderrDroppedBytes":0`,
@@ -1473,7 +1480,7 @@ func TestBoxliteExecAttach_SessionEndLog_ClientClose(t *testing.T) {
 	}
 
 	assertLogHas(t, logs, []string{"exec attach session ended", `"execId":"exec-close"`}, []string{
-		`"level":"DEBUG"`, `"execId":"exec-close"`, `"reason":"client_close"`,
+		`"level":"INFO"`, `"execId":"exec-close"`, `"reason":"client_close"`,
 		`"clientCloseCode":1000`, `"execDone":false`, `"exitFrameSent":false`,
 		`"firstError":"read client frame: websocket: close 1000 (normal): reconnecting"`,
 	})
@@ -1574,9 +1581,11 @@ func TestBoxliteExecAttach_SessionEndLog_Panic(t *testing.T) {
 }
 
 // A request that is not a WebSocket upgrade fails after the slot was
-// claimed; it is logged as upgrade_failed and the slot is released.
+// claimed; it is logged as upgrade_failed and the slot is released. The
+// assertion goes through the OTel bridge, because that export is where a
+// reason passed as a named string type turns into "unhandled" text.
 func TestBoxliteExecAttach_SessionEndLog_UpgradeFailed(t *testing.T) {
-	logs := captureAttachLogs(t)
+	rec := captureOTelLogs(t)
 	before := counterValue(t, common.ExecAttachSessions.WithLabelValues("upgrade_failed"))
 
 	stub := newStubAttachExec()
@@ -1595,13 +1604,191 @@ func TestBoxliteExecAttach_SessionEndLog_UpgradeFailed(t *testing.T) {
 		t.Fatalf("expected 400 from the upgrader, got %d", resp.StatusCode)
 	}
 
-	assertLogHas(t, logs, []string{"exec attach upgrade failed", `"execId":"exec-up"`}, []string{
-		`"level":"WARN"`, `"boxId":"box"`, `"execId":"exec-up"`, `"reason":"upgrade_failed"`, `"error":`,
-	}, "secret-query-value")
+	line := rec.waitLine(t, "boxlite exec attach upgrade failed")
+	if line.severity != log.SeverityWarn {
+		t.Errorf("upgrade failure exported at %v, want WARN", line.severity)
+	}
+	for key, want := range map[string]string{"boxId": "box", "execId": "exec-up", "reason": "upgrade_failed"} {
+		if got := line.attrs[key]; got != want {
+			t.Errorf("upgrade failure exported %s %q, want %q", key, got, want)
+		}
+	}
+	if line.attrs["error"] == "" {
+		t.Error("upgrade failure exported no error")
+	}
+	for key, value := range line.attrs {
+		if strings.Contains(value, "secret-query-value") {
+			t.Errorf("upgrade failure exported %s with the request's query string", key)
+		}
+	}
 	if stub.connected.Load() {
 		t.Error("attach slot still held after the failed upgrade")
 	}
 	if counterValue(t, common.ExecAttachSessions.WithLabelValues("upgrade_failed"))-before < 1 {
 		t.Error("upgrade_failed counter did not move")
+	}
+}
+
+// recordingLoggerProvider keeps what the OpenTelemetry slog bridge emits:
+// the message, severity, trace and every attribute, copied at emit time
+// because the bridge reuses its record.
+type recordingLoggerProvider struct {
+	log.LoggerProvider // nil: satisfies only the interface's unexported method
+	mu                 sync.Mutex
+	lines              []exportedLine
+}
+
+type exportedLine struct {
+	message  string
+	severity log.Severity
+	attrs    map[string]string
+	traceID  trace.TraceID
+}
+
+func (p *recordingLoggerProvider) Logger(string, ...log.LoggerOption) log.Logger {
+	return recordingLogger{provider: p}
+}
+
+type recordingLogger struct {
+	log.Logger // nil: satisfies only the interface's unexported method
+	provider   *recordingLoggerProvider
+}
+
+func (recordingLogger) Enabled(context.Context, log.EnabledParameters) bool { return true }
+
+func (l recordingLogger) Emit(ctx context.Context, r log.Record) {
+	// The log store takes the trace from the emit context, as the SDK does.
+	line := exportedLine{
+		message:  r.Body().AsString(),
+		severity: r.Severity(),
+		attrs:    map[string]string{},
+		traceID:  trace.SpanContextFromContext(ctx).TraceID(),
+	}
+	r.WalkAttributes(func(kv log.KeyValue) bool {
+		line.attrs[kv.Key] = attrText(kv.Value)
+		return true
+	})
+	l.provider.mu.Lock()
+	l.provider.lines = append(l.provider.lines, line)
+	l.provider.mu.Unlock()
+}
+
+// line returns what the log store received for the message.
+func (p *recordingLoggerProvider) line(message string) (exportedLine, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, l := range p.lines {
+		if l.message == message {
+			return l, true
+		}
+	}
+	return exportedLine{}, false
+}
+
+// waitLine waits for the message: a handler logs from its server goroutine.
+func (p *recordingLoggerProvider) waitLine(t *testing.T, message string) exportedLine {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if line, ok := p.line(message); ok {
+			return line
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("no %q line reached the log store", message)
+	return exportedLine{}
+}
+
+// captureOTelLogs routes the default slog logger through the real OTel
+// bridge into a recorder, the way the runner's logs reach the log store.
+func captureOTelLogs(t *testing.T) *recordingLoggerProvider {
+	t.Helper()
+	rec := &recordingLoggerProvider{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(otelslog.NewHandler("boxlite-runner", otelslog.WithLoggerProvider(rec))))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return rec
+}
+
+// The OTel bridge exports only unnamed string values. A named string type
+// reaches the log store as "unhandled: (<type>) <value>", which is what
+// every attach reason used to become: the line was there, the reason was not.
+func TestAttachReasonSurvivesOTelExport(t *testing.T) {
+	rec := captureOTelLogs(t)
+
+	logAttachSessionEnd(attachSessionReport{
+		boxId:  "box",
+		execId: "exec-export",
+		reason: attachEndExecDone,
+		outputs: [2]*attachOutput{
+			{stream: &stubStream{}, channel: chanStdout},
+			{stream: &stubStream{}, channel: chanStderr},
+		},
+	})
+	logAttachRefused("box", "exec-export", newStubAttachExec())
+
+	for message, want := range map[string]string{
+		"boxlite exec attach session ended": "exec_done",
+		"boxlite exec attach refused":       "slot_occupied",
+	} {
+		line, ok := rec.line(message)
+		if !ok || line.attrs["reason"] != want {
+			t.Errorf("%s exported reason %q, want %q", message, line.attrs["reason"], want)
+		}
+	}
+}
+
+// attrText renders an exported attribute the way a log store shows it.
+func attrText(v log.Value) string {
+	switch v.Kind() {
+	case log.KindInt64:
+		return strconv.FormatInt(v.AsInt64(), 10)
+	case log.KindFloat64:
+		return strconv.FormatFloat(v.AsFloat64(), 'g', -1, 64)
+	case log.KindBool:
+		return strconv.FormatBool(v.AsBool())
+	}
+	return v.AsString()
+}
+
+// A refusal goes out with the trace of the request that was refused. The
+// handler hands the line the request context itself: a gin.Context hides its
+// values from context.Context callers unless ContextWithFallback is on, and
+// the runner's router does not turn it on.
+func TestBoxliteExecRefusalLogCarriesRequestTrace(t *testing.T) {
+	rec := captureOTelLogs(t)
+	gin.SetMode(gin.TestMode)
+	previous := lookupRunner
+	lookupRunner = func() (*runner.Runner, error) { return &runner.Runner{}, nil }
+	t.Cleanup(func() { lookupRunner = previous })
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample())))
+	t.Cleanup(func() { otel.SetTracerProvider(previousProvider) })
+	previousPropagator := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() { otel.SetTextMapPropagator(previousPropagator) })
+
+	router := gin.New() // ContextWithFallback stays off, as in server.go.
+	router.Use(otelgin.Middleware("boxlite-runner"))
+	router.POST("/v1/boxes/:boxId/exec", BoxliteExec)
+
+	// The proxy calls the runner inside its own span and passes it along.
+	traceID, _ := trace.TraceIDFromHex("0102030405060708090a0b0c0d0e0f10")
+	parent, _ := trace.SpanIDFromHex("0102030405060708")
+	upstream := trace.ContextWithSpanContext(context.Background(),
+		trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: parent, TraceFlags: trace.FlagsSampled}))
+	request := httptest.NewRequest(http.MethodPost, "/v1/boxes/box-1/exec", strings.NewReader("not json"))
+	otel.GetTextMapPropagator().Inject(upstream, propagation.HeaderCarrier(request.Header))
+
+	router.ServeHTTP(httptest.NewRecorder(), request)
+
+	line := rec.waitLine(t, "boxlite exec start refused")
+	for key, want := range map[string]string{"stage": "decode", "status": "400", "reason": "invalid_request"} {
+		if got := line.attrs[key]; got != want {
+			t.Errorf("refusal exported %s %q, want %q", key, got, want)
+		}
+	}
+	if line.traceID != traceID {
+		t.Errorf("refusal exported trace %s, want the request's %s", line.traceID, traceID)
 	}
 }
