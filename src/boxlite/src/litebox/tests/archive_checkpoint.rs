@@ -416,15 +416,15 @@ fn path_traversal_member_rejected_and_cleaned_up() {
 }
 
 #[test]
-fn v8_manifest_rejected_while_max_supported_version_is_7() {
-    assert_eq!(MAX_SUPPORTED_VERSION, MANAGED_MOUNTS_ARCHIVE_VERSION);
-    assert_eq!(MAX_SUPPORTED_VERSION, 7);
+fn v9_manifest_rejected_when_max_supported_version_is_8() {
+    assert_eq!(MAX_SUPPORTED_VERSION, MEMORY_CHECKPOINT_ARCHIVE_VERSION);
+    assert_eq!(MAX_SUPPORTED_VERSION, 8);
 
     let dir = tempdir().unwrap();
     let extract_root = dir.path().join("extract-root");
     std::fs::create_dir_all(&extract_root).unwrap();
 
-    let archive_path = dir.path().join("v8.boxlite");
+    let archive_path = dir.path().join("v9.boxlite");
     let manifest_path = dir.path().join(MANIFEST_FILENAME);
     let container_path = dir.path().join("container.qcow2");
     let vmstate_path = dir.path().join(VMSTATE_FILENAME);
@@ -432,7 +432,7 @@ fn v8_manifest_rejected_while_max_supported_version_is_7() {
     std::fs::write(
         &manifest_path,
         br#"{
-            "version": 8,
+            "version": 9,
             "image": "alpine:latest",
             "guest_disk_checksum": "",
             "container_disk_checksum": "sha256:disk",
@@ -471,8 +471,8 @@ fn v8_manifest_rejected_while_max_supported_version_is_7() {
         }
         Ok(())
     })
-    .expect_err("v8 manifest must be rejected when MAX_SUPPORTED_VERSION is 7");
-    assert!(err.to_string().contains("Unsupported archive version 8"));
+    .expect_err("v9 manifest must be rejected when MAX_SUPPORTED_VERSION is 8");
+    assert!(err.to_string().contains("Unsupported archive version 9"));
     assert_eq!(std::fs::read_dir(&extract_root).unwrap().count(), 0);
 }
 

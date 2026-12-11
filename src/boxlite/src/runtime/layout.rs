@@ -53,10 +53,6 @@ pub mod dirs {
     pub const LOCKS_DIR: &str = "locks";
 
     /// Subdirectory for staged memory checkpoint restore files.
-    #[allow(
-        dead_code,
-        reason = "used by checkpoint staging and restore in subsequent PRs"
-    )]
     pub const CHECKPOINT_DIR: &str = "checkpoint";
 }
 
@@ -551,20 +547,12 @@ impl BoxFilesystemLayout {
     }
 
     /// Per-box checkpoint staging directory: ~/.boxlite/boxes/{box_id}/checkpoint
-    #[allow(
-        dead_code,
-        reason = "used by checkpoint staging and restore in subsequent PRs"
-    )]
     pub fn checkpoint_dir(&self) -> PathBuf {
         Self::checkpoint_dir_for(&self.box_dir)
     }
 
     /// Compute the checkpoint staging directory for a given `box_home` without
     /// constructing a full `BoxFilesystemLayout`.
-    #[allow(
-        dead_code,
-        reason = "used by checkpoint staging and restore in subsequent PRs"
-    )]
     pub fn checkpoint_dir_for(box_home: &Path) -> PathBuf {
         box_home.join(dirs::CHECKPOINT_DIR)
     }

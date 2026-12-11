@@ -131,15 +131,31 @@ REST copy-out currently extracts with overwrite enabled and does not enforce
 A `.boxlite` export is a zstd-compressed tar archive. The first member must be a
 file-content `manifest.json` entry (at most 1 MiB on both export and import) so
 a streaming reader can validate the manifest before creating the extraction
-directory or unpacking any payload. Version 8 archives carry full VM memory and device state checkpoints and require
-`memory_checkpoint` metadata; versions 1–7 omit it. (While `MAX_SUPPORTED_VERSION`
-remains 7, public box import still rejects version 8 archives.)
+directory or unpacking any payload. Version 8 archives carry full VM memory and
+device state checkpoints and require `memory_checkpoint` metadata; versions 1–7
+omit it.
 
 `memory_checkpoint` records `memory_size_bytes`, lowercase `engine` (e.g.
 `"libkrun"`), checkpoint `platform`, `container_id`, `vmstate_checksum`,
 `vmstate_size_bytes`, and `guest_rootfs_checksum`, plus an optional
-`outbound_disabled` flag (defaulting to `false`). The version 8 payload includes
-`vmstate.krun` and `guest-rootfs.ext4` alongside the container disk.
+`outbound_disabled` flag (defaulting to `false`, recording whether outbound
+traffic was blocked without removing the saved network device). Trusted local
+import checks `engine` and `platform` against the target engine and host before
+extracting disk members (fail-closed) and rejects untrusted uploads. The
+version 8 payload includes `vmstate.krun` (VM memory and device state) and
+`guest-rootfs.ext4` (the guest root filesystem) alongside the container disk, and
+requires the manifest's `container_disk_checksum`.
+
+Import validates and installs disks and checkpoint artifacts into an isolated
+`import-staging-*` directory under the runtime `temp_dir` (separate from the
+archive extraction tree) so extra archive members cannot leak into the box home.
+Imported v8 boxes are provisioned in `Configured` state with
+`pending_memory_restore = true` and `checkpoint/{vmstate.krun,guest-rootfs.ext4}`
+staged. On runtime startup recovery, a live shim adopts and clears
+`pending_memory_restore` without deleting staged files; an unstarted
+`Configured` or `Failed` box without a PID file keeps its staged checkpoint; and
+an aborted or exited restore clears `pending_memory_restore` and removes
+`checkpoint/`.
 
 `vmstate_checksum` uses a 64 KiB block-aligned canonical sparse digest
 (`sparse-sha256:<hex>`): it hashes the domain prefix

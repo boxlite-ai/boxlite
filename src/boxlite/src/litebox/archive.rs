@@ -44,14 +44,12 @@ pub(crate) const MANAGED_MOUNTS_ARCHIVE_VERSION: u32 = 7;
 pub(crate) const MEMORY_CHECKPOINT_ARCHIVE_VERSION: u32 = 8;
 
 /// Maximum archive version this build can import.
-pub(crate) const MAX_SUPPORTED_VERSION: u32 = MANAGED_MOUNTS_ARCHIVE_VERSION;
+pub(crate) const MAX_SUPPORTED_VERSION: u32 = MEMORY_CHECKPOINT_ARCHIVE_VERSION;
 
 /// VM state filename inside v8 archives and `box_home/checkpoint/`.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) const VMSTATE_FILENAME: &str = "vmstate.krun";
 
 /// Guest rootfs disk filename inside v8 archives and `box_home/checkpoint/`.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) const GUEST_ROOTFS_FILENAME: &str = "guest-rootfs.ext4";
 
 /// Pick the archive format an exported box needs.
@@ -114,10 +112,10 @@ pub struct MemoryCheckpointMetadata {
 /// v5: `ports` carry publication semantics (automatic host port, bind IP)
 /// v6: fractional `box_options.cpus` requires host CPU bandwidth enforcement
 /// v7: managed/typed mounts require local volume-capable resolution
-/// v8: reserved for full memory checkpoints (not importable yet)
+/// v8: adds `memory_checkpoint` for full VM memory + device state restore
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ArchiveManifest {
-    /// Archive format version.
+    /// Archive format version (1 through 8).
     pub version: u32,
     /// Original box name (optional, may be renamed on import).
     pub box_name: Option<String>,
@@ -162,7 +160,7 @@ pub(crate) fn build_zstd_tar_archive(
 }
 
 /// Build a zstd-compressed tar archive carrying a full memory/device checkpoint (v8).
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
+#[allow(dead_code, reason = "used by checkpoint export PR and tests")]
 pub(crate) fn build_zstd_tar_archive_with_memory(
     output_path: &Path,
     manifest_path: &Path,
@@ -277,10 +275,11 @@ fn parse_archive_manifest(json: &str) -> BoxliteResult<ArchiveManifest> {
         Ok(manifest) => Ok(manifest),
         Err(err) => {
             if let Ok(raw) = serde_json::from_str::<serde_json::Value>(json) {
-                let is_v8 = raw.get("version").and_then(|v| v.as_u64())
-                    == Some(u64::from(MEMORY_CHECKPOINT_ARCHIVE_VERSION));
-                let has_checkpoint = raw.get("memory_checkpoint").is_some_and(|v| !v.is_null());
-                if is_v8 || has_checkpoint {
+                let version = raw.get("version").and_then(|v| v.as_u64());
+                let is_legacy_checkpoint = version
+                    .is_some_and(|v| v < u64::from(MEMORY_CHECKPOINT_ARCHIVE_VERSION))
+                    && raw.get("memory_checkpoint").is_some_and(|v| !v.is_null());
+                if is_legacy_checkpoint {
                     return Err(BoxliteError::Unsupported(
                         "importing full memory checkpoint archives is not supported by this VMM backend"
                             .into(),
@@ -503,14 +502,12 @@ const SPARSE_HASH_BLOCK_SIZE: u64 = 64 * 1024;
 const SPARSE_HASH_DOMAIN_PREFIX: &[u8] = b"boxlite-sparse-sha256-v1\0";
 
 #[inline]
-#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
 fn is_all_zero(slice: &[u8]) -> bool {
     let (chunks, remainder) = slice.as_chunks::<16>();
     chunks.iter().all(|chunk| u128::from_ne_bytes(*chunk) == 0) && remainder.iter().all(|&b| b == 0)
 }
 
 #[cfg(unix)]
-#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
 fn lseek_eintr(
     fd: std::os::unix::io::RawFd,
     offset: libc::off_t,
@@ -527,7 +524,6 @@ fn lseek_eintr(
 }
 
 /// Find the next block-aligned `[block_start, scan_end)` range containing non-hole data at or after `pos`.
-#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
 fn next_sparse_scan_range(file: &std::fs::File, pos: u64, file_len: u64) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -599,7 +595,6 @@ pub(crate) fn sha256_file(path: &Path) -> BoxliteResult<String> {
 ///
 /// Produces identical digests for sparse files with holes and solid zero-filled files
 /// of the same logical length, independent of filesystem hole granularity.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) fn sparse_sha256_file(path: &Path) -> BoxliteResult<String> {
     use std::io::{Read, Seek, SeekFrom};
 
