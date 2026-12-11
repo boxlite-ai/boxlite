@@ -36,9 +36,11 @@ func AuthMiddleware(apiToken string) gin.HandlerFunc {
 			message = "invalid runner token"
 		}
 		if message != "" {
-			const code = "upstream_unavailable"
-			ctx.Header("X-BoxLite-Error-Code", code)
-			_ = ctx.Error(common_errors.NewCustomError(http.StatusBadGateway, message, code))
+			// A refused Runner credential is the platform's own fault, not the caller's. The Runner
+			// answers the refusal it saw (401) and names the cause; the API turns it into the
+			// customer-facing answer, and records it as an internal failure when a job hit it.
+			ctx.Header("X-BoxLite-Error-Code", "upstream_unavailable")
+			_ = ctx.Error(common_errors.NewCustomError(http.StatusUnauthorized, message, "unauthenticated"))
 			ctx.Abort()
 			return
 		}

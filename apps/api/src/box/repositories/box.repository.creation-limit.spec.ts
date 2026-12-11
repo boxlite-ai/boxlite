@@ -102,8 +102,24 @@ describe('BoxRepository creation admission', () => {
     jest.spyOn(boxRepository, 'findOneBy').mockResolvedValue(null)
 
     await expect(
-      boxRepository.update(box().id, { updateData: { organizationId: box().organizationId } }),
+      boxRepository.update(box().id, {
+        updateData: { organizationId: box().organizationId },
+        claimWarmPoolBox: true,
+      }),
     ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
+  })
+
+  it('[R124] reports a warm pool row another organization already holds as unavailable', async () => {
+    const { boxRepository, transaction } = makeRepository()
+    jest.spyOn(boxRepository, 'findOneBy').mockResolvedValue(box())
+
+    await expect(
+      boxRepository.update(box().id, {
+        updateData: { organizationId: 'another-organization' },
+        claimWarmPoolBox: true,
+      }),
+    ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
+    expect(transaction).not.toHaveBeenCalled()
   })
 
   it('[R138] identifies a lost database connection during creation admission', async () => {

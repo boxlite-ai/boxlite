@@ -16,10 +16,8 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-
 from conftest import drain
 from e2e_auth import auth_context, request_json
-
 
 EXEC_COUNT = 3
 

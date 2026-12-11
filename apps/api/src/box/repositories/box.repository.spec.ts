@@ -13,6 +13,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { generateBoxId } from '../utils/box-id.util'
 
 // A chainable UPDATE query-builder stub whose terminal execute() is supplied
 // per-test. update/set/where/andWhere/returning all return the same builder.
@@ -581,6 +582,83 @@ describe('BoxRepository terminal activity', () => {
     await repo.update(box.id, { updateData: { state: BoxState.DESTROYED }, entity: box })
 
     expect(entityManager.upsert).not.toHaveBeenCalled()
+  })
+})
+
+describe('BoxRepository.update warm-pool claim', () => {
+  // Notion 3.5 create rows 10 and 17: a warm-pool claim that finds no row, or one another
+  // organization already holds, is a platform failure (503 upstream_unavailable). Only the
+  // claim is checked; an ordinary write that changes organizationId is not a claim.
+  function claimedBox(organizationId: string) {
+    return Object.assign(new Box('region-1', 'box-name'), {
+      id: generateBoxId(),
+      organizationId,
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    })
+  }
+
+  it('hands an unassigned warm-pool Box to the organization', async () => {
+    const { repo } = makeRepository()
+    const box = claimedBox(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION)
+
+    const updated = await repo.update(box.id, {
+      updateData: { organizationId: 'org-1' },
+      entity: box,
+      claimWarmPoolBox: true,
+    })
+
+    expect(updated.organizationId).toBe('org-1')
+  })
+
+  // Notion 3.5 create row 10: the caller did not look up a wrong ID, so a claim
+  // that rereads no row is a platform race, not a missing Box.
+  it('refuses a claim whose row disappeared before the reread', async () => {
+    const { repo, execute } = makeRepository()
+    jest.spyOn(repo, 'findOneBy').mockResolvedValue(null)
+
+    await expect(
+      repo.update(generateBoxId(), { updateData: { organizationId: 'org-1' }, claimWarmPoolBox: true }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.SERVICE_UNAVAILABLE,
+      response: { code: 'upstream_unavailable' },
+    })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('answers a missing Box for a write that is not a claim', async () => {
+    const { repo, execute } = makeRepository()
+    jest.spyOn(repo, 'findOneBy').mockResolvedValue(null)
+
+    await expect(repo.update(generateBoxId(), { updateData: { state: BoxState.STOPPED } })).rejects.toMatchObject({
+      status: HttpStatus.NOT_FOUND,
+      response: { code: 'not_found' },
+    })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('refuses a claim whose row another organization already holds', async () => {
+    const { repo, execute } = makeRepository()
+    const box = claimedBox('org-1')
+
+    await expect(
+      repo.update(box.id, { updateData: { organizationId: 'org-2' }, entity: box, claimWarmPoolBox: true }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.SERVICE_UNAVAILABLE,
+      response: { code: 'upstream_unavailable' },
+    })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('lets an ordinary write move a Box to another organization', async () => {
+    const { repo } = makeRepository()
+    const box = claimedBox('org-1')
+
+    const updated = await repo.update(box.id, { updateData: { organizationId: 'org-2' }, entity: box })
+
+    expect(updated.organizationId).toBe('org-2')
   })
 })
 

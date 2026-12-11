@@ -1,17 +1,23 @@
 """POL-1221: live network replacement, persistence and rejected updates over REST."""
 import asyncio
-from ipaddress import IPv4Address
 import json
 import os
+from ipaddress import IPv4Address
 from urllib.parse import urlencode, urlsplit
 
-import boxlite
 import pytest
-
 from conftest import drain, with_bounded_lifetime
 from network_fixtures import state
 from preview import api
-from test_network_egress import REACHABLE_HOST, REACHABLE_URL, UNLISTED_HOST, UNLISTED_URL, _reaches
+from test_network_egress import (
+    REACHABLE_HOST,
+    REACHABLE_URL,
+    UNLISTED_HOST,
+    UNLISTED_URL,
+    _reaches,
+)
+
+import boxlite
 
 
 async def _process_identity(box):

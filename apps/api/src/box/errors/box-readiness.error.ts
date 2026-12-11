@@ -5,6 +5,7 @@
 
 import { HttpException, HttpStatus } from '@nestjs/common'
 import { isExplainedPullFailure } from '../../image/utils/pull-failure.util'
+import { JobStatus } from '../enums/job-status.enum'
 
 // The answer each recorded cause of a Box failure gets.
 const STATUS_OF: Record<string, HttpStatus> = {
@@ -12,6 +13,7 @@ const STATUS_OF: Record<string, HttpStatus> = {
   image_pull_failed: HttpStatus.UNPROCESSABLE_ENTITY,
   invalid_argument: HttpStatus.BAD_REQUEST,
   invalid_state: HttpStatus.CONFLICT,
+  not_found: HttpStatus.NOT_FOUND,
   resource_exhausted: HttpStatus.TOO_MANY_REQUESTS,
 }
 
@@ -35,10 +37,11 @@ function unrecordedCodeOf(failure: BoxFailure): string {
 /**
  * A request for a Box that failed. The cause recorded with the failure decides
  * the answer: a Box that ran out of its disk is a 429, one whose platform job
- * died is a 503, and one nothing classifies is an internal error.
+ * died is a 503, and one nothing classifies is an internal error. A deletion
+ * that did not finish also names the status of its job.
  */
 export class BoxReadinessError extends HttpException {
-  constructor(failure: BoxFailure, boxId?: string, message = 'Box state transition failed') {
+  constructor(failure: BoxFailure, boxId?: string, message = 'Box state transition failed', jobStatus?: JobStatus) {
     const recorded = failure.failureCode
     const code = recorded && Object.hasOwn(STATUS_OF, recorded) ? recorded : unrecordedCodeOf(failure)
     super(
@@ -46,6 +49,7 @@ export class BoxReadinessError extends HttpException {
         message: `${message}: ${failure.errorReason || 'Unknown error'}`,
         code,
         boxId,
+        ...(jobStatus ? { jobStatus } : {}),
         recoverable: failure.recoverable === true,
       },
       STATUS_OF[code] ?? HttpStatus.INTERNAL_SERVER_ERROR,

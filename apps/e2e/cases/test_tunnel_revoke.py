@@ -1,11 +1,11 @@
 """POL-1221: revoke prepared endpoints without accidentally preparing them again."""
 import asyncio
 
-import boxlite
 import pytest
-
 from network_fixtures import PORT, eventually_status, prepare, ready, service_box, state
 from preview import access, api, open_stream, require
+
+import boxlite
 
 
 @pytest.mark.parametrize("public", [True, False])

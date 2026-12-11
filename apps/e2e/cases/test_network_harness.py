@@ -1,18 +1,17 @@
 """POL-1221: test the E2E assertions themselves without a cloud credential."""
-from types import SimpleNamespace
 import importlib
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-
 import test_sdk_tunnel
-from test_network_egress import _reaches
 from network_fixtures import eventually_status
+from test_network_egress import _reaches
 
 
 @pytest.fixture(autouse=True)

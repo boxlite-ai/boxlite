@@ -566,6 +566,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     }
     expect(limits.resolveMaxCreatedBoxes.mock.calls).toEqual([[organizationId], [organizationId], [organizationId]])
     expect(waiter.waitForStarted).toHaveBeenCalledWith('target-id', organizationId, 30, expect.any(Function), {
+      admitted: true,
       id: 'target-id',
       state: undefined,
       errorReason: undefined,

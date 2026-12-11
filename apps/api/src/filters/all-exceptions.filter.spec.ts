@@ -192,6 +192,11 @@ describe('AllExceptionsFilter', () => {
       'database_error',
     ],
     [
+      '[R176] a connection the Postgres pool failed to make',
+      Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED', dependency: 'postgres' }),
+      'database_error',
+    ],
+    [
       '[R017] a cache that exhausted its retries per request',
       Object.assign(new Error('Reached the max retries per request limit'), { name: 'MaxRetriesPerRequestError' }),
       'upstream_unavailable',

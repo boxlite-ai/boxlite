@@ -32,7 +32,7 @@ import { AuthContextType, isAuthContext } from '../../common/interfaces/auth-con
 import { CustomHeaders } from '../../common/constants/header.constants'
 import { AUDIT_WRITE_TIMEOUT_MS, remainingAuditTime } from '../audit-write-deadline'
 import { startTimedOperation } from '../../common/decorators/otel.decorator'
-import { isPostgresOutage } from '../../exceptions/dependency-outage.exception'
+import { DependencyOutageError, isPostgresOutage } from '../../exceptions/dependency-outage.exception'
 
 type RequestWithUser = Request & {
   user?: AuthContextType
@@ -179,7 +179,7 @@ export class AuditInterceptor implements NestInterceptor {
       if (createLogError instanceof ServiceUnavailableException || isPostgresOutage(createLogError)) {
         const message =
           createLogError instanceof ServiceUnavailableException ? createLogError.message : 'Audit database unavailable'
-        observer.error(new ServiceUnavailableException({ message, code: 'database_error' }, { cause: createLogError }))
+        observer.error(new DependencyOutageError('database_error', message))
       } else {
         observer.error(new InternalServerErrorException({ message: 'Internal Server Error', code: 'internal' }))
       }

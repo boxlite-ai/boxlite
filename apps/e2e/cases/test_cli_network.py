@@ -5,8 +5,6 @@ import os
 import signal
 
 import pytest
-
-from test_cli_entry import cli
 from network_fixtures import PORT, eventually_status, ready, service_box
 from preview import Wire, access, require
 from test_network_egress import REACHABLE_HOST, REACHABLE_URL, UNLISTED_URL, _reaches

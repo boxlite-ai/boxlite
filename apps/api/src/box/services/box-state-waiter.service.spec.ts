@@ -10,6 +10,7 @@ import { BoxProgressPhase } from '../enums/box-progress-phase.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
+import { BoxService } from './box.service'
 import { BoxStateWaiterService } from './box-state-waiter.service'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { NotificationService } from '../../notification/services/notification.service'
@@ -23,6 +24,11 @@ function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => P
   const boxService = {
     findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: initialState }),
     toBoxDto: jest.fn(toBoxDto ?? (async (box: any) => box)),
+    // The real refusal for a failed Box; the job of a failed deletion reads FAILED.
+    readinessError: (box: any, message?: string) =>
+      Object.assign(Object.create(BoxService.prototype), {
+        jobRepository: { findOne: async () => ({ status: 'FAILED' }) },
+      }).readinessError(box, message),
   } as any
   return { waiter: new BoxStateWaiterService(boxService, redis), subscriber, boxService }
 }
@@ -153,15 +159,21 @@ describe('BoxStateWaiterService', () => {
   it.each([
     { row: '[R001] start', failureCode: 'engine_unavailable', status: 503, code: 'engine_unavailable' },
     { row: '[R020] auto-resume', failureCode: 'engine_unavailable', status: 503, code: 'engine_unavailable' },
-    { row: '[R055] failed deletion', failureCode: 'engine_unavailable', status: 503, code: 'engine_unavailable' },
+    {
+      row: '[R055] failed deletion',
+      failureCode: 'engine_unavailable',
+      status: 503,
+      code: 'engine_unavailable',
+      jobStatus: 'FAILED',
+    },
     { row: '[R056] exec auto-resume', failureCode: null, status: 500, code: 'internal' },
     { row: '[R123] create', failureCode: 'engine_unavailable', status: 503, code: 'engine_unavailable' },
     { row: '[R125] image pull', failureCode: 'image_pull_failed', status: 422, code: 'image_pull_failed' },
-  ])('answers a Box failure event during $row by cause', async ({ row, failureCode, status, code }) => {
+  ])('answers a Box failure event during $row by cause', async ({ row, failureCode, status, code, jobStatus }) => {
     const { waiter, subscriber } = makeWaiter()
     const pending = expect(waiter.waitForStarted('box-1', 'org-1', 1)).rejects.toMatchObject({
       status,
-      response: { code, boxId: 'box-1' },
+      response: { code, boxId: 'box-1', ...(jobStatus && { jobStatus }) },
     })
     await nextTurn()
 
@@ -207,9 +219,9 @@ describe('BoxStateWaiterService', () => {
   it('[R014] reports an accepted start whose Box row disappeared', async () => {
     const { waiter, boxService } = makeWaiter()
     boxService.findOneByIdOrName.mockRejectedValue(new NotFoundException())
-    const acceptedStart = { id: 'box-1', state: BoxState.STARTING, acceptedStart: true } as const
+    const admitted = { id: 'box-1', state: BoxState.STARTING, admitted: true } as const
 
-    await expect(waiter.waitForStarted('box-1', 'org-1', 1, undefined, acceptedStart)).rejects.toMatchObject({
+    await expect(waiter.waitForStarted('box-1', 'org-1', 1, undefined, admitted)).rejects.toMatchObject({
       status: 500,
       response: { code: 'internal', boxId: 'box-1' },
     })

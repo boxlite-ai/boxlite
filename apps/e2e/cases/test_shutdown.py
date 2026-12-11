@@ -12,10 +12,10 @@ what shutdown means at the REST layer:
 """
 from __future__ import annotations
 
-import boxlite
 import pytest
-
 from e2e_auth import auth_context
+
+import boxlite
 
 
 def _build_runtime():

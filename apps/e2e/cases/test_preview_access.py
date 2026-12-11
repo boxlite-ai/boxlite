@@ -3,12 +3,12 @@ import json
 import os
 from urllib.parse import urlsplit, urlunsplit
 
-import boxlite
 import pytest
-
 from e2e_auth import discover_path_prefix, load_profile
 from network_fixtures import PORT, eventually_status, prepare, ready, service_box
 from preview import access, api, require
+
+import boxlite
 
 TRANSPORTS = ("http", "ws", "connect")
 

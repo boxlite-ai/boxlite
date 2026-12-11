@@ -11,6 +11,9 @@ import { AppService } from './app.service'
 import { DatabaseTelemetry } from './common/utils/database-telemetry'
 import { UserModule } from './user/user.module'
 import { TypeOrmModule } from '@nestjs/typeorm'
+import { DataSource } from 'typeorm'
+import type { PostgresDriver } from 'typeorm/driver/postgres/PostgresDriver'
+import { namePostgresInPoolFailures } from './exceptions/dependency-outage.exception'
 import { BoxModule } from './box/box.module'
 import { RegistryModule } from './registry/registry.module'
 import { AuthModule } from './auth/auth.module'
@@ -110,6 +113,21 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
           },
           entitySkipConstructor: true,
         }
+      },
+      // A connection the pool fails to make is a bare socket error, which does not say which
+      // dependency was down; naming Postgres on it lets every caller answer `database_error`.
+      // The pools exist only once Nest has initialized the data source, which it skips when
+      // connections are.
+      dataSourceFactory: async (options) => {
+        const dataSource = new DataSource(options!)
+        const initialize = dataSource.initialize.bind(dataSource)
+        dataSource.initialize = async () => {
+          const started = await initialize()
+          const { master, slaves } = started.driver as PostgresDriver
+          for (const pool of [master, ...slaves]) namePostgresInPoolFailures(pool)
+          return started
+        }
+        return dataSource
       },
     }),
     BodyParserErrorModule,

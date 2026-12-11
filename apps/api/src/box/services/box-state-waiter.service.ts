@@ -29,7 +29,9 @@ import { BoxService } from './box.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context } from '@opentelemetry/api'
 
-type InitialWaitBox = BoxFailure & Pick<BoxDto, 'id' | 'state'> & { acceptedStart?: true }
+// `admitted` marks a wait that follows an identity this request admitted. From then on a missing
+// row is the platform losing the Box, not the caller naming one that never existed.
+type InitialWaitBox = BoxFailure & Pick<BoxDto, 'id' | 'state'> & { admitted?: true }
 type WaitBox = InitialWaitBox & Pick<BoxDto, 'desiredState'>
 
 @Injectable()
@@ -99,12 +101,12 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   ): Promise<BoxDto> {
     const readBox = async () => {
       try {
-        return initialBox?.acceptedStart
+        return initialBox?.admitted
           ? await this.boxService.findOneByIdOrName(boxId, organizationId, true)
           : await this.boxService.findOneByIdOrName(boxId, organizationId)
       } catch (error) {
         if (!(error instanceof NotFoundException)) throw error
-        if (initialBox?.acceptedStart) {
+        if (initialBox?.admitted) {
           throw new InternalServerErrorException({
             message: `Box ${boxId} disappeared after its start was accepted`,
             code: 'internal',
@@ -121,7 +123,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       (initialBox.state === BoxState.ERROR && !initialBox.failureCode)
         ? await readBox()
         : initialBox
-    this.assertWaitable(current, targetState)
+    await this.assertWaitable(current, targetState)
     if (current.state === targetState) {
       onReached?.()
       return this.toBoxDto(current as Box)
@@ -158,8 +160,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       }
       const handleStateUpdated = (event: BoxStateUpdatedEvent) => {
         try {
-          this.assertWaitable(event.box, targetState)
-          if (event.box.state === targetState) void finish(event.box)
+          const refused = this.assertWaitable(event.box, targetState)
+          if (refused) void refused.catch(fail)
+          else if (event.box.state === targetState) void finish(event.box)
         } catch (error) {
           fail(error)
         }
@@ -172,8 +175,8 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // Re-read after subscribing so an event between the first read and
       // registration cannot leave this waiter sleeping until timeout.
       readBox()
-        .then((box) => {
-          this.assertWaitable(box, targetState)
+        .then(async (box) => {
+          await this.assertWaitable(box, targetState)
           if (box.state === targetState) return finish(box)
         })
         .catch(fail)
@@ -184,7 +187,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
             if (finished) return
             const box = await readBox()
             if (finished) return
-            this.assertWaitable(box, targetState)
+            await this.assertWaitable(box, targetState)
             if (box.state === targetState) return finish(box)
             fail(await this.timedOut(box, targetState))
           })
@@ -213,7 +216,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     return new RequestTimeoutException({ message, code: 'timeout', boxId })
   }
 
-  private assertWaitable(box: WaitBox, targetState: BoxState): void {
+  private assertWaitable(box: WaitBox, targetState: BoxState): Promise<void> | undefined {
     const boxId = box.id
     const deleting = box.desiredState === BoxDesiredState.DESTROYED
     if (
@@ -224,7 +227,8 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     }
     const platformFailure = box.failureCode === 'engine_unavailable' || box.failureCode === 'internal'
     if (box.state === BoxState.ERROR || (box.state === BoxState.ARCHIVED && platformFailure)) {
-      throw new BoxReadinessError(box, boxId)
+      if (!deleting) throw new BoxReadinessError(box, boxId)
+      return this.boxService.readinessError(box).then((error) => Promise.reject(error))
     }
     if (
       deleting ||

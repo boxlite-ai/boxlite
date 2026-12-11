@@ -14,11 +14,10 @@ from __future__ import annotations
 
 import asyncio
 
-import boxlite
 import pytest
-
 from conftest import drain, wait_for_box_state, wait_until_unlisted
 
+import boxlite
 
 # ── stop / start preserves data ────────────────────────────────────
 

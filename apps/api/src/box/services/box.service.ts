@@ -26,6 +26,7 @@ import {
   MoreThan,
   In,
   JsonContains,
+  IsNull,
   FindOptionsWhere,
   ILike,
   EntityManager,
@@ -52,7 +53,7 @@ import {
 import { GetRunnerParams, RunnerService } from './runner.service'
 import { BoxExitCodeService } from './box-exit-code.service'
 import { BoxError } from '../../exceptions/box-error.exception'
-import { BoxReadinessError } from '../errors/box-readiness.error'
+import { BoxReadinessError, type BoxFailure } from '../errors/box-readiness.error'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -331,16 +332,32 @@ export class BoxService {
   }
 
   /** A Box stays while the deletion it waits for is retried: one that failed, or one that cancelled a checkpoint. */
-  private deletionPending(box: Box): boolean {
+  private deletionPending(box: Partial<Pick<Box, 'state' | 'desiredState'>>): boolean {
     return box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED
   }
 
-  private assertDeletionNotFailed(box: Box): void {
+  /**
+   * The refusal for a Box that failed. A deletion that did not finish also names the status of the
+   * Box's latest job, which tells whether a retry is still due.
+   */
+  async readinessError(
+    box: BoxFailure & Pick<Box, 'id'> & Partial<Pick<Box, 'state' | 'desiredState'>>,
+    message?: string,
+  ): Promise<BoxReadinessError> {
+    if (!this.deletionPending(box)) return new BoxReadinessError(box, box.id, message)
+    const job = await this.jobRepository.findOne({
+      where: { resourceType: ResourceType.BOX, resourceId: box.id },
+      order: { createdAt: 'DESC' },
+    })
+    return new BoxReadinessError(box, box.id, message ?? 'Box deletion failed', job?.status)
+  }
+
+  private async assertDeletionNotFailed(box: Box): Promise<void> {
     if (!this.deletionPending(box)) return
     if (box.errorReason === CHECKPOINT_CANCELLED_FOR_DELETION) {
       throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
     }
-    throw new BoxReadinessError(box, box.id, 'Box deletion failed')
+    throw await this.readinessError(box)
   }
 
   private assertLifecycleStatesValid(box: Box): void {
@@ -733,11 +750,13 @@ export class BoxService {
           updateData: { ...updateData, name: createBoxDto.name },
           entity: warmPoolBox,
           maxCreatedBoxes,
+          claimWarmPoolBox: true,
         })
       : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
           this.boxRepository.update(warmPoolBox.id, {
             updateData: { ...updateData, name },
             maxCreatedBoxes,
+            claimWarmPoolBox: true,
           }),
         )
 
@@ -1099,7 +1118,7 @@ export class BoxService {
     if (!box) {
       throw new NotFoundException({ message: `Box with ID or name ${boxIdOrName} not found`, code: 'not_found' })
     }
-    if (!returnDestroyed) this.assertDeletionNotFailed(box)
+    if (!returnDestroyed) await this.assertDeletionNotFailed(box)
 
     return box
   }
@@ -1115,7 +1134,7 @@ export class BoxService {
     if (!box) {
       throw new NotFoundException({ message: `Box with ID ${boxId} not found`, code: 'not_found' })
     }
-    if (!returnDestroyed) this.assertDeletionNotFailed(box)
+    if (!returnDestroyed) await this.assertDeletionNotFailed(box)
 
     return box
   }
@@ -1213,7 +1232,7 @@ export class BoxService {
     if (!organizationId || box.organizationId !== organizationId || box.state === BoxState.DESTROYED) {
       throw new NotFoundException({ message: `Box with ID ${id} not found`, code: 'not_found' })
     }
-    this.assertDeletionNotFailed(box)
+    await this.assertDeletionNotFailed(box)
     return box
   }
 
@@ -1231,7 +1250,7 @@ export class BoxService {
     if (box.state === BoxState.DESTROYED) {
       throw new NotFoundException({ message: `Box with ID ${selected.id} not found`, code: 'not_found' })
     }
-    this.assertDeletionNotFailed(box)
+    await this.assertDeletionNotFailed(box)
 
     const waitingFilestoreRestart =
       box.state === BoxState.STOPPED &&
@@ -1280,6 +1299,15 @@ export class BoxService {
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
+      // A change in progress has a job working on it. One that was accepted and has no unfinished
+      // job was lost by the platform: nothing else will move the Box, and a new request cannot proceed.
+      if (!(await this.hasUnfinishedJob(box.id))) {
+        throw new ServiceUnavailableException({
+          message: 'The pending change of the Box was lost',
+          code: 'engine_unavailable',
+          boxId: box.id,
+        })
+      }
       throw new ConflictException({ message: 'State change in progress', code: 'invalid_state' })
     }
 
@@ -1311,6 +1339,12 @@ export class BoxService {
     this.eventEmitter.emit(BoxEvents.STARTED, new BoxStartedEvent(updatedBox))
 
     return updatedBox
+  }
+
+  private hasUnfinishedJob(boxId: string): Promise<boolean> {
+    return this.jobRepository.exists({
+      where: { resourceType: ResourceType.BOX, resourceId: boxId, completedAt: IsNull() },
+    })
   }
 
   /**

@@ -175,6 +175,12 @@ export class TypedConfigService {
       password: this.get('redis.password'),
       tls: this.get('redis.tls'),
       lazyConnect: this.get('skipConnections'),
+      // A command queued while Redis is unreachable fails only after
+      // `maxRetriesPerRequest` reconnect attempts. Two attempts a fraction of a
+      // second apart bound one command's wait at a third of a second, so a request
+      // that consults Redis several times still answers its 503 in time.
+      maxRetriesPerRequest: 1,
+      retryStrategy: (times: number) => Math.min(times * 50, 200),
       ...overrides,
     }
   }

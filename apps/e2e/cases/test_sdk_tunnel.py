@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-from pathlib import Path
 import shlex
+from pathlib import Path
 
-import boxlite
 import pytest
-
 from conftest import TUNNEL_READ_TO_EOF_XFAIL, drain
 from http_frames import HalfCloseResponseLost, UnexpectedTunnelEOF, response_size
+
+import boxlite
 
 SERVICES = ((18080, b"python-sdk-tunnel-e2e-a"), (18082, b"python-sdk-tunnel-e2e-b"))
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "service_in_box_server.py"

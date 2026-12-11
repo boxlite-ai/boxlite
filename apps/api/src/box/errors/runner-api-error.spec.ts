@@ -42,6 +42,15 @@ describe('RunnerApiError', () => {
     expect(error.statusCode).toBe(404)
   })
 
+  // Notion 3.8 shared row 4: a Runner credential mismatch is the platform's own
+  // misconfiguration. A job that hit it records an internal failure, so the next
+  // request for the Box is answered 500 internal rather than a transient 503.
+  it('records a refused Runner credential as an internal failure', () => {
+    const error = new RunnerApiError('unauthorized: invalid runner token', 401, 'unauthenticated')
+
+    expect(error.failureCode).toBe('internal')
+  })
+
   it('embeds a sanitized non-JSON runner response excerpt', () => {
     const message = sanitizedNonJsonRunnerMessage(`
       <html>

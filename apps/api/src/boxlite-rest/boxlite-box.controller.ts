@@ -183,11 +183,15 @@ export class BoxliteBoxController {
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
       if (box.state !== BoxState.STARTED) {
-        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
+        // The wait follows the identity this request admitted. The cause of a failure it may meet
+        // is on the entity, and the wait returns only a DTO.
+        const admitted = {
           id: box.id,
           state: box.state,
           errorReason: box.errorReason,
-        })
+          admitted: true as const,
+        }
+        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], admitted)
       }
       return boxToBoxResponse(box)
     } catch (error) {
@@ -260,7 +264,15 @@ export class BoxliteBoxController {
           authContext.organizationId,
           30,
           request?.[ON_BOX_STARTED],
-          box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+          box.state === BoxState.STARTED
+            ? undefined
+            : {
+                id: box.id,
+                state: box.state,
+                errorReason: box.errorReason,
+                failureCode: box.failureCode,
+                admitted: true,
+              },
         ),
       )
     } catch (error) {
@@ -406,7 +418,7 @@ export class BoxliteBoxController {
           state: box.state,
           errorReason: box.errorReason,
           failureCode: box.failureCode,
-          acceptedStart: true,
+          admitted: true,
         },
       )
       return boxToBoxResponse(dto)
@@ -426,7 +438,7 @@ export class BoxliteBoxController {
           state: box.state,
           errorReason: box.errorReason,
           failureCode: box.failureCode,
-          acceptedStart: true,
+          admitted: true,
         },
       )
     }

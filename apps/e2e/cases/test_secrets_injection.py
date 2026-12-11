@@ -25,10 +25,10 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-import boxlite
 import pytest
-
 from conftest import drain
+
+import boxlite
 
 SECRET_NAME = "e2e_probe"
 PLACEHOLDER = f"<BOXLITE_SECRET:{SECRET_NAME}>"

@@ -15,9 +15,9 @@ import { BoxState } from '../box/enums/box-state.enum'
 import {
   DependencyOutageError,
   isPostgresOutage,
-  isRedisOutage,
   isUnreachable,
   reportedBy,
+  reportedOutage,
 } from '../exceptions/dependency-outage.exception'
 import { errorCodeForStatus, runnerTransportError } from './runner-response-error'
 import { ApiKeyStrategy, type ApiKeyUserCache } from '../auth/api-key.strategy'
@@ -94,10 +94,9 @@ function attachRefusal(error: unknown): AttachRefusal {
 
 function attachAuthRefusal(error: unknown): AttachRefusal | null {
   if (error instanceof UnauthorizedException || error instanceof NotFoundException) return null
-  if (isPostgresOutage(error) || isRedisOutage(error, 'unknown')) {
-    return attachRefusal(
-      new DependencyOutageError('upstream_unavailable', 'Attach authentication is temporarily unavailable'),
-    )
+  const outage = reportedOutage(error)
+  if (outage) {
+    return attachRefusal(new DependencyOutageError(outage, 'Attach authentication is temporarily unavailable'))
   }
   return attachRefusal(error)
 }
@@ -236,7 +235,10 @@ export class BoxliteWsProxyService {
             }
             proxyReq.once('response', onResponse)
             proxyReq.once('upgrade', onUpgrade)
-            proxyReq.once('response', (response: IncomingMessage) => {
+            // A non-upgrade answer gets the error contract, written here before httpxy's own
+            // `response` listener runs. Ending the socket makes that listener's writable guard skip
+            // its verbatim forward.
+            proxyReq.prependOnceListener('response', (response: IncomingMessage) => {
               const upstreamStatus = response.statusCode ?? 502
               const status = upstreamStatus < 400 || upstreamStatus === 401 ? 502 : upstreamStatus
               const header = response.headers['x-boxlite-error-code']
@@ -244,8 +246,6 @@ export class BoxliteWsProxyService {
                 status === upstreamStatus && typeof header === 'string' && /^[a-z][a-z0-9_]*$/.test(header)
                   ? header
                   : errorCodeForStatus(status)
-              // httpxy would forward this response verbatim. The public socket gets the error contract instead.
-              Object.assign(response, { upgrade: true })
               response.resume()
               respondAndClose(socket, status === 500 && code === 'upstream_unavailable' ? 503 : status, {
                 message: STATUS_CODES[status] ?? 'Runner refused WebSocket upgrade',
@@ -527,10 +527,10 @@ export class BoxliteWsProxyService {
     } catch (err) {
       lookup.finish('error', err)
       root.finish('error', err)
-      const classified =
-        !(err instanceof HttpException) && (isPostgresOutage(err) || isRedisOutage(err, 'unknown'))
-          ? new DependencyOutageError('upstream_unavailable', 'An attach dependency is temporarily unavailable')
-          : err
+      const outage = !(err instanceof HttpException) ? reportedOutage(err) : undefined
+      const classified = outage
+        ? new DependencyOutageError(outage, 'An attach dependency is temporarily unavailable')
+        : err
       const { error, status, retryAfter } = attachRefusal(classified)
       if (err instanceof InsufficientBalanceError) {
         respondAndClose(socket, status, {
@@ -611,8 +611,9 @@ export class BoxliteWsProxyService {
       })
       const userId = verified && jwtUserId(verified)
       if (!userId) return null
-      if (!isUUID(urlTenant))
+      if (!isUUID(urlTenant)) {
         return { status: 400, error: { message: 'Tenant must be a UUID', code: 'invalid_argument' } }
+      }
 
       const user = await this.findUser(userId)
       if (!user) return null

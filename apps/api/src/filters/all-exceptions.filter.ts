@@ -17,14 +17,8 @@ import {
   UnauthorizedException,
   InternalServerErrorException,
 } from '@nestjs/common'
-import { TypeORMError } from 'typeorm'
 import { FailedAuthTrackerService } from '../auth/failed-auth-tracker.service'
-import {
-  DependencyOutageError,
-  isPostgresOutage,
-  isRedisOutage,
-  isUnreachable,
-} from '../exceptions/dependency-outage.exception'
+import { DependencyOutageError, reportedOutage } from '../exceptions/dependency-outage.exception'
 import { FailedAuthRateLimitError } from '../exceptions/failed-auth-rate-limit.exception'
 
 const ADMIN_ERRORS: Record<number, [string, string]> = {
@@ -37,15 +31,6 @@ const ADMIN_ERRORS: Record<number, [string, string]> = {
   429: ['ResourceExhaustedError', 'resource_exhausted'],
   502: ['UpstreamUnavailableError', 'upstream_unavailable'],
   503: ['UpstreamUnavailableError', 'upstream_unavailable'],
-}
-
-/**
- * A known Postgres driver error identifies the database. A bare socket error
- * can come from any upstream dependency.
- */
-function reportedOutage(error: unknown): 'database_error' | 'upstream_unavailable' | undefined {
-  if (error instanceof TypeORMError) return isPostgresOutage(error) ? 'database_error' : undefined
-  return isRedisOutage(error, 'unknown') || isUnreachable(error) ? 'upstream_unavailable' : undefined
 }
 
 @Catch()
@@ -66,6 +51,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     let code: string | undefined
     let boxId: string | undefined
     let recoverable: boolean | undefined
+    let jobStatus: string | undefined
     // Image progress is forwarded rather than
     // flattened because it is the same shape a successful box response
     // publishes, and a caller that parses one should not need a second parser.
@@ -123,6 +109,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
         boxId = typeof responseBoxId === 'string' && responseBoxId.length > 0 ? responseBoxId : undefined
         const responseRecoverable = (exceptionResponse as Record<string, unknown>).recoverable
         recoverable = typeof responseRecoverable === 'boolean' ? responseRecoverable : undefined
+        const responseJobStatus = (exceptionResponse as Record<string, unknown>).jobStatus
+        jobStatus = typeof responseJobStatus === 'string' ? responseJobStatus : undefined
         const responseProgress = (exceptionResponse as Record<string, unknown>).progress
         progress =
           typeof responseProgress === 'object' && responseProgress !== null && !Array.isArray(responseProgress)
@@ -154,6 +142,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       ...(boxId ? { boxId } : {}),
       ...(progress ? { progress } : {}),
       ...(recoverable !== undefined ? { recoverable } : {}),
+      ...(jobStatus ? { jobStatus } : {}),
     })
   }
 }

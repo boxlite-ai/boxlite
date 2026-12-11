@@ -654,7 +654,6 @@ describe('BoxliteWsProxyService', () => {
       await expectUpgradeRefusal(h, status, code)
       expect(proxyHandlerOf().upgrade).not.toHaveBeenCalled()
     })
-
     it.each([true, false])('[R086] forwards the failed Box recoverable flag %s on the wire', async (recoverable) => {
       const h = buildAuthHarness()
       admitWriteKey(h)
@@ -766,6 +765,16 @@ describe('BoxliteWsProxyService', () => {
         `/api/v1/${jwtTenant}/boxes/public-box/executions/exec-1/attach`,
       )
       await expectUpgradeRefusal(h, 503, 'upstream_unavailable', req)
+      expect(h.organizationService.findOne).not.toHaveBeenCalled()
+    })
+
+    it('[R095] names the database when a credential lookup cannot reach it', async () => {
+      const h = buildAuthHarness()
+      const refused = Promise.reject(
+        Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED', dependency: 'postgres' }),
+      )
+      h.apiKeyService.getApiKeyByValue.mockImplementation(() => refused)
+      await expectUpgradeRefusal(h, 503, 'database_error')
       expect(h.organizationService.findOne).not.toHaveBeenCalled()
     })
 

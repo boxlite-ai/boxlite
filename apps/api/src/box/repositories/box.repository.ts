@@ -312,20 +312,22 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * @param id - The ID of the box to update.
    * @param params.updateData - The partial data to update.
    * @param params.entity - Optional pre-fetched box to use instead of fetching from the database.
+   * @param params.claimWarmPoolBox - The write hands a warm-pool Box to an organization. It is refused
+   *   unless the row is still unassigned, which answers a lost claim race.
    *
    * @returns The updated box.
    */
   async update(
     id: string,
-    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number },
+    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number; claimWarmPoolBox?: true },
     raw?: false,
   ): Promise<Box>
   async update(
     id: string,
-    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number },
+    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number; claimWarmPoolBox?: true },
     raw = false,
   ): Promise<Box | void> {
-    const { updateData, entity, maxCreatedBoxes } = params
+    const { updateData, entity, maxCreatedBoxes, claimWarmPoolBox } = params
 
     if (raw) {
       // Even bookkeeping writes must not regress the row's updatedAt below the
@@ -341,9 +343,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       return
     }
 
-    const claimingWarmBox = updateData.organizationId !== undefined
     const box = entity ?? (await this.findOneBy({ id }).catch(rethrowDatabaseError))
-    if (claimingWarmBox && box?.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+    // A claim that finds no row, or one another organization already holds, lost a race the
+    // caller did not cause; it is not a missing Box.
+    if (claimWarmPoolBox && box?.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
       throw new ServiceUnavailableException({ message: 'Warm pool Box is unavailable', code: 'upstream_unavailable' })
     }
     if (!box) throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
@@ -373,7 +376,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         .returning(EXEC_SNAPSHOT_PROJECTION)
         .execute()
       if (!result.affected) {
-        if (claimingWarmBox) {
+        if (claimWarmPoolBox) {
           throw new ServiceUnavailableException({
             message: 'Warm pool Box is unavailable',
             code: 'upstream_unavailable',

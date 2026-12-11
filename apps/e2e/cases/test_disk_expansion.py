@@ -74,7 +74,6 @@ import os
 import time
 
 import pytest
-
 from e2e_auth import request_json
 
 # Poll budget for the expansion to travel: diskresize ticker (10s) + resize2fs

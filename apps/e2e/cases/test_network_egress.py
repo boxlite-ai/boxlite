@@ -26,11 +26,10 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import boxlite
 import pytest
-
 from conftest import drain
 
+import boxlite
 
 REACHABLE_URL = os.environ.get("BOXLITE_E2E_EGRESS_ALLOWED_URL", "https://httpbingo.org/")
 UNLISTED_URL = os.environ.get("BOXLITE_E2E_EGRESS_UNLISTED_URL", "https://example.com/")

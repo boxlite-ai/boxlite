@@ -14,11 +14,11 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-import boxlite
 import pytest
-
 from conftest import drain
 from network_fixtures import state
+
+import boxlite
 
 
 def runner_pid(box_id: str) -> int:

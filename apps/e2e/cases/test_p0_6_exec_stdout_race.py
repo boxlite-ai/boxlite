@@ -22,11 +22,10 @@ from __future__ import annotations
 import asyncio
 import os
 
-import boxlite
 import pytest
-import pytest_asyncio
-
 from conftest import drain, stdout_line_count
+
+import boxlite
 
 ROUNDS = int(os.environ.get("BOXLITE_E2E_P06_ROUNDS", "5"))
 MAX_LOSS_RATE = float(os.environ.get("BOXLITE_E2E_P06_MAX_LOSS", "0.05"))

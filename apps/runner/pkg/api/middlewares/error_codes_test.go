@@ -74,6 +74,8 @@ func TestErrorCodeR015LifecycleTypedFailures(t *testing.T) {
 	}
 }
 
+// A refused Runner credential is reported as the 401 the Runner saw, with the handshake
+// header naming the platform cause for a caller that may only receive the headers.
 func assertRunnerAuthRefusal(t *testing.T, method, route, target, configuredToken, presentedAuth string, attach bool) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -88,9 +90,9 @@ func assertRunnerAuthRefusal(t *testing.T, method, route, target, configuredToke
 	}
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, request)
-	assertMiddlewareError(t, w, http.StatusBadGateway, "upstream_unavailable")
-	if attach && w.Header().Get("X-BoxLite-Error-Code") != "upstream_unavailable" {
-		t.Fatalf("expected handshake code upstream_unavailable, got %q", w.Header().Get("X-BoxLite-Error-Code"))
+	assertMiddlewareError(t, w, http.StatusUnauthorized, "unauthenticated")
+	if w.Header().Get("X-BoxLite-Error-Code") != "upstream_unavailable" {
+		t.Fatalf("expected platform cause header upstream_unavailable, got %q", w.Header().Get("X-BoxLite-Error-Code"))
 	}
 }
 

@@ -6,18 +6,21 @@ bearer tokens. Python SDK bindings still expose the generic bearer slot as
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from functools import lru_cache
+import base64
 import json
 import os
-from pathlib import Path
 import shutil
+import socket
+import ssl
 import subprocess
 import tomllib
-from typing import Any
 import urllib.error
 import urllib.request
-
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 DEFAULT_PROFILE = os.environ.get("BOXLITE_E2E_PROFILE", "p1")
 
@@ -185,6 +188,86 @@ def api_key_permissions(url: str, token: str) -> set[str]:
     return set(permissions)
 
 
+@dataclass(frozen=True)
+class ApiResponse:
+    """One answer from the API: the status, the lower-cased headers and the body.
+
+    ``body`` is the decoded JSON value, ``None`` for an empty payload and
+    ``{"_raw": text}`` for one that is not JSON. ``text`` is always the payload as sent.
+    """
+
+    status: int
+    headers: dict[str, str]
+    body: Any
+    text: str
+
+    @property
+    def code(self) -> str | None:
+        return self.body.get("code") if isinstance(self.body, dict) else None
+
+    @property
+    def retry_after(self) -> str | None:
+        return self.headers.get("retry-after")
+
+    def __str__(self) -> str:
+        return f"HTTP {self.status} {self.text[:400]}"
+
+
+@dataclass(frozen=True)
+class Handshake:
+    """The answer to one WebSocket upgrade request, read before any frame."""
+
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+    def __str__(self) -> str:
+        return f"HTTP {self.status} {self.headers} {self.body[:400]!r}"
+
+
+def request_full(
+    method: str,
+    path: str,
+    body: dict[str, Any] | list | None = None,
+    *,
+    timeout: float = 30,
+    authorized: bool = True,
+    context: E2EAuthContext | None = None,
+    follow_redirects: bool = True,
+    headers: dict[str, str] | None = None,
+    raw: bytes | None = None,
+    token: str | None = None,
+) -> ApiResponse:
+    """Send one request and return the whole answer, error statuses included.
+
+    ``path`` is what ``E2EAuthContext.url_for`` accepts. ``token`` replaces the
+    context's credential; ``raw`` is sent as the payload instead of ``body``
+    with the headers given, so a case can send a body that is not JSON.
+    """
+    ctx = context if context is not None else auth_context()
+    sent = ctx.auth_headers(content_type=body is not None) if authorized else {}
+    if authorized and token is not None:
+        sent["Authorization"] = f"Bearer {token}"
+    if body is not None:
+        raw = json.dumps(body).encode()
+    sent.update(headers or {})
+    req = urllib.request.Request(ctx.url_for(path), method=method, headers=sent, data=raw)
+    open_request = urllib.request.urlopen
+    if not follow_redirects:
+        open_request = urllib.request.build_opener(_NoIdentityRedirect()).open
+    try:
+        with open_request(req, timeout=timeout) as response:
+            status, head, payload = response.status, response.headers, response.read()
+    except urllib.error.HTTPError as exc:
+        status, head, payload = exc.code, exc.headers, exc.read()
+    text = payload.decode("utf-8", "replace")
+    try:
+        decoded = json.loads(payload) if payload else None
+    except ValueError:
+        decoded = {"_raw": text}
+    return ApiResponse(status, {k.lower(): v for k, v in head.items()}, decoded, text)
+
+
 def request_json(
     method: str,
     path: str,
@@ -195,24 +278,114 @@ def request_json(
     context: E2EAuthContext | None = None,
     follow_redirects: bool = True,
 ) -> tuple[int, dict[str, Any] | None]:
+    """Return the status and JSON body of one request; ``request_full`` adds the headers."""
+    response = request_full(method, path, body, timeout=timeout, authorized=authorized,
+                            context=context, follow_redirects=follow_redirects)
+    return response.status, response.body
+
+
+def open_upgrade(
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    context: E2EAuthContext | None = None,
+    timeout: float = 30,
+) -> tuple[socket.socket, Handshake]:
+    """Send one WebSocket upgrade request; return the open stream and the answer before any frame.
+
+    urllib has no upgrade path, so the request goes over a plain socket and the
+    answer is read down to the body its headers delimit. The stream stays open,
+    so an accepted upgrade is attached until the caller closes it. ``path`` is
+    what ``E2EAuthContext.url_for`` accepts.
+    """
     ctx = context if context is not None else auth_context()
-    headers = ctx.auth_headers(content_type=body is not None) if authorized else {}
-    req = urllib.request.Request(
-        ctx.url_for(path),
-        method=method,
-        headers=headers,
-        data=json.dumps(body).encode() if body is not None else None,
-    )
-    open_request = urllib.request.urlopen
-    if not follow_redirects:
-        open_request = urllib.request.build_opener(_NoIdentityRedirect()).open
-    try:
-        with open_request(req, timeout=timeout) as response:
-            raw = response.read()
-            return response.status, json.loads(raw) if raw else None
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
+    url = urlsplit(ctx.url_for(path))
+    target = url.path or "/"
+    if url.query:
+        target += "?" + url.query
+    sent = {
+        "Host": url.netloc,
+        "Connection": "Upgrade",
+        "Upgrade": "websocket",
+        "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(),
+        "Sec-WebSocket-Version": "13",
+        **(headers or {}),
+    }
+    request = f"GET {target} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in sent.items()) + "\r\n"
+    stream = socket.create_connection((url.hostname, url.port or 80), timeout=timeout)
+    if url.scheme == "https":
+        stream = ssl.create_default_context().wrap_socket(stream, server_hostname=url.hostname)
+    stream.sendall(request.encode())
+    return stream, _read_handshake(stream)
+
+
+def upgrade_get(
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    context: E2EAuthContext | None = None,
+    timeout: float = 30,
+) -> Handshake:
+    """Send one WebSocket upgrade request and return the answer before any frame; the stream is then closed."""
+    stream, handshake = open_upgrade(path, headers=headers, context=context, timeout=timeout)
+    stream.close()
+    return handshake
+
+
+def _read_handshake(stream: socket.socket) -> Handshake:
+    """Parse one answer: the status line, the headers and the body they delimit."""
+    head = b""
+    while b"\r\n\r\n" not in head:
+        block = stream.recv(65536)
+        if not block:
+            raise AssertionError(f"peer closed before the handshake headers: {head[:200]!r}")
+        head += block
+    lines, _, buffered = head.partition(b"\r\n\r\n")
+    status_line, *fields = lines.decode("latin-1").split("\r\n")
+    status = int(status_line.split()[1])
+    headers = {}
+    for header in fields:
+        name, _, value = header.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return Handshake(status, headers, b"" if status == 101 else _delimited_body(stream, headers, buffered))
+
+
+def _delimited_body(stream: socket.socket, headers: dict[str, str], buffered: bytes) -> bytes:
+    """Read the body by Content-Length, by chunks, or until the peer closes."""
+    length = headers.get("content-length")
+    if length is not None:
+        while len(buffered) < int(length):
+            block = stream.recv(65536)
+            if not block:
+                break
+            buffered += block
+        return buffered[:int(length)]
+    if headers.get("transfer-encoding", "").lower() == "chunked":
+        chunks = []
+        while True:
+            size_line, separator, rest = buffered.partition(b"\r\n")
+            while not separator:
+                block = stream.recv(65536)
+                if not block:
+                    return b"".join(chunks)
+                buffered += block
+                size_line, separator, rest = buffered.partition(b"\r\n")
+            size = int(size_line.split(b";")[0], 16)
+            while len(rest) < size + 2:
+                block = stream.recv(65536)
+                if not block:
+                    break
+                rest += block
+            if size == 0:
+                return b"".join(chunks)
+            chunks.append(rest[:size])
+            buffered = rest[size + 2:]
+    while True:
         try:
-            return exc.code, json.loads(raw) if raw else None
-        except json.JSONDecodeError:
-            return exc.code, {"_raw": raw.decode("utf-8", "replace")}
+            block = stream.recv(65536)
+        except OSError:
+            break  # Nothing more arrived before the timeout.
+        if not block:
+            break
+        buffered += block
+    return buffered

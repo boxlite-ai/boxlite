@@ -211,3 +211,16 @@ func TestErrorCodeR083SyncExecCapacityOrigin(t *testing.T) {
 		})
 	}
 }
+
+func TestErrorCodeR081SyncExecSessionReaped(t *testing.T) {
+	withSyncExecTestStubs(t, func(*gin.Context, string) (*sdkboxlite.Box, error) {
+		return &sdkboxlite.Box{}, nil
+	}, func(context.Context, *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+		return nil, &sdkboxlite.Error{Code: sdkboxlite.ErrSessionReaped, Message: "session reaped"}
+	}, nil)
+	w := runExecRequest(t, nil, `{"command":"echo","sync":true}`)
+	assertErrorEnvelope(t, w, http.StatusGone, "SessionReapedError", "session_reaped")
+	if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+}

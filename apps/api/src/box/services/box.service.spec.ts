@@ -71,6 +71,11 @@ function makeService() {
     }),
   } as any
   const noop = {} as any
+  // The job of a failed deletion reads FAILED; a change in progress still has its job.
+  const jobRepository = {
+    exists: jest.fn().mockResolvedValue(true),
+    findOne: jest.fn().mockResolvedValue({ status: 'FAILED' }),
+  } as any
   const service = new BoxService(
     boxRepository, // boxRepository
     noop, // runnerRepository
@@ -86,7 +91,7 @@ function makeService() {
     noop, // regionService
     noop, // boxLookupCacheInvalidationService
     noop, // boxActivityService
-    noop, // jobRepository
+    jobRepository, // jobRepository
     noop, // jobService
     noop, // imageAdmissionService
     noop, // imageResolverService
@@ -97,7 +102,7 @@ function makeService() {
     disabledSecretServer(),
     noop,
   )
-  return { service, boxRepository, eventEmitter, organizationService }
+  return { service, boxRepository, eventEmitter, organizationService, jobRepository }
 }
 
 const activeOrg = { id: 'org-1', suspended: false } as any
@@ -2232,7 +2237,7 @@ describe('BoxService lookup of a Box still waiting for its deletion', () => {
     const error = await service.findOneByIdOrName('box-1', 'org-1').catch((failure) => failure)
 
     expect(error.getStatus()).toBe(status)
-    expect(error.getResponse()).toMatchObject({ code, boxId: 'box-1' })
+    expect(error.getResponse()).toMatchObject({ code, boxId: 'box-1', jobStatus: 'FAILED' })
   })
 
   it('keeps a deletion that cancelled a checkpoint not found', async () => {
@@ -2307,6 +2312,20 @@ describe('BoxService lifecycle errors', () => {
     await expect(service.start(box.id, activeOrg, ctx)).rejects.toMatchObject({ status, response: { code } })
   })
 
+  it('[R008] answers a change whose job the platform lost as unavailable', async () => {
+    const { service, boxRepository, jobRepository } = makeService()
+    boxRepository.findOne = jest
+      .fn()
+      .mockResolvedValue({ ...box, desiredState: BoxDesiredState.STARTED, pending: true })
+    Object.assign(service, { regionService: { findOne: jest.fn().mockResolvedValue({ id: 'us' }) } })
+    jobRepository.exists = jest.fn().mockResolvedValue(false)
+
+    await expect(service.start(box.id, activeOrg, ctx)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'engine_unavailable', boxId: box.id },
+    })
+  })
+
   it('[R013] refuses start when the assigned Region is missing', async () => {
     const { service, boxRepository } = makeService()
     boxRepository.findOne = jest.fn().mockResolvedValue(box)
@@ -2360,7 +2379,7 @@ describe('BoxService lifecycle errors', () => {
 
     await expect(request(service)).rejects.toMatchObject({
       status,
-      response: { code, boxId: box.id, message: expect.stringContaining('deletion failed') },
+      response: { code, boxId: box.id, jobStatus: 'FAILED', message: expect.stringContaining('deletion failed') },
     })
   })
 })

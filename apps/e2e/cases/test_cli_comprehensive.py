@@ -21,7 +21,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from conftest import e2e_box_name
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))

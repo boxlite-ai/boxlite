@@ -13,11 +13,8 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-import boxlite
 import pytest
-
 from conftest import drain
-
 
 # ── Write and run a Python script ──────────────────────────────────
 

@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import tempfile
 
-import boxlite
 import pytest
+
+import boxlite
 
 
 @pytest.mark.asyncio

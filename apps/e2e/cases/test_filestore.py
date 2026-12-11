@@ -62,7 +62,6 @@ import warnings
 from typing import Any
 
 import pytest
-
 from conftest import (
     DEFAULT_IMAGE,
     drain,
@@ -71,7 +70,6 @@ from conftest import (
     with_bounded_lifetime,
 )
 from e2e_auth import auth_context, request_json
-
 
 GUEST_PATH = "/filestore"
 
