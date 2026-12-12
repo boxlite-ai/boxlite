@@ -18,8 +18,8 @@ mod opencode;
 use opencode::{BINARY_ENV, ModelLog, provider_config, start_fake_model};
 
 use boxlite::agents::{
-    Agent, AgentCreateOptions, AgentEventsOptions, AgentSendOptions, AgentTurnStatus,
-    AgentWaitOptions,
+    Agent, AgentControlOptions, AgentCreateOptions, AgentEventsOptions, AgentRequestKind,
+    AgentResponse, AgentSendOptions, AgentSteeringStatus, AgentTurnStatus, AgentWaitOptions,
 };
 use boxlite::runtime::options::{BoxOptions, RootfsSpec};
 use boxlite::{BoxCommand, BoxliteError, BoxliteOptions, BoxliteRuntime, CopyOptions, LiteBox};
@@ -441,7 +441,7 @@ async fn a_stale_registration_is_dropped_without_signalling_its_pid() {
 
 #[tokio::test]
 #[ignore = "needs a VM, network and BOXLITE_TEST_OPENCODE_BINARY; see the module docs"]
-async fn sessions_deny_env_reads_and_questions_and_keep_running() {
+async fn opencode_controls_preserve_native_behavior_and_env_denials() {
     let home = common::home::PerTestBoxHome::new();
     let (runtime, sandbox, model) = opencode_box(&home).await;
     run(
@@ -464,17 +464,101 @@ async fn sessions_deny_env_reads_and_questions_and_keep_running() {
     let allowed = model_next(&model, skip, tool_result).await;
     assert!(allowed.contains("SECRET"), "{allowed}");
 
-    // OpenCode's defaults would ask before these reads and the question, and
-    // a pending ask would hold every later input.
     for file in [".env", ".env.local"] {
         let skip = send(&format!("READ {file}")).await;
         let denied = model_next(&model, skip, tool_result).await;
         assert!(!denied.contains("SECRET"), "{file}: {denied}");
     }
-    let skip = send("ASK please").await;
-    model_next(&model, skip, tool_result).await;
-    let skip = send("and then").await;
-    model_next(&model, skip, |entry| entry == "user: and then").await;
+    let question = agent
+        .send("ASK please", AgentSendOptions::default())
+        .await
+        .unwrap();
+    let question_id = question.state().unwrap().id;
+    let snapshot = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let snapshot = agent.get_turn(&question_id).await.unwrap().state().unwrap();
+            if snapshot.status == AgentTurnStatus::WaitingInput {
+                return snapshot;
+            }
+            assert!(
+                snapshot.result.is_none(),
+                "question ended: {:?}; model: {:?}",
+                snapshot.result,
+                model
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("question never waited for input");
+    let request = snapshot
+        .requests
+        .iter()
+        .find(|request| matches!(request.kind, AgentRequestKind::Question { .. }))
+        .unwrap();
+    let answered = agent
+        .respond(
+            &request.id,
+            AgentResponse::Answer {
+                text: "A".into(),
+                data: None,
+            },
+            AgentControlOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered.state().unwrap().id, question_id);
+    assert_eq!(
+        answered.wait(WAIT).await.unwrap().text.as_deref(),
+        Some("after tool")
+    );
+
+    let skip = model_seen(&model);
+    let slow = agent
+        .send("SLOW", AgentSendOptions::default())
+        .await
+        .unwrap();
+    model_next(&model, skip, |entry| entry == "user: SLOW").await;
+    let receipt = slow
+        .steer(
+            "SLOW with the new direction",
+            AgentControlOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, AgentSteeringStatus::Accepted);
+    slow.interrupt(AgentControlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        slow.wait(WAIT).await.unwrap().status,
+        AgentTurnStatus::Cancelled
+    );
+
+    let sibling = sandbox
+        .agents()
+        .create("opencode", fake_model_options())
+        .await
+        .unwrap();
+    agent.close(AgentControlOptions::default()).await.unwrap();
+    assert!(matches!(
+        sandbox.agents().get(agent.id()).await,
+        Err(BoxliteError::NotFound(_))
+    ));
+    let turn = sibling
+        .send("still running", AgentSendOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        turn.wait(WAIT).await.unwrap().text.as_deref(),
+        Some("pong: still running")
+    );
 
     runtime
         .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))

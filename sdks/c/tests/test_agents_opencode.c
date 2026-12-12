@@ -197,11 +197,13 @@ int main(int argc, char **argv) {
   printf("C_EVENT=%s\nC_RESULT=%s\n", s.first_event, s.result);
   free(s.result);
   s.result = NULL;
-  assert(boxlite_agent_turn_steer(s.turn, "continue", NULL, on_json, &s,
-                                  &error) == Ok);
+  struct CAgentControlOptions unsupported_key = {.idempotency_key =
+                                                     "control-key"};
+  assert(boxlite_agent_turn_steer(s.turn, "continue", &unsupported_key, on_json,
+                                  &s, &error) == Ok);
   drain_until(rt, &s.done);
   assert(s.code == Unsupported && !s.result);
-  assert(strstr(s.message, "OpenCode 2.2"));
+  assert(strstr(s.message, "idempotency_key"));
   s.done = 0;
   boxlite_agent_turn_free(s.turn);
   s.turn = NULL;

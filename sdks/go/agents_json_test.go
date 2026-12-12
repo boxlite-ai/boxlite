@@ -512,3 +512,28 @@ func TestAgentEventMistypedMetadata(t *testing.T) {
 		}
 	}
 }
+
+// Exercise the same projections used by the original Go entry points on the core fixtures.
+func agentConfigJSON(config AgentConfig) ([]byte, error) {
+	return config.withPresence().encode()
+}
+
+func parseAgentConfig(data []byte) (*AgentConfig, error) {
+	config, err := parseAgentConfigWithPresence(data)
+	return config.legacy(), err
+}
+
+func parseAgentState(data []byte) (*AgentState, error) {
+	state, err := parseAgentStateWithPresence(data)
+	return state.legacy(), err
+}
+
+func parseAgentTurnState(data []byte) (*AgentTurnState, error) {
+	state, err := parseAgentTurnStateWithPresence(data)
+	return state.legacy(), err
+}
+
+func parseAgentEvent(data []byte) (*AgentEvent, error) {
+	event, err := parseAgentEventWithPresence(data)
+	return event.legacy(), err
+}
