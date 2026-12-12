@@ -573,15 +573,16 @@ export class Listener {
     if (current && runtime.sets) {
       for (const label of saved) runtime.sets.restoreLabel(label)
       session.savedSets?.delete(key)
+      // Restored sessions can retry DELETE while another label's worker scan is pending.
+      const rejection = runtime.backend.creationRejection?.()
+      runtime.sets.observe(rejection ? [] : notices)
       if (recovering && !runtime.workersRestored) {
         await runtime.sets.restoreWorkers()
         runtime.workersRestored = true
       }
-      const rejection = runtime.backend.creationRejection?.()
       if (rejection) {
         for (const { row } of notices) await rejectQueuedJob(this.options.state, session.lease, row, rejection)
       }
-      runtime.sets.observe(rejection ? [] : notices)
     }
     const targets = runtime.sets?.targets() ?? []
     const demand = targets.some((target) => target.assigned > 0)
