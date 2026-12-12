@@ -250,6 +250,7 @@ export class BoxliteBoxController {
                   errorReason: box.errorReason,
                 },
                 abort.signal,
+                'create',
               )
         const observedStartup = started.catch((error) => {
           // Only a settled startup failure aborts the deferred admission: a
@@ -342,11 +343,16 @@ export class BoxliteBoxController {
           }
         }
       } else if (box.state !== BoxState.STARTED) {
-        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
-          id: box.id,
-          state: box.state,
-          errorReason: box.errorReason,
-        })
+        const initial = { id: box.id, state: box.state, errorReason: box.errorReason }
+        box = await this.boxStateWaiter.waitForStarted(
+          box.id,
+          organization.id,
+          30,
+          request?.[ON_BOX_STARTED],
+          initial,
+          undefined,
+          'create',
+        )
       }
       return boxToBoxResponse(box)
     } catch (error) {
@@ -479,6 +485,8 @@ export class BoxliteBoxController {
           30,
           request?.[ON_BOX_STARTED],
           box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+          undefined,
+          'create',
         ),
       )
     } catch (error) {
@@ -624,6 +632,9 @@ export class BoxliteBoxController {
         authContext.organizationId,
         30,
         request?.[ON_BOX_STARTED],
+        undefined,
+        undefined,
+        'start',
       )
       return boxToBoxResponse(dto)
     }
@@ -632,7 +643,15 @@ export class BoxliteBoxController {
     if (box.state === BoxState.STARTED) request?.[ON_BOX_STARTED]?.()
     let dto = await this.boxService.toBoxDto(box)
     if (dto.state !== BoxState.STARTED) {
-      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED])
+      dto = await this.boxStateWaiter.waitForStarted(
+        box.id,
+        authContext.organizationId,
+        30,
+        request?.[ON_BOX_STARTED],
+        undefined,
+        undefined,
+        'start',
+      )
     }
     return boxToBoxResponse(dto)
   }

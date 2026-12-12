@@ -4,8 +4,10 @@
  */
 
 import { context, metrics, propagation, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
+import { logs } from '@opentelemetry/api-logs'
 import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs'
 import {
   AggregationTemporality,
   InMemoryMetricExporter,
@@ -35,9 +37,19 @@ const metricReader = new PeriodicExportingMetricReader({ exporter: metricExporte
 const meterProvider = new MeterProvider({ readers: [metricReader] })
 const spanExporter = new InMemorySpanExporter()
 const tracerProvider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] })
+const logExporter = new InMemoryLogRecordExporter()
+const loggerProvider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor(logExporter)] })
 
 function spans(name: string) {
   return spanExporter.getFinishedSpans().filter((span) => span.name === name)
+}
+
+function attachCompletionLogs() {
+  return logExporter
+    .getFinishedLogRecords()
+    .filter(
+      (record) => record.body === 'http.request.completed' && record.attributes['http.operation'] === 'box.attach',
+    )
 }
 
 async function histogramPoints(name: string): Promise<any[]> {
@@ -55,7 +67,23 @@ function proxyRequest() {
 }
 
 function socket() {
-  return Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
+  const s = Object.assign(new EventEmitter(), {
+    writableFinished: false,
+    destroyed: false,
+    write: jest.fn(),
+    end: jest.fn((chunkOrCb?: unknown, cb?: () => void) => {
+      const callback = typeof chunkOrCb === 'function' ? (chunkOrCb as () => void) : cb
+      if (!s.destroyed) {
+        s.writableFinished = true
+        s.emit('finish')
+      }
+      callback?.()
+    }),
+    destroy: jest.fn(() => {
+      s.destroyed = true
+    }),
+  })
+  return s
 }
 
 describe('runner proxy telemetry', () => {
@@ -63,6 +91,7 @@ describe('runner proxy telemetry', () => {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
     metrics.setGlobalMeterProvider(meterProvider)
     trace.setGlobalTracerProvider(tracerProvider)
+    logs.setGlobalLoggerProvider(loggerProvider)
     propagation.setGlobalPropagator(
       (otelSdk as any)._configuration?.textMapPropagator ?? new W3CTraceContextPropagator(),
     )
@@ -70,11 +99,14 @@ describe('runner proxy telemetry', () => {
   beforeEach(() => {
     metricExporter.reset()
     spanExporter.reset()
+    logExporter.reset()
     jest.clearAllMocks()
   })
   afterAll(async () => {
+    await loggerProvider.shutdown()
     await meterProvider.shutdown()
     await tracerProvider.shutdown()
+    logs.disable()
     metrics.disable()
     trace.disable()
     propagation.disable()
@@ -855,5 +887,211 @@ describe('runner proxy telemetry', () => {
     const points = await histogramPoints('box_monotonic_test_duration')
     expect(points).toHaveLength(1)
     expect(points[0].value.sum).toBeGreaterThanOrEqual(0)
+  })
+
+  it('truncates attach request duration and completion log at 101 while keeping box.exec.ws open until close', async () => {
+    const { service, options } = wsHarness()
+    const clientSocket = socket()
+    const req = {
+      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+      headers: { authorization: 'Bearer blk_live_test', 'x-request-id': 'req-attach-101' },
+    }
+    await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+    const upstreamSocket = socket()
+    upstreamReq.emit('upgrade', {}, upstreamSocket, Buffer.alloc(0))
+    options.on!.open!(upstreamSocket as any)
+
+    expect(spans('box.exec.ws')).toHaveLength(0)
+    const pointsAt101 = (await histogramPoints('http.server.request.duration')).filter(
+      (point) => point.attributes['http.operation'] === 'box.attach',
+    )
+    expect(pointsAt101).toHaveLength(1)
+    expect(pointsAt101[0].attributes).toMatchObject({
+      'http.operation': 'box.attach',
+      'http.route': '/api/v1/boxes/:boxId/executions/:execId/attach',
+      'http.response.status_code': 101,
+    })
+    const logsAt101 = attachCompletionLogs()
+    expect(logsAt101).toHaveLength(1)
+    const handshakeDurationMs = logsAt101[0].attributes.duration_ms as number
+    expect(logsAt101[0].attributes).toMatchObject({
+      'http.operation': 'box.attach',
+      'http.response.status_code': 101,
+      outcome: 'success',
+      request_id: 'req-attach-101',
+    })
+
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    options.on!.close!({} as any, upstreamSocket as any, Buffer.alloc(0))
+    clientSocket.emit('close')
+
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(logsAt101[0].spanContext?.traceId).toBe(spans('box.exec.ws')[0].spanContext().traceId)
+    expect(attachCompletionLogs()).toHaveLength(1)
+    expect(attachCompletionLogs()[0].attributes.duration_ms).toBe(handshakeDurationMs)
+    const pointsAfterClose = (await histogramPoints('http.server.request.duration')).filter(
+      (point) => point.attributes['http.operation'] === 'box.attach',
+    )
+    expect(pointsAfterClose).toHaveLength(1)
+  })
+
+  it('records runner non-101 responses (including 202 and delayed bodies) at client socket finish and mid-body disconnects as client_disconnect', async () => {
+    const { service, options } = wsHarness()
+    const clientSocket = Object.assign(socket(), { writableFinished: false })
+    const req = {
+      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+      headers: { authorization: 'Bearer blk_live_test' },
+    }
+    await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+
+    upstreamReq.emit('response', { statusCode: 202 })
+    expect(attachCompletionLogs()).toHaveLength(0)
+
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    clientSocket.writableFinished = true
+    clientSocket.emit('finish')
+    clientSocket.emit('close')
+
+    expect(attachCompletionLogs()).toHaveLength(1)
+    expect(attachCompletionLogs()[0].attributes.duration_ms as number).toBeGreaterThanOrEqual(15)
+    expect(attachCompletionLogs()[0].attributes).toMatchObject({
+      'http.operation': 'box.attach',
+      'http.response.status_code': 202,
+      outcome: 'accepted',
+    })
+
+    logExporter.reset()
+    const disconnectedSocket = Object.assign(socket(), { writableFinished: false })
+    const req2 = {
+      url: '/api/v1/org-1/boxes/public-box/executions/exec-2/attach',
+      headers: { authorization: 'Bearer blk_live_test' },
+    }
+    await service.upgrade(req2 as any, disconnectedSocket as any, Buffer.alloc(0))
+    const upstreamReq2 = proxyRequest()
+    options.on!.proxyReqWs!(upstreamReq2 as any, req2 as any, disconnectedSocket as any, {} as any, Buffer.alloc(0))
+    upstreamReq2.emit('response', { statusCode: 503 })
+    expect(attachCompletionLogs()).toHaveLength(0)
+
+    disconnectedSocket.emit('close')
+    expect(attachCompletionLogs()).toHaveLength(1)
+    expect(attachCompletionLogs()[0].attributes.outcome).toBe('client_disconnect')
+    expect(attachCompletionLogs()[0].attributes).not.toHaveProperty('http.response.status_code')
+  })
+
+  it('records 504 AttachHandshake expiry at the client write/finish edge with outcome=timeout', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, options } = wsHarness()
+      const clientSocket = socket()
+      const req = {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      }
+      await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+      const upstreamReq = proxyRequest()
+      options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+
+      await jest.advanceTimersByTimeAsync(120_000)
+
+      expect(clientSocket.write).toHaveBeenCalledWith(expect.stringContaining('504 Gateway Timeout'))
+      expect(attachCompletionLogs()).toHaveLength(1)
+      expect(attachCompletionLogs()[0].attributes).toMatchObject({
+        'http.operation': 'box.attach',
+        'http.response.status_code': 504,
+        outcome: 'timeout',
+      })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it.each([
+    [true, 'sync'],
+    [false, 'async'],
+  ] as const)('propagates boxlite.exec.mode=%s across box.exec.http and upstream proxy stages', async (sync, mode) => {
+    jest.mocked(createProxyMiddleware).mockClear()
+    let proxyOptions: any
+    jest.mocked(createProxyMiddleware).mockImplementation(((opts: any) => {
+      proxyOptions = opts
+      return jest.fn()
+    }) as never)
+
+    const autoResume = { ensureReady: jest.fn().mockResolvedValue(undefined) }
+    const controller = new BoxliteProxyController(
+      {
+        findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
+        findOneByIdOrName: jest.fn().mockResolvedValue({
+          id: 'box-uuid',
+          organizationId: 'org-1',
+          runnerId: 'runner-1',
+          autoResume: true,
+          autoStop: 0,
+          state: 'stopped',
+          desiredState: 'stopped',
+        }),
+        updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      } as any,
+      {
+        findOne: jest.fn().mockResolvedValue({
+          apiUrl: 'http://runner.local',
+          apiKey: 'runner-key',
+          capabilities: ['sync-exec'],
+        }),
+      } as any,
+      autoResume as any,
+      {} as any,
+      { forTarget: () => ({}), forTransfer: () => ({}) } as any,
+      { assertOrganizationIsNotSuspended: () => undefined } as any,
+    )
+
+    const req: any = { method: 'POST', url: '/exec', body: sync ? { cmd: 'ls', sync: true } : { cmd: 'ls' } }
+    const res: any = Object.assign(new EventEmitter(), {
+      statusCode: sync ? 200 : 201,
+      writableFinished: false,
+      destroyed: false,
+      closed: false,
+    })
+
+    await controller.proxyExec(
+      { organizationId: 'org-1', organization: { id: 'org-1', suspended: false } } as any,
+      'box-uuid',
+      req,
+      res,
+      jest.fn(),
+    )
+
+    expect(autoResume.ensureReady).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'box-uuid' }),
+      expect.objectContaining({ id: 'org-1' }),
+      expect.any(Function),
+      expect.any(Object),
+      false,
+      'exec',
+    )
+
+    const upstreamReq = proxyRequest()
+    proxyOptions.on.proxyReq(upstreamReq, req, res)
+    upstreamReq.reusedSocket = true
+    upstreamReq.emit('socket', socket())
+    const upstreamRes = Object.assign(new EventEmitter(), { statusCode: sync ? 200 : 201, readableEnded: true })
+    proxyOptions.on.proxyRes(upstreamRes, req, res)
+    upstreamRes.emit('end')
+    res.writableFinished = true
+    res.emit('finish')
+
+    for (const metricName of [
+      'box_exec_http_duration',
+      'box_runner_proxy_connect_duration',
+      'box_runner_proxy_ttfb_duration',
+      'box_runner_proxy_upstream_duration',
+    ]) {
+      const points = await histogramPoints(metricName)
+      expect(points.some((point) => point.attributes['boxlite.exec.mode'] === mode)).toBe(true)
+    }
   })
 })

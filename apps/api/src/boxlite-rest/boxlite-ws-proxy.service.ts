@@ -30,13 +30,21 @@ import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { hasOrganizationResourcePermissions } from '../organization/guards/organization-resource-action.guard'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
-import { AttachHandshake, respondAndClose } from './attach-handshake'
+import { AttachHandshake, getPendingAttachStatus, respondAndClose, setPendingAttachStatus } from './attach-handshake'
 import { AuditService } from '../audit/services/audit.service'
 import { AttachAuditSession } from './attach-audit-session'
+import { performance } from 'node:perf_hooks'
+import { extractRequestId } from '../common/utils/http-telemetry.util'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { context, propagation, SpanKind } from '@opentelemetry/api'
-import { startTimedOperation, TimedOperation } from '../common/decorators/otel.decorator'
+import {
+  recordHttpServerRequestTelemetry,
+  startTimedOperation,
+  TimedOperation,
+} from '../common/decorators/otel.decorator'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
+
+const CANONICAL_ATTACH_ROUTE = '/api/v1/boxes/:boxId/executions/:execId/attach'
 
 type RunnerUpgradeRequest = IncomingMessage & {
   __boxliteRunner?: Runner
@@ -48,6 +56,8 @@ type RunnerUpgradeRequest = IncomingMessage & {
   __boxliteWsHandshake?: TimedOperation
   __boxliteWsConnect?: TimedOperation
   __boxliteWsHandshakeSucceeded?: boolean
+  __boxliteClientSocket?: Socket
+  __boxliteRecordAttachHandshake?: (statusCode?: number, disconnected?: boolean, error?: unknown) => void
 }
 
 // Matches /api/v1/boxes/<id>/executions/<id>/attach and the
@@ -187,6 +197,9 @@ export class BoxliteWsProxyService {
             }
             const onResponse = (proxyRes: IncomingMessage) => {
               proxyReq.off('upgrade', onUpgrade)
+              if (upgradeReq.__boxliteClientSocket) {
+                setPendingAttachStatus(upgradeReq.__boxliteClientSocket, proxyRes.statusCode ?? 502)
+              }
               const error = new Error(`runner websocket handshake returned ${proxyRes.statusCode ?? 0}`)
               upgradeReq.__boxliteWsConnect?.finish('error', error)
               upgradeReq.__boxliteWsHandshake?.finish('error', error)
@@ -210,23 +223,37 @@ export class BoxliteWsProxyService {
         open: (proxySocket) => {
           const upgradeReq = this.upgrades.get(proxySocket)
           if (upgradeReq) upgradeReq.__boxliteWsHandshakeSucceeded = true
+          upgradeReq?.__boxliteRecordAttachHandshake?.(101, false)
           upgradeReq?.__boxliteWsConnect?.finish()
           upgradeReq?.__boxliteWsHandshake?.finish()
         },
         close: (_proxyRes, proxySocket) => {
           const upgradeReq = this.upgrades.get(proxySocket)
           if (!upgradeReq) return
+          const earlyCloseError = new Error('runner socket closed before the upgrade completed')
+          if (
+            !upgradeReq.__boxliteWsHandshakeSucceeded &&
+            (!upgradeReq.__boxliteClientSocket ||
+              getPendingAttachStatus(upgradeReq.__boxliteClientSocket) === undefined)
+          ) {
+            upgradeReq.__boxliteRecordAttachHandshake?.(undefined, false, earlyCloseError)
+          }
           upgradeReq.__boxliteWsConnect?.finish('error', new Error('runner socket closed during handshake'))
           upgradeReq.__boxliteWsHandshake?.finish('error', new Error('runner socket closed during handshake'))
           upgradeReq.__boxliteWsRoot?.finish(
             upgradeReq.__boxliteWsHandshakeSucceeded === false ? 'error' : 'success',
-            upgradeReq.__boxliteWsHandshakeSucceeded === false
-              ? new Error('runner socket closed before the upgrade completed')
-              : undefined,
+            upgradeReq.__boxliteWsHandshakeSucceeded === false ? earlyCloseError : undefined,
           )
         },
         error: (error, req) => {
           const upgradeReq = req as RunnerUpgradeRequest
+          if (
+            !upgradeReq.__boxliteWsHandshakeSucceeded &&
+            (!upgradeReq.__boxliteClientSocket ||
+              getPendingAttachStatus(upgradeReq.__boxliteClientSocket) === undefined)
+          ) {
+            upgradeReq.__boxliteRecordAttachHandshake?.(undefined, false, error)
+          }
           upgradeReq.__boxliteWsConnect?.finish('error', error)
           upgradeReq.__boxliteWsHandshake?.finish('error', error)
           upgradeReq.__boxliteWsRoot?.finish('error', error)
@@ -303,6 +330,32 @@ export class BoxliteWsProxyService {
       false,
       SpanKind.SERVER,
     )
+    let handshakeRecorded = false
+    const onClientFinish = () => {
+      const pending = socket.writableFinished ? getPendingAttachStatus(socket) : undefined
+      if (pending !== undefined) recordAttachHandshake(pending, false)
+    }
+    const recordAttachHandshake = (statusCode?: number, disconnected = false, error?: unknown) => {
+      if (handshakeRecorded) return
+      handshakeRecorded = true
+      socket.off('finish', onClientFinish)
+      recordHttpServerRequestTelemetry({
+        method: req.method ?? 'GET',
+        scheme: 'encrypted' in socket && socket.encrypted === true ? 'https' : 'http',
+        durationMs: Math.max(0, performance.now() - timing.monotonicStart),
+        route: CANONICAL_ATTACH_ROUTE,
+        operation: 'box.attach',
+        statusCode: disconnected ? undefined : statusCode,
+        disconnected,
+        error,
+        requestId: extractRequestId(req.headers),
+        spanContext: root.ctx,
+      })
+    }
+    const clientGone = () => (socket.destroyed ? (recordAttachHandshake(undefined, true), true) : false)
+    socket.on('finish', onClientFinish)
+    upgradeReq.__boxliteClientSocket = socket
+    upgradeReq.__boxliteRecordAttachHandshake = recordAttachHandshake
     upgradeReq.__boxliteExecutionId = match.execId
     upgradeReq.__boxliteWsRoot = root
     upgradeReq.__boxliteWsHandshakeSucceeded = false
@@ -311,6 +364,7 @@ export class BoxliteWsProxyService {
     let socketError: unknown
     socket.once('error', (error) => {
       socketError = error
+      if (upgradeReq.__boxliteWsHandshakeSucceeded !== true) recordAttachHandshake(undefined, true)
       authentication?.finish('error', error)
       lookup?.finish('error', error)
       upgradeReq.__boxliteWsConnect?.finish('error', error)
@@ -318,6 +372,10 @@ export class BoxliteWsProxyService {
       root.finish('error', error)
     })
     socket.once('close', () => {
+      if (upgradeReq.__boxliteWsHandshakeSucceeded !== true) {
+        const pending = socket.writableFinished ? getPendingAttachStatus(socket) : undefined
+        recordAttachHandshake(pending, pending === undefined)
+      }
       const error = new Error('client socket closed during handshake')
       authentication?.finish('error', error)
       lookup?.finish('error', error)
@@ -330,11 +388,12 @@ export class BoxliteWsProxyService {
       )
     })
 
-    if (socket.destroyed) {
+    if (clientGone()) {
       root.finish('error', new Error('client socket closed before the upgrade completed'))
       return
     }
     if (req.headers['idempotency-key'] !== undefined) {
+      root.finish('error', new Error('idempotency-key header not supported on attach upgrade'))
       respondAndClose(socket, 400, 'Bad Request')
       return
     }
@@ -347,7 +406,7 @@ export class BoxliteWsProxyService {
       { component: BoxliteWsProxyService.name, method: 'upgrade' },
       root.ctx,
     )
-    if (socket.destroyed) {
+    if (clientGone()) {
       const error = new Error('client socket closed during authentication')
       authentication.finish('error', error)
       root.finish('error', error)
@@ -358,7 +417,7 @@ export class BoxliteWsProxyService {
       req.headers['authorization'] ? this.authenticate(req, match.tenant) : this.authenticateTicket(req, match),
     )
 
-    if (socket.destroyed) return
+    if (clientGone()) return
     if (!auth) {
       authentication.finish('error', new Error('unauthorized'))
       root.finish('error', new Error('unauthorized'))
@@ -376,7 +435,7 @@ export class BoxliteWsProxyService {
       { component: BoxliteWsProxyService.name, method: 'upgrade' },
       root.ctx,
     )
-    if (socket.destroyed) {
+    if (clientGone()) {
       const error = new Error('client socket closed during lookup')
       lookup.finish('error', error)
       root.finish('error', error)
@@ -389,7 +448,7 @@ export class BoxliteWsProxyService {
       const box = await context.with(lookup.ctx, () =>
         this.boxService.findOneByIdOrName(match.boxId, auth.organization.id),
       )
-      if (socket.destroyed) return
+      if (clientGone()) return
       if (!box) {
         lookup.finish('error', new Error('box not found'))
         root.finish('error', new Error('box not found'))
@@ -422,8 +481,10 @@ export class BoxliteWsProxyService {
         return
       }
       if (box.autoResume) {
-        await context.with(lookup.ctx, () => this.autoResume.ensureReady(box, auth.organization, undefined, timing))
-        if (socket.destroyed) return
+        await context.with(lookup.ctx, () =>
+          this.autoResume.ensureReady(box, auth.organization, undefined, timing, false, 'attach'),
+        )
+        if (clientGone()) return
       }
       // Opening a WS attach is user activity,
       // so the autostop cron does not reap a session that's still connected.
@@ -433,7 +494,7 @@ export class BoxliteWsProxyService {
         .updateLastActivityAt(box.id, new Date())
         .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
       const runner = await context.with(lookup.ctx, () => this.runnerService.findOne(box.runnerId))
-      if (socket.destroyed) return
+      if (clientGone()) return
       if (!runner) {
         lookup.finish('error', new Error('runner not found'))
         root.finish('error', new Error('runner not found'))
@@ -457,6 +518,7 @@ export class BoxliteWsProxyService {
         match.execId,
       )
       if (!session) {
+        recordAttachHandshake(undefined, true)
         root.finish('error', new Error('client socket closed before the upgrade completed'))
         return
       }
@@ -473,6 +535,7 @@ export class BoxliteWsProxyService {
       lookup.finish('error', err)
       root.finish('error', err)
       if (err instanceof InsufficientBalanceError) {
+        setPendingAttachStatus(socket, 403)
         const body = Buffer.from(
           JSON.stringify({
             ...(err.getResponse() as object),

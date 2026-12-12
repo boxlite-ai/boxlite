@@ -101,7 +101,15 @@ describe('BoxAutoResumeService', () => {
     })
 
     await service.ensureReady(admittedBox, organization)
-    expect(waiter.waitForStarted).toHaveBeenCalledWith('box-1', 'org-1', 30, expect.any(Function))
+    expect(waiter.waitForStarted).toHaveBeenCalledWith(
+      'box-1',
+      'org-1',
+      30,
+      expect.any(Function),
+      undefined,
+      undefined,
+      'resume',
+    )
     expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'success'])
     expect(observed[1]).toMatchObject({
       'event.name': 'cloud.box.resume',
@@ -131,8 +139,16 @@ describe('BoxAutoResumeService', () => {
 
     await service.ensureReady(admittedBox, organization)
 
-    expect(waiter.waitForStopped).toHaveBeenCalledWith('box-1', 'org-1', 30)
-    expect(waiter.waitForStarted).toHaveBeenCalledWith('box-1', 'org-1', 30, expect.any(Function))
+    expect(waiter.waitForStopped).toHaveBeenCalledWith('box-1', 'org-1', 30, 'resume')
+    expect(waiter.waitForStarted).toHaveBeenCalledWith(
+      'box-1',
+      'org-1',
+      30,
+      expect.any(Function),
+      undefined,
+      undefined,
+      'resume',
+    )
     expect(boxService.ensureStartedForProxy).toHaveBeenCalledTimes(2)
     expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'success'])
   })

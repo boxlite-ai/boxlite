@@ -351,6 +351,8 @@ describe('BoxliteWsProxyService', () => {
         requestedAt: expect.any(Date),
         monotonicStart: expect.any(Number),
       },
+      false,
+      'attach',
     )
     expect(proxyHandler.upgrade).not.toHaveBeenCalled()
     expect(socket.destroy).toHaveBeenCalled()

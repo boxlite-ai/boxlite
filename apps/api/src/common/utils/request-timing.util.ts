@@ -24,10 +24,12 @@ export function requestTiming(request?: object): RequestTiming {
 }
 
 export function captureNodeRequestTiming(server: Server): void {
-  server.prependListener('request', (request) => {
+  const stamp = (request: object) => {
     const timed = request as TimedRequest
     timed[REQUEST_TIMING] ??= { requestedAt: new Date(), monotonicStart: performance.now() }
-  })
+  }
+  server.prependListener('request', stamp)
+  server.prependListener('upgrade', stamp)
 }
 
 /** Capture ingress before parsing and authentication; this performs no I/O. */
