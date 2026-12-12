@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
   ConflictException,
+  NotFoundException,
   ServiceUnavailableException,
   UnauthorizedException,
   type INestApplication,
@@ -24,6 +25,7 @@ import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { BoxliteBoxController } from './boxlite-box.controller'
+import { BoxliteConfigController } from './boxlite-config.controller'
 import type { ReplayResponse } from './box-request-replay.service'
 import { RequestReplayInterceptor } from './request-replay.interceptor'
 import { noEffect } from '../common/replay-no-effect'
@@ -154,7 +156,7 @@ describe('outbound policy HTTP authorization', () => {
     })
     const moduleRef = await Test.createTestingModule({
       imports: [PassportModule.register({ session: false })],
-      controllers: [BoxliteBoxController],
+      controllers: [BoxliteBoxController, BoxliteConfigController],
       providers: [
         {
           provide: BoxService,
@@ -240,9 +242,10 @@ describe('outbound policy HTTP authorization', () => {
     status = false,
     headers: Record<string, string> = {},
     body: object = { mode: 'disabled' },
+    boxId = 'box1',
   ): Promise<Response> {
     return fetch(
-      `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/v1${prefix}/boxes/box1/network/outbound${status ? '/status' : ''}`,
+      `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/v1${prefix}/boxes/${encodeURIComponent(boxId)}/network/outbound${status ? '/status' : ''}`,
       {
         method,
         headers: {
@@ -313,6 +316,20 @@ describe('outbound policy HTTP authorization', () => {
     expect(response.headers.get('cache-control')).toBe('private, no-store')
     expect(await response.json()).toEqual({ application_state: 'pending', pending_revision: 'rev-b' })
     expect(getStatus).toHaveBeenCalledWith('box1', organizationId)
+
+    getStatus.mockRejectedValueOnce(new NotFoundException('Box not found in organization'))
+    const missing = await request('GET', '/org-1', 'outbound-read-key', true, {}, {}, 'foreign-box')
+    expect(missing.status).toBe(404)
+    expect(await missing.json()).not.toHaveProperty('persisted')
+    expect(getStatus).toHaveBeenLastCalledWith('foreign-box', organizationId)
+  })
+
+  it('advertises complete outbound policy through the Cloud config route', async () => {
+    const response = await fetch(
+      `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/v1/config`,
+    )
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ capabilities: { complete_outbound_policy_enabled: true } })
   })
 
   it('requires a scoped writer for complete PUT and preserves explicit empty deny', async () => {
