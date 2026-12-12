@@ -154,7 +154,7 @@ exit 1`
 /** One scope supplies ephemeral runner capacity; a triggering job is not a runner assignment. */
 export class WorkerPool {
   private readonly settings: PoolSettings
-  private readonly setCharges = new Map<number, number>()
+  private setCharges = new Map<number, Set<string>>()
   private readonly jit = new Map<string, JitRegistration>()
   private readonly abandonedJit = new Set<string>()
   private readonly sessions = new Set<RunnerSession>()
@@ -192,11 +192,20 @@ export class WorkerPool {
     }
   }
   chargedInSet(id: number): number {
-    return this.setCharges.get(id) ?? 0
+    return this.setCharges.get(id)?.size ?? 0
+  }
+  private trackCharge(row: AllocationRow, charges = this.setCharges): void {
+    const set = row.value.supply?.scaleSet
+    const key = row.record.key
+    // A page or reservation can return after execution has already returned this slot.
+    if (!set || row.value.box.phase === 'absent' || this.releasedSinceScan?.has(key)) return
+    const keys = charges.get(set)
+    if (keys) keys.add(key)
+    else charges.set(set, new Set([key]))
   }
   private trackSupply(target: ScaleTarget, key: string): void {
     const delivery = target.delivery
-    if ((delivery.spent ?? 0) >= target.assigned) return
+    if (this.releasedSinceScan?.has(key) || (delivery.spent ?? 0) >= target.assigned) return
     if (!delivery.candidates) {
       delivery.candidates = new Set()
       this.pendingDeliveries.set(target.id, target)
@@ -205,10 +214,12 @@ export class WorkerPool {
     delivery.candidates.add(key)
     delivery.covered = Math.min(target.assigned, (delivery.spent ?? 0) + delivery.candidates.size)
   }
-  /** Update coverage after the journal returns Box quota, even if runner cleanup is still pending. */
+  /** Return the charge and update coverage even if runner cleanup is still pending. */
   releaseSupply(row: AllocationRow): void {
     const set = row.value.supply?.scaleSet
     if (!set) return
+    const keys = this.setCharges.get(set)
+    if (keys?.delete(row.record.key) && !keys.size) this.setCharges.delete(set)
     const abandoned = this.abandonedJit.delete(row.record.key)
     this.releasedSinceScan ??= new Set()
     this.releasedSinceScan.add(row.record.key)
@@ -248,12 +259,12 @@ export class WorkerPool {
     let activity = scope.activity
     const snapshot = await this.journal.scope(lease, this.scopeKey)
     if (activity.version !== snapshot.activity.version || rows.length !== snapshot.active) throw new StateConflict()
-    const rejectedReservations = new Set<string>()
+    let rejectedReservation = false
     for (const row of rows) {
       const rejection = backend.creationRejection?.()
       if (rejection && row.value.supply?.scaleSet && row.value.box.phase === 'none' && !row.value.closing) {
         await this.rejectReservation(lease, row, scope.scope, rejection)
-        rejectedReservations.add(row.record.key)
+        rejectedReservation = true
       } else if (row.value.supply?.scaleSet && drain && row.value.box.phase === 'none' && !row.value.closing) {
         Object.assign(
           row,
@@ -261,13 +272,10 @@ export class WorkerPool {
         )
       }
     }
-    this.setCharges.clear()
-    for (const row of rows) {
-      if (rejectedReservations.has(row.record.key)) continue
-      const set = row.value.supply?.scaleSet
-      if (set && row.value.box.phase !== 'absent') this.setCharges.set(set, this.chargedInSet(set) + 1)
-    }
-    if (rejectedReservations.size) return
+    const charges = new Map<number, Set<string>>()
+    for (const row of rows) this.trackCharge(row, charges)
+    this.setCharges = charges
+    if (rejectedReservation) return
     const checks = new Map<number, StateCheck[]>()
     let admissionFailure: { cause: unknown } | undefined
     const waitingForAssignment = new Set<string>()
@@ -357,7 +365,7 @@ export class WorkerPool {
         if (next.active !== rows.length + 1) throw new StateConflict()
         activity = next.activity
         rows.push(row)
-        this.setCharges.set(target.id, this.chargedInSet(target.id) + 1)
+        this.trackCharge(row)
         this.event(scope.scope, row, 'ci-worker-reserved', 'info')
       }
     }

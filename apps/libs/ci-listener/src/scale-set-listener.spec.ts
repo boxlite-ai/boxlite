@@ -8,7 +8,7 @@ import { createHmac, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises'
 import { GitHubExecutionBackend } from './execution/backend'
 import { WorkerPool } from './execution/pool'
 import { WorkQueue } from './execution/work-queue'
@@ -18,7 +18,7 @@ import { Listener, ListenerHost } from './listener'
 import { ScaleSetController, ScaleSetWork } from './scale-set-controller'
 import { ActionsScaleSets } from './scale-set-client'
 import { SqliteStateDatabase } from './state/sqlite'
-import { StateCorrupt } from './state/database'
+import { StateConflict, StateCorrupt } from './state/database'
 import { ExecutionLease, ListenerState, StateCheck } from './state/store'
 import { ListenerInbox, verifyWebhook } from './webhook'
 import { ConfirmedWorkerAbsent, ConfirmedWorkerCreationRejected, WorkerExecutor, WorkerState } from './worker'
@@ -305,7 +305,19 @@ function signedJob(job: number, status: 'queued' | 'completed' = 'queued', label
   )!
 }
 
+function deferred<T = void>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 const scenarios = [
+  'retires an idle set when the last worker releases after the absent scan',
+  'retires an idle set when the last worker releases during the absent scan',
+  'retires an idle set when the last worker releases before the absent scan',
+  'serves new demand on an idle set when the last worker releases before the absent scan',
   'retains both queued notices when one slot accepts only one offer',
   'keeps a queued job across an empty poll with spare capacity',
   'keeps a queued wake when a zero-capacity poll reports another job completed',
@@ -326,6 +338,7 @@ const scenarios = [
   'preserves an idle set when demand interrupts its drain',
   'preserves an idle set when the drain returns a job offer',
   'parks an idle set with incomplete service statistics until its retry',
+  'retries an idle set with incomplete service statistics when the deadline passes during session cleanup',
   'resumes an idle set with an available job despite incomplete statistics',
   'requeues an idle set with an available job when a label waits',
   'stops requeueing an idle set with an available job after a zero count when a label waits',
@@ -620,7 +633,10 @@ for (const storage of ['sqlite', 'postgres'])
             await task
           }
         }
-        const until = async (predicate: () => boolean | Promise<boolean>) => {
+        const until = async (
+          predicate: () => boolean | Promise<boolean>,
+          wait: () => Promise<void> = () => delay(10),
+        ) => {
           const deadline = performance.now() + 4500
           while (!(await predicate())) {
             if (performance.now() > deadline)
@@ -628,12 +644,139 @@ for (const storage of ['sqlite', 'postgres'])
                 'Listener deadline: ' +
                   JSON.stringify({ errors: errors.slice(-4), requests: fixture.requests.slice(-8) }),
               )
-            await delay(10)
+            await wait()
           }
         }
         let stop: (() => Promise<void>) | undefined
         try {
           await journal.initialize()
+          if (scenario.includes('last worker releases')) {
+            maximum = 10
+            stop = start(false)
+            const owner = listener
+            if (!owner) throw new Error('Expected a running listener')
+            const key = scopeKey(decodeScope(scope))
+            const cycle = owner['cycle'].bind(owner)
+            const paused = deferred<Parameters<Listener['cycle']>>()
+            const resume = deferred()
+            const releasing = deferred()
+            const allowRelease = deferred()
+            const released = deferred()
+            // Step the real listener session while its planner and execution queues run independently.
+            owner['cycle'] = async (...args) => {
+              paused.resolve(args)
+              await resume.promise
+            }
+            try {
+              const [session, signal] = await paused.promise
+              const tick = async () => {
+                await cycle(session, signal)
+                await until(() => !session.planning.revision(key), nextTurn)
+              }
+              await receive(signedJob(901))
+              await tick()
+              await until(() => fixture.pollCapacities.length === 1, nextTurn)
+              fixture.publish(1, 1)
+              await until(() => fixture.acknowledged.includes(1), nextTurn)
+              await tick()
+              const runtime = session.runtimes.get(key)
+              if (!runtime) throw new Error('Missing listener runtime for the assigned job')
+              const { pool } = runtime
+              const [worker] = (await journal.workers(session.lease, key)).rows
+              const settled = () => until(() => !session.execution.revision(worker.record.key), nextTurn)
+              await settled()
+              expect(pool.chargedInSet(9)).toBe(1)
+              const [runner] = fixture.runners.values()
+              await receive(signedJob(901, 'completed'))
+              fixture.publish(2, 0, [], [{ messageType: 'JobCompleted', runnerName: runner.name, runnerId: runner.id }])
+              await until(() => fixture.acknowledged.includes(2), nextTurn)
+              const box = boxes.get(runner.name)
+              if (!box) throw new Error('Missing Box for the registered runner')
+              box.status = 'stopped'
+              box.exit_code = 0
+              await tick()
+              await settled()
+              expect(boxes.size).toBe(0)
+              expect(await journal.used(scope.organization)).toBe(1)
+              expect(pool.chargedInSet(9)).toBe(1)
+
+              const ledger = owner['journal']
+              const release = ledger.release.bind(ledger)
+              jest.spyOn(ledger, 'release').mockImplementationOnce(async (...args) => {
+                releasing.resolve()
+                await allowRelease.promise
+                await release(...args)
+                released.resolve()
+              })
+              await tick()
+              await releasing.promise
+              const read = ledger.workers.bind(ledger)
+              let scannedPhase: string | undefined
+              jest.spyOn(ledger, 'workers').mockImplementationOnce(async (...args) => {
+                const snapshot = await read(...args)
+                scannedPhase = snapshot.rows[0]?.value.box.phase
+                if (scenario.includes('during')) {
+                  allowRelease.resolve()
+                  await released.promise
+                }
+                return snapshot
+              })
+              if (scenario.includes('before')) {
+                allowRelease.resolve()
+                await released.promise
+              }
+              await tick()
+              if (scenario.includes('after')) allowRelease.resolve()
+              await settled()
+              expect(scannedPhase).toBe(scenario.includes('before') ? undefined : 'absent')
+              if (scenario.includes('during'))
+                expect(report).toHaveBeenCalledWith(expect.any(StateConflict), 'label-capacity-balance')
+              expect(report).toHaveBeenCalledTimes(scenario.includes('during') ? 1 : 0)
+
+              for (let i = 0; i < 10; i++) await tick()
+              expect((await journal.scope(session.lease, key)).active).toBe(0)
+              expect(await journal.used(scope.organization)).toBe(0)
+              owner['cycle'] = cycle
+              resume.resolve()
+              const newDemand = scenario.startsWith('serves new demand')
+              for (let i = 0; i < 10 && fixture.definition; i++) {
+                if (newDemand && fixture.pollCapacities.at(-1) === 0) break
+                const polls = fixture.pollCapacities.length
+                fixture.idle()
+                await until(() => !fixture.definition || fixture.pollCapacities.length > polls, nextTurn)
+              }
+              expect({
+                charged: pool.chargedInSet(9),
+                polls: fixture.pollCapacities.slice(2),
+                retired: !fixture.definition,
+              }).toEqual({ charged: 0, polls: [10, 10, 0], retired: !newDemand })
+              const path = '/tenant/_apis/runtime/runnerscalesets/9'
+              const registrations = () => fixture.requests.filter((call) => call.endsWith('/generatejitconfig'))
+              expect(workers.create).toHaveBeenCalledTimes(1)
+              expect(workers.deliverJit).toHaveBeenCalledTimes(1)
+              expect(registrations()).toHaveLength(1)
+              if (newDemand) {
+                await receive(signedJob(902))
+                await until(() => fixture.pollCapacities.at(-1) === 10, nextTurn)
+                fixture.publish(3, 1)
+                await until(() => delivered.size === 2, nextTurn)
+                expect(fixture.requests).not.toContain('DELETE ' + path)
+                expect(fixture.registrations).toHaveLength(1)
+                expect(pool.chargedInSet(9)).toBe(1)
+                expect(await journal.used(scope.organization)).toBe(1)
+                expect(workers.create).toHaveBeenCalledTimes(2)
+                expect(workers.deliverJit).toHaveBeenCalledTimes(2)
+                expect(registrations()).toHaveLength(2)
+              } else {
+                const requests = fixture.requests.filter((call) => call.endsWith(path))
+                expect(requests.slice(-2)).toEqual(['GET ' + path, 'DELETE ' + path])
+              }
+            } finally {
+              allowRelease.resolve()
+              resume.resolve()
+            }
+            return
+          }
           if (
             scenario === 'refreshes stale assigned demand on the existing poll without querying idle or fresh sets' ||
             scenario === 'keeps statistics permission denial local to the affected set' ||
@@ -1068,6 +1211,7 @@ for (const storage of ['sqlite', 'postgres'])
             const late = scenario.includes('late DELETE')
             const lost = scenario.includes('lost reply')
             const parked = scenario.includes('parked until')
+            const slowClose = scenario.includes('deadline passes during session cleanup')
             const delayedDelete = scenario.includes('after a delayed deletion')
             const wakeRecovered = scenario.includes('recovered zero-capacity')
             const knownOnTakeover = scenario.includes('first takeover snapshot')
@@ -1169,6 +1313,7 @@ for (const storage of ['sqlite', 'postgres'])
                 if (late) return Response.json(null)
               }
               const result = await fixture.fetch(input, options)
+              if (slowClose && options.method === 'DELETE' && path.startsWith(oldPath + '/sessions/')) await reply
               if (
                 scenario.includes('create reply is lost') &&
                 path.endsWith('/runnerscalesets') &&
@@ -1553,9 +1698,22 @@ for (const storage of ['sqlite', 'postgres'])
                     } finally {
                       clock.mockRestore()
                     }
+                    if (slowClose) {
+                      expect(fixture.sessions).toHaveLength(1)
+                      fixture.acquiredCount = 0
+                      release()
+                    }
                     await until(() => fixture.pollCapacities.length === 3)
                     expect(fixture.pollCapacities.at(-1)).toBe(2)
                     expect(fixture.registrations).toHaveLength(1)
+                    if (slowClose) {
+                      fixture.idle()
+                      await until(() => fixture.pollCapacities.at(-1) === 0)
+                      fixture.idle()
+                      await until(async () => (await registration()).set === null)
+                      expect(fixture.sessions).toHaveLength(2)
+                      expect(fixture.pollCapacities).toEqual([2, 0, 2, 0])
+                    }
                   }
                 } finally {
                   timers.mockRestore()
