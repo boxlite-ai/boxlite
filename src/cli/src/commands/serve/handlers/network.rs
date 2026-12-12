@@ -195,3 +195,17 @@ pub(in crate::commands::serve) async fn set_outbound(
 fn replay_error(status: StatusCode, code: &str, message: &str) -> Response {
     error_response(status, message, "IdempotencyError", code)
 }
+
+pub(in crate::commands::serve) async fn published_ports(
+    State(state): State<Arc<AppState>>,
+    Path(box_id): Path<String>,
+) -> Response {
+    let handle = match get_or_fetch_box(&state, &box_id).await {
+        Ok(handle) => handle,
+        Err(error) => return error,
+    };
+    match handle.network().published_ports().await {
+        Ok(ports) => Json(ports).into_response(),
+        Err(error) => error_from_boxlite(&error),
+    }
+}

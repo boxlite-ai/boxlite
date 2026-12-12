@@ -44,7 +44,7 @@ fn memory_checkpoint_archive_prechecks_manifest_and_roundtrips_payload() {
         3,
     )
     .unwrap();
-    let rejected = extract_archive_with_manifest(&archive_path, &extract_dir, |manifest| {
+    let rejected = extract_archive_with_manifest(&archive_path, &extract_dir, |manifest, _| {
         assert_eq!(manifest.version, MEMORY_CHECKPOINT_ARCHIVE_VERSION);
         assert_eq!(
             manifest
@@ -61,7 +61,7 @@ fn memory_checkpoint_archive_prechecks_manifest_and_roundtrips_payload() {
     assert_eq!(std::fs::read_dir(&extract_dir).unwrap().count(), 0);
 
     let (manifest, extracted) =
-        extract_archive_with_manifest(&archive_path, &extract_dir, |_| Ok(())).unwrap();
+        extract_archive_with_manifest(&archive_path, &extract_dir, |_, _| Ok(())).unwrap();
     assert_eq!(manifest.version, MEMORY_CHECKPOINT_ARCHIVE_VERSION);
     let extract_dir = extracted.path();
     assert!(!extract_dir.join(MANIFEST_FILENAME).exists());
@@ -107,7 +107,7 @@ fn v1_to_v7_legacy_archives_deserialize_and_unpack_without_v8_fields() {
         builder.finish().unwrap();
     }
     let (v1_parsed, v1_extracted) =
-        extract_archive_with_manifest(&v1_archive, &extract_root, |m| {
+        extract_archive_with_manifest(&v1_archive, &extract_root, |m, _| {
             assert_eq!(m.version, 1);
             assert!(m.box_options.is_none());
             assert_eq!(m.memory_checkpoint, None);
@@ -158,7 +158,7 @@ fn v1_to_v7_legacy_archives_deserialize_and_unpack_without_v8_fields() {
         build_zstd_tar_archive(&archive_path, &manifest_path, &disk_path, 1).unwrap();
 
         let (manifest, extracted) =
-            extract_archive_with_manifest(&archive_path, &extract_root, |m| {
+            extract_archive_with_manifest(&archive_path, &extract_root, |m, _| {
                 assert_eq!(m.version, version);
                 assert_eq!(m.memory_checkpoint, None);
                 Ok(())
@@ -204,7 +204,7 @@ fn leading_manifest_failures_precede_tempdir_and_link_rejections_clean_up() {
             .unwrap();
         builder.finish().unwrap();
     }
-    let err = extract_archive_with_manifest(&reordered_archive, &extract_root, |_| Ok(()))
+    let err = extract_archive_with_manifest(&reordered_archive, &extract_root, |_, _| Ok(()))
         .expect_err("non-leading manifest must be rejected");
     assert!(
         err.to_string()
@@ -226,7 +226,7 @@ fn leading_manifest_failures_precede_tempdir_and_link_rejections_clean_up() {
             .unwrap();
         builder.finish().unwrap();
     }
-    let err = extract_archive_with_manifest(&symlink_manifest_archive, &extract_root, |_| Ok(()))
+    let err = extract_archive_with_manifest(&symlink_manifest_archive, &extract_root, |_, _| Ok(()))
         .expect_err("symlink manifest must be rejected");
     assert!(
         err.to_string()
@@ -255,7 +255,7 @@ fn leading_manifest_failures_precede_tempdir_and_link_rejections_clean_up() {
             .unwrap();
         builder.finish().unwrap();
     }
-    let err = extract_archive_with_manifest(&link_payload_archive, &extract_root, |_| Ok(()))
+    let err = extract_archive_with_manifest(&link_payload_archive, &extract_root, |_, _| Ok(()))
         .expect_err("link payload member must be rejected");
     assert!(err.to_string().contains(disk_filenames::CONTAINER_DISK));
     assert_eq!(std::fs::read_dir(&extract_root).unwrap().count(), 0);
@@ -300,7 +300,7 @@ fn duplicate_trailing_manifest_rejected_for_exact_and_dot_slash_paths() {
             assert_eq!(second_path.path_bytes().as_ref(), dup_name.as_bytes());
         }
 
-        let err = extract_archive_with_manifest(&archive_path, &extract_root, |_| Ok(()))
+        let err = extract_archive_with_manifest(&archive_path, &extract_root, |_, _| Ok(()))
             .expect_err("duplicate trailing manifest must be rejected");
         assert!(
             matches!(err, BoxliteError::Storage(ref msg) if msg.contains("duplicate manifest.json")),
@@ -350,7 +350,7 @@ fn oversized_leading_manifest_rejected_before_tempdir() {
         builder.finish().unwrap();
     }
 
-    let err = extract_archive_with_manifest(&archive_path, &extract_root, |_| Ok(()))
+    let err = extract_archive_with_manifest(&archive_path, &extract_root, |_, _| Ok(()))
         .expect_err("oversized manifest must be rejected");
     assert!(matches!(err, BoxliteError::Storage(ref msg) if msg.contains("exceeds")));
     assert_eq!(std::fs::read_dir(&extract_root).unwrap().count(), 0);
@@ -376,7 +376,7 @@ fn legacy_memory_checkpoint_json_preserves_unsupported_error() {
         builder.finish().unwrap();
     }
 
-    let err = extract_archive_with_manifest(&archive_path, &extract_root, |_| Ok(()))
+    let err = extract_archive_with_manifest(&archive_path, &extract_root, |_, _| Ok(()))
         .expect_err("legacy memory_checkpoint JSON must return Unsupported");
     assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
     assert_eq!(std::fs::read_dir(&extract_root).unwrap().count(), 0);
@@ -409,7 +409,7 @@ fn path_traversal_member_rejected_and_cleaned_up() {
         builder.finish().unwrap();
     }
 
-    let err = extract_archive_with_manifest(&archive_path, &extract_root, |_| Ok(()))
+    let err = extract_archive_with_manifest(&archive_path, &extract_root, |_, _| Ok(()))
         .expect_err("path traversal member must be rejected");
     assert!(matches!(err, BoxliteError::Storage(ref msg) if msg.contains("unsafe member path")));
     assert_eq!(std::fs::read_dir(&extract_root).unwrap().count(), 0);
@@ -462,7 +462,7 @@ fn v8_manifest_rejected_while_max_supported_version_is_7() {
     )
     .unwrap();
 
-    let err = extract_archive_with_manifest(&archive_path, &extract_root, |manifest| {
+    let err = extract_archive_with_manifest(&archive_path, &extract_root, |manifest, _| {
         if manifest.version > MAX_SUPPORTED_VERSION {
             return Err(BoxliteError::Storage(format!(
                 "Unsupported archive version {} (max supported: {})",

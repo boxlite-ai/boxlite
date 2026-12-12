@@ -305,7 +305,7 @@ pub(crate) fn extract_archive(archive_path: &Path, dest_dir: &Path) -> BoxliteRe
 pub(crate) fn extract_archive_with_manifest(
     archive_path: &Path,
     temp_root: &Path,
-    validate: impl FnOnce(&ArchiveManifest) -> BoxliteResult<()>,
+    validate: impl FnOnce(&ArchiveManifest, &str) -> BoxliteResult<()>,
 ) -> BoxliteResult<(ArchiveManifest, tempfile::TempDir)> {
     use std::io::Read;
 
@@ -332,9 +332,10 @@ pub(crate) fn extract_archive_with_manifest(
         entry
             .read_to_string(&mut json)
             .map_err(|e| storage_io("Failed to read manifest.json", e))?;
-        parse_archive_manifest(&json)?
+        let manifest = parse_archive_manifest(&json)?;
+        validate(&manifest, &json)?;
+        manifest
     };
-    validate(&manifest)?;
 
     let temp_dir = tempfile::tempdir_in(temp_root)
         .map_err(|e| storage_io("Failed to create temp directory", e))?;
