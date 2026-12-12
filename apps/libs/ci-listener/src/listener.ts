@@ -3,7 +3,6 @@ import { ScaleSetController, ScaleSetWork } from './scale-set-controller'
 import type { ScaleSetEvent, ScaleSetFailure } from './scale-set-diagnostics'
 import type { JobObservation } from './job-observation'
 import { ActionsScaleSets } from './scale-set-client'
-import { selectRunnerLabels } from './resource-labels'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ExecutionJournal } from './execution/journal'
@@ -12,7 +11,7 @@ import { DiscoveryRequest, DiscoverySnapshot } from './directory'
 import { PoolBackend, PoolSettings, WorkerEvent, WorkerPool } from './execution/pool'
 import { LeaseLost, StateConflict, StateCorrupt, StateRecord } from './state/database'
 import { ExecutionLease, ListenerState } from './state/store'
-import { matches, pendingJob, rejectQueuedJob, repositories } from './scheduling'
+import { matches, noticeLabel, pendingJob, rejectQueuedJob, repositories } from './scheduling'
 import { VerifiedWebhook } from './webhook'
 import type { AppDeliveryRecovery } from './replay/recovery'
 import { CapacityProvider, captureCapacity, closedCapacity } from './capacity'
@@ -354,6 +353,7 @@ export class Listener {
     session.recoveryAfter = recovery.after
     signal.throwIfAborted()
     this.options.host.recovery?.step(lease, signal)
+    session.setWork.inboxRead++
     const records = await this.options.state.recover(lease, 100000, ['notice/', 'wake/'])
     const wakes = records.filter((row) => row.key.startsWith('wake/'))
     for (const row of wakes) this.validateWake(row)
@@ -488,12 +488,8 @@ export class Listener {
           for (const job of jobs) {
             if (!matches(scope, job)) continue
             const row = job.record
-            const labels = object(row.payload) ? row.payload.labels : undefined
-            const selection =
-              Array.isArray(labels) && labels.every((label): label is string => typeof label === 'string')
-                ? selectRunnerLabels(labels, this.worker.labels)
-                : undefined
-            if (selection) notices.push({ row, label: selection.label })
+            const label = noticeLabel(row, this.worker.labels)
+            if (label) notices.push({ row, label })
             else await this.settle(lease, row)
           }
         }
@@ -577,15 +573,16 @@ export class Listener {
     if (current && runtime.sets) {
       for (const label of saved) runtime.sets.restoreLabel(label)
       session.savedSets?.delete(key)
+      // Restored sessions can retry DELETE while another label's worker scan is pending.
+      const rejection = runtime.backend.creationRejection?.()
+      runtime.sets.observe(rejection ? [] : notices)
       if (recovering && !runtime.workersRestored) {
         await runtime.sets.restoreWorkers()
         runtime.workersRestored = true
       }
-      const rejection = runtime.backend.creationRejection?.()
       if (rejection) {
         for (const { row } of notices) await rejectQueuedJob(this.options.state, session.lease, row, rejection)
       }
-      runtime.sets.observe(rejection ? [] : notices)
     }
     const targets = runtime.sets?.targets() ?? []
     const demand = targets.some((target) => target.assigned > 0)

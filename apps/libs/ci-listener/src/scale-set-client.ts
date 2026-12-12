@@ -217,6 +217,42 @@ export interface SetIdentity {
   name: string
   group: number
 }
+const drainCounters = [
+  'totalAvailableJobs',
+  'totalAcquiredJobs',
+  'totalAssignedJobs',
+  'totalRunningJobs',
+  'totalRegisteredRunners',
+  'totalBusyRunners',
+  'totalIdleRunners',
+]
+
+function setIdentity(
+  found: unknown,
+  name: string,
+  group: number,
+  labels: readonly string[],
+  original?: number,
+): SetIdentity {
+  if (
+    !object(found) ||
+    !positive(found.id) ||
+    (original !== undefined && found.id !== original) ||
+    found.name !== name ||
+    found.runnerGroupId !== group ||
+    !Array.isArray(found.labels) ||
+    found.labels.length !== labels.length ||
+    !labels.every(
+      (label) =>
+        Array.isArray(found.labels) &&
+        found.labels.some(
+          (item) => object(item) && typeof item.name === 'string' && item.name.toLowerCase() === label.toLowerCase(),
+        ),
+    )
+  )
+    return invalid()
+  return { id: found.id, name, group }
+}
 export interface SetMessage {
   id: number
   assigned?: number
@@ -287,7 +323,9 @@ export class ActionsScaleSets {
   }
   async service(path: string, call: Call, query?: URLSearchParams, sessionToken?: string): Promise<unknown> {
     if (!/^_apis\/[a-zA-Z0-9/-]+$/.test(path)) throw new Error('Invalid Actions service path')
-    const admin = await this.connection(call.signal)
+    return this.send(await this.connection(call.signal), path, call, query, sessionToken)
+  }
+  private async send(admin: Admin, path: string, call: Call, query?: URLSearchParams, sessionToken?: string) {
     const url = new URL(admin.url)
     url.pathname = url.pathname.replace(/\/$/, '') + '/' + path
     url.search = query?.toString() ?? ''
@@ -310,16 +348,8 @@ export class ActionsScaleSets {
     if (!/^[a-z0-9-]{1,128}$/.test(name) || !positive(group) || !labels.length) return invalid()
     const query = new URLSearchParams({ name, runnerGroupId: String(group) })
     let found: unknown
-    if (original !== undefined) {
-      if (!positive(original)) return invalid()
-      try {
-        found = await this.service(sets + '/' + original, { signal })
-      } catch (error) {
-        if (error instanceof GitHubRequestError && error.status === 404)
-          throw new ScaleSetRemoved('Managed scale set was removed')
-        throw error
-      }
-    } else found = one(await this.service(sets, { signal }, query))
+    if (original !== undefined) found = await this.original(original, signal)
+    else found = one(await this.service(sets, { signal }, query))
     if (found === undefined) {
       found = await this.service(sets, {
         method: 'POST',
@@ -332,24 +362,39 @@ export class ActionsScaleSets {
         }),
       })
     }
-    if (
-      !object(found) ||
-      !positive(found.id) ||
-      (original !== undefined && found.id !== original) ||
-      found.name !== name ||
-      found.runnerGroupId !== group ||
-      !Array.isArray(found.labels) ||
-      found.labels.length !== labels.length ||
-      !labels.every(
-        (label) =>
-          Array.isArray(found.labels) &&
-          found.labels.some(
-            (item) => object(item) && typeof item.name === 'string' && item.name.toLowerCase() === label.toLowerCase(),
-          ),
-      )
-    )
-      return invalid()
-    return { id: found.id, name, group }
+    return setIdentity(found, name, group, labels, original)
+  }
+  private async original(id: number, signal?: AbortSignal) {
+    if (!positive(id)) return invalid()
+    const admin = await this.connection(signal)
+    try {
+      const found = await this.send(admin, sets + '/' + id, { signal })
+      if (found === null) throw new ScaleSetRemoved('Managed scale set was removed')
+      if (!object(found)) return invalid()
+      return found
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 404)
+        throw new ScaleSetRemoved('Managed scale set was removed')
+      throw error
+    }
+  }
+  async inspectRetirement(set: SetIdentity, labels: readonly string[], signal: AbortSignal) {
+    const found = await this.original(set.id, signal)
+    setIdentity(found, set.name, set.group, labels, set.id)
+    const stats = found.statistics
+    return {
+      drained: object(stats) && drainCounters.every((key) => stats[key] === 0),
+      incomplete: !object(stats) || drainCounters.some((key) => !natural(stats[key])),
+      available: object(stats) && natural(stats.totalAvailableJobs) ? stats.totalAvailableJobs : undefined,
+      assigned: object(stats) && natural(stats.totalAssignedJobs) ? stats.totalAssignedJobs : undefined,
+    }
+  }
+  async deleteSetIfIdle(id: number, signal: AbortSignal, isIdle: () => boolean) {
+    if (!positive(id)) return invalid()
+    const admin = await this.connection(signal)
+    if (!isIdle()) return false
+    await this.send(admin, sets + '/' + id, { method: 'DELETE', signal })
+    return true
   }
   async currentStatistics(id: number, signal: AbortSignal) {
     const raw = await this.service(sets + '/' + id, { signal })
