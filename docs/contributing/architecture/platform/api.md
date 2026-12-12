@@ -544,14 +544,19 @@ Platform operators register and manage runners through the administrator API. Ru
 
 | Method | Path                                                                         | What it does                                               |
 | ------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Creates access to the organization's Svix consumer portal. |
+| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Returns a Svix portal token and URL to a member.            |
 | `POST` | `/webhooks/organizations/{organizationId}/send`                          | Sends a webhook event to the organization.                 |
 | `GET`  | `/webhooks/organizations/{organizationId}/messages/{messageId}/attempts` | Lists delivery attempts for a webhook message.             |
 | `GET`  | `/webhooks/status`                                                       | Reports webhook service status.                            |
-| `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Reports whether organization webhooks are initialized.     |
-| `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Initializes webhooks for an organization.                  |
+| `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Finds or creates the Svix app for older SDK clients.       |
+| `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Ensures the Svix app exists for older admin clients.       |
 | `GET`  | `/audit`                                                                 | Lists audit records available to the caller.               |
 | `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records.                    |
+
+With Svix configured, every organization has webhook access by default.
+The first portal request or event creates the application if needed, using
+the organization ID as its UID. Existing subscriptions keep the same UID.
+See [webhook access and compatibility](../../../../apps/api/src/webhook/README.md).
 
 </details>
 

@@ -9,7 +9,6 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useWebhookAppPortalAccessQuery } from '@/hooks/queries/useWebhookAppPortalAccessQuery'
-import { useWebhookInitializationStatusQuery } from '@/hooks/queries/useWebhookInitializationStatusQuery'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { RefreshCcw } from '@/components/ui/icon'
 import React from 'react'
@@ -21,25 +20,8 @@ interface SvixProviderProps {
 
 export function SvixProvider({ children }: SvixProviderProps) {
   const { selectedOrganization } = useSelectedOrganization()
-  const {
-    data: appPortalAccess,
-    isLoading: isLoadingAppPortalAccess,
-    error: appPortalAccessError,
-    refetch: refetchAppPortalAccess,
-  } = useWebhookAppPortalAccessQuery(selectedOrganization?.id)
-  const {
-    data: initStatus,
-    isLoading: isLoadingInitStatus,
-    error: initStatusError,
-    refetch: refetchInitStatus,
-  } = useWebhookInitializationStatusQuery(selectedOrganization?.id)
-
-  const isLoading = isLoadingAppPortalAccess || isLoadingInitStatus
-  const error = appPortalAccessError || initStatusError
-  const refetch = () => {
-    refetchAppPortalAccess()
-    refetchInitStatus()
-  }
+  const organizationId = selectedOrganization?.id
+  const { data: appPortalAccess, isLoading, error, refetch } = useWebhookAppPortalAccessQuery(organizationId)
 
   if (isLoading) {
     return (
@@ -63,7 +45,7 @@ export function SvixProvider({ children }: SvixProviderProps) {
     )
   }
 
-  if (error || !appPortalAccess?.token || !initStatus?.svixApplicationId) {
+  if (error || !appPortalAccess?.token || !organizationId) {
     return (
       <PageLayout>
         <PageHeader>
@@ -88,7 +70,7 @@ export function SvixProvider({ children }: SvixProviderProps) {
   }
 
   return (
-    <SvixReactProvider token={appPortalAccess.token} appId={initStatus.svixApplicationId}>
+    <SvixReactProvider key={organizationId} token={appPortalAccess.token} appId={organizationId}>
       {children}
     </SvixReactProvider>
   )

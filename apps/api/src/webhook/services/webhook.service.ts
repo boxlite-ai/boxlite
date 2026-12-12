@@ -4,13 +4,29 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, Logger, OnModuleInit, NotFoundException } from '@nestjs/common'
+import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common'
+import { ApiException, ApplicationOut, Svix } from 'svix'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
-import { Svix } from 'svix'
 import { Organization } from '../../organization/entities/organization.entity'
-import { InjectRepository } from '@nestjs/typeorm'
-import { WebhookInitialization } from '../entities/webhook-initialization.entity'
-import { Repository } from 'typeorm'
+import { OrganizationService } from '../../organization/services/organization.service'
+
+function applicationFor(organization: Organization) {
+  // Svix rejects control characters and empty application names.
+  const name = organization.name.replace(/\p{Cc}/gu, ' ').trim()
+  return { uid: organization.id, name: name || organization.id }
+}
+
+// Two first requests can race to insert the same application UID. A second
+// request finds the winner. Preserve any event ID so a duplicate stays a conflict.
+async function retryApplicationConflict<T>(request: () => Promise<T>): Promise<T> {
+  try {
+    return await request()
+  } catch (error) {
+    if (!(error instanceof ApiException) || error.code !== 409) throw error
+    return request()
+  }
+}
 
 @Injectable()
 export class WebhookService implements OnModuleInit {
@@ -19,136 +35,44 @@ export class WebhookService implements OnModuleInit {
 
   constructor(
     private readonly configService: TypedConfigService,
-    @InjectRepository(WebhookInitialization)
-    private readonly webhookInitializationRepository: Repository<WebhookInitialization>,
+    private readonly organizations: OrganizationService,
   ) {}
 
-  async onModuleInit() {
-    const svixAuthToken = this.configService.get('webhook.authToken')
-    if (svixAuthToken) {
-      const serverUrl = this.configService.get('webhook.serverUrl')
-      if (serverUrl) {
-        this.svix = new Svix(svixAuthToken, { serverUrl })
-      } else {
-        this.svix = new Svix(svixAuthToken)
-        //this.svix.eventType.importOpenapi
-      }
-      this.logger.log('Svix webhook service initialized')
-    } else {
+  onModuleInit() {
+    const token = this.configService.get('webhook.authToken')
+    if (!token) {
       this.logger.warn('SVIX_AUTH_TOKEN not configured, webhook service disabled')
-    }
-  }
-
-  /**
-   * Get webhook initialization status for an organization
-   */
-  async getInitializationStatus(organizationId: string): Promise<WebhookInitialization | null> {
-    return this.webhookInitializationRepository.findOne({
-      where: { organizationId },
-    })
-  }
-
-  // TODO: Remove this once we decide to open webhooks to all organizations
-  // @OnEvent(OrganizationEvents.CREATED)
-  async handleOrganizationCreated(organization: Organization) {
-    if (!this.svix) {
-      this.logger.debug('Svix not configured, skipping webhook creation')
       return
     }
-
-    try {
-      // Create a new Svix application for this organization
-      const svixAppId = await this.createSvixApplication(organization)
-      this.logger.log(`Created Svix application for organization ${organization.id}: ${svixAppId}`)
-    } catch (error) {
-      this.logger.error(`Failed to create Svix application for organization ${organization.id}:`, error)
-    }
+    const serverUrl = this.configService.get('webhook.serverUrl')
+    this.svix = new Svix(token, serverUrl ? { serverUrl } : {})
+    this.logger.log('Svix webhook service initialized')
   }
 
-  /**
-   * Create a Svix application for an organization
-   */
-  async createSvixApplication(organization: Organization): Promise<string> {
-    if (!this.svix) {
-      throw new Error('Svix not configured')
-    }
-
-    let existingWebhookInitialization = await this.getInitializationStatus(organization.id)
-    if (existingWebhookInitialization && existingWebhookInitialization.svixApplicationId) {
-      this.logger.warn(
-        `Svix application already exists for organization ${organization.id}: ${existingWebhookInitialization.svixApplicationId}`,
-      )
-      return existingWebhookInitialization.svixApplicationId
-    } else {
-      existingWebhookInitialization = new WebhookInitialization()
-      existingWebhookInitialization.organizationId = organization.id
-      existingWebhookInitialization.svixApplicationId = null
-      existingWebhookInitialization.retryCount = -1
-      existingWebhookInitialization.lastError = null
-    }
-
-    try {
-      const svixApp = await this.svix.application.getOrCreate({
-        name: organization.name,
-        uid: organization.id,
-      })
-      existingWebhookInitialization.svixApplicationId = svixApp.id
-      existingWebhookInitialization.retryCount = existingWebhookInitialization.retryCount + 1
-      existingWebhookInitialization.lastError = null
-
-      await this.webhookInitializationRepository.save(existingWebhookInitialization)
-
-      this.logger.log(`Created Svix application for organization ${organization.id}: ${svixApp.id}`)
-      return svixApp.id
-    } catch (error) {
-      existingWebhookInitialization.retryCount = existingWebhookInitialization.retryCount + 1
-      existingWebhookInitialization.lastError = String(error)
-      await this.webhookInitializationRepository.save(existingWebhookInitialization)
-      this.logger.error(`Failed to create Svix application for organization ${organization.id}:`, error)
-      throw error
-    }
+  isEnabled(): boolean {
+    return this.svix !== null
   }
 
-  /**
-   * Send a webhook message to all endpoints of an organization
-   */
-  async sendWebhook(organizationId: string, eventType: string, payload: any, eventId?: string): Promise<void> {
-    if (!this.svix) {
-      this.logger.debug('Svix not configured, skipping webhook delivery')
-      return
-    }
-
-    try {
-      // Check if webhooks are initialized for this organization
-      const isInitialized = await this.getInitializationStatus(organizationId)
-
-      if (!isInitialized) {
-        this.logger.log(`Webhooks not initialized for organization ${organizationId}, creating Svix application now...`)
-        // For now, we'll just log that initialization is needed
-        // The actual initialization should be done through the API or event handler
-        this.logger.warn(
-          `Organization ${organizationId} needs webhook initialization. Please use the initialization API endpoint.`,
-        )
-        return
-      }
-
-      // Send the webhook message
-      await this.svix.message.create(organizationId, {
-        eventType,
-        payload,
-        eventId,
-      })
-
-      this.logger.debug(`Sent webhook ${eventType} to organization ${organizationId}`)
-    } catch (error) {
-      this.logger.error(`Failed to send webhook ${eventType} to organization ${organizationId}:`, error)
-      throw error
-    }
+  // Compatibility for clients that request application metadata separately.
+  async getOrCreateApplication(organization: Organization): Promise<ApplicationOut> {
+    const svix = this.svix
+    if (!svix) throw new Error('Svix not configured')
+    return retryApplicationConflict(() => svix.application.getOrCreate(applicationFor(organization)))
   }
 
-  /**
-   * Get webhook delivery attempts for a message
-   */
+  async sendWebhook(organizationId: string, eventType: string, payload: unknown, eventId?: string): Promise<void> {
+    const svix = this.svix
+    if (!svix || !organizationId || organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) return
+
+    const organization = await this.organizations.findOne(organizationId, true)
+    if (!organization) return
+
+    const application = applicationFor(organization)
+    await retryApplicationConflict(() =>
+      svix.message.create(application.uid, { application, eventType, payload, eventId }),
+    )
+  }
+
   async getMessageAttempts(organizationId: string, messageId: string): Promise<any[]> {
     if (!this.svix) {
       throw new Error('Svix not configured')
@@ -163,31 +87,16 @@ export class WebhookService implements OnModuleInit {
     }
   }
 
-  /**
-   * Check if webhook service is enabled
-   */
-  isEnabled(): boolean {
-    return this.svix !== null
-  }
+  async getAppPortalAccess(organization: Organization): Promise<{ token: string; url: string }> {
+    const svix = this.svix
+    if (!svix) throw new Error('Svix not configured')
 
-  /**
-   * Get Svix Consumer App Portal access for an organization
-   */
-  async getAppPortalAccess(organizationId: string): Promise<{ token: string; url: string }> {
-    if (!this.svix) {
-      throw new Error('Svix not configured')
-    }
+    const application = applicationFor(organization)
     try {
-      const appPortalAccess = await this.svix.authentication.appPortalAccess(organizationId, {})
-      this.logger.debug(`Generated app portal access for organization ${organizationId}`)
-      return {
-        token: appPortalAccess.token,
-        url: appPortalAccess.url,
-      }
+      return await retryApplicationConflict(() => svix.authentication.appPortalAccess(application.uid, { application }))
     } catch (error) {
-      this.logger.debug(`Failed to generate app portal access for organization ${organizationId}:`, error)
-      if (error.code === 404) {
-        throw new NotFoundException(`Organization ${organizationId} not found in Svix`)
+      if (error instanceof ApiException && error.code === 404) {
+        throw new NotFoundException(`Organization ${organization.id} not found in Svix`)
       }
       throw error
     }

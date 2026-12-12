@@ -1,10 +1,19 @@
 # Webhook Service
 
-This service provides webhook functionality using [Svix](https://svix.com) as the webhook delivery provider. It automatically creates Svix applications for new organizations and sends webhooks for various events.
+Every existing and new organization can use webhooks when the deployment has
+[Svix](https://svix.com) configured. Members can open the portal without asking
+an administrator to enable access. They still need to subscribe an endpoint
+to receive events.
+
+The first portal request or event includes the organization ID as the Svix
+application UID and the organization name as its display name. Svix creates
+the application if needed and reuses the same UID for existing subscriptions.
+BoxLite stores no per-organization webhook flag and needs no backfill.
 
 ## Configuration
 
-Set the following environment variables:
+Set `SVIX_AUTH_TOKEN` on the API. Self-hosted Svix deployments can also set
+`SVIX_SERVER_URL`.
 
 ```bash
 # Required: Your Svix authentication token
@@ -22,15 +31,32 @@ SVIX_SERVER_URL=https://your-svix-instance.com
 POST /api/webhooks/organizations/{organizationId}/app-portal-access
 ```
 
-**Response:**
+The API checks organization access and returns two credentials. Keep both
+values private.
 
 ```json
 {
+  "token": "appsk_...",
   "url": "https://app.svix.com/consumer/..."
 }
 ```
 
-Returns a URL that provides access to the Svix Consumer App Portal for managing webhook endpoints, viewing delivery attempts, and monitoring webhook performance.
+Open `url` to manage endpoints and view delivery attempts in the Svix Consumer
+App Portal. The embedded Dashboard client uses `token` and the selected
+organization ID as the application UID.
+
+### Older SDK clients
+
+Clients can skip both initialization calls. Under
+`/api/webhooks/organizations/{organizationId}`, the following routes remain
+available for compatibility.
+
+| Route | Behavior |
+| --- | --- |
+| `GET /initialization-status` | Finds or creates the Svix application and returns its ID and timestamps. `retryCount` is zero and `lastError` is null. Returns 404 when Svix is disabled. |
+| `POST /initialize` | Lets a system administrator ensure the Svix application exists. This call grants no permission. |
+
+Manual sends, delivery attempt queries and service status also require a system administrator.
 
 ### Send Custom Webhook
 
@@ -42,7 +68,7 @@ POST /api/webhooks/organizations/{organizationId}/send
 
 ```json
 {
-  "eventType": "custom.event",
+  "eventType": "box.created",
   "payload": {
     "message": "Hello from BoxLite!",
     "timestamp": "2025-01-01T00:00:00.000Z"
@@ -188,7 +214,7 @@ Use the Svix Play webhook debugger during development:
 
 For local development without Svix:
 
-1. Set `SVIX_AUTH_TOKEN` to an empty string or invalid value
+1. Leave `SVIX_AUTH_TOKEN` unset or empty
 2. The service will log warnings but continue to function
 3. Event handlers will skip webhook delivery when disabled
 4. Use the status endpoint to verify configuration
