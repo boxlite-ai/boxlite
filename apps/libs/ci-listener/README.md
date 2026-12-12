@@ -480,7 +480,9 @@ Shutdown keeps the registration and can interrupt a drain before the listener re
 
 Background checks leave the last of each scope's 64 session slots for new demand. A queued job can use the original registration while it still exists. A confirmed missing ID needs no replacement until a job arrives.
 
-For an idle ID, the listener reads the registration, opens a session, polls at normal and zero capacity, then rechecks the registration before deletion. Both polls can take a full long-poll interval. A parked name without an ID or outstanding work incurs no Actions requests on takeover.
+For an idle ID, the listener reads the registration before requesting credentials. If the scan raced with retirement and only the parked name remains, the listener skips GitHub entirely. A later notice can still open the replacement under that name.
+
+For a surviving ID, the listener checks authority, opens a session, polls at normal and zero capacity, then rechecks the registration before deletion. Both polls can take a full long-poll interval.
 
 After retirement an idle repository incurs no per-label capacity reads or Actions polls. Lease renewal, inbox discovery and bounded repository scans continue. A missed webhook can delay the first job until compensation finds it.
 

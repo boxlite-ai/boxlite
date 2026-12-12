@@ -328,6 +328,7 @@ const scenarios = [
   'wakes an idle set on rollover after a notice enters the first snapshot',
   'wakes an idle set on rollover after a notice interrupts the new drain',
   'leaves an idle set parked on rollover after confirmed deletion',
+  'avoids GitHub on rollover when a stale scan still lists an idle set after confirmed deletion',
   'parks an idle set on rollover after the original ID disappeared',
   'leaves a session for fresh demand during paged idle recovery',
   'acknowledges a late completion when the last worker releases first on an idle set',
@@ -832,6 +833,9 @@ for (const storage of ['sqlite', 'postgres'])
               if (rollover) {
                 expect(pool.chargedInSet(9)).toBe(0)
                 const deleted = scenario.includes('confirmed deletion')
+                const snapshot = scenario.includes('stale scan')
+                  ? await ScaleSetController.recover(state, session.lease)
+                  : undefined
                 const missing = scenario.includes('disappeared')
                 const queued = scenario.includes('first snapshot')
                 const interrupt = !queued && scenario.includes('interrupts')
@@ -867,6 +871,8 @@ for (const storage of ['sqlite', 'postgres'])
                 const actions = () =>
                   fixture.requests.slice(requests).filter((call) => /runnerscalesets|\/messages/.test(call))
                 const firstCycle = deferred<Parameters<Listener['cycle']>[0]>()
+                // Replay a real scan that finished before the parking write, on a backend with no connection.
+                const scan = snapshot && jest.spyOn(ScaleSetController, 'recover').mockResolvedValueOnce(snapshot)
                 stop = start(false)
                 if (!listener) throw Error('Expected a successor')
                 const next = listener['cycle'].bind(listener)
@@ -874,8 +880,14 @@ for (const storage of ['sqlite', 'postgres'])
                   await next(...args)
                   firstCycle.resolve(args[0])
                 }
-                const recovered = await firstCycle.promise
-                expect(recovered.runtimes.has(key)).toBe(!deleted)
+                const recovered = await firstCycle.promise.finally(() => scan?.mockRestore())
+                expect(recovered.runtimes.has(key)).toBe(!deleted || !!snapshot)
+                if (snapshot) {
+                  const sets = recovered.runtimes.get(key)?.sets
+                  if (!sets) throw Error('Expected the saved idle registration to be checked')
+                  await until(() => !sets['lanes'].size, nextTurn)
+                  expect(fixture.requests.slice(requests)).toEqual([])
+                }
                 if (duringDiscovery) {
                   expect(recovered.runtimes.get(key)?.sets?.['demand'].has('boxlite')).toBe(true)
                   expect(observe).toHaveBeenCalledWith(
