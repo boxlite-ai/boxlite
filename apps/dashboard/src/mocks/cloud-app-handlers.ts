@@ -131,7 +131,8 @@ export function cloudAppHandlers() {
     clientId: null,
     managedAvailable: true,
   }))
-  const empty = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('appsPreview') === 'empty'
+  const empty =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('appsPreview') === 'empty'
   const apps = new Map((empty ? [] : [live, draftApp('starter')]).map((app) => [app.id, app]))
   const deleted = new Map<string, { app: AppDetail; deletedAt: string; purgeAfter: string }>()
   const base = `*/v1/${MOCK_ORGANIZATION_ID}/apps`

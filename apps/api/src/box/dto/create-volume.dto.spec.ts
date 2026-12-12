@@ -51,9 +51,9 @@ describe('CreateVolumeDto filestore instance', () => {
   it('validates names matching the runner path-safety grammar', async () => {
     for (const instance of ['ml-scratch', 'a', 'vol-1']) {
       expect(await validate(plainToInstance(CreateVolumeDto, { instance }))).toHaveLength(0)
-      expect(await validate(plainToInstance(CreateVolumeDto, { storageBackend: 'performance', instance }))).toHaveLength(
-        0,
-      )
+      expect(
+        await validate(plainToInstance(CreateVolumeDto, { storageBackend: 'performance', instance })),
+      ).toHaveLength(0)
     }
   })
 

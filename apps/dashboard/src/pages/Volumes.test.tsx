@@ -43,9 +43,7 @@ const state = vi.hoisted(() => ({
   errorReason: undefined as string | undefined,
   storageBackend: 'standard',
   instance: undefined as string | undefined,
-  capabilities: undefined as
-    | { object_storage_enabled?: boolean; filestore_enabled?: boolean }
-    | undefined,
+  capabilities: undefined as { object_storage_enabled?: boolean; filestore_enabled?: boolean } | undefined,
   capabilitiesLoading: false,
   capabilitiesFetching: false,
   capabilitiesError: false,
@@ -485,7 +483,9 @@ describe('Volumes storage selection', () => {
     )
 
     expect(document.querySelector('.console-floating-surface[role="listbox"]')).not.toBeNull()
-    expect(document.querySelector('[role="listbox"]')?.textContent).toContain('Performance (Low-Latency IO) · Contact to apply')
+    expect(document.querySelector('[role="listbox"]')?.textContent).toContain(
+      'Performance (Low-Latency IO) · Contact to apply',
+    )
   })
 
   it('keeps unconfigured Performance storage visible but disabled', async () => {

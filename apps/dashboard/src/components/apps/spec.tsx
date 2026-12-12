@@ -134,7 +134,12 @@ export function CopyIconButton({
 }
 
 /** A prompt to hand to the agent: a bordered code surface with one copy action. */
-export function PromptBlock({ label, text, compact, forAgent = false }: {
+export function PromptBlock({
+  label,
+  text,
+  compact,
+  forAgent = false,
+}: {
   label?: string
   text: string
   compact?: boolean

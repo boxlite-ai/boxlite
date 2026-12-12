@@ -17,7 +17,8 @@ export const useSetDefaultPaymentMethodMutation = () => {
   const queryClient = useQueryClient()
 
   return useMutation<void, unknown, SetDefaultPaymentMethodVariables>({
-    mutationFn: ({ organizationId, paymentMethodId }) => billingApi.setDefaultPaymentMethod(organizationId, paymentMethodId),
+    mutationFn: ({ organizationId, paymentMethodId }) =>
+      billingApi.setDefaultPaymentMethod(organizationId, paymentMethodId),
     onSuccess: async (_data, { organizationId }) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.billing.paymentMethods(organizationId) }),

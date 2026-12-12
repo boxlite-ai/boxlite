@@ -79,7 +79,9 @@ describe('CheckpointService cache projection', () => {
     })
     // The snapshot must land before the runner is notified: a notification
     // failure must not leave the committed pending state unwritten.
-    expect(cache.invalidateAndWait.mock.invocationCallOrder[0]).toBeLessThan(jobs.notifyRunner.mock.invocationCallOrder[0])
+    expect(cache.invalidateAndWait.mock.invocationCallOrder[0]).toBeLessThan(
+      jobs.notifyRunner.mock.invocationCallOrder[0],
+    )
     expect(box.pending).toBe(true)
     // The write-through carries the DB-monotonic stamp returned by the committed
     // update, not a client-side clock.

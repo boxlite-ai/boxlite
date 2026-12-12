@@ -17,9 +17,11 @@ vi.hoisted(() => {
 
 it('uses the same-origin API prefix when the preview launcher clears the API URL', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  const fetchConfig = vi.fn().mockResolvedValue(
-    new Response(JSON.stringify({ oidc: { issuer: 'https://auth.example.test', clientId: 'dashboard' } })),
-  )
+  const fetchConfig = vi
+    .fn()
+    .mockResolvedValue(
+      new Response(JSON.stringify({ oidc: { issuer: 'https://auth.example.test', clientId: 'dashboard' } })),
+    )
   vi.stubGlobal('fetch', fetchConfig)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const host = document.createElement('div')

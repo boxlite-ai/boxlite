@@ -16,7 +16,10 @@ import { OrganizationUserDto } from '../dto/organization-user.dto'
 import { OrganizationUser } from '../entities/organization-user.entity'
 import { OrganizationRole } from '../entities/organization-role.entity'
 import { OrganizationMemberRole } from '../enums/organization-member-role.enum'
-import { isCurrentResourcePermission, OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
+import {
+  isCurrentResourcePermission,
+  OrganizationResourcePermission,
+} from '../enums/organization-resource-permission.enum'
 import { OrganizationInvitationAcceptedEvent } from '../events/organization-invitation-accepted.event'
 import { OrganizationResourcePermissionsUnassignedEvent } from '../events/organization-resource-permissions-unassigned.event'
 import { OrganizationUserRemovedEvent } from '../events/organization-user-removed.event'

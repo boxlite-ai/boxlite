@@ -113,9 +113,7 @@ describe('runner proxy telemetry', () => {
     const boxService = {
       findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       findOneByIdOrName:
-        disconnectBeforeLookup || deferLookup
-          ? jest.fn(() => pendingLookup)
-          : jest.fn().mockResolvedValue(box),
+        disconnectBeforeLookup || deferLookup ? jest.fn(() => pendingLookup) : jest.fn().mockResolvedValue(box),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
     }
     const controller = new BoxliteProxyController(

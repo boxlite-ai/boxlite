@@ -232,10 +232,18 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
 
     await expect(
       dataSource.transaction(async (manager) => {
-        await service.createJob(manager, JobType.CREATE_BOX, sibling.runnerId, ResourceType.BOX, sibling.id, undefined, {
-          direct: true,
-          boxSnapshot: siblingSnapshot,
-        })
+        await service.createJob(
+          manager,
+          JobType.CREATE_BOX,
+          sibling.runnerId,
+          ResourceType.BOX,
+          sibling.id,
+          undefined,
+          {
+            direct: true,
+            boxSnapshot: siblingSnapshot,
+          },
+        )
         await service.createJob(manager, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
           direct: true,
           boxSnapshot: snapshot,

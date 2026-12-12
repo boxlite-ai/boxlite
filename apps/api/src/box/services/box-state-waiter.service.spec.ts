@@ -116,10 +116,14 @@ describe('BoxStateWaiterService', () => {
     jest.useFakeTimers()
     const { waiter, boxService } = makeWaiter()
     boxService.findOneByIdOrName.mockImplementation(
-      (_id: string, _organizationId: string, _returnDestroyed?: unknown, _lockTimeoutMs?: unknown, cacheOff?: boolean) =>
-        cacheOff === false
-          ? Promise.resolve({ id: 'box-1', state: BoxState.STARTING })
-          : new Promise(() => undefined),
+      (
+        _id: string,
+        _organizationId: string,
+        _returnDestroyed?: unknown,
+        _lockTimeoutMs?: unknown,
+        cacheOff?: boolean,
+      ) =>
+        cacheOff === false ? Promise.resolve({ id: 'box-1', state: BoxState.STARTING }) : new Promise(() => undefined),
     )
     const pending = waiter
       .waitForStarted('box-1', 'org-1', 30, undefined, { id: 'box-1', state: BoxState.CREATING })
@@ -378,7 +382,7 @@ describe('BoxStateWaiterService', () => {
    * settles the plain timeout instead of hanging the last thing that could
    * settle the wait.
    */
-  it('still settles at the timeout when the diagnostic read\'s enrichment hangs', async () => {
+  it("still settles at the timeout when the diagnostic read's enrichment hangs", async () => {
     jest.useFakeTimers()
     const { waiter, boxService } = makeWaiter(BoxState.CREATING)
     boxService.toBoxDto.mockImplementation((box: any) =>
