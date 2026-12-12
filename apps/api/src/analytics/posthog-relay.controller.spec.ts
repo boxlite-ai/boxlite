@@ -109,7 +109,7 @@ describe('PostHog relay', () => {
     expect(res.status).toBe(200)
     expect(dispatched).toEqual([{ subjects: { users: ['member'], organizations: [org] }, at: expect.any(Date) }])
     expect(received).toHaveLength(1)
-    expect(received[0].url).toBe('/s/?compression=gzip-js&ver=1.373.5')
+    expect(received[0].url).toBe('/s/?ip=0&compression=gzip-js')
     expect(received[0].body).toEqual(body)
     expect(received[0].headers['content-type']).toBe('text/plain')
     expect(received[0].headers).not.toHaveProperty('cookie')
@@ -117,12 +117,22 @@ describe('PostHog relay', () => {
     expect(received[0].headers).not.toHaveProperty('x-forwarded-for')
   })
 
+  it('forwards only known query parameters with known values', async () => {
+    const res = await post(`${org}/posthog/e/?compression=gzip-js&ip=1&_=1&ver=1.373.5&next=//evil.example`, '{}')
+    expect(res.status).toBe(200)
+    await post(`${org}/posthog/flags/?v=2&only_evaluate_survey_feature_flags=true&compression=evil`, '{}')
+    expect(received.map((r) => r.url)).toEqual([
+      '/e/?ip=0&compression=gzip-js',
+      '/flags/?ip=0&v=2&only_evaluate_survey_feature_flags=true',
+    ])
+  })
+
   it('forwards an uncompressed JSON batch untouched by the API body parsers', async () => {
     const body = '{"event":"$exception","properties":{"$exception_list":[]}}'
     const res = await post(`${org}/posthog/e/`, body, { 'Content-Type': 'application/json' })
     expect(res.status).toBe(200)
     expect(received.map((r) => [r.url, r.headers['content-type'], r.body.toString()])).toEqual([
-      ['/e/', 'application/json', body],
+      ['/e/?ip=0', 'application/json', body],
     ])
   })
 
@@ -177,7 +187,7 @@ describe('PostHog relay', () => {
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ ok: 1 })
     expect(dispatched).toHaveLength(0)
-    expect(received.map((r) => [r.url, r.body.toString()])).toEqual([['/flags/?v=2', '{"distinct_id":"member"}']])
+    expect(received.map((r) => [r.url, r.body.toString()])).toEqual([['/flags/?ip=0&v=2', '{"distinct_id":"member"}']])
     expect(received[0].headers).not.toHaveProperty('authorization')
   })
 

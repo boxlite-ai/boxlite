@@ -95,7 +95,7 @@ export class PostHogRelayController {
     if (token !== this.token) throw new NotFoundException()
     await this.consent.requireMember(actor.userId, org)
     const upstream = await fetch(
-      `${posthogUpstream(host, 'assets')}/array/${encodeURIComponent(token)}/config${query(req)}`,
+      `${posthogUpstream(host, 'assets')}/array/${encodeURIComponent(this.token ?? '')}/config${query(req)}`,
       {
         signal: AbortSignal.timeout(relayTimeoutMs),
       },
@@ -121,9 +121,21 @@ export class PostHogRelayController {
   }
 }
 
+/** posthog-js query parameters PostHog acts on, with the only values it sends. */
+const forwardedParams: Record<string, string[]> = {
+  compression: ['gzip-js', 'base64'],
+  v: ['2'],
+  only_evaluate_survey_feature_flags: ['true'],
+}
+
+/** Rebuilds the upstream query from known values; geolocation stays off, as the client address is never sent. */
 function query(req: Request): string {
-  const at = req.originalUrl.indexOf('?')
-  return at < 0 ? '' : req.originalUrl.slice(at)
+  const params = new URLSearchParams({ ip: '0' })
+  for (const [name, values] of Object.entries(forwardedParams)) {
+    const value = values.find((known) => known === req.query[name])
+    if (value) params.set(name, value)
+  }
+  return `?${params}`
 }
 
 function discard(req: Request, res: Response, status: number) {

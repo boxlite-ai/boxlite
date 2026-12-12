@@ -1584,7 +1584,7 @@ The Console sends masked session recordings (`$snapshot`) and unhandled errors (
 
 While recording, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
 
-Forwarding streams the body with its `Content-Type` and query string only: no cookies, `Authorization` or client address reach PostHog. Bodies over 8 MiB get 413, and an upstream failure or 10-second timeout gets 502. PostHog Cloud app hosts in `POSTHOG_HOST` map to their regional ingestion and asset hosts as posthog-js does; a self-hosted host is used as-is. The relay paths skip the global JSON parsers so the original bytes are forwarded. Without `POSTHOG_API_KEY` the routes return 404.
+Forwarding streams the body with its `Content-Type` only: no cookies, `Authorization` or client address reach PostHog. The query is rebuilt with `ip=0` plus the known `compression`, `v` and `only_evaluate_survey_feature_flags` values; anything else the client sends is dropped. Bodies over 8 MiB get 413, and an upstream failure or 10-second timeout gets 502. PostHog Cloud app hosts in `POSTHOG_HOST` map to their regional ingestion and asset hosts as posthog-js does; a self-hosted host is used as-is. The relay paths skip the global JSON parsers so the original bytes are forwarded. Without `POSTHOG_API_KEY` the routes return 404.
 
 ### Signup attribution
 
